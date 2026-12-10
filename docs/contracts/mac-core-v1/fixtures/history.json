@@ -1,0 +1,828 @@
+{
+  "history": {
+    "request": {
+      "op": "history",
+      "pages": 1,
+      "filter": "all",
+      "agent": null,
+      "stamp": null
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "stamp": "9f2c3711a2c90be7",
+        "unchanged": false,
+        "entries": [
+          {
+            "key": "d:812",
+            "source": "decision",
+            "id": 812,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "First time in project",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:811",
+            "source": "decision",
+            "id": 811,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_bouncer",
+            "device": null,
+            "reason": "Remembered command",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:810",
+            "source": "decision",
+            "id": 810,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "denied_by_you",
+            "device": null,
+            "reason": "Denied",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:809",
+            "source": "decision",
+            "id": 809,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "Always ask",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:808",
+            "source": "decision",
+            "id": 808,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "Always ask",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:807",
+            "source": "decision",
+            "id": 807,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": true,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "Production",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:806",
+            "source": "decision",
+            "id": 806,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "First time in project",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "d:805",
+            "source": "decision",
+            "id": 805,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_bouncer",
+            "device": null,
+            "reason": "Remembered answer",
+            "text": null,
+            "detail": true
+          },
+          {
+            "key": "r:7",
+            "source": "access_request",
+            "id": 7,
+            "at": 1764870000,
+            "kind": "request",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "denied_by_you",
+            "device": null,
+            "reason": "",
+            "text": "Request for credential access",
+            "detail": false
+          },
+          {
+            "key": "a:6",
+            "source": "activity",
+            "id": 6,
+            "at": 1764870000,
+            "kind": "request",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "",
+            "outcome": "token_expired",
+            "device": null,
+            "reason": "",
+            "text": "request access\nThe agent token expired on 4 December. Rotate the token in Agents.",
+            "detail": false
+          }
+        ],
+        "agents": [
+          "Codex"
+        ],
+        "more": false,
+        "none_yet": false,
+        "attempt": null
+      }
+    }
+  },
+  "history_unchanged": {
+    "request": {
+      "op": "history",
+      "pages": 1,
+      "filter": "all",
+      "agent": null,
+      "stamp": "9f2c3711a2c90be7"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "stamp": "9f2c3711a2c90be7",
+        "unchanged": true,
+        "attempt": null
+      }
+    }
+  },
+  "asked": {
+    "request": {
+      "op": "history_entry",
+      "id": 812
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 812,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_you",
+          "device": null
+        },
+        "reason": "First time in this project.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Allow read in apassy without asking",
+            "detail": "For every agent, with Resend. Safety rules still ask.",
+            "buttons": [
+              {
+                "id": "allow",
+                "label": "Allow…",
+                "spoken": "Allow read in apassy without asking",
+                "role": "bordered",
+                "loosens": true,
+                "target": null
+              }
+            ]
+          },
+          {
+            "text": "Next uses by Codex",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "always_ask",
+                "label": "Always Ask",
+                "spoken": "Always ask Codex for Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              },
+              {
+                "id": "never",
+                "label": "Never",
+                "spoken": "Never give Resend to Codex",
+                "role": "destructive",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "view": "c0c2229b4a00eb7a33c331a14e202fb0d0ac52f87d5bfdf9d2722d74d86405f7"
+      }
+    }
+  },
+  "automatic": {
+    "request": {
+      "op": "history_entry",
+      "id": 811
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 811,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_bouncer",
+          "device": null
+        },
+        "reason": "The command matches a remembered pattern.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Remembered command",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "forget",
+                "label": "Forget",
+                "spoken": "Forget the remembered command",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          },
+          {
+            "text": "Next uses by Codex",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "always_ask",
+                "label": "Always Ask",
+                "spoken": "Always ask Codex for Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              },
+              {
+                "id": "never",
+                "label": "Never",
+                "spoken": "Never give Resend to Codex",
+                "role": "destructive",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "view": "76b6e8655c253df9e4ca67b6fa25107f2d4fef1666338b5be5168ce05aa14ebd"
+      }
+    }
+  },
+  "denied": {
+    "request": {
+      "op": "history_entry",
+      "id": 810
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 810,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "denied_by_you",
+          "device": null
+        },
+        "reason": "You denied this request.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Never for Codex.",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "open_credential",
+                "label": "Open Credential",
+                "spoken": "Open Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": {
+                  "item": 12
+                }
+              }
+            ]
+          }
+        ],
+        "view": "69c7a6146085374c2e703608f8bfa973ea9f026d6f2339ff9736a19eff8dc9f9"
+      }
+    }
+  },
+  "exception": {
+    "request": {
+      "op": "history_entry",
+      "id": 809
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 809,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_you",
+          "device": null
+        },
+        "reason": "Codex always asks for this credential.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Always asks for Codex",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "remove_exception",
+                "label": "Remove…",
+                "spoken": "Remove Always ask for Codex",
+                "role": "bordered",
+                "loosens": true,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "view": "0a594dbf1df99d847ec60041e662cbd6a0cd9d6cb7a46fcc5f2e1f174768d272"
+      }
+    }
+  },
+  "always_ask": {
+    "request": {
+      "op": "history_entry",
+      "id": 808
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 808,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_you",
+          "device": null
+        },
+        "reason": "Always ask me is on.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Always ask me",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "turn_off",
+                "label": "Turn Off…",
+                "spoken": "Turn off Always ask me",
+                "role": "bordered",
+                "loosens": true,
+                "target": null
+              }
+            ]
+          },
+          {
+            "text": "Next uses by Codex",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "always_ask",
+                "label": "Always Ask",
+                "spoken": "Always ask Codex for Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              },
+              {
+                "id": "never",
+                "label": "Never",
+                "spoken": "Never give Resend to Codex",
+                "role": "destructive",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "view": "5c07b3c295518b5af4e76aaed56cb0aab8869b037112856ed54383c784a170a9"
+      }
+    }
+  },
+  "production": {
+    "request": {
+      "op": "history_entry",
+      "id": 807
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 807,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_you",
+          "device": null
+        },
+        "reason": "This credential is for production.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "This production credential asks every time.",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "open_credential",
+                "label": "Open Credential",
+                "spoken": "Open Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": {
+                  "item": 12
+                }
+              }
+            ]
+          }
+        ],
+        "view": "c5ab597348fb0b4a79be6b16d0b886d502c756ea6ef20e07185f44c12319538b"
+      }
+    }
+  },
+  "multiple": {
+    "request": {
+      "op": "history_entry",
+      "id": 806
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 806,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend",
+            "Sentry"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_you",
+          "device": null
+        },
+        "reason": "First time in this project.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "This run used 2 credentials. Change their rules in each credential.",
+            "detail": null,
+            "buttons": []
+          }
+        ],
+        "view": "ea9945463f001b55ee56959063f7301bb7d948e08e135ab0e79dad9cbc1eefeb"
+      }
+    }
+  },
+  "remembered": {
+    "request": {
+      "op": "history_entry",
+      "id": 805
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "id": 805,
+        "facts": {
+          "agent": "Codex",
+          "credentials": [
+            "Resend"
+          ],
+          "project": "apassy",
+          "action": "read",
+          "hosts": [
+            "api.resend.com"
+          ],
+          "at": 1764870000,
+          "outcome": "allowed_by_bouncer",
+          "device": null
+        },
+        "reason": "A remembered answer allowed this use.",
+        "note": "",
+        "command": "npm run send-test-mail",
+        "details": [
+          {
+            "label": "Asked you",
+            "value": "Yes"
+          }
+        ],
+        "next": [
+          {
+            "text": "Rule: Allow read in apassy",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "remove_answer",
+                "label": "Remove",
+                "spoken": "Remove the rule: Allow read in apassy",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          },
+          {
+            "text": "Next uses by Codex",
+            "detail": null,
+            "buttons": [
+              {
+                "id": "always_ask",
+                "label": "Always Ask",
+                "spoken": "Always ask Codex for Resend",
+                "role": "bordered",
+                "loosens": false,
+                "target": null
+              },
+              {
+                "id": "never",
+                "label": "Never",
+                "spoken": "Never give Resend to Codex",
+                "role": "destructive",
+                "loosens": false,
+                "target": null
+              }
+            ]
+          }
+        ],
+        "view": "07dc5d2240a68d6cdd3173df4a9102babb892b2e4a71ba1f826682000fbd0d76"
+      }
+    }
+  },
+  "history_done": {
+    "request": {
+      "op": "history_act",
+      "id": 811,
+      "view": "76b6e8655c253df9e4ca67b6fa25107f2d4fef1666338b5be5168ce05aa14ebd",
+      "button": "forget"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "done",
+        "message": "Forgotten. Matching runs ask you again."
+      }
+    }
+  },
+  "history_checking": {
+    "request": {
+      "op": "history_act",
+      "id": 812,
+      "view": "c0c2229b4a00eb7a33c331a14e202fb0d0ac52f87d5bfdf9d2722d74d86405f7",
+      "button": "allow"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "checking",
+        "attempt": 3
+      }
+    }
+  },
+  "history_success": {
+    "request": {
+      "op": "history",
+      "pages": 1,
+      "filter": "all",
+      "agent": null,
+      "stamp": "9f2c3711a2c90be7"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "stamp": "1382bc201d38af12",
+        "unchanged": false,
+        "entries": [
+          {
+            "key": "d:812",
+            "source": "decision",
+            "id": 812,
+            "at": 1764870000,
+            "kind": "run",
+            "agent": "Codex",
+            "remote_agent": false,
+            "credential": "Resend",
+            "production": false,
+            "project": "apassy",
+            "outcome": "allowed_by_you",
+            "device": null,
+            "reason": "First time in project",
+            "text": null,
+            "detail": true
+          }
+        ],
+        "agents": [
+          "Codex"
+        ],
+        "more": false,
+        "none_yet": false,
+        "attempt": {
+          "id": 3,
+          "decision": 812,
+          "button": "allow",
+          "state": "success",
+          "message": "Saved. Safety rules can still ask."
+        }
+      }
+    }
+  },
+  "history_locked": {
+    "request": {
+      "op": "history",
+      "pages": 1,
+      "filter": "all",
+      "agent": null,
+      "stamp": null
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "locked",
+        "message": "Unlock the vault first."
+      }
+    }
+  },
+  "check": {
+    "callback": {
+      "type": "check",
+      "check_id": "00000000000000000000000000000001",
+      "attempt": 3,
+      "subject": "history",
+      "question": null,
+      "item": 12,
+      "method": "touch_id",
+      "title": "Save remembered answer",
+      "reason": "Allow read in apassy without asking.",
+      "fresh": true,
+      "allow_passphrase": true,
+      "error": null
+    }
+  },
+  "cancel": {
+    "callback": {
+      "type": "cancel",
+      "check_id": "00000000000000000000000000000001"
+    }
+  }
+}

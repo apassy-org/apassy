@@ -64,6 +64,21 @@ func callerNotAllowed(_ message: String) -> HelperError {
     HelperError(.callerNotAllowed, message)
 }
 
+#if APASSY_HELPER_DEBUG_CLIPBOARD
+/// The unsigned Debug app can use only the clipboard commands.
+func requireDebugClipboardParent() throws {
+    let parent = getppid()
+    var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    guard parent > 1, proc_pidpath(parent, &path, UInt32(path.count)) > 0,
+          let app = containingApp(of: CommandLine.arguments[0]),
+          let parentPath = String(validatingUTF8: path),
+          realPath(parentPath) == app + "/Contents/MacOS/apassy",
+          getppid() == parent else {
+        throw callerNotAllowed("Only the Apassy app that contains this helper can start it.")
+    }
+}
+#endif
+
 /// Throws `caller_not_allowed` unless the parent process is the signed Apassy
 /// app that contains this helper.
 func requireApassyParent() throws {

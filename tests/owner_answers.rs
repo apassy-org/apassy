@@ -21,6 +21,7 @@ use apassy::broker::http::TlsClient;
 use apassy::broker::model_server::ModelGate;
 use apassy::broker::{self, BrokerHandle, BrokerOptions, SharedVault};
 use apassy::contracts::CredentialKind;
+use apassy::vault::answers::AnswerDuration;
 use apassy::vault::answers::AnswerScope;
 use apassy::vault::usage::{NewItemUse, UseDecidedBy, UseOutcome};
 use apassy::vault::{
@@ -255,6 +256,7 @@ fn in_project(run: PendingRun) -> OwnerAction {
     let project = run.question.project.clone().expect("project");
     let action = run.question.action;
     OwnerAction::ApproveInProject {
+        duration: AnswerDuration::Always,
         run,
         project,
         action,
@@ -265,6 +267,7 @@ fn production(run: PendingRun) -> OwnerAction {
     let project = run.question.project.clone().expect("project");
     let action = run.question.action;
     OwnerAction::AllowProduction {
+        duration: AnswerDuration::Always,
         run,
         project,
         action,
@@ -542,6 +545,7 @@ fn an_answer_for_another_project_or_action_is_refused() {
         owner(
             &fx,
             OwnerAction::ApproveInProject {
+                duration: AnswerDuration::Always,
                 run: run.clone(),
                 project: project.clone(),
                 action: ActionKind::Deploy,
@@ -558,6 +562,7 @@ fn an_answer_for_another_project_or_action_is_refused() {
         owner(
             &fx,
             OwnerAction::ApproveInProject {
+                duration: AnswerDuration::Always,
                 run: run.clone(),
                 project,
                 action: ActionKind::Change,

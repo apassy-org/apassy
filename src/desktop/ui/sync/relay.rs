@@ -56,6 +56,9 @@ use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
 use crate::desktop::owner_store::Ephemeral;
 use crate::desktop::sync_worker::ConnectState;
 use crate::desktop::{DesktopApp, Place};
+#[cfg(test)]
+use crate::host::devices::sync_words::connect_words;
+use crate::host::devices::sync_words::{self, problem, sentence};
 use crate::questions::device_link::{LinkedDeviceKind, shown_link_name, split_linked_device_name};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::sync::{
@@ -132,13 +135,8 @@ pub(crate) const WITHOUT_HISTORY: &str = "Take This Copy Without Its Earlier His
 /// through Apassy Connect turns on again with a new store ([`DesktopApp::relay_enable_connect`]).
 pub(crate) const SYNC_AGAIN: &str = "Sync Again…";
 /// The line of a vault store that refuses this device: it does not claim why.
-pub(crate) const STORE_REFUSED_WORDS: &str = concat!(
-    "Apassy Connect no longer lets this ",
-    crate::computer!(),
-    " into this vault's copy. The vault stays on this ",
-    crate::computer!(),
-    ". Check Settings › Connect."
-);
+#[cfg(test)]
+pub(crate) use sync_words::STORE_REFUSED_WORDS;
 /// A vault store that checks the device list this long says that Connect cannot be reached
 /// to check it, with "Try Again" (connect-account-v1 section 7.5).
 pub(crate) const CHECK_LIST_LONG: Duration = Duration::from_secs(10 * 60);
@@ -723,10 +721,6 @@ impl Departed {
 /// The relay part of the sync state of the app.
 #[derive(Default)]
 pub(crate) struct RelayUi {
-    /// The relay sync of each listed vault, by list ID. A clone shares the key and the
-    /// access token in memory, so the window, the worker, and the step before a lock
-    /// sign in once.
-    cache: Mutex<BTreeMap<String, RelaySync>>,
     /// The source of "Use a vault from another Mac".
     pub(crate) source: OpenSource,
     /// The way of the "Apassy relay" sheet.
@@ -976,19 +970,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// An error text of the engine as a sentence: a capital first letter and a full stop.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    let mut line: String = match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    };
-    if !line.ends_with('.') {
-        line.push('.');
-    }
-    line
-}
-
 /// Whether this Mac refuses the relay copy of a vault with `status`: an older copy, or
 /// a history without its last change. "Use the relay copy…" goes on from there.
 pub(crate) fn refused_copy(status: &UiStatus) -> bool {
@@ -999,214 +980,29 @@ pub(crate) fn refused_copy(status: &UiStatus) -> bool {
     ))
 }
 
-/// The relay problem of a status text ([`UiStatus::from_error`] keeps the text only).
-fn problem(text: &str) -> Option<SyncError> {
-    [
-        SyncError::RelayUnreachable,
-        SyncError::RelayBusy,
-        SyncError::RemovedFromRelay,
-        SyncError::StaleCopy,
-        SyncError::ForkedCopy,
-        SyncError::WaitsForAccountDevice,
-        SyncError::ChecksDeviceList,
-        SyncError::UnknownSigner,
-        SyncError::Relay(RelayRefusal::RateLimited),
-        SyncError::Relay(RelayRefusal::Busy),
-        SyncError::Relay(RelayRefusal::TeamLimit),
-    ]
-    .into_iter()
-    .find(|error| error.to_string() == text)
+pub(crate) use crate::host::connect_account::shared::is_unlisted_signer;
+
+#[cfg(test)]
+fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
+    let (tag, tone) = sync_words::connect_tag(state);
+    (tag, tone.into())
 }
 
-/// Whether `status` is a refusal of a head whose signer the policy does not hold: the
-/// device list is checked ([`SyncError::ChecksDeviceList`]), or a fresh list still refused
-/// it ([`SyncError::UnknownSigner`], or a damaged copy for the current head itself).
-/// Shared Vaults keys its quiet time on it, with the head of `RelaySync::unlisted_head`.
-pub(crate) fn is_unlisted_signer(status: &UiStatus) -> bool {
-    matches!(status, UiStatus::Damaged)
-        || matches!(status, UiStatus::Problem(text) if matches!(
-            problem(text),
-            Some(SyncError::ChecksDeviceList | SyncError::UnknownSigner)
-        ))
-}
-
-/// The short tag of the status of a vault on the relay, and its tone.
+#[cfg(test)]
 pub(crate) fn tag(status: &UiStatus) -> (&'static str, Tone) {
-    match status {
-        UiStatus::UpToDate(_) => ("Saved to the relay", Tone::Good),
-        UiStatus::Syncing => ("Sync pending", Tone::Accent),
-        // Either the passphrase of another Mac, or the one of an older copy.
-        UiStatus::NeedsPassphrase => ("Needs a passphrase", Tone::Warning),
-        UiStatus::Damaged => ("Damaged copy", Tone::Warning),
-        UiStatus::Problem(text) => match problem(text) {
-            // The worker tries again on its own after a wait.
-            Some(
-                SyncError::RelayBusy
-                | SyncError::Relay(RelayRefusal::RateLimited | RelayRefusal::Busy),
-            ) => ("Sync pending", Tone::Accent),
-            Some(SyncError::Relay(RelayRefusal::TeamLimit)) => ("Sync paused", Tone::Warning),
-            Some(SyncError::RemovedFromRelay) => ("Removed from the relay", Tone::Warning),
-            Some(SyncError::StaleCopy | SyncError::ForkedCopy | SyncError::UnknownSigner) => {
-                ("Relay copy refused", Tone::Warning)
-            }
-            Some(SyncError::WaitsForAccountDevice) => ("Waiting for another device", Tone::Accent),
-            Some(SyncError::ChecksDeviceList) => ("Checking the device list", Tone::Accent),
-            Some(_) => ("Relay not reachable", Tone::Warning),
-            None => ("Problem", Tone::Warning),
-        },
-        // Folder statuses; the relay has no file to wait for.
-        UiStatus::Waiting | UiStatus::FolderUnavailable => ("Relay not reachable", Tone::Warning),
-        UiStatus::Connect(state) => connect_tag(*state),
-    }
+    tag_of(status, false)
 }
 
-/// The tag of a vault on the relay, or of a vault store of Apassy Connect (`connect`):
-/// the same states, named after the place of the copy.
 pub(crate) fn tag_of(status: &UiStatus, connect: bool) -> (&'static str, Tone) {
-    let (tag, tone) = tag(status);
-    if !connect {
-        return (tag, tone);
-    }
-    let tag = match tag {
-        "Saved to the relay" => "Saved to Apassy Connect",
-        "Relay not reachable" => "Connect not reachable",
-        "Removed from the relay" => "Removed from the store",
-        "Relay copy refused" => "Copy at Connect refused",
-        other => other,
-    };
-    (tag, tone)
+    let (tag, tone) = sync_words::tag_of(status, connect);
+    (tag, tone.into())
 }
 
-/// The short tag of a vault store of Apassy Connect in a plan state (plan s7 unit M3).
-pub(crate) fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
-    match state {
-        ConnectState::PastDue { .. } => ("Connect: past due", Tone::Warning),
-        ConnectState::ReadOnly { .. } => ("Connect: read-only", Tone::Warning),
-        ConnectState::Suspended { .. } => ("Connect: suspended", Tone::Warning),
-        ConnectState::SignedOut => ("Connect: signed out", Tone::Warning),
-        ConnectState::HostedEnded(_) => ("Relay copy ended", Tone::Warning),
-        ConnectState::StoreDeleted(_) => ("Copy at Connect deleted", Tone::Warning),
-    }
-}
-
-/// The plan state of a vault store in a sentence: what works and what to do. No price
-/// and no purchase words (plans section 5).
-pub(crate) fn connect_words(state: ConnectState) -> String {
-    use crate::desktop::ui::connect::day;
-    match state {
-        ConnectState::PastDue { grace_until, .. } => match grace_until {
-            Some(until) => format!(
-                "Connect: past due. Sync works until {}. Update the payment in Settings › Connect.",
-                day(until)
-            ),
-            None => {
-                "Connect: past due. Sync still works. Update the payment in Settings › Connect."
-                    .to_owned()
-            }
-        },
-        ConnectState::ReadOnly { until } => format!(
-            "{}. Changes made here upload when the plan is active again.",
-            match until {
-                Some(until) => format!("Connect: read-only until {}", day(until)),
-                None => "Connect: read-only".to_owned(),
-            }
-        ),
-        ConnectState::Suspended { delete_at } => match delete_at {
-            Some(at) => format!(
-                concat!(
-                    "Connect: suspended. The copy at Connect is kept until {}. The vault stays on this ",
-                    crate::computer!(),
-                    "."
-                ),
-                day(at)
-            ),
-            None => concat!(
-                "Connect: suspended. The vault stays on this ",
-                crate::computer!(),
-                ". See Settings › Connect."
-            )
-            .to_owned(),
-        },
-        ConnectState::SignedOut => {
-            "Connect: signed out. Choose Sign In… in Settings › Connect.".to_owned()
-        }
-        ConnectState::HostedEnded(why) => crate::desktop::sync_worker::ended_copy_words(why),
-        ConnectState::StoreDeleted(why) => {
-            crate::desktop::sync_worker::deleted_copy_words(why).to_owned()
-        }
-    }
-}
-
-/// The status of a vault on the relay in a sentence (ADR 0022 section 5). `received` is
-/// the newest receipt of the current version by another Mac.
 pub(crate) fn words(status: &UiStatus, received: Option<&Receipt>) -> String {
     words_of(status, received, false)
 }
 
-/// [`words`] for a vault on the relay, or for a vault store of Apassy Connect
-/// (`connect`), whose copy is at Apassy Connect.
-pub(crate) fn words_of(status: &UiStatus, received: Option<&Receipt>, connect: bool) -> String {
-    match status {
-        UiStatus::UpToDate(at) => {
-            let mut line = if connect {
-                "Saved to Apassy Connect.".to_owned()
-            } else {
-                "Saved to the relay.".to_owned()
-            };
-            match (received, at) {
-                (Some(receipt), _) => line.push_str(&format!(
-                    " Received by {} {}.",
-                    match receipt.device_name.trim() {
-                        "" => concat!("another ", crate::computer!()),
-                        name => name,
-                    },
-                    ago(receipt.at)
-                )),
-                (None, Some(at)) => line.push_str(&format!(" Last sync {}.", ago(*at))),
-                (None, None) => {}
-            }
-            line
-        }
-        UiStatus::Syncing if connect => concat!("Saved on this ", crate::computer!(), ". A change waits for Apassy Connect.").to_owned(),
-        UiStatus::Syncing => concat!("Saved on this ", crate::computer!(), ". A change waits for the relay.").to_owned(),
-        UiStatus::NeedsPassphrase => {
-            concat!("The passphrase changed on another ", crate::computer!(), ". Type the new passphrase.").to_owned()
-        }
-        UiStatus::Damaged if connect => {
-            "The copy at Apassy Connect fails a check. Apassy did not use it, and does not download it again until it changes.".to_owned()
-        }
-        UiStatus::Damaged => {
-            "The copy on the relay fails a check. Apassy did not use it, and does not download it again until it changes.".to_owned()
-        }
-        UiStatus::Problem(text)
-            if connect && problem(text) == Some(SyncError::RelayUnreachable) =>
-        {
-            CONNECT_UNREACHABLE.to_owned()
-        }
-        // A vault store has no device link: never "join again with a link".
-        UiStatus::Problem(text)
-            if connect && problem(text) == Some(SyncError::RemovedFromRelay) =>
-        {
-            STORE_REFUSED_WORDS.to_owned()
-        }
-        UiStatus::Problem(text) => match problem(text) {
-            Some(SyncError::Relay(RelayRefusal::RateLimited)) => {
-                "The relay asks Apassy to wait a minute. Apassy syncs after that.".to_owned()
-            }
-            Some(SyncError::Relay(RelayRefusal::TeamLimit)) => {
-                concat!("The relay limits the pushes of this vault for this hour. The changes stay on this ", crate::computer!(), " and sync later.").to_owned()
-            }
-            _ => sentence(text),
-        },
-        UiStatus::Waiting | UiStatus::FolderUnavailable if connect => {
-            CONNECT_UNREACHABLE.to_owned()
-        }
-        UiStatus::Waiting | UiStatus::FolderUnavailable => {
-            sentence(&SyncError::RelayUnreachable.to_string())
-        }
-        UiStatus::Connect(state) => connect_words(*state),
-    }
-}
+pub(crate) use sync_words::words_of;
 
 /// The row of a vault whose vault store Apassy Connect deleted at a recovery: its line, and
 /// [`SYNC_AGAIN`] when the vault is open and unlocked (`offer`). The line wraps, and the
@@ -1226,9 +1022,8 @@ pub(crate) fn deleted_store_row(ui: &mut egui::Ui, why: StoreDeleted, offer: boo
 }
 
 /// The line of a vault store of Apassy Connect that cannot reach it.
-pub(crate) const CONNECT_UNREACHABLE: &str =
-    "Apassy Connect cannot be reached. Apassy syncs when it is back.";
-
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use sync_words::CONNECT_UNREACHABLE;
 /// The status of a vault whose relay copy needs its own passphrase, when this Mac has no
 /// anchor ([`RelaySync::keeps_passphrase`]): the copy can be from before a passphrase
 /// change.
@@ -1352,20 +1147,7 @@ fn registered_words(names: &[String]) -> String {
     }
 }
 
-/// The text of a failed relay call of an owner action.
-pub(super) fn call_error(error: SyncError) -> String {
-    match error {
-        SyncError::RelayUnreachable => {
-            "Relay not reachable. Check the relay address and the network, then try again."
-                .to_owned()
-        }
-        SyncError::Relay(RelayRefusal::RateLimited) => {
-            "The relay asks Apassy to wait a minute. Try again then.".to_owned()
-        }
-        SyncError::Vault(VaultErrorKind::Locked) => "Unlock the vault first.".to_owned(),
-        other => sentence(&other.to_string()),
-    }
-}
+pub(super) use sync_words::relay_error as call_error;
 
 /// The text of a failed join (contract section 7.2).
 fn join_error(error: SyncError) -> String {
@@ -1464,7 +1246,8 @@ fn same_file(relay: &RelaySync) -> impl Fn(&Vault) -> bool + Send + 'static {
 impl DesktopApp {
     /// Whether the listed vault `id` syncs through the relay.
     pub(crate) fn is_relay(&self, id: &str) -> bool {
-        self.vault_list
+        self.host
+            .vault_list
             .registry
             .get(id)
             .is_some_and(|entry| entry.sync_relay().is_some())
@@ -1475,7 +1258,7 @@ impl DesktopApp {
     /// call of the vault fails at once, so the window offers only turning relay sync
     /// off: no "Sync Now", "Add a Device…", "Devices…", "Check again", or "Refresh".
     pub(crate) fn relay_removed(&self, id: &str) -> bool {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .is_some_and(RelaySync::is_removed)
     }
@@ -1484,7 +1267,7 @@ impl DesktopApp {
     /// recovery ([`RelaySync::store_deleted`], [`Self::relay_note_deleted_stores`]). Its row
     /// then offers only [`SYNC_AGAIN`].
     pub(crate) fn relay_store_deleted(&self, id: &str) -> Option<StoreDeleted> {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .and_then(RelaySync::store_deleted)
     }
@@ -1497,6 +1280,7 @@ impl DesktopApp {
     pub(crate) fn relay_note_deleted_stores(&mut self) {
         let file = self.ui.connect.live.session().account_state();
         let ids: Vec<String> = self
+            .host
             .vault_list
             .registry
             .entries()
@@ -1546,6 +1330,7 @@ impl DesktopApp {
     /// lists its team among the stores of the account.
     pub(crate) fn syncs_on_connect(&self, id: &str) -> bool {
         let Some(link) = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -1558,7 +1343,7 @@ impl DesktopApp {
 
     /// What the relay sync of `id` and Shared Vaults show now, without the vault list.
     fn relay_shows_connect(&self, id: &str, team_id: &str) -> bool {
-        lock(&self.sync.relay.cache)
+        lock(&self.host.sync.relay_cache)
             .get(id)
             .is_some_and(RelaySync::uses_account_key)
             || self.ui.connect.share.lists_store(team_id)
@@ -1569,6 +1354,7 @@ impl DesktopApp {
     /// that is not open, and before the first sync.
     pub(crate) fn relay_note_connect(&mut self, id: &str) {
         let Some(team) = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -1582,6 +1368,7 @@ impl DesktopApp {
             return;
         }
         if let Some(link) = self
+            .host
             .vault_list
             .registry
             .entry_mut(id)
@@ -1594,23 +1381,12 @@ impl DesktopApp {
     }
 
     pub(crate) fn relay_of(&self, id: &str) -> Option<RelaySync> {
-        let entry = self.vault_list.registry.get(id)?;
-        let link = entry.sync_relay()?;
-        let state = entry.sync_state()?;
-        let config =
-            RelayConfig::for_link(&self.vault_list.data_dir, &entry.path, link, state).ok()?;
-        let mut cache = lock(&self.sync.relay.cache);
-        if let Some(sync) = cache.get(id).filter(|sync| *sync.config() == config) {
-            return Some(sync.clone());
-        }
-        let sync = RelaySync::new(config);
-        cache.insert(id.to_owned(), sync.clone());
-        Some(sync)
+        self.host.relay_of(id)
     }
 
     /// Whether the open vault `id` is unlocked.
     fn relay_open(&self, id: &str) -> bool {
-        self.vault_list.current.as_deref() == Some(id) && !self.owner_ui.session.is_locked()
+        self.host.vault_list.current.as_deref() == Some(id) && !self.host.session.is_locked()
     }
 
     /// The relay sync of the open, unlocked vault `id` with its device key in memory,
@@ -1621,7 +1397,7 @@ impl DesktopApp {
             return Err(SyncError::Vault(VaultErrorKind::Locked));
         }
         let relay = self.relay_of(id).ok_or(SyncError::NotEnabled)?;
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| relay.session(vault).map(|_| ()))
             .unwrap_or(Err(SyncError::Vault(VaultErrorKind::NotFound)))?;
@@ -1630,7 +1406,7 @@ impl DesktopApp {
 
     /// The shared vault slot for a `*_shared` call of the engine.
     fn relay_slot(&self) -> SharedVault {
-        self.owner_ui.session.shared_vault()
+        self.host.session.shared_vault()
     }
 
     /// Whether the relay call `job` of the vault `id` runs.
@@ -1677,11 +1453,12 @@ impl DesktopApp {
     /// transfer.
     pub(crate) fn relay_forget_keys(&mut self) {
         let open = self
+            .host
             .vault_list
             .current
             .clone()
-            .filter(|_| !self.owner_ui.session.is_locked());
-        for (id, relay) in lock(&self.sync.relay.cache).iter() {
+            .filter(|_| !self.host.session.is_locked());
+        for (id, relay) in lock(&self.host.sync.relay_cache).iter() {
             if open.as_ref() != Some(id) {
                 relay.forget();
             }
@@ -1764,7 +1541,7 @@ impl DesktopApp {
         }
         let account = self.ui.connect.live.sync_account();
         if let Some(account) = &account {
-            for relay in lock(&self.sync.relay.cache).values() {
+            for relay in lock(&self.host.sync.relay_cache).values() {
                 if let Some(signer) = &account.signer {
                     relay.set_account_signers(Some(account.signers.clone()));
                     relay.set_account_signer(Some(Arc::clone(signer)));
@@ -1775,7 +1552,8 @@ impl DesktopApp {
             }
             self.relay_take_list(account);
         }
-        self.sync
+        self.host
+            .sync
             .worker
             .set_account(account.map(|account| Arc::clone(&account.account)));
     }
@@ -1820,9 +1598,10 @@ impl DesktopApp {
                 if let Some(add) = self.sync.relay.add.as_mut().filter(|add| add.id == id) {
                     match result {
                         Ok(code) => {
-                            add.channel = add.via.as_ref().and_then(|_| {
-                                crate::relay::pairing::PairingChannel::generate(&code.link)
-                            });
+                            add.channel = add
+                                .via
+                                .as_ref()
+                                .and_then(|_| crate::host::pairing::code_channel(&code));
                             if add.via.is_some() && add.channel.is_none() {
                                 add.error = Some(
                                     "Could not make a secure pairing code. Try again.".to_owned(),
@@ -1895,12 +1674,7 @@ impl DesktopApp {
                         Ok(mut links) => {
                             if let (Some(channel), Some(client)) = (&add.channel, &add.via) {
                                 links.retain(|link| {
-                                    channel
-                                        .mac_safety(
-                                            client.team_id(),
-                                            &link.public_key,
-                                            &link.device_name,
-                                        )
+                                    crate::host::pairing::handoff_words(channel, client, link)
                                         .is_some()
                                 });
                             }
@@ -2044,6 +1818,7 @@ impl DesktopApp {
                         matches!(sheet, SyncSheet::NewPassphrase { .. })
                     });
                     let name = self
+                        .host
                         .vault_list
                         .registry
                         .get(id)
@@ -2069,7 +1844,7 @@ impl DesktopApp {
                         }
                         Err(error) => {
                             // The worker syncs again after its wait.
-                            self.sync.worker.reset();
+                            self.host.sync.worker.reset();
                             self.sync_set_status(id, UiStatus::from_error(error));
                             self.set_note(format!(
                                 "{done} The sync after it did not finish: {error}. Apassy tries again."
@@ -2178,6 +1953,7 @@ impl DesktopApp {
             Reply::Registered(names) => {
                 if !names.is_empty() {
                     let vault = self
+                        .host
                         .vault_list
                         .registry
                         .get(id)
@@ -2352,7 +2128,7 @@ impl DesktopApp {
 
     /// The vault `id` matches the relay now: the worker starts its schedule again.
     fn relay_synced_status(&mut self, id: &str) {
-        self.sync.worker.reset();
+        self.host.sync.worker.reset();
         self.sync.shown_failure = None;
         self.sync.relay.forget_receipt(id);
         let last = self
@@ -2382,7 +2158,7 @@ impl DesktopApp {
                     self.sync.relay.url_input.clear();
                 }
                 if let Some(Some(pending)) = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| vault.pending_connect().ok().flatten())
                 {
@@ -2490,11 +2266,11 @@ impl DesktopApp {
         let open = self.relay_open(id);
         {
             let _runs = relay.stop_runs();
-            let op = self.sync.worker.op_lock();
+            let op = self.host.sync.worker.op_lock();
             let _op = lock(&op);
             let removed = open
                 && self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| relay.disable(Some(vault)))
                     .is_some_and(|result| result.is_ok());
@@ -2503,7 +2279,7 @@ impl DesktopApp {
             }
         }
         relay.forget();
-        lock(&self.sync.relay.cache).remove(id);
+        lock(&self.host.sync.relay_cache).remove(id);
         self.sync.relay.received.remove(id);
         self.sync.relay.receipts_read.remove(id);
     }
@@ -2697,21 +2473,19 @@ impl DesktopApp {
         let job = relay.clone();
         self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
             let mut guard = lock(&account.account);
-            let (result, refused) = match guard.as_mut() {
-                None => (
+            let (result, refused) = match crate::host::sync::controls::enable_connect_copy(
+                &relay,
+                &slot,
+                same_file(&relay),
+                guard.as_mut(),
+                &name,
+            ) {
+                Ok(report) => (Ok(report.enable), None),
+                Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
+                Err(other) => (
                     Err(SyncError::Relay(RelayRefusal::Error)),
-                    Some(crate::connect::ConnectError::SignedOut.to_string()),
+                    Some(other.to_string()),
                 ),
-                Some(account) => {
-                    match relay.enable_on_connect_shared(&slot, same_file(&relay), account, &name) {
-                        Ok(report) => (Ok(report.enable), None),
-                        Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
-                        Err(other) => (
-                            Err(SyncError::Relay(RelayRefusal::Error)),
-                            Some(other.to_string()),
-                        ),
-                    }
-                }
             };
             drop(guard);
             Reply::TurnedOn(Box::new(TurnedOn {
@@ -2775,9 +2549,9 @@ impl DesktopApp {
     /// The relay sync of the vault `id` under its own state name, also when the vault
     /// list no longer names a relay (a move after its old copy went).
     fn relay_old_of(&self, id: &str) -> Option<RelaySync> {
-        let entry = self.vault_list.registry.get(id)?;
+        let entry = self.host.vault_list.registry.get(id)?;
         Some(RelaySync::new(RelayConfig::in_data_dir(
-            &self.vault_list.data_dir,
+            &self.host.vault_list.data_dir,
             &entry.path,
             DEFAULT_RELAY_URL,
             &entry.id,
@@ -2842,6 +2616,7 @@ impl DesktopApp {
         result: Result<crate::sync::ConnectEnableReport, crate::sync::MoveFailure>,
     ) {
         let name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -2867,10 +2642,10 @@ impl DesktopApp {
             Err(failure) => {
                 if failure.step == Some(crate::sync::MoveStep::OldDeleted) {
                     // The old sync is off: the vault list no longer names the old relay.
-                    if let Some(listed) = self.vault_list.registry.entry_mut(id) {
+                    if let Some(listed) = self.host.vault_list.registry.entry_mut(id) {
                         listed.sync = None;
                     }
-                    lock(&self.sync.relay.cache).remove(id);
+                    lock(&self.host.sync.relay_cache).remove(id);
                     self.save_vault_list();
                     self.sync_track_open_vault();
                     self.sync_refresh();
@@ -2898,6 +2673,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -2929,7 +2705,7 @@ impl DesktopApp {
         };
         self.sync.relay.undo = None;
         let (Some(epoch), Some(old), Some(account)) = (
-            self.owner_ui.session.epoch(),
+            self.host.session.epoch(),
             self.relay_of(&id).or_else(|| self.relay_old_of(&id)),
             self.ui.connect.live.sync_account(),
         ) else {
@@ -2956,7 +2732,7 @@ impl DesktopApp {
         &mut self,
     ) -> Option<crate::desktop::ui::connect::live::SyncAccount> {
         let account = self.ui.connect.live.sync_account()?;
-        for relay in lock(&self.sync.relay.cache).values() {
+        for relay in lock(&self.host.sync.relay_cache).values() {
             if let Some(signer) = &account.signer {
                 relay.set_account_signers(Some(account.signers.clone()));
                 relay.set_account_signer(Some(Arc::clone(signer)));
@@ -3017,7 +2793,7 @@ impl DesktopApp {
     fn relay_staged(&self, entry: &VaultEntry, url: &RelayUrl) -> RelaySync {
         let relay = RelaySync::new(
             RelayConfig::in_data_dir(
-                &self.vault_list.data_dir,
+                &self.host.vault_list.data_dir,
                 &entry.path,
                 url.as_str(),
                 &format!("{}{STAGED}", entry.id),
@@ -3039,6 +2815,7 @@ impl DesktopApp {
         before: Option<SyncLink>,
     ) -> Result<RelaySync, String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3048,7 +2825,7 @@ impl DesktopApp {
         if entry.sync != before {
             let removed = self.relay_open(id)
                 && self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| staged.disable(Some(vault)))
                     .is_some_and(|result| result.is_ok());
@@ -3072,7 +2849,7 @@ impl DesktopApp {
         // The trust of the staged relay (a pinned node) goes with it.
         let relay = RelaySync::new(
             RelayConfig::in_data_dir(
-                &self.vault_list.data_dir,
+                &self.host.vault_list.data_dir,
                 &entry.path,
                 &staged.config().url,
                 &entry.id,
@@ -3080,7 +2857,7 @@ impl DesktopApp {
             .with_trust(staged.config().trust, &staged.config().alt),
         );
         let moved = {
-            let op = self.sync.worker.op_lock();
+            let op = self.host.sync.worker.op_lock();
             let _op = lock(&op);
             std::fs::rename(&staged.config().state_path, &relay.config().state_path)
         };
@@ -3096,6 +2873,7 @@ impl DesktopApp {
     /// The open, unlocked vault `id`, for turning on relay sync.
     fn relay_target(&self, id: &str) -> Result<VaultEntry, String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3118,10 +2896,10 @@ impl DesktopApp {
     ) {
         let mut link = link;
         link.connect = relay.uses_account_key();
-        if let Some(listed) = self.vault_list.registry.entry_mut(id) {
+        if let Some(listed) = self.host.vault_list.registry.entry_mut(id) {
             listed.sync = Some(SyncLink::relay(id, link));
         }
-        lock(&self.sync.relay.cache).insert(id.to_owned(), relay);
+        lock(&self.host.sync.relay_cache).insert(id.to_owned(), relay);
         self.save_vault_list();
         self.relay_share_connect();
         self.sync_track_open_vault();
@@ -3255,6 +3033,7 @@ impl DesktopApp {
         switch_to: Option<PathBuf>,
     ) -> Result<(), String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3328,6 +3107,7 @@ impl DesktopApp {
     /// and the message says what stays on the relay.
     fn relay_turned_off(&mut self, id: &str, left: Left, switch_to: Option<PathBuf>) {
         let name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3479,6 +3259,7 @@ impl DesktopApp {
     /// none.
     fn relay_keep_receipts(&mut self, id: &str, receipts: Vec<Receipt>) {
         let own = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3536,7 +3317,7 @@ impl DesktopApp {
         let Some(asked) = account.verified_at else {
             return;
         };
-        let ids: Vec<String> = lock(&self.sync.relay.cache).keys().cloned().collect();
+        let ids: Vec<String> = lock(&self.host.sync.relay_cache).keys().cloned().collect();
         for id in ids {
             // A store shared between accounts: Shared Vaults reads the lists of the other
             // accounts too, and notes them after the quiet time of the head
@@ -3628,6 +3409,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3663,7 +3445,7 @@ impl DesktopApp {
             return;
         };
         self.sync.relay.departed_check = None;
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("Unlock the vault first. Nothing changed.");
             return;
         };
@@ -3802,6 +3584,7 @@ impl DesktopApp {
             return;
         };
         let vault_name = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -3841,7 +3624,7 @@ impl DesktopApp {
             return;
         };
         self.sync.relay.use_copy_check = None;
-        let Some(epoch) = self.owner_ui.session.epoch() else {
+        let Some(epoch) = self.host.session.epoch() else {
             self.set_err("Unlock the vault first. Nothing changed.");
             return;
         };
@@ -3993,7 +3776,7 @@ impl DesktopApp {
         if !self.relay_open(id) {
             return Err(call_error(SyncError::Vault(VaultErrorKind::Locked)));
         }
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| crate::relay::membership::questions_membership(vault))
             .and_then(|found| found.ok().flatten())
@@ -4115,7 +3898,7 @@ impl DesktopApp {
             },
         };
         let checked = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| proof.check(&expected, &vault.epoch()));
         match checked {
@@ -4204,10 +3987,9 @@ impl DesktopApp {
                             .and_then(|add| add.via.as_ref())
                             .map(|client| client.team_id().to_owned());
                         if let Some(team) = team {
-                            let sealed = self
-                                .owner_ui
-                                .session
-                                .with_vault(|vault| channel.seal(vault, &team, &link.public_key));
+                            let sealed = self.host.session.with_vault(|vault| {
+                                crate::host::pairing::seal_handoff(vault, &channel, &team, link)
+                            });
                             match sealed {
                                 Some(Ok(sealed)) => {
                                     forget_link(self);
@@ -4301,7 +4083,7 @@ impl DesktopApp {
             return Some(Err(SyncError::Vault(VaultErrorKind::Locked)));
         }
         let mut older = Vec::new();
-        let written = self.owner_ui.session.with_vault(|vault| {
+        let written = self.host.session.with_vault(|vault| {
             let team = match via_team {
                 Some(team) => team,
                 None => vault.relay_device()?.ok_or(SyncError::NotEnabled)?.team_id,
@@ -4467,7 +4249,7 @@ impl DesktopApp {
                 Some(account) => Some(account),
                 // The start screen: the session opens for this step there, and the link
                 // goes on when it is open.
-                None if self.owner_ui.session.epoch().is_none() => {
+                None if self.host.session.epoch().is_none() => {
                     self.sync.relay.join_error = Some(CONNECT_OPEN_SIGNING_IN.to_owned());
                     self.connect_open_for_link(target, ctx);
                     return;
@@ -4720,7 +4502,7 @@ impl DesktopApp {
                     joined.team().clone_into(&mut team);
                     match &target {
                         None => {
-                            let work = self.vault_list.data_dir.join("sync");
+                            let work = self.host.vault_list.data_dir.join("sync");
                             let device = Arc::clone(&joined);
                             let slot = self.ui.connect.live.session().slot();
                             let task = Task::spawn(ctx.cloned(), move || {
@@ -4761,7 +4543,7 @@ impl DesktopApp {
                 TaskPoll::Done(Ok(joined)) => {
                     self.relay_take_join_names();
                     let joined = Arc::new(joined);
-                    let work = self.vault_list.data_dir.join("sync");
+                    let work = self.host.vault_list.data_dir.join("sync");
                     let device = Arc::clone(&joined);
                     let slot = self.ui.connect.live.session().slot();
                     let task = Task::spawn(ctx.cloned(), move || {
@@ -4821,7 +4603,7 @@ impl DesktopApp {
                 TaskPoll::Done(Ok(Some(joined))) => match &target {
                     None => {
                         let joined = Arc::new(joined);
-                        let work = self.vault_list.data_dir.join("sync");
+                        let work = self.host.vault_list.data_dir.join("sync");
                         let device = Arc::clone(&joined);
                         let task = Task::spawn(ctx.cloned(), move || device.download(&work));
                         Some(Phase::Downloading { joined, task })
@@ -4871,7 +4653,7 @@ impl DesktopApp {
             Phase::Downloading { joined, task } => match task.poll() {
                 TaskPoll::Waiting => Some(Phase::Downloading { joined, task }),
                 TaskPoll::Done(Ok(download)) => {
-                    self.vault_list.name_input = self.vault_list.registry.free_name(&team);
+                    self.vault_name_input = self.host.vault_list.registry.free_name(&team);
                     self.owner_ui.passphrase.zeroize();
                     if let Some(ctx) = ctx {
                         forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);
@@ -4942,7 +4724,7 @@ impl DesktopApp {
                     self.relay_ask_without_history(&joined, &head, &device, ctx);
                 }
                 if self.relay_without_history_approved(&head) {
-                    let work = self.vault_list.data_dir.join("sync");
+                    let work = self.host.vault_list.data_dir.join("sync");
                     let device = Arc::clone(&joined);
                     let task = Task::spawn(ctx.cloned(), move || {
                         device.download_without_history(&work, &head)
@@ -5021,7 +4803,7 @@ impl DesktopApp {
             let account = self.ui.connect.live.sync_account()?;
             // The vault ids of the list are in their sync states; a vault without sync
             // shows its store, and the adoption refuses a second copy of the same vault.
-            let known: Vec<String> = lock(&self.sync.relay.cache)
+            let known: Vec<String> = lock(&self.host.sync.relay_cache)
                 .values()
                 .filter_map(|relay| relay.state().ok().flatten().map(|state| state.vault_id))
                 .collect();
@@ -5124,7 +4906,7 @@ impl DesktopApp {
             self.set_err("Type the passphrase of the vault.");
             return;
         }
-        let mut registry = self.vault_list.registry.clone();
+        let mut registry = self.host.vault_list.registry.clone();
         let id = match registry.add(&name, &path, vaults::now()) {
             Ok(id) => id,
             Err(error) => {
@@ -5146,7 +4928,7 @@ impl DesktopApp {
         // The address of the confirmed device: a pinned link keeps its pin and
         // alternatives with the sync of the new vault (node-pairing-v1 section 9).
         let relay = RelaySync::new(
-            RelayConfig::in_data_dir(&self.vault_list.data_dir, &path, &url, &id)
+            RelayConfig::in_data_dir(&self.host.vault_list.data_dir, &path, &url, &id)
                 .with_url_trust(joined.member().url()),
         );
         let passphrase = passphrase.into_zeroizing();
@@ -5217,20 +4999,20 @@ impl DesktopApp {
             link.connect = store_join || relay.uses_account_key();
             entry.sync = Some(SyncLink::relay(&id, link));
         }
-        lock(&self.sync.relay.cache).insert(id.clone(), relay);
-        self.vault_list.registry = registry;
+        lock(&self.host.sync.relay_cache).insert(id.clone(), relay);
+        self.host.vault_list.registry = registry;
         // A copy from a vault store: the account key and the plan go to its relay sync.
         if store_join {
             self.relay_share_connect();
         }
         self.save_vault_list();
         self.leave_unlocked_vault(ctx);
-        let opened = self.owner_ui.session.open_file(&path);
+        let opened = self.host.session.open_file(&path);
         self.apply(opened, "The vault is open.")?;
         self.reset_vault_state(ctx);
         self.end_waiting_runs();
         self.list_open_vault(&name, ctx);
-        let unlocked = self.owner_ui.session.unlock(&passphrase);
+        let unlocked = self.host.session.unlock(&passphrase);
         drop(passphrase);
         self.ui.start = super::Step::Home;
         self.place = Place::CREDENTIALS;
@@ -5302,7 +5084,7 @@ impl DesktopApp {
         };
         self.sync.relay.join_departed_check = None;
         let Some(epoch) = self
-            .owner_ui
+            .host
             .session
             .epoch()
             .or_else(|| self.connect_session().start_epoch())
@@ -5395,7 +5177,7 @@ impl DesktopApp {
         };
         self.sync.relay.join_departed_check = None;
         let Some(epoch) = self
-            .owner_ui
+            .host
             .session
             .epoch()
             .or_else(|| self.connect_session().start_epoch())
@@ -5421,7 +5203,7 @@ impl DesktopApp {
         head: DepartedHead,
         ctx: Option<&egui::Context>,
     ) -> Phase {
-        let work = self.vault_list.data_dir.join("sync");
+        let work = self.host.vault_list.data_dir.join("sync");
         let device = Arc::clone(&joined);
         let task = Task::spawn(ctx.cloned(), move || device.download_departed(&work, &head));
         Phase::Downloading { joined, task }
@@ -5672,7 +5454,7 @@ impl DesktopApp {
         ctx: Option<&egui::Context>,
     ) {
         self.relay_connect_use(store, ctx);
-        if let Some(id) = self.vault_list.current.clone() {
+        if let Some(id) = self.host.vault_list.current.clone() {
             self.ui.focus_start_field = true;
             self.ui.sheet = Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::OpenStore { id })));
         }
@@ -6819,8 +6601,8 @@ pub(super) fn turn_off_sheet(
     ctx: &egui::Context,
     entry: &VaultEntry,
 ) -> bool {
-    let open = app.vault_list.current.as_deref() == Some(entry.id.as_str())
-        && !app.owner_ui.session.is_locked();
+    let open = app.host.vault_list.current.as_deref() == Some(entry.id.as_str())
+        && !app.host.session.is_locked();
     if open
         && app
             .sync
@@ -7036,12 +6818,7 @@ fn ready_fields(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
                 field.lost_focus() && field.ctx.input(|input| input.key_pressed(egui::Key::Enter));
             // The name of the vault here (frame 10c: "Name on this Mac").
             s.field(concat!("Name on this ", crate::computer!()), |ui| {
-                kit::text_input(
-                    ui,
-                    &mut app.vault_list.name_input,
-                    "vault-relay-name",
-                    "Name",
-                )
+                kit::text_input(ui, &mut app.vault_name_input, "vault-relay-name", "Name")
             });
         },
     );

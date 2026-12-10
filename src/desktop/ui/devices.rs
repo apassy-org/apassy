@@ -2443,8 +2443,8 @@ pub(super) fn overlays(app: &mut crate::desktop::DesktopApp, ctx: &egui::Context
 #[cfg(feature = "vault")]
 pub(super) use live::{NodeCache, section, status_line};
 
-#[cfg(feature = "vault")]
-pub(crate) use live::RevokeRequest;
+#[cfg(all(test, feature = "vault"))]
+pub(crate) use crate::host::service_request::RevokeRequest;
 #[cfg(all(test, feature = "vault"))]
 pub(crate) use live::{route_facts, start as guide_pick_for_test, view as view_for_test};
 
@@ -2481,7 +2481,7 @@ pub(crate) enum RevokeIdentity {
 impl Target {
     /// The identity of the device of this row; `None` for this Mac and for a device of
     /// the Apassy Connect account only (its removal is the account's). An empty UUID and
-    /// the number 0 are none, as a [`RevokeRequest`] writes them.
+    /// the number 0 are none, as a [`RevokeRequest`](crate::host::service_request::RevokeRequest) writes them.
     pub(crate) fn revoke_identity(&self) -> Option<RevokeIdentity> {
         match self {
             Self::ThisMac | Self::Account(_) => None,

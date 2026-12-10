@@ -69,9 +69,10 @@ use crate::companion::crypto::{ApproveAction, approve_string, verify_ecdsa};
 use crate::companion::digest::{question_digest_v2_hex, run_digest_hex};
 use crate::companion::wire::valid_device_id;
 use crate::native::{
-    AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError, NativeHelper,
+    AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError,
 };
 use crate::questions::envelope::{Choice, RemoteEnvironment, answer_string};
+use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::exceptions::ExceptionKind;
 use crate::vault::usage::InteractionKind;
@@ -300,6 +301,7 @@ pub enum OwnerAction {
         run: PendingRun,
         project: Project,
         action: ActionKind,
+        duration: AnswerDuration,
     },
     /// Approve one waiting question with a production item and allow production for
     /// the project and the kind of action (ADR 0025 §3b). This is the only way to make a
@@ -308,6 +310,7 @@ pub enum OwnerAction {
         run: PendingRun,
         project: Project,
         action: ActionKind,
+        duration: AnswerDuration,
     },
     /// Save the project answer that a past question offered (ADR 0046). The answer
     /// covers every agent in the project. A phone cannot make it, and the owner window
@@ -730,6 +733,15 @@ pub enum OwnerAction {
     /// Turn remote access on: Tailscale Funnel routes the internet to the node of this
     /// Mac. Off is stricter and needs no check.
     TurnOnRemoteAccess,
+    /// Use an existing credential to answer a local request. The proof binds the
+    /// request as shown and the item that the owner selected.
+    LinkCredentialRequest {
+        request_id: u64,
+        item_id: u64,
+        digest: String,
+        agent: String,
+        item_name: String,
+    },
 }
 
 /// One entry of the signed device list that an owner check of a shared vault covers
@@ -865,7 +877,7 @@ impl PasskeyExtras {
 
     /// The sentences of the owner dialog, each with a leading space. Empty without
     /// extensions.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn sentences(&self) -> String {
         let mut text = String::new();
         if let Some(gets) = self.gets() {
@@ -940,7 +952,7 @@ impl OwnerAction {
             Self::ExportDecisions => "Export decisions",
             Self::RegisterAgent { .. }
             | Self::RegisterSetupAgent { .. }
-            | Self::AddRemoteAgent { .. } => "Connect an agent",
+            | Self::AddRemoteAgent { .. } => "Add an agent",
             Self::AllowConnect { .. } => "Connect a remote agent",
             Self::TurnOnRemoteAccess => "Turn on remote access",
             Self::ChangeOwnerFrequency { .. } => "Change owner checks",
@@ -983,6 +995,7 @@ impl OwnerAction {
             Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
             Self::SaveRemoteCredential { .. } => "Send a credential",
+            Self::LinkCredentialRequest { .. } => "Use a credential",
             _ => "Confirm with Touch ID",
         }
     }
@@ -1134,20 +1147,24 @@ impl OwnerAction {
                 run,
                 project,
                 action,
+                duration,
             } => format!(
-                "approve a run of agent \"{}\" and allow {} in \"{}\" for all agents",
+                "approve a run of agent \"{}\" and allow {} in \"{}\" for all agents{}",
                 short_name(run),
                 action_words(*action),
-                short_device_name(&project.label)
+                short_device_name(&project.label),
+                answer_duration_suffix(*duration)
             ),
             Self::AllowProduction {
                 run,
                 project,
                 action,
+                duration,
             } => format!(
-                "allow production for \"{}\": {} (run of agent \"{}\")",
+                "allow production for \"{}\": {}{} (run of agent \"{}\")",
                 short_device_name(&project.label),
                 action_words(*action),
+                answer_duration_suffix(*duration),
                 short_name(run)
             ),
             Self::RememberAnswer {
@@ -1233,6 +1250,11 @@ impl OwnerAction {
             Self::AnswerRemoteQuestion { asker, answer, .. } => {
                 format!("{} on {}", answer.reason(), short_device_name(asker))
             }
+            Self::LinkCredentialRequest { agent, item_name, .. } => format!(
+                "let \"{}\" use \"{}\"",
+                short_device_name(agent),
+                short_device_name(item_name)
+            ),
             Self::SaveRemoteCredential { asker, name, .. } => format!(
                 "send \"{}\" to {}",
                 short_device_name(name),
@@ -1542,6 +1564,14 @@ pub fn link_lasts(expires_at: u64, now: u64) -> String {
         plural((left + 30 * 60) / (60 * 60), "hour")
     } else {
         plural(((left + 30) / 60).max(1), "minute")
+    }
+}
+
+fn answer_duration_suffix(duration: AnswerDuration) -> &'static str {
+    match duration {
+        AnswerDuration::UntilLock => " until Apassy locks",
+        AnswerDuration::For24Hours => " for 24 hours",
+        AnswerDuration::Always => "",
     }
 }
 
@@ -2134,7 +2164,7 @@ pub struct OwnerProof {
     window: Option<super::owner_window::WindowProof>,
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
     /// The window seed of a check that keeps it back ([`OwnerGate::authorize_deferred`]).
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg_attr(not(feature = "host"), allow(dead_code))]
     seed: Option<super::owner_window::WindowSeed>,
 }
 
@@ -2200,7 +2230,9 @@ impl OwnerProof {
     /// Read-only delivery fence, never an authorization proof. It cannot mint or
     /// consume an action; it only prevents sending an already computed result after
     /// expiry, lock, cancellation or a vault/session change.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn delivery_fence(&self, vault: SharedVault) -> OwnerDeliveryFence {
         OwnerDeliveryFence {
             vault,
@@ -2218,7 +2250,9 @@ impl OwnerProof {
     /// The window seed that the check of this proof kept back
     /// ([`OwnerGate::authorize_deferred`]): the caller applies it once the action took
     /// effect, and drops it otherwise. `None` for any other proof.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn take_window_seed(&mut self) -> Option<super::owner_window::WindowSeed> {
         self.seed.take()
     }
@@ -2264,12 +2298,23 @@ const NO_VAULT_TO_CONFIRM: &str = "No vault is unlocked on this Mac, so its pass
 #[cfg(target_os = "linux")]
 const NO_VAULT_TO_CONFIRM: &str = "No vault is unlocked on this computer, so its passphrase cannot confirm this. Confirm with system authentication, or ask on another device of the account instead.";
 
+/// Performs a local owner check. The gate issues a proof after it verifies the session.
+pub trait LocalAuthenticator: Send + Sync {
+    /// Return `Err` if the check fails or the user cancels it.
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError>;
+}
+
 /// The owner-authorization gate. It holds the shared vault and, when the app has one,
 /// the native helper for Touch ID.
 #[derive(Clone)]
 pub struct OwnerGate {
     vault: SharedVault,
-    touch_id: Option<NativeHelper>,
+    touch_id: Option<Arc<dyn LocalAuthenticator>>,
     window: super::owner_window::OwnerWindow,
     /// The session of the start screen's Connect path, for the few actions that it may
     /// confirm while no vault is unlocked ([`OwnerAction::allowed_without_vault`]).
@@ -2280,7 +2325,7 @@ impl std::fmt::Debug for OwnerGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OwnerGate")
             .field("vault", &self.vault)
-            .field("touch_id", &self.touch_id)
+            .field("touch_id", &self.touch_id.is_some())
             .field("window", &self.window)
             .field("start", &self.start.is_some())
             .finish()
@@ -2290,7 +2335,7 @@ impl std::fmt::Debug for OwnerGate {
 impl OwnerGate {
     /// `touch_id` is `None` when this build has no native helper. Then only the
     /// passphrase check works.
-    pub fn new(vault: SharedVault, touch_id: Option<NativeHelper>) -> Self {
+    pub fn new(vault: SharedVault, touch_id: Option<Arc<dyn LocalAuthenticator>>) -> Self {
         Self {
             vault,
             touch_id,
@@ -2312,12 +2357,24 @@ impl OwnerGate {
         self
     }
 
+    /// Bind an owner panel check to its attempt and question metadata.
+    #[cfg(feature = "host")]
+    pub(crate) fn with_local_authenticator(
+        mut self,
+        authenticator: Arc<dyn LocalAuthenticator>,
+    ) -> Self {
+        self.touch_id = Some(authenticator);
+        self
+    }
+
     /// True when [`Self::reuse_local`] would most likely give a proof for `action` from
     /// `source` now. It probes nothing, issues nothing and logs nothing, so the question
     /// window can ask it each frame before it starts a check by itself (ADR 0030,
     /// amendment 2026-12-02). A wrong guess grants nothing: a false `true` leaves a click
     /// that still checks, a false `false` starts a fresh check.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn window_covers(&self, action: &OwnerAction, source: LocalWindowSource) -> bool {
         source.permits(action)
             && !action.needs_fresh_local_check()
@@ -2328,7 +2385,9 @@ impl OwnerGate {
 
     /// Called only by the local controller after checking a live, signed browser or
     /// AutoFill ticket, or an explicit Allow once click. Never by remote/agent APIs.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn reuse_local(
         &self,
         action: OwnerAction,
@@ -2404,7 +2463,9 @@ impl OwnerGate {
     /// applies it only after the action took effect. The question window uses it, so a
     /// check whose answer it drops or the queue refuses never opens the window (ADR 0030,
     /// amendment 2026-12-02).
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn authorize_deferred(
         &self,
         action: OwnerAction,
@@ -2536,9 +2597,7 @@ impl OwnerGate {
                     });
                 };
                 let reason = action.touch_id_reason_noted(note);
-                helper
-                    .authenticate_titled(&reason, action.touch_id_title(), cancel)
-                    .map_err(from_native)?;
+                authenticate_local(helper.as_ref(), &reason, action.touch_id_title(), cancel)?;
             }
             OwnerCheck::Companion {
                 device_id,
@@ -2832,9 +2891,12 @@ impl OwnerGate {
                         detail: "this build has no Touch ID helper.".to_owned(),
                     });
                 };
-                helper
-                    .authenticate_titled(&action.reason(), action.touch_id_title(), cancel)
-                    .map_err(from_native)?;
+                authenticate_local(
+                    helper.as_ref(),
+                    &action.reason(),
+                    action.touch_id_title(),
+                    cancel,
+                )?;
             }
             #[cfg(target_os = "linux")]
             OwnerCheck::Polkit => {
@@ -2864,6 +2926,25 @@ impl OwnerGate {
     }
 }
 
+fn authenticate_local(
+    authenticator: &dyn LocalAuthenticator,
+    reason: &str,
+    title: &str,
+    cancel: Option<&AuthCancel>,
+) -> Result<(), OwnerAuthError> {
+    let owned_cancel;
+    let cancel = match cancel {
+        Some(cancel) => cancel,
+        None => {
+            owned_cancel = AuthCancel::new();
+            &owned_cancel
+        }
+    };
+    authenticator
+        .authenticate(reason, title, cancel)
+        .map_err(from_native)
+}
+
 /// The parts of [`OwnerCheck::Remote`] for the check.
 struct RemoteAnswer<'a> {
     device_uuid: &'a str,
@@ -2890,6 +2971,7 @@ fn remote_choice<'a>(
             run,
             project,
             action,
+            duration: AnswerDuration::Always,
         } => Ok((
             Choice::ApproveInProject {
                 action: *action,
@@ -2901,6 +2983,7 @@ fn remote_choice<'a>(
             run,
             project,
             action,
+            duration: AnswerDuration::Always,
         } => Ok((
             Choice::AllowProduction {
                 action: *action,
@@ -3019,7 +3102,7 @@ mod evaluation_tests {
             scope_digest: "a".repeat(64),
         };
         assert!(action.needs_fresh_local_check());
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         assert!(!LocalWindowSource::LocalOwner.permits(&action));
         assert!(matches!(
             remote_choice(&action, None),
@@ -3048,7 +3131,7 @@ mod evaluation_tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn global_owner_source_removes_sensitive_action_exclusions() {
         for action in [
@@ -3352,7 +3435,7 @@ mod evaluation_tests {
             },
         ] {
             assert!(action.needs_fresh_local_check(), "{action:?}");
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             assert!(
                 !LocalWindowSource::LocalOwner.permits(&action),
                 "{action:?}"
@@ -3432,7 +3515,7 @@ mod evaluation_tests {
         let remember = |codes: bool| answer(3, key, ActionKind::Change, codes);
         for action in [remember(false), remember(true)] {
             assert!(action.needs_fresh_local_check(), "{action:?}");
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             assert!(
                 !LocalWindowSource::LocalOwner.permits(&action),
                 "{action:?}"
@@ -3468,7 +3551,7 @@ mod evaluation_tests {
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn browser_debugging_approval_and_trust_use_the_global_owner_source() {
         let identity = crate::browser::trust::InstanceIdentity {
@@ -3501,7 +3584,7 @@ mod evaluation_tests {
         );
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn question_development_source_and_proof_are_exact() {
         let action = OwnerAction::QuestionDevelopment {
@@ -3607,7 +3690,7 @@ mod evaluation_tests {
         // Off gives runs the long-lived key again: only a fresh check on this Mac makes
         // it, never the global window (A-L1). On gives runs less.
         assert!(action.needs_fresh_local_check());
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         assert!(!LocalWindowSource::LocalOwner.permits(&action));
         assert!(!on.needs_fresh_local_check());
     }
@@ -3786,7 +3869,7 @@ mod evaluation_tests {
             gate.check_companion(&action, "synthetic-device", 0, &[], [0; 32]),
             Err(OwnerAuthError::CompanionUnsupported)
         );
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         for sensitive in [
             action.clone(),
             OwnerAction::ApproveInProject {
@@ -3797,6 +3880,7 @@ mod evaluation_tests {
                     root: "/tmp/synthetic".into(),
                 },
                 action: ActionKind::Read,
+                duration: AnswerDuration::Always,
             },
             OwnerAction::AllowProduction {
                 run: run.clone(),
@@ -3806,6 +3890,7 @@ mod evaluation_tests {
                     root: "/tmp/synthetic".into(),
                 },
                 action: ActionKind::Read,
+                duration: AnswerDuration::Always,
             },
         ] {
             assert!(LocalWindowSource::LocalOwner.permits(&sensitive));
@@ -3839,7 +3924,9 @@ mod evaluation_tests {
 
 /// Internal provenance, never deserialized from a socket request.
 #[derive(Clone, Copy)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) enum LocalWindowSource {
     /// An exact action selected in the local owner controller.
     LocalOwner,
@@ -3853,7 +3940,9 @@ pub(crate) enum LocalWindowSource {
     /// only a fresh Touch ID or passphrase check answers the question.
     QuestionShown,
 }
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl LocalWindowSource {
     fn permits(self, action: &OwnerAction) -> bool {
         match self {
@@ -3891,7 +3980,9 @@ impl LocalWindowSource {
 }
 
 #[derive(Clone)]
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub(crate) struct OwnerDeliveryFence {
     vault: SharedVault,
     epoch: [u8; 32],
@@ -3899,7 +3990,9 @@ pub(crate) struct OwnerDeliveryFence {
     window: Option<super::owner_window::WindowProof>,
     local_generation: Option<(super::owner_window::OwnerWindow, u64)>,
 }
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
+// moves into Host in S1
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 impl OwnerDeliveryFence {
     pub(crate) fn valid(&self) -> bool {
         let vault = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3912,6 +4005,63 @@ impl OwnerDeliveryFence {
                 .local_generation
                 .as_ref()
                 .is_none_or(|(w, g)| w.generation() == *g)
+    }
+}
+
+#[cfg(test)]
+mod local_authenticator_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeAuthenticator {
+        cancel_during_check: bool,
+    }
+
+    impl LocalAuthenticator for FakeAuthenticator {
+        fn authenticate(
+            &self,
+            reason: &str,
+            title: &str,
+            cancel: &AuthCancel,
+        ) -> Result<(), NativeError> {
+            let action = OwnerAction::Reveal { item_id: 1 };
+            assert_eq!(reason, action.touch_id_reason());
+            assert_eq!(title, action.touch_id_title());
+            assert!(!cancel.is_cancelled());
+            if self.cancel_during_check {
+                cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owner_auth_issues_a_proof_only_if_the_local_check_finishes_without_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault =
+            Vault::create(&dir.path().join("vault.db"), "synthetic-passphrase").unwrap();
+        vault.unlock("synthetic-passphrase").unwrap();
+        let shared = Arc::new(Mutex::new(Some(vault)));
+        let action = OwnerAction::Reveal { item_id: 1 };
+        let gate = OwnerGate::new(
+            Arc::clone(&shared),
+            Some(Arc::new(FakeAuthenticator {
+                cancel_during_check: false,
+            })),
+        );
+        let proof = gate.authorize(action.clone(), OwnerCheck::TouchId).unwrap();
+        assert_eq!(proof.method(), CheckMethod::TouchId);
+
+        let gate = OwnerGate::new(
+            shared,
+            Some(Arc::new(FakeAuthenticator {
+                cancel_during_check: true,
+            })),
+        );
+        assert!(matches!(
+            gate.authorize_cancellable(action, OwnerCheck::TouchId, &AuthCancel::new()),
+            Err(OwnerAuthError::Cancelled)
+        ));
     }
 }
 
@@ -4135,7 +4285,7 @@ mod touch_id_title_tests {
 
     /// The automatic start of the question window has its own source, and the window
     /// covers nothing for it: a reused proof never answers a question by itself.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn the_automatic_question_check_never_reuses_the_window() {
         use super::super::owner_window::{OwnerFrequency, OwnerWindow};
@@ -4228,7 +4378,7 @@ mod touch_id_title_tests {
         assert_eq!(action.touch_id_title(), "Save a password");
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn browser_debugging_titles_name_trust_and_bypass() {
         let identity = crate::browser::trust::InstanceIdentity {

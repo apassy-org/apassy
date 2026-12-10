@@ -290,7 +290,10 @@ mod gate {
         let dir = TempDir::new().expect("temp dir");
         let session = unlocked(&dir);
         let fake = Fake::new("gate-hold");
-        let gate = OwnerGate::new(session.shared_vault(), Some(fake.client()));
+        let gate = OwnerGate::new(
+            session.shared_vault(),
+            Some(std::sync::Arc::new(fake.client())),
+        );
         let cancel = AuthCancel::new();
         let worker = {
             let cancel = cancel.clone();
@@ -318,7 +321,10 @@ mod gate {
         let session = unlocked(&dir);
         let fake = Fake::new("gate-late");
         fake.mode("answer-hold");
-        let gate = OwnerGate::new(session.shared_vault(), Some(fake.client()));
+        let gate = OwnerGate::new(
+            session.shared_vault(),
+            Some(std::sync::Arc::new(fake.client())),
+        );
         let cancel = AuthCancel::new();
         let worker = {
             let cancel = cancel.clone();
@@ -340,7 +346,10 @@ mod gate {
         let session = unlocked(&dir);
         let fake = Fake::new("gate-pre");
         fake.mode("answer-exit");
-        let gate = OwnerGate::new(session.shared_vault(), Some(fake.client()));
+        let gate = OwnerGate::new(
+            session.shared_vault(),
+            Some(std::sync::Arc::new(fake.client())),
+        );
         let cancel = AuthCancel::new();
         cancel.cancel();
         for check in [OwnerCheck::TouchId, OwnerCheck::passphrase(PASS)] {
@@ -360,7 +369,10 @@ mod gate {
         let session = unlocked(&dir);
         let fake = Fake::new("gate-ok");
         fake.mode("answer-exit");
-        let gate = OwnerGate::new(session.shared_vault(), Some(fake.client()));
+        let gate = OwnerGate::new(
+            session.shared_vault(),
+            Some(std::sync::Arc::new(fake.client())),
+        );
         let cancel = AuthCancel::new();
         let proof = gate
             .authorize_cancellable(action(), OwnerCheck::TouchId, &cancel)

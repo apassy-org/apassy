@@ -724,7 +724,7 @@ pub(crate) enum Sheet {
         uuid: String,
     },
     /// "Use My Server": the address, the token and the consent of the bouncer brain
-    /// host (ADR 0035). The draft with the token is in `app.bouncer_host.draft`.
+    /// host (ADR 0035). The draft with the token is in `app.hosting_draft`.
     #[cfg(feature = "vault")]
     BrainHosting,
 }
@@ -759,7 +759,7 @@ pub(crate) fn watch_activation(app: &mut DesktopApp, ctx: &egui::Context) {
     });
     if active
         && !app.ui.app_active
-        && let Some(center) = &app.owner.notifications
+        && let Some(center) = &app.host.notifications
     {
         center.app_activated();
     }
@@ -768,13 +768,13 @@ pub(crate) fn watch_activation(app: &mut DesktopApp, ctx: &egui::Context) {
 
 #[cfg(feature = "vault")]
 pub(crate) fn poll_notifications(app: &mut DesktopApp) {
-    let epoch = app.owner_ui.session.epoch();
+    let epoch = app.host.session.epoch();
     if app.ui.notification_epoch.is_some() && app.ui.notification_epoch != epoch {
         invalidate_notifications(app);
     }
     app.ui.notification_epoch = epoch;
     if let Some(destination) = app
-        .owner
+        .host
         .notifications
         .as_ref()
         .and_then(|center| center.take_activation())
@@ -814,7 +814,7 @@ pub(super) fn native_menu_context(
     // archived/legacy items without requiring a sync UUID or loading their fields.
     let selection_exists = !selected.is_empty()
         && app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.items_in_folder(None, true))
             .is_some_and(|result| {
@@ -829,9 +829,9 @@ pub(super) fn native_menu_context(
                 .all(|id| tree.directly_in(&app.place, *id).is_some())
         };
     super::native_menu::Context {
-        epoch: app.owner_ui.session.epoch(),
+        epoch: app.host.session.epoch(),
         path: app
-            .owner_ui
+            .host
             .session
             .location()
             .map(std::path::Path::to_path_buf),
@@ -992,11 +992,11 @@ pub(crate) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) {
         if let Some(id) = app.sync.adopted_vault.take() {
             app.ui.setup_vault = Some(id);
         }
-        if app.ui.setup_vault.as_ref() != app.vault_list.current.as_ref() {
+        if app.ui.setup_vault.as_ref() != app.host.vault_list.current.as_ref() {
             app.ui.setup_vault = None;
         }
         close_sheet_after_check(app);
-        if !app.owner_ui.session.has_file() || app.owner_ui.session.is_locked() {
+        if !app.host.session.has_file() || app.host.session.is_locked() {
             // A lock also hides a token that the owner did not dismiss, and leaves
             // Settings: it shows the settings of the open vault.
             app.owner_ui.fresh_token = None;
@@ -1360,11 +1360,11 @@ mod tests {
     fn app_with_vault(dir: &tempfile::TempDir) -> DesktopApp {
         let mut app = DesktopApp::new();
         let path = dir.path().join("ui.db");
-        app.owner_ui
+        app.host
             .session
             .create_file(&path, UI_PASS)
             .expect("create");
-        app.owner_ui.session.unlock(UI_PASS).expect("unlock");
+        app.host.session.unlock(UI_PASS).expect("unlock");
         app
     }
 
@@ -1377,7 +1377,7 @@ mod tests {
         let mut secrets = SecretForm::default();
         secrets.token = UI_TOKEN.to_owned();
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -1397,22 +1397,22 @@ mod tests {
     fn adoption_next_steps_belong_only_to_the_adopted_unlocked_vault() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mut app = app_with_vault(&dir);
-        app.vault_list.current = Some("adopted-test-vault".to_owned());
-        app.sync.adopted_vault = app.vault_list.current.clone();
+        app.host.vault_list.current = Some("adopted-test-vault".to_owned());
+        app.sync.adopted_vault = app.host.vault_list.current.clone();
         let (text, _) = draw_frames(&mut app, DEFAULT_SIZE, 3);
         assert!(
             text.contains(concat!("Use this vault on this ", crate::computer!())),
             "{text}"
         );
         assert!(app.sync.adopted_vault.is_none());
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         let (locked, _) = draw_frames(&mut app, DEFAULT_SIZE, 3);
         assert!(
             !locked.contains(concat!("Use this vault on this ", crate::computer!())),
             "{locked}"
         );
-        app.owner_ui.session.unlock(UI_PASS).expect("unlock");
-        app.vault_list.current = Some("another-vault".to_owned());
+        app.host.session.unlock(UI_PASS).expect("unlock");
+        app.host.vault_list.current = Some("another-vault".to_owned());
         let (other, _) = draw_frames(&mut app, DEFAULT_SIZE, 3);
         assert!(app.ui.setup_vault.is_none());
         assert!(
@@ -1504,7 +1504,7 @@ mod tests {
         app.owner_ui.passphrase.push_str("ui-create-pass-1");
         app.owner_ui.passphrase_confirm.push_str("ui-create-pass-2");
         start::create_vault(&mut app, &ctx);
-        assert!(!app.owner_ui.session.has_file(), "no file after a mismatch");
+        assert!(!app.host.session.has_file(), "no file after a mismatch");
         assert!(app.status_text.contains("different"), "{}", app.status_text);
         assert_eq!(app.owner_ui.passphrase, "ui-create-pass-1");
         assert!(app.owner_ui.passphrase_confirm.is_empty());
@@ -1516,9 +1516,9 @@ mod tests {
 
         app.owner_ui.passphrase_confirm.push_str("ui-create-pass-1");
         start::create_vault(&mut app, &ctx);
-        assert!(app.owner_ui.session.has_file());
+        assert!(app.host.session.has_file());
         assert!(
-            !app.owner_ui.session.is_locked(),
+            !app.host.session.is_locked(),
             "create unlocks the new vault"
         );
         assert!(app.owner_ui.passphrase.is_empty());
@@ -1536,7 +1536,7 @@ mod tests {
     fn locked_file_shows_the_unlock_screen_only() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let (mut app, _) = app_with_item(&dir);
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         let (text, _) = draw_frames(&mut app, DEFAULT_SIZE, 3);
         assert!(text.contains("Apassy is locked"), "{text}");
         assert!(text.contains("Unlock"), "{text}");
@@ -1691,7 +1691,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mut app = app_with_vault(&dir);
         let (agent, _token) = app
-            .owner_ui
+            .host
             .session
             .register_agent("Claude Code")
             .expect("register");
@@ -1775,14 +1775,14 @@ mod tests {
             assert!(text.contains(label), "missing {label}: {text}");
         }
         let err = app
-            .owner_ui
+            .host
             .session
             .change_passphrase(UI_PASS, "ui-new-pass-ok-1", "ui-new-pass-ok-2")
             .expect_err("different repeat");
         assert!(err.message.contains("different"), "{}", err.message);
-        assert!(!app.owner_ui.session.is_locked());
-        app.owner_ui.session.lock().expect("lock");
-        app.owner_ui
+        assert!(!app.host.session.is_locked());
+        app.host.session.lock().expect("lock");
+        app.host
             .session
             .unlock(UI_PASS)
             .expect("the old passphrase works");
@@ -1800,7 +1800,7 @@ mod tests {
         let mut secrets = SecretForm::default();
         secrets.token = UI_TOKEN.to_owned();
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -1815,17 +1815,17 @@ mod tests {
             ..DeclarationForm::default()
         };
         let proof = owner_ok(&app, OwnerAction::ChangeItemRules { item_id: item.id });
-        app.owner_ui
+        app.host
             .session
             .set_declaration(item.id, &form, proof)
             .expect("declaration");
         let backup = dir.path().join("ui.backup");
-        app.owner_ui.session.backup(&backup).expect("backup");
-        app.owner_ui
+        app.host.session.backup(&backup).expect("backup");
+        app.host
             .session
             .restore(&backup, &dir.path().join("ui-restored.db"), UI_PASS)
             .expect("restore");
-        app.owner_ui.session.unlock(UI_PASS).expect("unlock");
+        app.host.session.unlock(UI_PASS).expect("unlock");
 
         app.place = Place::CREDENTIALS;
         let (text, _) = draw_frames(&mut app, TALL_SIZE, 3);
@@ -1864,7 +1864,7 @@ mod tests {
         let mut secrets = SecretForm::default();
         secrets.token.clone_from(&secret);
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -1940,7 +1940,7 @@ mod tests {
             None,
         );
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .declaration(item.id)
                 .expect("read")
@@ -1949,7 +1949,7 @@ mod tests {
         app.confirm_owner_now(OwnerCheck::passphrase(UI_PASS))
             .expect("owner check");
         let stored = app
-            .owner_ui
+            .host
             .session
             .declaration(item.id)
             .expect("read")
@@ -2089,7 +2089,7 @@ mod tests {
         draw_frames(&mut app, DEFAULT_SIZE, 1);
         assert_eq!(app.ui.sheet, None, "success closes the sheet");
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .declaration(item_id)
                 .expect("read")
@@ -2145,7 +2145,7 @@ mod tests {
         app.confirm_owner_now(OwnerCheck::passphrase(UI_PASS))
             .expect("owner check");
         let binding = app
-            .owner_ui
+            .host
             .session
             .env_binding(item_id)
             .expect("read")
@@ -2176,7 +2176,7 @@ mod tests {
         let mut secrets = crate::desktop::owner_store::SecretForm::default();
         secrets.token = "short-1".to_owned();
         let short = app
-            .owner_ui
+            .host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -2198,7 +2198,7 @@ mod tests {
             },
         );
         let refused =
-            app.owner_ui
+            app.host
                 .session
                 .set_env_binding(short.id, "SHORT_KEY", "token", &delivery, proof);
         assert!(
@@ -2326,7 +2326,7 @@ mod tests {
         let mut secrets = SecretForm::default();
         secrets.token = UI_TOKEN.to_owned();
         secrets.password = UI_TOKEN.to_owned();
-        app.owner_ui
+        app.host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -2353,7 +2353,7 @@ mod tests {
         add_named(&mut app, "Alpha key", CredentialKind::ApiKey);
         add_named(&mut app, "Beta login", CredentialKind::Login);
         let gamma = add_named(&mut app, "Gamma key", CredentialKind::ApiKey);
-        app.owner_ui.session.archive(gamma).expect("archive");
+        app.host.session.archive(gamma).expect("archive");
         app.place = Place::CREDENTIALS;
         let (text, _) = draw_frames(&mut app, TALL_SIZE, 3);
         assert!(
@@ -2404,7 +2404,7 @@ mod tests {
         secrets.token = UI_TOKEN.to_owned();
         secrets.details[1] = HIDDEN.to_owned();
         let item = app
-            .owner_ui
+            .host
             .session
             .add(
                 &crate::desktop::ItemDraft {
@@ -2453,15 +2453,15 @@ mod tests {
         assert_masked(&text);
 
         let proof = owner_ok(&app, OwnerAction::Reveal { item_id: item.id });
-        app.owner_ui.session.reveal(item.id, proof).expect("reveal");
+        app.host.session.reveal(item.id, proof).expect("reveal");
         let (text, _) = draw_frames(&mut app, TALL_SIZE, 3);
         assert!(text.contains(HIDDEN), "{text}");
         assert!(text.contains("You showed the secret"), "{text}");
 
         // "Add custom detail" opens the edit sheet with a new row.
         app.ui.sheet = None;
-        app.owner_ui.session.hide(item.id).expect("hide");
-        let details = app.owner_ui.session.details(item.id).expect("details");
+        app.host.session.hide(item.id).expect("hide");
+        let details = app.host.session.details(item.id).expect("details");
         app.edit_form = details.to_draft();
         app.edit_form.details.push(DetailDraft::default());
         app.ui.sheet = Some(Sheet::EditItem);
@@ -2483,7 +2483,7 @@ mod tests {
 
         let dir = tempfile::TempDir::new().expect("temp dir");
         let (mut app, item_id) = app_with_item(&dir);
-        let details = app.owner_ui.session.details(item_id).expect("details");
+        let details = app.host.session.details(item_id).expect("details");
         app.edit_form = details.to_draft();
         app.edit_form.details.push(DetailDraft::default());
         app.ui.sheet = Some(Sheet::EditItem);
@@ -2519,7 +2519,7 @@ mod tests {
         assert!(text.contains("Archive “Drawn key”?"), "{text}");
         // ⌘S takes the default action of the sheet.
         draw_events(&mut app, vec![key(egui::Key::S, egui::Modifiers::COMMAND)]);
-        assert!(app.owner_ui.session.is_archived(item_id).expect("state"));
+        assert!(app.host.session.is_archived(item_id).expect("state"));
         assert!(app.ui.sheet.is_none());
         let text = draw_events(&mut app, Vec::new());
         assert!(text.contains("Restore from archive"), "{text}");
@@ -2537,7 +2537,7 @@ mod tests {
         );
         app.confirm_owner_now(OwnerCheck::passphrase(UI_PASS))
             .expect("owner check");
-        assert!(!app.owner_ui.session.is_archived(item_id).expect("state"));
+        assert!(!app.host.session.is_archived(item_id).expect("state"));
     }
 
     /// ⌘N opens the add sheet, ⌘F goes to the search, ⌘⇧H asks to show the values, and
@@ -2564,7 +2564,7 @@ mod tests {
         app.ui.sheet = None;
 
         app.select_item(item_id.to_string());
-        let details = app.owner_ui.session.details(item_id).expect("details");
+        let details = app.host.session.details(item_id).expect("details");
         app.edit_form = details.to_draft();
         app.edit_form.name = "Renamed by shortcut".to_owned();
         app.owner_ui.edit_revision = details.revision;
@@ -2573,14 +2573,10 @@ mod tests {
         draw_events(&mut app, vec![key(Key::S, Modifiers::COMMAND)]);
         assert!(app.ui.sheet.is_none(), "the sheet closes after the save");
         assert_eq!(
-            app.owner_ui.session.details(item_id).expect("details").name,
+            app.host.session.details(item_id).expect("details").name,
             "Renamed by shortcut"
         );
-        let history = app
-            .owner_ui
-            .session
-            .item_events(item_id, 5)
-            .expect("history");
+        let history = app.host.session.item_events(item_id, 5).expect("history");
         assert_eq!(history[0].kind, crate::vault::ItemEventKind::Edited);
     }
 

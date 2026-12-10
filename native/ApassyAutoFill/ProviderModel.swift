@@ -65,6 +65,7 @@ struct LoginChoice: Identifiable, Hashable {
     let title: String
     let username: String
     let website: String
+    let selection: FillSelection
 }
 
 struct AttachChoice: Identifiable, Hashable {
@@ -157,7 +158,7 @@ final class ProviderModel: ObservableObject {
             let list = logins ?? FillListAnswer(matches: [], others: [])
             self.screen = .choose(Choices(
                 kind: .passkey, site: request.rpID, passkeys: passkeys,
-                matches: self.choices(kind: .password, site: request.rpID, passkeys: [], list: FillListAnswer(matches: list.matches, others: [])).matches,
+                matches: self.choices(kind: .password, site: request.rpID, passkeys: [], list: list).matches,
                 others: []))
         }
     }
@@ -165,15 +166,38 @@ final class ProviderModel: ObservableObject {
     /// A password or a code that the owner picked in the system list (an identity).
     func startDirect(record: String?, user: String, domains: [String], kind: ChoiceKind) {
         run {
-            guard let id = record.flatMap(UInt64.init) else { throw ProviderFailure.notFound }
-            let list = try await self.call(AutofillListCall(domains: domains), as: FillListAnswer.self)
-            guard let entry = (list.matches + list.others).first(where: { $0.id == id }),
-                  kind == .oneTimeCode ? entry.hasTotp : entry.username == user
-            else {
+            do {
+                try await self.fillDirect(record: record, user: user, domains: domains, kind: kind)
+            } catch ProviderFailure.notFound {
+                // The system list is old: a record of an earlier version of Apassy, of another
+                // vault, or of a login that changed. Without a new list, each later pick of it
+                // fails too.
+                do {
+                    try await self.identities.refresh(
+                        { body in try await self.exchange(body, confirm: nil) }, storeTimeout: identityPublishTimeout)
+                } catch where error is CancellationError || error as? ProviderFailure == .cancelled {
+                    throw error
+                } catch {
+                    providerLog.info("the system list was not replaced after an old suggestion")
+                }
                 throw ProviderFailure.notFound
             }
-            try await self.fill(LoginChoice(id: id, title: entry.title, username: entry.username, website: entry.website ?? ""), kind: kind)
         }
+    }
+
+    private func fillDirect(record: String?, user: String, domains: [String], kind: ChoiceKind) async throws {
+        guard let record = AutoFillRecord.parse(record), let service = domains.first
+        else { throw ProviderFailure.notFound }
+        let list = try await call(AutofillListCall(domains: domains), as: FillListAnswer.self)
+        guard list.vaultId == record.vault,
+              let entry = list.matches.first(where: { $0.id == record.id }),
+              kind == .oneTimeCode ? entry.hasTotp : visibleText(entry.username, max: 128) == user
+        else {
+            throw ProviderFailure.notFound
+        }
+        try await fill(LoginChoice(
+            id: record.id, title: entry.title, username: entry.username, website: entry.website ?? "",
+            selection: FillSelection(vault: record.vault, service: service)), kind: kind)
     }
 
     /// A passkey that the owner picked in the system sheet (an identity).
@@ -317,12 +341,12 @@ final class ProviderModel: ObservableObject {
         let name = login.title.isEmpty ? login.username : login.title
         if kind == .oneTimeCode {
             let answer = try await call(
-                ItemCall(op: "autofill_code", id: login.id), as: OneTimeCodeAnswer.self,
+                ItemCall(op: "autofill_code", id: login.id, selection: login.selection), as: OneTimeCodeAnswer.self,
                 confirm: "Fill the one-time code of \(name).")
             complete(.oneTimeCode(ASOneTimeCodeCredential(code: try checkCode(answer))))
         } else {
             let answer = try await call(
-                ItemCall(op: "autofill_credential", id: login.id), as: LoginSecretAnswer.self,
+                ItemCall(op: "autofill_credential", id: login.id, selection: login.selection), as: LoginSecretAnswer.self,
                 confirm: "Fill the password of \(name).")
             complete(.password(ASPasswordCredential(user: answer.username, password: answer.password)))
         }
@@ -379,10 +403,11 @@ final class ProviderModel: ObservableObject {
 
     private func choices(kind: ChoiceKind, site: String, passkeys: [PasskeyChoice], list: FillListAnswer) -> Choices {
         func usable(_ entry: FillEntry) -> LoginChoice? {
-            guard kind != .oneTimeCode || entry.hasTotp else { return nil }
+            guard let vault = list.vaultId, kind != .oneTimeCode || entry.hasTotp else { return nil }
             return LoginChoice(
                 id: entry.id, title: visibleText(entry.title, max: 80), username: visibleText(entry.username, max: 80),
-                website: visibleText(entry.website ?? "", max: 80))
+                website: visibleText(entry.website ?? "", max: 80),
+                selection: FillSelection(vault: vault, service: nil))
         }
         return Choices(
             kind: kind, site: site, passkeys: passkeys, matches: list.matches.compactMap(usable), others: list.others.compactMap(usable))

@@ -1,0 +1,4 @@
+module ApassyMacCoreFFI {
+    header "apassy_mac_core.h"
+    export *
+}

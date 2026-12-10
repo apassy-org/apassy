@@ -150,11 +150,11 @@ fn feed_history_preserves_owner_denial_policy_refusal_and_timeout() {
 /// An agent of this Mac with one use, allowed by the owner, in project `local-proj`.
 fn local_use(app: &mut DesktopApp, item_id: u64) {
     let (agent, _) = app
-        .owner_ui
+        .host
         .session
         .register_agent("Local Agent")
         .expect("agent");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault
@@ -241,7 +241,7 @@ fn line(by_you: u64, automatic: u64) -> String {
 fn the_week_line_adds_the_feeds_in_the_device_scope() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = vault_app(&dir, example_feed());
-    let local = app.owner_ui.session.week_counts().expect("counts");
+    let local = app.host.session.week_counts().expect("counts");
 
     let (text, _) = frames(&mut app, WIDE, 3);
     let all = line(local.by_you + 3, local.automatic + 128);
@@ -278,7 +278,7 @@ fn the_week_shows_each_environment_and_the_most_active_agents() {
         received_at: now(),
         problem: None,
     });
-    let local = app.owner_ui.session.week_counts().expect("counts");
+    let local = app.host.session.week_counts().expect("counts");
     let local_row = format!("{} by you · {} automatic", local.by_you, local.automatic);
     let (text, past) = frames(&mut app, WIDE, 3);
     for expected in [
@@ -464,12 +464,8 @@ fn a_new_vault_has_no_decisions_yet() {
     app.place = Place::Decisions;
     assert!(app.remote_macs.is_empty());
     let local = line(
-        app.owner_ui.session.week_counts().expect("counts").by_you,
-        app.owner_ui
-            .session
-            .week_counts()
-            .expect("counts")
-            .automatic,
+        app.host.session.week_counts().expect("counts").by_you,
+        app.host.session.week_counts().expect("counts").automatic,
     );
     for size in [DEFAULT, SMALLEST] {
         let (text, past) = frames(&mut app, size, 3);

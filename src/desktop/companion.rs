@@ -23,50 +23,14 @@ use eframe::egui;
 use qrcode::{Color, EcLevel, QrCode};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::DesktopApp;
 use super::owner_check::{OwnerRequest, Task, TaskPoll};
-use super::{BrokerState, DesktopApp};
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::companion::pairing::{CodeError, PairingView};
-use crate::companion::{
-    CompanionHandle, CompanionOptions, OpenPairingError, PairingController, PairingInvite, hosts,
-};
+use crate::companion::{OpenPairingError, PairingController, PairingInvite};
 
 /// A QR code has a quiet zone of 4 modules on each side.
 pub(crate) const QUIET_ZONE: usize = 4;
-
-/// The listener, as the app sees it.
-#[derive(Default)]
-pub(crate) enum Listener {
-    /// Not running: the setting is off, or the vault is locked.
-    #[default]
-    Off,
-    Running {
-        handle: CompanionHandle,
-        /// The vault session that the listener serves.
-        epoch: [u8; 32],
-        // Unused since Settings has no Wi-Fi pairing (ADR 0028 stage 3, plan S2–S3 unit W1); W2 removes it.
-        #[allow(dead_code)]
-        mac_name: String,
-    },
-    /// The listener did not start. The app tries again only after the owner asks, or
-    /// after the vault session changes.
-    Failed {
-        message: String,
-        epoch: [u8; 32],
-        port: u16,
-    },
-}
-
-impl Listener {
-    /// The vault session and the port that this state was made for.
-    fn made_for(&self) -> Option<([u8; 32], u16)> {
-        match self {
-            Self::Off => None,
-            Self::Running { handle, epoch, .. } => Some((*epoch, handle.port())),
-            Self::Failed { epoch, port, .. } => Some((*epoch, *port)),
-        }
-    }
-}
 
 /// The modules of a QR code, dark or light, without the quiet zone. They carry the
 /// pairing secret or the link code of "Add a Device…", so they are erased on drop.
@@ -113,7 +77,6 @@ pub(crate) struct Notice {
 /// The state of Settings > iPhone companion.
 #[derive(Default)]
 pub struct CompanionFlows {
-    pub(crate) listener: Listener,
     /// The QR code of the open pairing window. The end of the window is in the view of the
     /// controller.
     pub(crate) invite: Option<QrModules>,
@@ -121,21 +84,9 @@ pub struct CompanionFlows {
     /// The code that the owner types. The app erases it after each try.
     pub(crate) code: String,
     pub(crate) notice: Option<Notice>,
-    /// Options that only the tests set: a host for the link and peers on this Mac.
-    #[cfg(test)]
-    pub(crate) test_options: TestOptions,
     /// True while a pairing window was open at the last poll. A window that ends without
     /// an action of the owner gets a line of text.
     window_seen: bool,
-}
-
-/// Options that only the tests of the app set. The app itself never serves a peer on this
-/// Mac, and it looks up the hosts of the link.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct TestOptions {
-    pub(crate) link_hosts: Option<Vec<String>>,
-    pub(crate) allow_local_peers: bool,
 }
 
 /// The time now, Unix seconds.
@@ -154,16 +105,6 @@ impl CompanionFlows {
         self.opening.is_some()
     }
 
-    /// The name of the Mac, while the listener runs.
-    // Unused since Settings has no Wi-Fi pairing (ADR 0028 stage 3, plan S2–S3 unit W1); W2 removes it.
-    #[allow(dead_code)]
-    pub(crate) fn mac_name(&self) -> Option<&str> {
-        match &self.listener {
-            Listener::Running { mac_name, .. } => Some(mac_name),
-            _ => None,
-        }
-    }
-
     fn say(&mut self, text: impl Into<String>, error: bool) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -172,95 +113,30 @@ impl CompanionFlows {
     }
 }
 
-/// Text for the owner when the listener did not start.
-fn start_failure(error: &std::io::Error, port: u16) -> String {
-    let cause = match error.kind() {
-        std::io::ErrorKind::AddrInUse => {
-            format!("another program already uses port {port}")
-        }
-        std::io::ErrorKind::PermissionDenied => "the vault does not allow it now".to_owned(),
-        _ => error.to_string(),
-    };
-    format!("The iPhone listener did not start: {cause}. Nothing listens on the network.")
-}
+pub(crate) use crate::host::companion::Listener;
 
 impl DesktopApp {
-    /// The pairing calls of the running listener.
     pub(crate) fn companion_controller(&self) -> Option<PairingController> {
-        match &self.companion.listener {
-            Listener::Running { handle, .. } => Some(handle.pairing().clone()),
-            _ => None,
-        }
+        self.host.companion_controller()
     }
 
-    /// Start, restart, or stop the listener so that it matches the vault: it runs only
-    /// with the setting on, in an unlocked vault, for the epoch and the port that the
-    /// vault has now. A listener that failed stays failed until the epoch or the port
-    /// changes, or the owner asks again.
     pub(crate) fn sync_companion(&mut self) {
-        let wanted = match self.owner_ui.session.companion_status() {
-            Ok((setting, epoch)) if setting.enabled => Some((epoch, setting.port)),
-            _ => None,
-        };
-        if let Some(made_for) = self.companion.listener.made_for()
-            && wanted != Some(made_for)
-        {
+        let wanted = self.host.companion_wanted();
+        if self.host.companion_needs_stop(wanted) {
             self.stop_companion();
         }
-        let Some((epoch, port)) = wanted else {
-            return;
-        };
-        if matches!(self.companion.listener, Listener::Off) {
-            self.start_companion(epoch, port);
-        }
-    }
-
-    fn start_companion(&mut self, epoch: [u8; 32], port: u16) {
-        let BrokerState::Running(broker) = &self.broker else {
-            self.companion.listener = Listener::Failed {
-                message: "The agent broker is not running, so the iPhone listener does not start. Nothing listens on the network.".to_owned(),
-                epoch,
-                port,
-            };
-            return;
-        };
-        let mac_name = hosts::computer_name().unwrap_or_else(|| "Mac".to_owned());
-        let options = CompanionOptions::new(
-            self.owner_ui.session.shared_vault(),
-            std::sync::Arc::clone(broker.approvals()),
-            self.owner_gate(),
-            mac_name.clone(),
-            env!("CARGO_PKG_VERSION"),
-            broker.approval_timeout(),
-        );
-        #[cfg(test)]
-        let options = {
-            let mut options = options;
-            options.link_hosts = self.companion.test_options.link_hosts.clone();
-            options.allow_local_peers = self.companion.test_options.allow_local_peers;
-            options
-        };
-        self.companion.listener = match crate::companion::start(options) {
-            Ok(handle) => Listener::Running {
-                handle,
-                epoch,
-                mac_name,
-            },
-            Err(error) => Listener::Failed {
-                message: start_failure(&error, port),
-                epoch,
-                port,
-            },
-        };
+        self.host.start_companion_if_off(wanted);
     }
 
     /// Stop the listener now: close the pairing window, end every connection, and drop
     /// the TLS key. The typed code and the QR code go too. An owner check for a pairing
     /// closes, because nothing waits for it any more.
     pub(crate) fn stop_companion(&mut self) {
-        if let Listener::Running { mut handle, .. } = std::mem::take(&mut self.companion.listener) {
-            handle.stop();
-        }
+        self.host.stop_companion();
+        self.clear_pairing();
+    }
+
+    pub(crate) fn clear_pairing(&mut self) {
         let flows = &mut self.companion;
         flows.invite = None;
         flows.opening = None;
@@ -272,7 +148,7 @@ impl DesktopApp {
 
     /// The owner turns the listener on or off in Settings.
     pub(crate) fn set_companion_on(&mut self, on: bool) {
-        if let Err(error) = self.owner_ui.session.set_companion_enabled(on) {
+        if let Err(error) = self.host.session.set_companion_enabled(on) {
             self.set_err(error.message);
             return;
         }
@@ -282,7 +158,7 @@ impl DesktopApp {
             return;
         }
         self.sync_companion();
-        match &self.companion.listener {
+        match &self.host.companion {
             Listener::Running { handle, .. } => {
                 let message = format!(
                     concat!(
@@ -417,7 +293,7 @@ impl DesktopApp {
 
     /// Remove one paired iPhone. It needs no owner check: it only takes authority away.
     pub(crate) fn remove_companion_device(&mut self, device_id: &str, name: &str) {
-        match self.owner_ui.session.remove_companion_device(device_id) {
+        match self.host.session.remove_companion_device(device_id) {
             Ok(true) => self.set_ok(format!(
                 concat!(
                     "The iPhone \"{name}\" is removed. It cannot reach this ",
@@ -435,7 +311,7 @@ impl DesktopApp {
     /// so no phone is served in between. It starts again with the new certificate.
     pub(crate) fn reset_companion(&mut self) {
         self.stop_companion();
-        match self.owner_ui.session.reset_companion_pairing() {
+        match self.host.session.reset_companion_pairing() {
             Ok(()) => {
                 self.set_ok(concat!(
                     "Pairing is reset. Every iPhone is removed, and this ",

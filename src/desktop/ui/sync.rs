@@ -30,9 +30,8 @@ pub(super) mod relay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::PoisonError;
+use std::time::Instant;
 
 use eframe::egui::{self, Label};
 use zeroize::{Zeroize, Zeroizing};
@@ -47,14 +46,15 @@ use super::{
 };
 use crate::desktop::owner_store::Ephemeral;
 pub(crate) use crate::desktop::sync_worker::UiStatus;
-use crate::desktop::sync_worker::{BEFORE_LOCK_LIMIT, DOWNLOAD_EVERY, SyncEvent, SyncWorker};
+use crate::desktop::sync_worker::{DOWNLOAD_EVERY, SyncEvent};
 use crate::desktop::{DesktopApp, Place};
+use crate::host::devices::sync_words::ago;
 use crate::sync::{
     FileStatus, FolderEntry, FolderSync, SYNC_FILE_EXTENSION, SyncConfig, SyncError, SyncFolder,
-    SyncOutcome, TransportKind, VaultSync, list_folder_vaults, read_state,
+    SyncOutcome, VaultSync, list_folder_vaults,
 };
-use crate::vault::{ConflictCopy, Vault, VaultErrorKind, format_utc};
-use crate::vaults::{self, Registry, RelayLink, SyncLink, VaultEntry};
+use crate::vault::{ConflictCopy, VaultErrorKind};
+use crate::vaults::{self, SyncLink, VaultEntry};
 pub(crate) use relay::{Job, OpenSource, RelayUi};
 
 /// The passphrase field of the sync sheets.
@@ -76,11 +76,6 @@ pub(crate) struct SyncUiState {
     /// A failed folder discovery must not look like an empty successful scan.
     folder_error: Option<SyncError>,
     detected_folders: bool,
-    /// The step before a lock, and what it did.
-    hook: Arc<Mutex<HookShared>>,
-    hook_installed: bool,
-    /// The schedule of the sync of the open vault, on its own thread.
-    pub(crate) worker: SyncWorker,
     /// The status of each synced vault of the list, by list ID: a copy of the statuses
     /// of the worker for drawing. Change them through the worker.
     pub(crate) statuses: BTreeMap<String, UiStatus>,
@@ -113,74 +108,25 @@ pub(crate) struct SyncUiState {
     pub(crate) relay: RelayUi,
 }
 
-/// What the step before a lock shares with the window.
-#[derive(Default)]
-struct HookShared {
-    /// The sync of the open vault. `None` when sync is off.
-    sync: Option<VaultSync>,
-    /// A failed sync, for a note.
-    failure: Option<String>,
-    /// What the sync did.
-    outcome: Option<SyncOutcome>,
-}
-
-/// The words of a status ([`UiStatus`] lives with the worker).
 impl UiStatus {
-    /// The short tag and its tone.
     pub(crate) fn tag(&self) -> (&'static str, Tone) {
-        match self {
-            Self::UpToDate(_) => ("Saved to sync folder", Tone::Good),
-            Self::Syncing => ("Sync pending", Tone::Accent),
-            Self::Waiting => ("Waiting for file", Tone::Neutral),
-            Self::NeedsPassphrase => ("Needs the new passphrase", Tone::Warning),
-            Self::FolderUnavailable => ("Folder not available", Tone::Warning),
-            Self::Damaged => ("Damaged copy", Tone::Warning),
-            Self::Problem(_) => ("Problem", Tone::Warning),
-            Self::Connect(state) => relay::connect_tag(*state),
-        }
+        let (tag, tone) = self.folder_tag();
+        (tag, tone.into())
     }
 
-    /// The status in a sentence.
     pub(crate) fn words(&self, icloud: bool) -> String {
-        match self {
-            Self::UpToDate(Some(at)) => format!(
-                concat!(
-                    "This ",
-                    crate::computer!(),
-                    " matches the local file in the sync folder. Last folder sync {}. Receipt on another ",
-                    crate::computer!(),
-                    " is not confirmed."
-                ),
-                ago(*at)
-            ),
-            Self::UpToDate(None) => concat!(
-                "This ",
-                crate::computer!(),
-                " matches the local file in the sync folder. Receipt on another ",
-                crate::computer!(),
-                " is not confirmed."
-            )
-            .to_owned(),
-            Self::Syncing => concat!(
-                "Saved on this ",
-                crate::computer!(),
-                ". A change waits for the sync folder."
-            )
-            .to_owned(),
-            Self::Waiting if icloud => "Waiting for iCloud to download the synced file.".to_owned(),
-            Self::Waiting => "Waiting for the synced file to download.".to_owned(),
-            Self::NeedsPassphrase => concat!(
-                "The passphrase changed on another ",
-                crate::computer!(),
-                ". Type the new passphrase."
-            )
-            .to_owned(),
-            Self::FolderUnavailable => {
-                "The synced folder is not available. Apassy syncs when it is back.".to_owned()
-            }
-            Self::Damaged => "The synced copy is damaged. Apassy did not use it.".to_owned(),
-            Self::Problem(text) => format!("Sync: {text}."),
-            Self::Connect(state) => relay::connect_words(*state),
+        self.folder_words(icloud)
+    }
+}
+
+impl From<crate::host::devices::sync_words::SyncTone> for Tone {
+    fn from(tone: crate::host::devices::sync_words::SyncTone) -> Self {
+        use crate::host::devices::sync_words::SyncTone;
+        match tone {
+            SyncTone::Good => Self::Good,
+            SyncTone::Accent => Self::Accent,
+            SyncTone::Neutral => Self::Neutral,
+            SyncTone::Warning => Self::Warning,
         }
     }
 }
@@ -264,22 +210,6 @@ impl SyncSheet {
     }
 }
 
-/// "just now", "5 minutes ago", "2 hours ago", or "on 2026-09-28".
-fn ago(unix: u64) -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let secs = now.saturating_sub(unix);
-    match secs {
-        0..=59 => "just now".to_owned(),
-        60..=119 => "1 minute ago".to_owned(),
-        120..=3599 => format!("{} minutes ago", secs / 60),
-        3600..=7199 => "1 hour ago".to_owned(),
-        7200..=86_399 => format!("{} hours ago", secs / 3600),
-        _ => format!("on {}", &format_utc(unix)[..10]),
-    }
-}
-
 /// The note after a merge that kept both versions of some credentials.
 fn conflict_notice(vault: &str, id: &str, conflicts: &[ConflictCopy]) -> Notice {
     let names: Vec<String> = conflicts
@@ -308,8 +238,9 @@ fn conflict_notice(vault: &str, id: &str, conflicts: &[ConflictCopy]) -> Notice 
 /// its sync in a few words. A tone other than neutral means that the owner has something
 /// to do, and the line names it.
 pub(crate) fn sidebar_status(app: &DesktopApp) -> (String, Tone) {
-    let Some(entry) = app.vault_list.current.as_ref().and_then(|id| {
-        app.vault_list
+    let Some(entry) = app.host.vault_list.current.as_ref().and_then(|id| {
+        app.host
+            .vault_list
             .registry
             .entries()
             .iter()
@@ -421,10 +352,11 @@ pub(super) struct OtherMacs {
 #[allow(dead_code)]
 pub(super) fn other_macs(app: &DesktopApp) -> OtherMacs {
     let entry = app
+        .host
         .vault_list
         .current
         .as_deref()
-        .and_then(|id| app.vault_list.registry.get(id));
+        .and_then(|id| app.host.vault_list.registry.get(id));
     let Some(entry) = entry else {
         return OtherMacs {
             words: "No vault is open".to_owned(),
@@ -466,98 +398,14 @@ fn state_path(data_dir: &Path, state: &str) -> PathBuf {
     data_dir.join(STATE_DIR).join(format!("{state}.json"))
 }
 
-/// Link each synced vault of a rebuilt list to its sync state again: the state names the
-/// vault file of an entry, and its synced folder and file. Each sync then checks the
-/// vault ID of the state, so a different vault file at that path never syncs. Returns a
-/// line for the note of the list.
-pub(crate) fn relink_states(data_dir: &Path, registry: &mut Registry) -> Option<String> {
-    let read = std::fs::read_dir(data_dir.join(STATE_DIR)).ok()?;
-    let linked: BTreeSet<String> = registry
-        .entries()
-        .iter()
-        .filter_map(|entry| entry.sync_state().map(str::to_owned))
-        .collect();
-    let mut files: Vec<PathBuf> = read
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    files.sort();
-    let (mut relinked, mut lost) = (Vec::new(), 0usize);
-    for path in files {
-        let Some(state_name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        if SyncLink::new(state_name, Path::new("/"), "x")
-            .state_name()
-            .is_none()
-            || linked.contains(state_name)
-        {
-            continue;
-        }
-        let Ok(Some(state)) = read_state(&path) else {
-            lost += 1;
-            continue;
-        };
-        let target = state.vault_path.as_deref().and_then(|vault_path| {
-            registry
-                .find_path(vault_path)
-                .filter(|entry| entry.sync.is_none())
-                .map(|entry| (entry.id.clone(), entry.name.clone()))
-        });
-        // A relay state names the relay, the team, and the device instead of a folder.
-        let relay = (state.transport == TransportKind::Relay)
-            .then(|| {
-                Some(RelayLink::new(
-                    state.relay_url.as_deref()?,
-                    state.team_id.as_deref()?,
-                    state.device_id?,
-                ))
-            })
-            .flatten();
-        let link = match (relay, state.folder) {
-            (Some(relay), _) => Some(SyncLink::relay(state_name, relay)),
-            (None, Some(folder)) if state.transport == TransportKind::Folder => {
-                Some(SyncLink::new(state_name, &folder, &state.file_name))
-            }
-            _ => None,
-        };
-        match (target, link) {
-            (Some((id, name)), Some(link)) => {
-                if let Some(entry) = registry.entry_mut(&id) {
-                    entry.sync = Some(link);
-                }
-                relinked.push(name);
-            }
-            _ => lost += 1,
-        }
-    }
-    if relinked.is_empty() && lost == 0 {
-        return None;
-    }
-    let mut line = String::new();
-    if !relinked.is_empty() {
-        let names: Vec<String> = relinked.iter().map(|name| format!("“{name}”")).collect();
-        line.push_str(&format!("Sync is on again for {}.", names.join(", ")));
-    }
-    if lost > 0 {
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(
-            "Apassy could not link the sync of a vault in another folder. Open that vault, then choose its synced folder again in Settings > Vault > Sync; Apassy then merges with the same file.",
-        );
-    }
-    Some(line)
-}
-
 impl DesktopApp {
     /// Read the synced folders of this Mac for the window.
     pub(crate) fn sync_detect_folders(&mut self) {
         self.sync.offered = true;
         self.sync.detected_folders = true;
-        self.sync.icloud = crate::sync::icloud_folder();
-        match crate::sync::try_detect_folders() {
+        let (icloud, folders) = crate::host::sync::controls::detect_folders();
+        self.sync.icloud = icloud;
+        match folders {
             Ok(folders) => {
                 self.sync.folders = folders;
                 self.sync.folder_error = None;
@@ -566,38 +414,9 @@ impl DesktopApp {
         }
     }
 
-    fn sync_config(&self, entry: &VaultEntry) -> Option<SyncConfig> {
-        let link = entry.sync.as_ref()?;
-        let state = link.state_name()?;
-        link.file_path()?;
-        Some(SyncConfig::in_data_dir(
-            &self.vault_list.data_dir,
-            &entry.path,
-            &link.folder,
-            state,
-        ))
-    }
-
-    /// The sync of the listed vault `id`, through a folder or through the relay, when
-    /// sync is on for it.
-    pub(crate) fn vault_sync_of(&self, id: &str) -> Option<VaultSync> {
-        let entry = self.vault_list.registry.get(id)?;
-        if entry.sync_relay().is_some() {
-            return self.relay_of(id).map(VaultSync::Relay);
-        }
-        self.sync_config(entry)
-            .map(|config| VaultSync::Folder(FolderSync::new(config)))
-    }
-
-    /// The list ID and the sync of the open vault, when sync is on for it.
-    fn sync_current(&self) -> Option<(String, VaultSync)> {
-        let id = self.current_vault()?.id.clone();
-        let sync = self.vault_sync_of(&id)?;
-        Some((id, sync))
-    }
-
     fn is_icloud(&self, id: &str) -> bool {
         let folder = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -606,126 +425,37 @@ impl DesktopApp {
         folder.is_some() && folder == self.sync.icloud
     }
 
-    /// The synced vaults of the list, for the worker. No file I/O.
-    fn sync_synced_list(&self) -> Vec<(String, VaultSync)> {
-        self.vault_list
-            .registry
-            .entries()
-            .iter()
-            .filter(|entry| entry.sync_state().is_some())
-            .filter_map(|entry| {
-                self.vault_sync_of(&entry.id)
-                    .map(|sync| (entry.id.clone(), sync))
-            })
-            .collect()
+    pub(crate) fn vault_sync_of(&self, id: &str) -> Option<VaultSync> {
+        self.host.vault_sync_of(id)
     }
 
-    /// Hand the synced vaults of the list to the worker, and the names of the vaults
-    /// for a notification. It keeps them when they did not change.
+    fn sync_current(&self) -> Option<(String, VaultSync)> {
+        self.host.sync_current()
+    }
+
     fn sync_send_list(&self) {
-        self.sync.worker.set_synced_all(self.sync_synced_list());
-        self.sync.worker.set_names(
-            self.vault_list
-                .registry
-                .entries()
-                .iter()
-                .map(|entry| (entry.id.clone(), entry.name.clone()))
-                .collect(),
-        );
+        self.host.sync_send_list();
     }
 
-    /// Start the sync worker, when the app offers sync. The window calls this once. The
-    /// worker writes the sync log, and posts the notification of a vault that does not
-    /// sync through the notification center, when there is one.
+    #[cfg(test)]
     pub(crate) fn start_sync_worker(&mut self, ctx: &egui::Context) {
         if self.sync.offered {
-            // No relay call runs yet: the work files of a crash can go.
-            crate::sync::clear_relay_work(&self.vault_list.data_dir);
-            self.sync
-                .worker
-                .set_log(Some(crate::desktop::sync_health::sync_log_path(
-                    &self.vault_list.data_dir,
-                )));
-            if let Some(center) = &self.owner.notifications {
-                self.sync.worker.set_stuck_notifier(center.sync_notifier());
-            }
-            self.sync_send_list();
-            self.sync.worker.start(ctx);
+            self.host.set_waker(crate::desktop::repaint_waker(ctx));
+            self.host.start_sync_worker();
         }
     }
 
-    /// Stop the sync worker. A sync that runs now finishes first.
     pub(crate) fn stop_sync_worker(&mut self) {
-        self.sync.worker.stop();
+        self.host.stop_sync_worker();
     }
 
-    /// Set the status of the vault `id`, in the worker and in the copy for drawing.
     fn sync_set_status(&mut self, id: &str, status: UiStatus) {
-        self.sync.worker.set_status(id, status);
-        self.sync.statuses = self.sync.worker.statuses();
+        self.host.sync.worker.set_status(id, status);
+        self.sync.statuses = self.host.sync.worker.statuses();
     }
 
-    /// The step before a lock and the worker sync the open vault from now on. Call it
-    /// when the open vault or its setting changes. The engine refuses a vault at another
-    /// path or with another vault ID, so a sync never reaches the file of another vault.
     pub(crate) fn sync_track_open_vault(&mut self) {
-        if !self.sync.hook_installed {
-            // The step runs with the vault mutex held, so it does not take the sync op
-            // lock (see the lock order in `crate::desktop::sync_worker`).
-            let shared = Arc::clone(&self.sync.hook);
-            let backoff = self.sync.worker.relay_backoff_flag();
-            self.owner_ui
-                .session
-                .set_before_lock(Some(Box::new(move |vault: &mut Vault| {
-                    let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    let Some(sync) = shared.sync.clone() else {
-                        return;
-                    };
-                    let result = match &sync {
-                        // The relay is pushed only when a change waits and the relay did
-                        // not fail a moment ago, so a lock does not wait for a relay that
-                        // is away. A relay sync that runs (the worker) is not waited for:
-                        // the change goes up after the next unlock. A removed Mac does
-                        // not ask the relay at all.
-                        VaultSync::Relay(relay) => {
-                            if backoff.load(Ordering::SeqCst)
-                                || relay.is_removed()
-                                || relay.store_deleted().is_some()
-                                || !relay.local_changed(vault).unwrap_or(false)
-                            {
-                                return;
-                            }
-                            match relay.sync_within(vault, BEFORE_LOCK_LIMIT) {
-                                Err(SyncError::Running) => return,
-                                other => other,
-                            }
-                        }
-                        VaultSync::Folder(_) => sync.sync(vault),
-                    };
-                    match result {
-                        Ok(outcome) => {
-                            shared.failure = None;
-                            shared.outcome = Some(outcome);
-                        }
-                        Err(err) => shared.failure = Some(lock_failure(err)),
-                    }
-                })));
-            self.sync.hook_installed = true;
-        }
-        let current = self.sync_current();
-        if let Some((_, VaultSync::Relay(relay))) = &current {
-            // The end of a pause of "Turn off".
-            relay.resume();
-        }
-        self.sync
-            .hook
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sync = current.as_ref().map(|(_, sync)| sync.clone());
-        self.sync_send_list();
-        self.sync
-            .worker
-            .track_sync(current, self.owner_ui.session.shared_vault());
+        self.host.sync_track_open_vault();
     }
 
     /// No sync of the open vault before a lock, in the background, or by an owner call
@@ -735,28 +465,32 @@ impl DesktopApp {
         if let Some((_, VaultSync::Relay(relay))) = self.sync_current() {
             relay.pause();
         }
-        self.sync
+        self.host
+            .sync
             .hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .sync = None;
-        self.sync
+        self.host
+            .sync
             .worker
-            .track_sync(None, self.owner_ui.session.shared_vault());
+            .track_sync(None, self.host.session.shared_vault());
     }
 
     /// The open vault is gone: no sync before a lock or in the background, no typed
     /// passphrase, and no note about it.
     pub(crate) fn sync_forget_open_vault(&mut self, ctx: Option<&egui::Context>) {
-        self.sync
+        self.host
+            .sync
             .hook
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .sync = None;
-        self.sync
+        self.host
+            .sync
             .worker
-            .track(None, self.owner_ui.session.shared_vault());
-        let _ = self.sync.worker.take_events();
+            .track(None, self.host.session.shared_vault());
+        let _ = self.host.sync.worker.take_events();
         self.sync_forget_secrets(ctx);
         self.sync.notice = None;
         self.sync.relay.forget_open_vault();
@@ -781,8 +515,8 @@ impl DesktopApp {
     /// vault also counts a change of a credential that waits to sync.
     pub(crate) fn sync_refresh(&mut self) {
         self.sync_send_list();
-        self.sync.worker.refresh();
-        self.sync.statuses = self.sync.worker.statuses();
+        self.host.sync.worker.refresh();
+        self.sync.statuses = self.host.sync.worker.statuses();
     }
 
     /// Each frame: take what the step before a lock and the worker did, and copy the
@@ -795,19 +529,19 @@ impl DesktopApp {
         self.relay_poll(Some(ctx));
         self.sync_take_hook_results();
         self.sync_send_list();
-        for event in self.sync.worker.take_events() {
+        for event in self.host.sync.worker.take_events() {
             if let SyncEvent::Synced { id, .. } = &event {
                 self.relay_note_connect(&id.clone());
             }
             self.sync_apply_event(event);
         }
-        self.sync.statuses = self.sync.worker.statuses();
+        self.sync.statuses = self.host.sync.worker.statuses();
     }
 
     /// Show what a sync of the worker means for the owner. An event about a vault that
     /// is not open any more shows nothing.
     fn sync_apply_event(&mut self, event: SyncEvent) {
-        let current = self.vault_list.current.clone();
+        let current = self.host.vault_list.current.clone();
         let (SyncEvent::Synced { id, .. }
         | SyncEvent::Failure { id, .. }
         | SyncEvent::NeedsPassphrase(id)
@@ -833,6 +567,7 @@ impl DesktopApp {
     fn sync_take_hook_results(&mut self) {
         let (failure, outcome) = {
             let mut shared = self
+                .host
                 .sync
                 .hook
                 .lock()
@@ -842,8 +577,8 @@ impl DesktopApp {
         if let Some(outcome) = outcome {
             self.sync.shown_failure = None;
             // The worker looks at the synced files again.
-            self.sync.worker.reset();
-            if let Some(id) = self.vault_list.current.clone() {
+            self.host.sync.worker.reset();
+            if let Some(id) = self.host.vault_list.current.clone() {
                 self.sync_note_merge(&id, &outcome);
             }
         }
@@ -867,6 +602,7 @@ impl DesktopApp {
             return;
         };
         let vault = self
+            .host
             .vault_list
             .registry
             .get(id)
@@ -921,13 +657,13 @@ impl DesktopApp {
     /// The window calls it for an unlock and "Sync Now"; the worker has its own.
     pub(crate) fn sync_quietly(&mut self) -> Option<Result<SyncOutcome, SyncError>> {
         let (id, sync) = self.sync_current()?;
-        if self.owner_ui.session.is_locked() {
+        if self.host.session.is_locked() {
             return None;
         }
-        let op = self.sync.worker.op_lock();
+        let op = self.host.sync.worker.op_lock();
         let result = {
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
-            self.owner_ui.session.with_vault(|vault| sync.sync(vault))
+            self.host.session.with_vault(|vault| sync.sync(vault))
         }?;
         self.sync_take_result(&id, &sync, &result);
         Some(result)
@@ -946,10 +682,10 @@ impl DesktopApp {
             return;
         }
         // The sync log and the streak of the vault, as for a sync of the worker.
-        self.sync.worker.record(id, sync, result);
+        self.host.sync.worker.record(id, sync, result);
         let id = id.to_owned();
         // No change waits now; the worker starts its schedule again.
-        self.sync.worker.reset();
+        self.host.sync.worker.reset();
         match result {
             Ok(outcome) => {
                 self.sync.shown_failure = None;
@@ -982,7 +718,7 @@ impl DesktopApp {
     }
 
     fn sync_ask_passphrase(&mut self, id: &str) {
-        if self.ui.sheet.is_none() && !self.owner_ui.session.is_locked() {
+        if self.ui.sheet.is_none() && !self.host.session.is_locked() {
             self.ui.sheet = Some(Sheet::Vault(VaultSheet::Sync(SyncSheet::NewPassphrase {
                 id: id.to_owned(),
             })));
@@ -998,6 +734,7 @@ impl DesktopApp {
         // The worker pulls a relay vault at its first step: the unlock does not wait for
         // the network.
         if self
+            .host
             .vault_list
             .current
             .as_deref()
@@ -1093,12 +830,13 @@ impl DesktopApp {
     /// Turn on sync for the open, unlocked vault `id` in `folder`.
     pub(crate) fn sync_enable(&mut self, id: &str, folder: &Path) -> Result<String, String> {
         let entry = self
+            .host
             .vault_list
             .registry
             .get(id)
             .cloned()
             .ok_or_else(|| "This vault is not in the list any more.".to_owned())?;
-        if self.vault_list.current.as_deref() != Some(id) || self.owner_ui.session.is_locked() {
+        if self.host.vault_list.current.as_deref() != Some(id) || self.host.session.is_locked() {
             return Err("Unlock the vault first.".to_owned());
         }
         if !folder.is_absolute() {
@@ -1115,23 +853,23 @@ impl DesktopApp {
             self.sync_disable(id);
         }
         let sync = FolderSync::new(SyncConfig::in_data_dir(
-            &self.vault_list.data_dir,
+            &self.host.vault_list.data_dir,
             &entry.path,
             folder,
             &entry.id,
         ));
-        let op = self.sync.worker.op_lock();
+        let op = self.host.sync.worker.op_lock();
         let report = {
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
             // A state of an earlier try with the same name goes first.
             let _ = sync.disable();
-            self.owner_ui
+            self.host
                 .session
                 .with_vault(|vault| sync.enable(vault, &entry.name))
         }
         .unwrap_or(Err(SyncError::Vault(VaultErrorKind::NotFound)))
         .map_err(|err| enable_error(err, &entry.name))?;
-        if let Some(listed) = self.vault_list.registry.entry_mut(id) {
+        if let Some(listed) = self.host.vault_list.registry.entry_mut(id) {
             listed.sync = Some(SyncLink::new(&entry.id, folder, &report.file_name));
         }
         self.save_vault_list();
@@ -1165,22 +903,22 @@ impl DesktopApp {
     /// relay). For the relay, the device key leaves the vault when it is open and
     /// unlocked; the copy on the relay stays.
     pub(crate) fn sync_disable(&mut self, id: &str) -> Option<(PathBuf, String)> {
-        let link = self.vault_list.registry.get(id)?.sync.clone()?;
+        let link = self.host.vault_list.registry.get(id)?.sync.clone()?;
         if link.is_relay() {
             self.relay_disable(id);
         }
         if let Some(state) = link.state_name() {
-            let op = self.sync.worker.op_lock();
+            let op = self.host.sync.worker.op_lock();
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = std::fs::remove_file(state_path(&self.vault_list.data_dir, state));
+            let _ = std::fs::remove_file(state_path(&self.host.vault_list.data_dir, state));
         }
-        if let Some(entry) = self.vault_list.registry.entry_mut(id) {
+        if let Some(entry) = self.host.vault_list.registry.entry_mut(id) {
             entry.sync = None;
         }
         self.save_vault_list();
-        self.sync.worker.remove_status(id);
-        self.sync.statuses = self.sync.worker.statuses();
-        if self.vault_list.current.as_deref() == Some(id) {
+        self.host.sync.worker.remove_status(id);
+        self.sync.statuses = self.host.sync.worker.statuses();
+        if self.host.vault_list.current.as_deref() == Some(id) {
             self.sync_track_open_vault();
         } else {
             self.sync_send_list();
@@ -1217,10 +955,10 @@ impl DesktopApp {
         let (id, sync) = self
             .sync_current()
             .ok_or_else(|| "Sync is off for this vault.".to_owned())?;
-        let op = self.sync.worker.op_lock();
+        let op = self.host.sync.worker.op_lock();
         let result = {
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
-            self.owner_ui.session.with_vault(|vault| match &sync {
+            self.host.session.with_vault(|vault| match &sync {
                 VaultSync::Folder(sync) => sync.take_new_passphrase(vault, passphrase),
                 // The vault uses the new passphrase once the outer step succeeded; a
                 // failed sync after it tries again later.
@@ -1262,10 +1000,10 @@ impl DesktopApp {
         let VaultSync::Folder(sync) = sync else {
             return Err("The relay copy is not a file in a folder. Nothing changed.".to_owned());
         };
-        let op = self.sync.worker.op_lock();
+        let op = self.host.sync.worker.op_lock();
         let result = {
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
-            self.owner_ui
+            self.host
                 .session
                 .with_vault(|vault| sync.replace_synced_file(vault))
         }
@@ -1320,7 +1058,7 @@ impl DesktopApp {
             self.set_err("Type the passphrase of the vault.");
             return;
         }
-        let mut registry = self.vault_list.registry.clone();
+        let mut registry = self.host.vault_list.registry.clone();
         let id = match registry.add(&name, &path, vaults::now()) {
             Ok(id) => id,
             Err(err) => {
@@ -1332,12 +1070,12 @@ impl DesktopApp {
             entry.sync = Some(SyncLink::new(&id, folder, file_name));
         }
         let sync = FolderSync::new(SyncConfig::in_data_dir(
-            &self.vault_list.data_dir,
+            &self.host.vault_list.data_dir,
             &path,
             folder,
             &id,
         ));
-        let op = self.sync.worker.op_lock();
+        let op = self.host.sync.worker.op_lock();
         let adopted = {
             let _op = op.lock().unwrap_or_else(PoisonError::into_inner);
             sync.adopt(file_name, passphrase.expose())
@@ -1363,17 +1101,17 @@ impl DesktopApp {
                 return;
             }
         }
-        self.vault_list.registry = registry;
+        self.host.vault_list.registry = registry;
         self.save_vault_list();
         self.leave_unlocked_vault(ctx);
-        let opened = self.owner_ui.session.open_file(&path);
+        let opened = self.host.session.open_file(&path);
         if self.apply(opened, "The synced vault is open.").is_none() {
             return;
         }
         self.reset_vault_state(ctx);
         self.end_waiting_runs();
         self.list_open_vault(&name, ctx);
-        let unlocked = self.owner_ui.session.unlock(passphrase.expose());
+        let unlocked = self.host.session.unlock(passphrase.expose());
         drop(passphrase);
         self.sync.open_pick = None;
         self.sync.open_path.clear();
@@ -1405,6 +1143,7 @@ impl DesktopApp {
 
     fn sync_unlisted_report(&self) -> (Vec<(String, FolderEntry)>, Option<SyncError>) {
         let synced: BTreeSet<PathBuf> = self
+            .host
             .vault_list
             .registry
             .entries()
@@ -1448,51 +1187,19 @@ impl DesktopApp {
 
     /// Pretend that a change of a credential waits to sync since `since`.
     pub(crate) fn sync_force_settled_for_test(&mut self, since: Instant) {
-        self.sync.worker.force_changed_since(since);
+        self.host.sync.worker.force_changed_since(since);
     }
 
     /// Whether a change of a credential waits to sync.
     pub(crate) fn sync_change_waits_for_test(&self) -> bool {
-        self.sync.worker.change_waits()
+        self.host.sync.worker.change_waits()
     }
 
     /// One step of the sync worker at `now`, then a frame that takes what it did. No
     /// thread and no drawing.
     pub(crate) fn sync_tick_for_test(&mut self, now: Instant) {
-        self.sync.worker.tick(now);
+        self.host.sync.worker.tick(now);
         self.poll_sync(&egui::Context::default());
-    }
-}
-
-/// The note text of a sync that failed in the step before a lock.
-fn lock_failure(err: SyncError) -> String {
-    match err {
-        SyncError::NeedsPassphrase => concat!(
-            "Sync: the passphrase changed on another ",
-            crate::computer!(),
-            ". Unlock the vault, then type the new passphrase."
-        )
-        .to_owned(),
-        SyncError::FolderUnavailable => concat!(
-            "Sync: the synced folder is not available. The changes stay on this ",
-            crate::computer!(),
-            " and sync when it is back."
-        )
-        .to_owned(),
-        SyncError::NotDownloaded => concat!(
-            "Sync: iCloud has not downloaded the synced file yet. The changes stay on this ",
-            crate::computer!(),
-            "."
-        )
-        .to_owned(),
-        other => format!(
-            concat!(
-                "Sync: {other}. The changes stay on this ",
-                crate::computer!(),
-                "."
-            ),
-            other = other
-        ),
     }
 }
 
@@ -1537,7 +1244,7 @@ fn draw_notice(app: &mut DesktopApp, ui: &mut egui::Ui) {
     kit::notice(ui, tone, &notice.title, Some(&notice.text), |ui| {
         ui.horizontal(|ui| {
             if damaged
-                && app.vault_list.current.as_deref() == Some(notice.vault.as_str())
+                && app.host.vault_list.current.as_deref() == Some(notice.vault.as_str())
                 && kit::small_button(
                     ui,
                     concat!("Replace with this ", crate::computer!(), "'s vault…"),
@@ -1723,10 +1430,10 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if !app.sync.offered {
         return;
     }
-    let current = app.vault_list.current.clone();
-    let unlocked = app.owner_ui.session.has_file() && !app.owner_ui.session.is_locked();
+    let current = app.host.vault_list.current.clone();
+    let unlocked = app.host.session.has_file() && !app.host.session.is_locked();
     let missing =
-        app.vault_list.registry.entries().iter().any(|entry| {
+        app.host.vault_list.registry.entries().iter().any(|entry| {
             entry.sync_state().is_some() && !app.sync.statuses.contains_key(&entry.id)
         });
     if missing {
@@ -1757,7 +1464,7 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             "."
         )),
         |g| {
-            for entry in app.vault_list.registry.entries() {
+            for entry in app.host.vault_list.registry.entries() {
                 let open_unlocked = unlocked && Some(&entry.id) == current.as_ref();
                 let status = app.sync.statuses.get(&entry.id);
                 let link = entry.sync.as_ref().filter(|_| entry.sync_state().is_some());
@@ -2052,6 +1759,7 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         app.open_synced_sheet(Some(&ctx));
     } else if let Some((id, pick)) = action {
         let on = app
+            .host
             .vault_list
             .registry
             .get(&id)
@@ -2104,7 +1812,7 @@ impl DesktopApp {
     /// vault on its "Apassy Connect" choice while this Mac can sync through it, else
     /// Settings › Vault, where the owner picks the way.
     pub(crate) fn sync_turn_on_for_new_mac(&mut self, ctx: Option<&egui::Context>) {
-        let Some(id) = self.vault_list.current.clone() else {
+        let Some(id) = self.host.vault_list.current.clone() else {
             return;
         };
         if self.connect_sync_available() {
@@ -2134,7 +1842,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &SyncSheet
     | SyncSheet::RemoveQuestionsDevice { id, .. }
     | SyncSheet::OpenSynced { id }
     | SyncSheet::OpenStore { id }) = sheet;
-    let Some(entry) = app.vault_list.registry.get(id).cloned() else {
+    let Some(entry) = app.host.vault_list.registry.get(id).cloned() else {
         close_sheet(app, ctx);
         return false;
     };
@@ -2481,7 +2189,7 @@ pub(super) fn begin_open(app: &mut DesktopApp) {
 /// join.
 fn clear_open_form(app: &mut DesktopApp) {
     app.files.forget();
-    app.vault_list.name_input.clear();
+    app.vault_name_input.clear();
     app.owner_ui.passphrase.zeroize();
     app.sync.open_pick = None;
     app.sync.open_path.clear();
@@ -2499,7 +2207,7 @@ impl DesktopApp {
     /// Mac" as a sheet. The open vault stays open and unlocked; only a vault that opens
     /// in its place locks it ([`DesktopApp::leave_unlocked_vault`]).
     pub(crate) fn open_synced_sheet(&mut self, ctx: Option<&egui::Context>) {
-        let Some(id) = self.vault_list.current.clone() else {
+        let Some(id) = self.host.vault_list.current.clone() else {
             return;
         };
         self.sync.relay.source = OpenSource::Folder;
@@ -2678,7 +2386,7 @@ impl DesktopApp {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("Vault");
-            self.vault_list.name_input = self.vault_list.registry.free_name(stem);
+            self.vault_name_input = self.host.vault_list.registry.free_name(stem);
             self.owner_ui.passphrase.zeroize();
             if let Some(ctx) = ctx {
                 forget_secret_field(ctx, VAULT_PASSPHRASE_FIELD);

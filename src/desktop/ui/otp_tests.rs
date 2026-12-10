@@ -231,12 +231,12 @@ fn otp_draft(label: &str) -> DetailDraft {
 /// login is selected.
 fn app_with_login(dir: &TempDir) -> (DesktopApp, u64) {
     let mut app = locked_app(dir, "otp.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     secrets.details[0] = SEED.to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -261,13 +261,13 @@ const SECOND_LABEL: &str = "OTP 2";
 /// two different seeds. The login is selected.
 fn app_with_two_codes(dir: &TempDir) -> (DesktopApp, u64) {
     let mut app = locked_app(dir, "two.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     secrets.details[0] = SEED.to_owned();
     secrets.details[1] = SEED_TWO.to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -316,7 +316,7 @@ fn show_code(app: &mut DesktopApp, item_id: u64, label: &str) {
             OwnerCheck::passphrase(PASS),
         )
         .expect("owner check");
-    app.owner_ui
+    app.host
         .session
         .reveal_one_code_seed(item_id, &field, proof)
         .expect("show code");
@@ -330,7 +330,7 @@ fn reveal(app: &mut DesktopApp, item_id: u64) {
             OwnerCheck::passphrase(PASS),
         )
         .expect("owner check");
-    app.owner_ui.session.reveal(item_id, proof).expect("reveal");
+    app.host.session.reveal(item_id, proof).expect("reveal");
 }
 
 fn open_add_login(app: &mut DesktopApp) {
@@ -344,14 +344,14 @@ fn open_add_login(app: &mut DesktopApp) {
 }
 
 fn open_edit(app: &mut DesktopApp, item_id: u64) {
-    let details = app.owner_ui.session.details(item_id).expect("details");
+    let details = app.host.session.details(item_id).expect("details");
     app.edit_form = details.to_draft();
     app.owner_ui.edit_revision = details.revision;
     app.ui.sheet = Some(Sheet::EditItem);
 }
 
 fn stored_otp_labels(app: &DesktopApp, item_id: u64) -> Vec<String> {
-    app.owner_ui
+    app.host
         .session
         .details(item_id)
         .expect("details")
@@ -497,7 +497,7 @@ fn the_check_of_one_code_shows_that_code_only() {
             field: second.clone()
         }
     );
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.code_seed(item_id, &second), Some(SEED_TWO));
     let first = detail_field_name(FIRST_LABEL);
     assert_eq!(session.code_seed(item_id, &first), None);
@@ -544,7 +544,7 @@ fn hide_hides_one_code_and_keeps_the_other_code_and_the_password() {
     let mut window = Window::new();
     window.idle(&mut app);
     window.click_beside(&mut app, SECOND_LABEL, "Hide");
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.code_seed(item_id, &second), None);
     assert_eq!(session.code_seed(item_id, &first), Some(SEED));
     assert_eq!(session.revealed_value(item_id, "password"), Some(PASSWORD));
@@ -553,7 +553,7 @@ fn hide_hides_one_code_and_keeps_the_other_code_and_the_password() {
 
     // The first row hides on its own too.
     window.click_beside(&mut app, FIRST_LABEL, "Hide");
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.code_seed(item_id, &first), None);
     assert_eq!(session.revealed_value(item_id, "password"), Some(PASSWORD));
 }
@@ -598,7 +598,7 @@ fn a_shown_code_does_not_change_the_generic_show_of_the_password() {
 
     // The shown code hides with the values: the page masks it again.
     app.close_owner_check(None);
-    app.owner_ui.session.hide(item_id).expect("hide");
+    app.host.session.hide(item_id).expect("hide");
     window.idle(&mut app);
     assert!(
         window.beside(otp::LABEL, "Show"),
@@ -696,7 +696,7 @@ fn copy_code_is_disabled_when_the_session_cannot_clear_its_copy() {
 fn the_code_row_is_in_the_first_group_right_after_the_password() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = app_with_login(&dir);
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.set_env_binding(item_id, "EXAMPLE_LOGIN", "password"))
         .expect("open")
@@ -788,7 +788,7 @@ fn copy_without_show_asks_for_one_copy_code_check_and_shows_no_code() {
         app.status_text
     );
     // The copy shows nothing: the code row stays masked, and no seed is loaded.
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.code_seed(item_id, &field), None);
     assert_eq!(session.revealed_value(item_id, &field), None);
     assert_eq!(session.revealed_value(item_id, "password"), None);
@@ -804,12 +804,12 @@ fn copy_without_show_asks_for_one_copy_code_check_and_shows_no_code() {
 fn an_unreadable_seed_shows_a_message_and_no_copy_button() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "bad.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     secrets.details[0] = format!("otpauth://hotp/Example?secret={SEED}&counter=1");
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -843,7 +843,7 @@ fn an_unreadable_seed_shows_a_message_and_no_copy_button() {
 fn the_add_form_of_a_login_has_one_input_for_the_one_time_password() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "form.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     let mut window = Window::new();
     window.idle(&mut app);
@@ -875,7 +875,7 @@ fn the_add_form_of_a_login_has_one_input_for_the_one_time_password() {
 fn typing_makes_a_hidden_detail_and_a_blank_input_removes_it() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "typing.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     let mut window = Window::new();
     window.idle(&mut app);
@@ -927,7 +927,7 @@ fn typing_makes_a_hidden_detail_and_a_blank_input_removes_it() {
 fn a_visible_detail_with_the_otp_label_becomes_the_hidden_input() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "label.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     // A visible detail with the label of a one-time password would show the setup key.
     app.add_form.details.push(DetailDraft {
@@ -956,7 +956,7 @@ fn a_visible_detail_with_the_otp_label_becomes_the_hidden_input() {
 fn an_unreadable_value_blocks_the_save_with_a_message() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "save.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     app.owner_ui.add_secrets.password = PASSWORD.to_owned();
     let mut window = Window::new();
@@ -973,7 +973,7 @@ fn an_unreadable_value_blocks_the_save_with_a_message() {
         "{}",
         app.status_text
     );
-    assert!(app.owner_ui.session.search("").expect("search").is_empty());
+    assert!(app.host.session.search("").expect("search").is_empty());
     assert!(matches!(app.ui.sheet, Some(Sheet::AddItem { .. })));
 }
 
@@ -981,14 +981,14 @@ fn an_unreadable_value_blocks_the_save_with_a_message() {
 fn a_valid_value_saves_and_the_page_masks_the_code() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "valid.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     app.owner_ui.add_secrets.password = PASSWORD.to_owned();
     let mut window = Window::new();
     window.idle(&mut app);
     window.type_into(&mut app, "Setup key or otpauth:// link", SEED);
     window.save(&mut app);
-    let items = app.owner_ui.session.search("").expect("search");
+    let items = app.host.session.search("").expect("search");
     assert_eq!(items.len(), 1, "{}", app.status_text);
     assert!(app.ui.sheet.is_none());
     assert!(app.owner_ui.add_secrets.is_blank());
@@ -1032,7 +1032,7 @@ fn the_edit_form_keeps_a_stored_seed_and_can_remove_it() {
     assert_eq!(stored_otp_labels(&app, item_id), [otp::LABEL]);
     show_code(&mut app, item_id, otp::LABEL);
     let field = detail_field_name(otp::LABEL);
-    assert_eq!(app.owner_ui.session.code_seed(item_id, &field), Some(SEED));
+    assert_eq!(app.host.session.code_seed(item_id, &field), Some(SEED));
 
     // "Remove one-time password" removes it with the next save.
     open_edit(&mut app, item_id);
@@ -1071,7 +1071,7 @@ fn another_kind_keeps_its_one_time_password_in_the_custom_details() {
 fn a_full_list_of_details_says_why_there_is_no_input() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "full.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     app.add_form.details = (0..crate::desktop::owner_store::MAX_DETAILS)
         .map(|index| DetailDraft {
@@ -1103,7 +1103,7 @@ fn a_full_list_of_details_says_why_there_is_no_input() {
 fn a_visible_detail_with_a_setup_key_is_not_drawn() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "visible.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     let link = format!("otpauth://totp/Example?secret={SEED}");
@@ -1114,7 +1114,7 @@ fn a_visible_detail_with_a_setup_key_is_not_drawn() {
         stored: None,
     };
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -1158,7 +1158,7 @@ fn a_visible_detail_with_a_setup_key_is_not_drawn() {
 fn the_form_hides_a_setup_key_and_keeps_it_in_the_secret_form() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "protect.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     open_add_login(&mut app);
     let link = format!("otpauth://totp/Example?secret={SEED}");
     let visible = |label: &str, value: &str| DetailDraft {
@@ -1198,7 +1198,7 @@ fn the_form_hides_a_setup_key_and_keeps_it_in_the_secret_form() {
 fn the_edit_form_moves_a_stored_visible_setup_key_out_of_plain_text() {
     let dir = TempDir::new().expect("temp dir");
     let mut app = locked_app(&dir, "old.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     // An older Apassy stored the setup key as a visible detail. The owner store now
     // refuses to write that, so the test writes the old layout, as an import does.
     let field = |name: &str, value: &str, secret: bool| Field {
@@ -1207,7 +1207,7 @@ fn the_edit_form_moves_a_stored_visible_setup_key_out_of_plain_text() {
         secret,
     };
     let item = app
-        .owner_ui
+        .host
         .session
         .add_imported(VaultDraft {
             title: "Old import".to_owned(),
@@ -1233,7 +1233,7 @@ fn the_edit_form_moves_a_stored_visible_setup_key_out_of_plain_text() {
     assert_eq!(app.edit_form.details[0].stored.as_deref(), Some(&*stored));
     assert!(app.owner_ui.edit_secrets.details[0].is_empty());
     assert!(
-        !app.owner_ui
+        !app.host
             .session
             .secret_fields(item.id)
             .expect("fields")
@@ -1249,7 +1249,7 @@ fn the_edit_form_moves_a_stored_visible_setup_key_out_of_plain_text() {
     assert_eq!(stored_otp_labels(&app, item.id), ["TOTP"]);
     // The save stored the same seed as a secret field.
     assert!(
-        app.owner_ui
+        app.host
             .session
             .secret_fields(item.id)
             .expect("fields")
@@ -1257,7 +1257,7 @@ fn the_edit_form_moves_a_stored_visible_setup_key_out_of_plain_text() {
     );
     let field = detail_field_name("TOTP");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .details(item.id)
             .expect("details")
@@ -1277,13 +1277,13 @@ const NOTES_LABEL: &str = "Recovery codes";
 /// plain text. The login is selected.
 fn app_with_uri_label(dir: &TempDir) -> (DesktopApp, u64) {
     let mut app = locked_app(dir, "uri-label.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     secrets.details[0] = format!("otpauth://totp/Work?secret={SEED}&issuer=Example");
     secrets.details[1] = "plain recovery text".to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -1306,7 +1306,7 @@ fn a_link_under_a_custom_label_shows_only_its_own_code() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = app_with_uri_label(&dir);
     // The owner store keeps the label as typed. It marks the detail, and it gives no seed.
-    let details = app.owner_ui.session.details(item_id).expect("details");
+    let details = app.host.session.details(item_id).expect("details");
     let uri = details
         .details
         .iter()
@@ -1365,7 +1365,7 @@ fn a_link_under_a_custom_label_shows_only_its_own_code() {
     assert!(!window.text.contains("otpauth"), "{}", window.text);
     assert!(!window.text.contains(PASSWORD), "{}", window.text);
     assert!(!window.text.contains("plain recovery text"));
-    let session = &app.owner_ui.session;
+    let session = &app.host.session;
     assert_eq!(session.revealed_value(item_id, &field), None);
     assert_eq!(session.revealed_value(item_id, "password"), None);
     assert_eq!(
@@ -1381,11 +1381,11 @@ const SITE: &str = "https://odealo-admin.example.test/backoffice/login";
 /// An unlocked vault with one login with the website `website`. The login is selected.
 fn app_with_website(dir: &TempDir, website: &str) -> DesktopApp {
     let mut app = locked_app(dir, "website.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.password = PASSWORD.to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -1473,14 +1473,14 @@ fn a_website_that_is_not_http_or_https_shows_as_it_is_without_open() {
     let dir = TempDir::new().expect("temp dir");
     // A Website must be a web address, so an older import writes the other scheme.
     let mut app = locked_app(&dir, "other.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let field = |name: &str, value: &str, secret: bool| Field {
         name: name.to_owned(),
         value: SecretValue::new(value.to_owned()),
         secret,
     };
     let item = app
-        .owner_ui
+        .host
         .session
         .add_imported(VaultDraft {
             title: "Old import".to_owned(),
@@ -1499,11 +1499,7 @@ fn a_website_that_is_not_http_or_https_shows_as_it_is_without_open() {
     let mut window = Window::new();
     window.idle(&mut app);
     assert_eq!(
-        app.owner_ui
-            .session
-            .details(item.id)
-            .expect("details")
-            .website,
+        app.host.session.details(item.id).expect("details").website,
         "ftp://files.example.test/pub"
     );
     assert!(

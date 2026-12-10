@@ -56,6 +56,7 @@ mod schema32;
 mod schema34;
 mod schema35;
 mod schema36;
+mod schema37;
 mod short_lived;
 pub mod stats;
 pub use connect::PendingConnect;
@@ -263,12 +264,14 @@ pub struct Vault {
     _lock_file: File,
     conn: Option<Connection>,
     epoch: [u8; 32],
+    /// Identity of the current unlock wait, stable across unlock attempts.
+    instance: std::sync::Arc<()>,
     delivery: std::sync::Arc<std::sync::RwLock<bool>>,
     access_once: access_once::Runtime,
     /// The field lists of the open credential requests (ADR 0049), in memory.
     request_memory: request_fields::RequestMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
@@ -277,7 +280,7 @@ pub struct Vault {
 /// the vault mutex, so vault -> delivery cannot form a lock cycle.
 pub(crate) struct DeliveryFence {
     live: std::sync::Arc<std::sync::RwLock<bool>>,
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 impl DeliveryFence {
@@ -289,7 +292,7 @@ impl DeliveryFence {
         if !*live {
             return None;
         }
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         if self.expiry.as_ref().is_some_and(|expired| expired()) {
             return None;
         }
@@ -351,11 +354,12 @@ impl Vault {
             _lock_file: lock_file,
             conn: None,
             epoch,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -368,11 +372,12 @@ impl Vault {
             _lock_file: lock_file,
             conn: None,
             epoch: fresh_epoch()?,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -380,13 +385,11 @@ impl Vault {
     pub fn unlock(&mut self, passphrase: &str) -> VaultResult<()> {
         // End the previous epoch before any validation, including a refused
         // or incorrect passphrase. No old connection survives an error.
-        self.lock()?;
+        self.close_session()?;
         validate_unlock_passphrase(passphrase)?;
-        self.conn = Some(open_working_conn_with(
-            &self.path,
-            passphrase,
-            verify_vault_schema,
-        )?);
+        let mut conn = open_working_conn_with(&self.path, passphrase, verify_vault_schema)?;
+        answers::delete_answers_on_unlock(&mut conn)?;
+        self.conn = Some(conn);
         self.delivery = std::sync::Arc::new(std::sync::RwLock::new(true));
         // Goal item N3: a run that waited when the process ended or the vault was
         // locked has no final entry. It gets one now. A broker thread that still holds
@@ -396,9 +399,14 @@ impl Vault {
     }
 
     pub fn lock(&mut self) -> VaultResult<()> {
+        self.instance = Default::default();
+        self.close_session()
+    }
+
+    fn close_session(&mut self) -> VaultResult<()> {
         self.end_delivery();
         self.access_once = Default::default();
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         {
             self.access_expiry = None;
         }
@@ -418,17 +426,17 @@ impl Vault {
     /// Read-only access fence, checked under the same mutex as broker secret reads.
     /// The desktop subsequently performs its normal lock and UI cleanup.
     pub(crate) fn access_expired(&self) -> bool {
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "host")]
         {
             self.access_expiry.as_ref().is_some_and(|expired| expired())
         }
-        #[cfg(not(feature = "desktop"))]
+        #[cfg(not(feature = "host"))]
         {
             false
         }
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     pub(crate) fn set_access_expiry(
         &mut self,
         expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -454,13 +462,17 @@ impl Vault {
     pub(crate) fn delivery_fence(&self) -> DeliveryFence {
         DeliveryFence {
             live: self.delivery.clone(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             expiry: self.access_expiry.clone(),
         }
     }
 
     pub fn epoch(&self) -> [u8; 32] {
         self.epoch
+    }
+
+    pub(crate) fn instance(&self) -> &std::sync::Arc<()> {
+        &self.instance
     }
 
     pub fn add(&mut self, draft: ItemDraft) -> VaultResult<ItemSummary> {
@@ -580,6 +592,22 @@ impl Vault {
         search_metadata(conn, query)
     }
 
+    pub(crate) fn item_title(&self, id: u64) -> VaultResult<String> {
+        self.conn_ref()?
+            .query_row(
+                "SELECT title FROM item WHERE id = ?1",
+                [to_sql_id(id)?],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| err(VaultErrorKind::Storage))?
+            .ok_or_else(|| err(VaultErrorKind::NotFound))
+    }
+
+    pub(crate) fn field_summaries(&self, id: u64) -> VaultResult<Vec<FieldSummary>> {
+        load_field_summaries(self.conn_ref()?, to_sql_id(id)?)
+    }
+
     pub fn details(&self, id: u64) -> VaultResult<ItemDetails> {
         let conn = self.conn_ref()?;
         let sql_id = to_sql_id(id)?;
@@ -668,11 +696,12 @@ impl Vault {
             _lock_file: dest_lock,
             conn: None,
             epoch: fresh_epoch()?,
+            instance: Default::default(),
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
             session_cleanup: Vec::new(),
-            #[cfg(feature = "desktop")]
+            #[cfg(feature = "host")]
             access_expiry: None,
         })
     }
@@ -698,6 +727,11 @@ impl Vault {
         }
         // Check the current passphrase on a second, read-only connection first.
         validate_encrypted_source(&self.path, current)?;
+        self.rekey_verified(current, new)
+    }
+
+    /// The caller verified the current passphrase for this unchanged vault epoch.
+    pub(crate) fn rekey_verified(&mut self, current: &str, new: &str) -> VaultResult<()> {
         self.lock()?;
         let conn = open_working_conn(&self.path, current)?;
         let rekeyed = rekey(&conn, &self.path, new);
@@ -1223,6 +1257,7 @@ fn verify_user_version(conn: &Connection) -> VaultResult<i64> {
         | schema32::SHORT_LIVED_SCHEMA_VERSION
         | schema34::ACCOUNT_KEY_SCHEMA_VERSION
         | schema35::MULTI_FOLDER_SCHEMA_VERSION
+        | schema36::PROGRAM_APPROVAL_SCHEMA_VERSION
         | SCHEMA_VERSION) => Ok(version),
         _ => Err(err(VaultErrorKind::UnsupportedSchema)),
     }
@@ -1435,6 +1470,11 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
     } else {
         &[]
     };
+    let v37: &[&str] = if version >= schema37::ANSWER_EXPIRY_SCHEMA_VERSION {
+        &schema37::COLUMNS
+    } else {
+        &[]
+    };
     for sql in v1
         .iter()
         .chain(v2)
@@ -1466,6 +1506,7 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
         .chain(v34)
         .chain(v35)
         .chain(v36)
+        .chain(v37)
     {
         let sql = sql.replacen(" FROM ", &format!(" FROM {schema}."), 1);
         drop(
@@ -1619,6 +1660,9 @@ fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
     if from < schema36::PROGRAM_APPROVAL_SCHEMA_VERSION {
         schema36::add_schema_v36(&tx)?;
     }
+    if from < schema37::ANSWER_EXPIRY_SCHEMA_VERSION {
+        schema37::add_schema_v37(&tx)?;
+    }
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     verify_expected_columns(conn, SCHEMA_VERSION)
 }
@@ -1687,6 +1731,7 @@ fn initialize_new_db(path: &Path, passphrase: &str) -> VaultResult<()> {
     schema34::add_schema_v34(&tx)?;
     schema35::add_schema_v35(&tx)?;
     schema36::add_schema_v36(&tx)?;
+    schema37::add_schema_v37(&tx)?;
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     close_conn(conn)
 }
@@ -2219,7 +2264,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "host")]
     #[test]
     fn delivery_rechecks_expiry_after_preparation() {
         use std::sync::atomic::{AtomicBool, Ordering};

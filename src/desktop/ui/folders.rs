@@ -121,7 +121,7 @@ impl FolderTree {
     /// Read the tree. A locked vault or an error gives an empty tree: the list then
     /// shows every credential at the top level.
     pub(crate) fn load(app: &DesktopApp) -> Self {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| -> Result<Self, VaultError> {
                 Ok(Self {
@@ -417,7 +417,7 @@ pub(super) fn chosen_items(app: &DesktopApp) -> Vec<u64> {
 /// Make a folder. On success the sidebar opens its parent and selects it.
 pub(crate) fn create(app: &mut DesktopApp, parent: Option<&str>, name: &str) -> Option<Folder> {
     let result = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.create_folder(parent, name.trim()));
     match result {
@@ -443,7 +443,7 @@ pub(crate) fn create(app: &mut DesktopApp, parent: Option<&str>, name: &str) -> 
 
 pub(crate) fn rename(app: &mut DesktopApp, uuid: &str, name: &str) -> bool {
     match app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.rename_folder(uuid, name.trim()))
     {
@@ -466,7 +466,7 @@ pub(crate) fn delete(app: &mut DesktopApp, uuid: &str) -> bool {
     let parent = tree.get(uuid).and_then(|folder| folder.parent.clone());
     let name = tree.name(uuid).unwrap_or_default();
     match app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.delete_folder(uuid))
     {
@@ -586,7 +586,7 @@ fn change(
     changes: &[(u64, FolderChange)],
     kind: FolderUndo,
 ) -> Option<usize> {
-    match app.owner_ui.session.change_items_folders(changes) {
+    match app.host.session.change_items_folders(changes) {
         Ok(receipt) => {
             let count = receipt.len();
             if count > 0 {
@@ -623,11 +623,7 @@ pub(super) fn undo_move(app: &mut DesktopApp) {
     if app.ui.move_undo.is_empty() {
         return;
     }
-    match app
-        .owner_ui
-        .session
-        .undo_item_folder_moves(&app.ui.move_undo)
-    {
+    match app.host.session.undo_item_folder_moves(&app.ui.move_undo) {
         Ok(()) => {
             app.ui.move_undo.clear();
             app.set_ok(app.ui.move_undo_kind.done());
@@ -695,7 +691,7 @@ pub(super) fn move_folder_sheet(app: &mut DesktopApp, ctx: &egui::Context, uuid:
         &format!("Move Folder “{name}”"),
         Some(&excluded),
         TOP_LEVEL,
-        |app, target| match app.owner_ui.session.move_folder(uuid, target) {
+        |app, target| match app.host.session.move_folder(uuid, target) {
             Ok(()) => {
                 let fresh = FolderTree::load(app);
                 let mut above = target;
@@ -909,7 +905,7 @@ pub(super) fn delete_sheet(app: &mut DesktopApp, ctx: &egui::Context, uuid: &str
 /// "Move to Folder": [`NO_FOLDER`] (the top level), then each folder, indented by its
 /// level. Returns true on Escape.
 pub(super) fn move_sheet(app: &mut DesktopApp, ctx: &egui::Context, item_id: u64) -> bool {
-    let Ok(details) = app.owner_ui.session.details(item_id) else {
+    let Ok(details) = app.host.session.details(item_id) else {
         close_sheet(app, ctx);
         return false;
     };
@@ -1005,7 +1001,7 @@ fn folder_row(
 pub(super) fn add_sheet(app: &mut DesktopApp, ctx: &egui::Context, ids: &[u64]) -> bool {
     let tree = FolderTree::load(app);
     let title = match ids {
-        [id] => match app.owner_ui.session.details(*id) {
+        [id] => match app.host.session.details(*id) {
             Ok(details) => format!("Add “{}” to Folder", details.name),
             Err(_) => {
                 close_sheet(app, ctx);

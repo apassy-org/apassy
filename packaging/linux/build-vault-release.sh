@@ -51,7 +51,11 @@ export SOURCE_DATE_EPOCH
 command -v libdeflate-gzip >/dev/null || fail 'missing release tool: libdeflate-gzip (libdeflate-tools)'
 
 cd "$root"
-cargo build --release --locked -p apassy-app -p apassy \
+# One codegen unit per crate: the compiler optimizes each crate as a whole and does
+# not repeat inlined code in several units, so the binaries are smaller and the
+# archive stays under the 25 MiB limit below. Only this build; the release profile
+# of other builds is unchanged.
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked -p apassy-app -p apassy \
     --features apassy-app/window,apassy-app/node,apassy-app/owner \
     --bin apassy-app --bin apassy-browser-host
 mkdir -p "$out"

@@ -20,6 +20,11 @@ The MIT, ISC, BSD, OFL, and Ubuntu Font licenses need the copyright notice and t
 
 Where a crate has a choice of licenses ("OR"), Apassy uses the MIT license. The table shows the choice.
 
+## Native Mac app
+
+The native Mac app includes icons from Lucide (`lucide-static` 0.460.0).
+The Swift package includes the [ISC license and copyright notice](../mac/ApassyMacKit/LICENSE-lucide).
+
 ## Storage stack
 
 | Component | Version | License used | Text | In the binary |

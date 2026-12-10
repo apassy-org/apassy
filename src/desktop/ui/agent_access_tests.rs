@@ -270,7 +270,7 @@ fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
 
 fn unlocked_app(dir: &TempDir) -> DesktopApp {
     let mut app = locked_app(dir, "agent-access.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
@@ -288,7 +288,7 @@ fn add_login(app: &mut DesktopApp, name: &str, code: bool) -> u64 {
             stored: None,
         });
     }
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -306,7 +306,7 @@ fn add_login(app: &mut DesktopApp, name: &str, code: bool) -> u64 {
 
 /// A development declaration with read-only scope: no rule makes each use wait.
 fn declare_development(app: &mut DesktopApp, id: u64) {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.set_declaration(
@@ -325,7 +325,7 @@ fn declare_development(app: &mut DesktopApp, id: u64) {
 }
 
 fn set_always_ask(app: &mut DesktopApp, id: u64, on: bool) {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.set_always_ask(id, on))
         .expect("open")
@@ -455,7 +455,7 @@ fn the_status_names_one_time_codes_and_rules() {
     let codes = format!("{BOUNCER} One-time codes wait for you unless your answer includes them.");
     assert!(window.has(&codes), "{}", window.text);
 
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| -> crate::vault::VaultResult<()> {
             let (agent, _) = vault.register_agent("Codex")?;

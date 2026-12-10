@@ -47,7 +47,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::relay_api::{decode_b64u, encode_b64u, sha256_hex};
@@ -316,6 +316,9 @@ struct Join {
     signature: Vec<u8>,
     state: JoinState,
     body: Value,
+    /// Stored when the join is made, as the relay does: a read never moves them.
+    created_at: u64,
+    expires_at: u64,
 }
 
 struct Store {
@@ -327,6 +330,13 @@ struct Store {
     devices: Vec<(u64, String)>,
     /// The accounts whose share of this store the fake counts as void (`void_share`).
     void: Vec<String>,
+}
+
+struct BodyHold {
+    prefix: String,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+    limit: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -359,6 +369,8 @@ struct State {
     /// The next creations answer `409 account_id_taken` whatever their id.
     taken_ids: usize,
     lost_answers: Vec<(String, usize)>,
+    /// One relay answer that stops after its headers until the test releases it.
+    body_hold: Option<BodyHold>,
     /// The next requests that start with the prefix wait this long before their step.
     slow_answers: Vec<(String, usize, std::time::Duration)>,
     /// Requests that start with the prefix answer this status and error code instead.
@@ -782,8 +794,24 @@ impl FakeConnect {
             .push((prefix.to_owned(), count));
     }
 
-    /// The next `count` requests that start with `prefix` wait `delay` before their step
-    /// (a slow Connect).
+    /// Send the relay headers and part of the body, then hold the rest of one answer.
+    pub fn hold_response_body(
+        &self,
+        prefix: &str,
+        limit: std::time::Duration,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        lock(&self.shared).body_hold = Some(BodyHold {
+            prefix: prefix.to_owned(),
+            entered,
+            release: resume,
+            limit,
+        });
+        (observed, release)
+    }
+
+    /// The next `count` requests that start with `prefix` wait `delay` before their step.
     pub fn slow_next_answers(&self, prefix: &str, count: usize, delay: std::time::Duration) {
         lock(&self.shared)
             .slow_answers
@@ -1158,8 +1186,21 @@ fn handle(shared: &Arc<Mutex<State>>, mut stream: TcpStream) {
     let line = format!("{} {}", request.method, request.path);
     let relay = lock(shared).relay.clone();
     if let Some(relay) = relay.filter(|_| relay_route(&request.path)) {
-        lock(shared).log.push(line);
-        proxy(&relay.url(), &request, &mut stream);
+        let hold = {
+            let mut state = lock(shared);
+            let hold = if state
+                .body_hold
+                .as_ref()
+                .is_some_and(|hold| line.starts_with(&hold.prefix))
+            {
+                state.body_hold.take()
+            } else {
+                None
+            };
+            state.log.push(line);
+            hold
+        };
+        proxy(&relay.url(), &request, &mut stream, hold);
         return;
     }
     let lost = {
@@ -1215,7 +1256,7 @@ fn handle(shared: &Arc<Mutex<State>>, mut stream: TcpStream) {
 }
 
 /// Send `request` to the relay at `url` and its answer back, byte for byte.
-fn proxy(url: &str, request: &Incoming, stream: &mut TcpStream) {
+fn proxy(url: &str, request: &Incoming, stream: &mut TcpStream, hold: Option<BodyHold>) {
     let Ok(mut relay) = TcpStream::connect(url.trim_start_matches("http://")) else {
         return;
     };
@@ -1234,6 +1275,18 @@ fn proxy(url: &str, request: &Incoming, stream: &mut TcpStream) {
     }
     let mut answer = Vec::new();
     let _ = relay.read_to_end(&mut answer);
+    if let Some(hold) = hold
+        && let Some(headers) = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+    {
+        let head_and_body = (headers + 4 + 128).min(answer.len());
+        if stream.write_all(&answer[..head_and_body]).is_ok() {
+            let _ = stream.flush();
+            let _ = hold.entered.send(());
+            let _ = hold.release.recv_timeout(hold.limit);
+            let _ = stream.write_all(&answer[head_and_body..]);
+        }
+        return;
+    }
     let _ = stream.write_all(&answer);
     let _ = stream.flush();
 }
@@ -1781,6 +1834,8 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 signature,
                 state: JoinState::Pending,
                 body: body.clone(),
+                created_at: now(),
+                expires_at: now() + 600,
             });
             let confirmer = state
                 .devices
@@ -2131,7 +2186,7 @@ fn authenticated(
                            "device_name": join.name, "platform": join.platform,
                            "public_key": encode_b64u(&join.public_key),
                            "signature": encode_b64u(&join.signature),
-                           "created_at": now(), "expires_at": now() + 600})
+                           "created_at": join.created_at, "expires_at": join.expires_at})
                 })
                 .map(|mut join| {
                     if state.pending_without_signature

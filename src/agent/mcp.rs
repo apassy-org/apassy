@@ -1535,7 +1535,7 @@ pub(crate) fn broker_error(code: &str) -> Value {
             code,
             "The credential request is still waiting for the owner.",
         ),
-        "dismissed" => (code, "The owner dismissed the credential request."),
+        "dismissed" => (code, "The owner declined to add this credential."),
         "owner_timeout" | "approval_timeout" => (code, "The owner approval timed out."),
         "timeout" => (code, "The operation timed out; its outcome may be unknown."),
         "approval_denied" => (code, "The owner denied the request."),
@@ -1615,6 +1615,7 @@ fn hint(code: &str) -> Option<&'static str> {
         "item_archived" => Some(
             "Tell the user: this credential is archived in Apassy. Only the user can bring it back: in the Apassy app, open the credential and click \"Restore from archive\". Do not retry before that, and do not look for the secret elsewhere.",
         ),
+        "dismissed" => Some("Do not ask again for the same credential now; tell the user."),
         "vault_locked" => Some("Ask the owner to unlock the vault in Apassy, then retry."),
         "question_waiting" => Some(
             "A different owner question is pending. Wait for it to finish before submitting this request; do not repeat it in a loop.",

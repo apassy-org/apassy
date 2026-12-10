@@ -80,8 +80,8 @@ impl OwnerLifecycle {
     pub(crate) fn start(
         helper: &NativeHelper,
         window: OwnerWindow,
-        source: crate::desktop::auto_lock::IdleSource,
-        ctx: eframe::egui::Context,
+        source: crate::host::auto_lock::IdleSource,
+        waker: crate::host::Waker,
     ) -> Result<Self, NativeError> {
         window.observe(false);
         // The identity check of the running helper comes before the first byte.
@@ -209,7 +209,7 @@ impl OwnerLifecycle {
                             v["revoke"].as_bool() == Some(true),
                         )
                     {
-                        ctx.request_repaint();
+                        waker(crate::host::Topic::Session);
                     }
                 }
                 {

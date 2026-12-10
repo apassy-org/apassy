@@ -31,8 +31,8 @@ const LINUX_NOTE: &str = "Apassy does not update itself on Linux: your package m
 pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     use super::settings::rows;
 
-    let view = app.updates.view();
-    let build = app.updates.build().label();
+    let view = app.host.updates.view();
+    let build = app.host.updates.build().label();
     if !view.supported {
         rows::section(ui, Some("Updates"), Some(LINUX_NOTE), |g| {
             g.line("Version", Some(rows::value(build)), |_| {});
@@ -81,10 +81,10 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         }
     });
     if auto_check != view.auto_check {
-        app.updates.set_auto_check(auto_check);
+        app.host.updates.set_auto_check(auto_check);
     }
     if auto_install != view.auto_install {
-        app.updates.set_auto_install(auto_install);
+        app.host.updates.set_auto_install(auto_install);
     }
     if let Some(action) = action {
         act(app, ui.ctx(), action);
@@ -232,19 +232,19 @@ pub(super) fn banner(app: &mut DesktopApp, ui: &mut egui::Ui) {
     {
         return;
     }
-    let view = app.updates.view();
+    let view = app.host.updates.view();
     let Phase::Ready(staged) = &view.phase else {
         return;
     };
     if staged.kind == StagedKind::Image
-        && app.updates.banner_hidden.as_ref() == Some(&staged.commit)
+        && app.host.updates.banner_hidden.as_ref() == Some(&staged.commit)
     {
         return;
     }
     let (title, message) = match staged.kind {
         StagedKind::App => (
             format!("Apassy {} is ready.", staged.version),
-            if let Some(message) = app.updates.automatic_retry_message(staged) {
+            if let Some(message) = app.host.updates.automatic_retry_message(staged) {
                 message
             } else if view.auto_install {
                 "It installs when the vault locks or you quit Apassy. Choose Restart to update to install it at once."
@@ -284,23 +284,23 @@ pub(super) fn banner(app: &mut DesktopApp, ui: &mut egui::Ui) {
 fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
     let result = match action {
         Action::CheckNow => {
-            app.updates.check_now();
+            app.host.updates.check_now();
             Ok(())
         }
         Action::Download => {
-            app.updates.download_now();
+            app.host.updates.download_now();
             Ok(())
         }
         Action::Restart => {
             app.restart_to_update(ctx);
             Ok(())
         }
-        Action::OpenImage => app.updates.open_image(),
+        Action::OpenImage => app.host.updates.open_image(),
         Action::OpenDownloadPage => open(DOWNLOAD_PAGE_URL.as_ref()),
         Action::OpenChangelog => open(CHANGELOG_URL.as_ref()),
         Action::HideBanner => {
-            if let Phase::Ready(staged) = app.updates.view().phase {
-                app.updates.banner_hidden = Some(staged.commit);
+            if let Phase::Ready(staged) = app.host.updates.view().phase {
+                app.host.updates.banner_hidden = Some(staged.commit);
             }
             Ok(())
         }
@@ -352,11 +352,8 @@ mod tests {
     fn unlocked(dir: &tempfile::TempDir) -> DesktopApp {
         let mut app = DesktopApp::new();
         let path = dir.path().join("ui.db");
-        app.owner_ui
-            .session
-            .create_file(&path, PASS)
-            .expect("create");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.create_file(&path, PASS).expect("create");
+        app.host.session.unlock(PASS).expect("unlock");
         app
     }
 
@@ -379,7 +376,7 @@ mod tests {
         crate::desktop::ui::open_settings(&mut app, crate::desktop::ui::SettingsSection::Updates);
         let text = draw(&mut app, TALL);
         assert!(text.contains("Updates"), "{text}");
-        let version = app.updates.build().label();
+        let version = app.host.updates.build().label();
         assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}");
         assert!(text.contains(&version), "{text}");
         if !SUPPORTED {
@@ -401,7 +398,7 @@ mod tests {
 
         // The last check and the last install.
         let now = timeline::now();
-        app.updates.set_results_for_test(
+        app.host.updates.set_results_for_test(
             now,
             "Apassy 0.3.0 is up to date.",
             Some(crate::desktop::update::InstallReport {
@@ -461,7 +458,7 @@ mod tests {
             ),
         ];
         for (phase, expected) in cases {
-            app.updates.set_phase_for_test(phase.clone());
+            app.host.updates.set_phase_for_test(phase.clone());
             let text = draw(&mut app, TALL);
             assert!(
                 text.contains(expected),
@@ -469,7 +466,8 @@ mod tests {
             );
         }
         // Settings has the buttons, so it shows no banner.
-        app.updates
+        app.host
+            .updates
             .set_phase_for_test(Phase::Ready(staged(StagedKind::App)));
         let text = draw(&mut app, TALL);
         assert_eq!(text.matches("Apassy 0.3.1 is ready.").count(), 1, "{text}");
@@ -486,7 +484,8 @@ mod tests {
             "no banner without an update: {text}"
         );
 
-        app.updates
+        app.host
+            .updates
             .set_phase_for_test(Phase::Ready(staged(StagedKind::App)));
         for place in [Place::CREDENTIALS, Place::Agents, Place::Decisions] {
             app.place = place.clone();
@@ -501,18 +500,19 @@ mod tests {
             // vault lock, or now with Restart to update.
             assert!(!text.contains("Later"), "{text}");
         }
-        app.updates.set_auto_install(false);
+        app.host.updates.set_auto_install(false);
         let text = draw(&mut app, size);
         assert!(text.contains("Restart Apassy to install it."), "{text}");
 
-        app.updates
+        app.host
+            .updates
             .set_phase_for_test(Phase::Ready(staged(StagedKind::Image)));
         let text = draw(&mut app, size);
         assert!(text.contains("Apassy 0.3.1 is downloaded."), "{text}");
         assert!(text.contains("Open the disk image"), "{text}");
         assert!(text.contains("Apassy-0.3.1.dmg"), "{text}");
 
-        app.updates.banner_hidden = Some(staged(StagedKind::Image).commit);
+        app.host.updates.banner_hidden = Some(staged(StagedKind::Image).commit);
         let text = draw(&mut app, size);
         assert!(
             !text.contains("Apassy 0.3.1"),
@@ -522,7 +522,7 @@ mod tests {
         let mut newer = staged(StagedKind::App);
         newer.version = "0.3.2".to_owned();
         newer.commit = "0123456789abcdef0123456789abcdef01234567".to_owned();
-        app.updates.set_phase_for_test(Phase::Ready(newer));
+        app.host.updates.set_phase_for_test(Phase::Ready(newer));
         let text = draw(&mut app, size);
         assert!(text.contains("Apassy 0.3.2 is ready."), "{text}");
     }
@@ -534,7 +534,7 @@ mod tests {
         let mut app = unlocked(&dir);
         let ctx = egui::Context::default();
         app.restart_to_update(&ctx);
-        assert!(!app.owner_ui.session.is_locked());
+        assert!(!app.host.session.is_locked());
         assert_eq!(app.status_kind, crate::desktop::StatusKind::Error);
         assert!(
             app.status_text.contains("not running"),
@@ -542,11 +542,12 @@ mod tests {
             app.status_text
         );
 
-        app.updates
+        app.host
+            .updates
             .set_phase_for_test(Phase::Ready(staged(StagedKind::App)));
         app.restart_to_update(&ctx);
         assert!(
-            !app.owner_ui.session.is_locked(),
+            !app.host.session.is_locked(),
             "the idle updater has no files"
         );
     }

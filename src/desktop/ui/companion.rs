@@ -25,22 +25,22 @@ use crate::desktop::companion::{Listener, QUIET_ZONE, QrModules, now};
 /// while the listener is on without one (so that the owner can still turn it off).
 /// `None` otherwise.
 pub(super) fn wifi_view(app: &DesktopApp) -> Option<WifiView> {
-    let devices = app.owner_ui.session.companion_devices().unwrap_or_default();
+    let devices = app.host.session.companion_devices().unwrap_or_default();
     let enabled = app
-        .owner_ui
+        .host
         .session
         .companion_status()
         .is_ok_and(|(setting, _)| setting.enabled);
     if devices.is_empty() && !enabled {
         return None;
     }
-    let failed = match &app.companion.listener {
+    let failed = match &app.host.companion {
         Listener::Failed { message, .. } => Some(message.clone()),
         _ => None,
     };
     Some(WifiView {
         listening: enabled,
-        starting: enabled && matches!(app.companion.listener, Listener::Off),
+        starting: enabled && matches!(app.host.companion, Listener::Off),
         failed,
         devices: devices
             .into_iter()

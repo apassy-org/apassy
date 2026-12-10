@@ -322,7 +322,7 @@ fn file_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     });
     read |= super::save_pressed(app, ctx) && !app.import.path.trim().is_empty();
     if read {
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
     }
     if cancel {
         close_sheet(app, ctx);
@@ -390,7 +390,7 @@ fn preview_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     }
     import |= super::save_pressed(app, ctx) && app.import.selected_count() > 0;
     if import {
-        let imported = app.import.run(&mut app.owner_ui.session);
+        let imported = app.import.run(&mut app.host.session);
         app.set_ok(format!(
             "Imported {}.",
             count(imported, "credential", "credentials")
@@ -645,11 +645,11 @@ mod tests {
 
     fn app_with_vault(dir: &TempDir) -> DesktopApp {
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("import.db"), PASS)
             .expect("create");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         app
     }
 
@@ -748,7 +748,7 @@ mod tests {
     fn add_database(app: &mut DesktopApp, name: &str) {
         let mut secrets = SecretForm::default();
         secrets.password = "SYNTH-OP-existing".to_owned();
-        app.owner_ui
+        app.host
             .session
             .add(
                 &ItemDraft {
@@ -766,7 +766,7 @@ mod tests {
 
     fn names(app: &DesktopApp) -> Vec<(String, CredentialKind)> {
         let mut rows: Vec<_> = app
-            .owner_ui
+            .host
             .session
             .search("")
             .expect("search")
@@ -872,7 +872,7 @@ mod tests {
                 ("Stripe test key".to_owned(), CredentialKind::ApiKey),
             ]
         );
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         assert_eq!(session.search("1password").expect("search").len(), 2);
         assert_eq!(session.search("synthetic").expect("search").len(), 2);
         // No agent gets access.
@@ -899,7 +899,7 @@ mod tests {
         app.import.path = file.display().to_string();
 
         app.ui.sheet = Some(Sheet::Import);
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         assert!(app.import.has_preview());
         close_sheet(&mut app, &ctx);
         assert!(!app.import.has_preview());
@@ -907,27 +907,27 @@ mod tests {
 
         // Back.
         app.ui.sheet = Some(Sheet::Import);
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         app.import.forget();
         let text = frames(&ctx, &mut app, Vec::new());
         assert!(text.contains("Export file"), "{text}");
 
         // Lock from the app.
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         assert!(app.import.has_preview());
         app.lock_vault(None);
         assert!(!app.import.has_preview());
 
         // A lock by another path (for example a backup) drops it at the next frame.
-        app.owner_ui.session.unlock(PASS).expect("unlock");
-        app.import.read(&app.owner_ui.session);
+        app.host.session.unlock(PASS).expect("unlock");
+        app.import.read(&app.host.session);
         assert!(app.import.has_preview());
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         frames(&ctx, &mut app, Vec::new());
         assert!(!app.import.has_preview());
         assert_eq!(app.ui.sheet, None);
         // Nothing was imported.
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         assert!(names(&app).is_empty());
     }
 
@@ -945,9 +945,9 @@ mod tests {
         let ctx = egui::Context::default();
         app.ui.sheet = Some(Sheet::Import);
         app.import.path = file.display().to_string();
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         app.import.select_all(true);
-        assert_eq!(app.import.run(&mut app.owner_ui.session), 2);
+        assert_eq!(app.import.run(&mut app.host.session), 2);
         let text = frames(&ctx, &mut app, Vec::new());
         assert!(text.contains("Find Duplicates…"), "{text}");
 
@@ -1001,9 +1001,9 @@ mod tests {
         let ctx = egui::Context::default();
         app.ui.sheet = Some(Sheet::Import);
         app.import.path = file.display().to_string();
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         app.import.select_all(true);
-        assert_eq!(app.import.run(&mut app.owner_ui.session), 1);
+        assert_eq!(app.import.run(&mut app.host.session), 1);
         let text = frames(&ctx, &mut app, Vec::new());
         for shown in ["Imported 1 credential.", "Problems", "Too big"] {
             assert!(text.contains(shown), "missing {shown}: {text}");
@@ -1030,10 +1030,10 @@ mod tests {
             ],
         );
         app.import.path = file.display().to_string();
-        app.import.read(&app.owner_ui.session);
+        app.import.read(&app.host.session);
         app.import.select_all(true);
-        assert_eq!(app.import.run(&mut app.owner_ui.session), 6);
-        let session = &mut app.owner_ui.session;
+        assert_eq!(app.import.run(&mut app.host.session), 6);
+        let session = &mut app.host.session;
         let rows = session.search("").expect("search");
         assert_eq!(rows.len(), 6);
         for row in rows {

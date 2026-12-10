@@ -223,18 +223,28 @@ fn logs_filter_the_rows_and_open_a_cloud_run() {
     let cloud = data.events[1].key();
     let mut app = app_with(&dir, Place::Logs, ActivityScope::default(), data);
     let text = frames(&mut app, 4);
-    // The rows of the fixture end a few minutes before now: just after midnight (UTC)
-    // they are all yesterday's, so the first day header is one of the two.
+    // The newest fixture row is a few minutes old. Just after local midnight,
+    // every row belongs to Yesterday. Only the Today group shows column titles.
+    let has_today = text.lines().any(|line| line == "Today");
     assert!(
-        text.contains("Today") || text.contains("Yesterday"),
+        has_today || text.lines().any(|line| line == "Yesterday"),
         "a day header: {text}"
     );
-    for expected in [
+    for title in [
         "Time",
         "Environment",
+        "Agent",
         "Event",
         "Credential",
         "Outcome",
+    ] {
+        assert_eq!(
+            text.lines().any(|line| line == title),
+            has_today,
+            "{title}: {text}"
+        );
+    }
+    for expected in [
         "Mac mini (studio)",
         "Allowed by bouncer",
         "Allowed on iPhone",
@@ -331,8 +341,8 @@ fn a_notification_of_an_activity_line_opens_logs() {
     app.ui.activity_scope.project = Some("shop".to_owned());
     let destination = NotificationDestination::Event {
         key: EventKey::Activity(7),
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     };
     super::decisions::route_notification(&mut app, destination);
     assert_eq!(app.place, Place::Logs);

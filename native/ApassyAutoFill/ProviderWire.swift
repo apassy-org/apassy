@@ -117,6 +117,27 @@ struct AutofillListCall: Encodable {
 struct ItemCall: Encodable {
     let op: String
     let id: UInt64
+    let selection: FillSelection
+}
+
+struct FillSelection: Encodable, Hashable {
+    let vault: String
+    let service: String?
+}
+
+struct AutoFillRecord {
+    let vault: String
+    let id: UInt64
+
+    var identifier: String { "v1/\(vault)/\(id)" }
+
+    static func parse(_ text: String?) -> Self? {
+        guard let parts = text?.split(separator: "/", omittingEmptySubsequences: false),
+              parts.count == 3, parts[0] == "v1", parts[1].utf8.count == 64,
+              let id = UInt64(parts[2])
+        else { return nil }
+        return Self(vault: String(parts[1]), id: id)
+    }
 }
 
 struct IdentitiesCall: Encodable {
@@ -194,6 +215,7 @@ struct FillEntry: Decodable, Equatable {
 struct FillListAnswer: Decodable {
     let matches: [FillEntry]
     let others: [FillEntry]
+    var vaultId: String? = nil
 }
 
 /// The username and the password of one login. Handed to macOS at once, never kept.
@@ -223,6 +245,7 @@ struct IdentitiesAnswer: Decodable {
     let identities: [LoginIdentity]
     let passkeys: [PasskeyEntry]
     let totp: [CodeIdentity]
+    var vaultId: String? = nil
 }
 
 // MARK: - Coding

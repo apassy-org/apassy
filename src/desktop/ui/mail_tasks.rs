@@ -13,7 +13,7 @@ pub(super) fn pending_count(app: &DesktopApp) -> usize {
     let Some(approvals) = app.approvals() else {
         return 0;
     };
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return 0;
     };
     approvals.mail_tasks().pending_count(&epoch).unwrap_or(0)
@@ -23,7 +23,7 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let Some(approvals) = app.approvals() else {
         return;
     };
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return;
     };
     let tasks = match approvals.mail_tasks().list_for_owner(&epoch) {
@@ -187,8 +187,7 @@ impl DesktopApp {
             return;
         };
         let result = self
-            .owner_ui
-            .session
+            .host.session
             .with_vault(|vault| {
                 // Keep the current vault locked while the registry checks the proof's
                 // exact task digest and epoch and activates the pending proposal.
@@ -236,7 +235,7 @@ impl DesktopApp {
         let Some(approvals) = self.approvals() else {
             return;
         };
-        let result = self.owner_ui.session.with_vault(|vault| {
+        let result = self.host.session.with_vault(|vault| {
             if revoke {
                 approvals
                     .mail_tasks()

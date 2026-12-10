@@ -70,12 +70,12 @@ fn app_in(dir: &TempDir) -> DesktopApp {
 /// Create a vault on the Create screen with `name` (blank for the default).
 fn create(app: &mut DesktopApp, name: &str, pass: &str) {
     let ctx = egui::Context::default();
-    app.vault_list.name_input = name.to_owned();
+    app.vault_name_input = name.to_owned();
     app.owner_ui.passphrase.push_str(pass);
     app.owner_ui.passphrase_confirm.push_str(pass);
     start::create_vault(app, &ctx);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "create failed: {}",
         app.status_text
     );
@@ -83,7 +83,8 @@ fn create(app: &mut DesktopApp, name: &str, pass: &str) {
 
 /// The ID of the listed vault `name`.
 fn id_of(app: &DesktopApp, name: &str) -> String {
-    app.vault_list
+    app.host
+        .vault_list
         .registry
         .entries()
         .iter()
@@ -94,7 +95,8 @@ fn id_of(app: &DesktopApp, name: &str) -> String {
 
 fn path_of(app: &DesktopApp, name: &str) -> PathBuf {
     let id = id_of(app, name);
-    app.vault_list
+    app.host
+        .vault_list
         .registry
         .get(&id)
         .map(|entry| entry.path.clone())
@@ -112,7 +114,7 @@ fn mode(path: &Path) -> u32 {
 fn add_item(app: &mut DesktopApp, name: &str) -> u64 {
     let mut secrets = SecretForm::default();
     secrets.token = CANARY.to_owned();
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -126,7 +128,7 @@ fn add_item(app: &mut DesktopApp, name: &str) -> u64 {
 }
 
 fn unlock(app: &mut DesktopApp, pass: &str) {
-    app.owner_ui.session.unlock(pass).expect("unlock");
+    app.host.session.unlock(pass).expect("unlock");
 }
 
 /// Create asks for a name. New vaults go to `<data dir>/vaults/<name>.db`, and the
@@ -169,7 +171,7 @@ fn create_asks_for_a_name_and_lists_the_vault() {
         "{}",
         app.status_text
     );
-    app.vault_list.name_input = " PERSONAL ".to_owned();
+    app.vault_name_input = " PERSONAL ".to_owned();
     start::create_vault(&mut app, &ctx);
     assert!(
         app.status_text.contains("Another vault has the name"),
@@ -180,7 +182,7 @@ fn create_asks_for_a_name_and_lists_the_vault() {
         app.owner_ui.passphrase, PASS_B,
         "a refused name keeps the typed passphrase"
     );
-    assert_eq!(app.vault_list.registry.entries().len(), 1);
+    assert_eq!(app.host.vault_list.registry.entries().len(), 1);
     app.owner_ui.passphrase.clear();
     app.owner_ui.passphrase_confirm.clear();
     create(&mut app, "Client Work", PASS_B);
@@ -377,7 +379,7 @@ fn settings_show_how_the_bouncer_model_starts() {
         },
         Host::none(),
     );
-    app.model_server = Some(Arc::clone(&server));
+    app.host.model_server = Some(Arc::clone(&server));
     super::open_settings(&mut app, SettingsSection::Bouncer);
     let text = frames(&mut app);
     for expected in [
@@ -539,7 +541,7 @@ fn settings_offer_the_model_install_and_name_a_launch_agent() {
         assert!(std::time::Instant::now() < deadline, "no LaunchAgent");
         std::thread::sleep(Duration::from_millis(20));
     }
-    app.model_server = Some(Arc::clone(&server));
+    app.host.model_server = Some(Arc::clone(&server));
     super::open_settings(&mut app, SettingsSection::Bouncer);
     let remove = format!(
         "launchctl bootout gui/$(id -u)/com.example.bouncer\nrm {}",
@@ -684,7 +686,7 @@ fn settings_show_start_now_and_the_first_start_download() {
         None,
         Duration::from_secs(1),
     );
-    app.model_server = Some(Arc::clone(&server));
+    app.host.model_server = Some(Arc::clone(&server));
     super::open_settings(&mut app, SettingsSection::Bouncer);
 
     // laya-serve is missing: "Cannot start" and no "Start now".
@@ -771,7 +773,7 @@ fn settings_offer_the_weights_download_again_after_it_failed() {
         None,
         Duration::from_secs(1),
     );
-    app.model_server = Some(Arc::clone(&server));
+    app.host.model_server = Some(Arc::clone(&server));
     super::open_settings(&mut app, SettingsSection::Bouncer);
     // A run finds no environment.
     assert!(crate::broker::model_server::ModelGate::before_model(&*server).is_err());
@@ -814,7 +816,7 @@ fn settings_show_the_vault_file_one_time() {
     let place = super::vaults::short_location(
         &path_of(&app, "Personal"),
         home.as_deref(),
-        &app.vault_list.data_dir,
+        &app.host.vault_list.data_dir,
     );
     assert!(text.contains(&place), "{place}: {text}");
 
@@ -836,7 +838,7 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
     let mut app = app_in(&dir);
     create(&mut app, "Alpha", PASS_A);
     let (_, alpha_token) = app
-        .owner_ui
+        .host
         .session
         .register_agent("Alpha agent")
         .expect("register");
@@ -846,7 +848,7 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
     let alpha = id_of(&app, "Alpha");
     let socket = dir.path().join("s").join("broker.sock");
     app.start_broker(&socket);
-    let BrokerState::Running(handle) = &app.broker else {
+    let BrokerState::Running(handle) = &app.host.broker else {
         panic!("the broker did not start");
     };
     let approvals = Arc::clone(handle.approvals());
@@ -861,10 +863,10 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
             OwnerCheck::passphrase(PASS_B),
         )
         .expect("owner check");
-    app.owner_ui.session.reveal(item, proof).expect("reveal");
-    assert!(app.owner_ui.session.revealed_value(item, "token").is_some());
+    app.host.session.reveal(item, proof).expect("reveal");
+    assert!(app.host.session.revealed_value(item, "token").is_some());
     let (agent, beta_token) = app
-        .owner_ui
+        .host
         .session
         .register_agent("Beta agent")
         .expect("register");
@@ -888,7 +890,7 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
 
     // A run waits in Beta: a wait record in the vault and a card in the queue.
     let ticket = {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().expect("vault");
         guard
             .as_mut()
@@ -941,16 +943,16 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
 
     // Alpha is in the shared slot, locked.
     let alpha_path = path_of(&app, "Alpha");
-    assert_eq!(app.owner_ui.session.vault_path(), Some(alpha_path.clone()));
-    assert!(app.owner_ui.session.is_locked());
+    assert_eq!(app.host.session.vault_path(), Some(alpha_path.clone()));
+    assert!(app.host.session.is_locked());
     {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().expect("vault");
         let open = guard.as_ref().expect("a vault in the slot");
         assert_eq!(open.path(), alpha_path);
         assert!(open.is_locked());
     }
-    assert_eq!(app.vault_list.current.as_deref(), Some(alpha.as_str()));
+    assert_eq!(app.host.vault_list.current.as_deref(), Some(alpha.as_str()));
     assert_eq!(
         Registry::read(&data_dir(&dir))
             .expect("read")
@@ -965,7 +967,7 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
     assert!(app.place.is_credentials());
     assert!(app.selected_item_id.is_none());
     assert!(app.search.is_empty());
-    assert!(app.owner_ui.session.revealed_value(item, "token").is_none());
+    assert!(app.host.session.revealed_value(item, "token").is_none());
     assert!(app.owner_ui.fresh_token.is_none());
     assert!(app.owner_ui.selected_agent.is_none());
     assert!(app.owner_ui.exec_dir_inputs.is_empty());
@@ -1010,7 +1012,7 @@ fn a_switch_ends_waiting_runs_and_clears_the_state_of_the_vault() {
     // Back in Beta, the run that waited has its entry with the switch text.
     app.switch_vault(&id_of(&app, "Beta"), Some(&ctx));
     unlock(&mut app, PASS_B);
-    let rows = app.owner_ui.session.activity(20).expect("activity");
+    let rows = app.host.session.activity(20).expect("activity");
     let ended: Vec<_> = rows
         .iter()
         .filter(|row| row.reason.starts_with(ENDED_BY_SWITCH))
@@ -1034,8 +1036,8 @@ fn start_opens_the_last_used_vault_locked() {
     }
     let mut app = app_in(&dir);
     app.open_last_vault(None);
-    assert!(app.owner_ui.session.has_file());
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.has_file());
+    assert!(app.host.session.is_locked());
     assert_eq!(app.current_vault_name().as_deref(), Some("Alpha"));
     let text = frames(&mut app);
     assert!(text.contains("Apassy is locked"), "{text}");
@@ -1049,7 +1051,7 @@ fn start_opens_the_last_used_vault_locked() {
     assert_eq!(app.current_vault_name().as_deref(), Some("Beta"));
     unlock(&mut app, PASS_B);
     assert!(
-        app.owner_ui.session.unlock(PASS_A).is_err(),
+        app.host.session.unlock(PASS_A).is_err(),
         "each vault has its passphrase"
     );
 }
@@ -1067,14 +1069,14 @@ fn remove_from_list_keeps_the_file_and_rename_checks_the_name() {
     let beta = id_of(&app, "Beta");
     let alpha_path = path_of(&app, "Alpha");
 
-    app.vault_list.name_input = "alpha".to_owned();
+    app.vault_name_input = "alpha".to_owned();
     assert!(!app.rename_vault(&beta));
     assert!(
         app.status_text.contains("Another vault"),
         "{}",
         app.status_text
     );
-    app.vault_list.name_input = "Gamma".to_owned();
+    app.vault_name_input = "Gamma".to_owned();
     assert!(app.rename_vault(&beta));
     assert_eq!(app.current_vault_name().as_deref(), Some("Gamma"));
 
@@ -1120,7 +1122,7 @@ fn a_missing_vault_file_is_shown_and_can_be_removed() {
     unlock(&mut app, PASS_A);
 
     app.switch_vault(&beta, None);
-    assert!(!app.owner_ui.session.is_locked(), "Alpha stays open");
+    assert!(!app.host.session.is_locked(), "Alpha stays open");
     assert_eq!(
         app.ui.sheet,
         Some(Sheet::Vault(VaultSheet::Missing { id: beta.clone() }))
@@ -1136,14 +1138,14 @@ fn a_missing_vault_file_is_shown_and_can_be_removed() {
 
     // At the next start the list names Beta last. The welcome screen shows the
     // problem and the list.
-    let mut list = app.vault_list.registry.clone();
+    let mut list = app.host.vault_list.registry.clone();
     list.mark_opened(&beta, crate::vaults::now()).expect("mark");
     list.save(&data_dir(&dir)).expect("save");
     drop(app);
     let mut app = app_in(&dir);
     app.open_last_vault(None);
-    assert!(!app.owner_ui.session.has_file());
-    assert_eq!(app.vault_list.missing.as_deref(), Some(beta.as_str()));
+    assert!(!app.host.session.has_file());
+    assert_eq!(app.host.vault_list.missing.as_deref(), Some(beta.as_str()));
     let text = frames(&mut app);
     for expected in [
         "Welcome to Apassy",
@@ -1155,7 +1157,7 @@ fn a_missing_vault_file_is_shown_and_can_be_removed() {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
     assert!(app.remove_vault(&beta));
-    assert!(app.vault_list.missing.is_none());
+    assert!(app.host.vault_list.missing.is_none());
     let text = frames(&mut app);
     assert!(!text.contains("is missing"), "{text}");
 }
@@ -1174,12 +1176,12 @@ fn open_and_restore_add_the_file_to_the_list() {
     let text = frames(&mut app);
     assert!(text.contains("client-x"), "the name from the file: {text}");
     app.open_vault_file(&outside.display().to_string(), None);
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
     assert_eq!(app.current_vault_name().as_deref(), Some("client-x"));
     assert_eq!(app.ui.start, Step::Home);
     app.open_vault_file(&outside.display().to_string(), None);
     assert_eq!(
-        app.vault_list.registry.entries().len(),
+        app.host.vault_list.registry.entries().len(),
         1,
         "no second entry"
     );
@@ -1187,18 +1189,18 @@ fn open_and_restore_add_the_file_to_the_list() {
     // A backup of client-x, restored as a new vault with a name.
     unlock(&mut app, PASS_A);
     let backup = dir.path().join("client-x.backup");
-    app.owner_ui.session.backup(&backup).expect("backup");
+    app.host.session.backup(&backup).expect("backup");
     let ctx = egui::Context::default();
     app.owner_ui.restore_source = backup.display().to_string();
-    app.vault_list.name_input = "Restored X".to_owned();
+    app.vault_name_input = "Restored X".to_owned();
     app.owner_ui.passphrase.push_str(PASS_A);
     start::restore_now(&mut app, &ctx);
     assert!(app.owner_ui.passphrase.is_empty());
     assert_eq!(app.current_vault_name().as_deref(), Some("Restored X"));
     let restored = path_of(&app, "Restored X");
     assert!(restored.ends_with("vaults/restored-x.db"), "{restored:?}");
-    assert!(app.owner_ui.session.is_locked());
-    assert_eq!(app.vault_list.registry.entries().len(), 2);
+    assert!(app.host.session.is_locked());
+    assert_eq!(app.host.vault_list.registry.entries().len(), 2);
 }
 
 /// Draw one frame with `events` and two without, at the tall size, in one context.
@@ -1295,7 +1297,7 @@ fn folder_sheets_create_nested_rename_move_and_delete() {
     let filed = add_item(&mut app, "Filed key");
     add_item(&mut app, "Loose key");
     let folder_of = |app: &DesktopApp, id: u64| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.item_folder(id))
             .expect("open")
@@ -1416,7 +1418,7 @@ fn folder_sheets_create_nested_rename_move_and_delete() {
         app.status_text
     );
     assert!(
-        app.owner_ui.session.details(filed).is_ok(),
+        app.host.session.details(filed).is_ok(),
         "the credential stays"
     );
 
@@ -1471,7 +1473,7 @@ fn fake_key(prefix: &str, len: usize) -> String {
 
 /// Paste `text` as the owner does in New Credential, at the top level.
 fn paste(app: &mut DesktopApp, text: &str) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .add_detected(text, None)
         .expect("add pasted credential")[0]
@@ -1479,7 +1481,7 @@ fn paste(app: &mut DesktopApp, text: &str) -> u64 {
 }
 
 fn register(app: &mut DesktopApp, name: &str) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.register_agent(name))
         .expect("open")
@@ -1491,7 +1493,7 @@ fn register(app: &mut DesktopApp, name: &str) -> u64 {
 fn record_use(app: &mut DesktopApp, item_id: u64, agent_id: u64, command: &str) {
     use crate::broker::action_kind::ActionKind;
     use crate::vault::usage::{NewItemUse, UseDecidedBy, UseOutcome};
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.record_item_use(&NewItemUse {
@@ -1525,7 +1527,7 @@ fn a_credential_lists_and_revokes_bouncer_evaluation_permission_without_authenti
     create(&mut app, "Personal", PASS_A);
     let item_id = add_item(&mut app, "Deploy key");
     let agent_id = register(&mut app, "Claude Code");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| -> crate::vault::VaultResult<()> {
             let revision = vault.details(item_id)?.summary.revision;
@@ -1564,11 +1566,7 @@ fn a_credential_lists_and_revokes_bouncer_evaluation_permission_without_authenti
     }
     assert!(!text.contains(CANARY), "the secret stays masked");
     assert!(!text.contains("synthetic-script-binding"), "{text}");
-    let scopes = app
-        .owner_ui
-        .session
-        .evaluation_scopes(item_id)
-        .expect("scopes");
+    let scopes = app.host.session.evaluation_scopes(item_id).expect("scopes");
     assert_eq!(scopes.len(), 1);
     assert_eq!(
         scopes[0].command_binding.as_deref(),
@@ -1580,7 +1578,7 @@ fn a_credential_lists_and_revokes_bouncer_evaluation_permission_without_authenti
         "removing a legacy record starts no owner check"
     );
     assert!(
-        app.owner_ui
+        app.host
             .session
             .evaluation_scopes(item_id)
             .expect("scopes")
@@ -1588,7 +1586,7 @@ fn a_credential_lists_and_revokes_bouncer_evaluation_permission_without_authenti
     );
     assert!(!frames(&mut app).contains("Stored bouncer scopes"));
     assert!(
-        !app.owner_ui
+        !app.host
             .session
             .remove_evaluation_scope(scopes[0].id)
             .expect("idempotent removal")
@@ -1611,7 +1609,7 @@ fn the_credential_page_lists_rules_and_removing_an_exception_asks_for_the_owner(
     create(&mut app, "Personal", PASS_A);
     let id = add_item(&mut app, "Deploy key");
     let agent = register(&mut app, "Claude Code");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| -> crate::vault::VaultResult<()> {
             vault.add_agent_exception(agent, id, ExceptionKind::Never)?;
@@ -1685,7 +1683,7 @@ fn the_credential_page_lists_rules_and_removing_an_exception_asks_for_the_owner(
         check.request
     );
     let still = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.item_exceptions(id))
         .expect("open")
@@ -1694,7 +1692,7 @@ fn the_credential_page_lists_rules_and_removing_an_exception_asks_for_the_owner(
     app.confirm_owner_now(OwnerCheck::passphrase(PASS_A))
         .expect("owner check");
     let left = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.item_exceptions(id))
         .expect("open")
@@ -1710,7 +1708,7 @@ fn the_credential_page_lists_rules_and_removing_an_exception_asks_for_the_owner(
         "a stricter change needs no check"
     );
     let answers = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.answers_for_item(id))
         .expect("open")
@@ -1734,13 +1732,13 @@ fn always_ask_turns_on_at_once_and_off_after_the_owner_check() {
     let id = add_item(&mut app, "Careful key");
     app.select_item(id.to_string());
     let always_ask = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.always_ask(id))
             .expect("open")
             .expect("read")
     };
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     let ctx = egui::Context::default();
     super::items::set_always_ask(&mut app, &ctx, &details, true);
     assert!(app.owner.check.is_none(), "turning it on needs no check");
@@ -1779,7 +1777,7 @@ fn remembering_from_history_needs_the_owner_check_for_that_item() {
     let id = add_item(&mut app, "Devbox key");
     let other = add_item(&mut app, "Other key");
     let decision = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -1858,7 +1856,7 @@ fn remembering_from_history_needs_the_owner_check_for_that_item() {
         codes: false,
     };
     let answer = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.answer_for(id, KEY, ActionKind::Change, AnswerScope::Project))
             .expect("open")
@@ -1902,7 +1900,7 @@ fn remembering_from_history_needs_the_owner_check_for_that_item() {
         .authorize(for_other.clone(), OwnerCheck::passphrase(PASS_A))
         .expect("owner check");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .remember_from_decision(&for_other, proof)
             .is_err()
@@ -1943,13 +1941,13 @@ fn the_development_key_question_and_its_answers() {
     let second = paste(&mut app, &fake_key("sk-ant-api03-", 41));
     let state = |app: &DesktopApp, id: u64| {
         let declaration = app
-            .owner_ui
+            .host
             .session
             .declaration(id)
             .expect("read")
             .expect("declaration");
         let sources = app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.declaration_sources(id))
             .expect("open")
@@ -1958,7 +1956,7 @@ fn the_development_key_question_and_its_answers() {
     };
     let (_, _, risk_before) = state(&app, first);
     let declaration = |app: &DesktopApp, id: u64| {
-        app.owner_ui
+        app.host
             .session
             .declaration(id)
             .expect("read")
@@ -2046,7 +2044,7 @@ fn the_development_key_question_and_its_answers() {
     let mut secrets = SecretForm::default();
     secrets.password = CANARY.to_owned();
     let login = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -2087,7 +2085,7 @@ fn every_variant_of_the_credential_page_draws_at_default_and_minimum_sizes() {
     let mut secrets = SecretForm::default();
     secrets.password = CANARY.to_owned();
     let login = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -2106,10 +2104,10 @@ fn every_variant_of_the_credential_page_draws_at_default_and_minimum_sizes() {
         "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
     );
     let archived = add_item(&mut app, "Old key");
-    app.owner_ui.session.archive(archived).expect("archive");
+    app.host.session.archive(archived).expect("archive");
     let ruled = add_item(&mut app, "Ruled key");
     let agent = register(&mut app, "Claude Code");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| -> crate::vault::VaultResult<()> {
             vault.add_agent_exception(agent, ruled, ExceptionKind::AlwaysAsk)?;
@@ -2362,7 +2360,7 @@ impl FolderWindow {
 
 /// The folders of `id`, first folder first.
 fn folders_of(app: &DesktopApp, id: u64) -> Vec<String> {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.item_folders(id))
         .expect("open")
@@ -2422,7 +2420,7 @@ fn add_to_folder_keeps_the_first_folder() {
     assert_eq!(app.status_text, "Added 1 credential to Home.");
     assert_eq!(folders_of(&app, id), [work.clone(), home.clone()]);
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.item_folder(id))
             .expect("open")
@@ -2466,7 +2464,7 @@ fn add_to_folder_keeps_the_first_folder() {
     assert_eq!(app.ui.move_undo_kind, FolderUndo::Added);
     // The history names every folder after the change.
     let events = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.item_events(id, 10))
         .expect("open")

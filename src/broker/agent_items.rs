@@ -679,7 +679,7 @@ fn waiting(request_id: u64) -> WireResponse {
 fn dismissed() -> WireResponse {
     WireResponse::failure(
         codes::DISMISSED,
-        "The owner dismissed this request. Do not ask again for the same credential now; tell the user.",
+        "The owner declined to add this credential.",
     )
 }
 
@@ -2525,10 +2525,7 @@ fn ask_first(
 
 /// The answer for an item. It has no secret value.
 fn item_answer(vault: &Vault, item_id: u64, created: bool, note: &str) -> Value {
-    let title = vault
-        .details(item_id)
-        .map(|details| details.summary.title)
-        .unwrap_or_default();
+    let title = vault.item_title(item_id).unwrap_or_default();
     let binding = vault.process_binding(item_id).ok().flatten();
     let environment = vault
         .declaration(item_id)
@@ -2560,9 +2557,30 @@ fn item_answer(vault: &Vault, item_id: u64, created: bool, note: &str) -> Value 
 fn request_answer(
     vault: &Vault,
     item_id: u64,
+    request: &crate::vault::agent_items::CredentialRequest,
     asked: &[crate::vault::request_fields::RequestField],
 ) -> Value {
-    let mut answer = item_answer(vault, item_id, true, NOTE_CREATED);
+    let created = vault
+        .item_origin(item_id)
+        .ok()
+        .flatten()
+        .is_some_and(|item| {
+            item.origin.tool == OriginTool::AskOwner
+                && item.origin.agent_id == request.agent_id
+                && item.origin.project_key == request.project_key
+                && item.created_at >= request.created_at
+        })
+        && vault
+            .agent_credential_requests(request.agent_id)
+            .is_ok_and(|requests| {
+                !requests.iter().any(|other| {
+                    other.id != request.id
+                        && other.state == CredentialRequestState::Saved
+                        && other.item_id == Some(item_id)
+                })
+            });
+    let note = if created { NOTE_FIELDS } else { NOTE_LINKED };
+    let mut answer = item_answer(vault, item_id, created, note);
     let mut fields: Vec<Value> = vault
         .field_envs(item_id)
         .unwrap_or_default()
@@ -2570,19 +2588,32 @@ fn request_answer(
         .map(|field| json!({"name": field.label, "env_name": field.env_name, "secret": field.secret}))
         .collect();
     // One field: the item has its one variable; the label is the agent's.
-    if fields.is_empty()
+    if created
+        && fields.is_empty()
         && let [one] = asked
         && let Some(env_name) = answer.get("env_name").and_then(Value::as_str)
     {
         fields.push(json!({"name": one.name, "env_name": env_name, "secret": one.secret}));
     }
+    if !created
+        && fields.is_empty()
+        && let Ok(Some(binding)) = vault.process_binding(item_id)
+    {
+        let secret = vault
+            .field_summaries(item_id)
+            .ok()
+            .and_then(|fields| fields.into_iter().find(|field| field.name == binding.field))
+            .is_none_or(|field| field.secret);
+        let label = crate::vault::custom_detail_label(&binding.field).unwrap_or(binding.field);
+        fields.push(json!({"name": label, "env_name": binding.env_name, "secret": secret}));
+    }
     if !fields.is_empty() {
         answer["fields"] = Value::Array(fields);
-        answer["note"] = json!(NOTE_FIELDS);
     }
     answer
 }
 
+const NOTE_LINKED: &str = "The owner chose a credential that is already in Apassy. You never get a value. Use the item_id in apassy_run_with_secrets: your command gets each field under the env_name listed here, which can differ from the names you asked for. The bouncer decides each use.";
 const NOTE_FIELDS: &str = "Apassy saved the credential. You never get a value. Use the item_id in apassy_run_with_secrets: your command gets each field under its env_name. The bouncer decides each use.";
 const NOTE_CREATED: &str = "Apassy saved the credential. You never get the value. Use the item_id in apassy_run_with_secrets and the env_name in your command; the bouncer decides each use.";
 const NOTE_EXISTS: &str = "A credential that this agent added before has this value. Apassy created nothing and returns that credential.";
@@ -3088,18 +3119,23 @@ pub(super) fn ask_owner(
         // ADR 0025 §6: the same request is the agent, the project, and the name. A retry
         // with other words for the purpose waits for the same answer.
         let same = mine.iter().rev().find(|known| known.same_as(&wanted));
-        match same.map(|known| (known.state, known.item_id, known.decided_at, known.id)) {
-            Some((CredentialRequestState::Open, _, _, id)) => {
-                vault.remember_request_fields(id, &fields, waiting_until);
-                (id, false)
+        match same {
+            Some(request) if request.state == CredentialRequestState::Open => {
+                vault.remember_request_fields(request.id, &fields, waiting_until);
+                (request.id, false)
             }
-            Some((CredentialRequestState::Saved, Some(item_id), ..))
-                if vault.details(item_id).is_ok() =>
+            Some(request)
+                if request.state == CredentialRequestState::Saved
+                    && let Some(item_id) = request.item_id
+                    && vault.details(item_id).is_ok() =>
             {
-                return WireResponse::success(request_answer(vault, item_id, &fields));
+                return WireResponse::success(request_answer(vault, item_id, request, &fields));
             }
-            Some((CredentialRequestState::Dismissed, _, Some(at), _))
-                if at.saturating_add(DISMISSED_REPEAT_SECONDS) > now =>
+            Some(request)
+                if request.state == CredentialRequestState::Dismissed
+                    && request
+                        .decided_at
+                        .is_some_and(|at| at.saturating_add(DISMISSED_REPEAT_SECONDS) > now) =>
             {
                 return dismissed();
             }
@@ -3172,6 +3208,7 @@ pub(super) fn ask_owner(
             }
         }
     };
+    ctx.approvals.notify_watchers();
     if created {
         ctx.approvals.notify_owner();
     }
@@ -3189,13 +3226,15 @@ pub(super) fn ask_owner(
                     && let Some(item_id) = known.item_id
                 {
                     super::operations::observed_effect();
-                    return WireResponse::success(request_answer(vault, item_id, &fields));
+                    return WireResponse::success(request_answer(vault, item_id, &known, &fields));
                 }
                 let _ = vault.settle_credential_request(
                     request_id,
                     crate::vault::agent_items::RequestOutcome::Dismissed,
                 );
             }
+            drop(guard);
+            ctx.approvals.notify_watchers();
             ctx.approvals.notify_owner();
             return super::operations::cancelled_response();
         }
@@ -3213,7 +3252,9 @@ pub(super) fn ask_owner(
                         if vault.details(item_id).is_ok() =>
                     {
                         super::operations::observed_effect();
-                        return WireResponse::success(request_answer(vault, item_id, &fields));
+                        return WireResponse::success(request_answer(
+                            vault, item_id, &known, &fields,
+                        ));
                     }
                     (CredentialRequestState::Open, _) => {}
                     _ => return dismissed(),
@@ -3465,6 +3506,63 @@ pub(super) fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_link_returns_existing_when_another_request_saved_the_item() {
+        use crate::vault::agent_items::RequestOutcome;
+        use crate::vault::request_fields::{RequestFieldSpec, normalize_fields};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault =
+            Vault::create(&directory.path().join("test.apassy"), "Test passphrase").unwrap();
+        vault.unlock("Test passphrase").unwrap();
+        let (agent, _) = vault.register_agent("Test agent").unwrap();
+        let mut request = NewCredentialRequest {
+            agent_id: agent.id,
+            agent_name: agent.name,
+            project_key: "test-project".to_owned(),
+            project_label: "Test project".to_owned(),
+            name: "First test credential".to_owned(),
+            purpose: "For a test.".to_owned(),
+            where_to_get: String::new(),
+            folder: None,
+        };
+        // Set up both rows directly. The broker allows only one waiting call per agent.
+        let saving = vault.open_credential_request(&request).unwrap();
+        request.name = "Second test credential".to_owned();
+        let linking = vault.open_credential_request(&request).unwrap();
+        let fields = normalize_fields(&[RequestFieldSpec {
+            name: "Token".to_owned(),
+            env_name: Some("SYNTHETIC_TOKEN".to_owned()),
+            secret: true,
+            kind: None,
+        }])
+        .unwrap();
+        let item_id = vault
+            .save_fields_for_request(
+                saving,
+                &fields,
+                &[SecretValue::new("synthetic-value".into())],
+                None,
+            )
+            .unwrap()
+            .item
+            .id;
+        let saved = vault.credential_request(saving).unwrap();
+        assert_eq!(
+            request_answer(&vault, item_id, &saved, &fields)["created"],
+            true
+        );
+
+        vault
+            .settle_credential_request(linking, RequestOutcome::Saved { item_id })
+            .unwrap();
+        let linked = vault.credential_request(linking).unwrap();
+        let reply = request_answer(&vault, item_id, &linked, &fields);
+        assert_eq!(reply["item_id"], item_id);
+        assert_eq!(reply["created"], false);
+        assert_eq!(reply["note"], NOTE_LINKED);
+    }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| (*p).to_owned()).collect()

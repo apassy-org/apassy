@@ -35,7 +35,7 @@ The protocol is one JSON line in and one JSON line out.
 
 | Path in `Apassy.app/Contents` | Program | Bundle ID or signing ID | Entitlements |
 | --- | --- | --- | --- |
-| `MacOS/apassy` | Rust desktop app, main executable | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
+| `MacOS/apassy` | Main executable. egui by default. | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
 | `MacOS/apassy-mcp` | Rust MCP adapter for agents | `com.wydrox.apassy.mcp` | none |
 | `MacOS/apassy-browser-guard` | Swift caller check of the browser host (`native/ApassyBrowserGuard`) | `com.wydrox.apassy.browser-guard` | none |
 | `MacOS/apassy-helper` | Swift helper: `authenticate`, clipboard, iCloud status | `com.wydrox.apassy.helper` | none |
@@ -65,15 +65,31 @@ Without the provider, the `apassy` program has no restricted entitlement. So the
 scripts/build-app.sh
 ```
 
+Set `APASSY_MAC_UI=swiftui` to assemble the SwiftUI variant. It uses XcodeGen
+and an unsigned Xcode Release build. The assembler takes the main executable
+and the Swift resource bundle with its asset catalog from that build. It sets
+`ApassyMacUI=swiftui` and `LSMinimumSystemVersion=26.0` in the main plist.
+
+For an assembly check, set `APASSY_SIGN_IDENTITY=-`. This uses ad hoc signatures.
+It checks the signatures, runs the smoke test, and checks that the agent profile
+refuses the main executable. The SwiftUI smoke test uses a copy of the
+executable without the bundle plist. The notifier, Touch ID helper, and
+keychain helper checks require a team identity.
+
+The same build commands work for both variants. `scripts/n1-check.sh` and
+`scripts/install.sh` use egui only. The SwiftUI bundle opens the standard
+vault in window mode. CI runs its window check on the unmarked Xcode test
+bundle before assembly.
+
 The script:
 
-1. Selects the only valid "Apple Development" identity, or `APASSY_SIGN_IDENTITY`. It refuses ad hoc signing.
+1. Selects the only valid "Apple Development" identity, or uses `APASSY_SIGN_IDENTITY`.
 2. Finds a profile for the keychain helper: `APASSY_KEYCHAIN_PROFILE`, or a valid profile in the Xcode profile folders. It checks the platform, team, App ID, expiry, keychain group, this Mac, and the signing certificate.
 3. Builds the credential provider. It runs `scripts/build-credential-provider.sh --sign <identity> --with-passwords-and-codes`, with the two provider profiles when they are set. It reads `target/credential-provider/provider-status.txt`. The result is `included` or `not included`. See [Credential provider variants](#credential-provider-variants).
-4. Runs `cargo build --release --locked --features desktop,vault --bin apassy --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host`. With `APASSY_PREBUILT_DIR`, it checks the CI artifact and skips this build.
+4. Builds `apassy-app` and the four Rust tools in Release mode for egui. For SwiftUI, it builds the Mac core and the same four tools in Release mode with `host,vault`. With `APASSY_PREBUILT_DIR`, it uses the verified artifact for the selected UI and skips the Rust and Xcode builds. The native helpers, assembly, signatures, and checks still run.
 5. Builds the helper with `xcrun --sdk macosx swiftc -O -swift-version 5 -warnings-as-errors -target arm64-apple-macos15.0`, without `-D APASSY_HELPER_DEV`. It builds the notifier the same way from `native/ApassyNotify/*.swift` and the shared `Protocol.swift` and `Caller.swift`. It builds the browser guard with Swift 6. It fails when the helper or the notifier contains the development override `APASSY_HELPER_DEV_ANY_CALLER`. It builds the caller probe (`native/ApassyCallerProbe/main.swift`) in a temporary directory. The probe never goes into the bundle.
 6. Assembles the bundle in `target/app-stage`. With the provider, it copies the bridge to `Contents/MacOS`, the extension to `Contents/PlugIns`, and the profile of the main app to `Contents/embedded.provisionprofile`. It signs from the inside out and verifies with `codesign --verify --deep --strict`. The bridge and the extension keep the signatures that the provider script made. The notifier gets `packaging/ApassyNotify-Info.plist` and a bundle-level signature, so its signing identifier is its bundle ID. The main app gets the empty `packaging/Apassy.entitlements`, or with the provider the generated `Apassy-provider.entitlements`.
-7. Checks the hardened runtime flag, the team, the strict signature, and the entitlements of each program. The notifier and the programs in `Contents/MacOS`, except the main app and the bridge, must have no entitlements. The main app, and with the provider the bridge and the extension, must have exactly the entitlements of their variant. The script fails when a program has `get-task-allow`, `disable-library-validation`, `allow-dyld-environment-variables`, `allow-unsigned-executable-memory`, or `allow-jit`. The bundle must have 9 programs without the provider and 11 with it.
+7. Checks the hardened runtime flag, the team, the strict signature, and the entitlements of each program. It checks that `ApassyMacUI` is absent for egui and is `swiftui` for SwiftUI. The executable's minimum macOS version must match `LSMinimumSystemVersion`. The notifier and the programs in `Contents/MacOS`, except the main app and the bridge, must have no entitlements. The main app, and with the provider the bridge and the extension, must have exactly the entitlements of their variant. The script fails when a program has `get-task-allow`, `disable-library-validation`, `allow-dyld-environment-variables`, `allow-unsigned-executable-memory`, or `allow-jit`. The bundle must have 9 programs without the provider and 11 with it.
 8. Runs the signed programs: `apassy --smoke-test`, `apassy-mcp --version`, the browser host, and the caller checks of the helpers and the notifier (see [Caller check](#caller-check)). With the provider, it also runs the bridge from the shell and from signed probe parents. The notifier requests of the script never ask for permission and never post.
 9. Runs the agent profile with the signed bundle: the helpers, the notifier, the browser host, the browser guard, the bridge, the extension, and the main program do not start, `open` of the notifier bundle fails, `apassy-mcp` starts, a copy of the keychain helper fails, and a copy that exists outside the bundle refuses the caller.
 10. Moves the bundle to `target/Apassy.app`.

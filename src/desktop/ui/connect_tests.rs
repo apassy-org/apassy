@@ -1366,7 +1366,7 @@ fn a_cancelled_read_at_the_unlock_is_signed_out_and_the_vault_stays_open() {
         matches!(app.connect_session().state(), SessionState::SignedOut(_))
     });
     assert!(matches!(live::view(&app).shown, Shown::SignedOut { .. }));
-    assert!(!app.owner_ui.session.is_locked());
+    assert!(!app.host.session.is_locked());
     assert_eq!(
         app.connect_session().state(),
         SessionState::SignedOut(ConnectError::Cancelled)
@@ -1379,7 +1379,7 @@ fn a_cancelled_read_at_the_unlock_is_signed_out_and_the_vault_stays_open() {
 /// Unlock the vault of `app` with the passphrase, as the unlock screen does, and run the
 /// frames until the read of the key ended.
 fn unlock(ctx: &egui::Context, app: &mut DesktopApp) {
-    app.owner_ui
+    app.host
         .session
         .unlock(super::owner_tests::PASS)
         .expect("unlock");
@@ -1457,21 +1457,18 @@ fn one_session_for_each_unlock_shared_by_settings_the_sync_and_the_tunnel() {
     unlock(&ctx, &mut app);
     assert!(session.is_open());
     assert_eq!(store.reads(), before + 2);
-    app.auto_lock.policy = crate::desktop::auto_lock::LockPolicy::Session;
-    app.auto_lock.source.record(Some(0.0), true);
+    app.host.auto_lock.policy = crate::desktop::auto_lock::LockPolicy::Session;
+    app.host.auto_lock.source.record(Some(0.0), true);
     pass(&ctx, &mut app, |app, ctx| app.poll_auto_lock(ctx));
-    assert!(
-        app.owner_ui.session.is_locked(),
-        "the sleep locked the vault"
-    );
+    assert!(app.host.session.is_locked(), "the sleep locked the vault");
     assert_eq!(session.state(), SessionState::Closed);
     assert!(session.signer().is_none());
 
     // A lock that no `lock_vault` saw: the next frame closes the session.
-    app.auto_lock.policy = crate::desktop::auto_lock::LockPolicy::Never;
+    app.host.auto_lock.policy = crate::desktop::auto_lock::LockPolicy::Never;
     unlock(&ctx, &mut app);
     assert!(session.is_open());
-    app.owner_ui.session.lock().expect("lock");
+    app.host.session.lock().expect("lock");
     pass(&ctx, &mut app, live::step);
     assert_eq!(session.state(), SessionState::Closed);
 
@@ -1597,11 +1594,11 @@ fn a_removal_reaches_the_running_store_session_through_the_window() {
     let mut app = DesktopApp::new();
     app.load_vault_list(dir.path().join("mac"), true);
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut app, &ctx);
-    assert!(!app.owner_ui.session.is_locked(), "{}", app.status_text);
+    assert!(!app.host.session.is_locked(), "{}", app.status_text);
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).expect("data dir");
     app.connect_configure(Some(Arc::new(MemoryKeyStore::new())), Some(data));
@@ -1739,7 +1736,7 @@ fn a_removal_reaches_the_running_store_session_through_the_window() {
     app.sync_now();
     app.relay_settle_for_test();
     let titles: Vec<String> = app
-        .owner_ui
+        .host
         .session
         .search("")
         .expect("search")
@@ -1778,10 +1775,7 @@ fn an_unreachable_connect_never_blocks_the_unlock() {
     let dead = format!("http://127.0.0.1:{}", unused_port());
     std::fs::write(&file, saved.replace(&connect.url, &dead)).expect("account file");
     unlock(&ctx, &mut app);
-    assert!(
-        !app.owner_ui.session.is_locked(),
-        "the vault is open at once"
-    );
+    assert!(!app.host.session.is_locked(), "the vault is open at once");
     until(&ctx, &mut app, "the unreachable state", |app| {
         matches!(live::view(app).shown, Shown::Unreachable { .. })
     });
@@ -1965,11 +1959,11 @@ fn departing() -> Departing {
     let mut app = DesktopApp::new();
     app.load_vault_list(dir.path().join("mac"), true);
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut app, &ctx);
-    assert!(!app.owner_ui.session.is_locked(), "{}", app.status_text);
+    assert!(!app.host.session.is_locked(), "{}", app.status_text);
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).expect("data dir");
     app.connect_configure(Some(Arc::new(MemoryKeyStore::new())), Some(data));
@@ -2161,7 +2155,7 @@ fn painted(ctx: &egui::Context, app: &mut DesktopApp) -> String {
 }
 
 fn vault_titles(app: &DesktopApp) -> Vec<String> {
-    app.owner_ui
+    app.host
         .session
         .search("")
         .expect("search")
@@ -2351,7 +2345,7 @@ fn the_signers_reach_the_sync_after_a_share_step_whose_later_call_failed() {
     let mut app = DesktopApp::new();
     app.load_vault_list(dir.path().join("mac"), true);
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Family".to_owned();
+    app.vault_name_input = "Family".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut app, &ctx);
@@ -2738,7 +2732,7 @@ fn a_long_check_of_the_device_list_says_so_and_offers_try_again() {
     let mut app = DesktopApp::new();
     app.load_vault_list(dir.path().join("mac"), true);
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut app, &ctx);
@@ -2849,7 +2843,7 @@ fn a_shared_store_whose_list_reads_fail_keeps_checking_and_offers_try_again() {
     let mut app = DesktopApp::new();
     app.load_vault_list(dir.path().join("mac"), true);
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Family".to_owned();
+    app.vault_name_input = "Family".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut app, &ctx);

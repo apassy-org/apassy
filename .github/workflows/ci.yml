@@ -3,9 +3,9 @@ name: CI
 # One run for each update of a pull request, and one for each push to main. A push
 # to another branch or a tag runs nothing: its pull request or main runs the same
 # code. The site has its own workflow, and design/ is not part of the app.
-# A draft pull request skips the macOS test groups and the release build, so that
-# work in progress does not hold the five macOS runners. Marking it ready for review
-# runs the full suite; only that run can be reused on main.
+# A draft pull request skips the macOS test groups and the Release builds.
+# The targeted Swift job still runs its Debug tests. Marking a PR ready for
+# review runs the full suite. Only that run can be reused on main.
 on:
   workflow_dispatch:
   push:
@@ -37,10 +37,35 @@ jobs:
       actions: read
     outputs:
       reuse: ${{ steps.select.outputs.reuse }}
+      mac-app-changed: ${{ steps.mac-app-paths.outputs.changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Check for Mac app changes
+        id: mac-app-paths
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              base="$BEFORE"
+              if ! git cat-file -e "$base^{commit}"; then
+                git fetch --depth=1 origin "$base"
+              fi
+              ;;
+            *) base=HEAD^1 ;;
+          esac
+          paths=$(git diff --name-only --no-renames "$base" HEAD -- \
+            mac/ src/ crates/apassy-app/ crates/apassy-mac-core/ crates/apassy-relay/ crates/apassy-spawn/ \
+            native/ sandbox/ extension/ tools/ packaging/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
+            scripts/build-mac-core.sh scripts/build-app.sh scripts/mac-project.sh scripts/check-mac-app-commands.sh \
+            scripts/ci-release-artifact.py .github/workflows/ci.yml .github/actions/setup-xcodegen/ \
+            ':(exclude,glob)**/docs/**' ':(exclude,glob)**/*.md' ':(exclude,glob)**/*.mdx')
+          if [ -n "$paths" ]; then
+            echo 'changed=true' >>"$GITHUB_OUTPUT"
+          fi
       - name: Look up green PR evidence (errors run the full suite)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: select
@@ -141,6 +166,15 @@ jobs:
           APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
         run: bash scripts/ci-macos-quality.sh
 
+      - name: Check Host without desktop dependencies
+        run: |
+          cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
+          tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
+          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
+            echo "Host must build without desktop dependencies."
+            exit 1
+          fi
+
       # The quality checks lint the default member (the root package) and the test
       # matrix runs it only, so the suspended start of the native helpers
       # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
@@ -160,6 +194,109 @@ jobs:
         env:
           APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
         run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow
+
+      - name: Lint and test the Mac app C interface
+        run: |
+          cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core
+
+      - name: Build the Mac app static library
+        run: scripts/build-mac-core.sh debug
+
+  # This focused Swift check also runs on draft PRs with changes to the Mac app.
+  mac-app:
+    needs: reuse-pr
+    if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode 26
+        env:
+          XCODE_APP: /Applications/Xcode_26.3.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            2[6-9].*|[3-9][0-9].*) ;;
+            *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
+          esac
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
+      - name: Generate the Mac app Xcode project
+        run: scripts/mac-project.sh
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: mac-app
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Build the Mac app static library
+        env:
+          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
+        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
+      - name: Test ApassyMacKit
+        run: swift test --package-path mac/ApassyMacKit
+      - name: Build Apassy Next (Debug)
+        run: >-
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check that a Rust change links Apassy Next again
+        run: |
+          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
+          if [ -f "$binary.debug.dylib" ]; then
+            binary="$binary.debug.dylib"
+          fi
+          before=$(stat -f %m "$binary")
+          sleep 1
+          touch crates/apassy-mac-core/src/lib.rs
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          after=$(stat -f %m "$binary")
+          echo "$(basename "$binary") modification time: $before -> $after"
+          test "$after" -gt "$before"
+
+      - name: Test the Swift to Rust connection
+        run: |
+          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
+
+      - name: Install Python 3.12 for the Release artifact check
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Set the Mac Release build identity
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: |
+          {
+            echo "APASSY_BUILD_COMMIT=$(git rev-parse HEAD)"
+            echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >>"$GITHUB_ENV"
+      - name: Build once and check SwiftUI Release commands, assembly, and artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        env:
+          APASSY_MAC_UI: swiftui
+          APASSY_SIGN_IDENTITY: '-'
+          APASSY_BASE_MODEL: ''
+        run: |
+          scripts/build-app.sh --check-commands
+          args=(--directory "$RUNNER_TEMP/apassy-swiftui-artifact"
+            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE"
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
+          python3 scripts/ci-release-artifact.py create "${args[@]}"
+          python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
   portable:
     needs: reuse-pr
@@ -188,6 +325,7 @@ jobs:
       - name: Test CI helpers
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_build_app.py'
           python3 -m unittest discover -s scripts/tests -p 'test_extension_package.py'
           python3 -m unittest discover -s scripts/tests -p 'test_dmg_notary_retry.py'
 
@@ -248,6 +386,15 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --offline --locked --all-features --all-targets -- -D warnings
+
+      - name: Check Host without desktop dependencies
+        run: |
+          cargo clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
+          tree=$(cargo tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
+          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
+            echo "Host must build without desktop dependencies."
+            exit 1
+          fi
 
       # The relay (ADR 0037) and the vault core of the iPhone app (ADR 0023) are
       # workspace members outside the default members above. Both use the apassy
@@ -473,12 +620,13 @@ jobs:
           APASSY_REQUIRE_DBUS: "1"
         run: >-
           cargo nextest run --profile ci --offline --locked -p apassy --all-features
-          --lib --test it -E 'test(/^browser::/) | test(/^browser_passkeys::/) | test(/^passkeys::/) | test(/^native::linux::/) | test(/^desktop::clipboard::/) | test(/^owner::serve::/) | test(/^owner_serve::/) | test(/^cli::browser::/) | test(/^desktop::ui::cli_tools::/) | test(/^desktop::ui::browser_settings::/) | test(/^vault::passkey::tests::passkeys_of_a_site/) | test(=vault::tests::a_wrong_passphrase_prints_no_sqlcipher_lines)'
+          --lib --test it -E 'test(/^browser::/) | test(/^browser_passkeys::/) | test(/^passkeys::/) | test(/^native::linux::/) | test(/^clipboard::/) | test(/^owner::serve::/) | test(/^owner_serve::/) | test(/^cli::browser::/) | test(/^desktop::ui::cli_tools::/) | test(/^desktop::ui::browser_settings::/) | test(/^vault::passkey::tests::passkeys_of_a_site/) | test(=vault::tests::a_wrong_passphrase_prints_no_sqlcipher_lines)'
       - name: Test headless owner commands without a desktop
         run: >-
           cargo nextest run --profile ci --offline --locked -p apassy-app
           --no-default-features --features node,owner,apassy/insecure-test-kdf
-          --bin apassy-app --test owner_serve -E 'test(/^owner::tests::/) | binary(owner_serve)'
+          --bin apassy-app --test owner_serve --test entry_point
+          -E 'test(/^owner::tests::/) | binary(owner_serve) | binary(entry_point)'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
@@ -789,6 +937,8 @@ jobs:
           echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build the release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
         run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0

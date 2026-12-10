@@ -17,41 +17,7 @@ use super::start::Step;
 use super::{Sheet, close_sheet};
 use crate::desktop::owner_store::ENDED_BY_SWITCH;
 use crate::desktop::{DesktopApp, ItemDraft, Place};
-use crate::vaults::{self, LEGACY_VAULT_NAME, Registry, VaultEntry};
-
-/// The vault list in the app.
-pub(crate) struct VaultListState {
-    /// The data directory: the list file and the default folder of new vaults.
-    pub(crate) data_dir: PathBuf,
-    /// Write each change to `<data dir>/vaults.json`. The window turns it on. Tests
-    /// and `DesktopApp::new` keep the list in memory.
-    pub(crate) persist: bool,
-    pub(crate) registry: Registry,
-    /// The entry of the open vault file.
-    pub(crate) current: Option<String>,
-    /// A listed vault whose file is missing. The start screen and a sheet offer to
-    /// remove it from the list.
-    pub(crate) missing: Option<String>,
-    /// A note about the list, for example after a damaged list. It stays until the
-    /// owner closes it.
-    pub(crate) note: Option<String>,
-    /// The name field of Create, Open, Restore, and Rename.
-    pub(crate) name_input: String,
-}
-
-impl Default for VaultListState {
-    fn default() -> Self {
-        Self {
-            data_dir: crate::paths::data_dir(),
-            persist: false,
-            registry: Registry::new(),
-            current: None,
-            missing: None,
-            note: None,
-            name_input: String::new(),
-        }
-    }
-}
+use crate::vaults::{self, LEGACY_VAULT_NAME, VaultEntry};
 
 /// A sheet of the vault list. [`Sheet::Vault`] holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,88 +47,52 @@ fn missing_text(entry: &VaultEntry) -> String {
 }
 
 impl DesktopApp {
-    /// Read the vault list of `data_dir`. A damaged list moves aside and a new one
-    /// takes its place; the note says so. It never blocks the start.
+    /// Read the registry and report the note if the registry was rebuilt.
+    #[cfg(test)]
     pub(crate) fn load_vault_list(&mut self, data_dir: PathBuf, persist: bool) {
-        let mut loaded = Registry::load(&data_dir);
-        // A rebuilt list lost the sync setting of each vault. Link it again where the
-        // state file proves the vault (ADR 0014).
-        if let Some(note) = loaded.note.take() {
-            let line = super::sync::relink_states(&data_dir, &mut loaded.registry);
-            if line.is_some() && persist {
-                let _ = loaded.registry.save(&data_dir);
-            }
-            loaded.note = Some(match line {
-                Some(line) => format!("{note} {line}"),
-                None => note,
-            });
-        }
-        // The window uses the synced folders of the owner. A unit test never does: it
-        // sets temporary folders.
-        if persist && !cfg!(test) {
-            self.sync_detect_folders();
-        }
-        self.vault_list = VaultListState {
-            data_dir,
-            persist,
-            registry: loaded.registry,
-            note: loaded.note.clone(),
-            ..VaultListState::default()
-        };
-        if let Some(note) = loaded.note {
+        if let Some(note) = self.host.load_vault_list(data_dir, persist) {
             self.set_note(note);
         }
     }
 
-    /// Open the vault that the owner used last, locked. The window then starts on the
-    /// unlock screen. A missing file shows on the start screen.
     pub(crate) fn open_last_vault(&mut self, ctx: Option<&egui::Context>) {
-        let Some(entry) = self.vault_list.registry.last_used().cloned() else {
-            return;
-        };
-        if !entry.path.is_file() {
-            self.vault_list.missing = Some(entry.id);
-            return;
-        }
-        match self.owner_ui.session.open_file(&entry.path) {
-            Ok(()) => self.vault_opened(&entry.id, ctx),
-            Err(err) => self.set_err(format!(
-                "Apassy cannot open “{}”. {}",
-                entry.name, err.message
-            )),
+        match self.host.open_last_vault() {
+            Ok(Some(id)) => self.vault_opened(&id, ctx),
+            Ok(None) => {}
+            Err(error) => self.set_err(error),
         }
     }
 
     /// The list entry of the open vault file.
     pub(crate) fn current_vault(&self) -> Option<&VaultEntry> {
-        if !self.owner_ui.session.has_file() {
+        if !self.host.session.has_file() {
             return None;
         }
-        let id = self.vault_list.current.as_deref()?;
-        self.vault_list.registry.get(id)
+        let id = self.host.vault_list.current.as_deref()?;
+        self.host.vault_list.registry.get(id)
     }
 
     /// The name of the open vault, or the name of its file.
     pub(crate) fn current_vault_name(&self) -> Option<String> {
         self.current_vault()
             .map(|entry| entry.name.clone())
-            .or_else(|| self.owner_ui.session.location().map(vaults::name_from_path))
+            .or_else(|| self.host.session.location().map(vaults::name_from_path))
     }
 
     /// Switch to the listed vault `id` (ADR 0013). The open vault locks, and its runs
     /// that wait end. The chosen file opens locked. A missing file changes nothing.
     pub(crate) fn switch_vault(&mut self, id: &str, ctx: Option<&egui::Context>) {
-        let Some(entry) = self.vault_list.registry.get(id).cloned() else {
+        let Some(entry) = self.host.vault_list.registry.get(id).cloned() else {
             self.set_err("This vault is not in the list any more.");
             return;
         };
-        if self.vault_list.current.as_deref() == Some(id) && self.owner_ui.session.has_file() {
+        if self.host.vault_list.current.as_deref() == Some(id) && self.host.session.has_file() {
             self.ui.start = Step::Home;
             return;
         }
         if !entry.path.is_file() {
-            self.vault_list.missing = Some(entry.id.clone());
-            if !self.owner_ui.session.is_locked() {
+            self.host.vault_list.missing = Some(entry.id.clone());
+            if !self.host.session.is_locked() {
                 self.ui.sheet = Some(Sheet::Vault(VaultSheet::Missing {
                     id: entry.id.clone(),
                 }));
@@ -171,7 +101,7 @@ impl DesktopApp {
             return;
         }
         self.leave_vault(ctx);
-        match self.owner_ui.session.open_file(&entry.path) {
+        match self.host.session.open_file(&entry.path) {
             Ok(()) => {
                 self.vault_opened(&entry.id, ctx);
                 self.set_ok(format!("“{}” is open. Unlock it.", entry.name));
@@ -190,7 +120,7 @@ impl DesktopApp {
         self.stop_node();
         let approvals = self.approvals();
         let _ = self
-            .owner_ui
+            .host
             .session
             .lock_ending_runs(approvals.as_deref(), ENDED_BY_SWITCH);
         self.end_waiting_runs();
@@ -200,7 +130,7 @@ impl DesktopApp {
     /// Lock the open vault when it is unlocked, before another vault opens in its place:
     /// "Open a Synced Vault…" keeps it open and unlocked until then.
     pub(crate) fn leave_unlocked_vault(&mut self, ctx: Option<&egui::Context>) {
-        if self.owner_ui.session.has_file() && !self.owner_ui.session.is_locked() {
+        if self.host.session.has_file() && !self.host.session.is_locked() {
             self.leave_vault(ctx);
         }
     }
@@ -209,7 +139,7 @@ impl DesktopApp {
     /// unlock screen of the vault that the owner left.
     pub(crate) fn leave_vault_for(&mut self, step: Step, ctx: Option<&egui::Context>) {
         self.leave_vault(ctx);
-        self.vault_list.name_input.clear();
+        self.vault_name_input.clear();
         self.ui.start = step;
         // The first field of the page takes the focus, as after a choice on the start
         // screen: typed text goes into it.
@@ -285,14 +215,14 @@ impl DesktopApp {
         self.owner.unlock.unlocking = None;
         self.owner.unlock.changing = None;
         self.owner.acknowledged.clear();
-        if let Some(center) = &self.owner.notifications {
+        if let Some(center) = &self.host.notifications {
             center.forget_activity();
         }
         self.learning.stop_training();
         self.learning = Default::default();
         // A parsed 1Password export belongs to the import into the vault that was open.
         self.import.forget();
-        self.vault_list.name_input.clear();
+        self.vault_name_input.clear();
         // No sync into the synced file of the vault that was open.
         self.sync_forget_open_vault(ctx);
     }
@@ -300,13 +230,8 @@ impl DesktopApp {
     /// The open file is the vault `id`. It becomes the last used vault, and the Touch
     /// ID setting of its file loads.
     fn vault_opened(&mut self, id: &str, ctx: Option<&egui::Context>) {
-        let list = &mut self.vault_list;
-        let _ = list.registry.mark_opened(id, vaults::now());
-        list.current = Some(id.to_owned());
-        if list.missing.as_deref() == Some(id) {
-            list.missing = None;
-        }
-        if let Some(path) = self.owner_ui.session.location() {
+        self.host.mark_vault_opened(id);
+        if let Some(path) = self.host.session.location() {
             self.owner_ui.open_path = path.display().to_string();
         }
         self.save_vault_list();
@@ -317,16 +242,16 @@ impl DesktopApp {
     /// Add the open vault file to the list as `name`, or find it there, and make it the
     /// open vault.
     pub(crate) fn list_open_vault(&mut self, name: &str, ctx: Option<&egui::Context>) {
-        let Some(path) = self.owner_ui.session.vault_path() else {
+        let Some(path) = self.host.session.vault_path() else {
             return;
         };
-        let registry = &mut self.vault_list.registry;
+        let registry = &mut self.host.vault_list.registry;
         let id = match registry.find_path(&path) {
             Some(entry) => entry.id.clone(),
             None => match registry.add(name, &path, vaults::now()) {
                 Ok(id) => id,
                 Err(err) => {
-                    self.vault_list.current = None;
+                    self.host.vault_list.current = None;
                     self.set_err(format!(
                         "The vault is open, but it is not in the vault list: {err}"
                     ));
@@ -340,10 +265,15 @@ impl DesktopApp {
 
     /// Write the list when the window keeps it. A failure shows as an error.
     pub(crate) fn save_vault_list(&mut self) -> bool {
-        if !self.vault_list.persist {
+        if !self.host.vault_list.persist {
             return true;
         }
-        match self.vault_list.registry.save(&self.vault_list.data_dir) {
+        match self
+            .host
+            .vault_list
+            .registry
+            .save(&self.host.vault_list.data_dir)
+        {
             Ok(()) => true,
             Err(err) => {
                 self.set_err(format!("Apassy could not save the vault list: {err}."));
@@ -360,8 +290,8 @@ impl DesktopApp {
         typed_path: &str,
         fallback: Option<&str>,
     ) -> Result<(String, PathBuf), String> {
-        let list = &self.vault_list;
-        let name = match (list.name_input.trim(), fallback) {
+        let list = &self.host.vault_list;
+        let name = match (self.vault_name_input.trim(), fallback) {
             ("", Some(fallback)) => list.registry.free_name(fallback),
             ("", None) => return Err("Type a name for the vault.".to_owned()),
             (typed, _) => typed.to_owned(),
@@ -380,7 +310,8 @@ impl DesktopApp {
 
     /// The name of the first vault when the owner types none.
     pub(crate) fn create_fallback_name(&self) -> Option<&'static str> {
-        self.vault_list
+        self.host
+            .vault_list
             .registry
             .is_empty()
             .then_some(LEGACY_VAULT_NAME)
@@ -396,6 +327,7 @@ impl DesktopApp {
         }
         let path = std::path::absolute(typed).unwrap_or_else(|_| PathBuf::from(typed));
         if let Some(id) = self
+            .host
             .vault_list
             .registry
             .find_path(&path)
@@ -404,8 +336,8 @@ impl DesktopApp {
             self.switch_vault(&id, ctx);
             return;
         }
-        let list = &self.vault_list;
-        let name = match list.name_input.trim() {
+        let list = &self.host.vault_list;
+        let name = match self.vault_name_input.trim() {
             "" => list.registry.free_name(&vaults::name_from_path(&path)),
             typed => typed.to_owned(),
         };
@@ -416,7 +348,7 @@ impl DesktopApp {
                 return;
             }
         };
-        let result = self.owner_ui.session.open_file(&path);
+        let result = self.host.session.open_file(&path);
         if self
             .apply(result, "The vault file is open. Unlock it.")
             .is_none()
@@ -430,13 +362,13 @@ impl DesktopApp {
 
     /// Rename the vault `id` with the text of the name field.
     pub(crate) fn rename_vault(&mut self, id: &str) -> bool {
-        let name = self.vault_list.name_input.clone();
-        match self.vault_list.registry.rename(id, &name) {
+        let name = self.vault_name_input.clone();
+        match self.host.vault_list.registry.rename(id, &name) {
             Ok(()) => {
                 if self.save_vault_list() {
                     self.set_ok(format!("The vault is now “{}”.", name.trim()));
                 }
-                self.vault_list.name_input.clear();
+                self.vault_name_input.clear();
                 true
             }
             Err(err) => {
@@ -449,7 +381,7 @@ impl DesktopApp {
     /// Take the vault `id` out of the list. The file stays. The open vault stays in
     /// the list.
     pub(crate) fn remove_vault(&mut self, id: &str) -> bool {
-        if self.vault_list.current.as_deref() == Some(id) && self.owner_ui.session.has_file() {
+        if self.host.vault_list.current.as_deref() == Some(id) && self.host.session.has_file() {
             self.set_err(
                 "The open vault stays in the list. Open another vault first, then remove this one.",
             );
@@ -457,10 +389,10 @@ impl DesktopApp {
         }
         // Sync of the vault stops; its synced file stays (ADR 0014).
         let synced = self.sync_on_remove(id).unwrap_or_default();
-        match self.vault_list.registry.remove(id) {
+        match self.host.vault_list.registry.remove(id) {
             Ok(entry) => {
-                if self.vault_list.missing.as_deref() == Some(id) {
-                    self.vault_list.missing = None;
+                if self.host.vault_list.missing.as_deref() == Some(id) {
+                    self.host.vault_list.missing = None;
                 }
                 if self.save_vault_list() {
                     self.set_ok(format!(
@@ -505,7 +437,7 @@ pub(crate) const FROM_CONNECT: &str = "Use a vault from Apassy Connect…";
 /// "New vault…", "Open vault file…", "Use a vault from Apassy Connect…" (when sync is
 /// offered), and "Lock".
 pub(super) fn sidebar_switcher(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let current = app.vault_list.current.clone();
+    let current = app.host.vault_list.current.clone();
     let name = app
         .current_vault_name()
         .unwrap_or_else(|| "Vault".to_owned());
@@ -525,7 +457,7 @@ pub(super) fn sidebar_switcher(app: &mut DesktopApp, ui: &mut egui::Ui) {
     egui::Popup::menu(&header).width(menu_width).show(|ui| {
         ui.set_min_width(menu_width - 12.0);
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-        for entry in app.vault_list.registry.entries() {
+        for entry in app.host.vault_list.registry.entries() {
             let is_current = Some(&entry.id) == current.as_ref();
             let missing = !is_current && !entry.path.exists();
             let label = if missing {
@@ -591,10 +523,10 @@ fn tile_color(name: &str) -> egui::Color32 {
 
 /// The vault picker of the unlock screen, when the list has another vault.
 pub(super) fn unlock_picker(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    if app.vault_list.registry.entries().len() < 2 {
+    if app.host.vault_list.registry.entries().len() < 2 {
         return;
     }
-    let current = app.vault_list.current.clone();
+    let current = app.host.vault_list.current.clone();
     let name = app
         .current_vault_name()
         .unwrap_or_else(|| "Vault".to_owned());
@@ -602,7 +534,7 @@ pub(super) fn unlock_picker(app: &mut DesktopApp, ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
         kit::menu("unlock-vault", kit::medium(name, Font::Body), 240.0)
             .show_ui(ui, |ui| {
-                for entry in app.vault_list.registry.entries() {
+                for entry in app.host.vault_list.registry.entries() {
                     let selected = Some(&entry.id) == current.as_ref();
                     if ui.selectable_label(selected, &entry.name).clicked() && !selected {
                         pick = Some(entry.id.clone());
@@ -623,10 +555,11 @@ pub(super) fn unlock_picker(app: &mut DesktopApp, ui: &mut egui::Ui) {
 pub(super) fn start_notices(app: &mut DesktopApp, ui: &mut egui::Ui) {
     list_note(app, ui);
     let Some(entry) = app
+        .host
         .vault_list
         .missing
         .as_deref()
-        .and_then(|id| app.vault_list.registry.get(id))
+        .and_then(|id| app.host.vault_list.registry.get(id))
         .cloned()
     else {
         return;
@@ -655,7 +588,7 @@ pub(super) fn start_notices(app: &mut DesktopApp, ui: &mut egui::Ui) {
 
 /// The note about a damaged list. "Close" hides it.
 fn list_note(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    let Some(note) = app.vault_list.note.clone() else {
+    let Some(note) = app.host.vault_list.note.clone() else {
         return;
     };
     let mut close = false;
@@ -663,18 +596,18 @@ fn list_note(app: &mut DesktopApp, ui: &mut egui::Ui) {
         close = kit::small_button(ui, "Close", Style::Link).clicked();
     });
     if close {
-        app.vault_list.note = None;
+        app.host.vault_list.note = None;
     }
 }
 
 /// The listed vaults on the welcome screen, when no file is open.
 pub(super) fn welcome_list(app: &mut DesktopApp, ui: &mut egui::Ui) {
-    if app.vault_list.registry.is_empty() {
+    if app.host.vault_list.registry.is_empty() {
         return;
     }
     let mut pick = None;
     kit::section(ui, Some("Your vaults"), None, |s| {
-        for entry in app.vault_list.registry.entries() {
+        for entry in app.host.vault_list.registry.entries() {
             let present = file_present(entry);
             let subtitle = if present {
                 shown_path(&entry.path)
@@ -710,7 +643,7 @@ pub(super) fn name_field(
     placeholder: &str,
 ) -> egui::Response {
     s.field("Name", |ui| {
-        kit::text_input(ui, &mut app.vault_list.name_input, salt, placeholder)
+        kit::text_input(ui, &mut app.vault_name_input, salt, placeholder)
     })
 }
 
@@ -807,18 +740,19 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     use super::settings::rows;
 
     list_note(app, ui);
-    let current = app.vault_list.current.clone();
-    let several = app.vault_list.registry.entries().len() > 1;
+    let current = app.host.vault_list.current.clone();
+    let several = app.host.vault_list.registry.entries().len() > 1;
     let offered = app.sync.offered;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut action = None;
     let header = if several { "Vaults" } else { "Vault" };
     rows::group(ui, Some(header), |g| {
-        for entry in app.vault_list.registry.entries() {
+        for entry in app.host.vault_list.registry.entries() {
             let is_open = Some(&entry.id) == current.as_ref();
             let present = file_present(entry);
             // Where it lives, and where it syncs: "On this Mac · iCloud Drive".
-            let mut place = short_location(&entry.path, home.as_deref(), &app.vault_list.data_dir);
+            let mut place =
+                short_location(&entry.path, home.as_deref(), &app.host.vault_list.data_dir);
             if app.sync.offered && entry.sync_state().is_some() {
                 place = format!("{place} · {}", super::sync::method_words(app, entry));
             }
@@ -908,7 +842,8 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         }
         Some(RowAction::Sheet(sheet)) => {
             if let VaultSheet::Rename { id } = &sheet {
-                app.vault_list.name_input = app
+                app.vault_name_input = app
+                    .host
                     .vault_list
                     .registry
                     .get(id)
@@ -927,7 +862,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, sheet: &VaultShee
         VaultSheet::Rename { id } | VaultSheet::Remove { id } | VaultSheet::Missing { id } => id,
         VaultSheet::Sync(sheet) => return super::sync::sheet(app, ctx, sheet),
     };
-    let Some(entry) = app.vault_list.registry.get(id).cloned() else {
+    let Some(entry) = app.host.vault_list.registry.get(id).cloned() else {
         close_sheet(app, ctx);
         return false;
     };
@@ -954,7 +889,7 @@ fn rename_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -
             Some("1 to 40 characters. Each vault has its own name."),
             |s| {
                 let field = s.field("Name", |ui| {
-                    kit::text_input(ui, &mut app.vault_list.name_input, "vault-rename", "")
+                    kit::text_input(ui, &mut app.vault_name_input, "vault-rename", "")
                 });
                 save = field.lost_focus() && ctx.input(|input| input.key_pressed(egui::Key::Enter));
             },
@@ -975,7 +910,7 @@ fn rename_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -
         app.ui.sheet = None;
     }
     if cancel || response.escape {
-        app.vault_list.name_input.clear();
+        app.vault_name_input.clear();
     }
     if cancel {
         close_sheet(app, ctx);

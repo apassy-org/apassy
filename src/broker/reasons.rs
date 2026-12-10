@@ -273,6 +273,8 @@ pub fn words(reason: ReasonKind, flags: &[String], code: &str) -> Words {
 /// the rule reacts to.
 pub const INJECTION_FOR_AGENT: &str = "A safety rule flagged the request text.";
 
+pub(super) const WAITING_FOR_UNLOCK: &str = "Waiting for the owner to unlock Apassy.";
+
 /// `text` as an agent reads it. The owner's window keeps the full sentence.
 #[must_use]
 pub fn for_agent(text: &str) -> String {

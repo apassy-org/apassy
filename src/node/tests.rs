@@ -132,6 +132,8 @@ pub(crate) struct FakeState {
     pub(crate) start_error: Option<NodeError>,
     /// `create_agent` locks this vault before it answers: the save after it fails.
     pub(crate) lock_on_create: Option<SharedVault>,
+    /// Simulate a change between remote creation and the vault save.
+    cli_after_create: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) pending: Vec<PendingRun>,
     pub(crate) runs: BTreeMap<u64, RunState>,
     /// The values of each release, in the order given. Synthetic only.
@@ -328,11 +330,15 @@ impl RunningNode for FakeNode {
         };
         // Lock the vault without the state held: the host locks the vault, then the node.
         let lock_vault = state.lock_on_create.take();
+        let cli_after_create = state.cli_after_create.take();
         drop(state);
         if let Some(vault) = lock_vault
             && let Some(vault) = vault.lock().unwrap().as_mut()
         {
             vault.lock().unwrap();
+        }
+        if let Some(after_create) = cli_after_create {
+            after_create();
         }
         Ok(created)
     }
@@ -653,7 +659,11 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (mut vault, items) = synthetic_vault(&dir);
     vault.set_cloud_route_on(true).unwrap();
-    let vault: SharedVault = Arc::new(Mutex::new(Some(vault)));
+    fixture_on(dir, Arc::new(Mutex::new(Some(vault))), items)
+}
+
+/// [`fixture`] for an unlocked vault of [`synthetic_vault`] that someone else holds.
+fn fixture_on(dir: tempfile::TempDir, vault: SharedVault, items: Items) -> Fixture {
     let backend = FakeBackend::default();
     let cli = Arc::new(FakeCli::connected(serve_443_only()));
     let node = Arc::new(Node::new(NodeOptions {
@@ -848,6 +858,184 @@ fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn cli_remote_registration_revokes_after_vault_lock() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    fx.state().lock_on_create = Some(fx.vault.clone());
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    fx.with_vault(|vault| vault.unlock(PASS).unwrap());
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_revokes_after_new_unlock() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let vault = fx.vault.clone();
+    let node = fx.node.clone();
+    fx.state().cli_after_create = Some(Box::new(move || {
+        let mut slot = vault.lock().unwrap();
+        let vault = slot.as_mut().unwrap();
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert!(node.adopt(vault));
+    }));
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_revokes_after_peer_disconnect() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let peer = crate::owner::socket::PeerGone::default();
+    let disconnected = peer.clone();
+    fx.state().cli_after_create = Some(Box::new(move || disconnected.set()));
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || !peer.is_set(),
+            )
+            .is_err()
+    );
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_does_not_start_the_node_for_a_new_epoch() {
+    let fx = fixture();
+    let epoch = fx.with_vault(|vault| {
+        let epoch = vault.epoch();
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        epoch
+    });
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    assert_eq!(fx.state().starts, 0);
+    assert!(!fx.node.is_running());
+}
+
+#[test]
+fn cli_saved_remote_registration_revokes_when_the_connection_is_closed() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    let (reply, connection) = std::sync::mpsc::channel();
+    drop(connection);
+    assert!(!pending.hand_over(|| reply.send(()).is_ok()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        if fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_node_stop_revokes_a_saved_remote_registration_before_handover() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    fx.node.stop();
+    assert!(!pending.hand_over(|| panic!("a revoked token cannot be handed over")));
+    assert_cli_remote_revoked(&fx);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn cli_undelivered_remote_registration_is_revoked_after_the_auto_lock_time() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    // The auto-lock time is over, but the app did not close the file yet.
+    fx.with_vault(|vault| vault.set_access_expiry(Some(std::sync::Arc::new(|| true))));
+    assert!(fx.with_vault(|vault| vault.is_locked()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    while !fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fx.with_vault(|vault| vault.set_access_expiry(None));
+    assert_cli_remote_revoked(&fx);
+}
+
+fn assert_cli_remote_revoked(fx: &Fixture) {
+    assert!(fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()));
+    let state = fx.state();
+    assert_eq!(state.agents.len(), 1);
+    assert!(state.agents.values().all(|(_, _, revoked)| *revoked));
+    drop(state);
+    fx.node.stop();
+}
+
+#[test]
 fn start_turns_the_route_on_and_a_lock_stops_the_node_and_turns_funnel_off() {
     let fx = fixture();
     // No remote agent yet: the route on is enough, remote agents connect by themselves.
@@ -1000,6 +1188,152 @@ fn a_cloud_run_always_asks_remembers_nothing_and_releases_the_values_in_item_ord
         "{}",
         summary.2
     );
+}
+
+fn raw_fixture_vault(fx: &Fixture) -> rusqlite::Connection {
+    let path = fx.with_vault(|vault| vault.path().to_path_buf());
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "key", PASS).unwrap();
+    #[cfg(feature = "insecure-test-kdf")]
+    crate::vault::test_kdf::match_vault_kdf(&conn).unwrap();
+    conn
+}
+
+#[test]
+fn failed_route_read_does_not_restore_remote_consent() {
+    let fx = fixture();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let conn = raw_fixture_vault(&fx);
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE cloud_node SET tailnet_port = 'unreadable' WHERE id = 1;",
+    )
+    .unwrap();
+    assert!(fx.with_vault(|vault| vault.cloud_node_setting().is_err()));
+
+    Node::forget_agents(&fx.vault, epoch);
+
+    conn.execute("UPDATE cloud_node SET tailnet_port = NULL WHERE id = 1", [])
+        .unwrap();
+    assert!(!fx.with_vault(|vault| vault.cloud_node_setting().unwrap().route_on));
+}
+
+#[test]
+fn revocation_reaches_the_node_even_when_the_catalog_fails() {
+    let fx = fixture();
+    let (agent, relay) = fx.running_with_agent();
+    let other = fx.connect("cr_other", "client_other", Some("Other"));
+    let conn = raw_fixture_vault(&fx);
+    conn.execute(
+        "UPDATE cloud_agent SET last_used_at = 'unreadable' WHERE agent_id = ?1",
+        [i64::try_from(other.agent_id).unwrap()],
+    )
+    .unwrap();
+
+    fx.with_vault(|vault| vault.revoke_agent(agent).unwrap());
+    assert_eq!(fx.node.sync_catalog().unwrap_err().code, "vault_error");
+    assert!(fx.state().agents[&relay.0].2);
+    assert!(fx.with_vault(|vault| vault.pending_cloud_revocations().unwrap().is_empty()));
+    fx.node.stop();
+}
+
+#[test]
+fn lock_records_live_remote_session_audit() {
+    let fx = fixture();
+    let (_, relay) = fx.running_with_agent();
+    fx.push_run(1, relay, &[fx.items.httpbin], "Check the test credential.");
+    fx.approve(fx.question());
+    until("the host registers the session", || {
+        (!fx.node.shared().unwrap().live_sessions().is_empty()).then_some(())
+    });
+    fx.state().audit(
+        "proxy_request",
+        Some(NodeRunId(1)),
+        r#"{"host":"httpbingo.org","status":200,"outcome":"forwarded"}"#.into(),
+    );
+
+    fx.node.record_sessions_before_lock();
+    fx.with_vault(|vault| vault.lock().unwrap());
+    fx.node.stop();
+
+    fx.with_vault(|vault| {
+        vault.unlock(PASS).unwrap();
+        let run = vault.cloud_run(1).unwrap().unwrap();
+        assert!(run.ended_at.is_some());
+        assert_eq!(run.forwarded, 1);
+    });
+    let summaries: Vec<_> = fx
+        .activity()
+        .into_iter()
+        .filter(|(operation, _, _)| operation == "cloud session end")
+        .collect();
+    assert_eq!(summaries.len(), 1);
+    let summary = &summaries[0].2;
+    assert!(summary.contains("the vault locked"), "{summary}");
+    assert!(summary.contains("httpbingo.org"), "{summary}");
+}
+
+/// The native Mac host with a live remote session. The path is its vault.
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn native_host_with_live_session() -> (Fixture, crate::host::Host, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut vault, items) = synthetic_vault(&dir);
+    vault.set_cloud_route_on(true).unwrap();
+    let path = vault.path().to_path_buf();
+    drop(vault);
+    let mut host = crate::host::Host::idle();
+    host.vault_list.data_dir = dir.path().to_path_buf();
+    host.session.open_file(&path).unwrap();
+    host.session.unlock(PASS).unwrap();
+    let fx = fixture_on(dir, host.session.shared_vault(), items);
+    host.node.node = Some(Arc::clone(&fx.node));
+    host.remote_control();
+    let (_, relay) = fx.running_with_agent();
+    fx.push_run(1, relay, &[fx.items.httpbin], "Check the test credential.");
+    fx.approve(fx.question());
+    until("the host registers the session", || {
+        (!fx.node.shared().unwrap().live_sessions().is_empty()).then_some(())
+    });
+    (fx, host, path)
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn assert_session_end_recorded(vault: &mut Vault) {
+    vault.unlock(PASS).unwrap();
+    assert!(vault.cloud_run(1).unwrap().unwrap().ended_at.is_some());
+    let ends = vault.recent_activity(50).unwrap();
+    let ends = ends
+        .iter()
+        .filter(|row| row.operation == "cloud session end");
+    assert_eq!(ends.count(), 1);
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+#[test]
+fn a_backup_records_the_end_of_a_live_remote_session() {
+    let (fx, mut host, path) = native_host_with_live_session();
+    let copy = path.with_file_name("backup.apassy");
+    let proof = OwnerGate::new(Arc::clone(&fx.vault), None)
+        .authorize(
+            OwnerAction::BackupVault { path: copy.clone() },
+            OwnerCheck::passphrase(PASS),
+        )
+        .unwrap();
+    host.complete_checked_backup(&copy, proof).unwrap();
+    assert!(host.session.is_locked(), "a backup closes the vault");
+    fx.with_vault(assert_session_end_recorded);
+    until("the node stops", || (!fx.node.is_running()).then_some(()));
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+#[test]
+fn a_vault_switch_records_the_end_of_a_live_remote_session() {
+    let (fx, mut host, path) = native_host_with_live_session();
+    let other = path.with_file_name("other.vault");
+    drop(Vault::create(&other, "synthetic second passphrase").unwrap());
+    host.open_vault(&other).unwrap();
+    until("the node stops", || (!fx.node.is_running()).then_some(()));
+    assert_session_end_recorded(&mut Vault::open(&path).unwrap());
 }
 
 #[test]

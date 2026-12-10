@@ -73,19 +73,19 @@ impl InstanceIdentity {
     }
 }
 
-#[cfg(any(all(feature = "vault", feature = "desktop"), test))]
+#[cfg(any(all(feature = "vault", feature = "host"), test))]
 fn insert(profiles: &mut Vec<InstanceIdentity>, identity: &InstanceIdentity) {
     if !profiles.contains(identity) {
         profiles.push(identity.clone());
     }
 }
-#[cfg(any(all(feature = "vault", feature = "desktop"), test))]
+#[cfg(any(all(feature = "vault", feature = "host"), test))]
 fn delete(profiles: &mut Vec<InstanceIdentity>, identity: &InstanceIdentity) {
     profiles.retain(|p| p != identity);
 }
 
 /// Reads only the protected helper's non-synchronizing device setting. Failure denies.
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub fn profiles() -> Result<Vec<InstanceIdentity>, String> {
     crate::native::NativeHelper::locate()
         .map_err(|e| e.to_string())?
@@ -93,12 +93,12 @@ pub fn profiles() -> Result<Vec<InstanceIdentity>, String> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub fn trusted_for_agent_fill(identity: &InstanceIdentity) -> bool {
     identity.valid() && profiles().is_ok_and(|profiles| profiles.contains(identity))
 }
 
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub fn add(
     identity: &InstanceIdentity,
     proof: crate::broker::approvals::OwnerProof,
@@ -125,7 +125,7 @@ pub fn add(
         .map_err(|e| e.to_string())
 }
 
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub fn remove(identity: &InstanceIdentity) -> Result<(), String> {
     let helper = crate::native::NativeHelper::locate().map_err(|e| e.to_string())?;
     let mut profiles = helper.browser_trust_read().map_err(|e| e.to_string())?;
@@ -135,7 +135,7 @@ pub fn remove(identity: &InstanceIdentity) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[cfg(not(all(feature = "vault", feature = "desktop")))]
+#[cfg(not(all(feature = "vault", feature = "host")))]
 pub fn trusted_for_agent_fill(_identity: &InstanceIdentity) -> bool {
     false
 }

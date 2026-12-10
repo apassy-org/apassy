@@ -109,13 +109,13 @@ fn collect(shape: &egui::Shape, out: &mut String) {
 /// Create a vault on the Create screen, with sync in `folder` or off.
 fn create(app: &mut DesktopApp, name: &str, pass: &str, folder: Option<&PathBuf>) {
     let ctx = egui::Context::default();
-    app.vault_list.name_input = name.to_owned();
+    app.vault_name_input = name.to_owned();
     app.owner_ui.passphrase.push_str(pass);
     app.owner_ui.passphrase_confirm.push_str(pass);
     app.sync.create_folder = folder.cloned();
     start::create_vault(app, &ctx);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "create failed: {}",
         app.status_text
     );
@@ -124,7 +124,7 @@ fn create(app: &mut DesktopApp, name: &str, pass: &str, folder: Option<&PathBuf>
 fn add_item(app: &mut DesktopApp, name: &str, token: &str) {
     let mut secrets = SecretForm::default();
     secrets.token = token.to_owned();
-    app.owner_ui
+    app.host
         .session
         .add(
             &ItemDraft {
@@ -138,7 +138,7 @@ fn add_item(app: &mut DesktopApp, name: &str, token: &str) {
 
 fn names(app: &DesktopApp) -> Vec<String> {
     let mut names: Vec<String> = app
-        .owner_ui
+        .host
         .session
         .search("")
         .expect("search")
@@ -150,13 +150,13 @@ fn names(app: &DesktopApp) -> Vec<String> {
 }
 
 fn current_id(app: &DesktopApp) -> String {
-    app.vault_list.current.clone().expect("open vault")
+    app.host.vault_list.current.clone().expect("open vault")
 }
 
 fn lock(app: &mut DesktopApp) {
     let ctx = egui::Context::default();
     app.lock_vault(Some(&ctx));
-    assert!(app.owner_ui.session.is_locked());
+    assert!(app.host.session.is_locked());
 }
 
 fn unlock(app: &mut DesktopApp, pass: &str) {
@@ -164,7 +164,7 @@ fn unlock(app: &mut DesktopApp, pass: &str) {
     app.owner_ui.passphrase.push_str(pass);
     start::unlock_with_passphrase(app, &ctx);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "unlock failed: {}",
         app.status_text
     );
@@ -172,11 +172,11 @@ fn unlock(app: &mut DesktopApp, pass: &str) {
 
 /// Mac B opens the synced file `file` with the name "Personal" and unlocks it.
 fn open_synced(app: &mut DesktopApp, file: &Path, pass: &str) {
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(pass);
     app.sync_open_vault(file, None);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "open failed: {}",
         app.status_text
     );
@@ -217,9 +217,15 @@ fn create_with_sync_writes_the_file_and_settings_shows_the_status() {
     let file = folders.dropbox.join("Personal.apassy");
     assert!(file.is_file());
     let id = current_id(&app);
-    let entry = app.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = app
+        .host
+        .vault_list
+        .registry
+        .get(&id)
+        .expect("entry")
+        .clone();
     assert_eq!(entry.sync_file(), Some(file.clone()));
-    let listed = crate::vaults::Registry::read(&app.vault_list.data_dir)
+    let listed = crate::vaults::Registry::read(&app.host.vault_list.data_dir)
         .expect("read")
         .expect("list");
     assert_eq!(
@@ -266,7 +272,13 @@ fn the_sync_picker_turns_on_moves_and_turns_off() {
     fs::create_dir_all(share.parent().expect("parent")).expect("share");
     app.sync_enable(&id, &share).expect("share");
     assert!(share.join("Personal.apassy").is_file());
-    let entry = app.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = app
+        .host
+        .vault_list
+        .registry
+        .get(&id)
+        .expect("entry")
+        .clone();
     assert_eq!(entry.sync.as_ref().expect("link").folder, share);
     assert!(
         folders.icloud.join("Personal.apassy").is_file(),
@@ -285,7 +297,8 @@ fn the_sync_picker_turns_on_moves_and_turns_off() {
     let (folder, file) = app.sync_disable(&id).expect("was on");
     assert_eq!((folder, file.as_str()), (share.clone(), "Personal.apassy"));
     assert!(
-        app.vault_list
+        app.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -293,7 +306,8 @@ fn the_sync_picker_turns_on_moves_and_turns_off() {
             .is_none()
     );
     assert!(
-        !app.vault_list
+        !app.host
+            .vault_list
             .data_dir
             .join("sync")
             .join(format!("{id}.json"))
@@ -333,9 +347,9 @@ fn unlock_merges_before_the_list_and_a_lock_pushes() {
     add_item(&mut b, "From B again", "SYNTH-b2");
     lock(&mut b);
     let ctx = egui::Context::default();
-    a.owner.unlock.check_generation = Some(a.owner_ui.session.owner_window.generation());
+    a.owner.unlock.check_generation = Some(a.host.session.owner_window.generation());
     a.finish_touch_id_unlock(Ok(Zeroizing::new(PASS.to_owned())), &ctx);
-    assert!(!a.owner_ui.session.is_locked(), "{}", a.status_text);
+    assert!(!a.host.session.is_locked(), "{}", a.status_text);
     assert!(names(&a).contains(&"From B again".to_owned()));
 }
 
@@ -369,8 +383,8 @@ fn agent_activity_alone_does_not_sync() {
     let (mut a, _b) = two_macs(&folders);
     let file = folders.icloud.join("Personal.apassy");
     let before = fs::read(&file).expect("file");
-    let (agent, _) = a.owner_ui.session.register_agent("Agent").expect("agent");
-    a.owner_ui
+    let (agent, _) = a.host.session.register_agent("Agent").expect("agent");
+    a.host
         .session
         .with_vault(|vault| {
             vault.record_activity(&NewActivity {
@@ -401,12 +415,12 @@ fn both_macs_editing_one_credential_keep_both_versions_with_a_notice() {
     let folders = folders();
     let (mut a, mut b) = two_macs(&folders);
     for (app, token) in [(&mut a, "SYNTH-from-a"), (&mut b, "SYNTH-from-b")] {
-        let id = app.owner_ui.session.search("Alpha").expect("search")[0].id;
+        let id = app.host.session.search("Alpha").expect("search")[0].id;
         app.select_item(id.to_string());
-        let details = app.owner_ui.session.details(id).expect("details");
+        let details = app.host.session.details(id).expect("details");
         let mut secrets = SecretForm::default();
         secrets.token = token.to_owned();
-        app.owner_ui
+        app.host
             .session
             .update(id, details.revision, &details.to_draft(), &secrets)
             .expect("edit");
@@ -424,7 +438,7 @@ fn both_macs_editing_one_credential_keep_both_versions_with_a_notice() {
         text.contains("Sync kept both versions in “Personal”"),
         "{text}"
     );
-    let all = b.owner_ui.session.search("").expect("search");
+    let all = b.host.session.search("").expect("search");
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(
         all.iter()
@@ -436,7 +450,7 @@ fn both_macs_editing_one_credential_keep_both_versions_with_a_notice() {
 fn a_new_passphrase_from_another_mac_asks_once_and_rekeys() {
     let folders = folders();
     let (mut a, mut b) = two_macs(&folders);
-    a.owner_ui
+    a.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
@@ -467,7 +481,7 @@ fn a_new_passphrase_from_another_mac_asks_once_and_rekeys() {
     b.owner_ui.passphrase.push_str(PASS);
     start::unlock_with_passphrase(&mut b, &ctx);
     assert!(
-        b.owner_ui.session.is_locked(),
+        b.host.session.is_locked(),
         "the old passphrase no longer opens B"
     );
     unlock(&mut b, NEW_PASS);
@@ -491,25 +505,25 @@ fn open_a_synced_vault_adds_it_with_sync_on() {
     assert!(text.contains("Team"), "the Dropbox file is listed: {text}");
 
     let file = folders.dropbox.join("Team.apassy");
-    b.vault_list.name_input = "Team".to_owned();
+    b.vault_name_input = "Team".to_owned();
     b.owner_ui.passphrase.push_str(OTHER_PASS);
     b.sync_open_vault(&file, None);
-    assert!(b.vault_list.registry.is_empty(), "{}", b.status_text);
+    assert!(b.host.vault_list.registry.is_empty(), "{}", b.status_text);
     assert!(b.owner_ui.passphrase.is_empty(), "the field is erased");
 
-    b.vault_list.name_input = "Team".to_owned();
+    b.vault_name_input = "Team".to_owned();
     b.owner_ui.passphrase.push_str(PASS);
     b.sync_open_vault(&file, None);
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     let id = current_id(&b);
-    let entry = b.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = b.host.vault_list.registry.get(&id).expect("entry").clone();
     assert_eq!(
         entry.path,
-        b.vault_list.data_dir.join("vaults").join("team.db")
+        b.host.vault_list.data_dir.join("vaults").join("team.db")
     );
     assert_eq!(entry.sync_file(), Some(file));
     assert_eq!(names(&b), vec!["Shared"]);
-    assert!(b.owner_ui.session.agents().expect("agents").is_empty());
+    assert!(b.host.session.agents().expect("agents").is_empty());
     assert!(b.sync_unlisted().is_empty(), "the vault is in the list now");
 }
 
@@ -534,7 +548,7 @@ fn open_a_synced_vault_from_settings_keeps_the_open_vault_until_another_opens() 
     b.open_synced_sheet(None);
     let ctx = egui::Context::default();
     let text = frames_in(&ctx, &mut b, Vec::new());
-    assert!(!b.owner_ui.session.is_locked(), "the look locks nothing");
+    assert!(!b.host.session.is_locked(), "the look locks nothing");
     assert_eq!(b.place, crate::desktop::Place::Settings);
     assert!(
         matches!(
@@ -561,7 +575,7 @@ fn open_a_synced_vault_from_settings_keeps_the_open_vault_until_another_opens() 
     };
     frames_in(&ctx, &mut b, vec![escape]);
     assert_eq!(b.ui.sheet, None);
-    assert!(!b.owner_ui.session.is_locked());
+    assert!(!b.host.session.is_locked());
     assert_eq!(b.place, crate::desktop::Place::Settings);
     assert_eq!(current_id(&b), personal);
 
@@ -570,22 +584,22 @@ fn open_a_synced_vault_from_settings_keeps_the_open_vault_until_another_opens() 
     b.sync.relay.source = super::sync::OpenSource::Connect;
     let text = frames_in(&ctx, &mut b, Vec::new());
     assert!(text.contains("This closes “Personal”."), "{text}");
-    assert!(!b.owner_ui.session.is_locked());
+    assert!(!b.host.session.is_locked());
 
     // A wrong passphrase keeps the open vault.
     b.open_synced_sheet(None);
     let file = folders.dropbox.join("Team.apassy");
-    b.vault_list.name_input = "Team".to_owned();
+    b.vault_name_input = "Team".to_owned();
     b.owner_ui.passphrase.push_str(OTHER_PASS);
     b.sync_open_vault(&file, None);
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert_eq!(current_id(&b), personal);
 
     // The other vault opens in its place.
-    b.vault_list.name_input = "Team".to_owned();
+    b.vault_name_input = "Team".to_owned();
     b.owner_ui.passphrase.push_str(PASS);
     b.sync_open_vault(&file, None);
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert_ne!(current_id(&b), personal);
     assert_eq!(names(&b), vec!["Shared"]);
     assert_eq!(b.ui.sheet, None);
@@ -609,7 +623,7 @@ fn no_synced_file_found_shows_the_path_field_at_once() {
 fn a_rebuilt_list_links_sync_again() {
     let folders = folders();
     let mut a = folders.mac("mac-a");
-    let data = a.vault_list.data_dir.clone();
+    let data = a.host.vault_list.data_dir.clone();
     create(&mut a, "Personal", PASS, Some(&folders.icloud));
     add_item(&mut a, "Alpha", "SYNTH-alpha");
     a.shut_down();
@@ -619,11 +633,12 @@ fn a_rebuilt_list_links_sync_again() {
     app.sync.offered = true;
     app.sync.icloud = Some(folders.icloud.clone());
     app.load_vault_list(data.clone(), true);
-    let note = app.vault_list.note.clone().expect("note");
+    let note = app.host.vault_list.note.clone().expect("note");
     assert!(note.contains("Sync is on again for “personal”"), "{note}");
-    let id = app.vault_list.registry.entries()[0].id.clone();
+    let id = app.host.vault_list.registry.entries()[0].id.clone();
     assert!(
-        app.vault_list
+        app.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -733,7 +748,10 @@ fn without_sync_the_app_shows_no_sync_control() {
     let text = frames(&mut app);
     assert!(!text.contains("Sync Now"), "{text}");
     app.start_sync_worker(&egui::Context::default());
-    assert!(!app.sync.worker.running(), "no sync thread without sync");
+    assert!(
+        !app.host.sync.worker.running(),
+        "no sync thread without sync"
+    );
 }
 
 #[test]
@@ -745,7 +763,7 @@ fn second_mac_flow_shows_file_service_and_existing_passphrase_without_paths() {
     super::sync::begin_open(&mut b);
     let file = folders.dropbox.join("Team.apassy");
     b.sync_select_open_file(file.clone(), false, None);
-    assert_eq!(b.vault_list.name_input, "Team");
+    assert_eq!(b.vault_name_input, "Team");
     let text = frames(&mut b);
     for expected in [
         "Team.apassy",
@@ -781,7 +799,7 @@ fn discovery_timeout_has_retry_and_help_and_preserves_safe_values() {
     super::sync::begin_open(&mut b);
     let file = folders.dropbox.join("Team.apassy");
     b.sync_select_open_file(file.clone(), false, None);
-    b.vault_list.name_input = "My local name".to_owned();
+    b.vault_name_input = "My local name".to_owned();
     b.sync_open_error_for_test(crate::sync::SyncError::TimedOut);
     let text = frames(&mut b);
     assert!(text.contains("did not respond in time"), "{text}");
@@ -793,12 +811,12 @@ fn discovery_timeout_has_retry_and_help_and_preserves_safe_values() {
         "{text}"
     );
     assert_eq!(b.sync.open_pick, Some(file.clone()));
-    assert_eq!(b.vault_list.name_input, "My local name");
+    assert_eq!(b.vault_name_input, "My local name");
     b.sync_retry_open();
     assert_eq!(b.sync.open_pick, Some(file.clone()));
     assert_eq!(b.sync.open_path, file.display().to_string());
-    assert_eq!(b.vault_list.name_input, "My local name");
-    assert!(b.vault_list.registry.is_empty());
+    assert_eq!(b.vault_name_input, "My local name");
+    assert!(b.host.vault_list.registry.is_empty());
 }
 
 #[test]
@@ -815,7 +833,7 @@ fn custom_folder_placeholder_keeps_selection_and_advances_when_ready() {
     let mut b = folders.mac("mac-b");
     super::sync::begin_open(&mut b);
     b.sync_select_open_file(file.clone(), true, None);
-    b.vault_list.name_input = "Local Team".to_owned();
+    b.vault_name_input = "Local Team".to_owned();
     b.sync_retry_open();
     let text = frames(&mut b);
     assert!(b.sync_open_waiting_for_test());
@@ -826,16 +844,16 @@ fn custom_folder_placeholder_keeps_selection_and_advances_when_ready() {
     b.sync_retry_open();
     assert!(!b.sync_open_waiting_for_test());
     assert_eq!(b.sync.open_pick, Some(file.clone()));
-    assert_eq!(b.vault_list.name_input, "Local Team");
+    assert_eq!(b.vault_name_input, "Local Team");
     let text = frames(&mut b);
     assert!(text.contains("Existing vault passphrase"), "{text}");
     b.owner_ui.passphrase.push_str(PASS);
     b.sync_open_vault(&file, None);
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert_eq!(b.current_vault_name().as_deref(), Some("Local Team"));
     assert_eq!(
         b.sync.adopted_vault.as_deref(),
-        b.vault_list.current.as_deref()
+        b.host.vault_list.current.as_deref()
     );
 }
 
@@ -889,7 +907,7 @@ fn retry_finds_a_provider_that_appears_after_an_empty_scan() {
     assert!(text.contains("Team.apassy"), "{text}");
     assert!(text.contains("Dropbox"), "{text}");
     assert!(
-        app.vault_list.registry.is_empty(),
+        app.host.vault_list.registry.is_empty(),
         "discovery does not adopt a file"
     );
 }
@@ -904,13 +922,16 @@ fn the_worker_pushes_and_merges_without_any_frame() {
     let id = current_id(&a);
     add_item(&mut a, "Hidden", "SYNTH-hidden");
     let start = Instant::now();
-    a.sync.worker.tick(start);
+    a.host.sync.worker.tick(start);
     assert_eq!(
         fs::read(&file).expect("file"),
         before,
         "not yet: the change settles"
     );
-    a.sync.worker.tick(start + SETTLE + Duration::from_secs(1));
+    a.host
+        .sync
+        .worker
+        .tick(start + SETTLE + Duration::from_secs(1));
     assert_ne!(
         fs::read(&file).expect("file"),
         before,
@@ -918,15 +939,15 @@ fn the_worker_pushes_and_merges_without_any_frame() {
     );
     assert!(
         matches!(
-            a.sync.worker.statuses().get(&id),
+            a.host.sync.worker.statuses().get(&id),
             Some(UiStatus::UpToDate(Some(_)))
         ),
         "{:?}",
-        a.sync.worker.statuses()
+        a.host.sync.worker.statuses()
     );
     assert!(!a.sync_change_waits_for_test());
     // Mac B merges it on its first look, also without a frame.
-    b.sync.worker.tick(Instant::now());
+    b.host.sync.worker.tick(Instant::now());
     assert_eq!(names(&b), vec!["Alpha", "Hidden"]);
     // The next frame shows what the worker did.
     a.poll_sync(&egui::Context::default());
@@ -980,8 +1001,11 @@ fn the_worker_syncs_while_a_run_waits_for_the_owner() {
     let before = fs::read(&file).expect("file");
     add_item(&mut a, "While waiting", "SYNTH-wait");
     let start = Instant::now();
-    a.sync.worker.tick(start);
-    a.sync.worker.tick(start + SETTLE + Duration::from_secs(1));
+    a.host.sync.worker.tick(start);
+    a.host
+        .sync
+        .worker
+        .tick(start + SETTLE + Duration::from_secs(1));
     assert_ne!(
         fs::read(&file).expect("file"),
         before,
@@ -995,28 +1019,24 @@ fn the_worker_syncs_while_a_run_waits_for_the_owner() {
 
     // Mac B changes "Alpha" and adds a credential; Mac A merges both while the run
     // still waits.
-    let alpha = |app: &DesktopApp| app.owner_ui.session.search("Alpha").expect("search")[0].id;
+    let alpha = |app: &DesktopApp| app.host.session.search("Alpha").expect("search")[0].id;
     let (alpha_a, alpha_b) = (alpha(&a), alpha(&b));
-    let revision_a = a
-        .owner_ui
-        .session
-        .details(alpha_a)
-        .expect("details")
-        .revision;
-    let details = b.owner_ui.session.details(alpha_b).expect("details");
+    let revision_a = a.host.session.details(alpha_a).expect("details").revision;
+    let details = b.host.session.details(alpha_b).expect("details");
     let mut draft = details.to_draft();
     draft.service = "billing".to_owned();
-    b.owner_ui
+    b.host
         .session
         .update(alpha_b, details.revision, &draft, &SecretForm::default())
         .expect("update");
     add_item(&mut b, "From B", "SYNTH-from-b");
     assert!(matches!(b.sync_quietly(), Some(Ok(_))));
-    a.sync
+    a.host
+        .sync
         .worker
         .tick(start + CHECK_EVERY + Duration::from_secs(1));
     assert_eq!(names(&a), vec!["Alpha", "From B", "While waiting"]);
-    let merged = a.owner_ui.session.details(alpha_a).expect("details");
+    let merged = a.host.session.details(alpha_a).expect("details");
     assert_eq!(merged.service, "billing");
     assert!(
         merged.revision > revision_a,
@@ -1034,7 +1054,7 @@ fn the_worker_does_not_sync_a_locked_vault() {
     let file = folders.icloud.join("Personal.apassy");
     add_item(&mut a, "Unsynced", "SYNTH-unsynced");
     // Lock without the step before a lock, so the change has not synced.
-    a.owner_ui
+    a.host
         .session
         .with_vault(|vault| vault.lock())
         .expect("vault")
@@ -1045,8 +1065,9 @@ fn the_worker_does_not_sync_a_locked_vault() {
     let moved = fs::read(&file).expect("file");
     a.sync_force_settled_for_test(Instant::now() - Duration::from_secs(10));
     let start = Instant::now();
-    a.sync.worker.tick(start);
-    a.sync
+    a.host.sync.worker.tick(start);
+    a.host
+        .sync
         .worker
         .tick(start + CHECK_EVERY + Duration::from_secs(1));
     assert_eq!(
@@ -1077,14 +1098,17 @@ fn the_worker_asks_icloud_again_for_a_file_that_stays_in_icloud() {
     fs::write(&placeholder, b"").expect("placeholder");
     let id = current_id(&b);
     let start = Instant::now();
-    b.sync.worker.tick(start);
-    assert_eq!(b.sync.worker.statuses().get(&id), Some(&UiStatus::Waiting));
-    assert_eq!(b.sync.worker.downloads_asked(), 1);
+    b.host.sync.worker.tick(start);
+    assert_eq!(
+        b.host.sync.worker.statuses().get(&id),
+        Some(&UiStatus::Waiting)
+    );
+    assert_eq!(b.host.sync.worker.downloads_asked(), 1);
     // The first request goes nowhere. iCloud downloads the file at the next request.
     let mut downloaded = false;
     for second in 1..=90 {
-        b.sync.worker.tick(start + Duration::from_secs(second));
-        if !downloaded && b.sync.worker.downloads_asked() > 1 {
+        b.host.sync.worker.tick(start + Duration::from_secs(second));
+        if !downloaded && b.host.sync.worker.downloads_asked() > 1 {
             fs::remove_file(&placeholder).expect("placeholder goes");
             fs::rename(&in_icloud, &file).expect("download");
             downloaded = true;
@@ -1092,9 +1116,9 @@ fn the_worker_asks_icloud_again_for_a_file_that_stays_in_icloud() {
     }
     assert!(downloaded, "the worker asked iCloud for the file again");
     assert!(
-        b.sync.worker.downloads_asked() <= 4,
+        b.host.sync.worker.downloads_asked() <= 4,
         "no request at each look: {}",
-        b.sync.worker.downloads_asked()
+        b.host.sync.worker.downloads_asked()
     );
     assert_eq!(names(&b), vec!["Alpha", "From A"]);
 }
@@ -1103,17 +1127,17 @@ fn the_worker_asks_icloud_again_for_a_file_that_stays_in_icloud() {
 fn a_new_passphrase_found_by_the_worker_opens_the_sheet_in_the_next_frame() {
     let folders = folders();
     let (mut a, mut b) = two_macs(&folders);
-    a.owner_ui
+    a.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
     add_item(&mut a, "After change", "SYNTH-after");
     lock(&mut a);
     let id = current_id(&b);
-    b.sync.worker.tick(Instant::now());
+    b.host.sync.worker.tick(Instant::now());
     assert!(b.ui.sheet.is_none(), "the worker opens no sheet itself");
     assert_eq!(
-        b.sync.worker.statuses().get(&id),
+        b.host.sync.worker.statuses().get(&id),
         Some(&UiStatus::NeedsPassphrase)
     );
     b.poll_sync(&egui::Context::default());
@@ -1139,9 +1163,9 @@ fn the_worker_thread_starts_only_with_sync_and_stops() {
     let mut app = folders.mac("mac-a");
     let ctx = egui::Context::default();
     app.start_sync_worker(&ctx);
-    assert!(app.sync.worker.running());
+    assert!(app.host.sync.worker.running());
     app.stop_sync_worker();
-    assert!(!app.sync.worker.running());
+    assert!(!app.host.sync.worker.running());
 }
 
 // ---- Sync through the Apassy relay (ADR 0022). ----
@@ -1235,7 +1259,8 @@ fn a_vault_on_connect_is_named_apassy_connect() {
     let (mut a, id) = relay_mac_a(&folders, &relay);
     super::open_settings(&mut a, super::SettingsSection::Vault);
     // The label that the turn-on through Connect (or the first sync of a store) keeps.
-    a.vault_list
+    a.host
+        .vault_list
         .registry
         .entry_mut(&id)
         .and_then(|entry| entry.sync.as_mut())
@@ -1264,10 +1289,11 @@ fn a_vault_on_connect_is_named_apassy_connect() {
         assert!(!text.contains(refused), "{refused}: {text}");
     }
     assert_eq!(super::sync::sidebar_status(&a).0, "Apassy Connect");
-    let entry = a.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = a.host.vault_list.registry.get(&id).expect("entry").clone();
     assert_eq!(super::sync::method_words(&a, &entry), "Apassy Connect");
     // A vault of the relay keeps its name.
-    a.vault_list
+    a.host
+        .vault_list
         .registry
         .entry_mut(&id)
         .and_then(|entry| entry.sync.as_mut())
@@ -1383,7 +1409,8 @@ fn the_relay_setup_sheet_asks_for_the_address_the_team_code_and_the_name() {
         a.status_text
     );
     assert!(
-        a.vault_list
+        a.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -1416,11 +1443,11 @@ fn the_relay_setup_sheet_asks_for_the_address_the_team_code_and_the_name() {
     );
     assert!(a.sync.relay.team_code.is_empty(), "the code is erased");
     assert_eq!(relay.version(), 1);
-    let entry = a.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = a.host.vault_list.registry.get(&id).expect("entry").clone();
     let link = entry.sync_relay().expect("relay link");
     assert_eq!(link.url, relay.url);
     assert!(entry.sync_file().is_none(), "no synced file");
-    let listed = crate::vaults::Registry::read(&a.vault_list.data_dir)
+    let listed = crate::vaults::Registry::read(&a.host.vault_list.data_dir)
         .expect("read")
         .expect("list");
     assert!(
@@ -1646,12 +1673,12 @@ fn add_a_mac_shows_a_link_then_the_safety_words_and_confirm_needs_the_owner_chec
     b.owner_ui.passphrase.push_str(OTHER_PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(b.vault_list.registry.is_empty(), "{}", b.status_text);
+    assert!(b.host.vault_list.registry.is_empty(), "{}", b.status_text);
     assert!(b.status_text.contains("does not open"), "{}", b.status_text);
     b.owner_ui.passphrase.push_str(PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert!(
         b.status_text.contains("Relay sync is on"),
         "{}",
@@ -1659,7 +1686,13 @@ fn add_a_mac_shows_a_link_then_the_safety_words_and_confirm_needs_the_owner_chec
     );
     assert_eq!(names(&b), vec!["Alpha"]);
     let id_b = current_id(&b);
-    let entry = b.vault_list.registry.get(&id_b).expect("entry").clone();
+    let entry = b
+        .host
+        .vault_list
+        .registry
+        .get(&id_b)
+        .expect("entry")
+        .clone();
     assert_eq!(entry.name, "Personal");
     assert!(entry.sync_relay().is_some());
     assert!(b.sync.relay.join_view(None).is_none());
@@ -1817,6 +1850,7 @@ fn turn_off_of_a_removed_or_last_mac_says_what_happened() {
         );
     }
     let device_b = b
+        .host
         .vault_list
         .registry
         .get(&id_b)
@@ -1938,7 +1972,8 @@ fn turning_relay_sync_off_keeps_the_copy_and_the_last_mac_can_delete_it() {
     );
     assert_eq!(relay.version(), 1, "the relay copy stays");
     assert!(
-        a.vault_list
+        a.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -1946,7 +1981,7 @@ fn turning_relay_sync_off_keeps_the_copy_and_the_last_mac_can_delete_it() {
             .is_none()
     );
     let row = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.relay_device())
         .expect("vault")
@@ -1958,6 +1993,7 @@ fn turning_relay_sync_off_keeps_the_copy_and_the_last_mac_can_delete_it() {
         .expect("on again");
     a.relay_settle_for_test();
     let team = a
+        .host
         .vault_list
         .registry
         .get(&id)
@@ -2014,7 +2050,7 @@ fn join_b(folders: &Folders, a: &mut DesktopApp, id: &str) -> (DesktopApp, Strin
     b.owner_ui.passphrase.push_str(PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     a.ui.sheet = None;
     let id_b = current_id(&b);
     (b, id_b)
@@ -2036,12 +2072,12 @@ fn a_relay_join_over_settings_locks_the_open_vault_only_when_the_copy_opens() {
     let _ = send_link(&mut b, &link);
     confirm_waiting_mac(&mut a);
     b.relay_join_poll_now_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "the join locks nothing");
+    assert!(!b.host.session.is_locked(), "the join locks nothing");
     assert_eq!(current_id(&b), work);
     b.owner_ui.passphrase.push_str(PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert_ne!(current_id(&b), work);
     assert_eq!(names(&b), vec!["Alpha"]);
     assert_eq!(b.ui.sheet, None);
@@ -2080,7 +2116,7 @@ fn opening_a_shared_vault_shows_its_progress_over_settings() {
     assert!(text.contains("Open Shared Vault"), "{text}");
     assert!(text.contains(super::sync::relay::CONNECT_SIGN_IN), "{text}");
     assert!(text.contains("Close"), "{text}");
-    assert!(!app.owner_ui.session.is_locked());
+    assert!(!app.host.session.is_locked());
     let escape = egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,
@@ -2090,7 +2126,7 @@ fn opening_a_shared_vault_shows_its_progress_over_settings() {
     };
     frames_in(&ctx, &mut app, vec![escape]);
     assert_eq!(app.ui.sheet, None);
-    assert!(!app.owner_ui.session.is_locked());
+    assert!(!app.host.session.is_locked());
     assert_eq!(app.place, crate::desktop::Place::Settings);
 }
 
@@ -2152,7 +2188,7 @@ fn joining_a_relay_copy_under_another_passphrase_asks_for_it() {
     b.relay_turn_off(&id_b, false, None).expect("off");
     b.relay_settle_for_test();
     assert_eq!(relay.devices().len(), 1, "B left the team");
-    b.owner_ui
+    b.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
@@ -2231,7 +2267,7 @@ fn joining_a_relay_copy_under_another_passphrase_asks_for_it() {
     // passphrase first.
     b.relay_turn_off(&id_b, false, None).expect("off");
     b.relay_settle_for_test();
-    b.owner_ui
+    b.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
@@ -2300,6 +2336,7 @@ fn removing_a_mac_asks_first_and_return_keeps_it() {
     let (mut a, id) = relay_mac_a(&folders, &relay);
     let (b, id_b) = join_b(&folders, &mut a, &id);
     let device_b = b
+        .host
         .vault_list
         .registry
         .get(&id_b)
@@ -2358,6 +2395,7 @@ fn removing_a_mac_asks_first_and_return_keeps_it() {
     // A keyboard user. Mac B answers the questions of the vault: its trusted device has
     // its number in the sync team.
     let team = a
+        .host
         .vault_list
         .registry
         .get(&id)
@@ -2367,7 +2405,7 @@ fn removing_a_mac_asks_first_and_return_keeps_it() {
         .clone();
     const B_UUID: &str = "2a7d9c41-8e3b-4f6a-9d2c-1b0e5f4a3c2d";
     let key_before = {
-        let shared = a.owner_ui.session.shared_vault();
+        let shared = a.host.session.shared_vault();
         let mut guard = shared.lock().unwrap();
         let vault = guard.as_mut().expect("open vault");
         vault
@@ -2452,7 +2490,7 @@ fn removing_a_mac_asks_first_and_return_keeps_it() {
         a.status_text
     );
     // It left the questions too: its row is removed and the question key is new.
-    let shared = a.owner_ui.session.shared_vault();
+    let shared = a.host.session.shared_vault();
     let guard = shared.lock().unwrap();
     let vault = guard.as_ref().expect("open vault");
     assert_eq!(vault.trusted_device(B_UUID).unwrap(), None);
@@ -2638,7 +2676,7 @@ fn relay_calls_of_the_owner_leave_the_window_responsive() {
     let started = Instant::now();
     a.sync_now();
     let text = frames(&mut a);
-    assert!(a.owner_ui.session.with_vault(|_| ()).is_some());
+    assert!(a.host.session.with_vault(|_| ()).is_some());
     assert!(
         started.elapsed() < QUICK,
         "the window waited for the relay: {:?}",
@@ -2759,7 +2797,13 @@ fn switching_a_relay_vault_to_a_folder_leaves_the_relay_team() {
         .expect("switch");
     b.relay_settle_for_test();
     assert_eq!(relay.devices().len(), 1, "B left the relay team");
-    let entry = b.vault_list.registry.get(&id_b).expect("entry").clone();
+    let entry = b
+        .host
+        .vault_list
+        .registry
+        .get(&id_b)
+        .expect("entry")
+        .clone();
     assert!(entry.sync_relay().is_none());
     assert_eq!(
         entry.sync_file(),
@@ -2785,7 +2829,7 @@ fn switching_a_relay_vault_to_a_folder_leaves_the_relay_team() {
     assert!(a.is_relay(&id), "relay sync stays on");
     unlock(&mut a, PASS);
     let row = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.relay_device())
         .expect("vault")
@@ -2907,7 +2951,7 @@ fn a_new_passphrase_from_another_mac_on_the_relay_rekeys_off_the_window_thread()
     let relay = fake_relay::FakeRelay::start();
     let (mut a, id) = relay_mac_a(&folders, &relay);
     let (mut b, id_b) = join_b(&folders, &mut a, &id);
-    a.owner_ui
+    a.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
@@ -2990,7 +3034,7 @@ fn use_the_relay_copy_asks_for_the_passphrase_of_an_older_copy() {
     let folders = folders();
     let relay = fake_relay::FakeRelay::start();
     let (mut a, id) = relay_mac_a(&folders, &relay);
-    a.owner_ui
+    a.host
         .session
         .change_passphrase(PASS, NEW_PASS, NEW_PASS)
         .expect("change");
@@ -3083,7 +3127,7 @@ fn a_sync_now_that_a_pause_ends_tells_nothing() {
     a.relay_settle_for_test();
     assert_eq!(a.sync.statuses.get(&id).cloned(), before);
     assert!(!a.status_text.contains("locked"), "{}", a.status_text);
-    assert!(!a.owner_ui.session.is_locked());
+    assert!(!a.host.session.is_locked());
 }
 
 /// A team code that the relay refuses leaves a folder sync as it was; a good code then
@@ -3097,8 +3141,12 @@ fn a_refused_team_code_keeps_the_folder_sync() {
     add_item(&mut a, "Alpha", "SYNTH-alpha");
     let id = current_id(&a);
     let file = Some(folders.dropbox.join("Personal.apassy"));
-    assert_eq!(a.vault_list.registry.get(&id).unwrap().sync_file(), file);
+    assert_eq!(
+        a.host.vault_list.registry.get(&id).unwrap().sync_file(),
+        file
+    );
     let state = a
+        .host
         .vault_list
         .data_dir
         .join("sync")
@@ -3113,7 +3161,10 @@ fn a_refused_team_code_keeps_the_folder_sync() {
         "{}",
         a.status_text
     );
-    assert_eq!(a.vault_list.registry.get(&id).unwrap().sync_file(), file);
+    assert_eq!(
+        a.host.vault_list.registry.get(&id).unwrap().sync_file(),
+        file
+    );
     let kept = crate::sync::read_state(&state).expect("state").expect("on");
     assert_eq!(kept.transport, crate::sync::TransportKind::Folder);
 
@@ -3124,6 +3175,7 @@ fn a_refused_team_code_keeps_the_folder_sync() {
     let moved = crate::sync::read_state(&state).expect("state").expect("on");
     assert_eq!(moved.transport, crate::sync::TransportKind::Relay);
     let staged = a
+        .host
         .vault_list
         .data_dir
         .join("sync")
@@ -3223,7 +3275,7 @@ fn a_lost_link_answer_does_not_use_up_the_code() {
 
 /// The membership of the questions of the open vault of `app`.
 fn questions_of(app: &DesktopApp) -> Option<crate::vault::RelayMembership> {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| crate::relay::membership::questions_membership(vault).expect("read"))
         .flatten()
@@ -3267,7 +3319,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     }
 
     // A code of the wrong form never reaches the owner check.
-    let entry = a.vault_list.registry.get(&id).cloned().expect("entry");
+    let entry = a.host.vault_list.registry.get(&id).cloned().expect("entry");
     let refused = a.questions_ask_new_team(
         &entry,
         &relay.url,
@@ -3316,7 +3368,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     a.questions_settle_for_test();
     assert!(questions_of(&a).is_none(), "no team without the check");
     assert!(
-        a.owner_ui
+        a.host
             .session
             .with_vault(|vault| vault.question_key().expect("read").is_none())
             .expect("open")
@@ -3348,7 +3400,7 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
         "notifications only"
     );
     let (key, devices, sync) = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             (
@@ -3376,7 +3428,8 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     assert!(a.owner.check.is_none(), "off needs no owner check");
     assert!(questions_of(&a).is_none());
     assert!(
-        a.vault_list
+        a.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -3402,7 +3455,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     create(&mut a, "Personal", PASS, Some(&folders.icloud));
     let id = current_id(&a);
     super::open_settings(&mut a, super::SettingsSection::Devices);
-    let entry = a.vault_list.registry.get(&id).cloned().expect("entry");
+    let entry = a.host.vault_list.registry.get(&id).cloned().expect("entry");
     a.questions_ask_new_team(
         &entry,
         &relay.url,
@@ -3526,7 +3579,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     a.relay_settle_for_test();
     assert!(pending.poll().expect("poll").is_none(), "not confirmed");
     let no_iphone = |a: &DesktopApp| {
-        a.owner_ui
+        a.host
             .session
             .with_vault(|vault| {
                 vault
@@ -3564,7 +3617,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     // The confirmation wrote the row of the iPhone from the keys of its link; it reaches
     // the iPhone with the sync of the vault. Devices lists it, with "Remove…".
     let row = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -3641,7 +3694,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
         "two devices on the relay"
     );
     let all_rows = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.trusted_devices().expect("read"))
         .expect("open");
@@ -3666,7 +3719,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     // no owner check. The row is removed, the question key is new, and the relay
     // revokes the iPhone.
     let key_before = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.question_key().expect("read").expect("key").key_id())
         .expect("open");
@@ -3702,7 +3755,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     );
     assert!(!relay.devices().contains(&joined.device_id()), "revoked");
     let (gone, removed, key_after) = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             (
@@ -3716,7 +3769,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     assert_ne!(key_after, key_before, "a new question key");
     // Of the iPhones, only the iPad that was added second is left.
     let left: Vec<String> = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -3737,7 +3790,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     // "Remove…" of the iPad, the last device that answers, the same way: then no device
     // answers, and the relay revokes the iPad too.
     let ipad_row = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -3777,7 +3830,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     );
     assert!(!relay.devices().contains(&ipad.device_id()), "iPad revoked");
     let (gone, removed, key_after) = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             (
@@ -3826,7 +3879,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
         let mut a = folders.mac("mac-a");
         create(&mut a, "Personal", PASS, Some(&folders.icloud));
         let id = current_id(&a);
-        let entry = a.vault_list.registry.get(&id).cloned().expect("entry");
+        let entry = a.host.vault_list.registry.get(&id).cloned().expect("entry");
         a.questions_ask_new_team(
             &entry,
             &relay.url,
@@ -3909,7 +3962,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
     let joined = pending.poll().expect("poll").expect("confirmed");
     assert_eq!(joined.member().team_id(), membership.team_id);
     let row = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -3954,7 +4007,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
 
     // "Remove…" as for an iPhone.
     let key_before = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.question_key().expect("read").expect("key").key_id())
         .expect("open");
@@ -3974,7 +4027,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
         "the relay revokes the watch"
     );
     let (gone, removed, key_after) = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             (
@@ -4004,7 +4057,13 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     let relay = fake_relay::FakeRelay::start();
     let (mut a, mut b) = two_macs(&folders);
     let id_a = current_id(&a);
-    let entry_a = a.vault_list.registry.get(&id_a).cloned().expect("entry");
+    let entry_a = a
+        .host
+        .vault_list
+        .registry
+        .get(&id_a)
+        .cloned()
+        .expect("entry");
     a.questions_ask_new_team(
         &entry_a,
         &relay.url,
@@ -4023,7 +4082,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     lock(&mut b);
     unlock(&mut b, PASS);
     let availability = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| questions_availability(vault).expect("read"))
             .expect("open")
@@ -4048,7 +4107,13 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     let _ = settled_frames(&mut a);
     let link = a.relay_add_mac_link_for_test().expect("a link");
     let id_b = current_id(&b);
-    let entry_b = b.vault_list.registry.get(&id_b).cloned().expect("entry");
+    let entry_b = b
+        .host
+        .vault_list
+        .registry
+        .get(&id_b)
+        .cloned()
+        .expect("entry");
     assert!(
         b.questions_ask_join(
             &entry_b,
@@ -4144,7 +4209,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
     let membership = questions_of(&b).expect("B's membership");
     assert_eq!(membership.team_id, team);
     let rows_b = b
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.trusted_devices().expect("read"))
         .expect("open");
@@ -4156,7 +4221,7 @@ fn a_second_mac_joins_the_questions_team_with_a_link() {
                 && device.relay_devices.get(&team) == Some(&membership.device_id))
     );
     let rows_a = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.trusted_devices().expect("read"))
         .expect("open");
@@ -4180,7 +4245,7 @@ fn connect_onboarding_checks_the_owner_then_continues_to_iphone_pairing() {
         "{text}"
     );
     assert!(!text.contains("Team code"), "{text}");
-    let entry = app.vault_list.registry.get(&id).unwrap().clone();
+    let entry = app.host.vault_list.registry.get(&id).unwrap().clone();
     app.questions_ask_new_team(
         &entry,
         &relay.url,
@@ -4191,7 +4256,7 @@ fn connect_onboarding_checks_the_owner_then_continues_to_iphone_pairing() {
     .unwrap();
     assert!(relay.log().is_empty(), "no write before the owner check");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .with_vault(|v| v.pending_connect().unwrap().is_none())
             .unwrap()
@@ -4200,7 +4265,7 @@ fn connect_onboarding_checks_the_owner_then_continues_to_iphone_pairing() {
     app.questions_settle_for_test();
     assert!(questions_of(&app).is_some());
     assert!(
-        app.owner_ui
+        app.host
             .session
             .with_vault(|v| v.pending_connect().unwrap().unwrap().created.is_some())
             .unwrap()
@@ -4227,7 +4292,7 @@ fn late_touch_id_result_after_passphrase_unlock_is_silent() {
     let status = app.status_text.clone();
     let ctx = egui::Context::default();
     app.finish_touch_id_unlock(Ok(Zeroizing::new("stale synthetic key".to_owned())), &ctx);
-    assert!(!app.owner_ui.session.is_locked());
+    assert!(!app.host.session.is_locked());
     assert_eq!(app.status_text, status);
     app.finish_touch_id_unlock(
         Err(crate::desktop::unlock::TouchIdUnlockError::NotSetUp),
@@ -4239,7 +4304,7 @@ fn late_touch_id_result_after_passphrase_unlock_is_silent() {
 /// A Connect membership of the open vault for the questions only, on the relay `url`.
 fn add_questions_membership(app: &mut DesktopApp, url: &str) {
     let key = crate::sync::DeviceKey::generate().expect("synthetic key");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.add_relay_membership(&crate::vault::RelayMembership {
@@ -4614,11 +4679,11 @@ fn your_own_node_takes_a_pairing_link_and_the_iphone_link_names_the_node_and_its
         "{:?}",
         relay.log()
     );
-    let entry = a.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = a.host.vault_list.registry.get(&id).expect("entry").clone();
     let link = entry.sync_relay().expect("relay link").clone();
     assert_eq!(link.url, origin, "the node origin is the stored value");
     assert_eq!(link.pin.as_deref(), Some(pin.text().as_str()));
-    let listed = crate::vaults::Registry::read(&a.vault_list.data_dir)
+    let listed = crate::vaults::Registry::read(&a.host.vault_list.data_dir)
         .expect("read")
         .expect("list");
     assert_eq!(
@@ -4629,7 +4694,7 @@ fn your_own_node_takes_a_pairing_link_and_the_iphone_link_names_the_node_and_its
         Some(pin.text())
     );
     let membership = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.relay_membership(&link.team_id))
         .expect("vault")
@@ -4698,10 +4763,11 @@ fn your_own_node_takes_a_pairing_link_and_the_iphone_link_names_the_node_and_its
     b.owner_ui.passphrase.push_str(PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert_eq!(names(&b), vec!["Alpha", "Beta"]);
     let id_b = current_id(&b);
     let link_b = b
+        .host
         .vault_list
         .registry
         .get(&id_b)
@@ -4742,7 +4808,8 @@ fn a_wrong_pin_refuses_the_node_before_any_request() {
     add_item(&mut a, "Alpha", "SYNTH-alpha");
     let id = current_id(&a);
     let off = |a: &DesktopApp| {
-        a.vault_list
+        a.host
+            .vault_list
             .registry
             .get(&id)
             .expect("entry")
@@ -4816,7 +4883,7 @@ fn a_wrong_pin_refuses_the_node_before_any_request() {
         "{}",
         a.status_text
     );
-    let entry = a.vault_list.registry.get(&id).expect("entry").clone();
+    let entry = a.host.vault_list.registry.get(&id).expect("entry").clone();
     let link = entry.sync_relay().expect("relay link").clone();
 
     // A Mac that pastes the device link with another pin asks nothing of the node.
@@ -4845,12 +4912,12 @@ fn a_wrong_pin_refuses_the_node_before_any_request() {
     tampered.pin = Some(other.text());
     let state = entry.sync.as_ref().expect("sync").state.clone();
     let probe = RelaySync::new(
-        RelayConfig::for_link(&a.vault_list.data_dir, &entry.path, &tampered, &state)
+        RelayConfig::for_link(&a.host.vault_list.data_dir, &entry.path, &tampered, &state)
             .expect("config"),
     );
     let seen = relay.log().len();
     let refused = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| probe.sync(vault))
         .expect("vault");
@@ -4862,7 +4929,8 @@ fn a_wrong_pin_refuses_the_node_before_any_request() {
     // A stored pin that is not a pin never falls back to system trust.
     tampered.pin = Some("not-a-pin".to_owned());
     assert_eq!(
-        RelayConfig::for_link(&a.vault_list.data_dir, &entry.path, &tampered, &state).unwrap_err(),
+        RelayConfig::for_link(&a.host.vault_list.data_dir, &entry.path, &tampered, &state)
+            .unwrap_err(),
         SyncError::InvalidRelayAddress
     );
 }
@@ -4972,11 +5040,11 @@ fn a_store_deleted_at_a_recovery_is_named_once_and_a_new_store_syncs() {
     app.load_vault_list(dir.path().join("mac"), true);
     app.sync.offered = true;
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(PASS);
     app.owner_ui.passphrase_confirm.push_str(PASS);
     start::create_vault(&mut app, &ctx);
-    assert!(!app.owner_ui.session.is_locked(), "{}", app.status_text);
+    assert!(!app.host.session.is_locked(), "{}", app.status_text);
     let data = dir.path().join("data");
     fs::create_dir_all(&data).expect("data dir");
     app.connect_configure(Some(Arc::new(MemoryKeyStore::new())), Some(data));
@@ -5043,13 +5111,17 @@ fn a_store_deleted_at_a_recovery_is_named_once_and_a_new_store_syncs() {
     app.sync_now();
     app.relay_settle_for_test();
     let now = Instant::now();
-    app.sync.worker.tick(now);
-    app.sync.worker.tick(now + SETTLE + Duration::from_secs(1));
-    app.sync
+    app.host.sync.worker.tick(now);
+    app.host
+        .sync
+        .worker
+        .tick(now + SETTLE + Duration::from_secs(1));
+    app.host
+        .sync
         .worker
         .tick(now + CHECK_EVERY + Duration::from_secs(1));
     assert_eq!(asked(&relay), before, "{:?}", relay.log());
-    let events = app.sync.worker.take_events();
+    let events = app.host.sync.worker.take_events();
     assert_eq!(
         events
             .iter()
@@ -5169,7 +5241,7 @@ fn questions_with_phone_and_watch(
     let mut a = folders.mac("mac-a");
     create(&mut a, "Personal", PASS, Some(&folders.icloud));
     let id = current_id(&a);
-    let entry = a.vault_list.registry.get(&id).cloned().expect("entry");
+    let entry = a.host.vault_list.registry.get(&id).cloned().expect("entry");
     a.questions_ask_new_team(
         &entry,
         &relay.url,
@@ -5197,7 +5269,7 @@ fn questions_with_phone_and_watch(
     ] {
         let key = crate::sync::DeviceKey::generate().expect("key");
         let relay_id = relay.add_store_device(&membership.team_id, name, key.public_key());
-        a.owner_ui
+        a.host
             .session
             .with_vault(|vault| {
                 vault
@@ -5266,7 +5338,7 @@ fn a_failed_revoke_never_marks_a_new_device_of_the_same_name() {
     let phone_key = crate::sync::DeviceKey::generate().expect("key");
     let watch_key = crate::sync::DeviceKey::generate().expect("key");
     let new_watch_number = relay.add_store_device(&team, "Synthetic Watch", watch_key.public_key());
-    a.owner_ui
+    a.host
         .session
         .with_vault(|vault| {
             assert!(
@@ -5351,7 +5423,7 @@ fn a_failed_revoke_never_marks_a_new_device_of_the_same_name() {
     assert!(!live_on_relay(&relay, &team, watch_number));
     assert!(live_on_relay(&relay, &team, new_watch_number));
     let live = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.trusted_device("watch-new-1").expect("read").is_some())
         .expect("open");
@@ -5373,7 +5445,7 @@ fn an_unreadable_removed_device_never_hides_the_other_revocations() {
     let relay = fake_relay::FakeRelay::start();
     let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
     let team = membership.team_id.clone();
-    a.owner_ui
+    a.host
         .session
         .with_vault(|vault| {
             for (uuid, _) in &devices {
@@ -5418,7 +5490,7 @@ fn a_hosted_revoke_says_revoked_only_after_the_relay_confirms_each_device() {
     let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
     let team = membership.team_id.clone();
     let key_before = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.question_key().expect("read").expect("key").key_id())
         .expect("open");
@@ -5429,7 +5501,7 @@ fn a_hosted_revoke_says_revoked_only_after_the_relay_confirms_each_device() {
         "no success before the relay answers"
     );
     let (gone, key_after) = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             (
@@ -5582,7 +5654,7 @@ fn a_device_removed_before_shows_as_waiting_and_goes_at_the_unlock() {
     let relay = fake_relay::FakeRelay::start();
     let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
     let (phone, phone_id) = devices[0].clone();
-    a.owner_ui
+    a.host
         .session
         .with_vault(|vault| {
             assert!(
@@ -5647,7 +5719,7 @@ fn a_failed_hosted_revocation_stays_pending_until_the_relay_confirms() {
     );
     for (uuid, _) in &devices {
         let live = a
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.trusted_device(uuid).expect("read").is_some())
             .expect("open");
@@ -5912,7 +5984,7 @@ fn a_confirmation_that_the_vault_cannot_record_stays_pending_without_relay_calls
     assert!(a.questions_revocation_waits_for_test().is_empty());
     for (uuid, _) in &devices {
         let left = a
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.removed_relay_number(uuid, &team).expect("read"))
             .expect("open");
@@ -5930,7 +6002,7 @@ fn a_revoke_with_a_refused_removal_never_says_revoked() {
     let (mut a, membership, devices) = questions_with_phone_and_watch(&folders, &relay);
     let team = membership.team_id.clone();
     let this_mac = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             crate::relay::membership::this_device(vault, &membership)
@@ -5967,7 +6039,7 @@ fn a_revoke_with_a_refused_removal_never_says_revoked() {
     assert_eq!(a.status_text, refusal, "the refusal stays");
     assert!(live_on_relay(&relay, &team, membership.device_id));
     let live = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -5990,7 +6062,7 @@ fn this_macs_relay_number_is_never_revoked() {
     let team = membership.team_id.clone();
     let own = membership.device_id;
     let ghost_key = crate::sync::DeviceKey::generate().expect("key");
-    a.owner_ui
+    a.host
         .session
         .with_vault(|vault| {
             let mac = crate::relay::membership::this_device(vault, &membership)
@@ -6023,7 +6095,7 @@ fn this_macs_relay_number_is_never_revoked() {
     );
     // Removed anyway (another Mac, a sync): the removed row names this Mac's number.
     let in_vault = a
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             assert!(vault.trusted_device("ghost-1").expect("read").is_some());

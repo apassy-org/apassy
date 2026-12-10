@@ -1,10 +1,10 @@
 # The build context of crates/apassy-relay/Dockerfile is the repository root. Only the
 # files that `cargo build -p apassy-relay` reads go in: the workspace manifests and
 # lock, the Cargo settings, the core crate (its sources, rule packs, sandbox profiles,
-# and the test and example targets that its manifest names), the iOS core member, the
-# app member, the spawn member (Cargo loads every workspace member, even for
-# `-p apassy-relay`; scripts/tests/test_ci_relay_image_context.py checks them), and
-# this crate. rust-toolchain.toml stays out: the image already has Rust 1.97.0.
+# and the test and example targets that its manifest names), and the other workspace
+# members. Cargo loads every member, even for `-p apassy-relay`.
+# scripts/tests/test_ci_relay_image_context.py checks the member paths.
+# rust-toolchain.toml stays out: the image already has Rust 1.97.0.
 *
 !Cargo.toml
 !Cargo.lock
@@ -20,6 +20,8 @@
 !crates/apassy-app/Cargo.toml
 !crates/apassy-app/src/
 !crates/apassy-app/tests/
+!crates/apassy-mac-core/Cargo.toml
+!crates/apassy-mac-core/src/
 !crates/apassy-spawn/Cargo.toml
 !crates/apassy-spawn/src/
 !crates/apassy-relay/Cargo.toml

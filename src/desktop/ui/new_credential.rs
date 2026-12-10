@@ -883,7 +883,7 @@ fn add_kept(app: &mut DesktopApp, ctx: &egui::Context, detected: Vec<Detected>) 
     }
     let folder = choices.folder.clone();
     let result = app
-        .owner_ui
+        .host
         .session
         .add_detected_items(&kept, folder.as_deref());
     drop(kept);
@@ -895,7 +895,7 @@ fn add_kept(app: &mut DesktopApp, ctx: &egui::Context, detected: Vec<Detected>) 
         }
     };
     let lines = app
-        .owner_ui
+        .host
         .session
         .added_credentials(&added)
         .unwrap_or_default();

@@ -19,7 +19,7 @@ pub(super) struct Progress {
 
 impl Progress {
     pub(super) fn read(app: &DesktopApp) -> Self {
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         Self {
             credential: session.search("").is_ok_and(|items| !items.is_empty()),
             agent: session
@@ -45,7 +45,7 @@ enum Go {
 /// Draw the steps when the vault needs them. Returns true when they showed. With no
 /// credential, they are the empty state of the page.
 pub(super) fn draw(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
-    if app.owner_ui.session.is_locked() || app.ui.setup_vault.is_some() {
+    if app.host.session.is_locked() || app.ui.setup_vault.is_some() {
         return false;
     }
     let progress = Progress::read(app);
@@ -174,7 +174,7 @@ mod tests {
 
     fn empty_app(dir: &TempDir) -> DesktopApp {
         let mut app = locked_app(dir, "empty.db");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         app.place = Place::CREDENTIALS;
         app
     }
@@ -234,7 +234,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let mut app = empty_app(&dir);
         let (agent, _) = app
-            .owner_ui
+            .host
             .session
             .register_agent("Step agent")
             .expect("register");
@@ -250,10 +250,7 @@ mod tests {
         );
 
         // A disconnected agent does not count.
-        app.owner_ui
-            .session
-            .revoke_agent(agent.id)
-            .expect("disconnect");
+        app.host.session.revoke_agent(agent.id).expect("disconnect");
         assert!(!Progress::read(&app).agent);
         assert!(app_frame(&ctx, &mut app).contains("Connect…"));
     }
@@ -263,7 +260,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let (mut app, _) = unlocked_app_with_item(&dir);
         app.place = Place::CREDENTIALS;
-        app.owner_ui
+        app.host
             .session
             .register_agent("Step agent")
             .expect("register");

@@ -332,7 +332,7 @@ mod vault_view {
     /// decision, and the names of the agents and the credentials stay empty: the panel
     /// of Settings does not show them.
     fn load(app: &DesktopApp, now: u64, lists: bool) -> Option<Result<Loaded, String>> {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let vault = guard.as_ref().filter(|vault| !vault.is_locked())?;
         let since = (now / DAY).saturating_sub(DAYS_SHOWN - 1) * DAY;
@@ -558,8 +558,8 @@ mod vault_view {
         let mut upload = false;
         let placing = app.learning.placing.is_some();
         let busy = placing || running.is_some();
-        let no_key = app.model_server.as_deref().and_then(no_upload_key);
-        let has_server = app.model_server.is_some();
+        let no_key = app.host.model_server.as_deref().and_then(no_upload_key);
+        let has_server = app.host.model_server.is_some();
         kit::section(
             ui,
             Some("Candidate brain"),
@@ -728,10 +728,10 @@ mod vault_view {
                 return;
             }
         };
-        let vault = app.owner_ui.session.shared_vault();
+        let vault = app.host.session.shared_vault();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
-        let server = app.model_server.clone();
+        let server = app.host.model_server.clone();
         let task = Task::spawn(Some(ctx.clone()), move || {
             let training = finetune::train(
                 &vault,
@@ -801,10 +801,10 @@ mod vault_view {
         if app.learning.placing.is_some() {
             return;
         }
-        let Some(server) = app.model_server.clone() else {
+        let Some(server) = app.host.model_server.clone() else {
             return;
         };
-        let vault = app.owner_ui.session.shared_vault();
+        let vault = app.host.session.shared_vault();
         app.learning.placing = Some(PlacingRun(Task::spawn(Some(ctx.clone()), move || {
             with_brain(&server, |client| {
                 heads_place::place_all(&vault, client).map_err(|error| error.message())
@@ -839,7 +839,7 @@ mod vault_view {
     /// must name this candidate and version, in this vault session. The shadow gate
     /// runs again first.
     pub(crate) fn promote_model(app: &mut DesktopApp, candidate_id: u64, proof: OwnerProof) {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let result = match guard.as_mut().filter(|vault| !vault.is_locked()) {
             None => Err("The vault is locked.".to_owned()),
@@ -858,7 +858,7 @@ mod vault_view {
 
     /// Roll back the newest promotion with a fresh owner check (goal item B9).
     pub(crate) fn roll_back_model(app: &mut DesktopApp, activation_id: u64, proof: OwnerProof) {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let result = match guard.as_mut().filter(|vault| !vault.is_locked()) {
             None => Err("The vault is locked.".to_owned()),
@@ -1450,7 +1450,7 @@ mod vault_view {
             },
         );
         if let Some(id) = remove {
-            let result = app.owner_ui.session.shared_vault();
+            let result = app.host.session.shared_vault();
             let mut guard = result.lock().unwrap_or_else(PoisonError::into_inner);
             let removed = guard
                 .as_mut()
@@ -1551,7 +1551,7 @@ mod vault_view {
         if !(compute || reset) {
             return;
         }
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(vault) = guard.as_mut().filter(|vault| !vault.is_locked()) else {
             drop(guard);
@@ -1581,7 +1581,7 @@ mod vault_view {
     /// Apply a calibrated level with a fresh owner check (goal item A4). The proof must
     /// name this level, in this vault session. The replay gate runs again first.
     pub(crate) fn apply_calibration(app: &mut DesktopApp, level: u32, proof: OwnerProof) {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         let result = match guard.as_mut().filter(|vault| !vault.is_locked()) {
             None => Err("The vault is locked.".to_owned()),
@@ -1841,11 +1841,11 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("dir");
         let pass = "learning-panel-pass";
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("panel.db"), pass)
             .expect("create");
-        app.owner_ui.session.unlock(pass).expect("unlock");
+        app.host.session.unlock(pass).expect("unlock");
         let text = draw_with(&mut app, settings_panel);
         assert!(text.contains("Calibration and learning"), "{text}");
         assert!(text.contains("Nothing to learn from yet."), "{text}");
@@ -1878,7 +1878,7 @@ mod tests {
             instruction: String::new(),
         };
         {
-            let shared = app.owner_ui.session.shared_vault();
+            let shared = app.host.session.shared_vault();
             let mut guard = shared.lock().expect("vault");
             let vault = guard.as_mut().expect("open");
             for decided_by in [DecidedBy::Model, DecidedBy::Pattern, DecidedBy::Answer] {
@@ -1923,7 +1923,7 @@ mod tests {
         // The panel has no lists of the Learning view.
         assert!(!text.contains("Automatic decisions"), "{text}");
 
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         assert!(!draw_with(&mut app, settings_panel).contains("Calibration and learning"));
     }
 
@@ -1933,11 +1933,11 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("dir");
         let pass = "learning-empty-pass";
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("empty.db"), pass)
             .expect("create");
-        app.owner_ui.session.unlock(pass).expect("unlock");
+        app.host.session.unlock(pass).expect("unlock");
         let text = draw_view(&mut app);
         assert!(text.contains("Nothing to learn from yet"), "{text}");
         assert!(!text.contains("Remembered patterns"), "{text}");
@@ -1954,14 +1954,14 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("dir");
         let pass = "learning-view-pass";
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("view.db"), pass)
             .expect("create");
-        app.owner_ui.session.unlock(pass).expect("unlock");
+        app.host.session.unlock(pass).expect("unlock");
         let at = now();
         {
-            let shared = app.owner_ui.session.shared_vault();
+            let shared = app.host.session.shared_vault();
             let mut guard = shared.lock().expect("vault");
             let vault = guard.as_mut().expect("open");
             let id = vault
@@ -2035,7 +2035,7 @@ mod tests {
         let position = |needle: &str| text.find(needle).expect(needle);
         assert!(position("Agent 1 · /work/app") < position("just now · View agent"));
 
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         assert!(draw_view(&mut app).contains("Unlock the vault to see learning."));
     }
 
@@ -2054,12 +2054,12 @@ mod tests {
         let pass = "learning-view-pass";
         let version = "apassy-local-v1+0badc0de";
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("promote.db"), pass)
             .expect("create");
-        app.owner_ui.session.unlock(pass).expect("unlock");
-        let shared = app.owner_ui.session.shared_vault();
+        app.host.session.unlock(pass).expect("unlock");
+        let shared = app.host.session.shared_vault();
         let candidate_id = {
             let mut guard = shared.lock().expect("vault");
             let vault = guard.as_mut().expect("open");
