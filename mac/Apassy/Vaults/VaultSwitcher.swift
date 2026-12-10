@@ -12,7 +12,7 @@ struct VaultSwitcher: View {
     let open: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(DevicesModel.self) private var devices: DevicesModel?
-    @State private var fileError: String?
+    @Environment(\.openVaultFile) private var openVaultFile
 
     init(
         vaults: [VaultRef], session: Session,
@@ -47,9 +47,6 @@ struct VaultSwitcher: View {
                         dismiss()
                         opener.presentOpenVault(file: nil)
                     }
-                }
-                if let fileError {
-                    DeviceFeedback(text: fileError).padding(.horizontal, DS.s2)
                 }
                 if let name = session.vault?.name,
                    let notice = VaultSwitchNotice.message(name: name, state: session.state, waiting: waiting) {
@@ -116,14 +113,10 @@ struct VaultSwitcher: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard await panel.begin() == .OK, let url = panel.url else { return }
-        if let opener = devices?.openVault, opener.isAvailable {
-            do {
-                _ = try await opener.openLocalFile(url)
-                dismiss()
-            } catch {
-                fileError = (error as? DevicesFailure).map { deviceDisplayText($0.message) }
-                    ?? "Apassy could not open the vault file."
-            }
+        if let openVaultFile {
+            // The session model opens the file; a synced copy goes to the sheet.
+            dismiss()
+            await openVaultFile(url)
             return
         }
         let scoped = url.startAccessingSecurityScopedResource()

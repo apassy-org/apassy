@@ -13,14 +13,62 @@ struct OpenVaultTests {
             #expect(request.file == "/private/tmp/fake-vault.db")
             return #"{"ok":true,"result":{"attempt":1}}"#
         }
-        let model = OpenVaultModel(core: MacCore(transport: fake))
+        let core = MacCore(transport: fake)
+        let session = SessionModel(core: core)
+        let model = OpenVaultModel(core: core)
         await model.probe()
+        var shown = 0
+        model.showMain = { shown += 1 }
         let url = URL(fileURLWithPath: "/private/tmp/fake-vault.db")
-        #expect(try await !model.openLocalFile(url))
+        #expect(await !model.openFile(url, session: session))
+        #expect(session.error == nil)
+        #expect(shown == 1)
         let request = try #require(model.presentation)
         #expect(request.file == url)
         await model.begin(request)
         #expect(model.fileName == "fake-vault")
+        model.close()
+    }
+
+    @Test func anOrdinaryVaultFileOpensThroughTheSession() async throws {
+        let fake = FakeTransport(state: .locked)
+        try await registerFixture(fake, op: "open_status", key: "open_status_idle")
+        let core = MacCore(transport: fake)
+        let session = SessionModel(core: core)
+        await session.load()
+        let other = try #require(session.vaults.first { !$0.current })
+        let model = OpenVaultModel(core: core)
+        await model.probe()
+        #expect(await model.openFile(URL(fileURLWithPath: other.path), session: session))
+        #expect(session.vaults.first { $0.current }?.path == other.path)
+        #expect(session.error == nil)
+        #expect(model.presentation == nil)
+    }
+
+    @Test func aRequestShowsTheMainWindowAndReplacesOneThatNoWindowShows() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        try await registerFixture(fake, op: "open_status", key: "open_status_idle")
+        let model = OpenVaultModel(core: MacCore(transport: fake))
+        await model.probe()
+        var shown = 0
+        model.showMain = { shown += 1 }
+        model.presentOpenVault(file: nil)
+        let first = try #require(model.presentation)
+        #expect(shown == 1)
+        let url = URL(fileURLWithPath: "/private/tmp/fake-vault.db")
+        model.presentOpenVault(file: url)
+        let second = try #require(model.presentation)
+        #expect(second != first && second.file == url)
+        #expect(shown == 2)
+        model.markDisplayed(second)
+        model.presentOpenVault(file: nil)
+        #expect(model.presentation == second)
+        // A refusal by the window closes the request: the next one is shown again.
+        model.close()
+        #expect(model.presentation == nil)
+        model.presentOpenVault(file: nil)
+        #expect(model.presentation != nil)
+        #expect(shown == 3)
         model.close()
     }
 
@@ -62,10 +110,10 @@ struct OpenVaultTests {
     }
 
     @Test func anActiveSheetOrUnsavedChangesBlockPresentation() {
-        #expect(!OpenVaultModel.canPresent(otherSheet: true, unsavedEdits: false, sessionBusy: false))
-        #expect(!OpenVaultModel.canPresent(otherSheet: false, unsavedEdits: true, sessionBusy: false))
-        #expect(!OpenVaultModel.canPresent(otherSheet: false, unsavedEdits: false, sessionBusy: true))
-        #expect(OpenVaultModel.canPresent(otherSheet: false, unsavedEdits: false, sessionBusy: false))
+        #expect(OpenVaultModel.refusal(otherSheet: true, unsavedEdits: false, sessionBusy: false) == .otherSheet)
+        #expect(OpenVaultModel.refusal(otherSheet: false, unsavedEdits: true, sessionBusy: false) == .unsavedEdits)
+        #expect(OpenVaultModel.refusal(otherSheet: false, unsavedEdits: false, sessionBusy: true) == .sessionBusy)
+        #expect(OpenVaultModel.refusal(otherSheet: false, unsavedEdits: false, sessionBusy: false) == nil)
     }
 
     @Test func anUnavailableCoreHidesTheEntry() async {

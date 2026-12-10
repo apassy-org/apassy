@@ -22,12 +22,19 @@ struct OpenVaultPresentation: ViewModifier {
     @Environment(AppRouter.self) private var router: AppRouter?
     @State private var displayed: OpenVaultModel.Presentation?
     @State private var hostWindow: NSWindow?
-    @State private var blocked = false
+    @State private var refusal: OpenVaultModel.Refusal?
 
     func body(content: Content) -> some View {
         let model = devices?.openVault
         content
+            .environment(\.openVaultFile, fileAction(model))
             .background(OpenVaultWindowProbe { window in hostWindow = window })
+            .onAppear {
+                // The router stays valid while this window is closed; Settings uses it
+                // to bring the main window back for the sheet.
+                guard let model, let router else { return }
+                model.showMain = { [weak router] in router?.showMain() }
+            }
             .onChange(of: model?.presentation, initial: true) { _, presentation in
                 guard let model else { return }
                 if let presentation { display(presentation, model: model) }
@@ -50,11 +57,20 @@ struct OpenVaultPresentation: ViewModifier {
                     }
                 }
             }
-            .alert("Close the current form first", isPresented: $blocked) {
+            .alert(refusal?.title ?? "", isPresented: Binding(
+                get: { refusal != nil },
+                set: { if !$0 { refusal = nil } }
+            )) {
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("Save or close the current form. Then try again.")
+                Text(refusal?.message ?? "")
             }
+    }
+
+    private func fileAction(_ model: OpenVaultModel?) -> OpenVaultFileAction? {
+        guard let model else { return nil }
+        let session = session
+        return OpenVaultFileAction { url in await model.openFile(url, session: session) }
     }
 
     private func display(_ request: OpenVaultModel.Presentation, model: OpenVaultModel) {
@@ -64,27 +80,56 @@ struct OpenVaultPresentation: ViewModifier {
             return
         }
         guard let hostWindow else { return }
-        if OpenVaultModel.canPresent(
+        router?.showMain()
+        guard let reason = OpenVaultModel.refusal(
             otherSheet: hostWindow.attachedSheet != nil, unsavedEdits: hasEdits || hostWindow.isDocumentEdited,
             sessionBusy: session.isWorking
-        ) {
-            router?.showMain()
+        ) else {
+            model.markDisplayed(request)
             displayed = request
+            return
+        }
+        model.close()
+        if let sheet = hostWindow.attachedSheet {
+            // AppKit places this message in the current sheet. Leave that
+            // sheet open and leave its values in place.
+            let alert = NSAlert()
+            alert.messageText = reason.title
+            alert.informativeText = reason.message
+            alert.beginSheetModal(for: sheet)
         } else {
-            router?.showMain()
-            model.close()
-            if hostWindow.attachedSheet != nil {
-                // AppKit places this message in the current sheet. Leave that
-                // sheet open and leave its values in place.
-                let alert = NSAlert()
-                alert.messageText = "Close the current form first"
-                alert.informativeText = "Save or close the current form. Then try again."
-                alert.beginSheetModal(for: hostWindow.attachedSheet ?? hostWindow)
-            } else {
-                blocked = true
-            }
+            refusal = reason
         }
     }
+}
+
+extension OpenVaultModel.Refusal {
+    var title: String {
+        switch self {
+        case .otherSheet, .unsavedEdits: "Close the current form first"
+        case .sessionBusy: "Apassy is busy"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .otherSheet, .unsavedEdits: "Save or close the current form. Then try again."
+        case .sessionBusy: "Wait until the current vault action ends. Then try again."
+        }
+    }
+}
+
+/// Opens a local vault file through the main window's session model. A synced
+/// copy goes to "Use a Vault from Another Mac". Set by `OpenVaultPresentation`.
+struct OpenVaultFileAction {
+    let open: @MainActor (URL) async -> Bool
+
+    @discardableResult @MainActor
+    func callAsFunction(_ url: URL) async -> Bool { await open(url) }
+}
+
+extension EnvironmentValues {
+    @Entry var openVaultFile: OpenVaultFileAction? = nil
 }
 
 private struct OpenVaultWindowProbe: NSViewRepresentable {
@@ -258,6 +303,7 @@ struct OpenVaultSheet: View {
             }
             Spacer(minLength: DS.s1)
             if place.state == "here" { Tag(text: "On this Mac") }
+            if place.state == "ready" { Icon(name: "chevron-right").accessibilityHidden(true) }
         }
         .padding(.vertical, DS.s1)
         .contentShape(Rectangle())

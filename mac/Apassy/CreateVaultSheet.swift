@@ -113,12 +113,7 @@ struct CreateVaultSheet: View {
             case .success(let url):
                 Task {
                     if let opener = devices?.openVault, opener.isAvailable {
-                        do {
-                            if try await opener.openLocalFile(url) { await model.load() }
-                        } catch {
-                            fileError = (error as? DevicesFailure).map { deviceDisplayText($0.message) }
-                                ?? "Apassy could not open the vault file."
-                        }
+                        await opener.openFile(url, session: model)
                     } else {
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }

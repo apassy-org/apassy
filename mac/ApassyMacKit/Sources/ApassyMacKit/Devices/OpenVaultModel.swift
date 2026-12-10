@@ -46,13 +46,35 @@ public final class OpenVaultModel: OpenVaultPresenting {
         }
     }
 
-    public static func canPresent(otherSheet: Bool, unsavedEdits: Bool, sessionBusy: Bool) -> Bool {
-        !otherSheet && !unsavedEdits && !sessionBusy
+    public enum Refusal: Equatable, Sendable {
+        case otherSheet, unsavedEdits, sessionBusy
     }
 
+    /// Why the sheet cannot open now, or nil when it can. It never opens over another
+    /// sheet or unsaved edits, and never while a vault action runs.
+    public static func refusal(otherSheet: Bool, unsavedEdits: Bool, sessionBusy: Bool) -> Refusal? {
+        if otherSheet { return .otherSheet }
+        if unsavedEdits { return .unsavedEdits }
+        if sessionBusy { return .sessionBusy }
+        return nil
+    }
+
+    /// Brings the main window to the front. The main window sets it when it first appears;
+    /// it stays valid while that window is closed, so Settings can still show the sheet.
+    @ObservationIgnored public var showMain: (@MainActor () -> Void)?
+    @ObservationIgnored private var displayedID: UUID?
+
     public func presentOpenVault(file: URL?) {
-        guard isAvailable, presentation == nil else { return }
+        guard isAvailable else { return }
+        // A request that no window has shown yet is replaced, never kept as a block.
+        if let presentation, presentation.id == displayedID { return }
         presentation = Presentation(file: file)
+        showMain?()
+    }
+
+    /// The window shows the sheet for this request.
+    public func markDisplayed(_ presentation: Presentation) {
+        if self.presentation?.id == presentation.id { displayedID = presentation.id }
     }
 
     public func begin(_ presentation: Presentation) async {
@@ -65,19 +87,29 @@ public final class OpenVaultModel: OpenVaultPresenting {
         await start(file: presentation.file, revision: read)
     }
 
-    /// The normal file command opens local files. The core alone identifies a
-    /// synced copy, including one renamed to .db or moved outside iCloud Drive.
-    public func openLocalFile(_ url: URL) async throws -> Bool {
+    /// The normal file command opens a local file through the session model, so the
+    /// detail and reads of the old vault end first. The core alone identifies a synced
+    /// copy, including one renamed to .db or moved outside iCloud Drive: it refuses it
+    /// with `synced_copy`, and the file goes to the sheet. Returns true when the vault opened.
+    @discardableResult
+    public func openFile(_ url: URL, session: SessionModel) async -> Bool {
+        guard !session.isWorking else { return false }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        await session.open(path: url.path)
+        guard session.error != nil else { return true }
+        guard isAvailable else { return false }
+        // SessionModel keeps only the error kind. The core refuses a synced copy before it
+        // opens anything, so a second request gives the code and changes nothing.
         do {
             let _: Session = try await core.devicesReply(.init(op: "vault_open", path: url.path))
+            await session.load()
             return true
         } catch let error as DevicesFailure where error.code == "synced_copy" {
-            guard isAvailable else { throw error }
+            session.clearError()
             presentOpenVault(file: url)
-            return false
-        }
+        } catch {}
+        return false
     }
 
     public func chooseFile(_ url: URL) async {
@@ -256,6 +288,7 @@ public final class OpenVaultModel: OpenVaultPresenting {
         if !keepPresentation {
             presentation = nil
             priorSession = nil
+            displayedID = nil
         }
         if cancel, !completed, let attempt { Task { await cancelAttempt(attempt) } }
     }
