@@ -3,7 +3,7 @@
 mod credential;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -139,6 +139,7 @@ struct State {
     arrivals: BTreeMap<u64, u64>,
     next_arrival: u64,
     auto_started: BTreeSet<u64>,
+    priority_cards: Vec<Weak<super::cards::Pending>>,
     credentials: credential::Desk,
     credential_tick: Option<Instant>,
 }
@@ -192,7 +193,43 @@ impl State {
     }
 }
 
+/// A service can clear an unanswered automatic attempt. The run stays in the queue.
+#[derive(Clone)]
+pub(super) struct RunChecks(Weak<Mutex<State>>);
+
+impl RunChecks {
+    pub(super) fn post_priority_card(
+        &self,
+        card: &Arc<super::cards::Pending>,
+        owner_acted: bool,
+    ) -> Option<(u64, AuthCancel)> {
+        let state = self.0.upgrade()?;
+        let mut state = lock(&state);
+        state
+            .priority_cards
+            .retain(|card| card.upgrade().is_some_and(|card| card.showing()));
+        state.priority_cards.push(Arc::downgrade(card));
+        // A check that the owner acted on (for example a submitted passphrase) stays theirs.
+        if owner_acted {
+            return None;
+        }
+        let attempt = state
+            .attempt
+            .take_if(|attempt| attempt.checking() && attempt.automatic && !attempt.committing)?;
+        Some((attempt.view.question, attempt.cancel))
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            lock(&state).attempt.as_ref().is_some_and(|attempt| {
+                attempt.checking() && (!attempt.automatic || attempt.committing)
+            })
+        })
+    }
+}
+
 pub struct QuestionDesk {
+    cards: super::cards::CardDesk,
     vault: SharedVault,
     queue: Option<Arc<ApprovalQueue>>,
     prompt: Arc<OwnerPrompt>,
@@ -208,13 +245,33 @@ impl QuestionDesk {
             let wake = Arc::clone(&wake);
             queue.watch(move || wake(Topic::Questions));
         }
+        let state = Arc::new(Mutex::new(State::default()));
+        host.cards()
+            .set_run_checks(RunChecks(Arc::downgrade(&state)));
         Self {
+            cards: host.cards().clone(),
             vault: host.session().shared_vault(),
             queue,
             prompt,
-            state: Arc::new(Mutex::new(State::default())),
+            state,
             wake,
         }
+    }
+
+    /// Claim the active check when the owner acts on it.
+    pub fn mark_engaged(&self, id: &str, passphrase: bool) -> bool {
+        let mut state = lock(&self.state);
+        let Some(attempt) = state.attempt.as_mut().filter(|attempt| attempt.checking()) else {
+            return false;
+        };
+        if !self
+            .prompt
+            .mark_engaged(id, attempt.view.id, &["question", "credential"], passphrase)
+        {
+            return false;
+        }
+        attempt.automatic = false;
+        true
     }
 
     pub fn tick(&self) {
@@ -469,6 +526,21 @@ impl QuestionDesk {
         drop(vault);
         if view(&entry(run)) != shown {
             return Err(QuestionError::Changed);
+        }
+        if automatic
+            && state
+                .priority_cards
+                .iter()
+                .any(|card| card.upgrade().is_some_and(|card| card.showing()))
+        {
+            let can_handoff = !state.attempt.as_ref().is_some_and(|attempt| {
+                attempt.checking() && (!attempt.automatic || attempt.committing)
+            });
+            drop(state);
+            if can_handoff {
+                self.cards.prioritize_waiting_for_run(id);
+            }
+            return Err(QuestionError::NotOffered);
         }
         if automatic
             && (pending.first().is_none_or(|(head, _)| head.id != id)
@@ -1128,6 +1200,405 @@ mod tests {
         other.join().unwrap();
     }
 
+    struct ServicePriorityFixture {
+        _dir: tempfile::TempDir,
+        gate: OwnerGate,
+        epoch: [u8; 32],
+        queue: Arc<ApprovalQueue>,
+        desk: QuestionDesk,
+        cards: super::super::cards::CardDesk,
+        prompt: Arc<OwnerPrompt>,
+        events: mpsc::Receiver<Value>,
+        card_wakes: mpsc::Receiver<Topic>,
+    }
+
+    impl ServicePriorityFixture {
+        fn new() -> Self {
+            use super::super::owner_prompt::OwnerPromptEvent;
+            let dir = tempfile::tempdir().unwrap();
+            let passphrase = "Synthetic priority test passphrase";
+            let mut vault = Vault::create(&dir.path().join("test.apassy"), passphrase).unwrap();
+            vault.unlock(passphrase).unwrap();
+            let epoch = vault.epoch();
+            let vault = Arc::new(Mutex::new(Some(vault)));
+            let gate = OwnerGate::new(Arc::clone(&vault), None);
+            let queue = Arc::new(ApprovalQueue::new());
+            let (send, events) = mpsc::channel();
+            let prompt = Arc::new(OwnerPrompt::new(Some(
+                move |event: OwnerPromptEvent<'_>| {
+                    send.send(serde_json::to_value(event).unwrap()).unwrap();
+                },
+            )));
+            let (cards, _) = super::super::cards::CardDesk::fake();
+            let desk = QuestionDesk {
+                cards: cards.clone(),
+                vault,
+                queue: Some(Arc::clone(&queue)),
+                prompt: Arc::clone(&prompt),
+                state: Arc::new(Mutex::new(State::default())),
+                wake: Arc::new(|_| {}),
+            };
+            let (wake, card_wakes) = mpsc::channel();
+            cards.attach_test_prompt(
+                epoch,
+                Arc::clone(&prompt),
+                Arc::new(move |topic| {
+                    let _ = wake.send(topic);
+                }),
+            );
+            cards.set_run_checks(RunChecks(Arc::downgrade(&desk.state)));
+            Self {
+                _dir: dir,
+                gate,
+                epoch,
+                queue,
+                desk,
+                cards,
+                prompt,
+                events,
+                card_wakes,
+            }
+        }
+
+        fn start_run(&self, run: &PendingRun, automatic: bool) -> Result<Value, QuestionError> {
+            self.desk.answer_run(
+                self.gate.clone(),
+                false,
+                AnswerRequest {
+                    id: run.id,
+                    view: &view(&entry(run)),
+                    answer: QuestionAnswer::Once,
+                    scope: None,
+                    automatic,
+                    values: Vec::new(),
+                    item: None,
+                },
+            )
+        }
+
+        fn post(&self, choice: bool) -> super::super::cards::CardTicket {
+            use super::super::cards::{Card, CardChoice};
+            let action = OwnerAction::FillLogin {
+                item_id: 7,
+                login: "Test account".into(),
+                origin: "https://example.test".into(),
+            };
+            let card = Card {
+                source: "browser",
+                title: "Fill the test login".into(),
+                facts: Vec::new(),
+                action: action.clone(),
+                fresh: true,
+                deadline: Instant::now() + Duration::from_secs(30),
+                peer_gone: None,
+            };
+            if choice {
+                self.cards.post_choice(
+                    card,
+                    vec![CardChoice {
+                        label: "Test account".into(),
+                        detail: String::new(),
+                        action,
+                    }],
+                )
+            } else {
+                self.cards.post(card)
+            }
+        }
+
+        fn event(&self, kind: &str) -> Value {
+            let event = self.events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(event["type"], kind, "{event}");
+            event
+        }
+
+        fn pass(&self, event: &Value) -> bool {
+            self.prompt.finish(
+                event["check_id"].as_str().unwrap(),
+                super::super::owner_prompt::PromptOutcome::Passed,
+            )
+        }
+    }
+
+    #[test]
+    fn browser_card_interrupts_an_automatic_run_and_gets_its_own_touch_id() {
+        use super::super::cards::{CardAnswer, CardEnd};
+
+        for choice in [false, true] {
+            let fixture = ServicePriorityFixture::new();
+            let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+            fixture.start_run(&run, true).unwrap();
+            let first = fixture.event("check");
+            assert_eq!(first["subject"], "question");
+            assert!(!fixture.cards.is_busy());
+            let mut ticket = fixture.post(choice);
+            let cancel = fixture.event("cancel");
+            assert_eq!(cancel["check_id"], first["check_id"]);
+            assert!(!fixture.pass(&first));
+            assert!(fixture.queue.is_waiting(&run));
+            assert!(fixture.queue.ends_since(0).0.is_empty());
+            assert!(lock(&fixture.desk.state).attempt.is_none());
+            assert_eq!(
+                fixture.start_run(&run, true),
+                Err(QuestionError::NotOffered)
+            );
+            let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+            assert_eq!(snapshot["interrupted_run"], run.id);
+            assert_eq!(snapshot["questions"][0]["priority"], true);
+            assert_eq!(snapshot["questions"][0]["auto_start"], true);
+            let id = snapshot["questions"][0]["id"].as_u64().unwrap();
+            fixture
+                .cards
+                .answer_with_choice(fixture.gate.clone(), id, CardAnswer::Allow, None, true)
+                .unwrap();
+            let second = fixture.event("check");
+            assert_eq!(second["subject"], "card");
+            assert_ne!(second["check_id"], first["check_id"]);
+            assert!(fixture.pass(&second));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(CardEnd::Passed(proof)) = ticket.try_take() {
+                    assert!(
+                        proof
+                            .check(
+                                &OwnerAction::FillLogin {
+                                    item_id: 7,
+                                    login: "Test account".into(),
+                                    origin: "https://example.test".into(),
+                                },
+                                &fixture.epoch
+                            )
+                            .is_ok()
+                    );
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(ticket.chosen(), choice.then_some(0));
+            assert!(fixture.queue.is_waiting(&run));
+            fixture.desk.shutdown();
+            fixture.queue.invalidate_all();
+            assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+        }
+    }
+
+    #[test]
+    fn card_before_automatic_start_takes_priority() {
+        use super::super::cards::{CardAnswer, CardEnd};
+        let fixture = ServicePriorityFixture::new();
+        let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+        let mut ticket = fixture.post(false);
+        assert_eq!(fixture.card_wakes.try_recv(), Ok(Topic::Cards));
+        assert!(
+            serde_json::to_value(fixture.cards.snapshot()).unwrap()["interrupted_run"].is_null()
+        );
+        assert_eq!(
+            fixture.start_run(&run, true),
+            Err(QuestionError::NotOffered)
+        );
+        assert_eq!(fixture.card_wakes.try_recv(), Ok(Topic::Cards));
+        let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+        assert_eq!(snapshot["interrupted_run"], run.id);
+        assert_eq!(snapshot["questions"][0]["priority"], true);
+        assert_eq!(snapshot["questions"][0]["auto_start"], true);
+        assert!(!lock(&fixture.desk.state).auto_started.contains(&run.id));
+
+        let id = snapshot["questions"][0]["id"].as_u64().unwrap();
+        fixture
+            .cards
+            .answer_with_choice(fixture.gate.clone(), id, CardAnswer::Allow, None, true)
+            .unwrap();
+        let check = fixture.event("check");
+        assert_eq!(check["subject"], "card");
+        assert!(fixture.pass(&check));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ticket
+            .try_take()
+            .is_none_or(|end| !matches!(end, CardEnd::Passed(_)))
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fixture.queue.is_waiting(&run));
+        assert!(fixture.queue.ends_since(0).0.is_empty());
+        fixture.desk.shutdown();
+        fixture.queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+    }
+
+    #[test]
+    fn untouched_automatic_passphrase_yields_but_owner_input_makes_it_busy() {
+        use super::super::owner_prompt::PromptOutcome;
+        for engaged in [false, true] {
+            let fixture = ServicePriorityFixture::new();
+            let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+            fixture.start_run(&run, true).unwrap();
+            let touch = fixture.event("check");
+            assert!(fixture.prompt.finish(
+                touch["check_id"].as_str().unwrap(),
+                PromptOutcome::Unavailable
+            ));
+            let field = fixture.event("check");
+            let check_id = field["check_id"].as_str().unwrap();
+            assert_eq!(field["method"], "passphrase");
+            assert!(!fixture.cards.is_busy());
+            assert!(
+                !fixture
+                    .desk
+                    .mark_engaged(touch["check_id"].as_str().unwrap(), true)
+            );
+            if engaged {
+                assert!(fixture.desk.mark_engaged(check_id, true));
+                assert!(fixture.cards.is_busy());
+            }
+            let _ticket = fixture.post(false);
+            let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+            if engaged {
+                assert!(snapshot["interrupted_run"].is_null());
+                assert!(fixture.prompt.finish(check_id, PromptOutcome::Cancelled));
+            } else {
+                assert_eq!(snapshot["interrupted_run"], run.id);
+                assert_eq!(fixture.event("cancel")["check_id"], check_id);
+                assert!(!fixture.prompt.finish(check_id, PromptOutcome::Cancelled));
+            }
+            assert!(fixture.queue.is_waiting(&run));
+            fixture.desk.shutdown();
+            fixture.queue.invalidate_all();
+            assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+        }
+    }
+
+    #[test]
+    fn a_wrong_passphrase_keeps_the_next_prompt_the_owners() {
+        use super::super::owner_prompt::PromptOutcome;
+        let fixture = ServicePriorityFixture::new();
+        let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+        fixture.start_run(&run, true).unwrap();
+        let touch = fixture.event("check");
+        assert!(fixture.prompt.finish(
+            touch["check_id"].as_str().unwrap(),
+            PromptOutcome::Unavailable
+        ));
+        let field = fixture.event("check");
+        assert_eq!(field["method"], "passphrase");
+        assert!(!fixture.prompt.busy_after_click());
+        assert!(fixture.prompt.finish(
+            field["check_id"].as_str().unwrap(),
+            PromptOutcome::Passphrase("synthetic wrong passphrase".to_owned().into())
+        ));
+        let retry = fixture.event("check");
+        assert_eq!(retry["error"], "wrong_passphrase");
+        // The owner submitted a passphrase, so the retry is theirs and a card does not take it.
+        assert!(fixture.prompt.busy_after_click());
+        assert!(fixture.cards.is_busy());
+        let _ticket = fixture.post(false);
+        let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+        assert!(snapshot["interrupted_run"].is_null());
+        assert!(fixture.prompt.finish(
+            retry["check_id"].as_str().unwrap(),
+            PromptOutcome::Cancelled
+        ));
+        fixture.desk.shutdown();
+        fixture.queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+    }
+
+    #[test]
+    fn a_card_does_not_interrupt_a_clicked_or_committing_run_or_spend_its_check() {
+        use super::super::cards::CardAnswer;
+
+        for committing in [false, true] {
+            let fixture = ServicePriorityFixture::new();
+            let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+            fixture.start_run(&run, committing).unwrap();
+            let check = fixture.event("check");
+            if committing {
+                lock(&fixture.desk.state)
+                    .attempt
+                    .as_mut()
+                    .unwrap()
+                    .committing = true;
+            }
+            assert!(fixture.cards.is_busy());
+            let _ticket = fixture.post(false);
+            let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+            assert!(snapshot["interrupted_run"].is_null());
+            let id = snapshot["questions"][0]["id"].as_u64().unwrap();
+            assert_eq!(
+                fixture.cards.answer_with_choice(
+                    fixture.gate.clone(),
+                    id,
+                    CardAnswer::Allow,
+                    None,
+                    true
+                ),
+                Err(QuestionError::Busy)
+            );
+            let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+            assert_eq!(snapshot["questions"][0]["auto_start"], true);
+            assert!(fixture.pass(&check));
+            assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+            fixture.desk.shutdown();
+        }
+    }
+
+    #[test]
+    fn automatic_touch_id_keeps_the_observed_run_when_a_shorter_run_arrives() {
+        use super::super::owner_prompt::{OwnerPromptEvent, PromptOutcome};
+
+        for before_start in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let passphrase = "Synthetic run order passphrase";
+            let mut vault = Vault::create(&dir.path().join("test.apassy"), passphrase).unwrap();
+            vault.unlock(passphrase).unwrap();
+            let vault = Arc::new(Mutex::new(Some(vault)));
+            let gate = OwnerGate::new(Arc::clone(&vault), None);
+            let queue = Arc::new(ApprovalQueue::new());
+            let (first, waiter) = wait(&queue, "First", Duration::from_secs(30));
+            let mut state = State::default();
+            assert_eq!(state.ordered(&queue)[0].0.id, first.id);
+            let (send, events) = mpsc::channel();
+            let prompt = Arc::new(OwnerPrompt::new(Some(
+                move |event: OwnerPromptEvent<'_>| {
+                    send.send(serde_json::to_value(event).unwrap()).unwrap();
+                },
+            )));
+            let desk = QuestionDesk {
+                cards: super::super::cards::CardDesk::default(),
+                vault,
+                queue: Some(Arc::clone(&queue)),
+                prompt: Arc::clone(&prompt),
+                state: Arc::new(Mutex::new(state)),
+                wake: Arc::new(|_| {}),
+            };
+            let early = before_start.then(|| wait(&queue, "Second", Duration::from_secs(20)));
+            let request = AnswerRequest {
+                id: first.id,
+                view: &view(&entry(&first)),
+                answer: QuestionAnswer::Once,
+                scope: None,
+                automatic: true,
+                values: Vec::new(),
+                item: None,
+            };
+            desk.answer_run(gate, false, request).unwrap();
+            let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(check["method"], "touch_id");
+            assert!(prompt.busy());
+            assert!(!prompt.busy_after_click());
+            let (second, other) =
+                early.unwrap_or_else(|| wait(&queue, "Second", Duration::from_secs(20)));
+            assert_eq!(lock(&desk.state).ordered(&queue)[0].0.id, first.id);
+            assert_eq!(State::default().ordered(&queue)[0].0.id, second.id);
+            assert!(prompt.finish(check["check_id"].as_str().unwrap(), PromptOutcome::Passed));
+            assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+            desk.shutdown();
+            queue.invalidate_all();
+            assert_eq!(other.join().unwrap(), ApprovalOutcome::Invalidated);
+        }
+    }
+
     #[test]
     fn passphrase_choice_allows_the_question_after_its_position_changes() {
         use super::super::owner_prompt::{OwnerPromptEvent, PromptOutcome};
@@ -1151,6 +1622,7 @@ mod tests {
             },
         )));
         let desk = QuestionDesk {
+            cards: super::super::cards::CardDesk::default(),
             vault,
             queue: Some(Arc::clone(&queue)),
             prompt: Arc::clone(&prompt),
@@ -1257,6 +1729,7 @@ mod tests {
         let (next, waiter) = wait(&work.queue, "Next agent", Duration::from_secs(10));
         let next_view = view(&entry(&next));
         let desk = QuestionDesk {
+            cards: super::super::cards::CardDesk::default(),
             vault,
             queue: Some(Arc::clone(&work.queue)),
             prompt: Arc::clone(&work.prompt),

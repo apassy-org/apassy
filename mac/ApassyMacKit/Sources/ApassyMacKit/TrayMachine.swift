@@ -16,15 +16,23 @@ public struct TrayMachine: Equatable, Sendable {
     public private(set) var answer: QuestionAnswer?
     public private(set) var attempt: UInt64?
     private var question: UInt64?
-    private var kind: QuestionKind = .run
+    private var subject = "question"
     private var automatic = false
+
+    var hasOwnerAnswer: Bool { answer != nil && !automatic }
+
+    mutating func engagePassphrase(_ id: String) -> Bool {
+        guard automatic, check?.checkID == id, check?.method == .passphrase else { return false }
+        automatic = false
+        return true
+    }
 
     public init() {}
 
     public mutating func show(_ question: Question) {
         self = Self()
         self.question = question.id
-        kind = question.kind
+        subject = question.ownerSubject
         state = question.waitingForUnlock ? .locked : .answers
     }
 
@@ -41,7 +49,6 @@ public struct TrayMachine: Equatable, Sendable {
     public mutating func handle(_ event: OwnerCheckEvent) -> Bool {
         switch event {
         case .check(let check):
-            let subject = kind == .credential ? "credential" : "question"
             guard let question, check.subject == subject, check.question == question, check.attempt == attempt,
                   self.check == nil else { return false }
             self.check = check
@@ -64,7 +71,7 @@ public struct TrayMachine: Equatable, Sendable {
         guard id == check?.checkID else { return false }
         check = nil
         state = .waitingCore
-        if outcome != .passed { automatic = false }
+        if outcome == .usePassphrase || outcome == .passphrase { automatic = false }
         return true
     }
 

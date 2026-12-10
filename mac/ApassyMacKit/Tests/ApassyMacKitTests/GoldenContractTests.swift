@@ -265,3 +265,18 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
     #expect(ownerCheck.question == question.id)
     #expect(ownerCheck.item == items.items.first?.id)
 }
+
+@Test func readsSharedCardsFixture() throws {
+    let path = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in
+        url.deletingLastPathComponent()
+    }.appending(path: "docs/contracts/mac-core-v1/fixtures/cards.json")
+    let cases = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: [String: Any]])
+    let reply = try #require(cases["interrupted"]?["reply"] as? [String: Any])
+    let result = try JSONSerialization.data(withJSONObject: try #require(reply["result"]))
+    let snapshot = try JSONDecoder().decode(CardSnapshot.self, from: result)
+    #expect(snapshot.interruptedRun == 7)
+    #expect(snapshot.interruption == 2)
+    let card = try #require(snapshot.questions.first)
+    #expect(card.priority && card.autoStart)
+    #expect(CardRow.targetGroups(card.rows).map(\.noun) == ["origins", "accounts"])
+}

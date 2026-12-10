@@ -122,4 +122,59 @@ private struct CredentialPanelPreview: View {
         CredentialPanelPreview(saved: true).environment(\.colorScheme, .dark)
     }
 }
+private struct ApprovalCardPreview: View {
+    let source: CardSource
+    let long: Bool
+    var accounts = false
+    @State private var model: QuestionsModel?
+
+    var body: some View {
+        Group {
+            if let model {
+                RequestPanelView(model: model, vaultName: { "Personal" }, simulatedTouchID: true)
+            } else {
+                ProgressView()
+            }
+        }
+        .task {
+            let fake = FakeTransport(state: .unlocked)
+            await fake.showCards([.fixture(source, long: long, accounts: accounts)])
+            let preview = QuestionsModel(core: MacCore(transport: fake))
+            preview.start()
+            await preview.load()
+            model = preview
+        }
+        .onDisappear { model?.stop() }
+    }
+}
+
+private struct ApprovalCardPreviewGroup: View {
+    let source: CardSource
+    var accounts = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: DS.s4) {
+            VStack {
+                ApprovalCardPreview(source: source, long: false, accounts: accounts)
+                ApprovalCardPreview(source: source, long: true, accounts: accounts)
+            }
+            .environment(\.colorScheme, .light)
+            VStack {
+                ApprovalCardPreview(source: source, long: false, accounts: accounts)
+                ApprovalCardPreview(source: source, long: true, accounts: accounts)
+            }
+            .environment(\.colorScheme, .dark)
+        }
+        .padding(DS.s4)
+    }
+}
+
+#Preview("CLI card") { ApprovalCardPreviewGroup(source: .cli) }
+#Preview("Browser card") { ApprovalCardPreviewGroup(source: .browser) }
+#Preview("Passkey account choices") { ApprovalCardPreviewGroup(source: .browser, accounts: true) }
+#Preview("AutoFill card") { ApprovalCardPreviewGroup(source: .autofill) }
+#Preview("Access card") { ApprovalCardPreviewGroup(source: .access) }
+#Preview("Mail task") { ApprovalCardPreviewGroup(source: .mail) }
+#Preview("Connect request") { ApprovalCardPreviewGroup(source: .connect) }
+#Preview("Request from another Mac") { ApprovalCardPreviewGroup(source: .remote) }
 #endif
