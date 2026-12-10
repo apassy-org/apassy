@@ -92,6 +92,25 @@ fn a_host_with_its_own_data_dir_has_no_keychain_store() {
 }
 
 #[test]
+fn the_window_visibility_signal_is_optional_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(dir.path());
+    assert_eq!(core.ok(json!({"op":"session"}))["state"], "no_vault");
+    for visible in [true, true, false] {
+        assert_eq!(
+            core.ok(json!({"op":"window_visibility","visible":visible})),
+            json!({})
+        );
+    }
+    for request in [
+        json!({"op":"window_visibility"}),
+        json!({"op":"window_visibility","visible":"yes"}),
+    ] {
+        assert_eq!(core.call(&request)["error"]["code"], "invalid_input");
+    }
+}
+
+#[test]
 fn poll_keeps_a_start_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = host(dir.path(), true);
@@ -525,13 +544,18 @@ fn a_slow_before_lock_push_is_bounded_and_retries_after_unlock() {
     let started = Instant::now();
     let result = host.lock();
     let elapsed = started.elapsed();
+    eprintln!("Lock with a held relay request: {elapsed:?}");
+    // Either the lock pushes the change itself and waits up to the limit, or the worker had
+    // already started a sync of it, which the lock does not wait for and which the lock
+    // stops. In both cases nothing reaches the relay while the request is held.
+    if elapsed >= Duration::from_secs(5) {
+        assert!(cloud.relay.count("GET /v1/sync/head") > heads);
+    }
+    assert_eq!(cloud.version(), version);
     gate.release();
     result.unwrap();
-    eprintln!("Lock with a held relay request: {elapsed:?}");
     assert!(elapsed <= Duration::from_secs(11));
-    assert!(cloud.relay.count("GET /v1/sync/head") > heads);
     assert!(host.session().is_locked());
-    assert_eq!(cloud.version(), version);
     host.unlock_vault(PASS).unwrap();
     poll_until(&mut host, |_| cloud.version() > version);
 }

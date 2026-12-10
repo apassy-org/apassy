@@ -33,7 +33,7 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
     // an owner check, or passphrase processing. New operations use the work queue.
     private static let interactiveOperations: Set<String> = {
         let base: Set<String> = [
-            "info", "session", "vaults", "lock", "activity",
+            "info", "session", "vaults", "lock", "activity", "window_visibility",
             "items", "item", "item_actions", "item_form", "item_attempt", "item_revealed", "item_cancel",
             "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent",
             "folders", "item_folders", "links", "link_attempt", "link_cancel",

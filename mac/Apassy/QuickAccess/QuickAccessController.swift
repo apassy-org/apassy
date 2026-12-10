@@ -11,6 +11,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     }
 
     private let model: QuickAccessModel
+    private let session: SessionModel
     private let panel: Panel
     private let router: AppRouter
     private var keyMonitor: Any?
@@ -19,6 +20,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
 
     init(session: SessionModel, core: MacCore, router: AppRouter, openMain: @escaping () -> Void) {
         self.router = router
+        self.session = session
         model = QuickAccessModel(core: core)
         panel = Panel(
             contentRect: CGRect(x: 0, y: 0, width: DS.quickAccess, height: 128),
@@ -73,7 +75,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     }
 
     func show() {
-        guard !model.isOpen else { return }
+        guard !model.isOpen, !session.isLocking else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
         previousApplication = frontmost?.processIdentifier == ProcessInfo.processInfo.processIdentifier
             ? nil : frontmost
@@ -87,7 +89,7 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { close() }
 
     private func keyEvent(_ event: NSEvent) -> Bool {
-        guard event.window === panel, model.isOpen else { return false }
+        guard event.window === panel, model.isOpen, !session.isLocking else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
         if Int(event.keyCode) == kVK_Escape, modifiers.isEmpty {
             close(restoreFocus: true)
