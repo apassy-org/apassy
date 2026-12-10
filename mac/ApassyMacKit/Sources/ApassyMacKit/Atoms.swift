@@ -18,6 +18,25 @@ public struct Icon: View {
     }
 }
 
+/// The Apassy mark for the menu bar. `MenuBarExtra` draws the image of its label at the size of the
+/// image and ignores `resizable()` and `frame()`, so the image itself has the size of an icon.
+public struct MenuBarMark: View {
+    static let image: NSImage = {
+        guard let mark = Bundle.module.image(forResource: "apassy-mark")?.copy() as? NSImage, mark.size.height > 0 else {
+            return NSImage(systemSymbolName: "key.fill", accessibilityDescription: nil) ?? NSImage()
+        }
+        mark.size = NSSize(width: DS.icon * mark.size.width / mark.size.height, height: DS.icon)
+        mark.isTemplate = true
+        return mark
+    }()
+
+    public init() {}
+
+    public var body: some View {
+        Image(nsImage: Self.image).accessibilityHidden(true)
+    }
+}
+
 public struct Tile: View {
     private let icon: String
     private let size: CGFloat
