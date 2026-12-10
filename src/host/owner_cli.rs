@@ -256,9 +256,11 @@ impl CliHost {
         self.inbox.as_ref()?.for_window()
     }
 
-    #[cfg(feature = "desktop")]
+    /// A command line request is in progress: an open connection, a card, or native work.
     pub(crate) fn update_busy(&self) -> bool {
         self.socket.as_ref().is_some_and(OwnerSocket::update_busy)
+            || self.native.card.is_some()
+            || !self.native.work.is_empty()
     }
     #[cfg(feature = "desktop")]
     pub(crate) fn socket_path(&self) -> Option<&std::path::Path> {
