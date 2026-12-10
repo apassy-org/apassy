@@ -4,9 +4,9 @@ import Observation
 @MainActor @Observable
 public final class SettingsModel: OwnerCheckHandling {
     public enum Action: Equatable, Sendable {
-        case lockAfter, askTouchID, touchID, changePassphrase, bouncer, backup, restore, notifications
+        case lockAfter, askTouchID, touchID, changePassphrase, bouncer, modelInstall, backup, restore, notifications, trustBrowser
 
-        var needsOwnerCheck: Bool { self == .askTouchID || self == .backup }
+        var needsOwnerCheck: Bool { self == .askTouchID || self == .backup || self == .trustBrowser }
     }
 
     public enum NotificationAction: String, Sendable {
@@ -152,6 +152,39 @@ public final class SettingsModel: OwnerCheckHandling {
     public func setBouncer(_ on: Bool) async {
         await run(.bouncer) {
             let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: on ? "bouncer_start" : "bouncer_stop"))
+        }
+    }
+
+    public func modelInstallInfo() async -> ModelInstallInfo? {
+        do {
+            return try await core.settingsReply(SettingsRequest(op: "bouncer_install_info"))
+        } catch {
+            if !Task.isCancelled { record(error) }
+            return nil
+        }
+    }
+
+    public func setModelInstall(cancel: Bool = false) async {
+        if cancel { return await cancelModelInstall() }
+        _ = await run(.modelInstall) {
+            let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: "bouncer_install"))
+        }
+    }
+
+    /// Cancel only asks the install to stop. It does not wait for another action, such
+    /// as a backup or a restore.
+    public func cancelModelInstall() async {
+        do {
+            let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: "bouncer_cancel_install"))
+        } catch {
+            record(error)
+        }
+        if visible, action == nil { await load() }
+    }
+
+    public func trustBrowser(_ profile: ToolsSnapshot.Profile) async {
+        _ = await run(.trustBrowser) {
+            let _: EmptyResult = try await core.toolsReply(.init(op: "tools_trust", identity: profile.identity))
         }
     }
 

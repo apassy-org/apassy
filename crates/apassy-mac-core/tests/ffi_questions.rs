@@ -588,6 +588,44 @@ fn automatic_check_becomes_explicit_when_the_owner_chooses_passphrase() {
 }
 
 #[test]
+fn fallback_passphrase_input_or_submission_makes_the_check_explicit() {
+    for submit in [false, true] {
+        let fixture = Fixture::new();
+        let client = &fixture.client;
+        let run = fixture.run();
+        let question = client.question();
+        client.ok(answer(&question, "once", true));
+        let touch = client.check();
+        let mark =
+            |check: &Value| json!({"op":"owner_check_engaged", "check_id":check["check_id"]});
+        assert_eq!(client.call(mark(&touch))["error"]["code"], "not_found");
+        assert_eq!(client.finish(&touch, "unavailable")["ok"], true);
+        let mut field = client.check();
+        assert_eq!(field["method"], "passphrase");
+        if submit {
+            client.ok(json!({
+                "op":"owner_check_finish","check_id":field["check_id"],"outcome":"passphrase",
+                "passphrase":"synthetic incorrect fallback",
+            }));
+            field = client.check();
+            assert_eq!(field["error"], "wrong_passphrase");
+        } else {
+            assert_eq!(client.ok(mark(&field)), json!({}));
+        }
+        assert_eq!(
+            client.call(answer(&question, "once", false))["error"]["code"],
+            "busy"
+        );
+        client.ok(json!({
+            "op":"owner_check_finish","check_id":field["check_id"],"outcome":"passphrase",
+            "passphrase":PASS,
+        }));
+        assert!(run.join().unwrap().unwrap().ok);
+        assert_eq!(client.call(mark(&field))["error"]["code"], "not_found");
+    }
+}
+
+#[test]
 fn closed_history_ends_at_lock_and_vault_switch() {
     let fixture = Fixture::new();
     let client = &fixture.client;

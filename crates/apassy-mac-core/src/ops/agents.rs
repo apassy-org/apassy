@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use apassy::agent_hosts::AgentHost;
 use apassy::host::{
     Host,
-    agents::{AgentDesk, AgentError, SetupStatus},
+    agents::{AgentDesk, AgentError, HostHome, SetupStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,7 +18,11 @@ impl State {
         Self(AgentDesk::new(
             context.host,
             Arc::clone(context.owner_prompt),
-            context.host_home,
+            match context.host_home {
+                Some(path) => HostHome::Under(path.to_path_buf()),
+                None if context.real_host_home => HostHome::Real,
+                None => HostHome::Temporary,
+            },
         ))
     }
 
@@ -55,6 +59,9 @@ struct AgentDetail {
 struct AddAgent {
     host: AgentHost,
     name: Option<String>,
+    /// Replace the connection of another vault that the last setup showed.
+    #[serde(default)]
+    replace: bool,
 }
 
 #[derive(Deserialize)]
@@ -88,7 +95,7 @@ pub(super) fn call(state: &State, _host: &Mutex<Host>, op: &str, input: &str) ->
         }
         "agent_add" => {
             let add: AddAgent = parse(input)?;
-            json!(desk.add(add.host, add.name.as_deref())?)
+            json!(desk.add(add.host, add.name.as_deref(), add.replace)?)
         }
         "agent_setup" => return setup_reply(desk.setup(&SetupId::parse(input)?.setup)?),
         "agent_setup_finish" => {

@@ -13,6 +13,7 @@ use super::{
     companion::Listener,
     connect_account::{ConnectAccess, feed::Feed},
     node::NodeFlows,
+    notices::NoticeDesk,
     notify::NotificationCenter,
     owner_cli::{self, CliHost},
     passkey_socket::{self, PlatformHost, locate_bridge},
@@ -108,6 +109,7 @@ pub struct Host {
     #[cfg(target_os = "macos")]
     pub(super) touch_id: super::session::TouchIdState,
     cards: CardDesk,
+    notices: NoticeDesk,
     pub(crate) cli: CliHost,
     pub(crate) browser: BrowserHost,
     pub(crate) platform: PlatformHost,
@@ -287,10 +289,11 @@ impl Host {
 
     /// An owner host with no services started. Used by the desktop smoke test.
     pub(crate) fn idle() -> Self {
+        let waker: Waker = Arc::new(|_| {});
         Self {
             session: OwnerSession::new(),
             vault_list: VaultListState::default(),
-            waker: Arc::new(|_| {}),
+            waker: waker.clone(),
             broker: BrokerState::NotStarted,
             helper: None,
             lifecycle: None,
@@ -308,6 +311,7 @@ impl Host {
             #[cfg(target_os = "macos")]
             touch_id: Default::default(),
             cards: CardDesk::default(),
+            notices: NoticeDesk::new(waker),
             cli: CliHost::default(),
             browser: BrowserHost::default(),
             platform: PlatformHost::default(),
@@ -394,6 +398,7 @@ impl Host {
     }
 
     pub(crate) fn set_waker(&mut self, waker: Waker) {
+        self.notices.set_waker(waker.clone());
         self.waker = waker;
     }
 
@@ -430,6 +435,11 @@ impl Host {
     /// The owner card desk for requests that need a local check.
     pub fn cards(&self) -> &CardDesk {
         &self.cards
+    }
+
+    /// Service results for the current vault epoch.
+    pub fn notices(&self) -> &NoticeDesk {
+        &self.notices
     }
 
     /// The vault registry for this host.
@@ -527,7 +537,9 @@ impl Host {
             self.notify_update_ready(Some(&staged));
         }
         self.platform.sync(self.session.epoch(), &self.waker);
-        self.cards.set_epoch(self.session.epoch());
+        let epoch = self.session.epoch();
+        self.cards.set_epoch(epoch);
+        self.notices.set_epoch(epoch);
         owner_cli::service_tick(self);
         browser::service_tick(self);
         passkey_socket::service_tick(self);
@@ -550,6 +562,7 @@ impl Host {
     /// Lock the vault, end waiting runs, and clear the services of this session.
     pub fn lock(&mut self) -> ModelResult<()> {
         // The node records the end of its sessions while the vault is still open.
+        self.record_remote_sessions_before_lock();
         self.stop_node();
         self.lock_ending_runs(ENDED_BY_LOCK)
     }
@@ -557,6 +570,7 @@ impl Host {
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
         self.end_lock_push(reason);
         self.cards.set_epoch(None);
+        self.notices.set_epoch(None);
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
         self.browser.forget_session();
@@ -620,6 +634,7 @@ impl Host {
     /// Stop the services and lock the vault before the owner process exits.
     pub fn shutdown(&mut self) {
         self.cards.shutdown();
+        self.notices.shutdown();
         self.stop_sync_worker();
         self.stop_request_services();
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
@@ -677,6 +692,7 @@ impl Drop for Host {
         if std::thread::panicking() {
             return;
         }
+        self.notices.shutdown();
         // The normal shutdown already stopped the model server and handled an update.
         if let Some(server) = self.model_server.take() {
             self.stop_sync_worker();

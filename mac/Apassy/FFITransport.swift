@@ -43,6 +43,7 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         return [
             CardsDomain.readOperations, UpdatesDomain.readOperations, RemoteDomain.readOperations,
             ToolsDomain.readOperations, ConnectDomain.readOperations, ReviewDomain.readOperations,
+            NoticesDomain.readOperations,
         ].reduce(base) { $0.union($1) }
     }()
 

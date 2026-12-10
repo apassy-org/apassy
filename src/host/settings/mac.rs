@@ -1,6 +1,6 @@
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::broker::approvals::{
     CheckMethod, LocalWindowSource, OwnerAction, OwnerAuthError, OwnerFrequency, OwnerProof,
 };
-use crate::broker::model_server::{ServerState, Status};
+use crate::broker::model_server::{InstallState, ModelServer, ServerState};
 use crate::broker::{learning, route_diagnostics};
 use crate::host::auto_lock::LockPolicy;
 use crate::host::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
@@ -25,12 +25,61 @@ use crate::vaults::{self, RegistryError};
 
 use super::{local_day_bounds, remove_touch_id_key};
 
+/// The local CLI only opens a sheet. The vault does not change until the
+/// owner submits the sheet with the backup passphrase.
+pub struct RestoreInbox(Arc<Mutex<Option<PathBuf>>>);
+
+type SharedVaultSlot = std::sync::Mutex<Option<crate::vault::Vault>>;
+type RestoreRoutes = Vec<(Weak<SharedVaultSlot>, Weak<Mutex<Option<PathBuf>>>)>;
+static RESTORE_ROUTES: Mutex<RestoreRoutes> = Mutex::new(Vec::new());
+
+impl RestoreInbox {
+    pub fn register(host: &Host) -> Self {
+        let route = Arc::new(Mutex::new(None));
+        let slot = Arc::downgrade(&host.session.shared_vault());
+        let mut routes = RESTORE_ROUTES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.retain(|(vault, inbox)| !vault.ptr_eq(&slot) && inbox.strong_count() != 0);
+        routes.push((slot, Arc::downgrade(&route)));
+        Self(route)
+    }
+
+    pub fn take(&self) -> Option<PathBuf> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl Host {
+    /// Queue the path for the native Settings window after the CLI validates its caller.
+    pub fn request_restore_sheet(&self, path: PathBuf) -> ModelResult<()> {
+        require_absolute(&path)?;
+        if path.to_str().is_none() {
+            return Err(error("invalid_input", "The backup path must use UTF-8."));
+        }
+        let vault = Arc::downgrade(&self.session.shared_vault());
+        let route = {
+            let routes = RESTORE_ROUTES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            routes
+                .iter()
+                .find(|(slot, _)| slot.ptr_eq(&vault))
+                .and_then(|(_, inbox)| inbox.upgrade())
+        }
+        .ok_or_else(|| error("unavailable", "The Restore sheet is unavailable."))?;
+        *route.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+        (self.waker)(Topic::Tools);
+        Ok(())
+    }
+}
+
 const ALWAYS_ASKS: &str = "Production asks the first time in each project, then Apassy checks each run. Deleting asks every time.";
 
 #[derive(Default)]
 struct Watch {
     next: Option<Instant>,
-    status: Option<ApprovalStatus>,
+    status: Option<(ApprovalStatus, InstallState, bool)>,
 }
 
 pub struct SettingsDesk {
@@ -59,8 +108,9 @@ impl SettingsDesk {
         let now = Instant::now();
         if watch.next.is_some_and(|next| now >= next) {
             watch.next = Some(now + Duration::from_secs(2));
-            let status = approval_status(host);
-            if watch.status.replace(status) != Some(status) {
+            let (install, cancelling) = install_state(host);
+            let status = (approval_status(host), install, cancelling);
+            if watch.status.replace(status.clone()).as_ref() != Some(&status) {
                 drop(watch);
                 (host.waker)(Topic::Settings);
             }
@@ -69,6 +119,7 @@ impl SettingsDesk {
 
     pub fn snapshot(&self, host: &Host) -> Value {
         let status = approval_status(host);
+        let (install, cancelling) = install_state(host);
         let now = learning::now();
         let day = local_day_bounds(now);
         let (today, reasons, patterns, vault) = if host.session.epoch().is_some() {
@@ -129,7 +180,9 @@ impl SettingsDesk {
             },
             "approvals": {
                 "state": status.state, "text": status.text,
-                "can_start": status.can_start, "can_stop": status.can_stop,
+                "can_start": status.can_start && !matches!(install, InstallState::Installing { .. }) && !cancelling,
+                "can_stop": status.can_stop,
+                "install": install_view(&install, cancelling),
                 "today": today, "reasons": reasons, "learning": patterns, "always_asks": ALWAYS_ASKS,
             },
             "vault": vault,
@@ -497,30 +550,88 @@ impl SettingsDesk {
         Ok(())
     }
 
-    pub fn bouncer(&self, host: &Host, start: bool) -> ModelResult<()> {
-        let status = approval_status(host);
-        let server = host
-            .model_server
-            .as_ref()
-            .filter(|_| {
-                if start {
-                    status.can_start
-                } else {
-                    status.can_stop
-                }
-            })
-            .ok_or_else(|| {
-                error(
+    pub fn bouncer(&self, host: &Mutex<Host>, start: bool) -> ModelResult<()> {
+        let (server, wake) = {
+            let host = lock(host)?;
+            let status = approval_status(&host);
+            let (install, cancelling) = install_state(&host);
+            let allowed = if start {
+                status.can_start
+                    && !matches!(install, InstallState::Installing { .. })
+                    && !cancelling
+            } else {
+                status.can_stop
+            };
+            if !allowed {
+                return Err(error(
                     "unavailable",
                     "This action is unavailable for the current model server.",
-                )
-            })?;
+                ));
+            }
+            (model_server(&host)?, Arc::clone(&host.waker))
+        };
         if start {
             server.start_now();
         } else {
             server.stop();
         }
-        (host.waker)(Topic::Settings);
+        wake(Topic::Settings);
+        Ok(())
+    }
+
+    pub fn model_install_info(&self, host: &Mutex<Host>) -> ModelResult<Value> {
+        let server = {
+            let host = lock(host)?;
+            model_server(&host)?
+        };
+        let status = server.status();
+        let log = &status.install_log;
+        let has_log = server.model_log_exists();
+        let space_problem = server.space_problem();
+        Ok(json!({
+            "can_install": can_install(&status) && space_problem.is_none(),
+            "download_bytes": 800_000_000u64,
+            "needed_bytes": server.install_needed_bytes(),
+            // A retry after a failed weights download fetches only the weights.
+            "weights_only": status.venv_ready,
+            "available_bytes": server.disk_available(),
+            "space_problem": space_problem,
+            "installed": server.installed_model().map(|(name, bytes)| json!({"name": name, "bytes": bytes})),
+            "log": has_log.then_some(log),
+            "detail": if !status.settings.start.managed() || status.remote { None }
+                else if status.script_dir.is_none() { Some("The app package does not include the model installer.") }
+                else if status.uv.is_none() && !status.venv_ready { Some(crate::broker::model_server::UV_MISSING) }
+                else { None },
+        }))
+    }
+
+    pub fn model_install(&self, host: &Mutex<Host>, cancel: bool) -> ModelResult<()> {
+        // Cancel only asks the install thread to stop. It also works while a backup or
+        // a restore runs.
+        let _mutation = if cancel {
+            None
+        } else {
+            Some(self.begin_mutation()?)
+        };
+        let (server, wake) = {
+            let host = lock(host)?;
+            (model_server(&host)?, Arc::clone(&host.waker))
+        };
+        if cancel {
+            server.cancel_install();
+        } else {
+            let status = server.status();
+            if !can_install(&status) {
+                return Err(error(
+                    "unavailable",
+                    "Apassy cannot install the local model in its current state.",
+                ));
+            }
+            server
+                .install()
+                .map_err(|reason| error("unavailable", reason))?;
+        }
+        wake(Topic::Settings);
         Ok(())
     }
 
@@ -667,17 +778,61 @@ struct ApprovalStatus {
     can_stop: bool,
 }
 
+fn model_server(host: &Host) -> ModelResult<Arc<ModelServer>> {
+    host.model_server
+        .clone()
+        .ok_or_else(|| error("unavailable", "The model server is unavailable."))
+}
+
+fn install_state(host: &Host) -> (InstallState, bool) {
+    host.model_server
+        .as_ref()
+        .map_or_else(Default::default, |server| server.install_status())
+}
+
+fn install_view(state: &InstallState, cancelling: bool) -> Value {
+    if cancelling {
+        return json!({"state": "cancelling"});
+    }
+    match state {
+        InstallState::Idle => json!({"state": "idle"}),
+        InstallState::Installing {
+            step, of, label, ..
+        } => {
+            json!({"state": "installing", "step": step, "total": of, "label": step_text(label)})
+        }
+        InstallState::Done => json!({"state": "done"}),
+        InstallState::Failed { reason, .. } => json!({"state": "failed", "reason": reason}),
+    }
+}
+
+/// The words of an install step in the Mac app.
+fn step_text(label: &str) -> &'static str {
+    match label {
+        "Create the Python environment" => "Preparing Python",
+        "Install Laya" => "Installing the model server",
+        "Install the base-model packages" => "Installing the model packages",
+        crate::broker::model_server::FETCH_LABEL => "Downloading the model weights",
+        _ => "Preparing",
+    }
+}
+
+fn can_install(status: &crate::broker::model_server::Status) -> bool {
+    status.settings.start.managed()
+        && !status.remote
+        && !status.owned
+        && !matches!(
+            status.state,
+            ServerState::Starting { .. } | ServerState::Running { .. }
+        )
+        && status.script_dir.is_some()
+        && status.uv.is_some()
+        && (!status.venv_ready || matches!(status.install, InstallState::Failed { .. }))
+        && !matches!(status.install, InstallState::Installing { .. })
+}
+
 fn approval_status(host: &Host) -> ApprovalStatus {
-    let status = host.model_server.as_ref().map(|server| server.status());
-    let Some(Status {
-        state,
-        owned,
-        settings,
-        remote,
-        preflight,
-        ..
-    }) = status
-    else {
+    let Some(server) = &host.model_server else {
         return ApprovalStatus {
             state: "none",
             text: "Unavailable",
@@ -685,7 +840,8 @@ fn approval_status(host: &Host) -> ApprovalStatus {
             can_stop: false,
         };
     };
-    let managed = settings.start.managed() && !remote;
+    let (state, managed, remote, owned, ready) = server.runtime_status();
+    let managed = managed && !remote;
     let active = matches!(
         state,
         ServerState::Running { .. } | ServerState::Starting { .. }
@@ -698,7 +854,7 @@ fn approval_status(host: &Host) -> ApprovalStatus {
         ServerState::Starting { .. } | ServerState::External { up: None, .. } => {
             ("starting", "Starting")
         }
-        ServerState::Stopped if managed && preflight.is_err() => ("not_installed", "Cannot start"),
+        ServerState::Stopped if managed && !ready => ("not_installed", "Cannot start"),
         ServerState::Stopped => ("stopped", "Not running"),
         ServerState::Failed { .. }
         | ServerState::External {
@@ -709,7 +865,7 @@ fn approval_status(host: &Host) -> ApprovalStatus {
         state,
         text,
         can_stop: managed && owned,
-        can_start: managed && !owned && !active && preflight.is_ok(),
+        can_start: managed && !owned && !active && ready,
     }
 }
 
@@ -732,4 +888,32 @@ fn notifications(host: &Host) -> Value {
         "can_open": channel.needs_settings(),
         "can_refresh": !channel.can_deliver(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_restore_requests_are_scoped_to_the_host_and_only_offer_a_sheet() {
+        let mut host = Host::idle();
+        let other = Host::idle();
+        let (send, receive) = std::sync::mpsc::channel();
+        host.set_waker(Arc::new(move |topic| send.send(topic).unwrap()));
+        let route = RestoreInbox::register(&host);
+        let other_route = RestoreInbox::register(&other);
+
+        assert!(
+            host.request_restore_sheet("relative.backup".into())
+                .is_err()
+        );
+        assert!(receive.try_recv().is_err());
+        let path = PathBuf::from("/tmp/[Backup](example).backup");
+        host.request_restore_sheet(path.clone()).unwrap();
+        assert_eq!(receive.try_recv().unwrap(), Topic::Tools);
+        assert_eq!(route.take(), Some(path));
+        assert_eq!(route.take(), None);
+        assert_eq!(other_route.take(), None);
+        assert!(host.session.epoch().is_none());
+    }
 }

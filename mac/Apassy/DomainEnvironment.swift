@@ -46,6 +46,7 @@ struct DomainEnvironment: ViewModifier {
             .modifier(ReviewRoot.inject(context))
             .modifier(RemoteRoot.inject(context))
             .modifier(ConnectRoot.inject(context))
+            .modifier(NoticesRoot.inject(context))
             .environment(context.router)
             .onAppear {
                 let openWindow = openWindow

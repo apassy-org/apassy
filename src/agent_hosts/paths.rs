@@ -15,14 +15,17 @@ pub struct SetupPaths {
 impl SetupPaths {
     pub fn from_env() -> Result<Self, SetupError> {
         let home = home()?;
-        let mut paths = Self::in_home(home, program_dir().unwrap_or_default());
-        paths.claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        Ok(Self::in_home(home, program_dir().unwrap_or_default()).with_host_overrides())
+    }
+
+    pub(crate) fn with_host_overrides(mut self) -> Self {
+        self.claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|dir| !dir.is_empty())
             .map(PathBuf::from);
         if let Some(dir) = std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()) {
-            paths.codex_home = dir.into();
+            self.codex_home = dir.into();
         }
-        Ok(paths)
+        self
     }
 
     pub fn in_home(home: impl Into<PathBuf>, program_dir: impl Into<PathBuf>) -> Self {

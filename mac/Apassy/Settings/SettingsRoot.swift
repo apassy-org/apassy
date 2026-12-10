@@ -9,6 +9,7 @@ struct SettingsRoot: View, AppDomain {
     let session: SessionModel
 
     @Environment(SettingsModel.self) private var settings: SettingsModel?
+    @Environment(SettingsRestoreModel.self) private var restoreRequests: SettingsRestoreModel?
     @Environment(AppRouter.self) private var router
     @SceneStorage("settings-section") private var section = SettingsSection.security
     @State private var search = ""
@@ -60,7 +61,7 @@ struct SettingsRoot: View, AppDomain {
             } detail: {
                 VStack(spacing: 0) {
                     pane(activeSection, settings)
-                    if sheet == nil {
+                    if shownSheet.wrappedValue == nil {
                         SettingsFeedback(model: settings)
                             .padding(.horizontal, DS.s5)
                     }
@@ -72,7 +73,10 @@ struct SettingsRoot: View, AppDomain {
             .task { await settings.show() }
             .onDisappear { Task { await settings.hide() } }
             .onChange(of: router.route, initial: true) { _, _ in applyRoute(settings) }
-            .onChange(of: settings.action) { _, _ in applyRoute(settings) }
+            .onChange(of: settings.action) { _, _ in
+                applyRoute(settings)
+                presentRestoreRequest(settings)
+            }
             .onChange(of: session.isLocking) { _, locking in
                 guard locking else { return }
                 // A running backup keeps its progress sheet; every sheet that can hold a passphrase closes.
@@ -83,7 +87,11 @@ struct SettingsRoot: View, AppDomain {
                 // An owner check that arrives after the Lock click must not show a passphrase field.
                 if check != nil, session.isLocking, case .backup = sheet { sheet = nil }
             }
-            .sheet(item: $sheet) { sheet in
+            // A Restore that the CLI asked for. The window shows it, not the Vault pane,
+            // so a session event that reloads the panes does not close it.
+            .onChange(of: restoreRequests?.pending, initial: true) { _, _ in presentRestoreRequest(settings) }
+            .onChange(of: sheet == nil) { _, _ in presentRestoreRequest(settings) }
+            .sheet(item: shownSheet, onDismiss: { presentRestoreRequest(settings) }) { sheet in
                 switch sheet {
                 case .enableTouchID:
                     TouchIDSetupSheet(model: settings)
@@ -93,9 +101,34 @@ struct SettingsRoot: View, AppDomain {
                     BackupSheet(model: settings, session: session, path: path)
                 case .restore:
                     RestoreSheet(model: settings, session: session, vaultName: session.session?.vault?.name)
+                case .restoreRequest(let request):
+                    RestoreSheet(
+                        model: settings, session: session, vaultName: session.session?.vault?.name,
+                        initialPath: request.path
+                    )
                 }
             }
         }
+    }
+
+    /// The sheet of this window, or the Restore that the CLI asked for.
+    private var shownSheet: Binding<SettingsSheet?> {
+        Binding(
+            get: { sheet ?? restoreRequests?.presented.map { SettingsSheet.restoreRequest($0) } },
+            set: { value in
+                if case .restoreRequest? = value { return }
+                if value == nil, sheet == nil {
+                    restoreRequests?.dismiss()
+                } else {
+                    sheet = value
+                }
+            }
+        )
+    }
+
+    private func presentRestoreRequest(_ settings: SettingsModel) {
+        guard sheet == nil, settings.action == nil, restoreRequests?.presentPending() == true else { return }
+        settings.clearFeedback()
     }
 
     private func applyRoute(_ settings: SettingsModel) {
@@ -156,6 +189,7 @@ private struct SettingsEnvironment: ViewModifier {
 
 enum SettingsSheet: Identifiable {
     case enableTouchID, changePassphrase, backup(String), restore
+    case restoreRequest(SettingsRestoreModel.Request)
 
     var id: String {
         switch self {
@@ -163,6 +197,7 @@ enum SettingsSheet: Identifiable {
         case .changePassphrase: "passphrase"
         case .backup: "backup"
         case .restore: "restore"
+        case .restoreRequest(let request): "restore-\(request.id)"
         }
     }
 }

@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use apassy::host::Host;
 use apassy::host::owner_prompt::{OwnerPrompt, PromptOutcome};
 use apassy::host::questions::{AnswerRequest, QuestionAnswer, QuestionDesk, QuestionError};
+use apassy::host::{Host, cards::CardDesk};
 use apassy::vault::SecretValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ use super::{Error, Passphrase, Reply, Result, parse, required};
 
 pub(super) struct State {
     desk: QuestionDesk,
+    cards: CardDesk,
     owner_prompt: Arc<OwnerPrompt>,
 }
 
@@ -21,6 +22,7 @@ impl State {
     pub(super) fn new(context: &super::Context<'_>) -> Self {
         Self {
             desk: QuestionDesk::new(context.host, Arc::clone(context.owner_prompt)),
+            cards: context.host.cards().clone(),
             owner_prompt: Arc::clone(context.owner_prompt),
         }
     }
@@ -40,6 +42,7 @@ pub(super) const OPS: &[&str] = &[
     "question_items",
     "question_later",
     "owner_check_finish",
+    "owner_check_engaged",
 ];
 
 // Deserialize directly so the passphrase is held in zeroizing storage.
@@ -85,6 +88,13 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
 fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Value> {
     let request: Request = parse(input)?;
     match op {
+        "owner_check_engaged" => {
+            if state.mark_engaged(&required(request.check_id)?, true) {
+                Ok(json!({}))
+            } else {
+                Err(check_not_found())
+            }
+        }
         "owner_check_finish" => {
             let check_id = required(request.check_id)?;
             let outcome = match required(request.outcome)? {
@@ -99,13 +109,22 @@ fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<
                     PromptOutcome::Passphrase(required(request.passphrase)?.0)
                 }
             };
-            if state.owner_prompt.finish(&check_id, outcome) {
+            match &outcome {
+                PromptOutcome::UsePassphrase => {
+                    state.mark_engaged(&check_id, false);
+                }
+                PromptOutcome::Passphrase(_) => {
+                    state.mark_engaged(&check_id, true);
+                }
+                _ => {}
+            }
+            if state
+                .cards
+                .finish_prompt(&state.owner_prompt, &check_id, outcome)
+            {
                 Ok(json!({}))
             } else {
-                Err(Error::new(
-                    "not_found",
-                    "The owner check no longer waits for a reply.",
-                ))
+                Err(check_not_found())
             }
         }
         "question_later" => {
@@ -139,4 +158,15 @@ fn dispatch(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<
         }
         _ => Err(Error::invalid_input()),
     }
+}
+
+impl State {
+    fn mark_engaged(&self, id: &str, passphrase: bool) -> bool {
+        self.desk.mark_engaged(id, passphrase)
+            || self.cards.mark_engaged(&self.owner_prompt, id, passphrase)
+    }
+}
+
+fn check_not_found() -> Error {
+    Error::new("not_found", "The owner check no longer waits for a reply.")
 }

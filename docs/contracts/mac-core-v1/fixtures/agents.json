@@ -166,8 +166,10 @@
         ],
         "exceptions": [
           {
-            "credential": "Work key",
-            "rule": "never"
+            "credential": "Stripe live",
+            "rule": "never",
+            "item_id": 13,
+            "revision": 3
           }
         ]
       }
@@ -289,7 +291,7 @@
         "agent_id": null,
         "error": {
           "code": "setup_failed",
-          "message": "The host has different Apassy settings. Check the existing server in Advanced setup before you try again.",
+          "message": "~/.claude.json has another server with the name apassy. Remove it there, then try again.",
           "reason": "config_conflict"
         },
         "token": null,

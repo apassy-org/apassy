@@ -103,6 +103,10 @@ Before a download, and when no version is staged, the app removes every image an
 
 ## 7. Development
 
+The assembler sets the same build commit and date in the executable and in the
+signed plist for both Mac UI variants. The disk image takes its minimum macOS
+version from that plist. For the SwiftUI test variant, the minimum is 26.0.
+
 A debug build takes another HTTPS server from `APASSY_UPDATE_BASE`, for example `https://localhost:8443`. It reads `<base>/latest.json` and `<base>/download/<file>` (`Apassy.dmg` or `Apassy-<version>.dmg`). A release build does not have this code. Every check of the image still applies.
 
 Tests (no network; a fake system and test doubles of the tools):
