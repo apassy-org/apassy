@@ -52,6 +52,7 @@ impl Client {
         assert!(!reply.is_null());
         // SAFETY: the core returns an owned NUL-terminated reply. Free it after decoding.
         let result = unsafe { serde_json::from_slice(CStr::from_ptr(reply).to_bytes()).unwrap() };
+        // SAFETY: `reply` came from `apassy_mac_call`, is not used after this, and is freed once.
         unsafe { apassy_mac_free_string(reply) };
         result
     }

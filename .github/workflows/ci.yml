@@ -3,9 +3,9 @@ name: CI
 # One run for each update of a pull request, and one for each push to main. A push
 # to another branch or a tag runs nothing: its pull request or main runs the same
 # code. The site has its own workflow, and design/ is not part of the app.
-# A draft pull request skips the macOS test groups and the release build, so that
-# work in progress does not hold the five macOS runners. Marking it ready for review
-# runs the full suite; only that run can be reused on main.
+# A draft pull request skips the macOS test groups and the Release builds.
+# The targeted Swift job still runs its Debug tests. Marking a PR ready for
+# review runs the full suite. Only that run can be reused on main.
 on:
   workflow_dispatch:
   push:
@@ -58,8 +58,11 @@ jobs:
             *) base=HEAD^1 ;;
           esac
           paths=$(git diff --name-only --no-renames "$base" HEAD -- \
-            mac/ crates/apassy-mac-core/ docs/contracts/mac-core-v1/ scripts/build-mac-core.sh \
-            scripts/mac-project.sh .github/workflows/ci.yml)
+            mac/ src/ crates/apassy-app/ crates/apassy-mac-core/ crates/apassy-relay/ crates/apassy-spawn/ \
+            native/ sandbox/ extension/ tools/ packaging/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
+            scripts/build-mac-core.sh scripts/build-app.sh scripts/mac-project.sh scripts/check-mac-app-commands.sh \
+            scripts/ci-release-artifact.py .github/workflows/ci.yml .github/actions/setup-xcodegen/ \
+            ':(exclude,glob)**/docs/**' ':(exclude,glob)**/*.md' ':(exclude,glob)**/*.mdx')
           if [ -n "$paths" ]; then
             echo 'changed=true' >>"$GITHUB_OUTPUT"
           fi
@@ -219,10 +222,9 @@ jobs:
           esac
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
           echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
       - name: Generate the Mac app Xcode project
-        run: |
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-          scripts/mac-project.sh
+        run: scripts/mac-project.sh
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
@@ -263,10 +265,31 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
 
-      - name: Build Apassy Next (Release)
-        run: >-
-          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Release -destination 'platform=macOS'
-          -derivedDataPath "$RUNNER_TEMP/dd-release" CODE_SIGNING_ALLOWED=NO build
+      - name: Install Python 3.12 for the Release artifact check
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - name: Set the Mac Release build identity
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        run: |
+          {
+            echo "APASSY_BUILD_COMMIT=$(git rev-parse HEAD)"
+            echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >>"$GITHUB_ENV"
+      - name: Build once and check SwiftUI Release commands, assembly, and artifact
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        env:
+          APASSY_MAC_UI: swiftui
+          APASSY_SIGN_IDENTITY: '-'
+          APASSY_BASE_MODEL: ''
+        run: |
+          scripts/build-app.sh --check-commands
+          args=(--directory "$RUNNER_TEMP/apassy-swiftui-artifact"
+            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE"
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
+          python3 scripts/ci-release-artifact.py create "${args[@]}"
+          python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
   portable:
     needs: reuse-pr
@@ -295,6 +318,7 @@ jobs:
       - name: Test CI helpers
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_build_app.py'
           python3 -m unittest discover -s scripts/tests -p 'test_extension_package.py'
           python3 -m unittest discover -s scripts/tests -p 'test_dmg_notary_retry.py'
 
@@ -594,7 +618,8 @@ jobs:
         run: >-
           cargo nextest run --profile ci --offline --locked -p apassy-app
           --no-default-features --features node,owner,apassy/insecure-test-kdf
-          --bin apassy-app --test owner_serve -E 'test(/^owner::tests::/) | binary(owner_serve)'
+          --bin apassy-app --test owner_serve --test entry_point
+          -E 'test(/^owner::tests::/) | binary(owner_serve) | binary(entry_point)'
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
@@ -905,6 +930,8 @@ jobs:
           echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       - name: Build the release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
         run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0

@@ -889,9 +889,12 @@ impl Node {
             .as_mut()
             .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
         {
-            let _ = vault.reset_cloud_node();
-            // The owner had the route on: it stays on.
-            let _ = vault.set_cloud_route_on(true);
+            let on = vault
+                .cloud_node_setting()
+                .is_ok_and(|setting| setting.route_on);
+            if vault.reset_cloud_node().is_ok() && on {
+                let _ = vault.set_cloud_route_on(true);
+            }
         }
     }
 

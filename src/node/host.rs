@@ -295,12 +295,13 @@ impl Shared {
         state: &mut CatalogState,
         extra: &[u64],
     ) -> Result<catalog::Mirror, NodeError> {
-        let (mirror, revoked) = self
-            .with_vault(|vault| {
-                let revoked = vault.pending_cloud_revocations().unwrap_or_default();
-                catalog::build(vault, node, &mut state.checked, extra).map(|m| (m, revoked))
-            })
-            .ok_or_else(|| NodeError::new("vault_locked", "The vault is locked."))??;
+        let locked = || NodeError::new("vault_locked", "The vault is locked.");
+        let revoked = self
+            .with_vault(|vault| vault.pending_cloud_revocations())
+            .ok_or_else(locked)?
+            .map_err(|_| {
+                NodeError::new("vault_error", "Apassy cannot read pending revocations.")
+            })?;
         for (agent_id, relay_agent) in revoked {
             match node.revoke_agent(&self.team, NodeAgentId(relay_agent)) {
                 Ok(()) => {}
@@ -310,6 +311,9 @@ impl Shared {
             state.lists.remove(&NodeAgentId(relay_agent));
             self.with_vault(|vault| vault.forget_cloud_agent(agent_id));
         }
+        let mirror = self
+            .with_vault(|vault| catalog::build(vault, node, &mut state.checked, extra))
+            .ok_or_else(locked)??;
         node.sync_items(&self.team, &mirror.items)?;
         for (agent, list) in &mirror.agents {
             if state.lists.get(agent) != Some(list) {
@@ -955,9 +959,19 @@ fn check_sessions(shared: &Shared) {
             Ok(state) => state.code.clone().unwrap_or_else(|| "expired".to_owned()),
             Err(error) => error.code.clone(),
         };
-        let written = shared.with_vault(|vault| {
+        shared.with_vault(|vault| {
+            // A lock or stop can claim this session while we read its audit.
+            let mut sessions = lock(&shared.sessions);
+            let Some(index) = sessions
+                .iter()
+                .position(|live| live.run_id == session.run_id)
+            else {
+                return;
+            };
+            sessions.swap_remove(index);
+            drop(sessions);
             counts.end_run(vault, session.run_id, at);
-            vault.record_activity_for_items(
+            let _ = vault.record_activity_for_items(
                 &NewActivity {
                     agent_id: Some(session.agent_id),
                     agent_name: session.agent_name.clone(),
@@ -971,11 +985,25 @@ fn check_sessions(shared: &Shared) {
                     ),
                 },
                 session.items.get(1..).unwrap_or_default(),
-            )
+            );
         });
-        // A locked vault takes no row now: the session ended with the lock anyway.
-        let _ = written;
-        lock(&shared.sessions).retain(|live| live.run_id != session.run_id);
+    }
+}
+
+impl super::Node {
+    #[cfg(feature = "host")]
+    pub(crate) fn public_mcp_url(&self) -> Option<String> {
+        self.mcp_url()
+    }
+
+    /// Record the end of remote sessions before the vault closes. The embedded
+    /// backend reads its local audit database here. Network teardown happens at stop.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn record_sessions_before_lock(&self) {
+        if let Some(shared) = self.shared() {
+            shared.stop.store(true, Ordering::SeqCst);
+            end_all_sessions(&shared, "the vault locked");
+        }
     }
 }
 

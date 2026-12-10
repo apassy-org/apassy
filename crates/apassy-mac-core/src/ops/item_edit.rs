@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use apassy::contracts::CredentialKind;
 use apassy::host::{
     Host,
-    item_edit::{ItemAction, ItemDesk, RevealedField},
+    item_edit::{ItemAction, ItemDesk, RevealedField, answer_duration},
 };
 use apassy::owner::model::{DetailDraft, ItemDraft, ModelError};
 use apassy::owner::owner_store::{MAX_DETAILS, SecretForm};
-use apassy::vault::Environment;
+use apassy::vault::{Environment, exceptions::ExceptionKind};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -46,6 +46,10 @@ pub(super) const OPS: &[&str] = &[
     "item_update",
     "item_archive",
     "item_environment",
+    "item_answer_remove",
+    "item_always_ask",
+    "item_exception_remove",
+    "item_confirm_review",
     "item_reveal",
     "item_revealed",
     "item_copy",
@@ -60,11 +64,16 @@ pub(super) const OPS: &[&str] = &[
 struct Request {
     id: Option<u64>,
     revision: Option<u64>,
+    review_digest: Option<String>,
     draft: Option<Draft>,
     environment: Option<String>,
     field: Option<String>,
     session: Option<String>,
     attempt: Option<u64>,
+    answer: Option<u64>,
+    always_ask: Option<bool>,
+    agent: Option<u64>,
+    kind: Option<String>,
     #[serde(default)]
     secrets: Secrets,
     #[serde(default)]
@@ -222,6 +231,14 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
             Environment::parse(&required(request.environment)?)
                 .map_err(|_| Error::invalid_input())?,
         )),
+        "item_answer_remove" => Some(ItemAction::RemoveAnswer(required(request.answer)?)),
+        "item_always_ask" => Some(ItemAction::AlwaysAsk(required(request.always_ask)?)),
+        "item_exception_remove" => Some(ItemAction::RemoveException {
+            agent: required(request.agent)?,
+            kind: ExceptionKind::parse(&required(request.kind)?)
+                .ok_or_else(Error::invalid_input)?,
+        }),
+        "item_confirm_review" => Some(ItemAction::ConfirmReview(required(request.review_digest)?)),
         "item_reveal" => Some(ItemAction::Reveal),
         "item_copy" => Some(ItemAction::Copy {
             field: required(request.field)?,
@@ -277,10 +294,14 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                 .0
                 .attempt(&host, required(request.attempt)?)
                 .map_err(item_error)?;
-            json!({
+            let mut reply = json!({
                 "attempt": view.attempt, "id": view.id, "action": view.action, "state": view.state,
                 "outcome": view.outcome, "clear_in": view.clear_in, "message": view.message,
-            })
+            });
+            if view.code == Some("conflict") {
+                reply["code"] = json!("conflict");
+            }
+            reply
         }
         "item_cancel" => {
             state.0.cancel(&mut host, required(request.attempt)?);
@@ -305,10 +326,17 @@ fn actions(host: &Host, id: u64) -> Result<Value> {
         .into_iter()
         .map(|(field, label)| json!({"field": field, "label": label}))
         .collect();
+    let (always_ask, answers) = host.item_rules(id).map_err(item_error)?;
+    let answers: Vec<_> = answers.into_iter().map(|answer| json!({
+        "id": answer.id, "project": answer.project.label, "duration": answer_duration(answer.expiry),
+        "scope": answer.scope.as_str(), "action": answer.action.as_str(),
+    })).collect();
+    let review = host.review_settings(id).map_err(item_error)?;
     Ok(json!({
         "id": id, "revision": actions.revision, "production": actions.production,
         "archived": actions.archived, "copyable": actions.copyable, "codes": codes,
         "clipboard": actions.clipboard_note.is_none(), "clipboard_note": actions.clipboard_note,
+        "always_ask": always_ask, "answers": answers, "review": review,
     }))
 }
 

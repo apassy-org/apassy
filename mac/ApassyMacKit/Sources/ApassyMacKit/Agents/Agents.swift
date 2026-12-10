@@ -139,9 +139,9 @@ public struct AgentDetails: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    public struct Exception: Codable, Equatable, Sendable {
+    public struct Exception: Codable, Equatable, Identifiable, Sendable {
         public enum Rule: String, Codable, Sendable {
-            case never, alwaysAsk = "always_ask", unknown
+            case never, alwaysAsk = "always_ask", only, unknown
 
             public init(from decoder: any Decoder) throws {
                 self = try decodeAgentValue(decoder, fallback: .unknown)
@@ -150,6 +150,15 @@ public struct AgentDetails: Codable, Equatable, Identifiable, Sendable {
 
         public let credential: String
         public let rule: Rule
+        public let itemID: UInt64
+        public let revision: UInt64
+
+        public var id: String { "\(itemID):\(rule.rawValue)" }
+
+        enum CodingKeys: String, CodingKey {
+            case credential, rule, revision
+            case itemID = "item_id"
+        }
     }
 
     public let id: UInt64
@@ -163,7 +172,7 @@ public struct AgentDetails: Codable, Equatable, Identifiable, Sendable {
     public let firstRequest: FirstRequest?
     public let prompt: String
     public let projects: [Project]
-    public let exceptions: [Exception]
+    public internal(set) var exceptions: [Exception]
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, state, checklist, prompt, projects, exceptions

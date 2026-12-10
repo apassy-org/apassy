@@ -21,12 +21,19 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARIES = ("apassy", "apassy-mcp", "apassy-hook", "apassy-sandbox", "apassy-browser-host")
-# The build target of an artifact binary, when it has another name: the main executable
+SWIFT_BUNDLE = "ApassyMacKit_ApassyMacKit.bundle"
+SWIFT_RESOURCES = (
+    f"{SWIFT_BUNDLE}/Contents/Info.plist",
+    f"{SWIFT_BUNDLE}/Contents/Resources/Assets.car",
+    f"{SWIFT_BUNDLE}/Contents/Resources/LICENSE-lucide",
+)
+# The build target of an egui binary, when it has another name: the main executable
 # `apassy` of the bundle is the app crate's `apassy-app` (the window with the Mac's own
 # node, ADR 0037). The root `apassy` target in target/release is not shipped.
 BUILD_NAMES = {"apassy": "apassy-app"}
 MANIFEST = "manifest.json"
 PLATFORM = {"os": "macos", "architecture": "arm64"}
+MANIFEST_FIELDS = {"schema", "commit", "date", "run_id", "run_attempt", "version", "platform", "files"}
 
 
 def require(condition, message):
@@ -91,7 +98,31 @@ def binary_metadata(name, data):
     require(len(data) >= 32 and data[:8] == bytes.fromhex("cffaedfe0c000001")
             and data[12:16] == bytes.fromhex("02000000"),
             f"not a macOS arm64 executable: {name}")
+    return file_metadata(data)
+
+
+def file_metadata(data):
     return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def resource_names(ui):
+    require(ui in ("egui", "swiftui"), "APASSY_MAC_UI must be egui or swiftui")
+    return SWIFT_RESOURCES if ui == "swiftui" else ()
+
+
+def check_entries(directory, names):
+    """Check the exact set of entries and reject symlinks in resource paths."""
+    entries = {}
+    for name in names:
+        parent, _, child = name.partition("/")
+        entries.setdefault(parent, [])
+        if child:
+            entries[parent].append(child)
+    require({entry.name for entry in directory.iterdir()} == set(entries),
+            f"unexpected artifact entries in {directory.name}")
+    for name, children in entries.items():
+        if children:
+            check_entries(check_directory(directory / name), children)
 
 
 def check_embedded_identity(data, expected):
@@ -108,29 +139,31 @@ def no_duplicate_keys(pairs):
     return result
 
 
-def verify(directory, commit, run_id, run_attempt, date=None, github_env=None):
+def verify(directory, commit, run_id, run_attempt, date=None, github_env=None, ui="egui"):
     check_host()
+    resources = resource_names(ui)
     # run_attempt is the API-resolved producing attempt, which may precede the
     # latest successful CI attempt after a partial rerun. Match it exactly.
     expected = identity(commit, run_id, run_attempt, date)
     directory = check_directory(directory)
-    require({entry.name for entry in directory.iterdir()} == {*BINARIES, MANIFEST},
-            "artifact must contain only the five binaries and manifest.json")
     manifest_data = read_regular(directory / MANIFEST, max_size=16384)
     manifest = json.loads(manifest_data, object_pairs_hook=no_duplicate_keys)
-    require(isinstance(manifest, dict) and set(manifest) == {
-        "schema", "commit", "date", "run_id", "run_attempt", "version", "platform", "files"
-    }, "invalid manifest fields")
-    require(type(manifest["schema"]) is int and manifest["schema"] == 1,
-            "invalid manifest schema")
+    require(isinstance(manifest, dict), "invalid manifest fields")
+    schema = manifest.get("schema")
+    require(type(schema) is int and schema in (1, 2), "invalid manifest schema")
+    required_fields = MANIFEST_FIELDS if schema == 1 else MANIFEST_FIELDS | {"ui"}
+    require(set(manifest) == required_fields, "invalid manifest fields")
+    require(manifest.get("ui", "egui") == ui, "artifact ui does not match APASSY_MAC_UI")
+    names = (*BINARIES, *resources)
+    check_entries(directory, (*names, MANIFEST))
     identity(manifest["commit"], manifest["run_id"], manifest["run_attempt"], manifest["date"])
     for key, value in expected.items():
         require(manifest[key] == value, f"artifact {key} does not match the selected CI build")
     require(manifest["version"] == package_version(), "artifact version does not match Cargo.toml")
     require(manifest["platform"] == PLATFORM, "artifact platform does not match macOS arm64")
-    require(isinstance(manifest["files"], dict) and set(manifest["files"]) == set(BINARIES),
-            "manifest must name exactly the five release binaries")
-    for name in BINARIES:
+    require(isinstance(manifest["files"], dict) and set(manifest["files"]) == set(names),
+            "manifest must name exactly the files for the selected Mac UI")
+    for name in names:
         metadata = manifest["files"][name]
         require(isinstance(metadata, dict) and set(metadata) == {"sha256", "size"},
                 f"invalid metadata: {name}")
@@ -138,7 +171,8 @@ def verify(directory, commit, run_id, run_attempt, date=None, github_env=None):
         require(type(metadata["size"]) is int and metadata["size"] > 0,
                 f"invalid size: {name}")
         data = read_regular(directory / name)
-        require(metadata == binary_metadata(name, data), f"artifact hash or size mismatch: {name}")
+        actual = binary_metadata(name, data) if name in BINARIES else file_metadata(data)
+        require(metadata == actual, f"artifact hash or size mismatch: {name}")
         if name == "apassy":
             check_embedded_identity(data, manifest)
     # Validate every output value before permissions or the environment change.
@@ -177,14 +211,26 @@ def verify(directory, commit, run_id, run_attempt, date=None, github_env=None):
     return manifest
 
 
-def create(directory, commit, date, run_id, run_attempt):
+def create(directory, commit, date, run_id, run_attempt, ui="egui"):
     check_host()
-    manifest = {"schema": 1, **identity(commit, run_id, run_attempt, date),
+    resources = resource_names(ui)
+    manifest = {"schema": 2, "ui": ui, **identity(commit, run_id, run_attempt, date),
                 "version": package_version(), "platform": PLATFORM, "files": {}}
-    source = check_directory(ROOT / "target" / "release")
-    contents = {name: read_regular(source / BUILD_NAMES.get(name, name)) for name in BINARIES}
+    if ui == "swiftui":
+        app = check_directory(ROOT / "target" / "Apassy.app")
+        app_contents = check_directory(app / "Contents")
+        source = check_directory(app_contents / "MacOS")
+        resource_dir = check_directory(app_contents / "Resources")
+        check_entries(check_directory(resource_dir / SWIFT_BUNDLE),
+                      [name.removeprefix(f"{SWIFT_BUNDLE}/") for name in resources])
+        contents = {name: read_regular(source / name) for name in BINARIES}
+        contents.update({name: read_regular(resource_dir / name) for name in resources})
+    else:
+        source = check_directory(ROOT / "target" / "release")
+        contents = {name: read_regular(source / BUILD_NAMES.get(name, name)) for name in BINARIES}
     for name, data in contents.items():
-        manifest["files"][name] = binary_metadata(name, data)
+        require(data, f"empty artifact file: {name}")
+        manifest["files"][name] = binary_metadata(name, data) if name in BINARIES else file_metadata(data)
     check_embedded_identity(contents["apassy"], manifest)
     path = Path(directory)
     require(not any(ord(character) < 32 or ord(character) == 127 for character in str(path)),
@@ -193,9 +239,11 @@ def create(directory, commit, date, run_id, run_attempt):
     path = check_directory(path)
     require(not any(path.iterdir()), "output directory must be empty")
     for name, data in contents.items():
-        with (path / name).open("xb") as stream:
+        destination = path / name
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        with destination.open("xb") as stream:
             stream.write(data)
-        (path / name).chmod(0o755)
+        destination.chmod(0o755 if name in BINARIES else 0o644)
     with (path / MANIFEST).open("x", encoding="utf-8") as stream:
         json.dump(manifest, stream, indent=2, sort_keys=True)
         stream.write("\n")
@@ -217,7 +265,7 @@ def main():
     args = vars(parser.parse_args())
     command = args.pop("command")
     try:
-        manifest = globals()[command](**args)
+        manifest = globals()[command](**args, ui=os.environ.get("APASSY_MAC_UI", "egui"))
     except (OSError, ValueError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
         print(f"ci-release-artifact: {error}", file=sys.stderr)
         return 1

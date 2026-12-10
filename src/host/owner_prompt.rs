@@ -52,6 +52,8 @@ type Emit = Arc<dyn Fn(OwnerPromptEvent<'_>) + Send + Sync>;
 
 struct Pending {
     id: String,
+    attempt: u64,
+    subject: &'static str,
     passphrase: bool,
     automatic: bool,
     reply: Option<mpsc::Sender<PromptOutcome>>,
@@ -94,6 +96,27 @@ impl OwnerPrompt {
             .pending
             .as_ref()
             .is_some_and(|check| !check.automatic)
+    }
+
+    pub(super) fn mark_engaged(
+        &self,
+        id: &str,
+        attempt: u64,
+        subjects: &[&str],
+        passphrase: bool,
+    ) -> bool {
+        let mut state = self.state();
+        let Some(pending) = state.pending.as_mut().filter(|pending| {
+            pending.attempt == attempt
+                && subjects.contains(&pending.subject)
+                && pending.passphrase == passphrase
+                && pending.reply.is_some()
+                && constant_time_eq(id.as_bytes(), pending.id.as_bytes())
+        }) else {
+            return false;
+        };
+        pending.automatic = false;
+        true
     }
 
     /// Take the reply channel once. A reply for another check or method cannot use it.
@@ -174,6 +197,8 @@ impl OwnerPrompt {
                 }
                 state.pending = Some(Pending {
                     id: id.clone(),
+                    attempt: context.attempt,
+                    subject: context.subject,
                     passphrase: presentation.passphrase,
                     automatic: presentation.automatic,
                     reply: Some(reply),
@@ -353,6 +378,8 @@ pub(crate) fn authorize_prompted(
         match gate.authorize_deferred(action.clone(), OwnerCheck::Passphrase(passphrase), cancel) {
             Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {
                 error = Some("wrong_passphrase");
+                // A submitted passphrase is an owner action: the next prompt is the owner's.
+                automatic = false;
             }
             result => return result,
         }

@@ -1,7 +1,10 @@
 //! Agent host configuration shared by the owner shells and the command line.
 
 mod failure;
+#[cfg(feature = "vault")]
+mod files;
 mod health;
+mod json;
 mod kind;
 mod paths;
 pub mod write;

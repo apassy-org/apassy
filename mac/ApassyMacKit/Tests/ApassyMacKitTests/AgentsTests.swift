@@ -71,9 +71,10 @@ private struct AgentFixtureTransport: CoreTransport {
              "agent_setup_done_other_again", "agent_setup_failed_conflict":
             let setup = try #require(request["setup"] as? String)
             let status = try await core.agentSetup(setup)
-            #expect(status.state == (name == "agent_setup_failed_conflict" ? .failed : .done))
+            #expect(status.state == (name.hasPrefix("agent_setup_failed") ? .failed : .done))
             #expect((status.token != nil) == (name == "agent_setup_done_other_token"))
             #expect((status.error?.reason == "config_conflict") == (name == "agent_setup_failed_conflict"))
+            #expect(status.error?.message.contains("Advanced") != true)
             status.token?.clear()
         case "agent_remove": #expect(try await core.removeAgent(id: 7).denied == 2)
         default: Issue.record("Unknown agent fixture: \(name)")
@@ -151,6 +152,68 @@ private struct AgentFixtureTransport: CoreTransport {
     #expect(try await core.agents().agents.count == 1)
 }
 
+@Test func replaceIsSentOnlyWhenTheOwnerChoseIt() async throws {
+    let started = #"{"ok":true,"result":{"setup":"0123456789abcdef0123456789abcdef","state":"checking"}}"#
+    for replace in [false, true] {
+        var request: [String: Any] = ["op": "agent_add", "host": "claude_code", "name": NSNull()]
+        if replace { request["replace"] = true }
+        let core = MacCore(transport: AgentFixtureTransport(
+            request: try JSONSerialization.data(withJSONObject: request), response: Data(started.utf8)
+        ))
+        #expect(try await core.addAgent(.claudeCode, replace: replace).state == .checking)
+    }
+}
+
+@Test func addMachineAsksBeforeItReplacesAnotherVault() {
+    var machine = AddAgentMachine(host: .claudeCode)
+    let early = machine.beginReplace()
+    #expect(!early)
+    machine.begin()
+    let refusal = SetupStatus.Failure(code: "setup_failed", message: "Connected to another vault.", reason: "other_vault")
+    machine.apply(.init(state: .failed, agentID: nil, error: refusal, token: nil, mcpCommand: nil))
+    guard case .otherVault(let message) = machine.phase else { Issue.record("Expected a question."); return }
+    #expect(message == "Connected to another vault.")
+    #expect(!machine.inProgress)
+    let replaced = machine.beginReplace()
+    #expect(replaced)
+    #expect(machine.inProgress)
+    let again = machine.beginReplace()
+    #expect(!again)
+}
+
+@Test @MainActor func replaceRunsTheNormalOwnerCheck() async throws {
+    let transport = await FakeAgents.transport(.otherVault)
+    let core = MacCore(transport: transport)
+    let model = AgentsModel(core: core, simulated: true)
+    let eventTask = Task {
+        for await event in core.events {
+            if let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(event.utf8)) {
+                await model.receive(event)?.value
+            }
+        }
+    }
+    defer { eventTask.cancel() }
+
+    await model.reload()
+    model.showAdd()
+    model.choose(.claudeCode)
+    await model.startSetup()
+    await waitFor {
+        if case .otherVault = model.add.phase { return true }
+        return false
+    }
+    #expect(model.ownerCheck == nil)
+    await model.replaceConnection()
+    await waitFor { model.ownerCheck?.subject == "agent_setup" }
+    let check = try #require(model.ownerCheck)
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await waitFor {
+        if case .done = model.add.phase { return true }
+        return false
+    }
+    await model.dismissAdd()
+}
+
 @Test @MainActor func stoppingAgentsInvalidatesItsTouchCheck() async throws {
     let core = MacCore(transport: await FakeAgents.transport(.other))
     let model = AgentsModel(core: core, simulated: true)
@@ -188,4 +251,22 @@ private struct AgentFixtureTransport: CoreTransport {
         try? await Task.sleep(for: .milliseconds(10))
     }
     #expect(predicate())
+}
+
+@MainActor
+@Test func removesAgentExceptionOnlyAfterTheOwnerCheck() async throws {
+    let transport = await FakeAgents.transport(.ready)
+    let model = AgentsModel(core: MacCore(transport: transport))
+    defer { model.stop() }
+    await model.reload()
+    await model.select(7)
+    let exception = try #require(model.detail?.exceptions.first)
+    let editor = model.exceptionEditor
+    await editor.removeException(agent: 7, exception: exception)
+    for _ in 0..<100 where editor.ownerCheck == nil { try await Task.sleep(for: .milliseconds(5)) }
+    let check = try #require(editor.ownerCheck)
+    #expect(model.detail?.exceptions == [exception])
+    await editor.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    await model.reload()
+    #expect(model.detail?.exceptions == [])
 }

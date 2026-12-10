@@ -128,6 +128,7 @@ struct ApprovalsPane: View {
                 }
                 .accessibilityElement(children: .contain)
             }
+            ModelInstallSection(progress: approvals.install, model: model)
             if let today = approvals.today {
                 Section {
                     metric("Decided by Apassy", today.byApassy)

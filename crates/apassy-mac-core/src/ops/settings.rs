@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use apassy::host::{Host, settings::SettingsDesk};
+use apassy::host::{
+    Host,
+    settings::{RestoreInbox, SettingsDesk},
+};
 use apassy::owner::model::ModelError;
 use serde::Deserialize;
 use serde_json::json;
@@ -12,12 +15,14 @@ use super::{Error, Passphrase, Reply, Result, parse};
 
 pub(super) struct State {
     desk: SettingsDesk,
+    restore: RestoreInbox,
 }
 
 impl State {
     pub(super) fn new(context: &super::Context<'_>) -> Self {
         Self {
             desk: SettingsDesk::new(Arc::clone(context.owner_prompt)),
+            restore: RestoreInbox::register(context.host),
         }
     }
 
@@ -40,6 +45,10 @@ pub(super) const OPS: &[&str] = &[
     "change_passphrase",
     "bouncer_stop",
     "bouncer_start",
+    "bouncer_install_info",
+    "bouncer_install",
+    "bouncer_cancel_install",
+    "settings_take_restore",
     "backup",
     "restore",
     "settings_notify",
@@ -132,9 +141,17 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                 .map_err(failure)?;
         }
         "bouncer_stop" | "bouncer_start" => {
-            let host = lock_host(host)?;
-            desk.bouncer(&host, op == "bouncer_start")
+            desk.bouncer(host, op == "bouncer_start").map_err(failure)?;
+        }
+        "bouncer_install_info" => {
+            return Ok(Reply::Json(desk.model_install_info(host).map_err(failure)?));
+        }
+        "bouncer_install" | "bouncer_cancel_install" => {
+            desk.model_install(host, op == "bouncer_cancel_install")
                 .map_err(failure)?;
+        }
+        "settings_take_restore" => {
+            return Ok(Reply::Json(json!({"path": state.restore.take()})));
         }
         "backup" => {
             let args = parse::<Backup>(input)?;

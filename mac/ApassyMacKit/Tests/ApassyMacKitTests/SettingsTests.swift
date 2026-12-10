@@ -234,3 +234,121 @@ private func awaitSettingsCheck(_ model: SettingsModel, method: OwnerCheck.Metho
     }
     return try #require(model.ownerCheck)
 }
+
+@MainActor
+@Test func fakeSettingsModelInstallShowsSizeProgressAndCancel() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.idle)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    let info = await model.modelInstallInfo()
+    #expect(info?.canInstall == true)
+    #expect(info?.downloadBytes == 800_000_000)
+    #expect(info?.availableBytes == 32_000_000_000)
+    await model.setModelInstall()
+    #expect(model.snapshot?.approvals.install?.state == .installing)
+    #expect(model.snapshot?.approvals.install?.step == 4)
+    await model.setModelInstall(cancel: true)
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    await model.hide()
+    model.stop()
+}
+
+@MainActor
+@Test func settingsRestoreRequestOnlyOpensTheSheet() async {
+    let fake = FakeTransport(state: .locked)
+    let core = MacCore(transport: fake)
+    var opened = 0
+    let model = SettingsRestoreModel(core: core) { opened += 1 }
+    await fake.queueRestorePreview(path: "relative-backup")
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take() == nil)
+    #expect(opened == 0)
+
+    let literal = "/fake/[Backup *one*](https://example.test)"
+    await fake.queueRestorePreview(path: literal)
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take()?.path == literal)
+    #expect(opened == 1)
+    await model.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(model.take() == nil)
+    #expect(opened == 1)
+    let session = SessionModel(core: core)
+    await session.load()
+    #expect(session.session?.state == .locked)
+    model.stop()
+}
+
+@MainActor
+@Test func settingsRestoreRequestStaysOpenAcrossSessionEventsUntilTheOwnerClosesIt() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let settings = SettingsModel(core: core)
+    await settings.show()
+    let requests = SettingsRestoreModel(core: core) {}
+    let path = "/fake/backups/Personal.apassy-backup"
+    await fake.queueRestorePreview(path: path)
+    await requests.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(requests.presentPending())
+    let shown = try #require(requests.presented)
+    #expect(shown.path == path)
+
+    // The vault locks while the owner types the backup passphrase.
+    await settings.receive(CoreEvent(topics: ["session"]))?.value
+    #expect(requests.receive(CoreEvent(topics: ["session"])) == nil)
+    #expect(requests.presented == shown)
+    #expect(!requests.presentPending(), "one sheet at a time")
+
+    requests.dismiss(shown)
+    #expect(requests.presented == nil)
+    #expect(!requests.presentPending())
+    requests.stop()
+    await settings.hide()
+    settings.stop()
+}
+
+@MainActor
+@Test func fakeSettingsModelInstallNeedsFreeSpace() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.idle, lowDisk: true)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    let info = await model.modelInstallInfo()
+    #expect(info?.canInstall == false)
+    #expect(info?.spaceProblem == "Apassy needs 4 GB of free space. This Mac has 1.2 GB.")
+    #expect(info?.neededBytes == 4_000_000_000)
+    await model.setModelInstall()
+    #expect(model.failure?.message == "Apassy needs 4 GB of free space. This Mac has 1.2 GB.")
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    await model.hide()
+    model.stop()
+}
+
+@MainActor
+@Test func fakeSettingsCancelOfTheModelInstallDoesNotWaitForAnotherAction() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.installing)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    #expect(model.snapshot?.approvals.install?.label == "Downloading the model weights")
+    await model.cancelModelInstall()
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    #expect(SettingsDomain.readOperations.contains("bouncer_cancel_install"))
+    let done = FakeTransport(state: .unlocked)
+    await done.configureModelInstallPreview(.done)
+    let installed = SettingsModel(core: MacCore(transport: done))
+    await installed.show()
+    #expect(await installed.modelInstallInfo()?.installed?.name == "Laya base model")
+    await model.hide()
+    model.stop()
+    await installed.hide()
+    installed.stop()
+}
+
+@Test func modelInstallSizesUseADotAndRoundFreeSpaceDown() {
+    #expect(ModelInstallSize.text(4_000_000_000) == "4 GB")
+    #expect(ModelInstallSize.text(1_050_000_001) == "1.1 GB")
+    #expect(ModelInstallSize.text(3_999_000_000, roundDown: true) == "3.9 GB")
+    #expect(ModelInstallSize.text(999_999_999, roundDown: true) == "0.9 GB")
+    #expect(ModelInstallSize.text(1_000_000_000, roundDown: true) == "1 GB")
+}
