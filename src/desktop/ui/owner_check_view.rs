@@ -124,7 +124,7 @@ pub(super) fn draw(app: &mut DesktopApp, ctx: &egui::Context) {
     let debugging = matches!(dialog.request, OwnerRequest::BrowserDebugging { .. });
     let copy_item_name = match &dialog.request {
         OwnerRequest::CopyField { item_id, .. } => app
-            .owner_ui
+            .host
             .session
             .details(*item_id)
             .ok()
@@ -154,8 +154,8 @@ pub(super) fn draw(app: &mut DesktopApp, ctx: &egui::Context) {
         .browser
         .as_ref()
         .and_then(crate::desktop::browser::BrowserTicket::remote_control_note);
-    let note = app.owner.touch_id_note();
-    let has_helper = app.owner.helper.is_some();
+    let note = app.touch_id_note();
+    let has_helper = app.host.helper.is_some();
     let mut touch_id = false;
     let mut passphrase = false;
     let mut cancel = false;
@@ -604,7 +604,7 @@ mod tests {
     /// An unlocked app with the sheet open for `request` and the passphrase typed.
     fn open(dir: &TempDir, request: OwnerRequest) -> (DesktopApp, Window) {
         let mut app = locked_app(dir, "accounts");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         app.ask_owner(request, None);
         app.owner.check.as_mut().expect("dialog").passphrase = PASS.to_owned();
         let mut window = Window::new();

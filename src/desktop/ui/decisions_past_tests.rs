@@ -2,18 +2,23 @@
 //! "Details" on demand. Synthetic values only.
 
 use super::*;
+use crate::desktop::owner_check::OwnerRequest;
+use crate::history::act::Loosen;
+use crate::history::past::{NextAct as Act, NextRow};
+use crate::history::tests::{Decision, KEY};
+use crate::vault::answers::AnswerScope;
+use crate::vault::exceptions::ExceptionKind;
+use crate::vault::{DecidedBy, DecisionWhy, LoggedDecision};
+
 use crate::broker::action_kind::ActionKind;
 use crate::broker::approvals::OwnerCheck;
 use crate::contracts::CredentialKind;
 use crate::desktop::ui::owner_tests::{PASS, unlocked_app_with_item};
-use crate::vault::usage::{NewItemUse, UseDecidedBy, UseOutcome};
+use crate::vault::usage::{UseDecidedBy, UseOutcome};
 use crate::vault::{
-    Declaration, Environment, Field, ItemDraft, RequestSource, Reversibility, RiskLevel, Scope,
-    SecretValue,
+    Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope, SecretValue,
 };
 use tempfile::TempDir;
-
-const KEY: &str = "/synthetic/apassy/.git";
 
 struct Fixture {
     _dir: TempDir,
@@ -26,7 +31,7 @@ fn fixture() -> Fixture {
     let dir = TempDir::new().expect("temp dir");
     let (app, item) = unlocked_app_with_item(&dir);
     let agent = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -56,65 +61,12 @@ fn fixture() -> Fixture {
     }
 }
 
-/// One decision and the uses of its credentials, as the broker writes them.
-struct Decision<'a> {
-    items: Vec<u64>,
-    asked: bool,
-    decided_by: DecidedBy,
-    decision: LoggedDecision,
-    why: DecisionWhy,
-    flags: &'a [&'a str],
-    note: &'a str,
-    /// The generalized command of a run that a remembered pattern allowed.
-    pattern: &'a str,
-    /// The variables of the run.
-    env_names: Vec<String>,
-}
-
-impl Decision<'_> {
-    /// A question about the credential that nobody answered, and that offered "Allow
-    /// changes in apassy".
-    fn unanswered(item: u64) -> Self {
-        Self {
-            items: vec![item],
-            asked: true,
-            decided_by: DecidedBy::NoAnswer,
-            decision: LoggedDecision::Deny,
-            why: DecisionWhy {
-                reason: "ForeignProject".to_owned(),
-                offered: "in_project:change".to_owned(),
-                ..DecisionWhy::default()
-            },
-            flags: &[],
-            note: "\"Guarded key\" is declared for the project \"platform\", not for \"apassy\".",
-            pattern: "",
-            env_names: vec!["SYNTH_SENTRY_KEY".to_owned()],
-        }
-    }
-}
-
 fn record(fx: &mut Fixture, decision: Decision<'_>) -> u64 {
-    let outcome = match (decision.decision, decision.decided_by) {
-        (LoggedDecision::Allow, _) => UseOutcome::Allowed,
-        (_, DecidedBy::Owner) => UseOutcome::Denied,
-        (_, DecidedBy::NoAnswer) if decision.why.code == "approval_invalidated" => {
-            UseOutcome::Refused
-        }
-        (_, DecidedBy::NoAnswer) => UseOutcome::TimedOut,
-        _ => UseOutcome::Refused,
-    };
-    let by = if outcome == UseOutcome::Refused {
-        UseDecidedBy::Rule
-    } else {
-        match decision.decided_by {
-            DecidedBy::Owner | DecidedBy::NoAnswer => UseDecidedBy::Owner,
-            DecidedBy::Answer => UseDecidedBy::Answer,
-            DecidedBy::Pattern => UseDecidedBy::Pattern,
-            DecidedBy::Rule => UseDecidedBy::Rule,
-            DecidedBy::Model => UseDecidedBy::Bouncer,
-        }
-    };
-    record_with_use(fx, decision, Some((outcome, by)))
+    fx.app
+        .host
+        .session
+        .with_vault(|vault| crate::history::tests::record(vault, fx.agent, decision))
+        .expect("open")
 }
 
 fn record_with_use(
@@ -122,60 +74,11 @@ fn record_with_use(
     decision: Decision<'_>,
     use_result: Option<(UseOutcome, UseDecidedBy)>,
 ) -> u64 {
-    let agent = fx.agent;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
-            let entry = DecisionEntry {
-                at: crate::broker::learning::now(),
-                agent_id: agent,
-                agent_name: "Claude Code".to_owned(),
-                project_dir: "/synthetic/apassy".to_owned(),
-                cwd_rel: ".".to_owned(),
-                items: decision.items.clone(),
-                user_request: "Check the Sentry releases.".to_owned(),
-                user_request_source: RequestSource::Host,
-                command: vec!["sentry-cli".to_owned(), "releases".to_owned()],
-                purpose: "Check the releases.".to_owned(),
-                env_names: decision.env_names.clone(),
-                declarations: Vec::new(),
-                rule_flags: decision.flags.iter().map(|f| (*f).to_owned()).collect(),
-                known_safe: false,
-                model_facts: Vec::new(),
-                pattern: decision.pattern.to_owned(),
-                grant_asks: false,
-                asked: decision.asked,
-                decision: decision.decision,
-                decided_by: decision.decided_by,
-                remembered: false,
-                policy: "apassy-bouncer-v9".to_owned(),
-                note: decision.note.to_owned(),
-                instruction: String::new(),
-            }
-            .with_why(&decision.why);
-            let id = vault.record_decision(&entry).expect("decision");
-            if let Some((outcome, decided_by)) = use_result {
-                for item in &decision.items {
-                    vault
-                        .record_item_use(&NewItemUse {
-                            item_id: *item,
-                            agent_id: Some(agent),
-                            agent_name: "Claude Code".to_owned(),
-                            project_key: KEY.to_owned(),
-                            project_label: "apassy".to_owned(),
-                            action: ActionKind::Change,
-                            command_summary: "run sentry-cli releases".to_owned(),
-                            hosts: vec!["sentry.io".to_owned()],
-                            outcome,
-                            decided_by,
-                            answered_on: String::new(),
-                            decision_log_id: Some(id),
-                        })
-                        .expect("use");
-                }
-            }
-            id
+            crate::history::tests::record_with_use(vault, fx.agent, decision, use_result)
         })
         .expect("open")
 }
@@ -294,7 +197,7 @@ fn a_timed_out_question_offers_allow_and_saves_after_the_owner_check() {
     );
     let stored = |fx: &Fixture| {
         fx.app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault.answer_for(fx.item, KEY, ActionKind::Change, AnswerScope::Project)
@@ -335,7 +238,7 @@ fn always_ask_and_never_act_at_once_and_remove_asks_for_the_check() {
             "Never give Guarded key to Claude Code"
         ]
     );
-    assert_eq!(standing.buttons[1].style, Style::DestructiveBordered);
+    assert_eq!(standing.buttons[1].role, ButtonRole::Destructive);
     press(&mut fx, &standing.buttons[0].act);
     assert!(fx.app.owner.check.is_none(), "stricter: no check");
     assert_eq!(
@@ -366,7 +269,7 @@ fn always_ask_and_never_act_at_once_and_remove_asks_for_the_check() {
     fx.app.close_owner_check(None);
     let still = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_view(fx.agent))
         .expect("open")
@@ -418,7 +321,7 @@ fn a_refused_or_denied_decision_has_no_button_that_loosens() {
     let mut fx = fixture();
     let (agent, item) = (fx.agent, fx.item);
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent, item, ExceptionKind::Never))
         .expect("open")
@@ -464,7 +367,7 @@ fn a_remembered_answer_is_removed_from_its_decision() {
     let mut fx = fixture();
     let item = fx.item;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.remember_answer(
@@ -507,7 +410,7 @@ fn a_remembered_answer_is_removed_from_its_decision() {
     );
     let answers = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.answers_for_item(item))
         .expect("open")
@@ -521,7 +424,7 @@ fn a_decision_with_two_credentials_has_no_action() {
     let item = fx.item;
     let second = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -612,15 +515,7 @@ fn acts(past: &Past) -> Vec<(&'static str, &Act)> {
 
 /// A button that gives authority back: it opens an owner check that loosens.
 fn loosens(act: &Act) -> bool {
-    matches!(
-        act,
-        Act::Ask(request) if matches!(
-            **request,
-            OwnerRequest::RememberAnswer { .. }
-                | OwnerRequest::AlwaysAskOff { .. }
-                | OwnerRequest::RemoveAgentException { .. }
-        )
-    )
+    matches!(act, Act::Loosen(_))
 }
 
 fn pattern_key(agent: u64, project: &str, item: u64, template: &str) -> crate::vault::PatternKey {
@@ -646,7 +541,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let now = crate::broker::learning::now();
     let ids = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let other_agent = vault.register_agent("Codex").expect("agent").0.id;
@@ -693,7 +588,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     );
     let left: Vec<u64> = fx
         .app
-        .owner_ui
+        .host
         .session
         .patterns()
         .expect("patterns")
@@ -708,7 +603,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let key = pattern_key(agent, KEY, item, "this");
     let again = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             for at in 0..3 {
@@ -722,7 +617,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     let detail = past(&fx, id);
     let forget = row(&detail, "Remembered command").buttons[0].act.clone();
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.block_pattern(&key, display, now + 20))
         .expect("open")
@@ -730,7 +625,7 @@ fn forget_removes_the_pattern_of_this_command_only() {
     press(&mut fx, &forget);
     let blocked = fx
         .app
-        .owner_ui
+        .host
         .session
         .patterns()
         .expect("patterns")
@@ -766,7 +661,7 @@ fn a_flagged_or_refused_decision_shows_no_button_that_loosens_but_an_unanswered_
         detail.next
     );
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent, item, ExceptionKind::AlwaysAsk))
         .expect("open")
@@ -814,7 +709,7 @@ fn always_ask_me_turns_off_only_from_a_decision_that_was_not_denied() {
     let mut fx = fixture();
     let item = fx.item;
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -871,7 +766,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
     );
     assert!(matches!(
         &allow.buttons[0].act,
-        Act::Ask(request) if matches!(**request, OwnerRequest::RememberAnswer { codes: true, .. })
+        Act::Loosen(Loosen::RememberAnswer { codes: true, .. })
     ));
     // Rows from before the words: the kind comes from the columns.
     let old_flagged = record(
@@ -930,7 +825,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
     // production credential says that it asks every time.
     let unset = record(&mut fx, nothing("production"));
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.save_declaration(
@@ -962,7 +857,7 @@ fn codes_old_rows_and_why_nothing_is_remembered_read_in_plain_words() {
         Act::OpenCredential(item)
     );
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.set_declaration_sources(
@@ -997,7 +892,7 @@ fn a_change_between_the_row_and_the_check_saves_nothing() {
     );
     assert!(fx.app.owner.check.is_some());
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -1011,7 +906,7 @@ fn a_change_between_the_row_and_the_check_saves_nothing() {
     );
     let answers = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.answers_for_item(item))
         .expect("open")
@@ -1026,16 +921,16 @@ fn allow_opens_the_owner_check_while_the_owner_window_is_open() {
     use crate::broker::approvals::OwnerFrequency;
     let mut fx = fixture();
     let item = fx.item;
-    let window = fx.app.owner_ui.session.owner_window.clone();
+    let window = fx.app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::OneMinute);
     window.observe(true);
-    fx.app.owner_ui.session.lock().expect("lock");
-    fx.app.owner_ui.session.unlock(PASS).expect("unlock");
+    fx.app.host.session.lock().expect("lock");
+    fx.app.host.session.unlock(PASS).expect("unlock");
     window.observe(true);
     let ctx = egui::Context::default();
     // The window covers an ordinary rule change of the credential: no dialog.
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.set_always_ask(item, true))
         .expect("open")
@@ -1050,7 +945,7 @@ fn allow_opens_the_owner_check_while_the_owner_window_is_open() {
     assert!(fx.app.owner.check.is_none(), "the window covers it");
     let always_ask = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.always_ask(item))
         .expect("open")
@@ -1117,7 +1012,7 @@ fn logs_and_history_keep_rejections_distinct_from_unanswered_questions() {
     );
     ids.push((final_refusal, "Refused by policy"));
     fx.app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             use crate::decision_log::DecisionOutcome;
@@ -1220,7 +1115,7 @@ fn logs_and_history_show_activity_only_refusals_without_duplicate_run_rows() {
     decision.decided_by = DecidedBy::Owner;
     decision.why.code = "approval_denied".to_owned();
     record(&mut fx, decision);
-    fx.app.owner_ui.session.with_vault(|vault| {
+    fx.app.host.session.with_vault(|vault| {
         for (operation, reason) in [
             ("run sentry-cli releases", "The owner denied this run."),
             ("run sentry-cli releases", "The token is not valid or the agent is revoked."),
@@ -1289,7 +1184,7 @@ fn logs_and_history_show_activity_only_refusals_without_duplicate_run_rows() {
     // turn that row into a policy decision or a second entry in History.
     let activity = fx
         .app
-        .owner_ui
+        .host
         .session
         .activity(10)
         .expect("activity")
@@ -1319,7 +1214,7 @@ fn an_expired_agent_token_reads_token_expired_not_refused_by_policy() {
     use crate::vault::{ActivityDecision, NewActivity};
 
     let fx = fixture();
-    fx.app.owner_ui.session.with_vault(|vault| {
+    fx.app.host.session.with_vault(|vault| {
         for (operation, reason) in [
             ("user request from a host hook", "The agent token expired on 2026-11-12 08:00:00 UTC. Rotate the token in Agents."),
             ("run deploy", "The token of the remote agent expired. Connect the agent again: give it the MCP address of Bouncer > Agents."),
@@ -1381,7 +1276,7 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
     let mut fx = fixture();
     let id = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault
@@ -1399,13 +1294,13 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
         })
         .unwrap();
     fx.app
-        .owner_ui
+        .host
         .session
         .deny_access_request(id)
         .expect("real legacy Deny entry point");
     let at = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             assert!(vault.bouncer_log(None, 200, None).unwrap().is_empty());
@@ -1413,8 +1308,8 @@ fn stored_legacy_access_denial_appears_once_without_activity_or_decision_rows() 
             vault.denied_access_requests(None, 200).unwrap()[0].at
         })
         .unwrap();
-    fx.app.owner_ui.session.lock().unwrap();
-    fx.app.owner_ui.session.unlock(PASS).unwrap();
+    fx.app.host.session.lock().unwrap();
+    fx.app.host.session.unlock(PASS).unwrap();
     let data = bouncer_load::load(&fx.app, &[], None, 1);
     let scope = ActivityScope::default();
     let events = history_events(
@@ -1480,7 +1375,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
         let iphone = crate::relay::membership::new_device_uuid().unwrap();
         let id = fx
             .app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -1534,7 +1429,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
             .unwrap();
         let project = fx
             .app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -1549,7 +1444,7 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
             .unwrap();
         if remote {
             fx.app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| {
                     let card = vault.scoped_access_request(id).unwrap().card;
@@ -1570,13 +1465,13 @@ fn scoped_local_and_signed_iphone_access_denials_load_once_with_their_receipt_ac
                 .unwrap();
         } else {
             fx.app
-                .owner_ui
+                .host
                 .session
                 .deny_access_request(id)
                 .expect("real local scoped Deny entry point");
         }
-        fx.app.owner_ui.session.lock().unwrap();
-        fx.app.owner_ui.session.unlock(PASS).unwrap();
+        fx.app.host.session.lock().unwrap();
+        fx.app.host.session.unlock(PASS).unwrap();
         let data = bouncer_load::load(&fx.app, &[], None, 1);
         let scope = ActivityScope::default();
         let denied = history_events(

@@ -13,9 +13,9 @@ impl DesktopApp {
         new: OwnerFrequency,
         proof: OwnerProof,
     ) {
-        let window = self.owner_ui.session.owner_window.clone();
+        let window = self.host.session.owner_window.clone();
         // The exact setting action may spend the global owner window.
-        let valid = self.owner_ui.session.epoch().is_some_and(|epoch| {
+        let valid = self.host.session.epoch().is_some_and(|epoch| {
             proof
                 .check(&OwnerAction::ChangeOwnerFrequency { old, new }, &epoch)
                 .is_ok()
@@ -33,7 +33,7 @@ impl DesktopApp {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let Some(helper) = self.owner.helper.clone() else {
+            let Some(helper) = self.host.helper.clone() else {
                 window.configure(OwnerFrequency::EveryTime);
                 self.set_err(
                     "This build cannot save a protected owner-check setting. Every time is active.",
@@ -53,7 +53,7 @@ impl DesktopApp {
         let task = if writing {
             &self.owner.frequency_write
         } else {
-            &self.owner.frequency_read
+            &self.host.frequency_read
         };
         let Some(task) = task else { return };
         let result = match task.poll() {
@@ -67,11 +67,11 @@ impl DesktopApp {
         if writing {
             self.owner.frequency_write = None;
         } else {
-            self.owner.frequency_read = None;
+            self.host.frequency_read = None;
         }
         match result {
             Ok(policy) => {
-                self.owner_ui.session.owner_window.configure(policy);
+                self.host.session.owner_window.configure(policy);
                 self.owner.frequency_note = None;
                 if writing {
                     self.set_ok(if cfg!(target_os = "linux") {
@@ -82,7 +82,7 @@ impl DesktopApp {
                 }
             }
             Err(_) => {
-                self.owner_ui
+                self.host
                     .session
                     .owner_window
                     .configure(OwnerFrequency::EveryTime);
@@ -109,20 +109,20 @@ mod tests {
     #[test]
     fn security_frequency_store_failure_shows_strict_state() {
         let mut app = DesktopApp::new();
-        let window = app.owner_ui.session.owner_window.clone();
+        let window = app.host.session.owner_window.clone();
         window.configure(OwnerFrequency::UntilLock);
         window.observe(true);
         window.seed([1; 32], CheckMethod::TouchId, window.generation());
-        app.owner.frequency_read = Some(Task::spawn(None, || {
+        app.host.frequency_read = Some(Task::spawn(None, || {
             Err("synthetic unreadable Keychain policy".into())
         }));
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while app.owner.frequency_read.is_some() && Instant::now() < deadline {
+        while app.host.frequency_read.is_some() && Instant::now() < deadline {
             app.poll_owner_frequency(&ctx);
             std::thread::yield_now();
         }
-        assert!(app.owner.frequency_read.is_none());
+        assert!(app.host.frequency_read.is_none());
         assert_eq!(window.policy(), OwnerFrequency::EveryTime);
         assert!(window.ticket([1; 32]).is_none());
         assert!(

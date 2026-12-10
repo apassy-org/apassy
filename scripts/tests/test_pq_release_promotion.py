@@ -1,4 +1,5 @@
 """Synthetic, non-network promotion metadata rejection checks; no real keys."""
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -57,6 +58,20 @@ class PromotionMetadata(unittest.TestCase):
         roots[0]["channel"] = "private-staging"
         with self.assertRaisesRegex(ValueError, "private-staging"):
             promotion.trust.validate_roots(json.dumps(roots).encode())
+
+    def test_promotion_requires_the_independently_approved_service_pins(self):
+        def encoded(byte):
+            return base64.urlsafe_b64encode(bytes([byte]) * 32).decode().rstrip("=")
+
+        services = [{"origin": origin, "leaf_sha256": encoded(1)}
+                    for origin in sorted(promotion.service_trust.REQUIRED_ORIGINS)]
+        approved = promotion.service_trust.canonical_identities(json.dumps(services).encode())
+        record = promotion.service_trust.evidence(approved)
+        promotion.check_service_trust(record, approved)
+        services[0]["leaf_sha256"] = encoded(2)
+        changed = promotion.service_trust.canonical_identities(json.dumps(services).encode())
+        with self.assertRaisesRegex(ValueError, "approved service pins"):
+            promotion.check_service_trust(record, changed)
 
     def test_duplicate_root_keys_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):

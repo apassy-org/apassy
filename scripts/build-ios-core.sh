@@ -15,6 +15,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 
+# Only an explicitly provisioned release opts into the official installer gate.
+# Both iPhone and watch cargo builds inherit the same canonical public JSON.
+if [ "${APASSY_PROVISIONED_RELEASE:-0}" = 1 ]; then
+    APASSY_FIRST_PARTY_SERVICE_IDENTITIES=$(python3 -I scripts/service-trust.py)
+    export APASSY_FIRST_PARTY_SERVICE_IDENTITIES
+fi
+
 profile=${APASSY_CORE_PROFILE:-release}
 dir=$([ "$profile" = dev ] && echo debug || echo "$profile")
 export IPHONEOS_DEPLOYMENT_TARGET=26.0
@@ -51,6 +58,9 @@ for slice in "${slices[@]}"; do
     rustup target list --installed | grep -qx "$target" || rustup target add "$target"
     cargo build -p apassy-core --profile "$profile" --target "$target" ${features[@]+"${features[@]}"}
     lib="$target_dir/$target/$dir/libapassy_core.a"
+    if [ "${APASSY_PROVISIONED_RELEASE:-0}" = 1 ]; then
+        python3 -I scripts/service-trust.py --binary "$lib" >/dev/null
+    fi
     mkdir -p "$out/$target"
     # Keep the linker input intact. Apple strip (even -S) removes LLVM's .llvm.*
     # suffixes from private externs. Distinct optimized Rust functions then share

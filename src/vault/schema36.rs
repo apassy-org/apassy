@@ -24,7 +24,7 @@
 
 use rusqlite::Transaction;
 
-use super::types::{SCHEMA_VERSION, VaultErrorKind, VaultResult, err};
+use super::types::{VaultErrorKind, VaultResult, err};
 use super::verify_expected_columns_in;
 
 /// The schema version of the programs that the owner allowed.
@@ -32,7 +32,6 @@ pub(super) const PROGRAM_APPROVAL_SCHEMA_VERSION: i64 = 36;
 /// The newest schema before this one in the migration chain.
 pub(super) const PREVIOUS_SCHEMA_VERSION: i64 = super::schema35::MULTI_FOLDER_SCHEMA_VERSION;
 
-const _: () = assert!(SCHEMA_VERSION >= PROGRAM_APPROVAL_SCHEMA_VERSION);
 const _: () = assert!(PREVIOUS_SCHEMA_VERSION < PROGRAM_APPROVAL_SCHEMA_VERSION);
 
 /// The table and its triggers.
@@ -81,7 +80,7 @@ pub(super) fn add_schema_v36(tx: &Transaction<'_>) -> VaultResult<()> {
 }
 
 /// The way back to the previous schema, for test fixtures and for the rollback notes:
-/// the table and its triggers go.
+/// the schema 37 fields, table and triggers go.
 #[cfg(test)]
 pub(super) fn downgrade_sql() -> String {
     let mut sql = super::schema37::downgrade_sql();
@@ -101,7 +100,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
-    use crate::vault::{OPEN_EXISTING, Vault, apply_key, close_conn};
+    use crate::vault::{OPEN_EXISTING, SCHEMA_VERSION, Vault, apply_key, close_conn};
 
     const PASS: &str = "synthetic-schema36-pass";
 
@@ -127,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn a_previous_vault_moves_to_36_with_an_empty_table() {
+    fn a_previous_vault_gains_an_empty_program_approval_table() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("previous.db");
         let mut vault = Vault::create(&path, PASS).unwrap();

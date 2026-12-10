@@ -269,7 +269,10 @@ fn gate_touch_id_success_cancel_and_not_available() {
     let (mut session, _path) = vault(&dir);
     session.unlock(PASS).expect("unlock");
     let fake = FakeNative::new("gate");
-    let gate = OwnerGate::new(session.shared_vault(), Some(fake.helper()));
+    let gate = OwnerGate::new(
+        session.shared_vault(),
+        Some(std::sync::Arc::new(fake.helper())),
+    );
     let action = OwnerAction::RotateToken { agent_id: 7 };
 
     fake.respond("authenticate", r#"{"ok":true}"#);
@@ -332,7 +335,10 @@ sleep 1
 printf '%s\n' '{"ok":true}'
 "#;
     std::fs::write(slow.helper().helper_path(), script).expect("slow helper");
-    let gate = OwnerGate::new(session.shared_vault(), Some(slow.helper()));
+    let gate = OwnerGate::new(
+        session.shared_vault(),
+        Some(std::sync::Arc::new(slow.helper())),
+    );
     let vault = session.shared_vault();
     let locker = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(300));
@@ -366,7 +372,10 @@ fn changing_the_hosting_or_training_needs_a_fresh_check() {
     let (mut session, _path) = vault(&dir);
     session.unlock(PASS).expect("unlock");
     let fake = FakeNative::new("brain-host");
-    let gate = OwnerGate::new(session.shared_vault(), Some(fake.helper()));
+    let gate = OwnerGate::new(
+        session.shared_vault(),
+        Some(std::sync::Arc::new(fake.helper())),
+    );
     fake.respond("authenticate", r#"{"ok":true}"#);
     let own = BouncerHostChange {
         kind: BouncerHostKind::OwnServer,
@@ -455,8 +464,11 @@ fn the_gate_without_a_vault_confirms_only_the_copy_of_a_departed_device() {
     let fake = FakeNative::new("start");
     let start: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(Some([5u8; 32])));
     let held = Arc::clone(&start);
-    let gate = OwnerGate::new(session.shared_vault(), Some(fake.helper()))
-        .with_start_session(Arc::new(move || *held.lock().unwrap()));
+    let gate = OwnerGate::new(
+        session.shared_vault(),
+        Some(std::sync::Arc::new(fake.helper())),
+    )
+    .with_start_session(Arc::new(move || *held.lock().unwrap()));
     let take = OwnerAction::TakeDepartedCopy {
         team_id: "t".repeat(32),
         version: 7,

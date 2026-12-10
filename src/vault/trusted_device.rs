@@ -1882,7 +1882,7 @@ mod owner_approval_tests {
         );
         let conn = vault.conn_ref().unwrap();
         assert!(
-            conn.execute_batch(&super::super::schema37::downgrade_sql())
+            conn.execute_batch(&super::super::schema38::downgrade_sql())
                 .is_err()
         );
         assert_eq!(
@@ -1898,7 +1898,7 @@ mod owner_approval_tests {
         vault.write_sync_copy(&legacy, "synthetic-device").unwrap();
         let conn = Connection::open(&legacy).unwrap();
         super::super::apply_key(&conn, PASS).unwrap();
-        conn.execute_batch(&super::super::schema37::downgrade_sql())
+        conn.execute_batch(&super::super::schema38::downgrade_sql())
             .unwrap();
         let digest = super::super::sync::content_digest(&conn, "main").unwrap();
         conn.execute(
@@ -1945,7 +1945,7 @@ mod owner_approval_tests {
         original.unlock(PASS).unwrap();
         let conn = Connection::open(&backup).unwrap();
         super::super::apply_key(&conn, PASS).unwrap();
-        conn.execute_batch(&super::super::schema37::downgrade_sql())
+        conn.execute_batch(&super::super::schema38::downgrade_sql())
             .unwrap();
         super::super::close_conn(conn).unwrap();
         original

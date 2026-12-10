@@ -442,39 +442,8 @@ fn per(interval: &str) -> &'static str {
     }
 }
 
-/// An amount in cents: the sign and the whole amount, or the amount with two digits of
-/// cents; another currency than euro, dollar, or pound shows its code ("CHF 3").
-pub(crate) fn money(currency: &str, cents: u64) -> String {
-    let sign = match currency.to_ascii_lowercase().as_str() {
-        "eur" => "€".to_owned(),
-        "usd" => "$".to_owned(),
-        "gbp" => "£".to_owned(),
-        other => format!("{} ", other.to_ascii_uppercase()),
-    };
-    if cents.is_multiple_of(100) {
-        format!("{sign}{}", cents / 100)
-    } else {
-        format!("{sign}{}.{:02}", cents / 100, cents % 100)
-    }
-}
-
-/// The UTC day of `at`: "10 Dec 2026".
-pub(crate) fn day(at: u64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    // H. Hinnant's days-to-civil, as `devices::day_month`.
-    let days = (at / 86_400) as i64 + 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{day} {} {year}", MONTHS[(month - 1) as usize])
-}
+pub(crate) use crate::host::date::day;
+pub(crate) use crate::host::money::money;
 
 // ---- The view. ----
 

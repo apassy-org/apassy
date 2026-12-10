@@ -414,14 +414,14 @@ struct EveryVaultQuestionsTests {
         let personal: RemoteQuestion
         let work: RemoteQuestion
 
-        init(now: Date = Date()) async throws {
+        init(now: Date = Date(), ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()) async throws {
             let suite = "questions-every-vault-\(UUID().uuidString)"
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             let signers = TeamAnswerSigners(store: keys)
             model = QuestionsModel(
                 service: service, signers: signers, push: push, deviceName: "Test iPhone", defaults: defaults,
-                retryInterval: .milliseconds(10))
+                retryInterval: .milliseconds(10), ownerKeys: ownerKeys)
             var personal = PreviewVaultService.sampleQuestion(qid: "cGVyc29uYWwtcXVlc3Rpb24tMQ", now: now.addingTimeInterval(-60))
             personal.askerName = "Mac mini"
             self.personal = personal
@@ -456,21 +456,82 @@ struct EveryVaultQuestionsTests {
         #expect(single.allSatisfy { $0.vault == nil })
     }
 
-    @Test("an answer names the vault of its question, and the key of that vault's team signs")
-    func answerCarriesVaultID() async throws {
-        let fixture = try await Fixture()
+    @available(macOS 26.0, *)
+    private func ownerKeys() throws -> SoftwareQuestionApprovalKeys {
+        try SoftwareQuestionApprovalKeys(scopes: [
+            .init(vault: Self.personalID, team: "t_7k2m5q4x3c",
+                device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relayDeviceID: 3),
+            .init(vault: Self.work.id, team: Self.work.team,
+                device: "7a2d1f3b-4c5e-4f60-9a1b-2c3d4e5f6a7b", relayDeviceID: 4),
+        ])
+    }
+
+    @Test("an answer names its vault and uses that vault's enrolled approval key", arguments: [false, true])
+    func answerCarriesVaultID(approvesWork: Bool) async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let ownerKeys = try ownerKeys()
+        let fixture = try await Fixture(ownerKeys: ownerKeys)
+        for enrollment in ownerKeys.enrollments.values {
+            await fixture.service.setQuestionsOwnerApproval(enrollment, vaultID: enrollment.vault)
+        }
         let model = fixture.model
-        let work = try #require(model.questions.first { $0.qid == fixture.work.qid })
-        let bar = AnswerBar.make(for: work.card!)
-        await model.send(bar.primary!, for: work)
-        await model.send(bar.deny, for: try #require(model.questions.first { $0.qid == fixture.personal.qid }))
+        await model.refresh()
+        let approvedVault = approvesWork ? Self.work.id : Self.personalID
+        let deniedVault = approvesWork ? Self.personalID : Self.work.id
+        let approved = try #require(model.questions.first { $0.vaultID == approvedVault })
+        let denied = try #require(model.questions.first { $0.vaultID == deniedVault })
+        let card = try #require(approved.card)
+        let bar = AnswerBar.make(for: card)
+        await model.send(try #require(bar.primary), for: approved)
+        await model.send(bar.deny, for: denied)
 
         let sent = await fixture.service.sentAnswers()
-        #expect(sent.map(\.qid) == [fixture.work.qid, fixture.personal.qid])
-        #expect(sent.map(\.vaultID) == [Self.work.id, Self.personalID])
-        #expect(sent[0].signature == Data("signed by com.wydrox.apassy.questions.\(Self.work.team)".utf8))
-        #expect(sent[1].signature == nil)
-        #expect(model.deliveries[fixture.work.qid] == .sent(.approveAsDevelopment))
+        #expect(sent.map(\.qid) == [approved.qid, denied.qid])
+        #expect(sent.map(\.vaultID) == [approvedVault, deniedVault])
+        let approvedPost = try #require(sent.first)
+        let deniedPost = try #require(sent.last)
+        #expect(deniedPost.signature == nil)
+        #expect(model.delivery(for: approved) == .sent(.approveAsDevelopment))
+        let enrollment = try #require(ownerKeys.enrollments[approvedVault])
+        #expect(ownerKeys.attemptedKeyIDs == [enrollment.key_id])
+        let message = Data([
+            "apassy-question-answer-v1", enrollment.device, enrollment.team, approved.qid,
+            approvedPost.answer.signedChoice, card.digest, String(approvedPost.time),
+        ].joined(separator: "\n").utf8)
+        let expiry = UInt64(approvedPost.time) + 61
+        let proof = try #require(approvedPost.signature)
+        try OwnerApprovalV2.verify(proof, publicKey: ownerKeys.publicKey(keyID: enrollment.key_id),
+            expected: enrollment.context(purpose: "question", message: message, expires: expiry),
+            now: UInt64(approvedPost.time))
+        let other = try #require(ownerKeys.enrollments[deniedVault])
+        #expect(throws: OwnerApprovalV2.Failure.invalidProof) {
+            try OwnerApprovalV2.verify(proof, publicKey: ownerKeys.publicKey(keyID: enrollment.key_id),
+                expected: other.context(purpose: "question", message: message, expires: expiry),
+                now: UInt64(approvedPost.time))
+        }
+        #expect(throws: OwnerApprovalV2.Failure.invalidProof) {
+            try OwnerApprovalV2.verify(proof, publicKey: ownerKeys.publicKey(keyID: other.key_id),
+                expected: enrollment.context(purpose: "question", message: message, expires: expiry),
+                now: UInt64(approvedPost.time))
+        }
+    }
+
+    @Test("a vault cannot borrow another vault's approval enrollment; Deny remains scoped")
+    func anotherVaultEnrollmentCannotApprove() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let ownerKeys = try ownerKeys()
+        let fixture = try await Fixture(ownerKeys: ownerKeys)
+        let personalEnrollment = try #require(ownerKeys.enrollments[Self.personalID])
+        await fixture.service.setQuestionsOwnerApproval(personalEnrollment, vaultID: Self.work.id)
+        await fixture.model.refresh()
+        let work = try #require(fixture.model.questions.first { $0.vaultID == Self.work.id })
+        let bar = AnswerBar.make(for: try #require(work.card))
+        await fixture.model.send(try #require(bar.primary), for: work)
+        #expect(ownerKeys.attemptedKeyIDs.isEmpty)
+        #expect(await fixture.service.sentAnswers().isEmpty)
+        await fixture.model.send(bar.deny, for: work)
+        let denied = try #require(await fixture.service.sentAnswers().first)
+        #expect(denied.vaultID == Self.work.id && denied.answer.kind == .deny && denied.signature == nil)
     }
 
     @Test("a generic notification refreshes all open vaults without selecting a question")

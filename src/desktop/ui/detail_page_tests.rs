@@ -114,12 +114,12 @@ fn positions(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
 
 fn unlocked_app(dir: &TempDir) -> DesktopApp {
     let mut app = locked_app(dir, "detail-page.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
 fn add(app: &mut DesktopApp, draft: &ItemDraft, secrets: &SecretForm) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .add(draft, secrets)
         .expect("add synthetic credential")
@@ -201,7 +201,7 @@ fn hosts_and_risk_names_the_known_hosts_of_the_bouncer() {
         },
         &token,
     );
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.set_env_binding_with(

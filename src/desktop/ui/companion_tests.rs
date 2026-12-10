@@ -45,7 +45,7 @@ fn free_port() -> u16 {
 }
 
 fn set_port(app: &DesktopApp, port: u16) {
-    let shared = app.owner_ui.session.shared_vault();
+    let shared = app.host.session.shared_vault();
     let mut guard = shared.lock().expect("vault");
     guard
         .as_mut()
@@ -59,23 +59,23 @@ fn set_port(app: &DesktopApp, port: u16) {
 fn app_with_broker(dir: &TempDir) -> (DesktopApp, u16) {
     let (mut app, _) = unlocked_app_with_item(dir);
     app.start_broker(&socket_dir(dir));
-    assert!(matches!(app.broker, BrokerState::Running(_)));
+    assert!(matches!(app.host.broker, BrokerState::Running(_)));
     let port = free_port();
     set_port(&app, port);
-    app.companion.test_options.link_hosts = Some(vec![MAC_LINK_HOST.to_owned()]);
-    app.companion.test_options.allow_local_peers = true;
+    app.host.companion_test_options.link_hosts = Some(vec![MAC_LINK_HOST.to_owned()]);
+    app.host.companion_test_options.allow_local_peers = true;
     (app, port)
 }
 
 fn running_port(app: &DesktopApp) -> Option<u16> {
-    match &app.companion.listener {
+    match &app.host.companion {
         Listener::Running { handle, .. } => Some(handle.port()),
         _ => None,
     }
 }
 
 fn pin(app: &DesktopApp) -> String {
-    match &app.companion.listener {
+    match &app.host.companion {
         Listener::Running { handle, .. } => handle.certificate_pin().to_owned(),
         _ => panic!("the listener runs"),
     }
@@ -318,7 +318,7 @@ fn the_listener_follows_the_setting_the_lock_and_the_quit() {
 
     // Off by default: nothing listens, also after a frame.
     assert!(
-        !app.owner_ui
+        !app.host
             .session
             .companion_status()
             .expect("status")
@@ -326,7 +326,7 @@ fn the_listener_follows_the_setting_the_lock_and_the_quit() {
             .enabled
     );
     app.poll_companion(&ctx);
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port));
 
     // The owner turns it on: it listens on the port of the vault.
@@ -337,12 +337,12 @@ fn the_listener_follows_the_setting_the_lock_and_the_quit() {
 
     // A lock stops it at once, without a frame in between.
     app.lock_vault(Some(&ctx));
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port), "the port is closed after the lock");
 
     // An unlock starts it again, in the next frame, with the same certificate.
-    app.owner_ui.session.unlock(PASS).expect("unlock");
-    assert!(matches!(app.companion.listener, Listener::Off));
+    app.host.session.unlock(PASS).expect("unlock");
+    assert!(matches!(app.host.companion, Listener::Off));
     app.poll_companion(&ctx);
     assert_eq!(running_port(&app), Some(port));
     assert_eq!(
@@ -352,19 +352,19 @@ fn the_listener_follows_the_setting_the_lock_and_the_quit() {
     );
 
     // A passphrase change ends the vault session. The listener restarts for the new one.
-    let epoch = match &app.companion.listener {
+    let epoch = match &app.host.companion {
         Listener::Running { epoch, .. } => *epoch,
         _ => panic!("running"),
     };
-    app.owner_ui
+    app.host
         .session
         .change_passphrase(PASS, "ui-owner-pass-new-1", "ui-owner-pass-new-1")
         .expect("change");
     app.end_waiting_runs();
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port));
     app.poll_companion(&ctx);
-    let restarted = match &app.companion.listener {
+    let restarted = match &app.host.companion {
         Listener::Running { epoch, .. } => *epoch,
         _ => panic!("the listener runs for the new session"),
     };
@@ -372,19 +372,16 @@ fn the_listener_follows_the_setting_the_lock_and_the_quit() {
 
     // The owner turns it off.
     app.set_companion_on(false);
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port));
     app.poll_companion(&ctx);
-    assert!(
-        matches!(app.companion.listener, Listener::Off),
-        "it stays off"
-    );
+    assert!(matches!(app.host.companion, Listener::Off), "it stays off");
 
     // A quit stops it too.
     app.set_companion_on(true);
     assert_eq!(running_port(&app), Some(port));
     app.shut_down();
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port));
 }
 
@@ -398,16 +395,16 @@ fn a_session_change_stops_the_listener_without_a_lock() {
     app.set_companion_on(true);
     assert_eq!(running_port(&app), Some(port));
     let other = dir.path().join("other.db");
-    app.owner_ui
+    app.host
         .session
         .create_file(&other, PASS)
         .expect("create another vault");
     app.end_waiting_runs();
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(port_is_free(port));
     // The new vault file starts locked, so nothing is wanted.
     app.poll_companion(&ctx);
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
 }
 
 #[test]
@@ -417,7 +414,7 @@ fn a_failed_start_says_why_and_a_retry_works() {
     let ctx = egui::Context::default();
     let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).expect("occupy the port");
     app.set_companion_on(true);
-    let Listener::Failed { message, .. } = &app.companion.listener else {
+    let Listener::Failed { message, .. } = &app.host.companion else {
         panic!("the start fails when the port is taken");
     };
     assert!(
@@ -432,7 +429,7 @@ fn a_failed_start_says_why_and_a_retry_works() {
 
     // A failed listener is not started again in each frame.
     app.poll_companion(&ctx);
-    assert!(matches!(app.companion.listener, Listener::Failed { .. }));
+    assert!(matches!(app.host.companion, Listener::Failed { .. }));
 
     drop(occupied);
     app.retry_companion();
@@ -444,7 +441,7 @@ fn without_the_broker_the_listener_does_not_start() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     app.set_companion_on(true);
-    let Listener::Failed { message, .. } = &app.companion.listener else {
+    let Listener::Failed { message, .. } = &app.host.companion else {
         panic!("no approval queue, no listener");
     };
     assert!(message.contains("agent broker is not running"), "{message}");
@@ -461,7 +458,7 @@ fn showing_devices_never_turns_the_listener_off() {
     let (mut app, _) = app_with_broker(&dir);
     let ctx = egui::Context::default();
     let enabled = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .companion_status()
             .is_ok_and(|(setting, _)| setting.enabled)
@@ -664,7 +661,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
         "a wrong code starts no owner check"
     );
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -683,7 +680,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
     );
     assert!(text.contains("can never see a secret value"), "{text}");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -693,7 +690,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
     // A wrong passphrase pairs nothing. The right one stores the device.
     confirm_with(&mut app, &ctx, WRONG);
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -701,7 +698,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
     );
     confirm_with(&mut app, &ctx, PASS);
     assert!(app.owner.check.is_none());
-    let devices = app.owner_ui.session.companion_devices().expect("devices");
+    let devices = app.host.session.companion_devices().expect("devices");
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].device_id, DEVICE);
     assert_eq!(devices[0].name, DEVICE_NAME);
@@ -777,7 +774,7 @@ fn a_pairing_goes_from_the_phone_through_the_code_and_the_owner_check() {
     app.remove_companion_device(DEVICE, DEVICE_NAME);
     assert!(app.owner.check.is_none());
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -823,7 +820,7 @@ fn three_wrong_codes_close_the_window() {
     app.submit_pairing_code(&ctx);
     assert!(app.owner.check.is_none());
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -843,11 +840,7 @@ fn reset_pairing_removes_every_device_and_makes_a_new_certificate() {
     app.submit_pairing_code(&ctx);
     confirm_with(&mut app, &ctx, PASS);
     assert_eq!(
-        app.owner_ui
-            .session
-            .companion_devices()
-            .expect("devices")
-            .len(),
+        app.host.session.companion_devices().expect("devices").len(),
         1
     );
     let old_pin = pin(&app);
@@ -858,11 +851,7 @@ fn reset_pairing_removes_every_device_and_makes_a_new_certificate() {
     let (text, _) = settings_frame(&ctx, &mut app);
     assert!(text.contains("Reset Pairing?"), "{text}");
     assert_eq!(
-        app.owner_ui
-            .session
-            .companion_devices()
-            .expect("devices")
-            .len(),
+        app.host.session.companion_devices().expect("devices").len(),
         1
     );
 
@@ -887,7 +876,7 @@ fn reset_pairing_removes_every_device_and_makes_a_new_certificate() {
     output.drop_without_applying_deltas();
     assert!(app.ui.sheet.is_none());
     assert_eq!(pin(&app), old_pin);
-    assert_eq!(app.owner_ui.session.companion_devices().unwrap().len(), 1);
+    assert_eq!(app.host.session.companion_devices().unwrap().len(), 1);
     // A listener retry also keeps its enrolled identity and device authorization.
     app.retry_companion();
     assert_eq!(pin(&app), old_pin);
@@ -899,7 +888,7 @@ fn reset_pairing_removes_every_device_and_makes_a_new_certificate() {
     app.reset_companion();
     assert!(app.owner.check.is_none(), "a reset needs no owner check");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .companion_devices()
             .expect("devices")
@@ -928,7 +917,7 @@ fn a_lock_ends_a_pairing_in_progress() {
     assert!(app.owner.check.is_some(), "the owner check waits");
     app.lock_vault(Some(&ctx));
     assert!(app.owner.check.is_none(), "the lock closes the owner check");
-    assert!(matches!(app.companion.listener, Listener::Off));
+    assert!(matches!(app.host.companion, Listener::Off));
     assert!(app.companion.code.is_empty());
     assert!(app.companion.invite.is_none());
 }

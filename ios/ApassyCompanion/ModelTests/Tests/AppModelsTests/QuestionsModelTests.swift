@@ -410,11 +410,12 @@ struct QuestionsModelTests {
         let other = Fixture()
         var routine = PreviewVaultService.sampleQuestion()
         routine.card = development
-        await other.service.setQuestions(enabled: true, questions: [routine])
+        await other.service.setQuestions(enabled: true, questions: [routine], answerKey: other.signer.key)
         await other.service.setQuestionsOwnerApproval(other.signer.enrollment)
         await other.model.refresh()
         await other.model.send(AnswerBar.make(for: development).primary!, for: other.model.questions[0])
         #expect(other.signer.everyTime == [true])
+        #expect(await other.service.sentAnswers().map(\.answer.kind) == [.approve])
     }
 
     @Test("Deny and the stricter answers go without Face ID")
@@ -781,13 +782,15 @@ struct QuestionsModelTests {
     func ownAttemptDuringRetry() async throws {
         let service = AttemptedAnswerService()
         let question = PreviewVaultService.sampleQuestion()
-        await service.install(question)
         let signer = ScriptedSigner()
+        await service.install(question, answerKey: signer.key, ownerApproval: signer.enrollment)
         let model = QuestionsModel(service: service, signers: SharedAnswerSigners(signer: signer), push: nil,
             deviceName: "Synthetic iPhone", retryInterval: .milliseconds(1), ownerKeys: signer)
         await model.refresh()
         let sending = Task { await model.send(AnswerBar.make(for: question.card!).secondaryApproval!, for: question) }
-        await service.waitForPost()
+        defer { sending.cancel() }
+        let reachedPost = await service.waitForPost()
+        try #require(reachedPost, "The answer never reached POST: \(String(describing: model.delivery(for: question)))")
         await model.refresh()
         let attempted = try #require(model.questions.first)
         #expect(attempted.answered == .approveAsProduction)
@@ -1215,14 +1218,14 @@ private actor AttemptedAnswerService: VaultService {
     private let inner = PreviewVaultService()
     private var question: RemoteQuestion?
     private var post: CheckedContinuation<Void, Never>?
-    private var started: CheckedContinuation<Void, Never>?
     private(set) var payloads: [Payload] = []
     private(set) var preparations = 0
 
-    func install(_ question: RemoteQuestion) async {
+    func install(_ question: RemoteQuestion, answerKey: Data, ownerApproval: AccessOwnerApproval) async {
         self.question = question
-        await inner.setQuestions(enabled: true, questions: [question])
-        await inner.setQuestionsOwnerApproval(ScriptedSigner().enrollment)
+        // A confirmed fixture device has both its relay identity and an independent approval key.
+        await inner.setQuestions(enabled: true, questions: [question], answerKey: answerKey)
+        await inner.setQuestionsOwnerApproval(ownerApproval)
     }
     func questionsList() async throws -> QuestionsList { try await inner.questionsList() }
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration {
@@ -1241,16 +1244,20 @@ private actor AttemptedAnswerService: VaultService {
             await inner.setQuestions(enabled: true, questions: [pending], answerKey: key)
             await withCheckedContinuation { continuation in
                 post = continuation
-                started?.resume()
-                started = nil
             }
             throw VaultError(.relayUnreachable, "Synthetic lost response")
         }
         return SentAnswer(id: 2, at: time, kind: answer.kind)
     }
-    func waitForPost() async {
-        if post != nil { return }
-        await withCheckedContinuation { started = $0 }
+    func waitForPost() async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(1))
+        while post == nil {
+            guard clock.now < deadline else { return false }
+            do { try await Task.sleep(for: .milliseconds(1)) }
+            catch { return false }
+        }
+        return true
     }
     func failFirstPost() { post?.resume(); post = nil }
     func info() async throws -> CoreInfo { try await inner.info() }

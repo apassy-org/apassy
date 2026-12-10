@@ -14,6 +14,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::json;
 
+use super::connect_ingress::{self, Context, Policy};
+use crate::secret::SecretString;
+
 pub const PATH: &str = "/v1/tls-carrier";
 pub const STEP_PATH: &str = "/v1/tls-carrier/step";
 pub const MAX_CHUNK: usize = 65_536;
@@ -75,6 +78,8 @@ struct State {
 }
 struct Session {
     born: Instant,
+    owner: Option<String>,
+    _attribution: Option<connect_ingress::Entry>,
     // Shutdown does not wait for a step holding the state lock.
     closer: TcpStream,
     state: Mutex<State>,
@@ -91,6 +96,7 @@ impl Drop for Session {
 /// application policy. The carrier itself does not terminate or authenticate TLS.
 pub struct StagedCarrier {
     endpoint: SocketAddr,
+    edge: Option<(SecretString, Arc<Policy>)>,
     opening: Mutex<()>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
@@ -101,6 +107,7 @@ impl StagedCarrier {
         }
         Ok(Self {
             endpoint,
+            edge: None,
             opening: Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
         })
@@ -116,6 +123,28 @@ impl StagedCarrier {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Reply {
+        let context = match &self.edge {
+            Some((secret, policy)) => match Context::from_edge(headers, secret, policy.clone()) {
+                Some(context) => Some(context),
+                None => return Reply::error(403, "carrier_refused"),
+            },
+            None => None,
+        };
+        let public_headers: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| {
+                !(context.is_some()
+                    && [
+                        "x-apassy-edge",
+                        connect_ingress::CLIENT,
+                        connect_ingress::PROOF,
+                    ]
+                    .iter()
+                    .any(|trusted| name.eq_ignore_ascii_case(trusted)))
+            })
+            .cloned()
+            .collect();
+        let headers = &public_headers;
         if path != PATH && path != STEP_PATH {
             return Reply::error(404, "carrier_missing");
         }
@@ -134,11 +163,11 @@ impl StagedCarrier {
         self.reap();
         match (method, path) {
             ("POST", PATH) => match serde_json::from_slice::<Open>(body) {
-                Ok(open) if open.version == 1 => self.open(),
+                Ok(open) if open.version == 1 => self.open(context),
                 _ => Reply::error(400, "carrier_invalid"),
             },
             ("POST", STEP_PATH) => match serde_json::from_slice::<Step>(body) {
-                Ok(step) => self.step(step),
+                Ok(step) => self.step(step, context.as_ref()),
                 _ => Reply::error(400, "carrier_invalid"),
             },
             ("DELETE", PATH) => {
@@ -146,7 +175,13 @@ impl StagedCarrier {
                     Ok(close) if close.version == 1 && valid_handle(&close.session) => close,
                     _ => return Reply::error(400, "carrier_invalid"),
                 };
-                if let Some(session) = self.sessions.lock().unwrap().remove(&close.session) {
+                let mut sessions = self.sessions.lock().unwrap();
+                if let Some(session) = sessions.get(&close.session)
+                    && session.owner.as_deref() != context.as_ref().map(|c| c.fine.as_str())
+                {
+                    return Reply::error(404, "carrier_missing");
+                }
+                if let Some(session) = sessions.remove(&close.session) {
                     let _ = session.closer.shutdown(Shutdown::Both);
                 }
                 Reply {
@@ -175,12 +210,24 @@ impl StagedCarrier {
         });
     }
 
-    fn open(&self) -> Reply {
+    fn open(&self, context: Option<Context>) -> Reply {
         let Ok(_opening) = self.opening.try_lock() else {
             return Reply::error(429, "carrier_busy");
         };
         if self.sessions.lock().unwrap().len() >= MAX_SESSIONS {
             return Reply::error(429, "carrier_busy");
+        }
+        if let Some(context) = &context {
+            let owned = self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.owner.as_deref() == Some(context.fine.as_str()))
+                .count();
+            if owned >= 4 || !context.open_allowed() {
+                return Reply::error(429, "carrier_busy");
+            }
         }
         let socket = match TcpStream::connect_timeout(&self.endpoint, Duration::from_secs(2)) {
             Ok(socket) => socket,
@@ -199,10 +246,22 @@ impl StagedCarrier {
         if sessions.contains_key(&handle) {
             return Reply::error(503, "carrier_broken");
         }
+        let owner = context.as_ref().map(|c| c.fine.clone());
+        let attribution = match context {
+            Some(context) => match (socket.local_addr(), socket.peer_addr()) {
+                (Ok(source), Ok(target)) => {
+                    Some(connect_ingress::register(source, target, context))
+                }
+                _ => return Reply::error(502, "carrier_broken"),
+            },
+            None => None,
+        };
         sessions.insert(
             handle.clone(),
             Arc::new(Session {
                 born: Instant::now(),
+                owner,
+                _attribution: attribution,
                 closer,
                 state: Mutex::new(State {
                     socket,
@@ -221,7 +280,7 @@ impl StagedCarrier {
         )
     }
 
-    fn step(&self, step: Step) -> Reply {
+    fn step(&self, step: Step, context: Option<&Context>) -> Reply {
         if step.version != 1
             || !valid_handle(&step.session)
             || step.send_b64u.len() > 87_382
@@ -243,6 +302,9 @@ impl StagedCarrier {
         let Some(session) = session else {
             return Reply::error(404, "carrier_missing");
         };
+        if session.owner.as_deref() != context.map(|c| c.fine.as_str()) {
+            return Reply::error(404, "carrier_missing");
+        }
         // Never queue HTTP workers behind a long poll. An identical in-flight
         // retry receives busy and can retry the same sequence later.
         let mut state = match session.state.try_lock() {
@@ -352,6 +414,22 @@ impl StagingServer {
         )?;
         Ok(Self { server, carrier })
     }
+    /// Only the isolated service may select the guarded TLS target. No public
+    /// constructor can point this authenticated adapter at another loopback service.
+    pub(crate) fn bind_authenticated(
+        bind: SocketAddr,
+        endpoint: SocketAddr,
+        secret: SecretString,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if secret.len() < crate::config::MIN_EDGE_SECRET_BYTES {
+            return Err("a separately provisioned edge secret is required".into());
+        }
+        let mut server = Self::bind(bind, endpoint)?;
+        Arc::get_mut(&mut server.carrier).expect("new carrier").edge =
+            Some((secret, Arc::new(Policy::default())));
+        Ok(server)
+    }
+
     pub fn address(&self) -> SocketAddr {
         self.server.server_addr().to_ip().expect("TCP listener")
     }
@@ -402,7 +480,8 @@ impl StagingServer {
         })
     }
 }
-fn respond(request: tiny_http::Request, reply: Reply) {
+fn respond(mut request: tiny_http::Request, reply: Reply) {
+    request.abort_input();
     let mut response = tiny_http::Response::from_data(reply.body).with_status_code(reply.status);
     for (name, value) in [
         ("Content-Type", "application/json"),

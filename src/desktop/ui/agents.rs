@@ -256,7 +256,7 @@ fn other_note(app: &DesktopApp, agent: &AgentRef) -> String {
 
 /// The facts of an agent of this Mac for its page, read once per change of the window.
 fn local_facts(app: &mut DesktopApp, agent_id: u64) -> Option<LocalFacts> {
-    let stamp = bouncer::stamp((app.owner_ui.session.epoch(), app.status_seq));
+    let stamp = bouncer::stamp((app.host.session.epoch(), app.status_seq));
     let key = Some((agent_id, stamp));
     if app.ui.agents.facts.key == key {
         return app.ui.agents.facts.facts.clone();
@@ -271,13 +271,13 @@ fn local_facts(app: &mut DesktopApp, agent_id: u64) -> Option<LocalFacts> {
 
 fn read_facts(app: &DesktopApp, agent_id: u64) -> Option<LocalFacts> {
     let agent = app
-        .owner_ui
+        .host
         .session
         .agents()
         .ok()?
         .into_iter()
         .find(|agent| agent.id == agent_id)?;
-    app.owner_ui.session.with_vault(|vault| {
+    app.host.session.with_vault(|vault| {
         let link = vault.cloud_agent_link(agent_id).ok().flatten();
         let remote = link.is_some()
             || vault
@@ -505,7 +505,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
         }
         Action::ForgetProgram { agent, id } => {
             match app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| vault.forget_program(agent, id))
             {
@@ -517,7 +517,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
 }
 
 fn agent_name(app: &DesktopApp, agent_id: u64) -> String {
-    app.owner_ui
+    app.host
         .session
         .agents()
         .ok()
@@ -571,7 +571,7 @@ fn remove_see(app: &mut DesktopApp, ctx: &egui::Context, agent_id: u64, item: u6
         SeeKind::AlwaysAsk => ExceptionKind::AlwaysAsk,
     };
     let Some(agent) = app
-        .owner_ui
+        .host
         .session
         .agents()
         .ok()
@@ -596,7 +596,7 @@ fn remove_see(app: &mut DesktopApp, ctx: &egui::Context, agent_id: u64, item: u6
 /// Open the sheet with the credentials that the agent may use now.
 fn open_choose(app: &mut DesktopApp, agent_id: u64) {
     let before: std::collections::BTreeSet<u64> = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.visible_items_for_agent(agent_id))
         .and_then(Result::ok)
@@ -642,7 +642,7 @@ pub(super) fn save_choice(app: &mut DesktopApp, ctx: &egui::Context, agent_id: u
     };
     let (add, remove) = choose_changes(&choosing);
     for item in &remove {
-        if let Err(error) = app.owner_ui.session.remove_listed_item(agent_id, *item) {
+        if let Err(error) = app.host.session.remove_listed_item(agent_id, *item) {
             app.set_err(error.message);
             return;
         }
@@ -686,8 +686,8 @@ pub(super) fn choose_sheet(
     {
         open_choose(app, agent_id);
     }
-    let items = app.owner_ui.session.search("").unwrap_or_default();
-    let archived = app.owner_ui.session.archived().unwrap_or_default();
+    let items = app.host.session.search("").unwrap_or_default();
+    let archived = app.host.session.archived().unwrap_or_default();
     let mut save = false;
     let mut cancel = false;
     let response = kit::sheet(ctx, "choose-credentials", 460.0, |ui| {
@@ -827,7 +827,7 @@ pub(super) fn save_note(app: &mut DesktopApp, agent_id: u64) {
     let Some((_, text)) = app.ui.agents.note.clone().filter(|(id, _)| *id == agent_id) else {
         return;
     };
-    let result = app.owner_ui.session.set_agent_note(agent_id, &text);
+    let result = app.host.session.set_agent_note(agent_id, &text);
     if app.apply(result, "The note is saved.").is_some() {
         app.ui.agents.note = None;
     }
@@ -843,7 +843,7 @@ pub(super) fn remove_exception(
 ) {
     if exception.kind == ExceptionKind::Only {
         let result = app
-            .owner_ui
+            .host
             .session
             .remove_listed_item(agent.id, exception.item_id);
         let _ = app.apply(
@@ -866,13 +866,10 @@ pub(super) fn remove_exception(
 /// Continue after a synced vault opens. The caller ties panel visibility to the
 /// vault identity. A host choice or Skip ends this panel; CLI keeps its steps open.
 pub(super) fn next_steps_panel(app: &mut DesktopApp, ui: &mut egui::Ui) -> bool {
-    if app.owner_ui.session.is_locked() {
+    if app.host.session.is_locked() {
         return false;
     }
-    let intro = match (
-        app.owner_ui.session.search(""),
-        app.owner_ui.session.archived(),
-    ) {
+    let intro = match (app.host.session.search(""), app.host.session.archived()) {
         (Ok(items), Ok(archived)) => {
             let count = items
                 .iter()
@@ -965,8 +962,8 @@ fn choose_host(app: &mut DesktopApp, ctx: &egui::Context, host: usize) {
 /// cannot prove the last two: access requests can wait and runs can fail.
 fn connection_progress(app: &mut DesktopApp, ui: &mut egui::Ui, cli: bool) {
     let links = super::cli_tools::installed();
-    let window = app.cli.socket_path().is_some();
-    let unlocked = !app.owner_ui.session.is_locked();
+    let window = app.host.cli.socket_path().is_some();
+    let unlocked = !app.host.session.is_locked();
     let session = cli && app.cli_sessions_open() > 0;
     kit::section(ui, Some("Setup checks"), None, |s| {
         for (label, complete, detail) in [
@@ -1317,7 +1314,7 @@ pub(super) fn disconnect_agent(
         return app.status_kind == crate::desktop::StatusKind::Ok;
     }
     let message = format!("{name} is disconnected. Its token does not work.");
-    let result = app.owner_ui.session.revoke_agent(agent_id);
+    let result = app.host.session.revoke_agent(agent_id);
     app.apply(result, &message).is_some()
 }
 
@@ -1333,7 +1330,7 @@ pub(super) fn revoke_sheet(
     let mut cancel = false;
     // A remote agent is revoked on the node too: its access and its refresh end.
     let remote = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.cloud_agent_ids())
         .and_then(Result::ok)

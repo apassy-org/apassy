@@ -84,7 +84,7 @@ fn node_identity_settings_requires_confirmation_and_reports_the_new_pairing_fing
     assert!(fx.app.status_text.contains(&new_pin.text()));
     assert!(fx.app.status_text.contains("Add a Device"));
     assert!(
-        fx.app.owner_ui.session.epoch().is_some(),
+        fx.app.host.session.epoch().is_some(),
         "vault stays unlocked"
     );
     until(
@@ -114,8 +114,8 @@ pub(super) fn fixture() -> Fixture {
         cli: cli.clone(),
         data_dir: dir.path().join("node"),
     }));
-    app.node = NodeFlows::with_node(Arc::clone(&node));
-    app.owner_ui
+    app.host.node = NodeFlows::with_node(Arc::clone(&node));
+    app.host
         .session
         .with_vault(|vault| {
             let item = vault
@@ -209,12 +209,12 @@ pub(super) fn until(
 fn the_node_follows_the_vault_and_a_close_keeps_the_app_open_while_it_runs() {
     let mut fx = fixture();
     let ctx = egui::Context::default();
-    let epoch = fx.app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = fx.app.host.session.epoch().expect("unlocked");
     until(
         &ctx,
         &mut fx.app,
         "the window takes the running node",
-        |app| app.node.running_for == Some(epoch),
+        |app| app.host.node.running_for == Some(epoch),
     );
     assert!(fx.app.node_running());
 
@@ -237,7 +237,7 @@ fn the_node_follows_the_vault_and_a_close_keeps_the_app_open_while_it_runs() {
     assert!(!fx.node.is_running());
     assert!(fx.backend.state.lock().unwrap().stopped);
     assert!(route_turned_off(&fx.cli));
-    assert_eq!(fx.app.node.running_for, None);
+    assert_eq!(fx.app.host.node.running_for, None);
     // Now a close quits: nothing cancels it.
     let commands = frame(&ctx, &mut fx.app, true);
     assert!(
@@ -246,26 +246,26 @@ fn the_node_follows_the_vault_and_a_close_keeps_the_app_open_while_it_runs() {
     );
 
     // An unlock starts it again for the new session.
-    fx.app.owner_ui.session.unlock(PASS).expect("unlock");
-    let epoch = fx.app.owner_ui.session.epoch().expect("unlocked");
+    fx.app.host.session.unlock(PASS).expect("unlock");
+    let epoch = fx.app.host.session.epoch().expect("unlocked");
     until(&ctx, &mut fx.app, "the node starts again", |app| {
-        app.node.running_for == Some(epoch)
+        app.host.node.running_for == Some(epoch)
     });
     assert!(fx.node.is_running());
     assert_eq!(fx.backend.state.lock().unwrap().starts, 2);
 
     // The route off: the node stops at the next comparison.
-    let vault = fx.app.owner_ui.session.shared_vault();
+    let vault = fx.app.host.session.shared_vault();
     fx.node.set_route(&vault, false).expect("route off");
     until(&ctx, &mut fx.app, "the window sees the stop", |app| {
-        app.node.running_for.is_none()
+        app.host.node.running_for.is_none()
     });
     assert!(!fx.node.is_running());
 
     // The route on again, then a quit: it stops, and the route goes off.
     fx.node.set_route(&vault, true).expect("route on");
     until(&ctx, &mut fx.app, "the node starts for the route", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
     fx.cli.calls.lock().unwrap().clear();
     fx.app.shut_down();
@@ -339,7 +339,7 @@ fn allow_on_a_connect_card_asks_the_owner_then_connects_and_deny_needs_no_check(
         &ctx,
         &mut fx.app,
         "the node runs for the route alone",
-        |app| app.node.running_for.is_some(),
+        |app| app.host.node.running_for.is_some(),
     );
     let connect = offered(&fx, "cr_1", "client_grok");
     fx.app.ask_allow_connect(&connect, Some(&ctx));
@@ -381,7 +381,7 @@ fn allow_on_a_connect_card_asks_the_owner_then_connects_and_deny_needs_no_check(
     assert!(agents[0].items.is_empty());
     let rows = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.recent_activity(20).expect("activity"))
         .expect("open vault");
@@ -483,7 +483,7 @@ fn agent_add_remote_asks_the_owner_and_answers_the_token_once_with_the_address()
     assert!(fx.app.owner.check.is_none());
 
     until(&ctx, &mut fx.app, "the node runs", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
     let bad = ask_cli(
         &mut fx.app,
@@ -531,7 +531,7 @@ fn agent_add_remote_asks_the_owner_and_answers_the_token_once_with_the_address()
     assert!(!agent.sees_all);
     // The window keeps no copy, and the token is in no other answer.
     assert!(!fx.app.status_text.contains(token.expose()));
-    assert!(fx.app.cli.fresh_remote_is_empty());
+    assert!(fx.app.host.cli.fresh_remote_is_empty());
     {
         let state = fx.backend.state.lock().unwrap();
         assert_eq!(
@@ -581,13 +581,13 @@ fn agent_add_remote_asks_the_owner_inside_an_open_window() {
     };
     let session = session.expose().to_owned();
     until(&ctx, &mut fx.app, "the node runs", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
-    let window = fx.app.owner_ui.session.owner_window.clone();
+    let window = fx.app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::UntilLock);
     window.observe(true);
     window.seed(
-        fx.app.owner_ui.session.epoch().expect("epoch"),
+        fx.app.host.session.epoch().expect("epoch"),
         CheckMethod::TouchId,
         window.generation(),
     );
@@ -643,13 +643,14 @@ fn the_node_wakes_an_idle_window_only_rarely() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     // A node of fakes, with the route off: it does not start.
-    app.node = NodeFlows::with_node(Arc::new(Node::new(NodeOptions {
+    app.host.node = NodeFlows::with_node(Arc::new(Node::new(NodeOptions {
         backend: Arc::new(FakeBackend::default()),
         keys: Arc::new(FakeKeys::empty()),
         cli: Arc::new(FakeCli::connected(serve_443_only())),
         data_dir: dir.path().join("node"),
     })));
     let ctx = egui::Context::default();
+    app.host.set_waker(crate::desktop::repaint_waker(&ctx));
     let idle = |delay: Duration| {
         delay > IDLE_SYNC_INTERVAL - Duration::from_secs(1) && delay <= IDLE_SYNC_INTERVAL
     };
@@ -667,7 +668,7 @@ fn the_node_wakes_an_idle_window_only_rarely() {
     assert_eq!(asked_repaint(&ctx, &mut app), Duration::MAX, "still locked");
 
     // An unlock is compared at once, also within a second of the last comparison.
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let delay = asked_repaint(&ctx, &mut app);
     assert!(idle(delay), "after the unlock: {delay:?}");
 

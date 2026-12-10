@@ -527,32 +527,48 @@ impl Vault {
         Ok((id, true))
     }
 
-    pub fn access_record_live(&self, record: &AccessRecord) -> bool {
+    #[cfg(feature = "host")]
+    pub(crate) fn open_access_requests_for_panel(&self) -> VaultResult<Vec<AccessRecord>> {
+        let mut records = self.scoped_access_requests()?;
+        records.retain(|record| record.state == "open" && self.access_record_live_in_vault(record));
+        Ok(records)
+    }
+
+    pub(crate) fn access_record_path_live(record: &AccessRecord) -> bool {
         let c = &record.card.card;
+        !c.valid_answers.contains(&Choice::AllowOnce) || {
+            let canonical = std::fs::canonicalize(&c.cwd).ok();
+            canonical.as_deref().and_then(std::path::Path::to_str) == Some(c.cwd.as_str())
+                && canonical
+                    .as_deref()
+                    .and_then(|p| {
+                        crate::broker::project::project_of(
+                            p,
+                            std::env::var_os("HOME")
+                                .as_deref()
+                                .map(std::path::Path::new),
+                        )
+                    })
+                    .is_some_and(|p| {
+                        c.project.as_ref().is_some_and(|old| old.key == p.key)
+                            && std::fs::canonicalize(&p.key)
+                                .ok()
+                                .as_deref()
+                                .and_then(std::path::Path::to_str)
+                                == Some(p.key.as_str())
+                    })
+        }
+    }
+
+    pub fn access_record_live(&self, record: &AccessRecord) -> bool {
         !self.is_locked()
-            && (!c.valid_answers.contains(&Choice::AllowOnce) || {
-                let canonical = std::fs::canonicalize(&c.cwd).ok();
-                canonical.as_deref().and_then(std::path::Path::to_str) == Some(c.cwd.as_str())
-                    && canonical
-                        .as_deref()
-                        .and_then(|p| {
-                            crate::broker::project::project_of(
-                                p,
-                                std::env::var_os("HOME")
-                                    .as_deref()
-                                    .map(std::path::Path::new),
-                            )
-                        })
-                        .is_some_and(|p| {
-                            c.project.as_ref().is_some_and(|old| old.key == p.key)
-                                && std::fs::canonicalize(&p.key)
-                                    .ok()
-                                    .as_deref()
-                                    .and_then(std::path::Path::to_str)
-                                    == Some(p.key.as_str())
-                        })
-            })
-            && self.list_agents().is_ok_and(|agents| {
+            && Self::access_record_path_live(record)
+            && self.access_record_live_in_vault(record)
+    }
+
+    fn access_record_live_in_vault(&self, record: &AccessRecord) -> bool {
+        let c = &record.card.card;
+        self.list_agents().is_ok_and(|agents| {
                 agents.iter().any(|a| {
                     a.id.to_string() == c.agent.id && !a.revoked && !a.token_expired_at(now())
                 })

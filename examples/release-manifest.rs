@@ -1,6 +1,6 @@
 //! Offline release tool. Never run with real signing keys in an agent session.
 //! Build: cargo build --locked --example release-manifest --features vault
-#[path = "../src/desktop/update/release_signature.rs"]
+#[path = "../src/host/update/release_signature.rs"]
 #[allow(dead_code)]
 mod release_signature;
 

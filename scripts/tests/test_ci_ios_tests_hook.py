@@ -134,6 +134,19 @@ exit 1
         for name in ['download-rustup', 'install-rust', 'cargo-fetch', 'build-core']:
             self.assertIn(f'apassy-ios-tests: END {name}: exit 0', result.stdout)
 
+    def test_simulator_tests_cannot_inherit_official_installer_trust(self):
+        self.tool('shasum', f'echo "{ARM_DIGEST}  $3"\n')
+        script = self.root / 'scripts/build-ios-core.sh'
+        script.write_text(script.read_text() + '\n' +
+                          '[ "${APASSY_FIRST_PARTY_SERVICE_IDENTITIES-unset}" = unset ] && '
+                          '[ "${APASSY_CONNECT_SERVICE_IDENTITY-unset}" = unset ] && '
+                          '[ "${APASSY_PROVISIONED_RELEASE-unset}" = unset ] && '
+                          '[ "${APASSY_WATCH_CARRIER_JSON-unset}" = unset ]\n')
+        result = self.run_hook(APASSY_FIRST_PARTY_SERVICE_IDENTITIES='untrusted test input',
+                               APASSY_CONNECT_SERVICE_IDENTITY='untrusted test input',
+                               APASSY_PROVISIONED_RELEASE='1', APASSY_WATCH_CARRIER_JSON='untrusted test input')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_core_build_failure_keeps_its_status(self):
         self.tool('shasum', f'echo "{ARM_DIGEST}  $3"\n')
         self.write_core_script('fail')

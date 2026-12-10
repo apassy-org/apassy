@@ -105,7 +105,7 @@ pub(crate) fn any(session: &OwnerSession) -> bool {
 /// Read the groups and show the sheet.
 pub(super) fn open(app: &mut DesktopApp) {
     app.ui.duplicates = State::default();
-    app.ui.duplicates.refresh(&app.owner_ui.session);
+    app.ui.duplicates.refresh(&app.host.session);
     app.ui.sheet = Some(Sheet::Duplicates);
 }
 
@@ -158,7 +158,7 @@ fn merge_identical(app: &mut DesktopApp) -> (usize, Option<String>) {
     let mut merged = 0;
     let mut failed = None;
     for group in &groups {
-        match merge(&mut app.owner_ui.session, group, group.keep) {
+        match merge(&mut app.host.session, group, group.keep) {
             Ok(_) => merged += 1,
             Err(message) => {
                 failed.get_or_insert(message);
@@ -258,8 +258,8 @@ fn group_row(
 }
 
 pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
-    if app.ui.duplicates.epoch != app.owner_ui.session.epoch() {
-        app.ui.duplicates.refresh(&app.owner_ui.session);
+    if app.ui.duplicates.epoch != app.host.session.epoch() {
+        app.ui.duplicates.refresh(&app.host.session);
     }
     let mut merge_one: Option<(usize, u64)> = None;
     let mut merge_all = false;
@@ -327,7 +327,7 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     if let Some((index, keep)) = merge_one
         && let Some(group) = app.ui.duplicates.groups.get(index).cloned()
     {
-        match merge(&mut app.owner_ui.session, &group, keep) {
+        match merge(&mut app.host.session, &group, keep) {
             Ok(archived) => {
                 let title = group
                     .items
@@ -338,17 +338,17 @@ pub(super) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
                     "Merged {} into “{title}”.",
                     count(archived, "item", "items")
                 ));
-                app.ui.duplicates.refresh(&app.owner_ui.session);
+                app.ui.duplicates.refresh(&app.host.session);
             }
             Err(message) => {
-                app.ui.duplicates.refresh(&app.owner_ui.session);
+                app.ui.duplicates.refresh(&app.host.session);
                 app.ui.duplicates.error = Some(message);
             }
         }
     }
     if merge_all {
         let (merged, failed) = merge_identical(app);
-        app.ui.duplicates.refresh(&app.owner_ui.session);
+        app.ui.duplicates.refresh(&app.host.session);
         if merged > 0 {
             app.set_ok(format!("Merged {}.", count(merged, "group", "groups")));
         }
@@ -414,11 +414,11 @@ mod tests {
 
     fn app_with_vault(dir: &TempDir) -> DesktopApp {
         let mut app = DesktopApp::new();
-        app.owner_ui
+        app.host
             .session
             .create_file(&dir.path().join("duplicates.db"), PASS)
             .expect("create");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         app
     }
 
@@ -441,7 +441,7 @@ mod tests {
     }
 
     fn add(app: &mut DesktopApp, draft: VaultDraft) -> u64 {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.add(draft))
             .expect("open")
@@ -450,7 +450,7 @@ mod tests {
     }
 
     fn archived(app: &DesktopApp, id: u64) -> bool {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.is_archived(id))
             .expect("open")
@@ -498,10 +498,10 @@ mod tests {
         // The suggestion is the newer item, or the first on a tie of the clock second.
         let keep = group.keep;
         let other = if keep == first { second } else { first };
-        assert_eq!(merge(&mut app.owner_ui.session, &group, keep), Ok(1));
+        assert_eq!(merge(&mut app.host.session, &group, keep), Ok(1));
         assert!(archived(&app, other));
         assert!(!archived(&app, keep));
-        app.ui.duplicates.refresh(&app.owner_ui.session);
+        app.ui.duplicates.refresh(&app.host.session);
         let text = frames(&ctx, &mut app);
         assert!(text.contains("No duplicates found."), "{text}");
     }
@@ -523,7 +523,7 @@ mod tests {
         assert_eq!((merged, failed), (1, None));
         assert!(archived(&app, a2) != archived(&app, a));
         assert!(!archived(&app, b) && !archived(&app, b2));
-        app.ui.duplicates.refresh(&app.owner_ui.session);
+        app.ui.duplicates.refresh(&app.host.session);
         assert_eq!(app.ui.duplicates.groups().len(), 1);
         assert_eq!(app.ui.duplicates.groups()[0].items[0].id, b);
     }
@@ -538,7 +538,7 @@ mod tests {
         open(&mut app);
         frames(&ctx, &mut app);
         assert_eq!(app.ui.duplicates.groups().len(), 1);
-        app.owner_ui.session.lock().expect("lock");
+        app.host.session.lock().expect("lock");
         frames(&ctx, &mut app);
         assert_eq!(app.ui.sheet, None);
         assert!(app.ui.duplicates.groups().is_empty());

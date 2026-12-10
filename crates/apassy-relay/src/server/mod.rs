@@ -17,6 +17,7 @@ pub mod auth;
 pub mod billing;
 pub mod billing_store;
 pub mod connect;
+pub(crate) mod connect_ingress;
 pub mod cutover;
 pub mod decide;
 pub mod devices;

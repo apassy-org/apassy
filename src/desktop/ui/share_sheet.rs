@@ -46,6 +46,7 @@ use crate::connect::link::{
 use crate::connect::{ConnectAccount, ConnectError};
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+use crate::host::sharing::write_row;
 use crate::vault::{LinkRoot, PublicLink};
 
 // ---- Texts. ----
@@ -830,7 +831,7 @@ fn ready(app: &DesktopApp) -> Ready {
 fn root_of(app: &DesktopApp, target: &LinkTarget) -> Option<LinkRoot> {
     match target {
         LinkTarget::Item(id) => app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| vault.item_uuid(*id).ok().flatten())
             .flatten()
@@ -840,7 +841,7 @@ fn root_of(app: &DesktopApp, target: &LinkTarget) -> Option<LinkRoot> {
 }
 
 fn vault_links(app: &DesktopApp) -> Vec<PublicLink> {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.public_links().unwrap_or_default())
         .unwrap_or_default()
@@ -853,13 +854,13 @@ fn names(app: &DesktopApp) -> BTreeMap<String, String> {
 fn target_name(app: &DesktopApp, target: &LinkTarget) -> String {
     match target {
         LinkTarget::Item(id) => app
-            .owner_ui
+            .host
             .session
             .details(*id)
             .map(|details| details.name)
             .unwrap_or_default(),
         LinkTarget::Folder(uuid) => app
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -970,7 +971,7 @@ pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context, target: LinkTarge
         links.no_links = false;
         let count = match &target {
             LinkTarget::Folder(uuid) => app
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| crate::connect::link::folder_secret_count(vault, uuid).ok())
                 .flatten(),
@@ -1038,7 +1039,7 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, target: &LinkTarget, action: L
         LinkAction::Done => close(app, ctx),
         LinkAction::Submit => submit(app, ctx, target),
         LinkAction::Copy(uuid) => {
-            let link = app.owner_ui.session.with_vault(|vault| {
+            let link = app.host.session.with_vault(|vault| {
                 vault.public_link(&uuid).ok().flatten().and_then(|link| {
                     link.key()
                         .map(|key| crate::connect::link::link_text(&link.origin, key))
@@ -1075,7 +1076,7 @@ fn act(app: &mut DesktopApp, ctx: &egui::Context, target: &LinkTarget, action: L
 }
 
 fn copy(app: &mut DesktopApp, text: Zeroizing<String>) {
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return;
     };
     match app.owner.clipboard.copy_link(text, epoch, Instant::now()) {
@@ -1117,7 +1118,7 @@ fn submit(app: &mut DesktopApp, ctx: &egui::Context, target: &LinkTarget) {
         return fail(app, LinkError::Connect(ConnectError::NoAccount));
     };
     // The size, the origin, and the addresses are checked here, before the owner check.
-    let prepared = app.owner_ui.session.with_vault(|vault| {
+    let prepared = app.host.session.with_vault(|vault| {
         PendingLink::prepare(vault, target, &origin, &account_id, &options, now())
     });
     let pending = match prepared {
@@ -1160,14 +1161,14 @@ fn request_of(pending: &PendingLink) -> OwnerRequest {
 }
 
 fn resend(app: &mut DesktopApp, ctx: &egui::Context) {
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return;
     };
     let Some(pending) = app.ui.connect.links.pending.take() else {
         return;
     };
     app.ui.connect.links.error = None;
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     spawn(app, ctx, move |account| {
         let sent = account.send_public_link(pending);
         Outcome::Created(Box::new(keep(account, sent, &vault, &epoch)))
@@ -1189,22 +1190,6 @@ fn keep(
         .map_err(|error| (error, None))
 }
 
-/// The row of `created` in the vault of the session `epoch`: refused when that vault is
-/// locked or another one is open now.
-pub(crate) fn write_row(
-    vault: &SharedVault,
-    epoch: &[u8; 32],
-    created: &LinkCreated,
-) -> Result<crate::vault::PublicLink, LinkError> {
-    let mut slot = vault
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match slot.as_mut() {
-        Some(open) if !open.is_locked() && open.epoch() == *epoch => created.apply(open),
-        _ => Err(LinkError::Vault),
-    }
-}
-
 fn revoke(app: &mut DesktopApp, ctx: &egui::Context, uuid: String, link_id: String) {
     if app.ui.connect.links.busy() {
         return;
@@ -1217,7 +1202,7 @@ fn revoke(app: &mut DesktopApp, ctx: &egui::Context, uuid: String, link_id: Stri
         return;
     }
     let link = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.public_link(&uuid).ok().flatten())
         .flatten();
@@ -1275,7 +1260,7 @@ pub(crate) fn step(app: &mut DesktopApp, ctx: &egui::Context) {
         Duration::from_secs(30)
     };
     let due = links.listed_at.is_none_or(|at| at.elapsed() >= every);
-    if due && app.connect_session().is_open() && app.owner_ui.session.epoch().is_some() {
+    if due && app.connect_session().is_open() && app.host.session.epoch().is_some() {
         app.ui.connect.links.listed_at = Some(Instant::now());
         spawn(app, ctx, |account| Outcome::Listed(account.public_links()));
     }
@@ -1296,10 +1281,10 @@ fn guarded(app: &mut DesktopApp, ctx: &egui::Context) {
     };
     let links = &mut app.ui.connect.links;
     links.asked = false;
-    let (Some(pending), Some(epoch)) = (links.pending.take(), app.owner_ui.session.epoch()) else {
+    let (Some(pending), Some(epoch)) = (links.pending.take(), app.host.session.epoch()) else {
         return;
     };
-    let vault = app.owner_ui.session.shared_vault();
+    let vault = app.host.session.shared_vault();
     spawn(app, ctx, move |account| {
         let created = account.create_public_link(pending, proof, &epoch);
         Outcome::Created(Box::new(keep(account, created, &vault, &epoch)))
@@ -1391,17 +1376,14 @@ fn apply(app: &mut DesktopApp, outcome: Outcome) {
             links.listed_at = None;
             match result {
                 Ok(receipt) => {
-                    let written = app
-                        .owner_ui
-                        .session
-                        .with_vault(|vault| receipt.apply(vault));
+                    let written = app.host.session.with_vault(|vault| receipt.apply(vault));
                     if !matches!(written, Some(Ok(_))) {
                         app.ui.connect.links.error = Some(LinkError::Vault.to_string());
                     }
                 }
                 Err(error) => {
                     let link_id = app
-                        .owner_ui
+                        .host
                         .session
                         .with_vault(|vault| vault.public_link(&uuid).ok().flatten())
                         .flatten()
@@ -1439,7 +1421,7 @@ impl DesktopApp {
         match step {
             "link-item" => {
                 let first = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| vault.search("").ok())
                     .flatten()
@@ -1452,7 +1434,7 @@ impl DesktopApp {
             }
             "link-folder" => {
                 let first = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| vault.folders().ok())
                     .flatten()

@@ -149,6 +149,7 @@ pub(super) struct Shared {
     sessions: Mutex<Vec<LiveSession>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     pub(super) catalog: Mutex<CatalogState>,
+    pending_cli: Mutex<HashMap<u64, NodeAgentId>>,
 }
 
 impl Shared {
@@ -178,6 +179,7 @@ impl Shared {
             sessions: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             catalog: Mutex::new(CatalogState::default()),
+            pending_cli: Mutex::new(HashMap::new()),
         }
     }
 
@@ -220,10 +222,58 @@ impl Shared {
     /// Take the node out, so that no call reaches it any more. The caller stops it.
     pub(super) fn take_node(&self) -> Option<Box<dyn RunningNode>> {
         self.stop.store(true, Ordering::SeqCst);
-        self.node
+        let node = self
+            .node
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .take();
+        if let Some(node) = node.as_deref() {
+            let pending = std::mem::take(&mut *lock(&self.pending_cli));
+            for (agent, relay) in pending {
+                self.revoke_undelivered(node, agent, relay);
+            }
+        }
+        node
+    }
+
+    #[cfg(any(feature = "host", test))]
+    pub(super) fn hand_over_cli(&self, agent: u64, send: impl FnOnce() -> bool) -> bool {
+        let mut pending = lock(&self.pending_cli);
+        if pending.contains_key(&agent) && send() {
+            pending.remove(&agent);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn cancel_cli(&self, agent: u64) {
+        // If teardown already took the backend, it owns the unresolved entries.
+        self.with_node(|node| {
+            let relay = lock(&self.pending_cli).remove(&agent);
+            if let Some(relay) = relay {
+                self.revoke_undelivered(node, agent, relay);
+            }
+        });
+    }
+
+    fn revoke_undelivered(&self, node: &dyn RunningNode, agent: u64, relay: NodeAgentId) {
+        let revoked = node.revoke_agent(&self.team, relay);
+        let mut slot = lock(&self.vault);
+        if let Some(vault) = slot
+            .as_mut()
+            // Not `is_locked`: it is already true when the auto-lock time is over but the
+            // file is still open. A closed vault refuses the read below.
+            .filter(|vault| vault.path() == self.vault_file.as_path())
+            && vault.cloud_agents().is_ok_and(|agents| {
+                agents
+                    .iter()
+                    .any(|entry| entry.agent_id == agent && entry.relay_agent_id == relay.0)
+            })
+            && vault.revoke_agent(agent).is_ok()
+            && (revoked.is_ok() || revoked.as_ref().is_err_and(|err| err.code == "not_found"))
+        {
+            let _ = vault.forget_cloud_agent(agent);
+        }
     }
 
     /// Make the catalog mirror again, send it to the node, update the item list of
@@ -245,12 +295,13 @@ impl Shared {
         state: &mut CatalogState,
         extra: &[u64],
     ) -> Result<catalog::Mirror, NodeError> {
-        let (mirror, revoked) = self
-            .with_vault(|vault| {
-                let revoked = vault.pending_cloud_revocations().unwrap_or_default();
-                catalog::build(vault, node, &mut state.checked, extra).map(|m| (m, revoked))
-            })
-            .ok_or_else(|| NodeError::new("vault_locked", "The vault is locked."))??;
+        let locked = || NodeError::new("vault_locked", "The vault is locked.");
+        let revoked = self
+            .with_vault(|vault| vault.pending_cloud_revocations())
+            .ok_or_else(locked)?
+            .map_err(|_| {
+                NodeError::new("vault_error", "Apassy cannot read pending revocations.")
+            })?;
         for (agent_id, relay_agent) in revoked {
             match node.revoke_agent(&self.team, NodeAgentId(relay_agent)) {
                 Ok(()) => {}
@@ -260,6 +311,9 @@ impl Shared {
             state.lists.remove(&NodeAgentId(relay_agent));
             self.with_vault(|vault| vault.forget_cloud_agent(agent_id));
         }
+        let mirror = self
+            .with_vault(|vault| catalog::build(vault, node, &mut state.checked, extra))
+            .ok_or_else(locked)??;
         node.sync_items(&self.team, &mirror.items)?;
         for (agent, list) in &mirror.agents {
             if state.lists.get(agent) != Some(list) {
@@ -284,24 +338,49 @@ impl Shared {
         token: TokenIssue,
         client_id: Option<&str>,
     ) -> Result<(u64, String, CreatedAgent), NodeError> {
+        self.add_agent_fenced(name, token, client_id, None, false, || true)
+    }
+
+    pub(super) fn add_agent_fenced(
+        &self,
+        name: &str,
+        token: TokenIssue,
+        client_id: Option<&str>,
+        epoch: Option<[u8; 32]>,
+        track_cli: bool,
+        live: impl Fn() -> bool,
+    ) -> Result<(u64, String, CreatedAgent), NodeError> {
+        let current = |vault: &Vault| epoch.is_none_or(|epoch| vault.epoch() == epoch) && live();
         let guard = self.node.read().unwrap_or_else(PoisonError::into_inner);
         let node: &dyn RunningNode = guard
             .as_deref()
             .ok_or_else(|| NodeError::new("node_stopped", "The node is not running."))?;
         let mut state = lock(&self.catalog);
+        if epoch.is_some() && self.with_vault(|vault| current(vault)) != Some(true) {
+            return Err(super::remote_request_ended());
+        }
         self.refresh_with(node, &mut state, &[])?;
         let name = self
             .with_vault(|vault| {
-                let taken: Vec<String> = vault
-                    .list_agents()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|agent| !agent.revoked)
-                    .map(|agent| agent.name)
-                    .collect();
-                super::unique_name(&taken, name)
+                current(vault).then(|| {
+                    let taken: Vec<String> = vault
+                        .list_agents()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|agent| !agent.revoked)
+                        .map(|agent| agent.name)
+                        .collect();
+                    super::unique_name(&taken, name)
+                })
             })
-            .ok_or_else(|| NodeError::new("vault_locked", "The vault is locked."))?;
+            .flatten()
+            .ok_or_else(|| match epoch {
+                Some(_) => super::remote_request_ended(),
+                None => NodeError::new("vault_locked", "The vault is locked."),
+            })?;
+        if !live() {
+            return Err(super::remote_request_ended());
+        }
         let created = node.create_agent(
             &self.team,
             &NewCloudAgent {
@@ -315,16 +394,28 @@ impl Shared {
             // The node refreshes the tokens of the flow: the vault keeps no end.
             TokenIssue::Later => super::NO_TOKEN_EXPIRY,
         };
-        let saved = self.with_vault(|vault| {
-            vault.add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
-        });
+        let saved = self
+            .with_vault(|vault| {
+                current(vault).then(|| {
+                    vault
+                        .add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
+                        .inspect(|agent| {
+                            if track_cli {
+                                lock(&self.pending_cli).insert(*agent, created.agent_id);
+                            }
+                        })
+                })
+            })
+            .flatten();
         match saved {
             Some(Ok(agent_id)) => {
                 state.lists.insert(created.agent_id, Vec::new());
                 Ok((agent_id, name, created))
             }
             _ => {
-                let _ = node.revoke_agent(&self.team, created.agent_id);
+                let created_id = created.agent_id;
+                drop(created);
+                let _ = node.revoke_agent(&self.team, created_id);
                 let _ = self.refresh_with(node, &mut state, &[]);
                 Err(NodeError::new(
                     AGENT_NOT_SAVED,
@@ -868,9 +959,19 @@ fn check_sessions(shared: &Shared) {
             Ok(state) => state.code.clone().unwrap_or_else(|| "expired".to_owned()),
             Err(error) => error.code.clone(),
         };
-        let written = shared.with_vault(|vault| {
+        shared.with_vault(|vault| {
+            // A lock or stop can claim this session while we read its audit.
+            let mut sessions = lock(&shared.sessions);
+            let Some(index) = sessions
+                .iter()
+                .position(|live| live.run_id == session.run_id)
+            else {
+                return;
+            };
+            sessions.swap_remove(index);
+            drop(sessions);
             counts.end_run(vault, session.run_id, at);
-            vault.record_activity_for_items(
+            let _ = vault.record_activity_for_items(
                 &NewActivity {
                     agent_id: Some(session.agent_id),
                     agent_name: session.agent_name.clone(),
@@ -884,11 +985,25 @@ fn check_sessions(shared: &Shared) {
                     ),
                 },
                 session.items.get(1..).unwrap_or_default(),
-            )
+            );
         });
-        // A locked vault takes no row now: the session ended with the lock anyway.
-        let _ = written;
-        lock(&shared.sessions).retain(|live| live.run_id != session.run_id);
+    }
+}
+
+impl super::Node {
+    #[cfg(feature = "host")]
+    pub(crate) fn public_mcp_url(&self) -> Option<String> {
+        self.mcp_url()
+    }
+
+    /// Record the end of remote sessions before the vault closes. The embedded
+    /// backend reads its local audit database here. Network teardown happens at stop.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn record_sessions_before_lock(&self) {
+        if let Some(shared) = self.shared() {
+            shared.stop.store(true, Ordering::SeqCst);
+            end_all_sessions(&shared, "the vault locked");
+        }
     }
 }
 

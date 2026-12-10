@@ -1,0 +1,95 @@
+# Run scripts/mac-project.sh from the repository root.
+name: Apassy
+options:
+  deploymentTarget:
+    macOS: "26.0"
+packages:
+  ApassyMacKit:
+    path: ApassyMacKit
+settingGroups:
+  MacCoreLink:
+    ARCHS: arm64
+    SWIFT_INCLUDE_PATHS: "$(SRCROOT)/../crates/apassy-mac-core/include"
+    APASSY_MAC_CORE_BUILD_DIR: "$(SRCROOT)/../crates/apassy-mac-core/build/$(CONFIGURATION)"
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(APASSY_MAC_CORE_BUILD_DIR)"
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-Wl,@$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targets:
+  Apassy:
+    productName: Apassy Next
+    type: application
+    platform: macOS
+    sources: [Apassy]
+    dependencies:
+      - package: ApassyMacKit
+      - sdk: ./libapassy_mac_core.a
+        root: APASSY_MAC_CORE_BUILD_DIR
+    preBuildScripts:
+      - name: Build Apassy Mac core
+        script: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          profile=release
+          if [ "$CONFIGURATION" = Debug ]; then profile=debug; fi
+          "$SRCROOT/../scripts/build-mac-core.sh" "$profile"
+        outputFiles:
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/libapassy_mac_core.a"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/link-flags.txt"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox"
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Install agent helpers
+        script: |
+          set -eu
+          for helper in apassy-mcp apassy-hook apassy-sandbox; do
+            install -m 0755 "$APASSY_MAC_CORE_BUILD_DIR/$helper" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/$helper"
+          done
+        inputFiles:
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-mcp"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-hook"
+          - "$(APASSY_MAC_CORE_BUILD_DIR)/apassy-sandbox"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-mcp"
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-hook"
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/apassy-sandbox"
+      - name: Install Debug clipboard helper and Bouncer scripts
+        script: |
+          set -eu
+          if [ "$CONFIGURATION" != Debug ]; then exit 0; fi
+          install -m 0755 "$APASSY_MAC_CORE_BUILD_DIR/apassy-helper" "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH/apassy-helper"
+          source="$SRCROOT/../tools/basemodel"
+          destination="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/tools/basemodel"
+          mkdir -p "$destination"
+          cp "$source"/*.sh "$source"/*.py "$source/requirements.txt" "$source/manifest.json" "$destination/"
+        basedOnDependencyAnalysis: false
+    settings:
+      groups: [MacCoreLink]
+      base:
+        PRODUCT_NAME: Apassy Next
+        PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy
+        EXECUTABLE_NAME: apassy
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Apassy Next
+        LM_SKIP_METADATA_EXTRACTION: YES
+    scheme: {}
+  ApassyCoreSmoke:
+    type: tool
+    platform: macOS
+    sources: [ApassyCoreSmoke, Apassy/FFITransport.swift]
+    dependencies:
+      - package: ApassyMacKit
+      - sdk: ./libapassy_mac_core.a
+        root: APASSY_MAC_CORE_BUILD_DIR
+      - target: Apassy
+        link: false
+    settings:
+      groups: [MacCoreLink]
+    scheme: {}

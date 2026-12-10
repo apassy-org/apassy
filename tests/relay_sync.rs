@@ -1806,6 +1806,12 @@ fn the_step_before_a_lock_skips_while_another_sync_runs() {
             .sync
             .sync_within(held.as_mut().unwrap(), Duration::from_secs(10));
         let waited = started.elapsed();
+        assert_eq!(
+            b.sync
+                .sync_shared_within(&slot, |_| true, Duration::from_secs(10))
+                .unwrap_err(),
+            SyncError::Running
+        );
         drop(held);
         (worker.join().expect("worker"), skipped, waited)
     });
@@ -1815,6 +1821,47 @@ fn the_step_before_a_lock_skips_while_another_sync_runs() {
     assert_eq!(relay.count("PUT /v1/sync/snapshot"), puts + 1);
     let vault_b = slot.into_inner().unwrap().unwrap();
     assert_eq!(titles(&vault_b), ["Alpha", "Eps", "Zeta"]);
+}
+
+/// The native host's shared-vault lock push uses the same PQ signing and merge
+/// checks as the regular standalone sync, and rejects a replaced vault session.
+#[test]
+fn a_shared_lock_push_keeps_standalone_signing_and_vault_fencing() {
+    let Pair {
+        _root,
+        relay,
+        a,
+        b,
+        mut vault_a,
+        mut vault_b,
+    } = pair();
+    vault_a.add(item("Shared", "SYNTH-shared")).expect("add");
+    let slot = Mutex::new(Some(vault_a));
+    let puts = relay.count("PUT /v1/sync/snapshot");
+    assert_eq!(
+        a.sync
+            .sync_shared_within(&slot, |_| false, Duration::from_secs(10))
+            .unwrap_err(),
+        SyncError::Vault(VaultErrorKind::Locked)
+    );
+    assert_eq!(relay.count("PUT /v1/sync/snapshot"), puts);
+    assert!(
+        a.sync
+            .sync_shared_within(&slot, |_| true, Duration::from_secs(10))
+            .expect("shared lock push")
+            .pushed
+    );
+    let heads = relay.heads();
+    assert_eq!(
+        HeadFields::parse_v2(&heads.last().unwrap().text)
+            .expect("post-quantum head")
+            .version,
+        2
+    );
+    b.sync
+        .sync(&mut vault_b)
+        .expect("verify and merge shared push");
+    assert_eq!(titles(&vault_b), ["Alpha", "Shared"]);
 }
 
 /// The relay calls of the step before a lock end within its limit, also when the relay

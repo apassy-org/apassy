@@ -56,7 +56,7 @@ fn mac(device: &str, name: &str, state: RemoteFeedState) -> RemoteMac {
 /// An unlocked vault with the agent "Codex" on this Mac, on Agents.
 fn app_with_codex(dir: &TempDir) -> (DesktopApp, u64) {
     let (mut app, _) = unlocked_app_with_item(dir);
-    let (agent, _) = app.owner_ui.session.register_agent("Codex").expect("agent");
+    let (agent, _) = app.host.session.register_agent("Codex").expect("agent");
     app.place = Place::Agents;
     (app, agent.id)
 }
@@ -340,7 +340,7 @@ fn app_with_node(dir: &TempDir, cli: Arc<dyn TailscaleCli>) -> (DesktopApp, Arc<
         cli,
         data_dir: dir.path().join("node"),
     }));
-    app.node = NodeFlows::with_node(Arc::clone(&node));
+    app.host.node = NodeFlows::with_node(Arc::clone(&node));
     app.place = Place::Agents;
     (app, node)
 }
@@ -378,7 +378,7 @@ fn the_remote_access_block_runs_no_tailscale_command_on_the_ui_thread() {
         "a Tailscale command ran on the UI thread"
     );
     // Ten frames within the interval read nothing again.
-    assert_eq!(app.node.access.reads, 1);
+    assert_eq!(app.host.node.access.reads, 1);
 }
 
 /// 8a: no Tailscale. The switch cannot go on; "Get Tailscale…" opens its page.
@@ -409,7 +409,7 @@ fn a_taken_port_offers_port_10000() {
         true,
     )));
     let (mut app, node) = app_with_node(&dir, cli);
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.set_cloud_route_on(true).expect("route"))
         .expect("open vault");
@@ -438,7 +438,7 @@ fn connected() -> (Fixture, egui::Context, u64, u64) {
     let mut fx = fixture();
     let ctx = egui::Context::default();
     until(&ctx, &mut fx.app, "the node runs", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
     let connect = offered(&fx, "cr_grok", "client_grok");
     fx.app.ask_allow_connect(&connect, Some(&ctx));
@@ -448,7 +448,7 @@ fn connected() -> (Fixture, egui::Context, u64, u64) {
     let agent = fx.app.remote_agents()[0].agent_id;
     let item = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.search("httpbin").expect("search")[0].id)
         .expect("open vault");
@@ -501,7 +501,7 @@ fn choose_credentials_changes_the_items_of_the_relay_agent_after_the_owner_check
     assert_eq!(relay_items(&fx).len(), 1, "{}", fx.app.status_text);
     let listed = fx
         .app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.visible_items_for_agent(agent).expect("view"))
         .expect("open vault");
@@ -542,19 +542,14 @@ fn disconnect_works_for_a_remote_and_a_local_agent() {
     assert!(revoked, "the relay agent is revoked");
     assert!(fx.app.remote_agents().is_empty());
 
-    let (local, _) = fx
-        .app
-        .owner_ui
-        .session
-        .register_agent("Codex")
-        .expect("agent");
+    let (local, _) = fx.app.host.session.register_agent("Codex").expect("agent");
     assert!(agents::disconnect_agent(
         &mut fx.app,
         local.id,
         "Codex",
         false
     ));
-    let agents = fx.app.owner_ui.session.agents().expect("agents");
+    let agents = fx.app.host.session.agents().expect("agents");
     assert!(agents.iter().any(|a| a.id == local.id && a.revoked));
 }
 
@@ -565,7 +560,7 @@ fn the_connect_card_goes_through_the_owner_check() {
     let mut fx = fixture();
     let ctx = egui::Context::default();
     until(&ctx, &mut fx.app, "the node runs", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
     let connect = offered(&fx, "cr_card", "client_card");
     fx.app.place = Place::Decisions;
@@ -629,7 +624,7 @@ fn the_connect_card_warns_about_a_local_redirect() {
     let mut fx = fixture();
     let ctx = egui::Context::default();
     until(&ctx, &mut fx.app, "the node runs", |app| {
-        app.node.running_for.is_some()
+        app.host.node.running_for.is_some()
     });
     let connect = offered_to(&fx, "cr_local", "client_local", "127.0.0.1");
     assert!(crate::node::connect_is_local(&connect));
@@ -678,7 +673,7 @@ fn turn_on_remote_access_of_the_overview_asks_the_owner_and_turns_the_route_on()
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     let on = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.cloud_node_setting().expect("setting").route_on)
         .expect("open vault");

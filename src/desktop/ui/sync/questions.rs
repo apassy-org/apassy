@@ -5,11 +5,11 @@
 //! (`OwnerAction::EnableRelayQuestions`) before anything changes:
 //!
 //! - A vault that syncs through the relay: the sync membership gets the purpose
-//!   `questions` ([`enable_questions`]), with no relay call.
+//!   `questions` ([`crate::relay::membership::enable_questions`]), with no relay call.
 //! - Any other vault: "Get approvals on your iPhone" prepares and persists a Connect
 //!   key after the owner check, then signed `POST /v1/connect` runs on its own thread.
 //!   The operator-code API stays available for existing callers. Then the vault
-//!   keeps the membership ([`adopt_questions_team`]). The team never gets a snapshot;
+//!   keeps the membership ([`crate::relay::membership::adopt_questions_team`]). The team never gets a snapshot;
 //!   iCloud Drive stays the sync. A vault that has a questions team already (another Mac
 //!   made it) never gets a second one: the sheet joins that team with a device link from
 //!   a Mac in it ([`join_questions_team`]), confirmed there with the safety words and
@@ -42,7 +42,7 @@
 //! failure of any other call does (a wait, or a refusal of the sign-in).
 //! This Mac's own number, and a number or key of a live trusted device, is never sent.
 //! A failure that can pass goes again after a wait that doubles from
-//! [`REVOKE_RETRY_EVERY`], with a random part; a refusal (sign-in, conflict, another
+//! [`crate::host::devices::revoke::REVOKE_RETRY_EVERY`], with a random part; a refusal (sign-in, conflict, another
 //! device, no owner authority) waits for Try Again or the next unlock. A revoke says
 //! "revoked" only after the relay confirmed every device of it (an iPhone and its
 //! watches are one revoke), and never after a device of it could not be removed; until
@@ -95,13 +95,22 @@ use super::relay::call_error;
 use crate::broker::approvals::{OwnerAction, OwnerProof};
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+#[cfg(test)]
+use crate::host::devices::revoke::{
+    LiveDevice, MeAnswer, REVOKE_CONFLICT, REVOKE_NEEDS_OWNER, REVOKE_OTHER, REVOKE_OWN,
+    REVOKE_SIGN_IN, REVOKE_UNCONFIRMED, RelayMe, RevokeStep, after_not_found, live_devices,
+    relay_me, revoke_call_outcome, revoke_step, sees_every_device,
+};
+use crate::host::devices::revoke::{
+    REVOKE_LOST, RevokeKey, RevokeOutcome, revoke_key, revoke_round, revoke_wait,
+};
 use crate::node::{MoveDone, MoveStart};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::relay::membership::{
-    PathEnded, QuestionsAvailability, adopt_questions_team, disable_questions, enable_questions,
-    finish_move_to_connect, join_questions_team, leave_hosted_team, new_questions_team,
-    on_hosted_relay, questions_availability, questions_membership, questions_only,
-    retiring_questions_membership, this_device, undo_move_to_connect,
+    PathEnded, QuestionsAvailability, disable_questions, finish_move_to_connect,
+    join_questions_team, leave_hosted_team, new_questions_team, on_hosted_relay,
+    questions_availability, questions_membership, questions_only, retiring_questions_membership,
+    this_device, undo_move_to_connect,
 };
 use crate::sync::{
     DEFAULT_RELAY_URL, DeviceKey, JoinedDevice, PendingJoin, RelayRefusal, RelayUrl, SyncError,
@@ -195,18 +204,8 @@ struct Joining {
     phase: JoinPhase,
 }
 
-/// The first wait before a relay revocation that failed goes again by itself. Each
-/// further failure doubles it, up to [`REVOKE_RETRY_MOST`], plus up to a quarter at
-/// random, so the Macs of a team do not call the relay together.
-pub(crate) const REVOKE_RETRY_EVERY: Duration = Duration::from_secs(30);
-/// The longest wait between two automatic tries of one relay revocation.
-const REVOKE_RETRY_MOST: Duration = Duration::from_secs(30 * 60);
 /// How long the pending relay revocations read from the vault serve the frames.
 const REVOKE_READ_EVERY: Duration = Duration::from_secs(5);
-
-/// A pending relay revocation: the removed trusted device (UUID), the team, and the
-/// device number there.
-type RevokeKey = (String, String, u64);
 
 /// The relay revocations of one round on their way ([`revoke_round`]): one thread reads
 /// the live devices of the team, then revokes each device that it can.
@@ -215,23 +214,6 @@ struct Revoking {
     vault: String,
     keys: Vec<RevokeKey>,
     task: Task<Vec<(RevokeKey, RevokeOutcome)>>,
-}
-
-/// How the relay answered for one pending relay revocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RevokeOutcome {
-    /// The relay revoked the device at this call (a `2xx`), or this Mac, signed in as an
-    /// owner of the team, which sees every live device, sees it no more. A `404` is never
-    /// a confirmation: the relay says `404` also to a member that may not revoke the
-    /// device.
-    Confirmed,
-    /// Not confirmed, for a reason that can pass (the network, the relay): it goes
-    /// again after a wait.
-    Retry(String),
-    /// Not confirmed, for an answer that does not change by itself (the sign-in, a
-    /// conflict, another device with that number, no owner authority): no automatic
-    /// try in this vault session. Try Again or the next unlock sends it again.
-    Stop(String),
 }
 
 /// The failed tries of one pending relay revocation in this vault session.
@@ -255,26 +237,7 @@ struct RevokeRead {
     unreadable: usize,
 }
 
-/// Why a revocation was not sent or not confirmed, in the words of the end of a revoke.
-const REVOKE_OWN: &str = concat!(
-    "The relay uses that number for this ",
-    crate::computer!(),
-    ". Nothing was revoked."
-);
-const REVOKE_OTHER: &str = "The relay has another device with that number. Nothing was revoked.";
-const REVOKE_NEEDS_OWNER: &str = concat!(
-    "The relay does not show that device to this ",
-    crate::computer!(),
-    ". An owner ",
-    crate::computer!(),
-    " of the team can finish the revocation."
-);
-const REVOKE_UNCONFIRMED: &str = "The relay did not confirm the revocation.";
 const REVOKE_NOT_OPEN: &str = "The vault of the device is not open.";
-const REVOKE_SIGN_IN: &str = concat!("The relay refused this ", crate::computer!(), ".");
-const REVOKE_CONFLICT: &str = "The relay refused: the team still needs that device.";
-const REVOKE_UNREADABLE: &str = "The answer of the relay could not be read.";
-const REVOKE_LOST: &str = "The relay did not answer.";
 const REVOKE_CANNOT: &str = concat!(
     "This ",
     crate::computer!(),
@@ -373,262 +336,6 @@ fn unreadable_note(count: usize) -> Option<String> {
             "{count} removed devices cannot be read. Their relay revocations are skipped."
         )),
     }
-}
-
-fn revoke_key(pending: &PendingRelayRevocation) -> RevokeKey {
-    (
-        pending.uuid.clone(),
-        pending.team_id.clone(),
-        pending.relay_device_id,
-    )
-}
-
-/// The wait before the automatic try after `failures` failed tries: [`REVOKE_RETRY_EVERY`]
-/// doubled for each failure after the first, at most [`REVOKE_RETRY_MOST`], plus up to a
-/// quarter of it at random.
-fn revoke_wait(failures: u32) -> Duration {
-    let doublings = failures.saturating_sub(1).min(16);
-    let base = REVOKE_RETRY_EVERY
-        .saturating_mul(1u32 << doublings)
-        .min(REVOKE_RETRY_MOST);
-    let mut byte = [0u8; 1];
-    let spread = if getrandom::fill(&mut byte).is_ok() {
-        u32::from(byte[0])
-    } else {
-        0
-    };
-    base + base / 4 * spread / 255
-}
-
-/// What `GET /v1/me` says of the token of this Mac.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RelayMe {
-    owner: bool,
-    /// A member token (not an agent token).
-    member: bool,
-    team_id: Option<String>,
-    device_id: Option<u64>,
-}
-
-/// The token of a `GET /v1/me` answer (`MeView`), or `None` for an answer without its
-/// `role` and `kind`: such an answer proves nothing of the authority of this Mac.
-fn relay_me(value: &serde_json::Value) -> Option<RelayMe> {
-    Some(RelayMe {
-        owner: value["role"].as_str()? == "owner",
-        member: value["kind"].as_str()? == "member",
-        team_id: value["team_id"].as_str().map(str::to_owned),
-        device_id: value["device_id"].as_u64(),
-    })
-}
-
-/// What a round learned from `GET /v1/me`: the token, or, for a call that failed or an
-/// answer that could not be read, how that ends the revocation (as any other relay call:
-/// [`revoke_call_outcome`]). Only a token that the relay showed can prove that this Mac
-/// has no owner authority.
-type MeAnswer = Result<RelayMe, RevokeOutcome>;
-
-/// One live device of `GET /v1/devices` (`DeviceView`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveDevice {
-    id: u64,
-    member_id: Option<u64>,
-    public_key: Option<Vec<u8>>,
-    current: bool,
-}
-
-/// The live devices of `GET /v1/devices`, or `None` for an answer of another shape.
-fn live_devices(value: &serde_json::Value) -> Option<Vec<LiveDevice>> {
-    value
-        .as_array()?
-        .iter()
-        .map(|device| {
-            Some(LiveDevice {
-                id: device["id"].as_u64()?,
-                member_id: device["member_id"].as_u64(),
-                public_key: device["public_key"]
-                    .as_str()
-                    .and_then(crate::sync::decode_b64u),
-                current: device["current"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect()
-}
-
-/// The relay lists every live device of the team only to an owner; a member sees the
-/// devices of its own member. So a device that the relay does not list is not live only
-/// when this Mac's token is the member token of an owner of this team, signed in as this
-/// Mac's device (`own`).
-fn sees_every_device(me: Option<&RelayMe>, team_id: &str, own: u64) -> bool {
-    me.is_some_and(|me| {
-        me.owner && me.member && me.device_id == Some(own) && me.team_id.as_deref() == Some(team_id)
-    })
-}
-
-/// What a round does for the pending revocation of the device `target` with the relay key
-/// `sign_key`, from the live devices `live` that the relay listed to this Mac (`own`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RevokeStep {
-    /// The relay lists the device with its key: `DELETE /v1/devices/{target}`.
-    Delete,
-    /// Decided without a call.
-    Done(RevokeOutcome),
-}
-
-fn revoke_step(
-    me: Option<&MeAnswer>,
-    team_id: &str,
-    own: u64,
-    live: &[LiveDevice],
-    target: u64,
-    sign_key: &[u8],
-) -> RevokeStep {
-    if target == own
-        || live
-            .iter()
-            .any(|device| device.current && device.id == target)
-    {
-        return RevokeStep::Done(RevokeOutcome::Stop(REVOKE_OWN.to_owned()));
-    }
-    if let Some(device) = live.iter().find(|device| device.id == target) {
-        // The number names the removed device only with its key: another key is another
-        // device, which this revocation must never touch.
-        return if device.public_key.as_deref() == Some(sign_key) {
-            RevokeStep::Delete
-        } else {
-            RevokeStep::Done(RevokeOutcome::Stop(REVOKE_OTHER.to_owned()))
-        };
-    }
-    RevokeStep::Done(match me {
-        Some(Ok(me)) if sees_every_device(Some(me), team_id, own) => RevokeOutcome::Confirmed,
-        // The relay showed the token of this Mac, and it is no owner of this team as this
-        // device: it cannot see whether the device is live.
-        Some(Ok(_)) => RevokeOutcome::Stop(REVOKE_NEEDS_OWNER.to_owned()),
-        // `GET /v1/me` failed: nothing is known of the authority of this Mac.
-        Some(Err(outcome)) => outcome.clone(),
-        None => RevokeOutcome::Retry(REVOKE_UNCONFIRMED.to_owned()),
-    })
-}
-
-/// The `DELETE` of a device that the relay listed answered `404`: no confirmation by
-/// itself. The device is revoked only when the relay no longer lists it (`again`) to a
-/// Mac that sees it either way: an owner, or a device of the same member.
-fn after_not_found(
-    me: Option<&MeAnswer>,
-    team_id: &str,
-    own: u64,
-    before: &LiveDevice,
-    own_member: Option<u64>,
-    again: Option<&[LiveDevice]>,
-) -> RevokeOutcome {
-    let gone = again.is_some_and(|live| !live.iter().any(|device| device.id == before.id));
-    let same_member = before.member_id.is_some() && before.member_id == own_member;
-    let token = me.and_then(|me| me.as_ref().ok());
-    if gone && (same_member || sees_every_device(token, team_id, own)) {
-        return RevokeOutcome::Confirmed;
-    }
-    match me {
-        // The device is gone, but whether this Mac would see it is not known: the
-        // failure of `GET /v1/me` decides when it goes again.
-        Some(Err(outcome)) if gone => outcome.clone(),
-        _ => RevokeOutcome::Retry(REVOKE_UNCONFIRMED.to_owned()),
-    }
-}
-
-fn revoke_call_outcome(error: crate::sync::RelayCallError) -> RevokeOutcome {
-    use crate::sync::RelayCallError;
-    match error {
-        RelayCallError::Unreachable => RevokeOutcome::Retry(REVOKE_LOST.to_owned()),
-        RelayCallError::Relay {
-            status: 401 | 403, ..
-        } => RevokeOutcome::Stop(REVOKE_SIGN_IN.to_owned()),
-        RelayCallError::Relay { status: 409, .. } => {
-            RevokeOutcome::Stop(REVOKE_CONFLICT.to_owned())
-        }
-        RelayCallError::Relay { status: 429, .. } => {
-            RevokeOutcome::Retry(call_error(SyncError::Relay(RelayRefusal::RateLimited)))
-        }
-        RelayCallError::Relay { status, .. } => {
-            RevokeOutcome::Retry(format!("The relay answered {status}."))
-        }
-        RelayCallError::Sync(error) => RevokeOutcome::Retry(call_error(error)),
-    }
-}
-
-/// One round of relay revocations as the device `own` of `member`, on a worker thread:
-/// `GET /v1/devices` first, `GET /v1/me` when a device is not listed, then
-/// `DELETE /v1/devices/{id}` only for a device that the relay lists with the relay key of
-/// the removed device. Each pending revocation gets its answer.
-fn revoke_round(
-    member: &crate::sync::RelayMember,
-    own: u64,
-    work: Vec<(RevokeKey, Vec<u8>)>,
-) -> Vec<(RevokeKey, RevokeOutcome)> {
-    let team_id = member.team_id().to_owned();
-    let list = || -> Result<Vec<LiveDevice>, RevokeOutcome> {
-        let value = member
-            .call("GET", "/v1/devices", None, Duration::ZERO)
-            .map_err(revoke_call_outcome)?;
-        live_devices(&value).ok_or_else(|| RevokeOutcome::Retry(REVOKE_UNREADABLE.to_owned()))
-    };
-    let me = || -> MeAnswer {
-        let value = member
-            .call("GET", "/v1/me", None, Duration::ZERO)
-            .map_err(revoke_call_outcome)?;
-        relay_me(&value).ok_or_else(|| RevokeOutcome::Retry(REVOKE_UNREADABLE.to_owned()))
-    };
-    let live = match list() {
-        Ok(live) => live,
-        Err(outcome) => {
-            return work
-                .into_iter()
-                .map(|(key, _)| (key, outcome.clone()))
-                .collect();
-        }
-    };
-    let own_member = live
-        .iter()
-        .find(|device| device.current)
-        .and_then(|device| device.member_id);
-    // One `GET /v1/me` a round at most, also when it failed.
-    let mut asked: Option<MeAnswer> = None;
-    let mut out = Vec::new();
-    for (key, sign_key) in work {
-        let listed = live.iter().find(|device| device.id == key.2);
-        if listed.is_none() && asked.is_none() {
-            asked = Some(me());
-        }
-        let step = revoke_step(asked.as_ref(), &team_id, own, &live, key.2, &sign_key);
-        let outcome = match (step, listed) {
-            (RevokeStep::Done(outcome), _) => outcome,
-            (RevokeStep::Delete, Some(listed)) => {
-                let path = format!("/v1/devices/{}", key.2);
-                match member.call("DELETE", &path, None, Duration::ZERO) {
-                    Ok(_) => RevokeOutcome::Confirmed,
-                    Err(crate::sync::RelayCallError::Relay { status: 404, .. }) => {
-                        if asked.is_none() {
-                            asked = Some(me());
-                        }
-                        match list() {
-                            Ok(again) => after_not_found(
-                                asked.as_ref(),
-                                &team_id,
-                                own,
-                                listed,
-                                own_member,
-                                Some(again.as_slice()),
-                            ),
-                            // The listing failed: that failure decides when it goes again.
-                            Err(outcome) => outcome,
-                        }
-                    }
-                    Err(error) => revoke_call_outcome(error),
-                }
-            }
-            (RevokeStep::Delete, None) => RevokeOutcome::Retry(REVOKE_UNCONFIRMED.to_owned()),
-        };
-        out.push((key, outcome));
-    }
-    out
 }
 
 /// A notifications-only team that waits for the owner check. Debug shows no code.
@@ -868,7 +575,7 @@ pub(crate) fn removal_words(kind: TrustedDeviceKind, icloud: bool) -> String {
 
 impl DesktopApp {
     pub(crate) fn wake_questions(&self) {
-        if let Some(questions) = &self.owner.questions {
+        if let Some(questions) = &self.host.questions {
             questions.wake();
         }
     }
@@ -878,7 +585,7 @@ impl DesktopApp {
     /// before the check passes.
     pub(crate) fn questions_turn_on(&mut self, ctx: Option<&egui::Context>) {
         let node_origin = self.questions_node_origin();
-        let state = self.owner_ui.session.with_vault(|vault| {
+        let state = self.host.session.with_vault(|vault| {
             if vault.is_locked() {
                 return None;
             }
@@ -899,7 +606,7 @@ impl DesktopApp {
             Some((QuestionsAvailability::Removed { sync: false, .. }, _)) => {
                 // The removed key goes; this Mac joins the team again with a new one.
                 let dropped = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| disable_questions(vault).is_ok());
                 if dropped != Some(true) {
@@ -982,7 +689,7 @@ impl DesktopApp {
     /// questions wait on this Mac, and Settings › Devices shows the choices.
     pub(crate) fn questions_ended(&self) -> Option<PathEnded> {
         let ended = self
-            .owner
+            .host
             .questions
             .as_ref()
             .and_then(|questions| questions.view().ended);
@@ -992,7 +699,7 @@ impl DesktopApp {
     /// The relay of the hosted membership that "Move Approvals to Connect" keeps until the
     /// first round trip, while it waits; `None` otherwise.
     pub(crate) fn questions_connect_pending(&self) -> Option<String> {
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| retiring_questions_membership(vault).ok().flatten())
             .flatten()
@@ -1004,7 +711,7 @@ impl DesktopApp {
     /// the approvals before, and nothing new can approve.
     pub(crate) fn questions_undo_connect_move(&mut self) {
         let undone = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| undo_move_to_connect(vault).map_err(|error| error.to_string()));
         match undone {
@@ -1049,7 +756,7 @@ impl DesktopApp {
             return;
         }
         let Some(view) = self
-            .owner
+            .host
             .questions
             .as_ref()
             .map(|questions| questions.view())
@@ -1064,7 +771,7 @@ impl DesktopApp {
             return;
         }
         self.sync.relay.questions.retire_seen = seen;
-        let found = self.owner_ui.session.with_vault(|vault| {
+        let found = self.host.session.with_vault(|vault| {
             let hosted = retiring_questions_membership(vault).ok().flatten()?;
             let team = vault.questions_team().ok().flatten()?;
             (team == answered_team).then_some(hosted)
@@ -1072,7 +779,7 @@ impl DesktopApp {
         let Some(Some(hosted)) = found else {
             return;
         };
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         self.sync.relay.questions.retiring = Some(Task::spawn(Some(ctx.clone()), move || {
             let all = leave_hosted_team(&hosted);
             let mut guard = vault
@@ -1093,7 +800,7 @@ impl DesktopApp {
         let Some(origin) = self.questions_node_origin() else {
             return false;
         };
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| questions_membership(vault).ok().flatten())
             .flatten()
@@ -1123,11 +830,11 @@ impl DesktopApp {
     /// vault `id` names: the pinned node origin with its alternatives (node-pairing-v1
     /// section 6). `None` for a hosted team: today's link.
     pub(crate) fn questions_node_advertise(&self, id: &str) -> Option<(RelayUrl, String)> {
-        if self.vault_list.current.as_deref() != Some(id) {
+        if self.host.vault_list.current.as_deref() != Some(id) {
             return None;
         }
         let membership = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| questions_membership(vault).ok().flatten())
             .flatten()?;
@@ -1171,7 +878,7 @@ impl DesktopApp {
             .as_ref()
             .is_some_and(|call| call.vault == id);
         let iphone = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| {
                 vault
@@ -1211,7 +918,8 @@ impl DesktopApp {
 
     /// Whether a move of the open vault left an old entry on the hosted relay.
     pub(crate) fn questions_old_hosted_entry(&self) -> bool {
-        self.vault_list
+        self.host
+            .vault_list
             .current
             .as_deref()
             .is_some_and(|id| self.sync.relay.questions.old_hosted.contains(id))
@@ -1257,7 +965,7 @@ impl DesktopApp {
         let Some(node) = self.cloud_node() else {
             return;
         };
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         let task = Task::spawn(self.sync.relay.questions.repaint.clone(), move || {
             if via_connect {
                 // The hosted membership stays until the first round trip.
@@ -1280,7 +988,7 @@ impl DesktopApp {
     /// first step of a move when the questions go through another relay, on its own
     /// thread.
     fn questions_node_start(&mut self) {
-        let Some(id) = self.vault_list.current.clone() else {
+        let Some(id) = self.host.vault_list.current.clone() else {
             return self.set_err("Open a vault of the list first.");
         };
         let Some(node) = self.cloud_node() else {
@@ -1290,7 +998,7 @@ impl DesktopApp {
             return;
         }
         let elsewhere = self.questions_can_move();
-        let vault = self.owner_ui.session.shared_vault();
+        let vault = self.host.session.shared_vault();
         if !elsewhere {
             self.sync.relay.questions.connect_move = false;
         }
@@ -1329,7 +1037,7 @@ impl DesktopApp {
         let Some(call) = self.sync.relay.questions.node_call.take() else {
             return;
         };
-        let open = self.vault_list.current.as_deref() == Some(call.vault.as_str());
+        let open = self.host.vault_list.current.as_deref() == Some(call.vault.as_str());
         match done {
             Some(Ok(NodeDone::Team)) => {
                 self.wake_questions();
@@ -1346,7 +1054,7 @@ impl DesktopApp {
                 let start = *start;
                 // The questions still go through the hosted team here.
                 let (questions_only, watches) = self
-                    .owner_ui
+                    .host
                     .session
                     .with_vault(|vault| {
                         let only = questions_membership(vault)
@@ -1466,7 +1174,7 @@ impl DesktopApp {
     /// The sheet of a notifications-only team: a new team, or a join of the team that
     /// the vault has.
     fn questions_open_team_sheet(&mut self, ctx: Option<&egui::Context>) {
-        match self.vault_list.current.clone() {
+        match self.host.vault_list.current.clone() {
             Some(id) => self.sync_open_sheet(SyncSheet::QuestionsTeam { id }, ctx),
             None => self.set_err("Open a vault of the list first."),
         }
@@ -1481,7 +1189,7 @@ impl DesktopApp {
     /// "Send questions through the relay" goes off: no check, it takes authority away.
     /// Relay sync never changes.
     pub(crate) fn questions_turn_off(&mut self) {
-        let result = self.owner_ui.session.with_vault(|vault| {
+        let result = self.host.session.with_vault(|vault| {
             if vault.is_locked() {
                 return Err("Unlock the vault first.".to_owned());
             }
@@ -1582,7 +1290,7 @@ impl DesktopApp {
             team_id: team_id.clone(),
         };
         let checked = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| proof.check(&expected, &vault.epoch()));
         match checked {
@@ -1676,7 +1384,7 @@ impl DesktopApp {
         let Some(request) = self.sync.relay.questions.join_request.take() else {
             return self.set_err("The sheet is closed. Nothing changed.");
         };
-        if self.vault_list.current.as_deref() != Some(request.vault.as_str()) {
+        if self.host.vault_list.current.as_deref() != Some(request.vault.as_str()) {
             return self.set_err("The open vault changed. Nothing changed.");
         }
         if let Some(old) = self.sync.relay.questions.joining.take() {
@@ -1821,9 +1529,9 @@ impl DesktopApp {
                 return self.set_err("The relay gave no device number. Nothing changed.");
             }
         };
-        let open = self.vault_list.current.as_deref() == Some(vault_id);
+        let open = self.host.vault_list.current.as_deref() == Some(vault_id);
         let kept = if open {
-            self.owner_ui
+            self.host
                 .session
                 .with_vault(|vault| join_questions_team(vault, &membership, device))
                 .unwrap_or(Err(SyncError::Vault(VaultErrorKind::Locked)))
@@ -1863,14 +1571,8 @@ impl DesktopApp {
     /// On through the relay sync team `team_id` of the vault: no relay call.
     fn questions_enable_sync_team(&mut self, relay_url: &str, team_id: &str) {
         let name = device_name();
-        let result = self.owner_ui.session.with_vault(|vault| {
-            let sync = vault
-                .relay_device()?
-                .filter(|device| device.team_id == team_id && device.relay_url == relay_url);
-            if sync.is_none() {
-                return Err(SyncError::NotEnabled);
-            }
-            enable_questions(vault, &name)
+        let result = self.host.session.with_vault(|vault| {
+            crate::host::pairing::enable_sync_team(vault, relay_url, team_id, &name)
         });
         match result {
             Some(Ok(_)) => {
@@ -1891,7 +1593,9 @@ impl DesktopApp {
         let Some(new) = self.sync.relay.questions.pending.take() else {
             return self.set_err("The sheet is closed. Nothing changed.");
         };
-        if new.url != relay_url || self.vault_list.current.as_deref() != Some(new.vault.as_str()) {
+        if new.url != relay_url
+            || self.host.vault_list.current.as_deref() != Some(new.vault.as_str())
+        {
             return self.set_err("The open vault changed. Nothing changed.");
         }
         if self.sync.relay.questions.creating.is_some() {
@@ -1906,7 +1610,7 @@ impl DesktopApp {
         } = new;
         let connect = code.is_empty();
         let staged = if connect {
-            match self.owner_ui.session.with_vault(|open| {
+            match self.host.session.with_vault(|open| {
                 crate::relay::connect::prepare_connect(open, &url, &name, &device)
             }) {
                 Some(Ok(pending)) => Some(pending),
@@ -1995,18 +1699,20 @@ impl DesktopApp {
         creating: &Creating,
         result: Option<Result<RelayMembership, String>>,
     ) {
-        let open = self.vault_list.current.as_deref() == Some(creating.vault.as_str());
+        let open = self.host.vault_list.current.as_deref() == Some(creating.vault.as_str());
         let outcome = match result {
             None => Err("The relay call ended without an answer. Try again.".to_owned()),
             Some(Err(error)) => Err(error),
             Some(Ok(membership)) if open => self
-                .owner_ui
+                .host
                 .session
                 .with_vault(|vault| {
-                    if creating.connect {
-                        vault.keep_connect_result(&membership)?;
-                    }
-                    adopt_questions_team(vault, &membership, &creating.device)
+                    crate::host::pairing::keep_questions_team(
+                        vault,
+                        &membership,
+                        &creating.device,
+                        creating.connect,
+                    )
                 })
                 .unwrap_or(Err(SyncError::Vault(VaultErrorKind::Locked)))
                 .map(|_| ())
@@ -2053,7 +1759,7 @@ impl DesktopApp {
     // Unused since Settings > Devices lists every device itself (plan S2–S3, unit N7).
     #[allow(dead_code)]
     pub(crate) fn questions_devices(&mut self) -> Vec<DeviceRow> {
-        let found = self.owner_ui.session.with_vault(|vault| {
+        let found = self.host.session.with_vault(|vault| {
             if vault.is_locked() {
                 return None;
             }
@@ -2103,7 +1809,7 @@ impl DesktopApp {
     // Unused since Settings > Devices lists every device itself (plan S2–S3, unit N7).
     #[allow(dead_code)]
     pub(crate) fn questions_ask_remove(&mut self, uuid: &str, ctx: Option<&egui::Context>) {
-        match self.vault_list.current.clone() {
+        match self.host.vault_list.current.clone() {
             Some(id) => self.sync_open_sheet(
                 SyncSheet::RemoveQuestionsDevice {
                     id,
@@ -2154,7 +1860,7 @@ impl DesktopApp {
         uuid: &str,
         check: Option<(String, OwnerProof)>,
     ) -> Result<(String, Option<RevokeKey>), RemoveRefused> {
-        let found = self.owner_ui.session.with_vault(|vault| {
+        let found = self.host.session.with_vault(|vault| {
             if vault.is_locked() {
                 return Err(RemoveRefused::Locked);
             }
@@ -2302,7 +2008,7 @@ impl DesktopApp {
     /// The number in the questions team that the removed trusted device `uuid` still
     /// names, whether or not this Mac may send its revocation.
     fn questions_removed_number(&self, uuid: &str) -> Option<u64> {
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| {
                 if vault.is_locked() {
@@ -2324,8 +2030,8 @@ impl DesktopApp {
     fn questions_pending_revocations(
         &self,
     ) -> Option<(String, RelayMembership, Vec<PendingRelayRevocation>)> {
-        let vault_id = self.vault_list.current.clone()?;
-        self.owner_ui
+        let vault_id = self.host.vault_list.current.clone()?;
+        self.host
             .session
             .with_vault(|vault| {
                 if vault.is_locked() {
@@ -2352,7 +2058,7 @@ impl DesktopApp {
     /// ([`crate::vault::Vault::unreadable_removed_devices`]). 0 when the vault is locked
     /// or the questions are off.
     fn questions_read_unreadable(&self) -> usize {
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| {
                 if vault.is_locked() || !matches!(questions_membership(vault), Ok(Some(_))) {
@@ -2367,8 +2073,8 @@ impl DesktopApp {
     /// of the last poll (a frame of a new session, before its first poll, reads the vault).
     pub(crate) fn questions_unreadable_note(&self) -> Option<String> {
         let questions = &self.sync.relay.questions;
-        let epoch = self.owner_ui.session.epoch();
-        let current = self.vault_list.current.as_deref();
+        let epoch = self.host.session.epoch();
+        let current = self.host.vault_list.current.as_deref();
         let count = questions
             .revoke_read
             .as_ref()
@@ -2383,8 +2089,8 @@ impl DesktopApp {
     /// new session, before its first poll, reads the vault.
     pub(crate) fn questions_unconfirmed_revocations(&self) -> Vec<(PendingRelayRevocation, bool)> {
         let questions = &self.sync.relay.questions;
-        let epoch = self.owner_ui.session.epoch();
-        let current = self.vault_list.current.as_deref();
+        let epoch = self.host.session.epoch();
+        let current = self.host.vault_list.current.as_deref();
         let cached = questions
             .revoke_read
             .as_ref()
@@ -2410,8 +2116,8 @@ impl DesktopApp {
     /// another vault or session, or older than [`REVOKE_READ_EVERY`] (another Mac may
     /// have confirmed one).
     fn questions_read_revocations(&mut self) {
-        let epoch = self.owner_ui.session.epoch();
-        let current = self.vault_list.current.clone();
+        let epoch = self.host.session.epoch();
+        let current = self.host.vault_list.current.clone();
         let now = Instant::now();
         let fresh = self
             .sync
@@ -2598,7 +2304,7 @@ impl DesktopApp {
                 self.questions_revocation_answered(&vault_id, key, outcome);
             }
         }
-        let epoch = self.owner_ui.session.epoch();
+        let epoch = self.host.session.epoch();
         let questions = &mut self.sync.relay.questions;
         if questions.revoke_epoch != epoch {
             // A new vault session (or a lock): each revocation is tried again.
@@ -2699,7 +2405,7 @@ impl DesktopApp {
         vault_id: &str,
         key: &RevokeKey,
     ) -> Result<(), String> {
-        if self.vault_list.current.as_deref() != Some(vault_id) {
+        if self.host.vault_list.current.as_deref() != Some(vault_id) {
             return Err(REVOKE_NOT_OPEN.to_owned());
         }
         #[cfg(test)]
@@ -2710,7 +2416,7 @@ impl DesktopApp {
                 return Err(call_error(SyncError::Vault(VaultErrorKind::Storage)));
             }
         }
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| {
                 if vault.is_locked() {
@@ -2817,7 +2523,7 @@ impl DesktopApp {
     /// team: its trusted device of that team goes too, with a new question key. Returns
     /// the name of the removed trusted device.
     pub(crate) fn questions_forget_relay_device(&mut self, device_id: u64) -> Option<String> {
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| {
                 if vault.is_locked() {
@@ -2837,11 +2543,11 @@ impl DesktopApp {
     /// "Add an iPhone…": the link of the questions team as a QR code. A notifications-only
     /// team links through its own sheet; a sync team through "Add a Device…".
     pub(crate) fn questions_add_iphone(&mut self, ctx: Option<&egui::Context>) {
-        let Some(id) = self.vault_list.current.clone() else {
+        let Some(id) = self.host.vault_list.current.clone() else {
             return self.set_err("Open a vault of the list first.");
         };
         let connected = self
-            .owner_ui
+            .host
             .session
             .with_vault(|vault| questions_membership(vault).ok().flatten())
             .flatten()
@@ -2859,7 +2565,7 @@ impl DesktopApp {
     /// The D14 notice of Settings > Devices ([`free_approvals_notice`]) while the
     /// questions of the open vault go through the hosted relay, or `None`.
     pub(crate) fn questions_free_notice(&self) -> Option<String> {
-        self.owner_ui
+        self.host
             .session
             .with_vault(|vault| questions_membership(vault).ok().flatten())
             .flatten()
@@ -2871,13 +2577,13 @@ impl DesktopApp {
 /// check precedes durable staging and creation. Returns true on Escape.
 pub(super) fn team_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -> bool {
     // A vault with a questions team never gets a second one: this Mac joins it.
-    let join =
-        app.owner_ui
-            .session
-            .with_vault(|vault| match questions_availability(vault).ok()? {
-                QuestionsAvailability::JoinTeam { team_id } => Some(team_id),
-                _ => None,
-            });
+    let join = app
+        .host
+        .session
+        .with_vault(|vault| match questions_availability(vault).ok()? {
+            QuestionsAvailability::JoinTeam { team_id } => Some(team_id),
+            _ => None,
+        });
     if let Some(Some(team_id)) = join {
         return join_sheet(app, ctx, entry, &team_id);
     }
@@ -3046,7 +2752,7 @@ pub(super) fn remove_device_sheet(
     uuid: &str,
 ) -> bool {
     let device = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.trusted_device(uuid).ok().flatten())
         .flatten();
@@ -3129,6 +2835,7 @@ mod revoke_tests {
             member_id: Some(member),
             public_key: Some(key(fill)),
             current: id == OWN,
+            last_seen_at: None,
         }
     }
 

@@ -1,0 +1,105 @@
+# Cards
+
+A native Mac answers service cards through the same owner check as run and
+credential questions. See [the service interfaces](README.md) for `CardDesk`,
+`CardTicket`, and the meaning of each terminal result.
+
+`{"op":"cards"}` gives the waiting cards in arrival order. The reply contains:
+
+- `questions`. Each card has an `id`, a `title`, a `source`, a list of plain-text
+  `facts`, and `seconds_left`. `read_only` marks a request from another Mac.
+  `can_allow` says whether the owner can allow the request. `device` names the
+  other Mac. `notification_key` identifies the remote request to open after a click.
+  `rows` supplies plain-text `label` and `value` fields with a `kind` for each
+  row. The kinds are `value`, `delete`, `production`, `destinations`, `origin`,
+  `recipient`, `target`, and `detail`. A `target` row contains an account,
+  credential, or similar value that the panel shows in full. Each destination
+  and recipient gets its own row. The panel keeps `detail` rows in Details. It places
+  `warnings` outside the scroll area and shows `mail_body` in a separate box.
+  `choices` lists the plain-text `label` and `detail` of each account. Its index
+  identifies the account. `auto_start` gives the panel permission to start one
+  automatic check when the card is visible.
+- `attempt`. The current or last answer attempt, or null. It uses the
+  [questions attempt fields](questions.md). The card answer `allow` appears as
+  `once` in the attempt.
+- `interrupted_run`. The run ID whose automatic check ended or was blocked
+  before it started for a service card, or null. Cards with `priority: true` go in front of this run. The run stays
+  in the queue.
+- `interruption`. A number that grows each time Rust records an interruption, or
+  null when `interrupted_run` is null. Two interruptions of the same run have
+  different numbers, so the panel acts on each one once. The panel does not
+  leave a run that the owner opened from the menu or a notification. See
+  [fixtures/cards.json](fixtures/cards.json).
+
+The first row of a group of target rows (`destinations`, `origin`, `recipient`,
+or `target`) has the label; the next rows of the group have an empty label. The
+panel shows the count in the label, for example "Destinations (10)". If the card
+body does not fit, Allow and the automatic check wait until the last target
+value, including the last untyped fact, was visible. Deny, Later, and Close do
+not wait.
+
+`{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
+The reply contains `state: "checking"` and the numeric `attempt` ID. The
+`deny` answer also returns an attempt because some requests need a service reply.
+A read-only card cannot receive either answer. A second owner check cannot start
+while a card check is active.
+
+For a card with several accounts, the panel starts with no selection. The Allow
+button becomes available after the owner selects an account. Send its zero-based
+index in `choice` with the Allow answer. Rust binds the owner check to the action
+for that index. A missing or invalid index is refused. The selection cannot change
+during the check. A card with one account needs no index in the Allow answer.
+
+Use `post_choice(card, choices)` to post an account list. An empty list returns
+`Denied`. A single account behaves like `post` for that account. After
+`try_take` returns `Passed`, `chosen()` gives the index for a choice card.
+Other results leave `chosen()` empty. `is_busy()` reports a waiting service
+card, a check that the owner started or acted on, or a run answer that started
+its commit. Selecting Use Passphrase, first entering text, or submitting the
+passphrase makes an automatic check the owner's. An untouched automatic check
+and a local list entry that only waits do not make the desk busy.
+
+Posting more than 256 facts returns `Denied`, which the service sees like an
+owner refusal. The core keeps all facts for a
+card that fits this count. If a target value exceeds the display limit of 2,000
+characters, `can_allow` is false and Rust refuses Allow. An untyped service
+fact can contain a target, so the same limit applies to every service fact.
+
+The panel sends `auto: true` only for an eligible service card at the front
+of the queue. Browser debugging, cards with several accounts, and cards with
+more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
+window covers an explicit click, the panel waits for the click. After an
+explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
+existing browser gesture, AutoFill, browser debugging, or local owner policy
+to the exact action. A successful fresh card check can open the owner window
+under the existing policy. Mail task approvals always need a fresh check.
+
+The panel waits about one second after a service card becomes visible before
+it requests an automatic check. It does not retry `busy`. An accepted automatic
+start can only occur once for each card, including if the owner opens it again
+after Later. A busy reply before a check starts does not use this one start.
+
+The owner check uses `subject: "card"` and puts the card ID in `question`.
+Use the existing `owner_check_finish` operation. Three incorrect passphrases
+end the check. A reply for a closed check cannot authorize anything.
+
+A service card usually waits behind the displayed request. A browser or AutoFill
+card ends an automatic run check that has not started its commit. The run keeps
+its place and stays unanswered. The panel shows the service card first and can start its
+check when the shared prompt is free. Later hides only the current card.
+
+If the peer disconnects, the deadline passes, or the vault session changes,
+Rust removes the card and discards later proof. The service checks its own
+request again before it uses a proof. Its service keeps the secret values.
+
+A mail task presents From, all recipients, Subject, Purpose, and the complete
+body. Allow stays off until the end of the body is visible. Allow lets Apassy
+decide individual sends.
+
+`{"op":"notification_activation"}` reads one pending notification click. The
+result contains `route: null` or a route with `kind` and an optional `id`.
+The kinds are `run`, `credential`, `remote`, `history`, `history_activity`,
+`updates`, `requests`, and `unlock`. A `history_activity` ID identifies an
+activity, so the panel opens History without a decision ID. A click grants no
+authority. `notification_activated` asks the notification watcher to check
+for new clicks when the app becomes active.

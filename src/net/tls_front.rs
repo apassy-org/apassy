@@ -782,11 +782,26 @@ impl Conn for TcpStream {
 /// client's, which no listener reads. `stop` ends the pump (the tunnel stops). It returns
 /// when the connection ended.
 pub fn serve_connection<C: Conn>(
+    conn: C,
+    config: Arc<ServerConfig>,
+    target: SocketAddr,
+    limits: FrontLimits,
+    stop: &Arc<AtomicBool>,
+) {
+    serve_connection_registered(conn, config, target, limits, stop, |_, _| Some(()));
+}
+
+/// As `serve_connection`, with process-local attribution installed before any
+/// decrypted byte reaches the backend. `register` returns a lifetime guard, or
+/// `None` to reject the stream. No caller-supplied HTTP header is trusted here.
+/// The guard remains alive until the pump closes the backend connection.
+pub fn serve_connection_registered<C: Conn, G>(
     mut conn: C,
     config: Arc<ServerConfig>,
     target: SocketAddr,
     limits: FrontLimits,
     stop: &Arc<AtomicBool>,
+    register: impl FnOnce(SocketAddr, SocketAddr) -> Option<G>,
 ) {
     if !target.ip().to_canonical().is_loopback() {
         let _ = conn.shutdown(Shutdown::Both);
@@ -810,6 +825,15 @@ pub fn serve_connection<C: Conn>(
         return;
     };
     let _ = target.set_nodelay(true);
+    let _attribution = match (target.local_addr(), target.peer_addr()) {
+        (Ok(source), Ok(listener)) => register(source, listener),
+        _ => None,
+    };
+    if _attribution.is_none() {
+        let _ = conn.shutdown(Shutdown::Both);
+        let _ = target.shutdown(Shutdown::Both);
+        return;
+    }
     // Before the first byte to the target: the relay reads the request only after it.
     let server_name = tls.server_name().map(str::to_owned);
     let _entry = match (target.local_addr(), target.peer_addr()) {

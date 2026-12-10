@@ -36,10 +36,23 @@ use tempfile::TempDir;
 const PASS: &str = "synthetic-upgrade-pass";
 const NEW_PASS: &str = "synthetic-upgrade-new-pass";
 const WRONG: &str = "synthetic-upgrade-wrong";
-const CURRENT: i64 = 36;
+const CURRENT: i64 = apassy::vault::SCHEMA_VERSION;
 /// Schema 18: folders, before trusted devices. Never released.
 const MID: i64 = 18;
 const OLD: i64 = 17;
+
+/// Fixture rollback of schema 38 refuses to erase owner authority or a restore barrier.
+const SCHEMA38_ONLY: &str = "
+CREATE TEMP TABLE no_active_approval (n INTEGER CHECK(n = 0));
+INSERT INTO no_active_approval SELECT
+    (SELECT count(*) FROM owner_approval_key) +
+    (SELECT count(*) FROM owner_approval_restore WHERE device_uuid = '*') +
+    (SELECT count(*) FROM standalone_sync_restore);
+DROP TABLE no_active_approval;
+DROP TABLE owner_approval_key;
+DROP TABLE owner_approval_restore;
+DROP TABLE standalone_sync_restore;
+";
 
 /// What a file of schema 35 has and a file of schema 34 has not (`src/vault/schema35.rs`):
 /// the public links, and several folders per credential with tombstones. The way back
@@ -211,6 +224,19 @@ fn set_schema(path: &Path, passphrase: &str, version: i64, digest: bool) {
         content_digest(&conn),
         "the test digest is the algorithm of the app"
     );
+    if version < 38 {
+        // Never synthesize an older copy by erasing an enrollment or restore barrier.
+        conn.execute_batch(SCHEMA38_ONLY).unwrap();
+    }
+    if version < 37 {
+        conn.execute_batch(
+            "DROP TABLE answer_clock;
+             DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
+             ALTER TABLE owner_answer DROP COLUMN unlock_id;
+             ALTER TABLE owner_answer DROP COLUMN expires_at;",
+        )
+        .unwrap();
+    }
     if version < 36 {
         // Schema 36: the programs that the owner allowed (`src/vault/schema36.rs`).
         conn.execute_batch(

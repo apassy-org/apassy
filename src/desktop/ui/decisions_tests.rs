@@ -67,8 +67,8 @@ fn two_macs() -> TwoMacs {
     let b_data = sender_dir.path().join("relay-b");
     std::fs::create_dir_all(&a_data).unwrap();
     std::fs::create_dir_all(&b_data).unwrap();
-    let a_shared = asker.owner_ui.session.shared_vault();
-    let b_shared = sender.owner_ui.session.shared_vault();
+    let a_shared = asker.host.session.shared_vault();
+    let b_shared = sender.host.session.shared_vault();
     let a_path = a_shared
         .lock()
         .unwrap()
@@ -137,13 +137,13 @@ fn two_macs() -> TwoMacs {
         tick: Duration::from_millis(25),
         ..Default::default()
     };
-    asker.owner.questions = Some(QuestionsWorker::start(
+    asker.host.questions = Some(QuestionsWorker::start(
         Arc::clone(&queue),
         Arc::clone(&a_shared),
         asker.owner_gate(),
         config.clone(),
     ));
-    sender.owner.questions = Some(QuestionsWorker::start(
+    sender.host.questions = Some(QuestionsWorker::start(
         Arc::new(ApprovalQueue::new()),
         b_shared,
         sender.owner_gate(),
@@ -191,7 +191,7 @@ fn remote_classify_and_comment_buttons_settle_the_asking_mac() {
         let start = Instant::now();
         let remote = loop {
             if let Some(remote) = sender
-                .owner
+                .host
                 .questions
                 .as_ref()
                 .unwrap()
@@ -313,7 +313,7 @@ fn run(agent: &str, question: QuestionInfo) -> PendingRun {
 /// The queue of a running broker for the app.
 fn queue_of(app: &mut DesktopApp, dir: &TempDir) -> Arc<ApprovalQueue> {
     app.start_broker(&socket_dir(dir));
-    let BrokerState::Running(handle) = &app.broker else {
+    let BrokerState::Running(handle) = &app.host.broker else {
         panic!("the broker did not start");
     };
     Arc::clone(handle.approvals())
@@ -337,7 +337,7 @@ fn ask_with_evaluation(
     offer: Option<EvaluationOffer>,
 ) -> (Waiter, PendingRun) {
     let before: Vec<u64> = queue.pending().iter().map(|run| run.id).collect();
-    let epoch = app.owner_ui.session.epoch().expect("unlocked");
+    let epoch = app.host.session.epoch().expect("unlocked");
     let waiter = {
         let queue = Arc::clone(queue);
         std::thread::spawn(move || {
@@ -885,11 +885,7 @@ fn stricter_answers_need_no_owner_check() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     let queue = queue_of(&mut app, &dir);
-    let (agent, _) = app
-        .owner_ui
-        .session
-        .register_agent("UI agent")
-        .expect("agent");
+    let (agent, _) = app.host.session.register_agent("UI agent").expect("agent");
     let ctx = egui::Context::default();
 
     let (waiter, pending) = ask(
@@ -906,7 +902,7 @@ fn stricter_answers_need_no_owner_check() {
     let settled = waiter.join().expect("waiter").expect("an answer");
     assert_eq!(settled.outcome, ApprovalOutcome::Denied);
     let exceptions = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_exceptions(agent.id))
         .expect("open")
@@ -936,7 +932,7 @@ fn stricter_answers_need_no_owner_check() {
     assert!(app.owner.check.is_none());
     waiter.join().expect("waiter").expect("an answer");
     let standing = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_exceptions(agent.id))
         .expect("open")
@@ -998,7 +994,7 @@ fn a_correction_toward_development_needs_the_owner_check() {
     }
     assert!(!text.contains("Dismiss with comment"), "{text}");
     let environment = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .declaration(item_id)
             .expect("read")
@@ -1056,11 +1052,11 @@ fn the_agent_page_saves_the_note_and_removes_an_exception_after_the_check() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     let (agent, _) = app
-        .owner_ui
+        .host
         .session
         .register_agent("CI on GitHub")
         .expect("agent");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent.id, item_id, ExceptionKind::Never))
         .expect("open")
@@ -1101,7 +1097,7 @@ fn the_agent_page_saves_the_note_and_removes_an_exception_after_the_check() {
         assert!(!text.contains(absent), "{absent}: {text}");
     }
     // A connected agent without "only these items" sees each credential name.
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.set_agent_sees_all(agent.id, true))
         .expect("open")
@@ -1122,7 +1118,7 @@ fn the_agent_page_saves_the_note_and_removes_an_exception_after_the_check() {
     agents::save_note(&mut app, agent.id);
     assert!(app.owner.check.is_none());
     let note = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_note(agent.id))
         .expect("open")
@@ -1131,7 +1127,7 @@ fn the_agent_page_saves_the_note_and_removes_an_exception_after_the_check() {
 
     // Removing "Never" gives authority back: the owner check first.
     let exceptions = |app: &DesktopApp| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.agent_exceptions(agent.id))
             .expect("open")
@@ -1156,7 +1152,7 @@ fn the_agent_page_saves_the_note_and_removes_an_exception_after_the_check() {
     assert!(exceptions(&app).is_empty());
 
     // A listed item goes without a check: the agent sees less.
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent.id, item_id, ExceptionKind::Only))
         .expect("open")
@@ -1235,8 +1231,8 @@ fn decisions_and_agents_draw_at_every_size_with_and_without_content() {
             "left to answer",
         ],
     );
-    let (agent, _) = app.owner_ui.session.register_agent("Codex").expect("agent");
-    app.owner_ui
+    let (agent, _) = app.host.session.register_agent("Codex").expect("agent");
+    app.host
         .session
         .with_vault(|vault| vault.add_agent_exception(agent.id, item_id, ExceptionKind::AlwaysAsk))
         .expect("open")
@@ -1461,7 +1457,7 @@ fn fake(prefix: &str, len: usize) -> String {
 /// request. Returns the agent ID and the request ID.
 fn ask_for_key(app: &mut DesktopApp, agent: &str, name: &str, where_to_get: &str) -> (u64, u64) {
     let known = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.credential_requests(false))
         .expect("open")
@@ -1471,17 +1467,10 @@ fn ask_for_key(app: &mut DesktopApp, agent: &str, name: &str, where_to_get: &str
         .map(|request| request.agent_id);
     let agent_id = match known {
         Some(id) => id,
-        None => {
-            app.owner_ui
-                .session
-                .register_agent(agent)
-                .expect("agent")
-                .0
-                .id
-        }
+        None => app.host.session.register_agent(agent).expect("agent").0.id,
     };
     let request = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             vault.open_credential_request(&NewCredentialRequest {
@@ -1501,7 +1490,7 @@ fn ask_for_key(app: &mut DesktopApp, agent: &str, name: &str, where_to_get: &str
 }
 
 fn request_of(app: &DesktopApp, id: u64) -> CredentialRequest {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.credential_request(id))
         .expect("open")
@@ -1515,7 +1504,7 @@ fn propose(
     proposed: &str,
     facts: serde_json::Value,
 ) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.propose_correction(item_id, kind, proposed, &facts))
         .expect("open")
@@ -1524,7 +1513,7 @@ fn propose(
 }
 
 fn correction_of(app: &DesktopApp, item_id: u64, id: u64) -> Correction {
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| vault.item_corrections(item_id))
         .expect("open")
@@ -1535,7 +1524,7 @@ fn correction_of(app: &DesktopApp, item_id: u64, id: u64) -> Correction {
 }
 
 fn environment_of(app: &DesktopApp, item_id: u64) -> Option<crate::vault::Environment> {
-    app.owner_ui
+    app.host
         .session
         .declaration(item_id)
         .expect("read")
@@ -1652,7 +1641,7 @@ fn save_adds_the_item_with_the_request_origin_and_settles_the_request() {
     assert_eq!(saved.state, CredentialRequestState::Saved);
     let item_id = saved.item_id.expect("the saved item");
     let origin = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.item_origin(item_id))
         .expect("open")
@@ -1662,13 +1651,13 @@ fn save_adds_the_item_with_the_request_origin_and_settles_the_request() {
     assert_eq!(origin.origin.agent_id, agent_id);
     assert_eq!(origin.origin.project_label, "acme-billing");
     let own = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_owns_item(agent_id, item_id))
         .expect("open")
         .expect("read");
     assert!(!own, "the owner pasted the value: not the agent's own item");
-    let details = app.owner_ui.session.details(item_id).expect("details");
+    let details = app.host.session.details(item_id).expect("details");
     assert_eq!(details.name, "Stripe test key");
     assert!(
         app.status_text.contains("Saved Stripe test key for Codex."),
@@ -1715,7 +1704,7 @@ fn not_now_dismisses_the_request() {
     let (text, _) = frames(&mut app, DEFAULT, 2);
     assert!(text.contains("The agent did not say"), "{text}");
 
-    let items_before = app.owner_ui.session.search("").expect("search").len();
+    let items_before = app.host.session.search("").expect("search").len();
     let ctx = egui::Context::default();
     let request = request_of(&app, first);
     decisions::apply_request(&mut app, &ctx, &request, RequestAnswer::NotNow);
@@ -1725,7 +1714,7 @@ fn not_now_dismisses_the_request() {
         CredentialRequestState::Dismissed
     );
     assert_eq!(
-        app.owner_ui.session.search("").expect("search").len(),
+        app.host.session.search("").expect("search").len(),
         items_before
     );
     assert!(
@@ -1823,7 +1812,7 @@ fn suggestions_accept_a_stricter_value_at_once_and_a_looser_one_after_the_check(
         CorrectionState::Open
     );
     // The session refuses a looser answer without a proof, also when called directly.
-    let refused = app.owner_ui.session.answer_correction(
+    let refused = app.host.session.answer_correction(
         development,
         item_id,
         CorrectionAnswer::Accepted,
@@ -1843,7 +1832,7 @@ fn suggestions_accept_a_stricter_value_at_once_and_a_looser_one_after_the_check(
         CorrectionState::Accepted
     );
     let sources = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.declaration_sources(item_id))
         .expect("open")
@@ -1905,7 +1894,7 @@ fn suggestions_accept_a_stricter_value_at_once_and_a_looser_one_after_the_check(
     );
     assert!(app.owner.check.is_none());
     let declaration = app
-        .owner_ui
+        .host
         .session
         .declaration(item_id)
         .expect("read")
@@ -1943,7 +1932,7 @@ fn ignore_needs_the_check_only_when_it_restores_a_looser_environment() {
     assert!(app.status_text.contains("Ignored."), "{}", app.status_text);
 
     // The use log raised the item from development to production until the answer.
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault.set_declaration_environment(item_id, crate::vault::Environment::Production)
@@ -2141,11 +2130,11 @@ fn unlock_prunes_the_previous_values_that_are_no_longer_valid() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     let (agent, _) = app
-        .owner_ui
+        .host
         .session
         .register_agent("Prune agent")
         .expect("agent");
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault
@@ -2182,10 +2171,10 @@ fn unlock_prunes_the_previous_values_that_are_no_longer_valid() {
                 .expect("use");
         })
         .expect("open");
-    app.owner_ui.session.lock().expect("lock");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.lock().expect("lock");
+    app.host.session.unlock(PASS).expect("unlock");
     let left = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.prune_previous_values())
         .expect("open")
@@ -2254,7 +2243,7 @@ fn an_unenrolled_remote_mac_keeps_its_card_but_cannot_open_a_grant_prompt() {
     // The questions waiter of the app, without a relay membership: it calls no relay.
     let worker = QuestionsWorker::start(
         Arc::clone(&queue),
-        app.owner_ui.session.shared_vault(),
+        app.host.session.shared_vault(),
         app.owner_gate(),
         QuestionsConfig {
             question_wait: Duration::from_secs(300),
@@ -2270,7 +2259,7 @@ fn an_unenrolled_remote_mac_keeps_its_card_but_cannot_open_a_grant_prompt() {
     pending.id = 41;
     let opened = remote_opened(&pending);
     let remote_id = worker.insert_remote_for_test(opened.clone());
-    app.owner.questions = Some(worker);
+    app.host.questions = Some(worker);
     app.place = Place::Decisions;
     let ctx = egui::Context::default();
 
@@ -2299,7 +2288,7 @@ fn an_unenrolled_remote_mac_keeps_its_card_but_cannot_open_a_grant_prompt() {
     assert!(past.is_empty(), "{past:?}");
 
     // "Allow Once": the owner check of this Mac for exactly this answer.
-    let remote = app.owner.questions.as_ref().expect("worker").view().remote[0].clone();
+    let remote = app.host.questions.as_ref().expect("worker").view().remote[0].clone();
     decisions::apply_remote(&mut app, &ctx, &remote, Answer::Once);
     assert!(
         app.owner.check.is_none(),
@@ -2349,7 +2338,7 @@ fn a_question_of_another_mac_opens_from_its_notification_and_from_the_small_wind
     let queue = queue_of(&mut app, &dir);
     let worker = QuestionsWorker::start(
         Arc::clone(&queue),
-        app.owner_ui.session.shared_vault(),
+        app.host.session.shared_vault(),
         app.owner_gate(),
         QuestionsConfig {
             question_wait: Duration::from_secs(300),
@@ -2366,7 +2355,7 @@ fn a_question_of_another_mac_opens_from_its_notification_and_from_the_small_wind
     let opened = remote_opened(&pending);
     let qid = opened.record.qid.clone();
     let remote_id = worker.insert_remote_for_test(opened);
-    app.owner.questions = Some(worker);
+    app.host.questions = Some(worker);
 
     // The owner is on another page: the question of the other Mac comes forward.
     app.place = Place::Overview;
@@ -2378,8 +2367,8 @@ fn a_question_of_another_mac_opens_from_its_notification_and_from_the_small_wind
     app.place = Place::Overview;
     let at = |key| NotificationDestination::Event {
         key,
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     };
     let known = at(EventKey::Remote(remote_key(&qid)));
     let unknown = at(EventKey::Remote(remote_key("another-qid")));
@@ -2540,9 +2529,9 @@ fn a_click_on_a_question_notification_opens_it_and_the_notifier_rests() {
     let notifier = dir.path().join("notifier");
     std::fs::write(&notifier, CLICKABLE_NOTIFIER).expect("fake notifier");
     std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    app.owner.notifications = Some(NotificationCenter::start(
+    app.host.notifications = Some(NotificationCenter::start(
         Arc::clone(&queue),
-        app.owner_ui.session.shared_vault(),
+        app.host.session.shared_vault(),
         NativeHelper::with_paths(&notifier, &notifier),
         || {},
     ));
@@ -2630,8 +2619,8 @@ fn notification_navigation_never_replaces_a_settled_request_with_a_newer_one() {
     );
     let destination = NotificationDestination::Event {
         key: EventKey::Request(u64::MAX),
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     };
     decisions::route_notification(&mut app, destination);
     frames(&mut app, DEFAULT, 3);
@@ -2641,8 +2630,8 @@ fn notification_navigation_never_replaces_a_settled_request_with_a_newer_one() {
     assert_eq!(decisions::selected_key(&app), None);
     let destination = NotificationDestination::Event {
         key: EventKey::Request(newer),
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     };
     decisions::route_notification(&mut app, destination);
     frames(&mut app, DEFAULT, 3);
@@ -2659,8 +2648,8 @@ fn queued_notification_is_downgraded_across_lock_and_vault_switch_with_reused_id
     super::poll_notifications(&mut app);
     app.ui.notification_destination = Some(NotificationDestination::Event {
         key: EventKey::Request(request_a),
-        vault_path: app.owner_ui.session.vault_path().unwrap(),
-        session_epoch: app.owner_ui.session.epoch().unwrap(),
+        vault_path: app.host.session.vault_path().unwrap(),
+        session_epoch: app.host.session.epoch().unwrap(),
     });
     app.lock_vault(None);
     super::poll_notifications(&mut app);
@@ -2668,11 +2657,11 @@ fn queued_notification_is_downgraded_across_lock_and_vault_switch_with_reused_id
         app.ui.notification_destination,
         Some(NotificationDestination::Requests)
     ));
-    app.owner_ui
+    app.host
         .session
         .create_file(&dir.path().join("other-notification-vault.db"), PASS)
         .expect("create B");
-    app.owner_ui.session.unlock(PASS).expect("unlock B");
+    app.host.session.unlock(PASS).expect("unlock B");
     app.reset_vault_state(None);
     let (_, request_b) = ask_for_key(&mut app, "Agent B", "Request B", "https://example.com");
     assert_eq!(request_a, request_b, "Independent vaults reuse numeric IDs");
@@ -2692,15 +2681,15 @@ fn owner_window_allow_once_requires_each_click_and_skips_only_touch_id() {
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     let queue = queue_of(&mut app, &dir);
     let (agent, _) = app
-        .owner_ui
+        .host
         .session
         .register_agent("Synthetic window agent")
         .unwrap();
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::OneMinute);
     window.observe(true);
-    app.owner_ui.session.lock().unwrap();
-    app.owner_ui.session.unlock(PASS).unwrap();
+    app.host.session.lock().unwrap();
+    app.host.session.unlock(PASS).unwrap();
     window.observe(true);
     let ctx = egui::Context::default();
     let (waiter, pending) = ask(
@@ -2762,11 +2751,11 @@ fn owner_window_development_requires_a_live_exact_question_click() {
             question(vec![unknown], &[AnswerKind::CorrectEnvironment]),
         ),
     );
-    let window = app.owner_ui.session.owner_window.clone();
+    let window = app.host.session.owner_window.clone();
     window.configure(OwnerFrequency::UntilLock);
     window.observe(true);
     window.seed(
-        app.owner_ui.session.epoch().unwrap(),
+        app.host.session.epoch().unwrap(),
         CheckMethod::Passphrase,
         window.generation(),
     );
@@ -2836,13 +2825,13 @@ fn development_rechecks_the_question_after_vault_contention() {
                     question(vec![unknown], &[AnswerKind::CorrectEnvironment]),
                 );
                 let (waiter, pending) = ask(&app, &queue, 1, template.clone());
-                let epoch = app.owner_ui.session.epoch().unwrap();
+                let epoch = app.host.session.epoch().unwrap();
                 let action = OwnerAction::QuestionDevelopment {
                     run_id: pending.id,
                     item_id,
                 };
                 let proof = if reuse {
-                    let window = &app.owner_ui.session.owner_window;
+                    let window = &app.host.session.owner_window;
                     window.configure(OwnerFrequency::UntilLock);
                     window.observe(true);
                     window.seed(epoch, CheckMethod::Passphrase, window.generation());
@@ -2854,8 +2843,8 @@ fn development_rechecks_the_question_after_vault_contention() {
                         .authorize(action, OwnerCheck::passphrase(PASS))
                         .unwrap()
                 };
-                let before = app.owner_ui.session.declaration(item_id).unwrap();
-                let vault = app.owner_ui.session.shared_vault();
+                let before = app.host.session.declaration(item_id).unwrap();
+                let vault = app.host.session.shared_vault();
                 let q = Arc::clone(&queue);
                 let id = pending.id;
                 let (held_tx, held_rx) = mpsc::channel();
@@ -2908,7 +2897,7 @@ fn development_rechecks_the_question_after_vault_contention() {
                     "initial validation succeeds"
                 );
                 validated_tx.send(()).unwrap();
-                let result = app.owner_ui.session.correct_environment(
+                let result = app.host.session.correct_environment(
                     &queue,
                     &pending,
                     item_id,
@@ -2919,7 +2908,7 @@ fn development_rechecks_the_question_after_vault_contention() {
                 if end == "happy" {
                     result.unwrap();
                     assert_eq!(
-                        app.owner_ui.session.declaration(item_id).unwrap(),
+                        app.host.session.declaration(item_id).unwrap(),
                         before,
                         "the broker persists classification after its final baseline check"
                     );
@@ -2929,7 +2918,7 @@ fn development_rechecks_the_question_after_vault_contention() {
                     );
                 } else {
                     assert_eq!(result.unwrap_err().code, "not_waiting");
-                    assert_eq!(app.owner_ui.session.declaration(item_id).unwrap(), before);
+                    assert_eq!(app.host.session.declaration(item_id).unwrap(), before);
                 }
                 for run in queue.pending() {
                     queue.deny(run.id);
@@ -2966,9 +2955,9 @@ fn fresh_biometry_probe_recovers_and_ignores_old_dialogs() {
         },
         &ctx,
     );
-    assert!(!app.owner.touch_id_ready());
+    assert!(!app.touch_id_ready());
     // A missing synthetic helper cannot touch a real helper, vault or keychain.
-    app.owner.helper = Some(NativeHelper::with_paths(
+    app.host.helper = Some(NativeHelper::with_paths(
         dir.path().join("missing"),
         dir.path().join("missing"),
     ));
@@ -2980,7 +2969,7 @@ fn fresh_biometry_probe_recovers_and_ignores_old_dialogs() {
         },
         &ctx,
     );
-    assert!(!app.owner.touch_id_ready(), "stale result is ignored");
+    assert!(!app.touch_id_ready(), "stale result is ignored");
     app.finish_biometry_probe(
         identity,
         NativeState {
@@ -2990,7 +2979,7 @@ fn fresh_biometry_probe_recovers_and_ignores_old_dialogs() {
         &ctx,
     );
     assert!(
-        app.owner.touch_id_ready(),
+        app.touch_id_ready(),
         "next fresh probe replaces startup failure"
     );
     assert!(
@@ -3056,11 +3045,11 @@ fn durable_and_evaluation_answers_reuse_global_window_only_while_valid() {
                 ),
                 (choice == 2).then_some(offer.clone()),
             );
-            let w = app.owner_ui.session.owner_window.clone();
+            let w = app.host.session.owner_window.clone();
             w.configure(policy);
             w.observe(true);
             w.seed(
-                app.owner_ui.session.epoch().unwrap(),
+                app.host.session.epoch().unwrap(),
                 CheckMethod::Passphrase,
                 w.generation(),
             );
@@ -3251,7 +3240,7 @@ fn a_past_decision_opens_its_why_while_a_question_waits() {
 
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
-    app.owner_ui
+    app.host
         .session
         .with_vault(|vault| {
             vault
@@ -3546,7 +3535,7 @@ fn a_next_time_button_acts_and_the_detail_follows() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
     let agent = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| {
             let agent = vault.register_agent("Claude Code").expect("agent").0.id;
@@ -3609,7 +3598,7 @@ fn a_next_time_button_acts_and_the_detail_follows() {
     assert!(text.contains("Remove…"), "{text}");
     assert!(!text.contains("Next uses by Claude Code"), "{text}");
     let view = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| vault.agent_view(agent))
         .expect("open")
@@ -3627,7 +3616,7 @@ mod window_check {
 
     use super::*;
     use crate::broker::approvals::{CheckMethod, OwnerAction, OwnerAuthError, OwnerProof};
-    use crate::desktop::owner_check::{OwnerRequest, QuestionTarget, Task};
+    use crate::desktop::owner_check::{OwnerRequest, Task};
     use crate::native::AuthCancel;
 
     type Shown = (String, Vec<(String, Pos2)>);
@@ -4071,7 +4060,7 @@ mod window_check {
         );
         let (second_waiter, second) = {
             let before: Vec<u64> = queue.pending().iter().map(|run| run.id).collect();
-            let epoch = app.owner_ui.session.epoch().expect("unlocked");
+            let epoch = app.host.session.epoch().expect("unlocked");
             let pending = run(
                 "Claude Code",
                 question(vec![item(item_id, "Guarded key")], &[]),
@@ -4158,11 +4147,11 @@ mod window_check {
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let window = app.owner_ui.session.owner_window.clone();
+        let window = app.host.session.owner_window.clone();
         window.configure(OwnerFrequency::OneMinute);
         window.observe(true);
-        app.owner_ui.session.lock().unwrap();
-        app.owner_ui.session.unlock(PASS).unwrap();
+        app.host.session.lock().unwrap();
+        app.host.session.unlock(PASS).unwrap();
         window.observe(true);
         let (waiter, pending) = guarded(&app, &queue, item_id, 1, "Codex");
         let screen = WindowScreen::new();
@@ -4285,7 +4274,7 @@ mod window_check {
         app.prepare_owner(OwnerRequest::Reveal { item_id }, None, false);
         screen.press_in_main(&mut app, Key::L, Modifiers::COMMAND);
         assert!(
-            !app.owner_ui.session.is_locked(),
+            !app.host.session.is_locked(),
             "a check over the main window"
         );
         app.close_owner_check(None);
@@ -4295,21 +4284,21 @@ mod window_check {
         assert_eq!(open_check(&app).and_then(|(_, auto)| auto), Some(true));
         let (_send, cancel) = touch_id_running(&mut app, Err(OwnerAuthError::TouchIdCancelled));
         screen.press_in_main(&mut app, Key::L, Modifiers::COMMAND);
-        assert!(app.owner_ui.session.is_locked(), "⌘L locks");
+        assert!(app.host.session.is_locked(), "⌘L locks");
         assert!(app.owner.check.is_none(), "the check ends");
         assert!(cancel.is_cancelled(), "Touch ID stops");
         assert_eq!(outcome(waiter), ApprovalOutcome::Invalidated);
 
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.unlock(PASS).expect("unlock");
         let (waiter, _) = guarded(&app, &queue, item_id, 1, "Codex");
         screen.frames(&mut app, 3);
         assert_eq!(open_check(&app).and_then(|(_, auto)| auto), Some(true));
-        app.auto_lock.policy = LockPolicy::Session;
+        app.host.auto_lock.policy = LockPolicy::Session;
         app.poll_auto_lock(&screen.ctx);
-        assert!(!app.owner_ui.session.is_locked());
-        app.auto_lock.source.record(None, true);
+        assert!(!app.host.session.is_locked());
+        app.host.auto_lock.source.record(None, true);
         app.poll_auto_lock(&screen.ctx);
-        assert!(app.owner_ui.session.is_locked(), "a screen lock locks");
+        assert!(app.host.session.is_locked(), "a screen lock locks");
         assert!(app.owner.check.is_none(), "the check ends");
         assert_eq!(outcome(waiter), ApprovalOutcome::Invalidated);
     }
@@ -4324,11 +4313,11 @@ mod window_check {
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let window = app.owner_ui.session.owner_window.clone();
+        let window = app.host.session.owner_window.clone();
         window.configure(OwnerFrequency::OneMinute);
         window.observe(true);
         window.invalidate();
-        let epoch = app.owner_ui.session.epoch().expect("unlocked");
+        let epoch = app.host.session.epoch().expect("unlocked");
         assert!(!window.covers(epoch));
         let (first_waiter, first) = guarded(&app, &queue, item_id, 1, "Codex");
         let (second_waiter, second) = guarded(&app, &queue, item_id, 2, "Claude Code");
@@ -4448,15 +4437,15 @@ mod window_check {
         );
         let sender = &mut macs.sender;
         // "How often to ask" is on, and no check opened it yet.
-        let window = sender.owner_ui.session.owner_window.clone();
+        let window = sender.host.session.owner_window.clone();
         window.configure(crate::broker::approvals::OwnerFrequency::OneMinute);
         window.observe(true);
         window.invalidate();
-        let epoch = sender.owner_ui.session.epoch().expect("unlocked");
+        let epoch = sender.host.session.epoch().expect("unlocked");
         let start = Instant::now();
         let remote = loop {
             if let Some(remote) = sender
-                .owner
+                .host
                 .questions
                 .as_ref()
                 .unwrap()
@@ -4485,7 +4474,7 @@ mod window_check {
             2,
         );
         let remote_id = sender
-            .owner
+            .host
             .questions
             .as_ref()
             .unwrap()
@@ -4524,7 +4513,7 @@ mod window_check {
         let queue = queue_of(&mut app, &dir);
         let worker = QuestionsWorker::start(
             Arc::clone(&queue),
-            app.owner_ui.session.shared_vault(),
+            app.host.session.shared_vault(),
             app.owner_gate(),
             QuestionsConfig {
                 question_wait: Duration::from_secs(300),
@@ -4559,7 +4548,7 @@ mod window_check {
             .as_secs();
         opened.record.expires_at = now + local_left;
         worker.insert_remote_for_test(opened);
-        app.owner.questions = Some(worker);
+        app.host.questions = Some(worker);
         let screen = WindowScreen::new();
         screen.frames(&mut app, 2);
         let identity = app.owner.check.as_ref().expect("a check").identity;
@@ -4590,7 +4579,7 @@ mod window_check {
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
-        let epoch = app.owner_ui.session.epoch().expect("unlocked");
+        let epoch = app.host.session.epoch().expect("unlocked");
         let waiter = {
             let queue = Arc::clone(&queue);
             let pending = run("Codex", question(vec![item(item_id, "Guarded key")], &[]));
@@ -4767,7 +4756,7 @@ mod window_check {
         let queue = queue_of(&mut app, &dir);
         let worker = QuestionsWorker::start(
             Arc::clone(&queue),
-            app.owner_ui.session.shared_vault(),
+            app.host.session.shared_vault(),
             app.owner_gate(),
             QuestionsConfig {
                 question_wait: Duration::from_secs(300),
@@ -4794,8 +4783,8 @@ mod window_check {
             );
             opened
         };
-        app.owner.questions = Some(worker);
-        app.owner
+        app.host.questions = Some(worker);
+        app.host
             .questions
             .as_ref()
             .unwrap()
@@ -4805,12 +4794,12 @@ mod window_check {
         assert!(app.status_text.contains("enrolled approval identity"));
         assert!(app.owner.check.is_none());
         // The asking computer posts the same run again under a new qid.
-        app.owner
+        app.host
             .questions
             .as_ref()
             .unwrap()
             .remove_remote_for_test("qid-first");
-        app.owner
+        app.host
             .questions
             .as_ref()
             .unwrap()
@@ -4822,12 +4811,12 @@ mod window_check {
             "the same run does not start again"
         );
         // Another run of that computer does.
-        app.owner
+        app.host
             .questions
             .as_ref()
             .unwrap()
             .remove_remote_for_test("qid-again");
-        app.owner
+        app.host
             .questions
             .as_ref()
             .unwrap()
@@ -4870,7 +4859,7 @@ mod window_check {
 
         let worker = QuestionsWorker::start(
             Arc::clone(&queue),
-            app.owner_ui.session.shared_vault(),
+            app.host.session.shared_vault(),
             app.owner_gate(),
             QuestionsConfig {
                 question_wait: Duration::from_secs(300),
@@ -4906,9 +4895,9 @@ mod window_check {
             sealed
         };
         use crate::broker::route_diagnostics::ReasonKind;
-        app.owner.questions = Some(worker);
+        app.host.questions = Some(worker);
         let insert = |app: &DesktopApp, card| {
-            app.owner
+            app.host
                 .questions
                 .as_ref()
                 .expect("the worker")

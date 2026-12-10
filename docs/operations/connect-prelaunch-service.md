@@ -133,3 +133,90 @@ policies while providing authenticated strict service TLS and a reviewed edge-to
 relay boundary. Watch additionally needs the separately implemented fixed-target
 high-level ciphertext carrier and real-device acceptance; loopback synthetic
 success proves neither public deployment nor Watch hardware behavior.
+
+## Isolated guarded carrier candidate
+
+The optional `carrier` field selects a **different, narrower** request scope in
+this foreground utility. It does not expose the ordinary staging backend:
+
+```json
+"carrier": {
+  "listen": "127.0.0.1:18080",
+  "edge_secret_file": "/absolute/private/staging/carrier-edge-secret"
+}
+```
+
+This field belongs in the existing configuration object. The secret file must be
+an operator-provisioned regular private file, at least 32 UTF-8 bytes with no
+whitespace or control characters; no production environment value is inherited.
+Both listeners still bind loopback. `serve` prints the separate carrier address
+and stops both listeners on Enter/EOF. Omitting `carrier` retains the ordinary
+private TLS rehearsal. The ordinary `apassy-relay serve` never enables either.
+
+The separate candidate Worker entry point is
+`crates/apassy-relay/deploy/worker/src/connect-carrier.ts`. No Wrangler configuration,
+route, DNS record or service binding references it. It requires its own `RELAY`
+private service binding to this utility's **carrier HTTP port**, and its own
+`EDGE_SECRET`; it has no public-origin fetch fallback. It must not be pointed at
+the regular relay's HTTP port. Operator provisioning and topology review remain
+necessary before this source can become a deployed service.
+
+The edge copies only the platform-provided client IP into
+`X-Apassy-Carrier-Client`, signs the exact text with HMAC-SHA256 under the separate
+edge secret and domain `apassy-connect carrier client v1` followed by a NUL byte,
+and adds `X-Apassy-Edge`. It discards caller-provided metadata by constructing new
+headers. The adapter rejects absent, duplicate or invalid credentials/proofs and
+invalid IP addresses. Its live socket record carries the verified attribution to
+the strict TLS front, then to the decrypted HTTP connection before any application
+byte reaches the router. No inner header creates or replaces that record. A direct
+connection to the TLS/backend port lacks it and cannot serve an application request.
+The client still independently pins the ML-DSA-65 service identity and requires
+TLS 1.3/X25519MLKEM768; edge authentication never authenticates an account.
+
+Only these exact methods/paths are enabled:
+
+| Routes | Decrypted ingress budget |
+| --- | --- |
+| `POST /v1/account` | 5/min per IPv4 address or IPv6 /64 |
+| `POST /v1/account/challenge`, `POST /v1/account/token` | Shared 60/min per full IP address |
+| `GET /v1/account/list-authority` | 60/min per IPv4 address or IPv6 /64, separate read budget |
+| `POST /v1/account/list-authority` | 60/min per IPv4 address or IPv6 /64, separate write budget |
+| `GET /v1/account`, `GET /v1/plans`, `GET /healthz` | Existing handler authorization/limits |
+
+Only list-authority reads allow a query: `?after=<canonical unsigned integer>`.
+All other query strings, methods and routes are refused. This includes recovery,
+sharing, tunnels, vault sync, management, OAuth, MCP, internal/push and Stripe routes.
+The authority routes are necessary for the client's existing protected account
+creation and verified-view flow. Existing body limits, signatures, bearer checks
+and authority validation remain in their normal handlers. Account admission also
+receives the authenticated IPv4 /24 or IPv6 /48 for its existing coarse-prefix
+accounting. No entitlements are issued or changed by the carrier.
+
+Budgets are process-local 60-second windows, start on the first attempt, retain at
+most 4,096 live bucket keys and reject new keys when full. They fail closed. Every
+request is counted after decryption, so opening another stream does not reset a
+route budget. Carrier sessions are bound to their authenticated IPv4 or IPv6 /64;
+a capability from another prefix cannot step or close them. Each prefix has at
+most four simultaneous sessions and 20 opens/minute, inside the existing global
+session, byte, lifetime and HTTP-handler bounds. These limits require one owning
+service process; replicas need coordinated limits before deployment. Session
+capabilities and record bodies must never be logged.
+
+The candidate Worker rejects outer application credentials, upgrades, unrecognized
+paths, redirects and requests without a bounded Content-Length. It forwards opaque
+bodies to the one private binding; the adapter independently bounds bytes read.
+Only normal Cloudflare public ingress may supply `CF-Connecting-IP`: deployment
+must exclude untrusted same-zone Worker subrequests and Pseudo IPv4 overwrite mode.
+No code here proves those account/network settings. Outer TLS trust/pin provisioning,
+private ingress isolation, actual service/edge identity rotation and operational
+abuse controls still require independent provisioning and acceptance.
+
+`cargo nextest run -p apassy-relay --test connect_carrier_ingress` exercises the
+real client creation/sign-in/protected-authority/view flow over an authenticated
+loopback HTTP carrier and strict inner TLS, plus negative route, spoofed metadata,
+wrong-prefix capability and per-prefix limit checks. It is a synthetic test, not
+public deployment or physical Watch evidence. The separate Worker tests run under
+Node with a fake private binding; they do not prove Cloudflare ingress attribution.
+The complete public Connect feature set remains unavailable through this narrow
+profile, and this work does not remove the production gate in
+`docs/contracts/tls-http-carrier-v1.md`.

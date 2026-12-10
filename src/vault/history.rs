@@ -337,6 +337,37 @@ pub(super) fn prune_activity_links(conn: &Connection) -> VaultResult<()> {
 }
 
 impl Vault {
+    /// Counts and newest IDs for the History sources, plus the latest access denial time.
+    #[cfg(feature = "host")]
+    pub(crate) fn history_revision(&self) -> VaultResult<[i64; 7]> {
+        let conn = self.conn_ref()?;
+        let source = |sql| {
+            conn.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|_| err(VaultErrorKind::Storage))
+        };
+        let (decisions, last_decision) =
+            source("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM decision_log")?;
+        let (activity, last_activity) =
+            source("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM activity")?;
+        let (denials, last_request, last_denial) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(decided_at), 0)
+                 FROM access_request WHERE state = 'denied'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        Ok([
+            decisions,
+            last_decision,
+            activity,
+            last_activity,
+            denials,
+            last_request,
+            last_denial,
+        ])
+    }
+
     /// The history of one item, newest first.
     pub fn item_events(&self, item_id: u64, limit: usize) -> VaultResult<Vec<ItemEvent>> {
         let item = to_sql_id(item_id)?;
@@ -448,6 +479,21 @@ impl Vault {
             .optional()
             .map_err(|_| err(VaultErrorKind::Storage))?;
         Ok(found.is_some())
+    }
+
+    /// Count active credentials without loading their metadata.
+    #[cfg(feature = "host")]
+    pub(crate) fn active_item_count(&self) -> VaultResult<usize> {
+        let count: i64 = self
+            .conn_ref()?
+            .query_row(
+                "SELECT COUNT(*) FROM item
+                 WHERE NOT EXISTS (SELECT 1 FROM item_archive WHERE item_id = item.id)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        usize::try_from(count).map_err(|_| err(VaultErrorKind::Storage))
     }
 
     /// Archived items and the time of the archive.

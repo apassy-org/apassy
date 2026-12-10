@@ -11,7 +11,7 @@ description = "A personal credential manager with controlled agent access"
 autotests = false
 
 [workspace]
-members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app", "crates/apassy-spawn"]
+members = [".", "ios/ApassyCore", "crates/apassy-relay", "crates/apassy-app", "crates/apassy-spawn", "crates/apassy-mac-core"]
 default-members = ["."]
 
 [features]
@@ -20,9 +20,12 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-desktop = ["dep:aws-lc-rs", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr", "time?/local-offset", "session-bus"]
+host = ["dep:aws-lc-rs", "session-bus", "dep:toml_edit", "time?/local-offset"]
+# On macOS, debug builds with --all-features use an in-memory clipboard. A copy succeeds but cannot be pasted.
+test-clipboard = []
+desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
-# The desktop turns it on; a headless owner service may name it. No effect on macOS.
+# The host turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]
 storage-probe = ["dep:rusqlite", "dep:tempfile"]
 vault = ["dep:aws-lc-rs", "dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:rustls", "dep:rustls-platform-verifier", "dep:rcgen", "dep:time", "dep:ring", "dep:p256", "dep:flate2", "dep:ciborium", "dep:base64"]
@@ -36,7 +39,7 @@ insecure-test-kdf = []
 tracing = "=0.1.44"
 toml_edit = { version = "=0.25.15", optional = true, default-features = false, features = ["parse"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 zeroize = "=1.9.0"
 eframe = { version = "=0.36.2", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 # A guarded, concealed clipboard copy for one-time codes.

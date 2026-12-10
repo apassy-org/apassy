@@ -74,7 +74,10 @@ use super::standalone_authority::{
 };
 use super::state::{self, ApprovedHead, SyncState, TransportKind};
 use super::transport::{Precondition, Remote, RemoteHead, SyncTransport};
-use super::{RelayRefusal, SyncError, SyncOutcome, TempFile, copy_error, device_name, unix_now};
+use super::{
+    RelayRefusal, SharedSlot, SyncError, SyncOutcome, TempFile, VaultAccess, copy_error,
+    device_name, unix_now,
+};
 use crate::vault::{
     MergeReport, RelayDevice, SyncIdentity, SyncScope, Vault, VaultErrorKind, to_hex,
 };
@@ -2426,46 +2429,6 @@ impl SyncTransport for RelayTransport {
     }
 }
 
-// ---- How the engine reaches the vault. ----
-
-/// The vault of a sync. The engine takes it only for a local step (read the vault,
-/// merge, write the sync copy) and never across a relay call.
-trait VaultAccess {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError>;
-}
-
-impl VaultAccess for Vault {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError> {
-        step(self)
-    }
-}
-
-/// The shared vault slot of the app, locked for one local step at a time. A vault that
-/// was locked or switched in between ends the sync with `Locked`.
-struct SharedSlot<'a, F> {
-    slot: &'a Mutex<Option<Vault>>,
-    accept: F,
-}
-
-impl<F: Fn(&Vault) -> bool> VaultAccess for SharedSlot<'_, F> {
-    fn with<T>(
-        &mut self,
-        step: impl FnOnce(&mut Vault) -> Result<T, SyncError>,
-    ) -> Result<T, SyncError> {
-        let mut slot = lock(self.slot);
-        match slot.as_mut() {
-            Some(vault) if !vault.is_locked() && (self.accept)(vault) => step(vault),
-            _ => Err(SyncError::Vault(VaultErrorKind::Locked)),
-        }
-    }
-}
-
 /// Store the relay identity of `session` as the sync membership of `vault`: its own key
 /// in the row, or an account row without a private key for a vault store of Apassy
 /// Connect (schema 34).
@@ -3280,6 +3243,30 @@ impl RelaySync {
         )
     }
 
+    /// [`Self::sync_shared`] for the push of a lock click, which runs without the app's
+    /// lock: a sync that runs already is not waited for (`Running`), and every relay call
+    /// ends within `limit`.
+    pub fn sync_shared_within(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        limit: Duration,
+    ) -> Result<SyncOutcome, SyncError> {
+        let _run = self.try_run()?;
+        self.not_deleted()?;
+        self.clear_work();
+        let mut state = self.require_state()?;
+        let mut access = SharedSlot { slot, accept };
+        let session = access.with(|vault| self.checked_session(vault, &state))?;
+        let transport = self
+            .transport(Arc::clone(&session), &state)
+            .with_deadline(Some(Instant::now() + limit));
+        ended_by_lock(
+            &session,
+            self.rounds(&mut access, &mut state, &transport, true, None),
+        )
+    }
+
     /// The rounds of a sync. `fetched` is a copy that this sync downloaded already, with
     /// its head hash: the first round merges it instead of a new download when the head
     /// is still that one.
@@ -4086,6 +4073,23 @@ impl RelaySync {
         download: &RelayDownload,
         passphrase: &str,
     ) -> Result<(Vault, RelayAdoptReport), SyncError> {
+        let result = self.stage_adoption(joined, download, passphrase, false)?;
+        RelayTransport::new(Arc::clone(&joined.session), None, 0, None, self.max_bytes)
+            .send_receipt(download.version());
+        *lock(&self.session) = Some(self.take_session(&joined.session));
+        Ok(result)
+    }
+
+    /// Prepare a local vault and sync state before the host commits the selection. The
+    /// vault is locked again at the end unless `keep_unlocked` (the host opens it at once
+    /// and needs no second KDF).
+    pub(crate) fn stage_adoption(
+        &self,
+        joined: &JoinedDevice,
+        download: &RelayDownload,
+        passphrase: &str,
+        keep_unlocked: bool,
+    ) -> Result<(Vault, RelayAdoptReport), SyncError> {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
         }
@@ -4117,7 +4121,13 @@ impl RelaySync {
                     .map_err(SyncError::from),
                 None => Ok(()),
             })
-            .and_then(|()| vault.lock().map_err(SyncError::from));
+            .and_then(|()| {
+                if keep_unlocked {
+                    Ok(())
+                } else {
+                    vault.lock().map_err(SyncError::from)
+                }
+            });
         if let Err(error) = stored {
             return fail(vault, error);
         }
@@ -4135,9 +4145,6 @@ impl RelaySync {
         if let Err(error) = self.write_state(&state) {
             return fail(vault, error);
         }
-        RelayTransport::new(Arc::clone(session), None, 0, None, self.max_bytes)
-            .send_receipt(download.head.fields.version);
-        *lock(&self.session) = Some(self.take_session(session));
         Ok((
             vault,
             RelayAdoptReport {
@@ -4661,12 +4668,32 @@ impl RelayDownload {
     pub fn version(&self) -> u64 {
         self.head.fields.version
     }
+
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn vault_id(&self) -> &str {
+        &self.head.fields.vault_id
+    }
 }
 
 impl JoinedDevice {
     /// A completed standalone admission can be removed only by its owner root.
     pub fn needs_owner_revocation(&self) -> bool {
         self.session.uses_standalone_sync() && !self.session.key.is_account()
+    }
+
+    /// Stop a download of an existing membership. Keep the membership at Connect.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn stop_download(&self) {
+        self.session.close();
+    }
+
+    /// Tell the relay that this Mac took `version` (best effort, at most `limit`). The
+    /// host sends it after it committed the adopted vault; a stop ends it at once.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn send_adoption_receipt(&self, version: u64, limit: Duration) {
+        RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
+            .with_deadline(Some(Instant::now() + limit))
+            .send_receipt(version);
     }
 
     /// The team name.
@@ -4704,7 +4731,7 @@ impl JoinedDevice {
     /// adoption checks the vault) and download the copy to `work_dir`. An empty relay
     /// is `RelayEmpty`.
     pub fn download(&self, work_dir: &Path) -> Result<RelayDownload, SyncError> {
-        self.download_with(work_dir, None)
+        self.download_on(work_dir, &mut self.first_transport(), None)
     }
 
     /// The head that the last download of a vault store waits on
@@ -4749,19 +4776,12 @@ impl JoinedDevice {
         work_dir: &Path,
         head: &DepartedHead,
     ) -> Result<RelayDownload, SyncError> {
-        let mut transport =
-            RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
-                .with_notes(Arc::clone(&self.notes))
-                .with_first_chain_check()
-                .with_head_without_history(head);
-        self.download_on(work_dir, &mut transport)
+        let mut transport = self.first_transport().with_head_without_history(head);
+        self.download_on(work_dir, &mut transport, None)
     }
 
-    /// [`Self::download`] that takes `head`, the head that the last download waited on,
-    /// once, as the owner chose ("Use the Copy That … Left…"): the adoption makes it the
-    /// anchor, and the first sync pushes a head of this device over it. Only for a key that
-    /// the device list of this Mac held and removed; any other key is `Damaged`. Another
-    /// head is checked as usual.
+    /// Take the head that the last download waited on. The first sync pushes a
+    /// new head over it. Another head is checked as usual.
     pub fn download_departed(
         &self,
         work_dir: &Path,
@@ -4770,36 +4790,65 @@ impl JoinedDevice {
         if !departed_key(&self.session, &head.key) {
             return Err(SyncError::Damaged);
         }
-        self.download_with(work_dir, Some(head))
+        let mut transport = self.first_transport().with_departed(head.clone());
+        self.download_on(work_dir, &mut transport, None)
     }
 
-    fn download_with(
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn check_adoption_head(&self) -> Result<(), SyncError> {
+        self.read_adoption_head(&mut self.first_transport())
+            .map(drop)
+    }
+
+    /// Apply one exception to the exact approved head. Do not fetch a different
+    /// snapshot, even if it would otherwise pass the normal checks.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn download_approved(
         &self,
         work_dir: &Path,
-        departed: Option<&DepartedHead>,
+        head: &DepartedHead,
+        departed: bool,
     ) -> Result<RelayDownload, SyncError> {
-        let mut transport =
-            RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
-                .with_notes(Arc::clone(&self.notes))
-                .with_first_chain_check();
-        if let Some(head) = departed {
-            transport = transport.with_departed(head.clone());
+        let transport = self.first_transport();
+        let mut transport = if departed {
+            if !departed_key(&self.session, &head.key) {
+                return Err(SyncError::Damaged);
+            }
+            transport.with_departed(head.clone())
+        } else {
+            transport.with_head_without_history(head)
+        };
+        self.download_on(work_dir, &mut transport, Some(head))
+    }
+
+    fn first_transport(&self) -> RelayTransport {
+        RelayTransport::new(Arc::clone(&self.session), None, 0, None, MAX_SNAPSHOT_BYTES)
+            .with_notes(Arc::clone(&self.notes))
+            .with_first_chain_check()
+    }
+
+    fn read_adoption_head(&self, transport: &mut RelayTransport) -> Result<RemoteHead, SyncError> {
+        *lock(&self.notes.history) = None;
+        match transport.head()? {
+            Remote::Head(head) => Ok(head),
+            Remote::Empty => Err(SyncError::RelayEmpty),
+            Remote::Unavailable | Remote::NotReady => Err(SyncError::RelayUnreachable),
         }
-        self.download_on(work_dir, &mut transport)
     }
 
     fn download_on(
         &self,
         work_dir: &Path,
         transport: &mut RelayTransport,
+        expected: Option<&DepartedHead>,
     ) -> Result<RelayDownload, SyncError> {
-        *lock(&self.notes.history) = None;
-        let head = match transport.head()? {
-            Remote::Head(head) => head,
-            Remote::Empty => return Err(SyncError::RelayEmpty),
-            Remote::Unavailable | Remote::NotReady => return Err(SyncError::RelayUnreachable),
-        };
+        let head = self.read_adoption_head(transport)?;
         let signed = *head.signed.clone().ok_or(SyncError::Damaged)?;
+        if expected.is_some_and(|expected| {
+            signed.fields.version != expected.version || signed.hash() != expected.head_hash
+        }) {
+            return Err(SyncError::PreconditionFailed);
+        }
         state::ensure_private_dir(work_dir)?;
         let file = TempFile::new(work_dir.join(format!(
             ".{}-{}.relay.adopt",

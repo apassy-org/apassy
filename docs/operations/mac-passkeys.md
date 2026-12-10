@@ -83,10 +83,18 @@ When the extension closes its connection, the app gets `cancel` (`peer_closed`).
 | `passkey_list {rp_id, allowed}` | no | `{passkeys}`: metadata |
 | `passkey_assert {id, rp_id, credential_id, client_data_hash, prf?, large_blob?}` | yes | the assertion: `{credential_id, user_handle, authenticator_data, signature, algorithm, prf?, large_blob?}` |
 | `passkey_register {rp_id, user_name, user_display_name, user_handle, client_data_hash, algorithms, excluded, attach_id?, attach_revision?, title}` | yes | the new passkey |
-| `autofill_list {domains}` | no | `{matches, others}`: logins with a password, metadata only (up to 16 domains) |
-| `autofill_credential {id}` | yes | `{username, password}`. A login without a password answers `not_found` |
-| `autofill_code {id}` | yes | `{code, remaining}`, from the first one-time password of the login |
-| `credential_identities {}` | no | `{identities, passkeys, totp}`: metadata only |
+| `autofill_list {domains}` | no | `{matches, others, vault_id}`: logins with a password and an opaque vault ID (up to 16 domains) |
+| `autofill_credential {id, selection}` | yes | `{username, password}`. A login without a password answers `not_found` |
+| `autofill_code {id, selection}` | yes | `{code, remaining}`, from the first one-time password of the login |
+| `credential_identities {}` | no | `{identities, passkeys, totp, vault_id}`: metadata only |
+
+Password and code suggestions from the system store send `selection: {vault, service}`.
+The extension reads the opaque `vault` ID from the selected identity record and the
+`service` identifier from macOS. A selection from the provider list sends
+`selection: {vault}` with the ID from that list. Before any owner check or window
+reuse, the app verifies the vault ID and matches the service, when supplied, against
+the saved websites with the browser fill rule. A missing selection or a mismatch
+returns `not_found`, which the provider maps to `credentialIdentityNotFound`.
 
 Any other call answers `unsupported`: no import, no removal, and no export of a key or a seed through the sheet.
 
@@ -126,9 +134,15 @@ What the build declares:
 ## Identity store and turning AutoFill on
 
 Only a program with the AutoFill entitlement of this provider can write `ASCredentialIdentityStore`: the extension, or the containing app. The Rust app cannot call the store.
-So the extension replaces the whole list from `credential_identities` in two cases: at the start of each request, and when the owner turns AutoFill on (`ShowsConfigurationUI`). The list holds all passkeys, not only those of one RP, plus the logins and the one-time-code logins. It is metadata only.
-The app cannot start a refresh, so a new passkey shows up in the system suggestions after the next run of the provider.
-The app routes `credential_identities`, so the store is filled at those two moments. If the store is empty or old, the owner still picks Apassy in the passkey sheet. The store writes only if AutoFill is turned on for Apassy in System Settings.
+So the extension replaces the whole list from `credential_identities` in three cases:
+
+- when the owner turns AutoFill on (`ShowsConfigurationUI`);
+- when a request shows a list of passkeys, logins, or one-time-code logins;
+- when the owner picked a password or a code in the system list and the vault does not have it any more. The record can be from an earlier version of Apassy (without the vault ID), from another vault, or of a login that changed. The request then waits for the new list (the vault is unlocked first if necessary, and the system list gets at most 3 s) and ends with `credentialIdentityNotFound`. The owner picks again from the new list.
+
+A pick that succeeds does not replace the list. A passkey that the extension just saved is added to it at once. The list holds all passkeys, not only those of one RP, plus the logins and the one-time-code logins. It is metadata only.
+The app cannot start a refresh, so any other new passkey (from the browser extension or from sync) shows up in the system suggestions after the next of these cases.
+The app routes `credential_identities`, so the store is filled at those moments. If the store is empty or old, the owner still picks Apassy in the passkey sheet. The store writes only if AutoFill is turned on for Apassy in System Settings.
 
 `ASSettingsHelper` must be called from the containing app, which is Rust. So Settings > Tools > Passkeys reads the election of this app's copy with `pluginkit -m -A -D -vvv -i com.wydrox.apassy.autofill` (`+` is on), off the UI thread, again each time Settings opens or the window gets the focus back. While it is not on, its button opens System Settings > General > AutoFill & Passwords (`x-apple.systempreferences:com.apple.Passwords-Settings.extension`, which allows the URL scheme on macOS 27.2), or System Settings itself when that fails. An app without the extension shows no row.
 

@@ -913,6 +913,15 @@ fn set_schema(path: &Path, version: i64) {
         )
         .unwrap();
     assert_eq!(stored, content_digest(&conn), "the algorithm of the app");
+    if version < 37 {
+        conn.execute_batch(
+            "DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
+             DROP TABLE answer_clock;
+             ALTER TABLE owner_answer DROP COLUMN unlock_id;
+             ALTER TABLE owner_answer DROP COLUMN expires_at;",
+        )
+        .unwrap();
+    }
     if version < 36 {
         // Schema 36: the programs that the owner allowed (`src/vault/schema36.rs`).
         conn.execute_batch(

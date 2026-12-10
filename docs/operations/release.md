@@ -376,7 +376,10 @@ The release build has its own cache. Only pushes to `main` save these caches; pu
 The advisory job caches the pinned `cargo-audit` executable and refreshes the advisory database on each run.
 On a qualifying main push, test and advisory results are reused as described below.
 
-The binary artifact contains five executables and `manifest.json`.
+The production artifact contains the five egui executables and `manifest.json`.
+Schema 2 records the UI and the SHA-256 and size of each file. For a SwiftUI
+artifact, the file list also includes the files of the Swift resource bundle.
+The verifier requires the requested UI. It accepts schema 1 for egui.
 Its name is `apassy-release-COMMIT-ATTEMPT`, and GitHub retains it for seven days.
 Release selects it from a specific successful CI run; it never selects the newest artifact by name alone.
 Pull request artifacts cannot enter the release process.
@@ -690,9 +693,15 @@ The release workflow selects `/Applications/Xcode_26.3.app` with `DEVELOPER_DIR`
 
 To test the signed provider without a release, start the job `provider-check` of the release workflow by hand:
 
+```sh
+gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=egui
+gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=swiftui
 ```
-gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check
-```
+
+The job uses `egui` on macOS 15 by default. A `swiftui` test build uses
+macOS 26. The production Mac job uses egui. Manual runs that select
+`mac_ui=swiftui` require `ci_run_id=provider-check` on a branch other than
+`main`.
 
 The value `provider-check` of `ci_run_id` is a switch. It only works for a branch of this repository that is not `main`. The job builds the exact commit of the branch (Rust included), signs it with a private, temporary keychain, embeds the profiles, notarizes the app and the image, attests the image like a release (with the branch as the source ref), and keeps `Apassy-<version>.dmg`, `test-build.json` (image name, commit, SHA-256, SDK, run), `latest.json`, `macos-binaries.json`, and the SBOM as a GitHub Actions artifact for 3 days. It does not use R2, the site, or the CI artifact, and the job `macos` does not run. The artifact is test output. It is not a release, and it does not prove that macOS lists Apassy as a provider. That needs a manual check on a Mac.
 
@@ -751,3 +760,74 @@ For `npm run preview`, put test files in the local bucket with `npx wrangler r2 
 - The app runs on Apple silicon with macOS 15 or later only. The Linux button of the site opens a note with the team CLI `apassy-team` for Linux (x86-64), which the relay serves at `/dl/` with `SHA256SUMS` (relay OPERATIONS section 18); the note says that the app needs macOS, because the isolation of agents uses macOS Seatbelt. From 0.5.17 `/dl/` also serves the Linux node packages for x86_64 and aarch64 ([Linux node packages](#linux-node-packages)); the note of the site is the website's to change.
 - From 0.3.0, the app reads `latest.json`, downloads a newer build, and installs it at "Restart now" or at the next quit ([updates](updates.md), [ADR 0015](../adr/0015-automatic-updates.md)). An app before 0.3.0 does not update itself: install 0.3.0 from the site once. A copy without a Developer ID signature (an ad hoc build, or a build from source signed with Apple Development), or one outside an app bundle, only shows the new version and the download page. A build from source updates when its owner runs `scripts/install.sh` again.
 - The updater requires a valid ML-DSA-65 release manifest under its compiled public roots, plus the same Developer ID team and Apple notarization. Each eligible green CI run on `main` stages the exact image; offline ML-DSA authorization and verified promotion are required before it becomes public. Installed apps install only a higher version: bump all six components and the files named in the coordinated release policy above to release. Each installed app with automatic install on then gets it within about 6 hours.
+
+
+## Independently provisioned public service trust
+
+Official installers require independently verified public service leaf identities.
+This repository supplies no production certificate pin, carrier endpoint or private
+key. Obtain the public JSON over the operator's trusted channel; never fetch a
+certificate from a first connection, a PR artifact or a pairing link to establish
+this trust. `scripts/service-trust.py` validates an operator-owned file supplied by
+`--identities /absolute/operator/service-identities.json`, or the environment
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES`. It emits canonical single-line JSON and can
+write a digest/origin record with `--output FILE`. Only `origin` and `leaf_sha256`
+are accepted per entry. The full canonical unpadded base64url SHA-256 leaf hash is
+required; duplicate origins, malformed JSON, unknown fields and more than 32
+entries or 16 KiB fail closed. All configured entries are retained. The official
+list must include the current Connect default `https://apassy-relay.wyderka.cc` and
+push default `https://push.apassy.wyderka.cc`; additional independently verified
+canonical HTTPS origins are permitted. These defaults describe the client routes,
+not evidence that any live endpoint supports strict post-quantum TLS.
+
+The repository owner configures the public repository variable
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES` through an independently trusted operator
+channel. A main-push CI build canonicalizes it before Cargo and reads it back from
+the resulting app. A missing variable leaves an unprovisioned CI artifact so
+unrelated tests and development can continue. Production Release always requires
+valid configuration and checks the exact canonical bytes in the immutable CI app
+before signing. It includes `service-trust.json` in the attested offline signing
+handoff. A changed pin requires a newly built artifact; changing the Release
+job's environment cannot retrofit an existing binary. Production UI eligibility
+is unchanged: `mac_ui=swiftui` remains a branch provider-check choice only.
+
+`image-release-<version>` tags already require the matching version and an ancestor
+of main. Every official image/node/vault/team-CLI build job validates the same
+owner variable. The image passes it explicitly as a public Docker build argument;
+Linux container jobs export the canonical value before Cargo. The produced node,
+vault, image CLI and Darwin CLI are checked for those exact bytes. `image-test-*`
+builds remain unprovisioned and do not read this repository variable. Docker build
+arguments contain public hashes only, never service TLS private keys. The legacy
+singular `APASSY_CONNECT_SERVICE_IDENTITY` must be unset in an official build so
+there is only one verified installer trust input.
+
+For an uploaded iPhone/Apple Watch release, the operator supplies the same public
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES` and a separately verified
+`APASSY_WATCH_CARRIER_JSON` before running `scripts/ios-testflight.sh`. The latter
+contains exactly `carrier_origin`, `carrier_leaf_sha256`, `target_origin` and
+`target_leaf_sha256`. Its target must be the Connect default and match that
+origin's independently supplied service leaf hash. Its carrier origin and leaf
+hash come from the carrier operator, never from an online discovery request.
+The script verifies the committed source is on freshly fetched main, validates
+both public inputs, and creates the ignored `Watch/Resources/ApassyWatchCarrier.json`
+resource for this archive only. It refuses a preexisting resource and removes its
+own generated file on exit. XcodeGen includes it through the existing Watch
+resource directory. Both phone/watch Rust slices inherit the exact canonical
+service JSON. Before export/upload, the gate reads it from both linked main app
+executables and compares the Watch's bundled carrier file byte for byte.
+
+The iPhone build record is format 2 and includes `service_identities_sha256` and
+`watch_carrier_sha256`. The main-only `ios-build-record.yml` workflow validates
+both owner repository variables and requires matching digests before attestation.
+This remains an operator build claim: App Store re-signing/encryption prevents it
+from proving the delivered app's bytes. `--no-upload` archives need neither input;
+they cannot publish a build record. The Xcode Cloud `Apassy iOS tests` hook runs
+Simulator tests only and unsets all official service/carrier provisioning inputs.
+No Cloud archive/distribution workflow is configured by this change.
+
+A syntactically valid public pin is not evidence that a production route works.
+The carrier, strict TLS services, certificate rotation plan and physical
+phone/watch Wi-Fi, LTE and paired-phone acceptance remain operator prerequisites.
+The present Watch carrier is fixed to one Connect target; it does not establish a
+push carrier or general paired-node routing. Do not mark those paths delivered
+from source checks or a release artifact alone.

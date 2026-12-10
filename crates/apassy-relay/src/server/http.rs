@@ -105,6 +105,8 @@ pub enum Scope {
     /// Explicit loopback-only staging service: existing Connect account, tunnel and
     /// vault-sync routes. Never mounted by the normal Relay::start entry point.
     PrelaunchConnect,
+    /// Isolated authenticated carrier; only explicitly guarded account routes.
+    CarrierConnect,
     /// `POST /mcp` and `/p/` only: the listener of an embedded node that Tailscale
     /// Funnel reaches. Every other request, `/healthz` included, is 404 `not_found`.
     Public,
@@ -160,6 +162,7 @@ impl Scope {
     pub fn serves(self, method: &str, path: &str) -> bool {
         match self {
             Self::Node => true,
+            Self::CarrierConnect => super::connect_ingress::supports(method, path),
             Self::PrelaunchConnect => {
                 (method == "GET" && matches!(path, paths::HEALTH | "/v1/plans"))
                     || account::route(method, path).is_ok()
@@ -191,7 +194,7 @@ impl Scope {
     fn limit_kind(self) -> &'static str {
         match self {
             Self::Node => "auth_limit_node",
-            Self::PrelaunchConnect => "auth_limit_prelaunch",
+            Self::PrelaunchConnect | Self::CarrierConnect => "auth_limit_prelaunch",
             Self::Public => "auth_limit_public",
             Self::Tailnet { .. } => "auth_limit_tailnet",
         }
@@ -201,6 +204,7 @@ impl Scope {
         match self {
             Self::Node => "node",
             Self::PrelaunchConnect => "prelaunch_connect",
+            Self::CarrierConnect => "carrier_connect",
             Self::Public => "public",
             Self::Tailnet { .. } => "tailnet",
         }
@@ -1306,7 +1310,11 @@ pub fn serve(serving: Serving) -> RelayResult<()> {
     // The maintenance of every team runs on its own thread, so many teams never slow the
     // accept loop. One for the relay: the public listener has none. The billing part has
     // a thread of its own: its Stripe calls never hold the teams' pass.
-    let maintenance = matches!(scope, Scope::Node | Scope::PrelaunchConnect).then(|| {
+    let maintenance = matches!(
+        scope,
+        Scope::Node | Scope::PrelaunchConnect | Scope::CarrierConnect
+    )
+    .then(|| {
         let (hub, stop) = (hub.clone(), stop.clone());
         std::thread::Builder::new()
             .name("relay-maintenance".to_string())
@@ -1703,7 +1711,10 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (url.clone(), String::new()),
     };
-    if listener.scope == Scope::PrelaunchConnect {
+    if matches!(
+        listener.scope,
+        Scope::PrelaunchConnect | Scope::CarrierConnect
+    ) {
         // This profile has no trusted reverse proxy and never accepts public callers'
         // assertions about the edge, source address, or origin. The TLS transport
         // reaches only this restricted backend; its normal handlers still authorize.
@@ -1722,6 +1733,7 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
                 || name == "x-real-ip"
                 || name.starts_with("x-forwarded-")
                 || name.starts_with("cf-")
+                || (listener.scope == Scope::CarrierConnect && name.starts_with("x-apassy-"))
         });
         if forbidden || hosts.len() != 1 || hosts[0].value.as_str() != authority {
             request.abort_input();
@@ -1734,6 +1746,39 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             return;
         }
     }
+    let carrier_context = if listener.scope == Scope::CarrierConnect {
+        let context = request
+            .remote_addr()
+            .zip(listener.listen)
+            .and_then(|(source, target)| super::connect_ingress::lookup(*source, target));
+        let Some(context) = context else {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(codes::EDGE_REFUSED, "The carrier attribution is missing."),
+            );
+            return;
+        };
+        if !super::connect_ingress::supports(&method, &url) {
+            request.abort_input();
+            respond_error(request, &RelayError::new(codes::NOT_FOUND, "No such path."));
+            return;
+        }
+        if !context.route_allowed(&method, &url) {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(
+                    codes::RATE_LIMITED,
+                    "Too many requests. Try again in a minute.",
+                ),
+            );
+            return;
+        }
+        Some(context)
+    } else {
+        None
+    };
     // A relay that serves public links serves no service worker script, on any path
     // (connect-share-v1 section 5): a worker registered on this origin could see every
     // later open of a link. A browser names such a request with `Service-Worker: script`.
@@ -1867,7 +1912,16 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
     // Apassy Connect accounts (connect-account-v1): only with the account routes on, else
     // the paths fall through to the route table and are 404.
     if hub.config.connect.accounts && account::is_account_path(&path) {
-        respond_account(hub, listener, counted, request, &method, &path, now);
+        respond_account(
+            hub,
+            listener,
+            counted,
+            request,
+            &method,
+            &path,
+            now,
+            carrier_context.as_ref(),
+        );
         return;
     }
     // Public links (connect-share-v1): the public routes and the viewer page, only where
@@ -2385,6 +2439,7 @@ fn respond_account(
     method: &str,
     path: &str,
     now: u64,
+    carrier_context: Option<&super::connect_ingress::Context>,
 ) {
     // Every answer of the routes of public links carries the marker (connect-share-v1
     // section 4): a client takes a 404 for a revoke as done only with it.
@@ -2433,6 +2488,10 @@ fn respond_account(
             }
             _ => None,
         };
+        let prefix = carrier_context
+            .as_ref()
+            .map(|context| context.coarse.as_str())
+            .or(prefix);
         let created = endpoint == account::AccountEndpoint::Create;
         match account::dispatch_edge(hub, &endpoint, &body, prefix, now) {
             Ok(result) => respond_ok_marked(request, result, marker),
@@ -3135,25 +3194,29 @@ fn read_body_max(request: &mut Request, method: &str, max: usize) -> RelayResult
     if method != "POST" && method != "PUT" {
         return Ok(Vec::new());
     }
-    let too_large = || {
-        RelayError::new(
-            codes::PAYLOAD_TOO_LARGE,
-            format!("The body is larger than {} KiB.", max / 1024),
-        )
-    };
     if request.body_length().is_some_and(|len| len > max) {
-        return Err(too_large());
+        return Err(body_too_large(max));
     }
+    read_limited_body(request.as_reader(), max)
+}
+
+fn read_limited_body(reader: &mut dyn Read, max: usize) -> RelayResult<Vec<u8>> {
     let mut body = Vec::new();
-    request
-        .as_reader()
+    reader
         .take(max as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|_| RelayError::invalid("The body cannot be read."))?;
     if body.len() > max {
-        return Err(too_large());
+        return Err(body_too_large(max));
     }
     Ok(body)
+}
+
+fn body_too_large(max: usize) -> RelayError {
+    RelayError::new(
+        codes::PAYLOAD_TOO_LARGE,
+        format!("The body is larger than {} KiB.", max / 1024),
+    )
 }
 
 /// `PUT /v1/feed` declares its length (400 without `Content-Length` or with
@@ -3740,6 +3803,20 @@ fn to_value<T: serde::Serialize>(value: &T) -> RelayResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_webhook_body_stream_stops_one_byte_above_the_limit() {
+        let max = crate::server::stripe::MAX_WEBHOOK_BODY;
+        let mut reader = std::io::Cursor::new(vec![b' '; max + 32]);
+
+        let error = read_limited_body(&mut reader, max).unwrap_err();
+
+        assert_eq!(
+            (error.code, error.status()),
+            (codes::PAYLOAD_TOO_LARGE, 413)
+        );
+        assert_eq!(reader.position(), (max + 1) as u64);
+    }
 
     fn team_core() -> (tempfile::TempDir, Arc<Hub>, Arc<Core>) {
         let dir = tempfile::tempdir().unwrap();

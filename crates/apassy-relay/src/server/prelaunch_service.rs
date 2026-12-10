@@ -40,6 +40,16 @@ pub struct Options {
     pub certificate_der: PathBuf,
     pub private_key_pkcs8: PathBuf,
     pub entitlement_key_pkcs8: PathBuf,
+    #[serde(default)]
+    pub carrier: Option<CarrierOptions>,
+}
+
+/// Opt-in isolated edge adapter, never loaded by the production binary.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CarrierOptions {
+    pub listen: SocketAddr,
+    pub edge_secret_file: PathBuf,
 }
 
 fn invalid(message: &str) -> RelayError {
@@ -102,6 +112,14 @@ impl Options {
         .any(|path| !path.is_absolute())
         {
             return Err(invalid("All staging file paths must be absolute."));
+        }
+        if let Some(carrier) = &self.carrier
+            && (!carrier.listen.ip().to_canonical().is_loopback()
+                || !carrier.edge_secret_file.is_absolute())
+        {
+            return Err(invalid(
+                "The carrier requires a loopback bind and an absolute private edge-secret file.",
+            ));
         }
         Ok(())
     }
@@ -205,6 +223,8 @@ impl Options {
 pub struct Service {
     pub addr: SocketAddr,
     pub identity: ConnectServiceIdentity,
+    pub carrier_addr: Option<SocketAddr>,
+    carrier: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
     relay: Option<RunningRelay>,
@@ -227,7 +247,34 @@ impl Service {
         let addr = listener
             .local_addr()
             .map_err(|_| invalid("Cannot read staging listener address."))?;
-        let relay = Relay::start_scoped(options.relay_config()?, Scope::PrelaunchConnect)?;
+        let carrier_secret = options
+            .carrier
+            .as_ref()
+            .map(|carrier| {
+                let bytes = read_file(&carrier.edge_secret_file, true)?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|_| invalid("The carrier edge secret must be UTF-8."))?;
+                if text.len() < crate::config::MIN_EDGE_SECRET_BYTES
+                    || text
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    return Err(invalid(
+                        "The carrier edge secret must contain at least 32 bytes and no whitespace.",
+                    ));
+                }
+                Ok(SecretString::new(text.to_owned()))
+            })
+            .transpose()?;
+        let guarded = carrier_secret.is_some();
+        let relay = Relay::start_scoped(
+            options.relay_config()?,
+            if guarded {
+                Scope::CarrierConnect
+            } else {
+                Scope::PrelaunchConnect
+            },
+        )?;
         let target = relay.addr;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
@@ -271,9 +318,30 @@ impl Service {
                             if let Ok(worker) = thread::Builder::new()
                                 .name("apassy-staging-connection".to_owned())
                                 .spawn(move || {
-                                    tls_front::serve_connection(
-                                        socket, config, target, limits, &stop,
-                                    )
+                                    if guarded {
+                                        tls_front::serve_connection_registered(
+                                            socket,
+                                            config,
+                                            target,
+                                            limits,
+                                            &stop,
+                                            |source, backend| {
+                                                // Carrier registration precedes the first TLS byte.
+                                                // A direct loopback caller has no such entry.
+                                                super::connect_ingress::lookup(peer, addr).map(
+                                                    |context| {
+                                                        super::connect_ingress::register(
+                                                            source, backend, context,
+                                                        )
+                                                    },
+                                                )
+                                            },
+                                        );
+                                    } else {
+                                        tls_front::serve_connection(
+                                            socket, config, target, limits, &stop,
+                                        );
+                                    }
                                 })
                             {
                                 workers.push((worker, closer));
@@ -293,13 +361,36 @@ impl Service {
                 }
             });
         match accept {
-            Ok(accept) => Ok(Self {
-                addr,
-                identity,
-                stop,
-                accept: Some(accept),
-                relay: Some(relay),
-            }),
+            Ok(accept) => {
+                let mut service = Self {
+                    addr,
+                    identity,
+                    carrier_addr: None,
+                    carrier: None,
+                    stop,
+                    accept: Some(accept),
+                    relay: Some(relay),
+                };
+                if let (Some(carrier), Some(secret)) = (&options.carrier, carrier_secret) {
+                    let server = super::tls_carrier::StagingServer::bind_authenticated(
+                        carrier.listen,
+                        addr,
+                        secret,
+                    )
+                    .map_err(|_| invalid("Cannot bind the isolated carrier."))?;
+                    service.carrier_addr = Some(server.address());
+                    let stop = service.stop.clone();
+                    service.carrier = Some(
+                        thread::Builder::new()
+                            .name("apassy-carrier".into())
+                            .spawn(move || {
+                                let _ = server.serve(&stop);
+                            })
+                            .map_err(|_| invalid("Cannot start the isolated carrier."))?,
+                    );
+                }
+                Ok(service)
+            }
             Err(_) => {
                 relay.stop();
                 Err(invalid("Cannot start the staging TLS listener."))
@@ -313,6 +404,9 @@ impl Service {
 
     fn finish(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(carrier) = self.carrier.take() {
+            let _ = carrier.join();
+        }
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -355,6 +449,7 @@ mod tests {
             certificate_der: cert_path,
             private_key_pkcs8: key_path,
             entitlement_key_pkcs8: entitlement_path,
+            carrier: None,
         }
     }
 

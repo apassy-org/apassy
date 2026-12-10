@@ -5,6 +5,8 @@
 *.pem
 *.key
 /target/
+/crates/apassy-mac-core/build/
+/mac/Apassy.xcodeproj/
 # Local test evidence, app archives, and synthetic vaults.
 /output/
 # Swift package build products can remain after a branch change.
@@ -18,3 +20,6 @@ design/promo/**/out/
 # Python bytecode from running the CI and release scripts
 __pycache__/
 *.pyc
+
+# Operator public Watch carrier resource, staged and removed by ios-testflight.sh.
+/ios/ApassyCompanion/Watch/Resources/ApassyWatchCarrier.json

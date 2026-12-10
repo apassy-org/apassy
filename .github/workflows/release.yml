@@ -24,6 +24,13 @@ on:
           and publishes nothing.
         required: true
         type: string
+      mac_ui:
+        description: Mac UI for the provider-check build.
+        type: choice
+        default: egui
+        options:
+          - egui
+          - swiftui
 
 permissions:
   contents: read
@@ -34,9 +41,11 @@ jobs:
   # After source eligibility, public latest.json must prove a strictly lower
   # version. Equal skips; lower proposals or failed public reads fail closed.
   ready:
-    # The same events as the job macos.
+    # Also fail an invalid manual SwiftUI request before any signing job.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' ||
+        (inputs.mac_ui == 'swiftui' && inputs.ci_run_id != 'provider-check'))) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -46,6 +55,12 @@ jobs:
       production: ${{ steps.newer.outputs.production }}
       version: ${{ steps.ready.outputs.version }}
     steps:
+      - name: Refuse SwiftUI for production
+        if: github.event_name == 'workflow_dispatch' && inputs.mac_ui == 'swiftui'
+        run: |
+          echo "::error::mac_ui=swiftui requires ci_run_id=provider-check on a branch other than main."
+          exit 1
+
       - name: Check out the version files of the commit that passed CI
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -265,6 +280,14 @@ jobs:
           python3 scripts/release-trust.py --binary "$RUNNER_TEMP/apassy-release/apassy" \
             --output target/proof/release-trust.json
 
+      - name: Verify provisioned service identities in the immutable CI app
+        if: steps.head.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: |
+          python3 scripts/service-trust.py --binary "$RUNNER_TEMP/apassy-release/apassy" \
+            --output target/proof/service-trust.json
+
       # The checkpoint is not in the repository (docs/operations/base-model.md).
       # The owner uploads it once to models/ in the bucket. The Worker does not
       # serve that key. build-app.sh checks it against the manifest.
@@ -425,7 +448,7 @@ jobs:
           mkdir -p target/offline-signing
           cp "target/dist/Apassy-$RELEASE_VERSION.dmg" target/offline-signing/
           cp target/dist/latest.json target/offline-signing/latest.unsigned.json
-          cp target/proof/release-trust.json target/offline-signing/
+          cp target/proof/release-trust.json target/proof/service-trust.json target/offline-signing/
           python3 - <<'PY'
           import json, os
           from pathlib import Path
@@ -450,6 +473,7 @@ jobs:
             target/proof/macos-binaries.json
             target/offline-signing/latest.unsigned.json
             target/offline-signing/release-trust.json
+            target/offline-signing/service-trust.json
             target/offline-signing/stage.json
           sbom-subject-path: target/dist/Apassy-${{ needs.ready.outputs.version }}.dmg
           sbom-path: ${{ runner.temp }}/sbom-macos
@@ -510,7 +534,7 @@ jobs:
   # test output, not a release. See docs/operations/release.md.
   provider-check:
     concurrency:
-      group: provider-check-${{ github.ref }}
+      group: provider-check-${{ github.ref }}-${{ inputs.mac_ui || 'egui' }}
       cancel-in-progress: true
     if: >-
       github.event_name == 'workflow_dispatch' &&
@@ -518,7 +542,7 @@ jobs:
       github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' &&
       github.event.repository.fork == false
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac_ui == 'swiftui' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 120
     # The test build gets the same attestations as a release, with its branch as the
     # source ref, so the attestation steps are tested before a release needs them.
@@ -527,6 +551,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      APASSY_MAC_UI: ${{ inputs.mac_ui || 'egui' }}
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_STRIP: "none"
     steps:
@@ -542,6 +567,16 @@ jobs:
             echo "::error::The checked-out commit is not $GITHUB_SHA."
             exit 1
           fi
+
+      - name: Set up Xcode for SwiftUI
+        if: inputs.mac_ui == 'swiftui'
+        run: |
+          developer_dir=/Applications/Xcode_26.3.app/Contents/Developer
+          DEVELOPER_DIR="$developer_dir" xcodebuild -version
+          echo "DEVELOPER_DIR=$developer_dir" >>"$GITHUB_ENV"
+      - name: Install pinned XcodeGen for SwiftUI
+        if: inputs.mac_ui == 'swiftui'
+        uses: ./.github/actions/setup-xcodegen
 
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -701,6 +736,7 @@ jobs:
               "dmg": dmg.name,
               "commit": os.environ["GITHUB_SHA"],
               "ref": os.environ["GITHUB_REF_NAME"],
+              "ui": os.environ["APASSY_MAC_UI"],
               "run_id": os.environ["GITHUB_RUN_ID"],
               "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
               "dmg_sha256": hashlib.file_digest(dmg.open("rb"), "sha256").hexdigest(),

@@ -1,0 +1,99 @@
+{
+  "credential": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [{
+          "id": 4503599627370497,
+          "kind": "credential",
+          "notification_key": 1,
+          "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "position": 1,
+          "count": 1,
+          "agent": "Test agent",
+          "title": "Test agent asks for a test credential",
+          "name": "a test credential",
+          "purpose": "For the sign-in test.",
+          "where_to_get": "example.com/credentials",
+          "where_domain": "example.com",
+          "project": {"label": "project"},
+          "project_text": "project",
+          "save_to": "Personal",
+          "fields": [
+            {"label": "Client ID", "env_name": "TEST_CLIENT_ID", "secret": false, "kind": "text"},
+            {"label": "Client secret", "env_name": "TEST_CLIENT_SECRET", "secret": true, "kind": "secret"}
+          ],
+          "answers": {"save": true, "use_existing": true},
+          "fresh": true,
+          "seconds_left": 289,
+          "waiting_for_unlock": false
+        }],
+        "closed": [],
+        "attempt": null
+      }
+    }
+  },
+  "items": {
+    "request": {
+      "op": "question_items",
+      "id": 4503599627370497,
+      "view": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "query": "test"
+    },
+    "response": {
+      "ok": true,
+      "result": {"items": [{"id": 12, "name": "Test key", "subtitle": "API key · 1 field", "env_names": ["TEST_KEY"]}]}
+    }
+  },
+  "saved": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [],
+        "closed": [{
+          "id": 4503599627370497, "question_kind": "credential", "agent": "Test agent",
+          "kind": "answered_here", "outcome": "saved", "at": 1796380000
+        }],
+        "attempt": {"id": 1, "question": 4503599627370497, "answer": "save", "state": "success", "message": null}
+      }
+    }
+  },
+  "linked": {
+    "request": {"op": "questions"},
+    "response": {
+      "ok": true,
+      "result": {
+        "broker": true,
+        "vault": "unlocked",
+        "questions": [],
+        "closed": [{
+          "id": 4503599627370497, "question_kind": "credential", "agent": "Test agent",
+          "kind": "answered_here", "outcome": "linked", "at": 1796380000
+        }],
+        "attempt": {"id": 1, "question": 4503599627370497, "answer": "use_existing", "state": "success", "message": null}
+      }
+    }
+  },
+  "link_check": {
+    "callback": {
+      "type": "check",
+      "check_id": "c0ffeec0ffeec0ffeec0ffeec0ffeec0f",
+      "attempt": 1,
+      "subject": "credential",
+      "question": 4503599627370497,
+      "item": 12,
+      "method": "touch_id",
+      "title": "Use a credential",
+      "reason": "let \"Test agent\" use \"Test key\"",
+      "fresh": true,
+      "allow_passphrase": true,
+      "error": null
+    }
+  }
+}

@@ -96,7 +96,7 @@ fn press_undo(ctx: &egui::Context, app: &mut DesktopApp, t: f64) {
 
 pub(super) fn locked_app(dir: &TempDir, name: &str) -> DesktopApp {
     let mut app = DesktopApp::new();
-    app.owner_ui
+    app.host
         .session
         .create_file(&dir.path().join(name), PASS)
         .expect("create");
@@ -128,7 +128,7 @@ fn unlock_erases_the_passphrase_undo_history() {
     type_passphrase(&ctx, &mut app, PASS, 0.0);
     unlock_with_passphrase(&mut app, &ctx);
     assert!(
-        !app.owner_ui.session.is_locked(),
+        !app.host.session.is_locked(),
         "the typed passphrase unlocks"
     );
     press_undo(&ctx, &mut app, 3.0);
@@ -240,11 +240,11 @@ pub(super) fn finish_check(app: &mut DesktopApp, ctx: &egui::Context) {
 
 pub(super) fn unlocked_app_with_item(dir: &TempDir) -> (DesktopApp, u64) {
     let mut app = locked_app(dir, "items.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     let mut secrets = SecretForm::default();
     secrets.token = TOKEN.to_owned();
     let item = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -281,14 +281,8 @@ fn automatic_command_settings_require_the_owner_check() {
         !description.contains("environment variable"),
         "{description}"
     );
-    assert!(app.owner_ui.session.env_binding(item_id).unwrap().is_none());
-    assert!(
-        app.owner_ui
-            .session
-            .process_binding(item_id)
-            .unwrap()
-            .is_some()
-    );
+    assert!(app.host.session.env_binding(item_id).unwrap().is_none());
+    assert!(app.host.session.process_binding(item_id).unwrap().is_some());
 
     // A valid owner proof for another action cannot change these settings.
     let wrong_action = app
@@ -299,24 +293,24 @@ fn automatic_command_settings_require_the_owner_check() {
         )
         .expect("owner check");
     assert!(
-        app.owner_ui
+        app.host
             .session
             .set_env_binding(item_id, "", "token", &EnvDelivery::Value, wrong_action)
             .is_err()
     );
-    assert!(app.owner_ui.session.env_binding(item_id).unwrap().is_none());
+    assert!(app.host.session.env_binding(item_id).unwrap().is_none());
 
     app.ask_owner(request.clone(), None);
     assert!(
         app.confirm_owner_now(OwnerCheck::passphrase(WRONG))
             .is_err()
     );
-    assert!(app.owner_ui.session.env_binding(item_id).unwrap().is_none());
+    assert!(app.host.session.env_binding(item_id).unwrap().is_none());
     app.ask_owner(request, None);
     app.confirm_owner_now(OwnerCheck::passphrase(PASS))
         .expect("owner check");
     assert_eq!(app.status_text, "The automatic command settings are saved.");
-    let binding = app.owner_ui.session.env_binding(item_id).unwrap().unwrap();
+    let binding = app.host.session.env_binding(item_id).unwrap().unwrap();
     assert_eq!(binding.env_name, format!("APASSY_ITEM_{item_id}"));
     assert_eq!(binding.field, "token");
 
@@ -341,7 +335,7 @@ fn automatic_command_settings_require_the_owner_check() {
             )
             .expect("owner check");
         assert_eq!(
-            app.owner_ui
+            app.host
                 .session
                 .set_env_binding(item_id, &name, "token", &EnvDelivery::Value, proof)
                 .is_ok(),
@@ -358,8 +352,11 @@ fn automatic_command_settings_require_the_owner_check() {
 fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
-    app.owner.helper = Some(not_available_helper(dir.path()));
-    app.owner.native.biometry = Some(Biometry::Unavailable(HelperErrorCode::NotAvailable));
+    app.host.helper = Some(not_available_helper(dir.path()));
+    app.host.set_native_state(crate::host::NativeState {
+        biometry: Some(Biometry::Unavailable(HelperErrorCode::NotAvailable)),
+        problem: None,
+    });
     app.select_item(item_id.to_string());
     app.show_credentials();
     let ctx = egui::Context::default();
@@ -398,7 +395,7 @@ fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
         .and_then(|d| d.message.clone())
         .expect("message");
     assert!(message.contains("Type the passphrase"), "{message}");
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, "token"), None);
+    assert_eq!(app.host.session.revealed_value(item_id, "token"), None);
 
     // "Confirm" with an empty field: the dialog stays open and asks for the passphrase.
     app.start_passphrase_check(&ctx);
@@ -410,7 +407,7 @@ fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
         .and_then(|d| d.message.clone())
         .expect("the dialog stays open");
     assert_eq!(message, "Type the passphrase.");
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, "token"), None);
+    assert_eq!(app.host.session.revealed_value(item_id, "token"), None);
 
     // A wrong passphrase: nothing is revealed, and the field is empty again.
     app.owner
@@ -436,7 +433,7 @@ fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
         .and_then(|d| d.message.clone())
         .expect("message");
     assert!(message.contains("incorrect"), "{message}");
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, "token"), None);
+    assert_eq!(app.host.session.revealed_value(item_id, "token"), None);
     assert!(!app_frame(&ctx, &mut app).contains(TOKEN));
 
     // The right passphrase reveals the value.
@@ -450,16 +447,16 @@ fn reveal_waits_for_the_owner_check_and_falls_back_to_the_passphrase() {
     finish_check(&mut app, &ctx);
     assert!(app.owner.check.is_none(), "the dialog closes");
     assert_eq!(
-        app.owner_ui.session.revealed_value(item_id, "token"),
+        app.host.session.revealed_value(item_id, "token"),
         Some(TOKEN)
     );
     assert!(app_frame(&ctx, &mut app).contains(TOKEN));
 
     // Cancel does nothing.
-    app.owner_ui.session.hide(item_id).expect("hide");
+    app.host.session.hide(item_id).expect("hide");
     app.ask_owner(OwnerRequest::Reveal { item_id }, Some(&ctx));
     app.close_owner_check(Some(&ctx));
-    assert_eq!(app.owner_ui.session.revealed_value(item_id, "token"), None);
+    assert_eq!(app.host.session.revealed_value(item_id, "token"), None);
 }
 
 /// The top left of the first painted text that is `needle`.
@@ -479,9 +476,9 @@ fn open_settings_from_decisions_shows_the_notifications_tab() {
     let (mut app, _) = unlocked_app_with_item(&dir);
     app.start_broker(&socket_dir(&dir));
     let approvals = app.approvals().expect("the broker runs");
-    app.owner.notifications = Some(crate::desktop::notify::NotificationCenter::start(
+    app.host.notifications = Some(crate::desktop::notify::NotificationCenter::start(
         approvals,
-        app.owner_ui.session.shared_vault(),
+        app.host.session.shared_vault(),
         not_available_helper(dir.path()),
         || {},
     ));
@@ -550,7 +547,7 @@ fn allow_once_needs_the_owner_check() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     app.start_broker(&socket_dir(&dir));
-    let BrokerState::Running(handle) = &app.broker else {
+    let BrokerState::Running(handle) = &app.host.broker else {
         panic!("the broker did not start");
     };
     let approvals = Arc::clone(handle.approvals());
@@ -618,7 +615,7 @@ fn a_known_provider_with_automatic_settings_opens_the_sheet_with_the_real_value(
     let mut secrets = SecretForm::default();
     secrets.token = format!("sk_test_{}", "EXAMPLE0".repeat(3));
     let item_id = app
-        .owner_ui
+        .host
         .session
         .add(
             &ItemDraft {
@@ -630,11 +627,11 @@ fn a_known_provider_with_automatic_settings_opens_the_sheet_with_the_real_value(
         )
         .expect("add")
         .id;
-    let hosts = app.owner_ui.session.suggested_placeholder_hosts(item_id);
+    let hosts = app.host.session.suggested_placeholder_hosts(item_id);
     assert!(hosts.contains(&"api.stripe.com".to_owned()), "{hosts:?}");
-    assert!(app.owner_ui.session.env_binding(item_id).unwrap().is_none());
+    assert!(app.host.session.env_binding(item_id).unwrap().is_none());
     let effective = app
-        .owner_ui
+        .host
         .session
         .process_binding(item_id)
         .unwrap()
@@ -845,7 +842,7 @@ fn approve_and_remember_and_calibration_need_the_owner_check() {
     let dir = TempDir::new().expect("temp dir");
     let (mut app, _) = unlocked_app_with_item(&dir);
     app.start_broker(&socket_dir(&dir));
-    let BrokerState::Running(handle) = &app.broker else {
+    let BrokerState::Running(handle) = &app.host.broker else {
         panic!("the broker did not start");
     };
     let approvals = Arc::clone(handle.approvals());
@@ -885,7 +882,7 @@ fn approve_and_remember_and_calibration_need_the_owner_check() {
 
     // A calibration: the log supports 70%. The level changes only after the check.
     {
-        let shared = app.owner_ui.session.shared_vault();
+        let shared = app.host.session.shared_vault();
         let mut guard = shared.lock().expect("vault");
         let vault = guard.as_mut().expect("open");
         for at in 0..50u64 {
@@ -934,7 +931,7 @@ fn approve_and_remember_and_calibration_need_the_owner_check() {
                 .expect("decision");
         }
     }
-    let shared = app.owner_ui.session.shared_vault();
+    let shared = app.host.session.shared_vault();
     let level = || {
         let guard = shared.lock().expect("vault");
         guard
@@ -1028,7 +1025,7 @@ mod variable_binding {
         secrets.password = PASSWORD.to_owned();
         secrets.details[0] = SEED.to_owned();
         secrets.details[1] = format!("otpauth://totp/Example?secret={SEED}");
-        app.owner_ui
+        app.host
             .session
             .add(
                 &ItemDraft {
@@ -1130,12 +1127,9 @@ mod variable_binding {
             assert!(!refused.ok, "{refused:?}");
             no_value(&serde_json::to_string(&refused).expect("json"));
         }
-        assert_eq!(
-            app.owner_ui.session.env_binding(item).expect("binding"),
-            None
-        );
+        assert_eq!(app.host.session.env_binding(item).expect("binding"), None);
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .env_bound_items()
                 .expect("bound")
@@ -1152,7 +1146,7 @@ mod variable_binding {
         assert!(bound.ok, "{bound:?}");
         no_value(&serde_json::to_string(&bound).expect("json"));
         let binding = app
-            .owner_ui
+            .host
             .session
             .env_binding(item)
             .expect("binding")
@@ -1185,10 +1179,7 @@ mod variable_binding {
         );
         app.finish_owner_check_with(proof(&app, bind(item, &backup_field, "BACKUP_VAR", false)));
         assert!(!answer.try_recv().expect("answer").ok);
-        assert_eq!(
-            app.owner_ui.session.env_binding(item).expect("binding"),
-            None
-        );
+        assert_eq!(app.host.session.env_binding(item).expect("binding"), None);
 
         // The password of the same login is an ordinary variable.
         let answer = ask(
@@ -1206,7 +1197,7 @@ mod variable_binding {
         app.confirm_owner_now(OwnerCheck::passphrase(PASS))
             .expect("owner check");
         assert!(answer.try_recv().expect("answer").ok);
-        let binding = app.owner_ui.session.env_binding(item).expect("binding");
+        let binding = app.host.session.env_binding(item).expect("binding");
         assert_eq!(binding.map(|b| b.field), Some("password".to_owned()));
 
         // An API key with the default field, and a stale proof for the old generic
@@ -1225,16 +1216,16 @@ mod variable_binding {
         ));
         assert!(!answer.try_recv().expect("answer").ok);
         assert_eq!(
-            app.owner_ui.session.env_binding(guarded).expect("binding"),
+            app.host.session.env_binding(guarded).expect("binding"),
             None
         );
         let fresh = proof(&app, bind(guarded, "token", "GUARDED_KEY", false));
-        app.owner_ui
+        app.host
             .session
             .set_env_binding(guarded, "GUARDED_KEY", "token", &EnvDelivery::Value, fresh)
             .expect("bind");
         assert!(
-            app.owner_ui
+            app.host
                 .session
                 .env_binding(guarded)
                 .expect("binding")
@@ -1251,7 +1242,7 @@ mod variable_binding {
         app.confirm_owner_now(OwnerCheck::passphrase(PASS))
             .expect("owner check");
         assert!(answer.try_recv().expect("answer").ok);
-        let binding = app.owner_ui.session.env_binding(item).expect("binding");
+        let binding = app.host.session.env_binding(item).expect("binding");
         assert_eq!(binding.map(|b| b.field), Some(backup_field));
     }
 
@@ -1261,17 +1252,14 @@ mod variable_binding {
         let dir = TempDir::new().expect("temp dir");
         let (mut app, item) = unlocked_app_with_item(&dir);
         let old = proof(&app, bind(item, "token", "GUARDED_KEY", false));
-        app.owner_ui.session.lock().expect("lock");
-        app.owner_ui.session.unlock(PASS).expect("unlock");
+        app.host.session.lock().expect("lock");
+        app.host.session.unlock(PASS).expect("unlock");
         let refused = app
-            .owner_ui
+            .host
             .session
             .set_env_binding(item, "GUARDED_KEY", "token", &EnvDelivery::Value, old)
             .expect_err("old session");
         assert_eq!(refused.code, "owner_check_required");
-        assert_eq!(
-            app.owner_ui.session.env_binding(item).expect("binding"),
-            None
-        );
+        assert_eq!(app.host.session.env_binding(item).expect("binding"), None);
     }
 }

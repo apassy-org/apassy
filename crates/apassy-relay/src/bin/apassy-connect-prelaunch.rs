@@ -20,6 +20,9 @@ fn main() -> ExitCode {
             "serve" => {
                 let service = Service::start(&options)?;
                 println!("Isolated staging TLS: {}", service.addr);
+                if let Some(addr) = service.carrier_addr {
+                    println!("Isolated authenticated carrier HTTP: {addr}");
+                }
                 println!("{}", serde_json::to_string(&service.identity)?);
                 println!("Press Enter (or close stdin) to stop. No production service is mounted.");
                 let mut line = String::new();

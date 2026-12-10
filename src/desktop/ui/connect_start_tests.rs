@@ -105,14 +105,14 @@ fn device_a(
     let mut a = DesktopApp::new();
     a.load_vault_list(dir.path().join("mac-a"), true);
     let ctx = egui::Context::default();
-    a.vault_list.name_input = "Personal".to_owned();
+    a.vault_name_input = "Personal".to_owned();
     a.owner_ui.passphrase.push_str(PASS);
     a.owner_ui.passphrase_confirm.push_str(PASS);
     super::start::create_vault(&mut a, &ctx);
-    assert!(!a.owner_ui.session.is_locked(), "{}", a.status_text);
+    assert!(!a.host.session.is_locked(), "{}", a.status_text);
     let mut secrets = crate::desktop::owner_store::SecretForm::default();
     secrets.token = "SYNTH-start-token".to_owned();
-    a.owner_ui
+    a.host
         .session
         .add(
             &crate::desktop::ItemDraft {
@@ -351,7 +351,7 @@ fn a_computer_without_a_vault_joins_the_account_and_gets_a_vault_from_connect() 
     b.owner_ui.passphrase.push_str(PASS);
     b.relay_open_vault(None);
     b.relay_settle_for_test();
-    assert!(!b.owner_ui.session.is_locked(), "{}", b.status_text);
+    assert!(!b.host.session.is_locked(), "{}", b.status_text);
     assert!(
         b.status_text.contains("Relay sync is on"),
         "{}",
@@ -367,7 +367,7 @@ fn a_computer_without_a_vault_joins_the_account_and_gets_a_vault_from_connect() 
         "the vault store of the account"
     );
     let names: Vec<String> = b
-        .owner_ui
+        .host
         .session
         .search("")
         .expect("search")
@@ -383,7 +383,7 @@ fn a_computer_without_a_vault_joins_the_account_and_gets_a_vault_from_connect() 
     });
     assert!(session.is_open());
     assert!(session.start_epoch().is_none(), "the step ended");
-    assert_eq!(session.epoch(), b.owner_ui.session.epoch());
+    assert_eq!(session.epoch(), b.host.session.epoch());
     // The new vault syncs through Apassy Connect with the key of the account.
     b.sync_now();
     b.relay_settle_for_test();
@@ -414,7 +414,7 @@ fn the_connect_path_opens_the_session_for_the_step_and_lists_at_each_visit() {
     let reads = store.reads();
     let asked = connect.count("GET /v1/account/vaults");
     app.leave_vault_for_connect(Some(&ctx));
-    assert!(app.owner_ui.session.is_locked(), "the vault is left");
+    assert!(app.host.session.is_locked(), "the vault is left");
     assert_eq!(app.sync.relay.source, OpenSource::Connect);
     let session = app.connect_session();
     let text = frames_until(&ctx, &mut app, "the error", |text| text.contains(TRY_AGAIN));
@@ -546,10 +546,7 @@ fn an_old_account_file_says_join_the_account_again() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
     }
-    app.ui
-        .connect
-        .live
-        .configure(app.connect_session().store(), Some(dir.path().join("data")));
+    app.connect_configure(app.connect_session().store(), Some(dir.path().join("data")));
     let ctx = egui::Context::default();
     pass(&ctx, &mut app, live::step);
     assert!(matches!(live::view(&app).shown, Shown::OldFile));
@@ -894,7 +891,7 @@ fn the_start_screen_takes_the_copy_of_a_removed_device_only_after_an_owner_check
     s.b.owner_ui.passphrase.push_str(PASS);
     s.b.relay_open_vault(None);
     s.b.relay_settle_for_test();
-    assert!(!s.b.owner_ui.session.is_locked(), "{}", s.b.status_text);
+    assert!(!s.b.host.session.is_locked(), "{}", s.b.status_text);
     let entry = s.b.current_vault().expect("the new vault").clone();
     pass(&ctx, &mut s.b, live::step);
     until(&ctx, &mut s.b, "the session of the vault", |app| {
@@ -1167,12 +1164,12 @@ fn a_join_cut_by_a_quit_resumes_at_the_next_start() {
 fn an_unlock_drops_the_copy_that_waits_on_the_start_screen() {
     let mut s = ready_on_start();
     let other = TempDir::new().expect("dir");
-    s.b.owner_ui
+    s.b.host
         .session
         .create_file(&other.path().join("other.db"), PASS)
         .expect("create");
-    s.b.owner_ui.session.unlock(PASS).expect("unlock");
-    assert!(s.b.owner_ui.session.epoch().is_some());
+    s.b.host.session.unlock(PASS).expect("unlock");
+    assert!(s.b.host.session.epoch().is_some());
     let ctx = s.ctx.clone();
     frame(&ctx, &mut s.b);
     frame(&ctx, &mut s.b);
@@ -1201,7 +1198,7 @@ fn the_relay_copy_of_a_store_is_taken_only_after_an_owner_check() {
     let id = a.current_vault().expect("the open vault").id.clone();
     let mut secrets = crate::desktop::owner_store::SecretForm::default();
     secrets.token = "SYNTH-second".to_owned();
-    a.owner_ui
+    a.host
         .session
         .add(
             &crate::desktop::ItemDraft {

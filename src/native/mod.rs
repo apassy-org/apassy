@@ -51,7 +51,7 @@ pub mod session_lock;
 #[cfg(feature = "vault")]
 mod standalone;
 
-#[cfg(all(feature = "vault", feature = "desktop"))]
+#[cfg(all(feature = "vault", feature = "host"))]
 pub(crate) mod owner_lifecycle;
 
 use std::fmt;
@@ -810,6 +810,18 @@ enum Trust {
     Anchored(Anchor),
 }
 
+#[cfg(feature = "vault")]
+impl crate::broker::approvals::LocalAuthenticator for NativeHelper {
+    fn authenticate(
+        &self,
+        reason: &str,
+        title: &str,
+        cancel: &AuthCancel,
+    ) -> Result<(), NativeError> {
+        self.authenticate_with(reason, Some(title), Some(cancel))
+    }
+}
+
 impl NativeHelper {
     /// Use explicit helper paths. The notifier is `helper` too;
     /// [`NativeHelper::with_notifier`] changes it.
@@ -907,6 +919,22 @@ impl NativeHelper {
         &self.helper
     }
 
+    /// A file check only. Signed builds check the child before its first request.
+    #[cfg(all(
+        feature = "host",
+        feature = "vault",
+        target_os = "macos",
+        not(test),
+        not(all(feature = "test-clipboard", debug_assertions))
+    ))]
+    pub(crate) fn clipboard_helper_available(&self) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        self.helper
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+
     pub fn keychain_helper_path(&self) -> &Path {
         &self.keychain_helper
     }
@@ -926,7 +954,7 @@ impl NativeHelper {
     /// Start the main helper for a long exchange (the owner lifecycle) after the
     /// identity check of [`child_trust`]: the helper started suspended, passed the
     /// check, and runs now. Write no byte to it before this returns.
-    #[cfg(any(test, all(feature = "vault", feature = "desktop")))]
+    #[cfg(any(test, all(feature = "vault", feature = "host")))]
     pub(crate) fn start_checked_helper(&self) -> Result<HelperChild, NativeError> {
         let mut child = launch(Target {
             program: self.program(Role::Helper),
@@ -1000,8 +1028,8 @@ impl NativeHelper {
     /// Write a deliberate desktop owner copy. The text travels through the existing
     /// erased `secret_b64` stdin field, never command arguments or a response.
     /// The returned count and random marker identify this exact pasteboard write.
-    // The macOS helper only: Linux owns its clipboard (desktop::clipboard::linux).
-    #[cfg(all(feature = "desktop", feature = "vault", any(target_os = "macos", test)))]
+    // The macOS helper only: Linux owns its clipboard (clipboard::linux).
+    #[cfg(all(feature = "host", feature = "vault", any(target_os = "macos", test)))]
     pub(crate) fn clipboard_write(&self, text: &str) -> Result<(u64, String), NativeError> {
         // The vault permits 64 KiB fields; base64 fits the helper's 128 KiB limit.
         if text.len() > 65_536 {
@@ -1056,8 +1084,8 @@ impl NativeHelper {
 
     /// Clear only an unchanged exact owner write. The helper never reads clipboard
     /// text and never returns any value from another app.
-    // The macOS helper only: Linux owns its clipboard (desktop::clipboard::linux).
-    #[cfg(all(feature = "desktop", feature = "vault", any(target_os = "macos", test)))]
+    // The macOS helper only: Linux owns its clipboard (clipboard::linux).
+    #[cfg(all(feature = "host", feature = "vault", any(target_os = "macos", test)))]
     pub(crate) fn clipboard_clear_if_unchanged(
         &self,
         count: u64,
@@ -1118,7 +1146,7 @@ impl NativeHelper {
         reason: &str,
         title: Option<&str>,
     ) -> Result<KeychainSecret, NativeError> {
-        let mut response = self.keychain_read_response(account, reason, title, None)?;
+        let mut response = self.keychain_read_response(account, reason, title, None, None)?;
         take_secret(&mut response, "secret_b64")
     }
 
@@ -1134,8 +1162,22 @@ impl NativeHelper {
         title: &'static str,
         also: &str,
     ) -> Result<(KeychainSecret, AlsoItem), NativeError> {
-        check_identifier(also, ACCOUNT_RULE)?;
-        let mut response = self.keychain_read_response(account, reason, Some(title), Some(also))?;
+        self.keychain_read_unlock(account, reason, title, Some(also), None)
+    }
+
+    pub(crate) fn keychain_read_unlock(
+        &self,
+        account: &str,
+        reason: &str,
+        title: &'static str,
+        also: Option<&str>,
+        cancel: Option<&AuthCancel>,
+    ) -> Result<(KeychainSecret, AlsoItem), NativeError> {
+        if let Some(also) = also {
+            check_identifier(also, ACCOUNT_RULE)?;
+        }
+        let mut response =
+            self.keychain_read_response(account, reason, Some(title), also, cancel)?;
         let secret = take_secret(&mut response, "secret_b64")?;
         let item = match response.get("also_status").and_then(Value::as_str) {
             Some("read") => take_secret(&mut response, "also_secret_b64")
@@ -1157,6 +1199,7 @@ impl NativeHelper {
         reason: &str,
         title: Option<&str>,
         also: Option<&str>,
+        cancel: Option<&AuthCancel>,
     ) -> Result<Map<String, Value>, NativeError> {
         check_identifier(account, ACCOUNT_RULE)?;
         check_reason(reason)?;
@@ -1170,15 +1213,23 @@ impl NativeHelper {
         if let Some(also) = also {
             req.insert("also_account".into(), Value::String(also.to_owned()));
         }
-        self.call(Role::Keychain, req, self.timeouts.interactive)
+        self.call_with(Role::Keychain, req, self.timeouts.interactive, cancel)
     }
 
     /// Delete the item. Returns true when an item was deleted.
     pub fn keychain_delete(&self, account: &str) -> Result<bool, NativeError> {
+        self.keychain_delete_with(account, None)
+    }
+
+    pub(crate) fn keychain_delete_with(
+        &self,
+        account: &str,
+        cancel: Option<&AuthCancel>,
+    ) -> Result<bool, NativeError> {
         check_identifier(account, ACCOUNT_RULE)?;
         let mut req = request("keychain_delete");
         req.insert("account".into(), Value::String(account.to_owned()));
-        let response = self.call(Role::Keychain, req, self.timeouts.quick)?;
+        let response = self.call_with(Role::Keychain, req, self.timeouts.quick, cancel)?;
         bool_field(&response, "deleted")
     }
 
@@ -1368,7 +1419,7 @@ impl NativeHelper {
         )?)
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn browser_trust_read(
         &self,
     ) -> Result<Vec<crate::browser::trust::InstanceIdentity>, NativeError> {
@@ -1385,7 +1436,7 @@ impl NativeHelper {
         }
         Ok(profiles)
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn browser_trust_write(
         &self,
         profiles: &[crate::browser::trust::InstanceIdentity],
@@ -1405,7 +1456,7 @@ impl NativeHelper {
         }
         Ok(())
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn owner_policy_read(
         &self,
     ) -> Result<crate::broker::approvals::OwnerFrequency, NativeError> {
@@ -1418,7 +1469,9 @@ impl NativeHelper {
             .ok_or_else(|| NativeError::Protocol("unknown owner-check policy".into()))
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
-    #[cfg(all(feature = "vault", feature = "desktop", any(target_os = "macos", test)))]
+    #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn owner_policy_write(
         &self,
         policy: crate::broker::approvals::OwnerFrequency,
@@ -1431,23 +1484,23 @@ impl NativeHelper {
         }
         Ok(())
     }
-    #[cfg(all(feature = "vault", feature = "desktop"))]
-    pub(crate) fn auto_lock_read(
-        &self,
-    ) -> Result<crate::desktop::auto_lock::LockPolicy, NativeError> {
+    #[cfg(all(feature = "vault", feature = "host"))]
+    pub(crate) fn auto_lock_read(&self) -> Result<crate::host::auto_lock::LockPolicy, NativeError> {
         let fields = self.call(
             Role::Keychain,
             request("auto_lock_read"),
             self.timeouts.quick,
         )?;
-        crate::desktop::auto_lock::LockPolicy::parse(str_field(&fields, "policy")?)
+        crate::host::auto_lock::LockPolicy::parse(str_field(&fields, "policy")?)
             .ok_or_else(|| NativeError::Protocol("unknown owner-check policy".into()))
     }
     // The macOS helper only: Linux keeps it in native::device_policy.
-    #[cfg(all(feature = "vault", feature = "desktop", any(target_os = "macos", test)))]
+    #[cfg(all(feature = "vault", feature = "host", any(target_os = "macos", test)))]
+    // moves into Host in S1
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn auto_lock_write(
         &self,
-        policy: crate::desktop::auto_lock::LockPolicy,
+        policy: crate::host::auto_lock::LockPolicy,
     ) -> Result<(), NativeError> {
         let mut req = request("auto_lock_write");
         req.insert("policy".into(), Value::String(policy.code().into()));
@@ -1487,10 +1540,20 @@ impl NativeHelper {
         let mut line =
             line.map_err(|err| NativeError::Protocol(format!("cannot encode: {err}")))?;
         line.push(b'\n');
+        // The helper built by the Xcode Debug phase accepts only clipboard requests.
+        // Owner checks and Keychain operations keep their usual trust policy.
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        let trust = if bounded_exit && option_env!("APASSY_MAC_DEBUG_CLIPBOARD") == Some("1") {
+            &Trust::Unchecked
+        } else {
+            &self.trust
+        };
+        #[cfg(not(all(debug_assertions, target_os = "macos")))]
+        let trust = &self.trust;
         let target = Target {
             program: self.program(role),
             role,
-            trust: &self.trust,
+            trust,
         };
         let mut raw = exchange(target, line, timeout, cancel, bounded_exit)?;
         let parsed = serde_json::from_slice::<Value>(&raw);
@@ -1781,7 +1844,7 @@ impl HelperChild {
         }
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn kill(&mut self) -> std::io::Result<()> {
         match self {
             #[cfg(target_os = "macos")]
@@ -1833,7 +1896,7 @@ impl HelperChild {
         }
     }
 
-    #[cfg(all(feature = "vault", feature = "desktop"))]
+    #[cfg(all(feature = "vault", feature = "host"))]
     pub(crate) fn stdin_mut(&mut self) -> Option<&mut ChildStdin> {
         match self {
             #[cfg(target_os = "macos")]
@@ -2595,7 +2658,7 @@ mod child_trust_tests {
     }
 }
 
-#[cfg(all(test, feature = "vault", feature = "desktop", unix))]
+#[cfg(all(test, feature = "vault", feature = "host", unix))]
 mod owner_policy_tests {
     use super::*;
     #[test]
@@ -2675,7 +2738,7 @@ mod owner_policy_tests {
     }
 }
 
-#[cfg(all(test, feature = "vault", feature = "desktop", unix))]
+#[cfg(all(test, feature = "vault", feature = "host", unix))]
 mod auto_lock_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -2698,7 +2761,7 @@ mod auto_lock_tests {
             assert!(helper.auto_lock_read().is_err());
             assert!(
                 helper
-                    .auto_lock_write(crate::desktop::auto_lock::LockPolicy::OneHour)
+                    .auto_lock_write(crate::host::auto_lock::LockPolicy::OneHour)
                     .is_err()
             );
         }
@@ -2712,10 +2775,10 @@ mod auto_lock_tests {
         let helper = NativeHelper::with_paths(&file, &file);
         assert_eq!(
             helper.auto_lock_read().unwrap(),
-            crate::desktop::auto_lock::LockPolicy::FifteenMinutes
+            crate::host::auto_lock::LockPolicy::FifteenMinutes
         );
         helper
-            .auto_lock_write(crate::desktop::auto_lock::LockPolicy::OneHour)
+            .auto_lock_write(crate::host::auto_lock::LockPolicy::OneHour)
             .unwrap();
     }
 }

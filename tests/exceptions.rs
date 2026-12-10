@@ -19,6 +19,7 @@ use apassy::broker::bouncer::BouncerClient;
 use apassy::broker::http::TlsClient;
 use apassy::broker::{self, BrokerHandle, BrokerOptions, SharedVault};
 use apassy::contracts::CredentialKind;
+use apassy::vault::answers::AnswerDuration;
 use apassy::vault::exceptions::{ExceptionKind, Standing};
 use apassy::vault::usage::{UseDecidedBy, UseOutcome};
 use apassy::vault::{
@@ -371,6 +372,7 @@ fn always_ask_for_an_agent_asks_each_time_even_with_an_answer() {
     owner(
         &fx,
         OwnerAction::ApproveInProject {
+            duration: AnswerDuration::Always,
             run,
             project,
             action,

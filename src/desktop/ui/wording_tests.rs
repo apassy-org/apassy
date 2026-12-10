@@ -285,13 +285,13 @@ fn sync_screens(screens: &mut Vec<Screen>) {
     app.load_vault_list(dir.path().join("list"), true);
     app.sync.offered = true;
     let ctx = egui::Context::default();
-    app.vault_list.name_input = "Personal".to_owned();
+    app.vault_name_input = "Personal".to_owned();
     app.owner_ui.passphrase.push_str(super::owner_tests::PASS);
     app.owner_ui
         .passphrase_confirm
         .push_str(super::owner_tests::PASS);
     super::start::create_vault(&mut app, &ctx);
-    let id = app.vault_list.current.clone().expect("open vault");
+    let id = app.host.vault_list.current.clone().expect("open vault");
     super::open_settings(&mut app, SettingsSection::Vault);
     for (name, mode) in [
         ("relay setup, new copy", SetupMode::NewCopy),
@@ -535,7 +535,7 @@ fn connect_screens(screens: &mut Vec<Screen>) {
     );
     drop(listener);
     std::fs::write(&file, text.replace(&connect.url, &dead)).expect("account file");
-    app.owner_ui
+    app.host
         .session
         .unlock(super::owner_tests::PASS)
         .expect("unlock");

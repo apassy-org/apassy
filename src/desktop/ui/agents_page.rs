@@ -168,7 +168,7 @@ pub(crate) struct ConnectRow {
     /// The owner's switch.
     pub(crate) on: bool,
     pub(crate) state: ConnectState,
-    /// `https://<node>.node.<zone>/mcp`, while the route is on and remote access is on.
+    /// `https://<node>.host.node.<zone>/mcp`, while the route is on and remote access is on.
     pub(crate) address: Option<String>,
     /// Why there is no public certificate yet, while the route is on.
     pub(crate) no_certificate: Option<String>,

@@ -30,6 +30,7 @@ def load_module(name, filename):
 
 
 trust = load_module("release_trust", "release-trust.py")
+service_trust = load_module("service_trust", "service-trust.py")
 
 
 def require(condition, message):
@@ -45,6 +46,11 @@ def regular(path, limit=None):
 
 def read_json(path):
     return json.loads(regular(path, 65536).read_bytes(), object_pairs_hook=trust.unique)
+
+
+def check_service_trust(record, canonical_identities):
+    require(record == service_trust.evidence(canonical_identities),
+            "Staged service identities differ from the independently approved service pins")
 
 
 def check_metadata(stage, signed, unsigned, trust_record, roots_bytes, args):
@@ -106,7 +112,7 @@ def check_newer(args, work):
     return result["public_version"]
 
 
-def apple_checks(args, work, image):
+def apple_checks(args, work, image, canonical_identities):
     mount = work / "mount"
     mount.mkdir()
     run(["xcrun", "stapler", "validate", image])
@@ -126,6 +132,7 @@ def apple_checks(args, work, image):
         embedded_roots = work / "embedded-trust.json"
         run([sys.executable, "scripts/release-trust.py", "--roots", args.roots, "--binary", app / "Contents/MacOS/apassy", "--output", embedded_roots])
         require(read_json(embedded_roots) == read_json(work / "release-trust.json"), "App roots differ from attested build")
+        service_trust.embedded(app / "Contents/MacOS/apassy", canonical_identities)
         actual = work / "actual-macos-binaries.json"
         run([sys.executable, "-I", "scripts/macos-binaries.py", app, "--version", args.version, "--commit", args.commit, "--output", actual])
         require(read_json(actual) == read_json(work / "macos-binaries.json"), "Mounted Mach-O files differ from original attested image")
@@ -147,21 +154,28 @@ def promote(args):
     require(args.tool.is_absolute() and os.access(args.tool, os.X_OK), "Use an absolute trusted release-manifest executable")
     stage = read_json(args.stage / "stage.json")
     roots_bytes = regular(args.roots, 32768).read_bytes()
+    canonical_identities = service_trust.canonical_identities(
+        regular(args.identities, service_trust.MAX_BYTES).read_bytes()
+    )
+    check_service_trust(read_json(args.stage / "service-trust.json"), canonical_identities)
     check_metadata(stage, read_json(args.signed_manifest), read_json(args.stage / "latest.unsigned.json"),
                    read_json(args.stage / "release-trust.json"), roots_bytes, args)
     # A private copy is verified and published. Inputs changing later cannot alter it.
     work = Path(tempfile.mkdtemp(prefix="apassy-promotion-"))
     try:
-        for name in (f"Apassy-{args.version}.dmg", "latest.unsigned.json", "release-trust.json", "stage.json", "macos-binaries.json"):
+        attested_files = (f"Apassy-{args.version}.dmg", "latest.unsigned.json", "release-trust.json",
+                          "service-trust.json", "stage.json", "macos-binaries.json")
+        for name in attested_files:
             shutil.copyfile(regular(args.stage / name), work / name)
         shutil.copyfile(args.signed_manifest, work / "latest.json")
-        shutil.copyfile(args.roots, work / "roots.json")
+        (work / "roots.json").write_bytes(roots_bytes)
         args.roots = work / "roots.json"
         stage = read_json(work / "stage.json")
+        check_service_trust(read_json(work / "service-trust.json"), canonical_identities)
         check_metadata(stage, read_json(work / "latest.json"), read_json(work / "latest.unsigned.json"),
                        read_json(work / "release-trust.json"), regular(args.roots, 32768).read_bytes(), args)
         image = work / f"Apassy-{args.version}.dmg"
-        for name in (image.name, "latest.unsigned.json", "release-trust.json", "stage.json", "macos-binaries.json"):
+        for name in attested_files:
             run(["gh", "attestation", "verify", work / name, "--repo", args.repository, "--signer-workflow",
                  f"{args.repository}/.github/workflows/release.yml", "--source-ref", "refs/heads/main", "--source-digest", args.commit,
                  "--deny-self-hosted-runners"])
@@ -169,7 +183,7 @@ def promote(args):
         run(verify)
         check_source(args, stage, work)
         check_newer(args, work)
-        apple_checks(args, work, image)
+        apple_checks(args, work, image, canonical_identities)
         if not args.publish:
             print("Verified exact offline-signed release. Nothing uploaded. Re-run with --publish under exclusive operator promotion control.")
             return
@@ -226,13 +240,13 @@ def promotion_lock():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("roots", "signed-manifest", "stage", "tool"):
+    for name in ("roots", "identities", "signed-manifest", "stage", "tool"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for name in ("version", "commit", "repository", "release-run-id", "expected-team"):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--publish", action="store_true", help="write public R2 objects only after every check passes")
     args = parser.parse_args()
-    for name in ("roots", "signed_manifest", "stage", "tool"):
+    for name in ("roots", "identities", "signed_manifest", "stage", "tool"):
         setattr(args, name, getattr(args, name).absolute())
     with promotion_lock() if args.publish else contextlib.nullcontext():
         promote(args)

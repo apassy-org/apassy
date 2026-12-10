@@ -9,7 +9,7 @@ pub mod agent;
 /// The browser extension (ADR 0021): wire, site match, and the native messaging host.
 pub mod browser;
 /// The `apassy` owner command line (ADR 0017).
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub mod cli;
 /// The Apassy Connect account of this Mac (ADR 0037 stage 7, contract
 /// connect-account-v1): the account device key in the Keychain, sign-in, device links,
@@ -55,6 +55,16 @@ pub mod relay {
 
 #[cfg(feature = "desktop")]
 pub mod desktop;
+
+#[cfg(feature = "host")]
+pub mod host;
+
+#[cfg(feature = "host")]
+pub mod agent_hosts;
+#[cfg(feature = "host")]
+pub mod clipboard;
+#[cfg(all(feature = "vault", feature = "host"))]
+pub mod history;
 
 /// Process isolation outside Seatbelt: the bubblewrap sandbox of Linux (ADR 0011
 /// stage 2, ADR 0037 stage 8). It needs no feature, so `apassy-sandbox` uses it.

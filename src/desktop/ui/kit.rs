@@ -268,6 +268,9 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+#[cfg(feature = "vault")]
+pub(crate) use crate::history::past::answer_expiry_text;
+
 /// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", or from 7 days the
 /// day, as "9 Oct 2026". Lists and labels for the owner show this form; the exact UTC
 /// time goes in a tooltip or a detail sheet.

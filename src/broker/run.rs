@@ -149,6 +149,13 @@ const MAX_LABEL_BYTES: usize = 64;
 /// starts with "Owner approved", so the desktop inbox classifies it as before.
 const OWNER_APPROVED_ON_IPHONE: &str = "Owner approved on the iPhone";
 const INVALIDATED: &str = "The vault was locked, or Apassy stopped, before the run started. The approval is not valid. Send the request again after the owner unlocks the vault.";
+
+fn owner_timeout(timeout: std::time::Duration) -> String {
+    format!(
+        "The owner did not decide in {:.1} seconds.",
+        timeout.as_secs_f32()
+    )
+}
 /// ADR 0025 §3: an agent has at most one waiting question.
 pub(super) const QUESTION_WAITING: &str = "Another question of this agent waits for the owner in Apassy (up to 5 minutes). Wait for that answer, then call again with the same request. The same request again joins the waiting question.";
 const QUESTION_SUPERSEDED: &str = "A newer call with the same request took over the waiting question. The answer goes to that call.";
@@ -1116,6 +1123,7 @@ fn known_state(
     action: ActionKind,
     certain: Option<ActionKind>,
     hosts: &[String],
+    now: u64,
 ) -> Known {
     let Some(project) = &checked.project else {
         return known_nothing(items.len());
@@ -1128,7 +1136,7 @@ fn known_state(
             AnswerScope::Project
         };
         let answer = vault
-            .answer_for(*item, &project.key, action, scope)
+            .answer_for_at(*item, &project.key, action, scope, now)
             .ok()
             .flatten();
         let unfit = answer.as_ref().and_then(|answer| {
@@ -1243,6 +1251,9 @@ fn run_inner(
         let Some(vault) = guard.as_mut().filter(|vault| !vault.is_locked()) else {
             return locked_response();
         };
+        if !super::operations::session_matches(vault.epoch()) {
+            return locked_response();
+        }
         let label = caller.label(request, vault);
         let agent = match caller.agent(vault, &label) {
             Ok(agent) => agent,
@@ -1269,6 +1280,7 @@ fn run_inner(
                         }
                         .to_owned(),
                         agent: agent.name.clone(),
+                        agent_id: agent.id,
                         items: items
                             .iter()
                             .map(|id| decision_log::Item {
@@ -1477,7 +1489,15 @@ fn run_inner(
             (
                 learning::lookup(vault, pattern.as_ref(), now),
                 shadow::models(vault, bouncer.as_ref()),
-                known_state(vault, &items, &checked, action, certain, &hosts),
+                known_state(
+                    vault,
+                    &items,
+                    &checked,
+                    action,
+                    certain,
+                    &hosts,
+                    learning::now(),
+                ),
                 vault.command_mask(&items).ok(),
             )
         })
@@ -1658,6 +1678,7 @@ fn run_inner(
         }
         .to_owned(),
         agent: checked.agent.name.clone(),
+        agent_id: checked.agent.id,
         items: items
             .iter()
             .zip(&checked.facts)
@@ -2030,6 +2051,7 @@ fn run_inner(
             .entry(Outcome::Owner(outcome), &risk_note)
             .with_why(&answer_why);
         entry.at = learning::now();
+        debug_line.at = entry.at;
         let meta = decision_meta(browser_fill.is_some(), Some(millis(asked_at)));
         decision_id = record_decision_locked(ctx, &checked, &entry, &meta, pattern.as_ref());
         approval_text(outcome).clone_into(&mut debug_line.outcome);
@@ -2070,10 +2092,7 @@ fn run_inner(
             )),
             ApprovalOutcome::TimedOut => Some((
                 "approval_timeout",
-                format!(
-                    "The owner did not decide in {:.1} seconds.",
-                    ctx.approval_timeout.as_secs_f32()
-                ),
+                owner_timeout(ctx.approval_timeout),
                 UseOutcome::TimedOut,
                 UseDecidedBy::Owner,
             )),
@@ -2178,7 +2197,30 @@ fn run_inner(
             certain.is_some(),
             request.path,
         );
-        if rechecked.rechecked() != checked.rechecked() || current_binding != command_binding {
+        // An automatic decision can depend on a remembered answer, including one
+        // that opens the production bar. Check it again before reading the secrets.
+        let answer_changed = !needs_approval
+            && known.answer.contains(&true)
+            && known
+                .answer
+                .iter()
+                .zip(
+                    known_state(
+                        vault,
+                        &items,
+                        &rechecked,
+                        action,
+                        certain,
+                        &hosts,
+                        learning::now(),
+                    )
+                    .answer,
+                )
+                .any(|(before, after)| *before && !after);
+        if rechecked.rechecked() != checked.rechecked()
+            || current_binding != command_binding
+            || answer_changed
+        {
             let reason = "The credential or its access changed while Apassy checked this run. Send the request again.";
             record(
                 vault,
@@ -2910,38 +2952,25 @@ fn save_answer(
     for (index, (item, facts)) in items.iter().zip(&checked.facts).enumerate() {
         let mut covered = hosts.to_vec();
         covered.extend(facts.known_hosts.iter().cloned());
-        let result = if facts.production {
+        let scope = if facts.production {
             if !choice.production {
                 continue;
             }
-            if facts.includes_code {
-                vault.store_answer(
-                    *item,
-                    &project,
-                    choice.action,
-                    AnswerScope::Production,
-                    on,
-                    &covered,
-                    true,
-                    checked.authorization[index].includes_value,
-                )
-            } else {
-                vault.allow_production(*item, &project, choice.action, on, &covered)
-            }
-        } else if facts.includes_code {
-            vault.store_answer(
-                *item,
-                &project,
-                choice.action,
-                AnswerScope::Project,
-                on,
-                &covered,
-                true,
-                checked.authorization[index].includes_value,
-            )
+            AnswerScope::Production
         } else {
-            vault.remember_answer(*item, &project, choice.action, on, &covered)
+            AnswerScope::Project
         };
+        let result = vault.store_answer(
+            *item,
+            &project,
+            choice.action,
+            scope,
+            on,
+            &covered,
+            facts.includes_code,
+            !facts.includes_code || checked.authorization[index].includes_value,
+            choice.duration,
+        );
         if result.is_ok() {
             saved += 1;
         }

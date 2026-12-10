@@ -278,7 +278,7 @@ fn rail_content(app: &mut DesktopApp, ui: &mut egui::Ui, pending: &Pending) {
 fn active_count(app: &DesktopApp) -> usize {
     #[cfg(feature = "vault")]
     {
-        let session = &app.owner_ui.session;
+        let session = &app.host.session;
         let archived = session.archived().unwrap_or_default();
         session
             .search("")
@@ -341,9 +341,9 @@ fn folder_rows(app: &mut DesktopApp, ui: &mut egui::Ui) {
     if tree.folders.is_empty() {
         return;
     }
-    let archived = app.owner_ui.session.archived().unwrap_or_default();
+    let archived = app.host.session.archived().unwrap_or_default();
     let active: Vec<u64> = app
-        .owner_ui
+        .host
         .session
         .search("")
         .unwrap_or_default()
@@ -550,7 +550,7 @@ fn decisions_badge(app: &DesktopApp, pending: &Pending) -> Badge {
 fn agents_count(app: &DesktopApp) -> (Option<usize>, Option<Badge>) {
     #[cfg(feature = "vault")]
     {
-        let agents = app.owner_ui.session.agents().unwrap_or_default();
+        let agents = app.host.session.agents().unwrap_or_default();
         let expired = super::shell::expired_tokens(&agents, kit::now());
         let active = agents.iter().filter(|agent| !agent.revoked).count()
             + super::agents::remote_connected(&app.remote_macs);

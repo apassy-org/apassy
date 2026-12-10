@@ -174,8 +174,9 @@ fn last_seen_text(seen: Option<Instant>) -> String {
 fn debugging_group(app: &mut DesktopApp, ui: &mut egui::Ui) {
     use super::settings::rows;
 
-    let untrusted = app.browser.unsafe_instance.clone();
+    let untrusted = app.host.browser.unsafe_instance.clone();
     let profiles = app
+        .host
         .browser
         .trusted_instances
         .get_or_insert_with(crate::browser::trust::profiles)
@@ -245,7 +246,7 @@ fn debugging_group(app: &mut DesktopApp, ui: &mut egui::Ui) {
         if let Err(e) = crate::browser::trust::remove(&identity) {
             app.set_err(e);
         }
-        app.browser.trusted_instances = None;
+        app.host.browser.trusted_instances = None;
     }
 }
 
@@ -264,9 +265,9 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     // macOS: an older Apassy also connected Chromium. Its manifest goes, once per run.
     #[cfg(not(target_os = "linux"))]
     if let (Some(_), Some(home)) = (&bundle, &home)
-        && app.browser.old_chromium.is_none()
+        && app.host.browser.old_chromium.is_none()
     {
-        app.browser.old_chromium = Some(install::retire_chromium_manifest(home));
+        app.host.browser.old_chromium = Some(install::retire_chromium_manifest(home));
     }
     let mut action: Option<(Action, &'static Browser)> = None;
     rows::group_label_with_help(
@@ -331,12 +332,12 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
             ));
         }
         #[cfg(not(target_os = "linux"))]
-        if let Some(line) = chromium_note(&app.browser.old_chromium) {
+        if let Some(line) = chromium_note(&app.host.browser.old_chromium) {
             g.tone_row(line, Tone::Warning.text());
         }
         g.line(
             "Extension",
-            Some(rows::value(last_seen_text(app.browser.last_seen))),
+            Some(rows::value(last_seen_text(app.host.browser.last_seen))),
             |_| {},
         );
         // macOS only: the Linux package is always installed at /usr/lib/apassy, and
@@ -348,7 +349,7 @@ pub(super) fn section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                     Tone::Warning.text(),
                 );
         }
-        if let Some(problem) = &app.browser.problem {
+        if let Some(problem) = &app.host.browser.problem {
             g.tone_row(problem, Tone::Critical.text());
         }
     });

@@ -292,7 +292,7 @@ pub(crate) enum RunsOnAction {
 
 /// The stored hosting choice of the open vault. `None`: the vault is locked.
 fn stored_host(app: &DesktopApp) -> Option<Result<Option<BouncerHost>, String>> {
-    let shared = app.owner_ui.session.shared_vault();
+    let shared = app.host.session.shared_vault();
     let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
     let vault = guard.as_ref().filter(|vault| !vault.is_locked())?;
     Some(
@@ -350,7 +350,7 @@ pub(crate) fn runs_on_rows(app: &DesktopApp, g: &mut rows::Group<'_>) -> Option<
         });
         kit::help_button(ui, HELP_TITLE, &HELP);
     });
-    if let Some(problem) = &app.bouncer_host.problem {
+    if let Some(problem) = &app.host.bouncer_host.problem {
         let (headline, reason) = fallback_lines(problem);
         g.tone_row(headline, Tone::Warning.text());
         if !reason.is_empty() {
@@ -375,13 +375,13 @@ pub(crate) fn apply(app: &mut DesktopApp, action: RunsOnAction, ctx: Option<&egu
 
 /// Open "Use My Server" with a new generated token.
 pub(crate) fn open_server_sheet(app: &mut DesktopApp) {
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         app.set_err("The vault is locked. Nothing changed.");
         return;
     };
     match HostingDraft::new(epoch) {
         Ok(draft) => {
-            app.bouncer_host.draft = Some(draft);
+            app.hosting_draft = Some(draft);
             app.ui.sheet = Some(Sheet::BrainHosting);
         }
         Err(message) => app.set_err(message),
@@ -392,14 +392,13 @@ pub(crate) fn open_server_sheet(app: &mut DesktopApp) {
 /// draft closes. Cheap; the window calls it each frame.
 pub(crate) fn forget_closed_draft(app: &mut DesktopApp) {
     let open = matches!(app.ui.sheet, Some(Sheet::BrainHosting));
-    let epoch = app.owner_ui.session.epoch();
+    let epoch = app.host.session.epoch();
     let live = app
-        .bouncer_host
-        .draft
+        .hosting_draft
         .as_ref()
         .is_some_and(|draft| Some(draft.epoch) == epoch);
     if !open || !live {
-        app.bouncer_host.draft = None;
+        app.hosting_draft = None;
     }
     if open && !live {
         app.ui.sheet = None;
@@ -408,19 +407,14 @@ pub(crate) fn forget_closed_draft(app: &mut DesktopApp) {
 
 /// Erase the draft and the undo history of its token field (from [`close_sheet`]).
 pub(crate) fn forget(app: &mut DesktopApp, ctx: &egui::Context) {
-    app.bouncer_host.draft = None;
+    app.hosting_draft = None;
     forget_secret_field(ctx, TOKEN_FIELD);
 }
 
 /// Ask the owner check for the draft. The sheet stays open under it and closes after a
 /// passed check (`ui::close_sheet_after_check`).
 pub(crate) fn submit(app: &mut DesktopApp, ctx: Option<&egui::Context>) {
-    let Some(change) = app
-        .bouncer_host
-        .draft
-        .as_ref()
-        .and_then(HostingDraft::change)
-    else {
+    let Some(change) = app.hosting_draft.as_ref().and_then(HostingDraft::change) else {
         return;
     };
     app.ui.close_after_check = Some(app.status_seq);
@@ -440,12 +434,12 @@ struct SheetActions {
 /// "Use My Server". Returns true on Escape.
 pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
     forget_closed_draft(app);
-    let Some(step) = app.bouncer_host.draft.as_ref().map(|draft| draft.step) else {
+    let Some(step) = app.hosting_draft.as_ref().map(|draft| draft.step) else {
         return false;
     };
     let mut actions = SheetActions::default();
     let response = kit::sheet(ctx, "brain-hosting", 500.0, |ui| {
-        let Some(draft) = app.bouncer_host.draft.as_mut() else {
+        let Some(draft) = app.hosting_draft.as_mut() else {
             return;
         };
         match step {
@@ -454,10 +448,7 @@ pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
         }
     });
     if actions.copy
-        && let (Some(draft), Some(epoch)) = (
-            app.bouncer_host.draft.as_ref(),
-            app.owner_ui.session.epoch(),
-        )
+        && let (Some(draft), Some(epoch)) = (app.hosting_draft.as_ref(), app.host.session.epoch())
     {
         let line = draft.token_copy();
         match app
@@ -470,7 +461,7 @@ pub(crate) fn sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
             Err(err) => app.set_err(err.message()),
         }
     }
-    if let Some(draft) = app.bouncer_host.draft.as_mut() {
+    if let Some(draft) = app.hosting_draft.as_mut() {
         if actions.next && draft.ready() {
             draft.step = HostingStep::Consent;
         }
@@ -663,7 +654,7 @@ impl DesktopApp {
             return false;
         }
         open_server_sheet(self);
-        let Some(draft) = self.bouncer_host.draft.as_mut() else {
+        let Some(draft) = self.hosting_draft.as_mut() else {
             return false;
         };
         draft.address = TOUR_ADDRESS.to_owned();

@@ -10,8 +10,7 @@
 //! the secret values of the items masked), and the outcome. The decision log in the
 //! vault keeps the full entry.
 //!
-//! Only the Apassy window writes it (`desktop::run_with` calls [`enable`]). Tests and
-//! other hosts write nothing.
+//! The Apassy desktop and Mac app enable this log. Other hosts leave it disabled.
 //! The file moves to `bouncer-decisions.log.1` at [`MAX_BYTES`].
 
 use serde::{Deserialize, Serialize};
@@ -104,6 +103,8 @@ pub struct Line {
     /// `mail_task_access`, `mail_task_review`, or `mail_send`.
     pub request: String,
     pub agent: String,
+    /// ID in the local vault. Zero means that the agent is unknown.
+    pub agent_id: u64,
     pub items: Vec<Item>,
     /// The project label. Empty: no project.
     pub project: String,
@@ -280,7 +281,12 @@ impl Line {
 /// `~/Library/Logs/Apassy/bouncer-decisions.log`, next to `bouncer.log`.
 pub fn default_path() -> PathBuf {
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join("Library")
+    path_in(&home)
+}
+
+/// The log path relative to the given home or isolated data directory.
+pub fn path_in(root: &Path) -> PathBuf {
+    root.join("Library")
         .join("Logs")
         .join("Apassy")
         .join(FILE_NAME)
@@ -301,6 +307,12 @@ pub fn enable(path: PathBuf) {
 /// The process writes lines ([`enable`]).
 pub fn enabled() -> bool {
     TARGET.get().is_some()
+}
+
+/// The file enabled for decisions in this process.
+#[cfg(feature = "host")]
+pub(crate) fn enabled_path() -> Option<&'static Path> {
+    TARGET.get().map(PathBuf::as_path)
 }
 
 /// Append `line` to the file of [`enable`]. A failure to write is ignored: the log
@@ -453,6 +465,19 @@ fn cut(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_id_round_trips_and_old_lines_use_zero() {
+        let old: Line = serde_json::from_str(r#"{"at":7,"agent":"Agent"}"#).unwrap();
+        assert_eq!(old.agent_id, 0);
+        let line = Line {
+            agent_id: 14,
+            ..old
+        };
+        let encoded = serde_json::to_string(&line).unwrap();
+        let read: Line = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(read, line);
+    }
+
     use super::*;
 
     #[test]

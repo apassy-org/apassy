@@ -46,16 +46,30 @@ commit=${APASSY_RELEASE_COMMIT:-$(git -C "$root" rev-parse HEAD)}
 [ "$commit" = "$(git -C "$root" rev-parse HEAD)" ] ||
     fail "APASSY_RELEASE_COMMIT $commit is not the checked-out commit $(git -C "$root" rev-parse HEAD)"
 export APASSY_RELEASE_COMMIT=$commit
+# Official workflow configuration is canonical before cargo sees it. Ordinary
+# CI/package/self-host builds leave this unset and retain their existing policy.
+if [ "${APASSY_PROVISIONED_RELEASE:-0}" = 1 ]; then
+    APASSY_FIRST_PARTY_SERVICE_IDENTITIES=$(python3 "$root/scripts/service-trust.py")
+    export APASSY_FIRST_PARTY_SERVICE_IDENTITIES
+fi
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct "$commit")}
 export SOURCE_DATE_EPOCH
 command -v libdeflate-gzip >/dev/null || fail 'missing release tool: libdeflate-gzip (libdeflate-tools)'
 
 cd "$root"
-cargo build --release --locked -p apassy-app -p apassy \
+# One codegen unit per crate: the compiler optimizes each crate as a whole and does
+# not repeat inlined code in several units, so the binaries are smaller and the
+# archive stays under the 25 MiB limit below. Only this build; the release profile
+# of other builds is unchanged.
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release --locked -p apassy-app -p apassy \
     --features apassy-app/window,apassy-app/node,apassy-app/owner \
     --bin apassy-app --bin apassy-browser-host
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+if [ "${APASSY_PROVISIONED_RELEASE:-0}" = 1 ]; then
+    python3 scripts/service-trust.py --binary target/release/apassy-app \
+        --output "$out/service-trust-vault-$arch.json" >/dev/null
+fi
 bin=$(mktemp -d "${TMPDIR:-/tmp}/apassy-vault-release.XXXXXXXX")
 trap 'rm -rf "$bin"' EXIT
 install -m 0755 target/release/apassy-app "$bin/apassy"

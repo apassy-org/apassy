@@ -465,6 +465,43 @@ pub struct AddedAgent {
     pub url: String,
 }
 
+/// A saved CLI registration whose token still needs to reach its connection.
+pub(crate) struct PendingRemoteAgent {
+    shared: Arc<host::Shared>,
+    agent: Option<u64>,
+}
+
+#[cfg(any(feature = "host", test))]
+impl PendingRemoteAgent {
+    pub(crate) fn hand_over(&mut self, send: impl FnOnce() -> bool) -> bool {
+        if self
+            .agent
+            .is_some_and(|agent| self.shared.hand_over_cli(agent, send))
+        {
+            self.agent = None;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for PendingRemoteAgent {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            let shared = self.shared.clone();
+            let _ = std::thread::Builder::new()
+                .name("apassy-cli-remote-cancel".into())
+                .spawn(move || shared.cancel_cli(agent));
+        }
+    }
+}
+
+enum RemoteRegistration {
+    Untracked(Option<[u8; 32]>),
+    #[cfg(any(feature = "host", test))]
+    Tracked([u8; 32]),
+}
+
 /// One remote (cloud) agent of this Mac, for the Agents page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudAgentView {
@@ -612,6 +649,13 @@ struct VaultState {
     push_gateway: String,
     /// The questions membership of the vault names a node origin (it has a pin).
     node_questions: bool,
+}
+
+fn remote_request_ended() -> NodeError {
+    error(
+        "request_ended",
+        "The remote agent request ended or the vault changed. No agent was made.",
+    )
 }
 
 impl Node {
@@ -850,17 +894,33 @@ impl Node {
             .as_mut()
             .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
         {
-            let _ = vault.reset_cloud_node();
-            // The owner had the route on: it stays on.
-            let _ = vault.set_cloud_route_on(true);
+            let on = vault
+                .cloud_node_setting()
+                .is_ok_and(|setting| setting.route_on);
+            if vault.reset_cloud_node().is_ok() && on {
+                let _ = vault.set_cloud_route_on(true);
+            }
         }
     }
 
     /// Start the node for the open vault, unless it runs. See the module text. One start
     /// runs at a time. On an error nothing runs, and [`Node::status`] says why.
     pub fn start(&self, vault: &SharedVault, broker: BrokerContext) -> Result<(), NodeError> {
+        self.start_for_epoch(vault, broker, None, || true)
+    }
+
+    fn start_for_epoch(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) -> Result<(), NodeError> {
         let _one = lock(&self.start_lock);
-        let result = self.start_inner(vault, broker);
+        if !live() {
+            return Err(remote_request_ended());
+        }
+        let result = self.start_inner(vault, broker, epoch);
         let port = self.funnel.port();
         let problem = result
             .as_ref()
@@ -885,13 +945,25 @@ impl Node {
         }
     }
 
-    fn start_inner(&self, vault: &SharedVault, broker: BrokerContext) -> Result<(), NodeError> {
-        if self.is_running() {
-            return Ok(());
+    fn start_inner(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        expected: Option<[u8; 32]>,
+    ) -> Result<(), NodeError> {
+        if let Some(running) = self.serves() {
+            return if expected.is_none_or(|epoch| epoch == running) {
+                Ok(())
+            } else {
+                Err(remote_request_ended())
+            };
         }
         self.check_not_stopping()?;
         let connect = self.connect_wanted();
         let state = Self::vault_state(vault, connect.is_some())?;
+        if expected.is_some_and(|epoch| epoch != state.epoch) {
+            return Err(remote_request_ended());
+        }
         lock(&self.notes).tailnet_notes.clear();
         // The Funnel route needs the MagicDNS name; the tailnet route its address.
         let dns_name = if state.route_on {
@@ -1443,6 +1515,15 @@ impl Node {
 
     /// Stop the running node; with `only`, only when it is the start of that number.
     fn stop_running(&self, only: Option<u64>) {
+        self.stop_running_for_epoch(only, None, || true);
+    }
+
+    fn stop_running_for_epoch(
+        &self,
+        only: Option<u64>,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) {
         self.stops_waiting.fetch_add(1, Ordering::SeqCst);
         let _one = lock(&self.start_lock);
         self.stops_waiting.fetch_sub(1, Ordering::SeqCst);
@@ -1453,7 +1534,11 @@ impl Node {
     fn stop_running_locked(&self, only: Option<u64>) {
         let running = {
             let mut running = lock(&self.running);
-            if only.is_some_and(|serial| running.as_ref().map(|r| r.serial) != Some(serial)) {
+            if !live()
+                || only.is_some_and(|serial| running.as_ref().map(|r| r.serial) != Some(serial))
+                || epoch
+                    .is_some_and(|epoch| running.as_ref().map(|r| r.shared.epoch()) != Some(epoch))
+            {
                 return;
             }
             running.take()
@@ -2681,6 +2766,69 @@ impl Node {
         name: &str,
         days: u32,
     ) -> Result<AddedAgent, NodeError> {
+        self.add_remote_agent_fenced(vault, broker, name, days, None, || true)
+    }
+
+    /// Keep a socket request bound to the unlocked epoch from its owner check.
+    /// The egui dialog uses the epoch of the vault at entry.
+    pub(crate) fn add_remote_agent_fenced(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        expected: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) -> Result<AddedAgent, NodeError> {
+        self.add_remote_agent_inner(
+            vault,
+            broker,
+            name,
+            days,
+            RemoteRegistration::Untracked(expected),
+            live,
+        )
+        .map(|(added, _)| added)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn add_remote_agent_for_cli(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        epoch: [u8; 32],
+        live: impl Fn() -> bool,
+    ) -> Result<(AddedAgent, PendingRemoteAgent), NodeError> {
+        let (added, pending) = self.add_remote_agent_inner(
+            vault,
+            broker,
+            name,
+            days,
+            RemoteRegistration::Tracked(epoch),
+            live,
+        )?;
+        Ok((
+            added,
+            pending.expect("a tracked registration has a handover guard"),
+        ))
+    }
+
+    fn add_remote_agent_inner(
+        &self,
+        vault: &SharedVault,
+        broker: BrokerContext,
+        name: &str,
+        days: u32,
+        registration: RemoteRegistration,
+        live: impl Fn() -> bool,
+    ) -> Result<(AddedAgent, Option<PendingRemoteAgent>), NodeError> {
+        let (expected, track_cli) = match registration {
+            RemoteRegistration::Untracked(epoch) => (epoch, false),
+            #[cfg(any(feature = "host", test))]
+            RemoteRegistration::Tracked(epoch) => (Some(epoch), true),
+        };
         if !REMOTE_TOKEN_DAYS.contains(&days) {
             return Err(error(
                 "invalid_request",
@@ -2690,43 +2838,61 @@ impl Node {
         if clean_name(name).is_empty() {
             return Err(error("invalid_request", "Name the remote agent."));
         }
-        let route_on = {
+        let (epoch, route_on) = {
             let guard = lock(vault);
-            guard
+            let vault = guard
                 .as_ref()
                 .filter(|vault| !vault.is_locked())
-                .map(|vault| {
-                    vault
-                        .cloud_node_setting()
-                        .is_ok_and(|setting| setting.route_on)
-                })
+                .ok_or_else(|| error("vault_locked", "The vault is locked."))?;
+            let epoch = vault.epoch();
+            if expected.is_some_and(|expected| expected != epoch) || !live() {
+                return Err(remote_request_ended());
+            }
+            (
+                epoch,
+                vault
+                    .cloud_node_setting()
+                    .is_ok_and(|setting| setting.route_on),
+            )
         };
-        if route_on.is_none() {
-            return Err(error("vault_locked", "The vault is locked."));
-        }
-        if route_on == Some(false) {
+        if !route_on {
             return Err(error(
                 "route_off",
                 "Remote access is off (Bouncer > Agents).",
             ));
         }
-        if self.is_running() && !self.funnel_running() {
-            // A node of the tailnet route only: start it again with Funnel.
-            self.stop();
+        let running = lock(&self.running)
+            .as_ref()
+            .map(|r| (r.serial, r.shared.epoch(), r.funnel_on));
+        if let Some((serial, running_epoch, funnel_on)) = running {
+            if running_epoch != epoch {
+                return Err(remote_request_ended());
+            }
+            if !funnel_on {
+                // Restart only the tailnet instance that serves the checked epoch.
+                self.stop_running_for_epoch(Some(serial), Some(epoch), &live);
+            }
         }
         if !self.is_running() {
-            self.start(vault, broker)?;
+            self.start_for_epoch(vault, broker, Some(epoch), &live)?;
         }
         let shared = self
             .shared()
             .ok_or_else(|| error("node_stopped", "The node is not running."))?;
-        let (agent_id, name, created) = shared.add_agent(
+        let (agent_id, name, created) = shared.add_agent_fenced(
             name,
             TokenIssue::Now {
                 lifetime_days: days,
             },
             None,
+            Some(epoch),
+            track_cli,
+            live,
         )?;
+        let pending = track_cli.then(|| PendingRemoteAgent {
+            shared: shared.clone(),
+            agent: Some(agent_id),
+        });
         let token = created
             .token
             .ok_or_else(|| error("relay_error", "The node made no token for the agent."))?;
@@ -2740,13 +2906,16 @@ impl Node {
                 "Added with apassy agents add-remote: a token for {days} days. {name} sees no credential until you choose some, and every run asks you."
             ),
         );
-        Ok(AddedAgent {
-            agent_id,
-            name,
-            token,
-            expires_at: created.expires_at,
-            url: format!("{}/mcp", shared.public_url),
-        })
+        Ok((
+            AddedAgent {
+                agent_id,
+                name,
+                token,
+                expires_at: created.expires_at,
+                url: format!("{}/mcp", shared.public_url),
+            },
+            pending,
+        ))
     }
 
     /// The remote (cloud) agents of the open vault, with how each reaches the node now.

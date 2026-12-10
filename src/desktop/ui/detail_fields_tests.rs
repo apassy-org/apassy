@@ -142,7 +142,7 @@ fn positions(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
 
 fn unlocked_app(dir: &TempDir) -> DesktopApp {
     let mut app = locked_app(dir, "detail-fields.db");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
@@ -168,7 +168,7 @@ fn bano_login(app: &mut DesktopApp) -> u64 {
 }
 
 fn add(app: &mut DesktopApp, draft: &ItemDraft, secrets: &SecretForm) -> u64 {
-    app.owner_ui
+    app.host
         .session
         .add(draft, secrets)
         .expect("add synthetic credential")
@@ -230,7 +230,7 @@ fn the_header_names_the_provider_and_the_kind_or_only_the_kind() {
         &token,
     );
     open(&mut app, &mut window, key);
-    let details = app.owner_ui.session.details(key).expect("details");
+    let details = app.host.session.details(key).expect("details");
     let looks = super::Looks::of(&app, key, details.kind, &details.service, &details.name);
     assert_eq!(looks.provider.as_deref(), Some("Stripe"));
     assert_eq!(
@@ -336,15 +336,10 @@ fn username_copy_writes_the_clipboard_without_an_owner_check() {
     assert_eq!(window.copied, vec![USERNAME.to_owned()]);
     assert!(app.owner.check.is_none(), "a username needs no owner check");
     assert_eq!(app.status_text, "The username is copied.");
-    assert!(
-        app.owner_ui
-            .session
-            .revealed_value(id, "password")
-            .is_none()
-    );
+    assert!(app.host.session.revealed_value(id, "password").is_none());
 
     window.copied.clear();
-    let revision = app.owner_ui.session.details(id).expect("details").revision;
+    let revision = app.host.session.details(id).expect("details").revision;
     window.click_beside(&mut app, "Password", "Copy");
     assert!(
         matches!(&app.owner.check.as_ref().expect("fresh check").request,
@@ -455,7 +450,7 @@ fn add_website_is_only_for_a_login_without_a_website() {
     open(&mut app, &mut window, key);
     assert!(!window.has("Add website…"), "{}", window.text);
 
-    app.owner_ui.session.archive(bare).expect("archive");
+    app.host.session.archive(bare).expect("archive");
     open(&mut app, &mut window, bare);
     assert!(window.has("Archived"), "{}", window.text);
     assert!(!window.has("Add website…"), "{}", window.text);
@@ -488,7 +483,7 @@ fn add_website_opens_the_edit_sheet_with_the_focus_in_the_website_field() {
     // Edit opens the same sheet with no focus request for the Website field.
     app.ui.sheet = None;
     window.idle(&mut app);
-    let details = app.owner_ui.session.details(id).expect("details");
+    let details = app.host.session.details(id).expect("details");
     app.ui.focus_form_website = true;
     super::open_edit(&mut app, &details, false);
     assert!(!app.ui.focus_form_website);

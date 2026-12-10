@@ -24,6 +24,8 @@ public struct PreviewQuestions: Sendable {
         var team: String
         var questions: [RemoteQuestion]
         var answerKey: Data?
+        var ownerApproval: AccessOwnerApproval?
+        var stripPreparedOwnerApproval = false
         var registered: Bool
         var removed: Bool
         var pushToken: Data?
@@ -41,7 +43,7 @@ public struct PreviewQuestions: Sendable {
                 deviceUUID: answerKey == nil ? nil : "7a2d1f3b-4c5e-4f60-9a1b-2c3d4e5f6a7b", answerKey: answerKey,
                 hasKey: true, registered: registered, removed: removed,
                 // The core names the origin only; the name is in the vault entry.
-                node: node.map { NodeInfo(origin: $0.origin) })
+                node: node.map { NodeInfo(origin: $0.origin) }, ownerApproval: ownerApproval)
         }
     }
 
@@ -133,7 +135,15 @@ extension PreviewVaultService {
     }
 
     /// Synthetic registry projection and an explicit stripping fixture; no real enrollment.
-    public func setQuestionsOwnerApproval(_ enrollment: AccessOwnerApproval?, stripPrepared: Bool = false) {
+    public func setQuestionsOwnerApproval(
+        _ enrollment: AccessOwnerApproval?, stripPrepared: Bool = false, vaultID: String? = nil
+    ) {
+        if let vaultID, vaultID != selected {
+            guard let at = questionsState.others.firstIndex(where: { $0.id == vaultID }) else { return }
+            questionsState.others[at].ownerApproval = enrollment
+            questionsState.others[at].stripPreparedOwnerApproval = stripPrepared
+            return
+        }
         questionsState.ownerApproval = enrollment
         questionsState.stripPreparedOwnerApproval = stripPrepared
     }
@@ -453,8 +463,10 @@ extension PreviewVaultService {
             "apassy-question-answer-v1", status.deviceUUID ?? "", status.teamID ?? "", qid, line,
             question.card?.digest ?? question.connect?.digest ?? "", String(time),
         ].joined(separator: "\n")
+        let stripped = other.map { questionsState.others[$0].stripPreparedOwnerApproval }
+            ?? questionsState.stripPreparedOwnerApproval
         return PreparedAnswer(time: time, answerString: text, needsFaceID: answer.needsFaceID,
-            ownerApproval: answer.needsFaceID && !questionsState.stripPreparedOwnerApproval ? status.ownerApproval : nil)
+            ownerApproval: answer.needsFaceID && !stripped ? status.ownerApproval : nil)
     }
 
     public func questionAnswer(qid: String, answer: RemoteAnswer, time: Int64, signature: Data?) async throws

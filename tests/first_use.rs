@@ -21,6 +21,7 @@ use apassy::broker::http::TlsClient;
 use apassy::broker::project::Project;
 use apassy::broker::{self, BrokerHandle, BrokerOptions, SharedVault};
 use apassy::contracts::CredentialKind;
+use apassy::vault::answers::AnswerDuration;
 use apassy::vault::usage::{UseDecidedBy, UseOutcome};
 use apassy::vault::{
     DecidedBy, Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope,
@@ -963,6 +964,7 @@ fn a_remembered_execution_answer_does_not_create_evaluation_permission() {
     owner(
         &fx,
         OwnerAction::ApproveInProject {
+            duration: AnswerDuration::Always,
             run,
             project,
             action,
@@ -1124,6 +1126,7 @@ fn an_always_ask_item_asks_each_time() {
             owner(
                 &fx,
                 OwnerAction::ApproveInProject {
+                    duration: AnswerDuration::Always,
                     run: run.clone(),
                     project,
                     action: ActionKind::Change,
@@ -1187,6 +1190,7 @@ fn a_root_home_or_alias_folder_asks_and_refuses_a_crafted_answer() {
             owner(
                 &fx,
                 OwnerAction::ApproveInProject {
+                    duration: AnswerDuration::Always,
                     run: run.clone(),
                     project: crafted,
                     action: ActionKind::Change,
@@ -1235,11 +1239,13 @@ fn a_phone_cannot_remember_an_answer() {
     let project = run.question.project.clone().expect("project");
     for action in [
         OwnerAction::ApproveInProject {
+            duration: AnswerDuration::Always,
             run: run.clone(),
             project: project.clone(),
             action: ActionKind::Change,
         },
         OwnerAction::AllowProduction {
+            duration: AnswerDuration::Always,
             run: run.clone(),
             project,
             action: ActionKind::Change,
@@ -1354,6 +1360,7 @@ fn an_item_declared_for_another_project_asks() {
     owner(
         &fx,
         OwnerAction::ApproveInProject {
+            duration: AnswerDuration::Always,
             run,
             project,
             action,

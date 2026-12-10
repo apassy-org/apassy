@@ -198,7 +198,7 @@ fn fold_toggle(app: &mut DesktopApp, s: &mut kit::Section<'_>, key: &str, total:
 /// The change history of one credential. It names changes, never values.
 pub(super) fn change_timeline(app: &mut DesktopApp, ui: &mut egui::Ui, item_id: u64) {
     let events = app
-        .owner_ui
+        .host
         .session
         .item_events(item_id, crate::vault::MAX_ITEM_EVENTS)
         .unwrap_or_default();

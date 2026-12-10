@@ -58,6 +58,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Provision official public service identities
+        if: needs.guard.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: python3 scripts/service-trust.py --github-env "$GITHUB_ENV"
       - name: Build the image
         env:
           RELEASE_IMAGE: ${{ needs.guard.outputs.publish }}
@@ -74,8 +79,17 @@ jobs:
           docker build --platform linux/amd64 \
             --build-arg "APASSY_RELEASE_VERSION=$version" \
             --build-arg "APASSY_RELEASE_COMMIT=$GITHUB_SHA" \
+            --build-arg "APASSY_FIRST_PARTY_SERVICE_IDENTITIES=${APASSY_FIRST_PARTY_SERVICE_IDENTITIES:-}" \
             -f crates/apassy-relay/Dockerfile -t "$tag" -t "$immutable" .
           test "$(docker run --rm "$tag" --version)" = "apassy-relay $version"
+      - name: Read back official service trust from the image CLI
+        if: needs.guard.outputs.publish == 'true'
+        run: |
+          container=$(docker create "$TAG")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/usr/local/bin/apassy-team" "$RUNNER_TEMP/image-apassy-team"
+          python3 scripts/service-trust.py --binary "$RUNNER_TEMP/image-apassy-team" \
+            --output relay-service-trust.json
       - name: Save and identify the image
         run: |
           docker save "$TAG" "$IMMUTABLE_TAG" | gzip -9 > relay-image.tar.gz
@@ -114,6 +128,7 @@ jobs:
             relay-image.id
             relay-image.inspect.json
             relay-image.release.json
+            relay-service-trust.json
             relay-image.spdx.json
           if-no-files-found: error
           retention-days: 7
@@ -158,6 +173,11 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           apt-get update
           apt-get install -y --no-install-recommends binutils file python3
+      - name: Provision official public service identities
+        if: needs.guard.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: python3 scripts/service-trust.py --github-env "$GITHUB_ENV"
       - name: Build the node
         run: |
           # The container runs as root on a checkout of the runner's user.
@@ -167,6 +187,12 @@ jobs:
           # shellcheck disable=SC2086 # two words on purpose
           cargo build --release --locked -p apassy-app -p apassy-relay \
             --no-default-features --features apassy-app/node $bins
+      - name: Read back official node service trust
+        if: needs.guard.outputs.publish == 'true'
+        run: |
+          mkdir -p dist
+          python3 scripts/service-trust.py --binary target/release/apassy-app \
+            --output "dist/service-trust-node-$ARCH.json"
       - name: The node has no eframe
         run: |
           cargo tree --locked -p apassy-app --no-default-features --features node \
@@ -365,6 +391,11 @@ jobs:
           test "$(uname -m)" = "$ARCH"
           apt-get update
           apt-get install -y --no-install-recommends binutils file python3 libdeflate-tools
+      - name: Provision official public service identities
+        if: needs.guard.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: python3 scripts/service-trust.py --github-env "$GITHUB_ENV"
       - name: Build and package the vault
         run: |
           # The container runs as root on a checkout of the runner's user.
@@ -487,6 +518,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+      - name: Provision official public service identities
+        if: needs.guard.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: python3 scripts/service-trust.py --github-env "$GITHUB_ENV"
       - name: Build and verify the Apple silicon CLI
         run: |
           test "$(uname -m)" = arm64
@@ -496,6 +532,10 @@ jobs:
           strip -x dist/apassy-team-darwin-arm64
           codesign --force --sign - dist/apassy-team-darwin-arm64
           codesign --verify --strict dist/apassy-team-darwin-arm64
+          if [ -n "${APASSY_FIRST_PARTY_SERVICE_IDENTITIES:-}" ]; then
+            python3 scripts/service-trust.py --binary dist/apassy-team-darwin-arm64 \
+              --output dist/service-trust-darwin.json
+          fi
           version="$(awk -F '\"' '/^version = / {print $2; exit}' crates/apassy-relay/Cargo.toml)"
           test "$(dist/apassy-team-darwin-arm64 --version)" = "apassy-team $version"
           file dist/apassy-team-darwin-arm64 | tee dist/file.txt

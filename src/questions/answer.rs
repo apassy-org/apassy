@@ -15,6 +15,7 @@ use super::envelope::{
 };
 use crate::broker::approvals::{OwnerAction, OwnerProof, PendingRun};
 use crate::companion::digest::question_digest_v2_hex;
+use crate::vault::answers::AnswerDuration;
 use crate::vault::{QuestionKey, TrustedDevice};
 
 /// Why a card is not shown (section 7.3). Each offers no answer.
@@ -309,11 +310,13 @@ pub fn local_action(run: &PendingRun, choice: &Choice) -> Option<OwnerAction> {
         }
         Choice::ApproveOnce => Some(OwnerAction::ApproveRun(run.clone())),
         Choice::ApproveInProject { action, .. } => Some(OwnerAction::ApproveInProject {
+            duration: AnswerDuration::Always,
             run: run.clone(),
             project: project()?,
             action: *action,
         }),
         Choice::AllowProduction { action, .. } => Some(OwnerAction::AllowProduction {
+            duration: AnswerDuration::Always,
             run: run.clone(),
             project: project()?,
             action: *action,

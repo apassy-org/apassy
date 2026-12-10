@@ -39,6 +39,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -847,6 +848,29 @@ fn finish_sign_in(
     expected_device: Option<&str>,
     now: u64,
 ) -> Result<(AccountToken, String), ConnectError> {
+    finish_sign_in_while_active(
+        client,
+        signer,
+        account_id,
+        challenge,
+        expected_device,
+        now,
+        || Ok(()),
+    )
+}
+
+/// Check the host session between the challenge, signatures, token request and token
+/// acceptance. The check reads an atomic flag; no lock is held across any network call.
+fn finish_sign_in_while_active(
+    client: &ConnectClient,
+    signer: &AccountSigner,
+    account_id: &str,
+    challenge: Challenge,
+    expected_device: Option<&str>,
+    now: u64,
+    active: impl Fn() -> Result<(), ConnectError>,
+) -> Result<(AccountToken, String), ConnectError> {
+    active()?;
     if challenge.origin.trim_end_matches('/') != client.origin() {
         return Err(ConnectError::OriginMismatch);
     }
@@ -856,6 +880,7 @@ fn finish_sign_in(
     let public_key = signer.public_key_b64u();
     let signature =
         encode_b64u(&signer.sign_sign_in(client.origin(), account_id, &challenge.nonce)?);
+    active()?;
     let pq_signature = match &challenge.login_pq {
         Some(required) => {
             if required.version != 2
@@ -876,14 +901,23 @@ fn finish_sign_in(
         None if signer.login_pq_active() => return Err(ConnectError::BadAnswer),
         None => None,
     };
+    active()?;
     let answer = client.token(&TokenRequest {
         account_id,
         public_key: &public_key,
         nonce: &challenge.nonce,
         signature: &signature,
         pq_signature: pq_signature.as_deref(),
-    })?;
+    });
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            active()?;
+            return Err(error);
+        }
+    };
     let value = Zeroizing::new(answer.token);
+    active()?;
     if !valid_token(&value, account_id)
         || answer.account_id != account_id
         || !valid_device_id(&answer.device_id)
@@ -1028,6 +1062,9 @@ pub struct ConnectAccount {
     /// the earlier one as used ([`Self::made_new_key`]), and the account of an earlier join
     /// that still lists that key ([`Self::left_in_other_account`]).
     key_note: Option<Option<(String, String)>>,
+    /// While set and true, [`Self::with_token`] sends nothing: a caller in the background
+    /// (the Connect feed) ends its work between two requests after a lock.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for ConnectAccount {
@@ -1174,7 +1211,18 @@ impl ConnectAccount {
             verified_at: None,
             shares: share::ShareMemory::default(),
             key_note: None,
+            stop: None,
         }
+    }
+
+    /// From now on [`Self::sign_in`] and [`Self::with_token`] check this flag between
+    /// requests and answer [`ConnectError::SignedOut`] once it is true (`None`: no such
+    /// check). Only for a flag that is set
+    /// when the account session ends (a lock, another session), never for an owner's
+    /// cancel.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
     }
 
     /// Publish the signers of the account file in `feed` now and after each write of the
@@ -1936,24 +1984,28 @@ impl ConnectAccount {
     /// `403 device_removed` at the token call is [`ConnectError::Revoked`].
     pub fn sign_in(&mut self) -> Result<(), ConnectError> {
         self.token = None;
+        self.require_active_session()?;
         let signer = self.signer()?;
         let public_key = signer.public_key_b64u();
         for round in 0..SIGN_IN_ROUNDS {
+            self.require_active_session()?;
             if round > 0 {
                 (self.sleeper)(SIGN_IN_WAITS[round - 1]);
+                self.require_active_session()?;
             }
             let challenge = self.client.challenge(&ChallengeRequest {
                 account_id: &self.state.account_id,
                 public_key: &public_key,
             })?;
             let now = self.now();
-            match finish_sign_in(
+            match finish_sign_in_while_active(
                 &self.client,
                 &signer,
                 &self.state.account_id,
                 challenge,
                 Some(self.state.device_id.as_str()),
                 now,
+                || self.require_active_session(),
             ) {
                 Ok((token, _)) => {
                     self.token = Some(token);
@@ -1985,21 +2037,45 @@ impl ConnectAccount {
         &mut self,
         mut call: impl FnMut(&ConnectClient, &str) -> Result<T, ConnectError>,
     ) -> Result<T, ConnectError> {
+        self.require_active_session()?;
         let token = self.fresh_token()?;
-        match call(&self.client, token.as_str()) {
+        self.require_active_session()?;
+        let answer = call(&self.client, token.as_str());
+        self.require_active_session()?;
+        match answer {
             Err(ConnectError::Unauthenticated) => {}
             other => return other,
         }
         drop(token);
         self.sign_in()?;
         let token = self.fresh_token()?;
-        match call(&self.client, token.as_str()) {
+        self.require_active_session()?;
+        let answer = call(&self.client, token.as_str());
+        self.require_active_session()?;
+        match answer {
             Err(ConnectError::Unauthenticated) => {
                 self.token = None;
                 Err(ConnectError::Unauthenticated)
             }
             other => other,
         }
+    }
+
+    fn require_active_session(&self) -> Result<(), ConnectError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        {
+            // Only the end of the account session sets the flag (a lock or another
+            // session: `Feed::clear` and `SyncWorker::set_account`), so the session of
+            // this call is over, as for `SignedOut` after a sign-out. No owner sees this
+            // error: the feed drops the result of a job whose flag is set, and the
+            // worker's step counts nothing. A cancel by the owner is `Cancelled` (Touch
+            // ID) and never goes through here.
+            return Err(ConnectError::SignedOut);
+        }
+        Ok(())
     }
 
     /// The pinned root of the account file (X9.63).
@@ -4749,3 +4825,7 @@ mod tests {
         assert!(trust::valid_name(zoe) && !trust::valid_name(" Mac") && !trust::valid_name("-"));
     }
 }
+
+#[cfg(test)]
+#[path = "account/stop_tests.rs"]
+mod stop_tests;

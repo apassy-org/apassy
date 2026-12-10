@@ -99,8 +99,17 @@ while true {
     if !line.trimmingCharacters(in: .whitespaces).isEmpty {
         let response: Fields
         do {
+            #if APASSY_HELPER_DEBUG_CLIPBOARD
+            try requireDebugClipboardParent()
+            let request = try Request.parse(line)
+            guard request.cmd == "clipboard_write" || request.cmd == "clipboard_clear" else {
+                throw callerNotAllowed("The Debug helper can only use the clipboard.")
+            }
+            response = try handle(request)
+            #else
             try requireApassyParent()
             response = try handle(try Request.parse(line))
+            #endif
         } catch let error as HelperError {
             response = errorResponse(error)
         } catch {

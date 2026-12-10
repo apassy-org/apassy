@@ -122,7 +122,7 @@ checks, and creates Actions artifact
 - `latest.unsigned.json`, with the exact image digest/size and source identity.
 - Attested `stage.json` identifying repository, commit, Release run/attempt and
   source CI run/artifact-producing attempt.
-- Attested `release-trust.json`, `macos-binaries.json` and the SPDX SBOM.
+- Attested `release-trust.json`, `service-trust.json`, `macos-binaries.json` and the SPDX SBOM.
 
 Download from the approved successful **Release** run, not the CI binary run:
 
@@ -134,7 +134,7 @@ The handoff and source CI binary artifacts have a seven-day retention window.
 Complete offline signing/promotion in that window; expired evidence fails closed.
 Do not substitute a second rebuild or a new notarization of the same version.
 Verify the unsigned handoff's GitHub attestations on the controlled transfer
-machine before the operator signs (use each of `stage.json`, `release-trust.json`,
+machine before the operator signs (use each of `stage.json`, `release-trust.json`, `service-trust.json`,
 `latest.unsigned.json`, `macos-binaries.json`, and the DMG):
 
 ```
@@ -150,20 +150,21 @@ Use a clean checkout of FULL_COMMIT on a trusted macOS machine with Python 3.12,
 GitHub CLI, Apple tools, the reviewed `release-manifest` executable, and the
 repository's locked Wrangler install (`site/node_modules`). Prepare dependencies
 using the repository's normal gated install procedure before promotion. The
-operator supplies the independently authenticated production root file and
-expected Developer ID team; neither is selected from downloaded metadata.
+operator supplies the independently authenticated release roots, service identity
+file and expected Developer ID team. The service identity file contains the
+approved HTTPS origins and their complete leaf certificate fingerprints.
 Existing scoped Cloudflare credentials authorize the optional publication step.
 No signing credentials are needed on the promotion machine.
 
 ```
-python3.12 scripts/promote-pq-release.py --roots /trusted/production-roots.json --signed-manifest /transfer/signed.json --stage /new/offline-stage --tool /trusted/release-manifest --version VERSION --commit FULL_COMMIT --repository apassy-org/apassy --release-run-id RELEASE_RUN_ID --expected-team APPLE_TEAM
+python3.12 scripts/promote-pq-release.py --roots /trusted/production-roots.json --identities /trusted/service-identities.json --signed-manifest /transfer/signed.json --stage /new/offline-stage --tool /trusted/release-manifest --version VERSION --commit FULL_COMMIT --repository apassy-org/apassy --release-run-id RELEASE_RUN_ID --expected-team APPLE_TEAM
 ```
 
 This default command performs read-only remote verification and local artifact
 checks; it does not upload. It checks canonical ML-DSA proof and exact image digest,
 compares every unsigned metadata field with the original attested manifest,
-checks GitHub source provenance and successful Release/CI attempts, reads roots
-from the app, and repeats Developer ID, Gatekeeper, stapled-notarization, exact
+checks GitHub source provenance and successful Release/CI attempts, verifies the
+release roots and service pins embedded in the app, and repeats Developer ID, Gatekeeper, stapled-notarization, exact
 bundle identity and immutable Mach-O hashes. It also checks current main, dated
 release eligibility, all six component versions, v-tags, and strictly higher
 public version. Missing original CI artifact evidence refuses promotion.

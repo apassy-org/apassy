@@ -59,25 +59,31 @@ pub use owner_window::OwnerFrequency;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::action_kind::ActionKind;
 use super::project::Project;
+use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::exceptions::ExceptionKind;
 use crate::vault::{
     Declaration, SuggestedDeclaration, Vault, VaultError, VaultErrorKind, VaultResult,
 };
 
+#[cfg(feature = "host")]
+pub(crate) use owner_auth::LocalWindowSource;
+#[cfg(feature = "host")]
+pub(crate) use owner_auth::OwnerDeliveryFence;
+#[cfg(feature = "host")]
+pub(crate) use owner_auth::PasskeyExtras;
 pub use owner_auth::{
-    CheckMethod, ConnectGroupChange, OwnerAction, OwnerAuthError, OwnerCheck, OwnerGate,
-    OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words, grant_declarations,
-    grant_has_production, link_lasts, remote_key, touch_id_detail, verify_remote_action,
-    verify_remote_action_enrolled, verify_remote_answer,
+    CheckMethod, ConnectGroupChange, LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck,
+    OwnerGate, OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words,
+    grant_declarations, grant_has_production, link_lasts, remote_key, touch_id_detail,
+    verify_remote_action, verify_remote_action_enrolled, verify_remote_answer,
 };
-#[cfg(feature = "desktop")]
-pub(crate) use owner_auth::{LocalWindowSource, OwnerDeliveryFence, PasskeyExtras};
 
 /// How often a waiting run checks that its vault session is still valid.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -229,6 +235,7 @@ pub struct AnswerChoice {
     pub action: ActionKind,
     /// "Allow production": the production items get a production allowance.
     pub production: bool,
+    pub duration: AnswerDuration,
 }
 
 /// One credential whose confirmed metadata can authorize future model evaluation.
@@ -473,8 +480,30 @@ pub struct RunEnd {
     pub method: Option<CheckMethod>,
 }
 
+/// An end visible to independent readers of the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndNote {
+    pub id: u64,
+    pub agent: String,
+    pub outcome: ApprovalOutcome,
+    pub method: Option<CheckMethod>,
+    pub answered_on: Option<String>,
+    pub at: SystemTime,
+    /// The vault session ended, as opposed to a caller withdrawing a run.
+    pub vault_locked: bool,
+    /// An expired unlock wait, with no identity from the vault.
+    pub unlock_wait: bool,
+}
+
 /// The most ends that wait for [`ApprovalQueue::take_ended`]. Older ones go.
 const MAX_ENDED: usize = 256;
+pub(crate) const UNVERIFIED_AGENT: &str = "Unverified agent";
+
+#[cfg(feature = "host")]
+pub(crate) struct LockedQuestions {
+    pub waiting: Vec<(u64, Duration)>,
+    pub closed: Vec<EndNote>,
+}
 
 /// [`ApprovalQueue::wait_for_first_use`] refused the wait: a question of the same
 /// agent already waits (ADR 0024, ADR 0025).
@@ -680,12 +709,16 @@ struct QueueState {
     /// The broker stopped. A new run does not wait.
     closed: bool,
     pending: Vec<PendingRun>,
+    /// Socket runs that arrived before authentication, with no raw request or vault data.
+    unlock_waits: BTreeMap<u64, UnlockWaitEntry>,
     /// The first-use offer of a waiting run (ADR 0024).
     offers: BTreeMap<u64, FirstUseOffer>,
     /// Local evaluation offers; excluded from PendingRun and remote signed digests.
     evaluation_offers: BTreeMap<u64, EvaluationOffer>,
     /// The question of each waiting run of a known agent (ADR 0025).
     questions: BTreeMap<u64, Question>,
+    /// A caller checked before revocation can still arrive at the queue.
+    revoked_agents: BTreeSet<([u8; 32], u64)>,
     /// Questions that a call with another baseline replaced. The call that waits on one
     /// ends with [`QuestionRefusal::Superseded`].
     replaced: BTreeSet<u64>,
@@ -698,6 +731,8 @@ struct QueueState {
     deadlines: BTreeMap<u64, Instant>,
     /// How the latest runs ended, oldest first ([`ApprovalQueue::take_ended`]).
     ended: std::collections::VecDeque<RunEnd>,
+    end_notes: std::collections::VecDeque<EndNote>,
+    end_seq: u64,
     /// The device of an answer through the relay that the questions worker hands to the
     /// queue now ([`ApprovalQueue::note_answer_device`]).
     answer_devices: BTreeMap<u64, String>,
@@ -709,7 +744,7 @@ struct QueueState {
     locked_requests: u64,
 }
 
-type Notifier = Box<dyn Fn() + Send + Sync>;
+type Notifier = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ApprovalQueue {
     state: Mutex<QueueState>,
@@ -717,6 +752,90 @@ pub struct ApprovalQueue {
     mail_tasks: super::mail_tasks::MailTaskRegistry,
     /// Called when a run starts to wait. The desktop app uses it to repaint at once.
     notifier: Mutex<Option<Notifier>>,
+    watchers: Mutex<Vec<Notifier>>,
+}
+
+/// One slot in the pre-authentication queue. Dropping it withdraws the panel entry.
+pub(super) struct UnlockWait<'a> {
+    queue: &'a ApprovalQueue,
+    id: u64,
+    pub deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    removed: bool,
+}
+
+pub(super) enum UnlockRefusal {
+    Full,
+    TokenLimit,
+    Closed,
+}
+
+#[derive(Debug)]
+struct UnlockWaitEntry {
+    deadline: Instant,
+    status_key: [u8; 32],
+    token_key: [u8; 32],
+    vault: Arc<()>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl UnlockWaitEntry {
+    fn matches(&self, now: Instant, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        self.deadline > now && self.status_key == status_key && Arc::ptr_eq(&self.vault, vault)
+    }
+}
+
+impl UnlockWait<'_> {
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn pending(&self) -> bool {
+        self.queue.state().unlock_waits.contains_key(&self.id)
+    }
+
+    pub fn pause(&self) {
+        let state = self.queue.state();
+        if state.unlock_waits.contains_key(&self.id) {
+            let delay = self.deadline.saturating_duration_since(Instant::now());
+            drop(
+                self.queue
+                    .changed
+                    .wait_timeout(state, delay.min(WATCH_INTERVAL)),
+            );
+        }
+    }
+
+    /// Remove the wait under the vault lock. Notify observers when the guard
+    /// drops outside that lock.
+    pub fn finish(&mut self, expired: bool) {
+        let mut state = self.queue.state();
+        self.removed = state.unlock_waits.remove(&self.id).is_some();
+        if expired && self.removed {
+            ApprovalQueue::push_end_note(
+                &mut state,
+                EndNote {
+                    id: self.id,
+                    agent: UNVERIFIED_AGENT.to_owned(),
+                    outcome: ApprovalOutcome::TimedOut,
+                    method: None,
+                    answered_on: None,
+                    at: SystemTime::now(),
+                    vault_locked: false,
+                    unlock_wait: true,
+                },
+            );
+        }
+    }
+}
+
+impl Drop for UnlockWait<'_> {
+    fn drop(&mut self) {
+        let removed = self.queue.state().unlock_waits.remove(&self.id);
+        if removed.is_some() || self.removed {
+            self.queue.notify_watchers();
+        }
+    }
 }
 
 impl std::fmt::Debug for ApprovalQueue {
@@ -749,6 +868,7 @@ impl ApprovalQueue {
             changed: Condvar::new(),
             mail_tasks: super::mail_tasks::MailTaskRegistry::new(),
             notifier: Mutex::new(None),
+            watchers: Mutex::new(Vec::new()),
         }
     }
 
@@ -762,17 +882,36 @@ impl ApprovalQueue {
 
     /// Set the function that runs when a new run waits.
     pub fn set_notifier(&self, notifier: impl Fn() + Send + Sync + 'static) {
-        *self.notifier.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(notifier));
+        *self.notifier.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(notifier));
+    }
+
+    /// Register a queue observer. Observers run after the queue releases its lock.
+    pub fn watch(&self, observer: impl Fn() + Send + Sync + 'static) {
+        self.watchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::new(observer));
+    }
+
+    pub(super) fn notify_watchers(&self) {
+        let watchers = self
+            .watchers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for observer in watchers {
+            observer();
+        }
     }
 
     /// Ask the desktop app to repaint: a run waits, or an agent asked for access.
     pub(crate) fn notify_owner(&self) {
-        if let Some(notifier) = self
+        let notifier = self
             .notifier
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
+            .clone();
+        if let Some(notifier) = notifier {
             notifier();
         }
     }
@@ -831,7 +970,7 @@ impl ApprovalQueue {
         self.state().timed_out
     }
 
-    /// The broker refused a request of an agent because the vault is locked (FLOW-07).
+    /// A request found the vault locked (FLOW-07).
     /// The notification center tells the owner. The broker cannot name the agent without
     /// the vault, so this counts only.
     pub fn note_locked_request(&self) {
@@ -840,6 +979,106 @@ impl ApprovalQueue {
             state.locked_requests = state.locked_requests.saturating_add(1);
         }
         self.notify_owner();
+    }
+
+    /// Reserve a slot while the caller still holds the vault mutex. The caller
+    /// signals the owner after releasing that mutex.
+    pub(super) fn admit_unlock_wait(
+        &self,
+        timeout: Duration,
+        status_key: [u8; 32],
+        token_key: [u8; 32],
+        vault: Arc<()>,
+    ) -> Result<UnlockWait<'_>, UnlockRefusal> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(UnlockRefusal::Closed);
+        }
+        if state
+            .unlock_waits
+            .values()
+            .filter(|entry| entry.token_key == token_key)
+            .count()
+            >= super::operations::MAX_AGENT_ACTIVE
+        {
+            return Err(UnlockRefusal::TokenLimit);
+        }
+        // Keep half the socket slots free, including for operation status.
+        if state.unlock_waits.len() >= super::operations::MAX_ACTIVE {
+            return Err(UnlockRefusal::Full);
+        }
+        let deadline = Instant::now() + timeout;
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        state.unlock_waits.insert(
+            id,
+            UnlockWaitEntry {
+                deadline,
+                status_key,
+                token_key,
+                vault,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        Ok(UnlockWait {
+            queue: self,
+            id,
+            deadline,
+            cancelled,
+            removed: false,
+        })
+    }
+
+    pub(super) fn announce_unlock_wait(&self) {
+        self.note_locked_request();
+        self.notify_watchers();
+    }
+
+    pub(super) fn has_unlock_wait(&self, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        let now = Instant::now();
+        self.state()
+            .unlock_waits
+            .values()
+            .any(|entry| entry.matches(now, status_key, vault))
+    }
+
+    /// The caller can hold the vault lock. Notify observers after it releases that lock.
+    pub(super) fn cancel_unlock_wait(&self, status_key: [u8; 32], vault: &Arc<()>) -> bool {
+        let now = Instant::now();
+        let mut state = self.state();
+        let before = state.unlock_waits.len();
+        state.unlock_waits.retain(|_, entry| {
+            if entry.matches(now, status_key, vault) {
+                entry.cancelled.store(true, Ordering::Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+        let removed = before != state.unlock_waits.len();
+        if removed {
+            self.changed.notify_all();
+        }
+        removed
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn locked_questions(&self) -> LockedQuestions {
+        let state = self.state();
+        let now = Instant::now();
+        let waiting = state
+            .unlock_waits
+            .iter()
+            .map(|(id, entry)| (*id, entry.deadline.saturating_duration_since(now)))
+            .collect();
+        let closed = state
+            .end_notes
+            .iter()
+            .filter(|note| note.unlock_wait)
+            .cloned()
+            .collect();
+        LockedQuestions { waiting, closed }
     }
 
     /// How many requests found the vault locked since the queue started.
@@ -886,6 +1125,12 @@ impl ApprovalQueue {
                 (run.clone(), left)
             })
             .collect()
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn is_waiting(&self, run: &PendingRun) -> bool {
+        let state = self.state();
+        !Self::past_deadline(&state, run.id) && state.pending.contains(run)
     }
 
     /// Approve a waiting run (goal item A4). `proof` must come from
@@ -940,11 +1185,21 @@ impl ApprovalQueue {
             Some(waiting) => {
                 let remember = match proof.action() {
                     OwnerAction::ApproveInProject {
-                        project, action, ..
-                    } => Some(Self::answer_choice(waiting, project, *action, false)?),
+                        project,
+                        action,
+                        duration,
+                        ..
+                    } => Some(Self::answer_choice(
+                        waiting, project, *action, false, *duration,
+                    )?),
                     OwnerAction::AllowProduction {
-                        project, action, ..
-                    } => Some(Self::answer_choice(waiting, project, *action, true)?),
+                        project,
+                        action,
+                        duration,
+                        ..
+                    } => Some(Self::answer_choice(
+                        waiting, project, *action, true, *duration,
+                    )?),
                     _ => None,
                 };
                 let grant = match proof.action() {
@@ -997,6 +1252,8 @@ impl ApprovalQueue {
                     evaluation,
                 );
                 self.changed.notify_all();
+                drop(state);
+                self.notify_watchers();
                 Ok(())
             }
         }
@@ -1066,6 +1323,7 @@ impl ApprovalQueue {
         project: &Project,
         action: ActionKind,
         production: bool,
+        duration: AnswerDuration,
     ) -> Result<AnswerChoice, ApprovalRefusal> {
         let question = &waiting.question;
         if question.item_ids.is_empty()
@@ -1087,6 +1345,7 @@ impl ApprovalQueue {
                 project: project.clone(),
                 action,
                 production,
+                duration,
             }),
         }
     }
@@ -1146,7 +1405,51 @@ impl ApprovalQueue {
         }
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
+    }
+
+    /// Deny this agent's questions in the revoked vault session.
+    #[cfg(feature = "host")]
+    pub(crate) fn deny_agent(&self, agent_id: u64, session: [u8; 32]) -> usize {
+        let mut state = self.state();
+        state.revoked_agents.insert((session, agent_id));
+        let ids: Vec<_> = state
+            .questions
+            .iter()
+            .filter(|(_, question)| question.agent_id == agent_id && question.session == session)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in &ids {
+            Self::settle(&mut state, *id, Answer::Deny, None, None, None, None);
+        }
+        if !ids.is_empty() {
+            self.changed.notify_all();
+            drop(state);
+            self.notify_watchers();
+        }
+        ids.len()
+    }
+
+    /// Deny the exact run shown by the native request panel.
+    #[cfg(feature = "host")]
+    pub(crate) fn deny_shown(&self, run: &PendingRun) -> Result<(), ApprovalRefusal> {
+        let mut state = self.state();
+        if Self::past_deadline(&state, run.id) {
+            return Err(ApprovalRefusal::NotWaiting);
+        }
+        let current = state.pending.iter().find(|current| current.id == run.id);
+        match current {
+            None => return Err(ApprovalRefusal::NotWaiting),
+            Some(current) if current != run => return Err(ApprovalRefusal::Changed),
+            Some(_) => {}
+        }
+        Self::settle(&mut state, run.id, Answer::Deny, None, None, None, None);
+        self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
+        Ok(())
     }
 
     /// Refusal text is data returned only on the denied path, never an approval.
@@ -1158,6 +1461,8 @@ impl ApprovalQueue {
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         state.decisions.get_mut(&id).unwrap().refusal_comment = Some(refusal_comment(comment));
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
     }
 
@@ -1211,6 +1516,8 @@ impl ApprovalQueue {
         );
         state.decisions.get_mut(&run.id).unwrap().classification = Some((environment, item_id));
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         true
     }
 
@@ -1251,6 +1558,8 @@ impl ApprovalQueue {
         };
         Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
         changed.map(|()| true)
     }
 
@@ -1292,26 +1601,58 @@ impl ApprovalQueue {
         self.state().ended.drain(..).collect()
     }
 
+    /// Read ends after `seq`, oldest first, and return the new cursor. A zero cursor
+    /// reads all retained ends. At most the last 256 are kept independently of `take_ended`.
+    pub fn ends_since(&self, seq: u64) -> (Vec<EndNote>, u64) {
+        let state = self.state();
+        let count = state.end_seq.saturating_sub(seq).min(MAX_ENDED as u64) as usize;
+        let skip = state.end_notes.len().saturating_sub(count);
+        (
+            state.end_notes.iter().skip(skip).cloned().collect(),
+            state.end_seq,
+        )
+    }
+
     /// Note how the waiting run `id` ends, when it waits.
     fn note_end(
         state: &mut QueueState,
         id: u64,
         outcome: ApprovalOutcome,
         method: Option<CheckMethod>,
+        vault_locked: bool,
     ) {
-        if state.pending.iter().any(|run| run.id == id) {
+        if let Some(run) = state.pending.iter().find(|run| run.id == id) {
             if outcome == ApprovalOutcome::TimedOut {
                 state.timed_out = state.timed_out.saturating_add(1);
             }
             if state.ended.len() >= MAX_ENDED {
                 state.ended.pop_front();
             }
+            let note = EndNote {
+                id,
+                agent: run.agent.clone(),
+                outcome,
+                method,
+                answered_on: state.answer_devices.get(&id).cloned(),
+                at: SystemTime::now(),
+                vault_locked,
+                unlock_wait: false,
+            };
+            Self::push_end_note(state, note);
             state.ended.push_back(RunEnd {
                 id,
                 outcome,
                 method,
             });
         }
+    }
+
+    fn push_end_note(state: &mut QueueState, note: EndNote) {
+        if state.end_notes.len() >= MAX_ENDED {
+            state.end_notes.pop_front();
+        }
+        state.end_seq += 1;
+        state.end_notes.push_back(note);
     }
 
     fn settle(
@@ -1323,7 +1664,7 @@ impl ApprovalQueue {
         remember: Option<AnswerChoice>,
         evaluation: Option<EvaluationChoice>,
     ) {
-        Self::note_end(state, id, Self::outcome_of(answer), method);
+        Self::note_end(state, id, Self::outcome_of(answer), method, false);
         let answered_on = state.answer_devices.remove(&id);
         state.pending.retain(|run| run.id != id);
         state.waiting_since.remove(&id);
@@ -1360,8 +1701,8 @@ impl ApprovalQueue {
     }
 
     /// Remove a run that ended without a decision: a timeout, or an invalid session.
-    fn forget(state: &mut QueueState, id: u64, outcome: ApprovalOutcome) {
-        Self::note_end(state, id, outcome, None);
+    fn forget(state: &mut QueueState, id: u64, outcome: ApprovalOutcome, vault_locked: bool) {
+        Self::note_end(state, id, outcome, None, vault_locked);
         state.answer_devices.remove(&id);
         state.pending.retain(|pending| pending.id != id);
         state.waiting_since.remove(&id);
@@ -1371,32 +1712,52 @@ impl ApprovalQueue {
         state.questions.remove(&id);
     }
 
-    /// End every waiting run and every decision that a run did not use yet. The
-    /// desktop app calls this when the owner locks the vault. The broker calls it
-    /// when it stops.
+    /// End every waiting run and every decision that a run did not use yet.
     pub fn invalidate_all(&self) {
+        self.invalidate(false);
+    }
+
+    /// End every waiting run and clear the panel history when the vault locks.
+    pub(crate) fn invalidate_for_vault_lock(&self) {
+        self.invalidate(true);
+    }
+
+    fn invalidate(&self, vault_locked: bool) {
         let _ = self.mail_tasks.invalidate_all();
         let mut state = self.state();
         state.generation = state.generation.wrapping_add(1);
         let ids: Vec<u64> = state.pending.iter().map(|run| run.id).collect();
         for id in ids {
-            Self::note_end(&mut state, id, ApprovalOutcome::Invalidated, None);
+            Self::note_end(
+                &mut state,
+                id,
+                ApprovalOutcome::Invalidated,
+                None,
+                vault_locked,
+            );
         }
         state.pending.clear();
+        state.unlock_waits.clear();
         state.waiting_since.clear();
         state.deadlines.clear();
         state.offers.clear();
         state.evaluation_offers.clear();
         state.questions.clear();
+        state.revoked_agents.clear();
         state.decisions.clear();
         state.answer_devices.clear();
+        if vault_locked {
+            state.end_notes.clear();
+        }
         self.changed.notify_all();
+        drop(state);
+        self.notify_watchers();
     }
 
     /// End every waiting run and refuse new waits. The broker calls this when it stops.
     pub fn close(&self) {
         self.state().closed = true;
-        self.invalidate_all();
+        self.invalidate(false);
     }
 
     /// Put a run in the queue and wait for the owner or the timeout.
@@ -1521,6 +1882,13 @@ impl ApprovalQueue {
         if state.closed || super::operations::cancelled() {
             return Ok(Settled::ended(ApprovalOutcome::Invalidated));
         }
+        if agent.is_some_and(|asker| {
+            state
+                .revoked_agents
+                .contains(&(asker.session, asker.agent_id))
+        }) {
+            return Ok(Settled::ended(ApprovalOutcome::Denied));
+        }
         let generation = state.generation;
         let template = template_of(&run);
         let mut replaced = None;
@@ -1542,7 +1910,13 @@ impl ApprovalQueue {
                             let id = *id;
                             let question = state.questions.get_mut(&id).expect("waiting question");
                             question.turn = question.turn.wrapping_add(1);
-                            Some((id, question.turn, question.deadline))
+                            if let Some(deadline) = super::operations::unlock_deadline() {
+                                question.deadline = question.deadline.min(deadline);
+                            }
+                            let turn = question.turn;
+                            let deadline = question.deadline;
+                            state.deadlines.insert(id, deadline);
+                            Some((id, turn, deadline))
                         } else {
                             replaced = Some(*id);
                             None
@@ -1557,7 +1931,7 @@ impl ApprovalQueue {
         if let Some(old) = replaced {
             // A credential or evaluation offer changed after the old question showed.
             // Ask again so the owner authorizes only the current credential and scope.
-            Self::forget(&mut state, old, ApprovalOutcome::Invalidated);
+            Self::forget(&mut state, old, ApprovalOutcome::Invalidated, false);
             state.replaced.insert(old);
         }
         let attached = joined.is_some();
@@ -1565,6 +1939,8 @@ impl ApprovalQueue {
             Some(joined) => joined,
             None => {
                 let deadline = Instant::now() + timeout;
+                let deadline = super::operations::unlock_deadline()
+                    .map_or(deadline, |unlock_deadline| deadline.min(unlock_deadline));
                 state.next_id = state.next_id.wrapping_add(1);
                 let id = state.next_id;
                 run.id = id;
@@ -1597,6 +1973,7 @@ impl ApprovalQueue {
         self.changed.notify_all();
         drop(state);
         if !attached {
+            self.notify_watchers();
             self.notify_owner();
         }
         // The newest call that joined the question takes the answer.
@@ -1613,8 +1990,10 @@ impl ApprovalQueue {
                 return Err(QuestionRefusal::Superseded);
             }
             if state.generation != generation || super::operations::cancelled() {
-                Self::forget(&mut state, id, ApprovalOutcome::Invalidated);
+                Self::forget(&mut state, id, ApprovalOutcome::Invalidated, false);
                 state.decisions.remove(&id);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled::ended(ApprovalOutcome::Invalidated));
             }
             if superseded(&state) {
@@ -1644,7 +2023,9 @@ impl ApprovalQueue {
             }
             let now = Instant::now();
             if now >= deadline {
-                Self::forget(&mut state, id, ApprovalOutcome::TimedOut);
+                Self::forget(&mut state, id, ApprovalOutcome::TimedOut, false);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled {
                     attached,
                     ..Settled::ended(ApprovalOutcome::TimedOut)
@@ -1664,8 +2045,10 @@ impl ApprovalQueue {
                 if state.replaced.remove(&id) || superseded(&state) {
                     return Err(QuestionRefusal::Superseded);
                 }
-                Self::forget(&mut state, id, ApprovalOutcome::Invalidated);
+                Self::forget(&mut state, id, ApprovalOutcome::Invalidated, true);
                 state.decisions.remove(&id);
+                drop(state);
+                self.notify_watchers();
                 return Ok(Settled::ended(ApprovalOutcome::Invalidated));
             }
         }
@@ -1679,6 +2062,29 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn expired_unlock_wait_is_replaced_by_a_generic_close() {
+        let queue = ApprovalQueue::new();
+        let mut wait = queue
+            .admit_unlock_wait(Duration::ZERO, [1; 32], [2; 32], Arc::new(()))
+            .ok()
+            .unwrap();
+        let waiting = queue.locked_questions();
+        assert_eq!(waiting.waiting, [(wait.id, Duration::ZERO)]);
+        assert!(waiting.closed.is_empty());
+        wait.finish(true);
+        drop(wait);
+        let closed = queue.locked_questions();
+        assert!(closed.waiting.is_empty());
+        assert_eq!(closed.closed.len(), 1);
+        assert_eq!(closed.closed[0].id, waiting.waiting[0].0);
+        assert_eq!(closed.closed[0].agent, UNVERIFIED_AGENT);
+        assert_eq!(closed.closed[0].outcome, ApprovalOutcome::TimedOut);
+        queue.invalidate_for_vault_lock();
+        assert!(queue.locked_questions().closed.is_empty());
+    }
 
     #[test]
     fn classification_requires_the_exact_live_pending_question() {
@@ -2583,6 +2989,41 @@ mod tests {
     }
 
     #[test]
+    fn watchers_see_settlement_outside_the_lock_and_ends_are_independent() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let (send, receive) = std::sync::mpsc::channel();
+        for observer in 0..2 {
+            let weak = Arc::downgrade(&queue);
+            let send = send.clone();
+            queue.watch(move || {
+                let queue = weak.upgrade().unwrap();
+                send.send((observer, queue.pending().len(), queue.ends_since(0).0.len()))
+                    .unwrap();
+            });
+        }
+        let waiter = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(5), || true))
+        };
+        let observed = || receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(observed(), (0, 1, 0));
+        assert_eq!(observed(), (1, 1, 0));
+        let id = queue.pending()[0].id;
+        assert!(queue.deny(id));
+        assert_eq!(observed(), (0, 0, 1));
+        assert_eq!(observed(), (1, 0, 1));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Denied);
+        let (ends, next) = queue.ends_since(0);
+        assert_eq!(ends[0].id, id);
+        assert_eq!(ends[0].agent, "Agent");
+        assert_eq!(ends[0].outcome, ApprovalOutcome::Denied);
+        assert_eq!(queue.take_ended()[0].id, id);
+        assert!(queue.take_ended().is_empty());
+        assert_eq!(queue.ends_since(0), (ends, next));
+        assert_eq!(queue.ends_since(next), (vec![], next));
+    }
+
+    #[test]
     fn invalidate_all_ends_waiting_runs() {
         let queue = Arc::new(ApprovalQueue::new());
         let waiter = {
@@ -2617,6 +3058,37 @@ mod tests {
             ApprovalOutcome::Invalidated
         );
         assert!(queue.pending().is_empty());
+    }
+
+    #[test]
+    fn vault_lock_clears_panel_history_and_preserves_run_ends() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let wait = || {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.wait_for(run(), Duration::from_secs(5), || true))
+        };
+
+        let before_lock = wait();
+        let withdrawn = wait_until_pending(&queue);
+        queue.invalidate_all();
+        assert_eq!(before_lock.join().unwrap(), ApprovalOutcome::Invalidated);
+        let (notes, cursor) = queue.ends_since(0);
+        assert_eq!(notes[0].id, withdrawn);
+        assert!(!notes[0].vault_locked);
+
+        let at_lock = wait();
+        let locked = wait_until_pending(&queue);
+        queue.invalidate_for_vault_lock();
+        assert_eq!(at_lock.join().unwrap(), ApprovalOutcome::Invalidated);
+        assert_eq!(queue.ends_since(0), (vec![], cursor + 1));
+        assert_eq!(
+            queue
+                .take_ended()
+                .iter()
+                .map(|end| end.id)
+                .collect::<Vec<_>>(),
+            [withdrawn, locked]
+        );
     }
 
     /// An approval that the run did not use yet is not valid after `invalidate_all`.

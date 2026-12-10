@@ -15,11 +15,11 @@ const SIZE: Vec2 = Vec2::new(1180.0, 800.0);
 /// An unlocked synthetic vault. The directory must outlive the app.
 fn unlocked(dir: &TempDir) -> DesktopApp {
     let mut app = DesktopApp::new();
-    app.owner_ui
+    app.host
         .session
         .create_file(&dir.path().join("list.db"), PASS)
         .expect("create");
-    app.owner_ui.session.unlock(PASS).expect("unlock");
+    app.host.session.unlock(PASS).expect("unlock");
     app
 }
 
@@ -35,7 +35,7 @@ fn add(
     let mut secrets = SecretForm::default();
     secrets.token = CANARY.to_owned();
     secrets.password = CANARY.to_owned();
-    app.owner_ui
+    app.host
         .session
         .add_in_folder(
             &ItemDraft {
@@ -323,7 +323,7 @@ fn one_selected_row_has_no_bar_and_command_shift_m_still_moves_it() {
     window.click(&mut app, "Move");
     assert_eq!(app.ui.sheet, None, "{}", app.status_text);
     assert_eq!(
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.item_folder(alpha))
             .expect("open vault")
@@ -428,7 +428,7 @@ fn add_with_secret(
     let mut secrets = SecretForm::default();
     secrets.token = secret.to_owned();
     secrets.password = secret.to_owned();
-    app.owner_ui
+    app.host
         .session
         .add_in_folder(
             &ItemDraft {
@@ -605,7 +605,7 @@ fn the_move_sheets_name_the_top_level() {
     let alpha = add(&mut app, "Alpha key", key, "", "", Some(&work.uuid));
     let beta = add(&mut app, "Beta key", key, "", "", Some(&work.uuid));
     let folder_of = |app: &DesktopApp, id: u64| {
-        app.owner_ui
+        app.host
             .session
             .with_vault(|vault| vault.item_folder(id))
             .expect("open vault")

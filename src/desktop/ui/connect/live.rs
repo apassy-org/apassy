@@ -35,7 +35,7 @@
 //! [`OwnerFlows::take_connect_proof`]: crate::desktop::owner_check::OwnerFlows::take_connect_proof
 
 use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,7 @@ use crate::connect::{
 };
 use crate::desktop::DesktopApp;
 use crate::desktop::owner_check::{OwnerRequest, Task, TaskPoll};
+use crate::host::connect_account::desk as account_work;
 use crate::sync::StorePlan;
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
@@ -311,22 +312,13 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(crate) fn bind_session(&mut self, session: Arc<AccountSession>) {
+        self.session = session;
+    }
+
     /// The one account session of the app.
     pub(crate) fn session(&self) -> Arc<AccountSession> {
         Arc::clone(&self.session)
-    }
-
-    /// Use `store` and the data directory `dir` for the account (the window: the key
-    /// store of this platform; a test: a store in memory and a temporary directory). The
-    /// session closes first; the next frame opens it for an unlocked vault.
-    pub(crate) fn configure(
-        &mut self,
-        store: Option<Arc<dyn DeviceKeyStore>>,
-        dir: Option<PathBuf>,
-    ) {
-        self.session.configure(store, dir);
-        self.reset();
-        self.epoch = None;
     }
 
     fn path(&self) -> Option<PathBuf> {
@@ -634,25 +626,19 @@ impl DesktopApp {
     /// The one Apassy Connect account session of the app, for the node's tunnel and the
     /// sync worker.
     pub(crate) fn connect_session(&self) -> Arc<AccountSession> {
-        self.ui.connect.live.session()
-    }
-
-    /// The window of the app: the account file of `data_dir` and the key store of this
-    /// platform (the Keychain through the signed helper on macOS, a private file on
-    /// Linux). The sync worker signs the vault stores with the key of this session.
-    pub(crate) fn connect_use_platform(&mut self, data_dir: &Path) {
-        let store = crate::connect::platform_store(data_dir);
-        self.connect_configure(store, Some(data_dir.to_path_buf()));
+        self.host.connect_session()
     }
 
     /// Use `store` and the data directory `dir` for the account of the session.
+    #[cfg(test)]
     pub(crate) fn connect_configure(
         &mut self,
         store: Option<Arc<dyn DeviceKeyStore>>,
         dir: Option<PathBuf>,
     ) {
-        self.ui.connect.live.configure(store, dir);
-        self.sync.worker.set_connect(self.ui.connect.live.session());
+        self.host.configure_connect(store, dir);
+        self.ui.connect.live.reset();
+        self.ui.connect.live.epoch = None;
     }
 
     /// The Keychain account of the account key when the next Touch ID unlock should read
@@ -668,7 +654,7 @@ impl DesktopApp {
     /// After an unlock: the session opens for the new vault session now, with the key
     /// that the Touch ID unlock offered, without a read of the store.
     pub(crate) fn connect_after_unlock(&mut self) {
-        if let Some(epoch) = self.owner_ui.session.epoch() {
+        if let Some(epoch) = self.host.session.epoch() {
             self.ui.connect.live.session.open_offered(epoch);
         }
     }
@@ -678,11 +664,9 @@ impl DesktopApp {
         step(self, ctx);
     }
 
-    /// A lock or a quit: the account session closes at once, and the section forgets
-    /// what it showed.
-    pub(crate) fn connect_lock(&mut self) {
+    /// Clear the Connect view after the account session closes.
+    pub(crate) fn forget_connect_view(&mut self) {
         let live = &mut self.ui.connect.live;
-        live.session.close();
         live.opening = None;
         live.link_after_open = None;
         live.reset();
@@ -701,7 +685,7 @@ impl DesktopApp {
         target: Option<String>,
         ctx: Option<&egui::Context>,
     ) {
-        if self.owner_ui.session.epoch().is_some() {
+        if self.host.session.epoch().is_some() {
             return;
         }
         self.ui.connect.live.link_after_open = Some(target);
@@ -881,7 +865,7 @@ fn protection(file: &AccountState, snapshot: &Snapshot) -> super::AccountProtect
 
 pub(crate) fn view(app: &DesktopApp) -> ConnectView {
     let live = &app.ui.connect.live;
-    let locked = app.owner_ui.session.epoch().is_none();
+    let locked = app.host.session.epoch().is_none();
     let file = live.file();
     let state = live.session.state();
     let shown = match (file, &state) {
@@ -1081,7 +1065,7 @@ pub(crate) fn step(app: &mut DesktopApp, ctx: &egui::Context) {
     // Shared Vaults: its worker, its owner checks, and the lists of the shared stores,
     // also while Settings is closed (a head of a key not verified yet reads them again);
     // only with an unlocked vault (not for the start-screen step of the session).
-    if app.ui.connect.live.session.is_open() && app.owner_ui.session.epoch().is_some() {
+    if app.ui.connect.live.session.is_open() && app.host.session.epoch().is_some() {
         super::share::step(app, ctx);
         super::super::share_sheet::step(app, ctx);
     }
@@ -1102,7 +1086,7 @@ pub(super) fn hand_over_signers(app: &mut DesktopApp) {
 /// session, and opens for an unlocked one with one read of the key store. While no vault
 /// is unlocked it follows the start-screen step, if one is on.
 fn follow(app: &mut DesktopApp, ctx: &egui::Context) {
-    let vault = app.owner_ui.session.epoch();
+    let vault = app.host.session.epoch();
     let live = &mut app.ui.connect.live;
     let epoch = vault.or_else(|| live.session.start_epoch());
     live.session.tidy();
@@ -1174,7 +1158,7 @@ fn resume_recovery(app: &mut DesktopApp, ctx: &egui::Context) {
     if live.recovery_resume_tried || live.busy() || app.ui.connect.sheet.is_some() {
         return;
     }
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         return;
     };
     let (Some(store), Some(path)) = (live.store(), live.path()) else {
@@ -1207,7 +1191,7 @@ fn resume_recovery(app: &mut DesktopApp, ctx: &egui::Context) {
 fn start_wanted(app: &DesktopApp) -> bool {
     use crate::desktop::ui::start::Step;
     use crate::desktop::ui::sync::OpenSource;
-    if app.owner_ui.session.epoch().is_some() || app.ui.start != Step::OpenSynced {
+    if app.host.session.epoch().is_some() || app.ui.start != Step::OpenSynced {
         return false;
     }
     let live = &app.ui.connect.live;
@@ -1265,7 +1249,7 @@ fn end_start_holders(app: &mut DesktopApp) {
 /// Open the session for the start-screen step. The section forgets what it showed of an
 /// earlier session.
 fn begin_start(app: &mut DesktopApp, ctx: Option<&egui::Context>) {
-    if app.owner_ui.session.epoch().is_some() {
+    if app.host.session.epoch().is_some() {
         return;
     }
     let live = &mut app.ui.connect.live;
@@ -1284,7 +1268,7 @@ fn begin_start(app: &mut DesktopApp, ctx: Option<&egui::Context>) {
 /// "Sign In…" of the start screen: open the session for the start-screen step, or read
 /// the key again after a cancelled or failed read. Never while a vault is unlocked.
 pub(crate) fn start_sign_in(app: &mut DesktopApp, ctx: Option<&egui::Context>) {
-    if app.owner_ui.session.epoch().is_some() {
+    if app.host.session.epoch().is_some() {
         return;
     }
     if app.ui.connect.live.session.start_epoch().is_none() {
@@ -1540,7 +1524,7 @@ fn removed_note(error: &ConnectError) -> String {
 /// Drop the account rows of the open vault after this Mac was forgotten.
 fn drop_rows(app: &DesktopApp, forgotten: &Forgotten) {
     let _ = app
-        .owner_ui
+        .host
         .session
         .with_vault(|vault| drop_account_rows(vault, forgotten));
 }
@@ -1553,7 +1537,7 @@ fn apply(app: &mut DesktopApp, ctx: &egui::Context, outcome: Outcome) {
     live.file = OnceCell::new();
     // A code is shown only to an unlocked vault: after a lock its words go, and the account
     // file keeps the mark of a code that nobody saw (the lasting line after the unlock).
-    let locked = app.owner_ui.session.epoch().is_none();
+    let locked = app.host.session.epoch().is_none();
     match outcome {
         Outcome::Created(Ok((note, account_id, words))) => {
             live.refreshed_at = Some(Instant::now());
@@ -1988,7 +1972,7 @@ fn guarded(app: &mut DesktopApp, ctx: &egui::Context) {
         return;
     };
     app.ui.connect.live.guarded = None;
-    let Some(epoch) = app.owner_ui.session.epoch() else {
+    let Some(epoch) = app.host.session.epoch() else {
         app.ui.connect.live.error = Some(super::LOCKED.to_owned());
         return;
     };
@@ -2023,11 +2007,9 @@ fn run_guarded(
                 let Some(link) = link.as_ref() else {
                     return Outcome::Confirmed(Err(ConnectError::JoinRefused));
                 };
-                Outcome::Confirmed(
-                    account
-                        .confirm_join(link, &join, proof, &epoch)
-                        .map(|device| device.name),
-                )
+                Outcome::Confirmed(account_work::confirm_join(
+                    account, link, &join, proof, &epoch,
+                ))
             });
         }
         Guarded::Revoke { device_id } => {
@@ -2042,17 +2024,21 @@ fn run_guarded(
                 return;
             };
             live.with_account(ctx, move |account| {
-                Outcome::Revoked(account.revoke(&device, proof, &epoch).and_then(|outcome| {
-                    if !outcome.this_device {
-                        return Ok(None);
-                    }
-                    match (store, path) {
-                        (Some(store), Some(path)) => {
-                            forget_this_device(store.as_ref(), &path).map(Some)
-                        }
-                        _ => Err(ConnectError::Local),
-                    }
-                }))
+                Outcome::Revoked(
+                    account_work::revoke_device(account, &device, proof, &epoch).and_then(
+                        |this_device| {
+                            if !this_device {
+                                return Ok(None);
+                            }
+                            match (store, path) {
+                                (Some(store), Some(path)) => {
+                                    forget_this_device(store.as_ref(), &path).map(Some)
+                                }
+                                _ => Err(ConnectError::Local),
+                            }
+                        },
+                    ),
+                )
             });
         }
         Guarded::ForgetOld => {
@@ -2076,11 +2062,12 @@ fn run_guarded(
                 let (Some(account), Some(store)) = (session.take(), store) else {
                     return Outcome::Deleted(Err(ConnectError::SignedOut));
                 };
-                Outcome::Deleted(
-                    account
-                        .delete(store.as_ref(), proof, &epoch)
-                        .map(|(_, forgotten)| forgotten),
-                )
+                Outcome::Deleted(account_work::delete_account(
+                    account,
+                    store.as_ref(),
+                    proof,
+                    &epoch,
+                ))
             });
         }
         Guarded::EnablePqAuthority => {
@@ -2487,7 +2474,7 @@ pub(crate) fn act(app: &mut DesktopApp, ctx: &egui::Context, action: Action) {
 /// "Sign In…" and "Try Again": refresh an open account, or read the key of the session
 /// again after a cancelled or failed read. Never while Apassy is locked.
 fn sign_in(app: &mut DesktopApp, ctx: &egui::Context) {
-    if app.owner_ui.session.epoch().is_none() {
+    if app.host.session.epoch().is_none() {
         app.ui.connect.live.error = Some(super::LOCKED.to_owned());
         return;
     }
@@ -2598,7 +2585,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             if !ready || app.ui.connect.live.busy() || app.ui.connect.live.file().is_some() {
                 return;
             }
-            if app.owner_ui.session.epoch().is_none() {
+            if app.host.session.epoch().is_none() {
                 app.ui.connect.live.error = Some(super::LOCKED.to_owned());
                 return;
             }
@@ -2614,7 +2601,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
         (Sheet::Create { name, device_name }, SheetChoice::Go) => {
             let live = &app.ui.connect.live;
             let (Some(store), Some(path), Some(epoch)) =
-                (live.store(), live.path(), app.owner_ui.session.epoch())
+                (live.store(), live.path(), app.host.session.epoch())
             else {
                 app.ui.connect.live.error = Some(message(&ConnectError::KeychainUnavailable));
                 app.ui.connect.sheet = Some(Sheet::Create { name, device_name });
@@ -2626,7 +2613,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             app.ui.connect.live.spawn(ctx, move || {
                 Outcome::Created(client.and_then(|client| {
                     let (account, recovery) =
-                        ConnectAccount::create(client, store.as_ref(), &path, &typed, &device)?;
+                        account_work::create(client, store.as_ref(), &path, &typed, &device)?;
                     // The note of a new device key, as at a join: an account of an earlier
                     // join that still lists this device, else the new key.
                     let note = match account.left_in_other_account() {
@@ -2773,7 +2760,7 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             let pasted = code.clone();
             app.ui.connect.live.spawn(ctx, move || {
                 Outcome::JoinStarted(client.and_then(|client| {
-                    let request = JoinRequest::start(
+                    let request = account_work::start_join(
                         client,
                         store.as_ref(),
                         &path,
