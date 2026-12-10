@@ -46,6 +46,15 @@ public final class SettingsRestoreModel {
         presented = nil
     }
 
+    /// The owner clicked Lock: the shown sheet closes, because it holds the backup passphrase field.
+    /// The request is not lost: it goes back to `pending`, unless a newer request waits there, and the window
+    /// shows it again when the lock ends. A Restore that already started is not asked again.
+    public func withdraw(started: Bool) {
+        guard let presented else { return }
+        if !started, pending == nil { pending = presented }
+        self.presented = nil
+    }
+
     public func stop() {
         reload.cancel()
         pending = nil

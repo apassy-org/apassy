@@ -78,9 +78,16 @@ struct SettingsRoot: View, AppDomain {
                 presentRestoreRequest(settings)
             }
             .onChange(of: session.isLocking) { _, locking in
-                guard locking else { return }
+                guard locking else {
+                    // A CLI Restore that waited during the lock shows now.
+                    presentRestoreRequest(settings)
+                    return
+                }
                 // A running backup keeps its progress sheet; every sheet that can hold a passphrase closes.
                 if case .backup = sheet, settings.action == .backup, settings.ownerCheck == nil {} else { sheet = nil }
+                // The CLI Restore sheet holds the backup passphrase: it closes too. The CLI only queued the
+                // path and waits for no answer; the request goes back to the queue and shows after the lock.
+                restoreRequests?.withdraw(started: settings.action == .restore)
                 Self.devicesModel?.prepareToLock()
             }
             .onChange(of: settings.ownerCheck?.checkID) { _, check in
@@ -127,7 +134,9 @@ struct SettingsRoot: View, AppDomain {
     }
 
     private func presentRestoreRequest(_ settings: SettingsModel) {
-        guard sheet == nil, settings.action == nil, restoreRequests?.presentPending() == true else { return }
+        // Nothing with a passphrase field opens between the Lock click and the reply.
+        guard sheet == nil, settings.action == nil, !session.isLocking,
+              restoreRequests?.presentPending() == true else { return }
         settings.clearFeedback()
     }
 
