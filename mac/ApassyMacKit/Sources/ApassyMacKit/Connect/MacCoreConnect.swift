@@ -64,6 +64,11 @@ extension MacCore {
         return result
     }
 
+    /// The session state with the optional `unlock_id`, which changes at each unlock.
+    func sessionMark() async throws -> SessionMark {
+        try await account(AccountRequest(op: "session"))
+    }
+
     func accountSecret(_ attempt: UInt64, kind: AccountSecretKind) async throws -> SecretReply {
         try await callSecret(AccountRequest(op: "account_secret", attempt: attempt, kind: kind.rawValue).bytes())
     }
@@ -85,5 +90,20 @@ public extension AccountSecretKind {
             guard response.ok, let result = response.result, !result.code.isEmpty else { throw CoreError.unavailable }
             return result.code
         }
+    }
+}
+
+struct SessionMark: Decodable, Sendable {
+    struct Vault: Decodable, Sendable {
+        let path: String
+    }
+
+    let state: String
+    let vault: Vault?
+    let unlockID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, vault
+        case unlockID = "unlock_id"
     }
 }
