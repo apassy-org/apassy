@@ -25,6 +25,7 @@ struct MainWindow: View {
     @State private var route: SidebarRoute = .credentials
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var contentSize = CGSize(width: 960, height: MainWindow.minimumContentHeight)
+    @State private var bandsReady = false
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -36,10 +37,15 @@ struct MainWindow: View {
     var body: some View {
         // Bands above the columns move them down; an overlay or a safe-area inset would cover rows.
         VStack(spacing: 0) {
-            UpdatesBanner()
-            if model.session?.state == .unlocked { NoticesRoot() }
+            // A band that exists at the first layout makes the columns fade their first row under a
+            // toolbar edge they no longer touch (macOS 26). A band added after that layout does not.
+            if bandsReady {
+                UpdatesBanner()
+                if model.session?.state == .unlocked { NoticesRoot() }
+            }
             columns
         }
+        .onAppear { DispatchQueue.main.async { bandsReady = true } }
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
