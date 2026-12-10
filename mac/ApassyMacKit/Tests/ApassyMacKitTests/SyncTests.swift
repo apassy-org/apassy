@@ -71,11 +71,93 @@ struct SyncTests {
         #expect(model.safeReviewOptions == ["merge"])
     }
 
+    @Test func aLockClickEndsTheSyncAndOpenFlowsAtOnce() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let calls = CallLog()
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_on", key: "sync_on")
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_working")
+        try await registerFixture(fake, op: "open_begin", key: "open_begin")
+        try await registerFixture(fake, op: "open_status", key: "open_status_passphrase")
+        await fake.register(op: "sync_cancel") { _, data in
+            calls.add("sync_cancel", try JSONDecoder().decode(DevicesRequest.self, from: data).attempt)
+            return #"{"ok":true,"result":{}}"#
+        }
+        await fake.register(op: "open_cancel") { _, data in
+            calls.add("open_cancel", try JSONDecoder().decode(DevicesRequest.self, from: data).attempt)
+            return #"{"ok":true,"result":{}}"#
+        }
+        let devices = DevicesModel(core: MacCore(transport: fake))
+        await devices.syncControls.showControls()
+        await devices.syncControls.turnOn(.known("folder"))
+        #expect(devices.syncControls.busy)
+        await devices.openVault.probe()
+        devices.openVault.presentOpenVault(file: nil)
+        let request = try #require(devices.openVault.presentation)
+        await devices.openVault.begin(request)
+        #expect(devices.openVault.status?.step == "passphrase")
+        let revision = devices.syncControls.sessionRevision
+        let secret = devices.openVault.secretRevision
+
+        // The session is still unlocked: the cleanup runs before the Rust reply.
+        devices.prepareToLock()
+
+        #expect(devices.syncControls.sessionRevision > revision)
+        #expect(!devices.syncControls.busy)
+        #expect(devices.syncControls.options == nil)
+        #expect(devices.openVault.presentation == nil)
+        #expect(devices.openVault.status == nil)
+        #expect(devices.openVault.secretRevision > secret)
+        for _ in 0..<50 where calls.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(calls.entries.contains { $0.op == "sync_cancel" && $0.attempt == 1 })
+        #expect(calls.entries.contains { $0.op == "open_cancel" && $0.attempt == 1 })
+    }
+
+    @Test func anUnavailablePlaceWithAnyReasonStartsNothing() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let calls = CallLog()
+        await setupSyncFixture(fake)
+        await fake.register(op: "sync_options") { _, _ in
+            #"{"ok":true,"result":{"places":[{"id":"relay","kind":"relay","name":"sync.example.test","available":true,"reason":null},{"id":"connect","kind":"connect","name":"Apassy Connect","available":false,"reason":"relay"},{"id":"other","kind":"folder","name":"Other","available":false,"reason":"a_future_reason"}],"current":"relay","can_change":true,"shared":false}}"#
+        }
+        await fake.register(op: "sync_on") { _, _ in
+            calls.add("sync_on", nil)
+            return #"{"ok":true,"result":{"attempt":1}}"#
+        }
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        #expect(model.options?.places.map(\.reason) == [nil, "relay", "a_future_reason"])
+        await model.turnOn(.known("connect"))
+        await model.turnOn(.known("other"))
+        #expect(calls.count == 0)
+        #expect(!model.busy && model.failure == nil)
+        #expect(model.selectedPlace == "relay")
+    }
+
+    @Test func aDepartedCopyFromTheFirstReleaseOffersOnlyMerge() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        await fake.register(op: "sync_choice") { _, _ in
+            #"{"ok":true,"result":{"kind":"refused","device":null,"at":1764875000,"token":"fake","options":["merge"]}}"#
+        }
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        #expect(model.safeReviewOptions == ["merge"])
+        let row = try #require(model.vault.flatMap { id in
+            VaultSyncRow.fixture(id: id)
+        })
+        #expect(model.action(for: row) == .review)
+    }
+
     @Test func unknownStatusKeepsItsText() throws {
         let value = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
             #"{"id":"work","name":"Personal","kind":"connect","status":"future","tag":"Waiting","text":"A new sync state.","can_sync_now":false}"#.utf8
         ))
         #expect(value.status == .unknown)
+        let kind = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+            #"{"id":"work","name":"Personal","kind":"future","status":"up_to_date","tag":"Up to date","text":"Up to date.","can_sync_now":true}"#.utf8
+        ))
+        #expect(kind.kind == .unknown)
         #expect(value.text == "A new sync state.")
     }
 
@@ -141,4 +223,22 @@ private final class FakeDevicesAccount: AccountDevices {
     func attachTouch(_ lease: TouchCheckLease, checkID: String) -> Bool { false }
     func finishTouch(_ id: String, outcome: OwnerCheckOutcome) async {}
     func submitOwnerCheck(passphrase: VaultPassphrase, checkID: String) async {}
+}
+
+private final class CallLog: @unchecked Sendable {
+    struct Entry { let op: String; let attempt: UInt64? }
+    private let lock = NSLock()
+    private var values: [Entry] = []
+
+    func add(_ op: String, _ attempt: UInt64?) { lock.withLock { values.append(Entry(op: op, attempt: attempt)) } }
+    var entries: [Entry] { lock.withLock { values } }
+    var count: Int { lock.withLock { values.count } }
+}
+
+private extension VaultSyncRow {
+    static func fixture(id: String) -> VaultSyncRow? {
+        try? JSONDecoder().decode(VaultSyncRow.self, from: Data(
+            #"{"id":"\#(id)","name":"Personal","kind":"connect","status":"refused","tag":"Needs review","text":"The copy is older.","can_sync_now":false}"#.utf8
+        ))
+    }
 }

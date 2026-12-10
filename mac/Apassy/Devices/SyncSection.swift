@@ -125,7 +125,7 @@ struct SyncSection: View {
             }
             if current, let options = controls.options {
                 if options.shared {
-                    Label { Text("This vault is shared. You cannot change this here yet.") } icon: { Icon(name: "users") }
+                    Label { Text("This vault is shared. You cannot change this here yet.") } icon: { Icon(name: "user-round") }
                         .font(.callout)
                 }
                 placePicker(row, model: model, options: options)
@@ -149,28 +149,37 @@ struct SyncSection: View {
                 }
                 ForEach(options.places) { place in
                     Button { pick(place, row: row, controls: controls) } label: {
-                        placeLabel(deviceDisplayText(place.name), selected: options.current == place.id)
+                        placeLabel(placeName(place), selected: options.current == place.id)
                     }
                     .help(placeRestriction(place) ?? "")
                     .disabled(!place.available && !["account", "plan"].contains(place.reason ?? ""))
                 }
                 Button("Choose Folder…") { chooseFolder = true }
             } label: {
-                Text(deviceDisplayText(options.places.first(where: { $0.id == options.current })?.name
-                    ?? (row.kind == .relay ? "Your server" : row.place ?? "Off")))
+                Text(currentPlaceName(row, options: options))
             }
             .menuStyle(.borderedButton)
             .accessibilityLabel("Sync place")
-            .accessibilityValue(deviceDisplayText(row.kind == .relay ? "Your server" : row.place ?? "Off"))
+            .accessibilityValue(currentPlaceName(row, options: options))
             .disabled(!options.canChange || options.shared || controls.busy)
         } label: {
             Text("Sync place")
             ForEach(options.places) { place in
                 if let restriction = placeRestriction(place) {
-                    Text("\(deviceDisplayText(place.name)): \(restriction)")
+                    Text("\(placeName(place)): \(restriction)")
                 }
             }
         }
+    }
+
+    private func currentPlaceName(_ row: VaultSyncRow, options: SyncOptions) -> String {
+        if let place = options.places.first(where: { $0.id == options.current }) { return placeName(place) }
+        return deviceDisplayText(row.kind == .relay ? "Your server" : row.place ?? "Off")
+    }
+
+    /// A vault that syncs through the owner's own server shows that place by its role, not by the server's name.
+    private func placeName(_ place: SyncPlace) -> String {
+        place.kind == "relay" ? "Your server" : deviceDisplayText(place.name)
     }
 
     private func placeRestriction(_ place: SyncPlace) -> String? {
@@ -346,8 +355,14 @@ struct SyncDecisionSheet: View {
         }
     }
 
+    // The asset catalog has no sync icon: the place uses the folder, a decision the alert.
+    private var icon: String {
+        if case .review = entry { return "circle-alert" }
+        return "folder"
+    }
+
     var body: some View {
-        DeviceFlowSheet(title: title, icon: "refresh-cw") {
+        DeviceFlowSheet(title: title, icon: icon) {
             content
             if let failure = controls.failure {
                 DeviceFeedback(text: deviceDisplayText(failure.message))

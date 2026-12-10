@@ -76,7 +76,13 @@ public struct PairStatus: Codable, Equatable, Sendable {
 }
 
 public enum VaultSyncKind: String, Codable, Sendable {
-    case off, folder, relay, connect
+    case off, folder, relay, connect, unknown
+
+    // A new Rust kind keeps the row and its text instead of failing the snapshot.
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 public enum VaultSyncStatus: String, Codable, Sendable {

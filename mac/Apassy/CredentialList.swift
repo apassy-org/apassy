@@ -5,7 +5,13 @@ struct CredentialList: View {
     let model: SessionModel
 
     @Environment(DevicesModel.self) private var devices: DevicesModel?
-    @State private var reviewsConflicts = false
+    @State private var reviewsConflicts: Bool
+
+    /// `reviewing` starts in the conflict filter. Previews and renders use it.
+    init(model: SessionModel, reviewing: Bool = false) {
+        self.model = model
+        _reviewsConflicts = State(initialValue: reviewing)
+    }
 
     var body: some View {
         let conflicts = devices?.syncControls.conflicts ?? ConflictReview([])
@@ -30,7 +36,7 @@ struct CredentialList: View {
 
     private func notice(count: Int) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-            Icon(name: "triangle-alert").foregroundStyle(Color.warningText).accessibilityHidden(true)
+            Icon(name: "circle-alert").foregroundStyle(Color.warningText).accessibilityHidden(true)
             Text(count == 1
                  ? "One credential was changed on two devices."
                  : "\(count) credentials were changed on two devices.")
