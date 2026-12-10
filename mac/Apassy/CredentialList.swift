@@ -36,7 +36,7 @@ struct CredentialList: View {
 
     private func notice(count: Int) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-            Icon(name: "circle-alert").foregroundStyle(Color.warningText).accessibilityHidden(true)
+            Icon(name: "triangle-alert").foregroundStyle(Color.warningText).accessibilityHidden(true)
             Text(count == 1
                  ? "One credential was changed on two devices."
                  : "\(count) credentials were changed on two devices.")

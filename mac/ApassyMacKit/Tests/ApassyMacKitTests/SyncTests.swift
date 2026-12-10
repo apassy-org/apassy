@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import ApassyMacKit
@@ -176,6 +177,238 @@ struct SyncTests {
         #expect(rows[2].account?.id == "first")
         #expect(deviceDisplayText("Test\nMac\u{202e}") == "Test Mac")
     }
+
+    // MARK: Owner checks of sync decisions
+
+    @Test(arguments: [("sync_choice_move", "undo"), ("sync_choice_departed", "merge")])
+    func aResolutionShowsItsOwnerCheckAndEnds(choice key: String, option: String) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_choice", key: key)
+        await fake.register(op: "sync_flow") { _, _ in syncFlow(2, step: "owner_check") }
+        await fake.register(op: "sync_resolve") { fake, data in
+            let request = try JSONDecoder().decode(DevicesRequest.self, from: data)
+            #expect(request.option == option)
+            #expect(request.token == "example-token")
+            fake.emitOwnerCheck(.check(syncCheck(attempt: 2)))
+            return #"{"ok":true,"result":{"attempt":2}}"#
+        }
+        await fake.registerOwnerCheckFinish(subject: "sync") { fake, _ in
+            fake.register(op: "sync_flow") { _, _ in syncFlow(2, step: "done") }
+            fake.register(op: "sync_choice") { _, _ in #"{"ok":true,"result":null}"# }
+            return #"{"ok":true,"result":{}}"#
+        }
+        let devices = DevicesModel(core: MacCore(transport: fake))
+        devices.start()
+        defer { devices.stop() }
+        let model = devices.syncControls
+        await model.showControls()
+        // `start()` reads too; the later read wins and sets the choice.
+        try await eventually { model.choice != nil }
+        let choice = try #require(model.choice)
+        await model.resolve(option, choice: choice)
+        try await eventually { model.owner.ownerCheck?.attempt == 2 }
+        #expect(model.busy)
+        await model.owner.finishTouch("sync-check-2", outcome: .passed)
+        await model.reload()
+        #expect(model.flow?.step == "done")
+        #expect(!model.busy && model.failure == nil)
+        #expect(model.choice == nil)
+        #expect(model.owner.ownerCheck == nil)
+    }
+
+    @Test func aCheckFromAnOlderAttemptIsRefused() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let finished = CallLog()
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_choice", key: "sync_choice_move")
+        await fake.register(op: "sync_flow") { _, _ in syncFlow(2, step: "working") }
+        await fake.register(op: "sync_resolve") { _, _ in #"{"ok":true,"result":{"attempt":2}}"# }
+        await fake.registerOwnerCheckFinish(subject: "sync") { _, data in
+            finished.add(String(decoding: data, as: UTF8.self).contains("cancelled") ? "cancelled" : "other", nil)
+            return #"{"ok":true,"result":{}}"#
+        }
+        let devices = DevicesModel(core: MacCore(transport: fake))
+        devices.start()
+        defer { devices.stop() }
+        let model = devices.syncControls
+        await model.showControls()
+        try await eventually { model.choice != nil }
+        await model.resolve("undo", choice: try #require(model.choice))
+        #expect(model.busy)
+        await fake.emitOwnerCheck(.check(syncCheck(attempt: 1)))
+        try await eventually { finished.count == 1 }
+        #expect(finished.entries.map(\.op) == ["cancelled"])
+        #expect(model.owner.ownerCheck == nil)
+    }
+
+    // MARK: Shared vaults
+
+    @Test(arguments: [true, false])
+    func aSharedVaultTurnsOffOnlyWithoutDeletion(shared: Bool) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let calls = CallLog()
+        await setupSyncFixture(fake)
+        await fake.register(op: "sync_options") { _, _ in
+            #"{"ok":true,"result":{"places":[{"id":"connect","kind":"connect","name":"Apassy Connect","available":true},{"id":"icloud","kind":"icloud","name":"iCloud Drive","available":true}],"current":"connect","can_change":true,"shared":\#(shared)}}"#
+        }
+        try await registerFixture(fake, op: "sync_off_check", key: "sync_off_check")
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_done")
+        await fake.register(op: "sync_on") { _, _ in
+            calls.add("sync_on", nil)
+            return #"{"ok":true,"result":{"attempt":3}}"#
+        }
+        await fake.register(op: "sync_off") { _, data in
+            let request = try JSONDecoder().decode(DevicesRequest.self, from: data)
+            calls.add(request.delete_copy == true ? "sync_off_delete" : "sync_off", request.attempt)
+            return #"{"ok":true,"result":{"attempt":2}}"#
+        }
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        await model.turnOn(.known("icloud"))
+        #expect(calls.entries.map(\.op) == (shared ? [] : ["sync_on"]))
+        if !shared { return }
+        await model.checkTurnOff()
+        #expect(model.offCheck?.lastDevice == true && model.offCheck?.canDelete == true)
+        #expect(!model.canDeleteCopy)
+        await model.turnOff(delete: true)
+        #expect(calls.count == 0)
+        await model.turnOff(delete: false)
+        #expect(calls.entries.map(\.op) == ["sync_off"])
+        #expect(calls.entries.first?.attempt == 1)
+    }
+
+    @Test func aRemovedMacCanTurnOffSync() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_off_check", key: "sync_off_check")
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_done")
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        let row = try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+            #"{"id":"work","name":"Personal","kind":"connect","status":"removed","tag":"Removed","text":"This Mac was removed.","can_sync_now":false}"#.utf8
+        ))
+        #expect(model.action(for: row) == .off)
+        // The sheet for `.off` starts the check; without it "Turn Off Sync" has nothing to send.
+        await model.checkTurnOff()
+        #expect(model.offCheck?.vault == "work")
+        #expect(model.canDeleteCopy)
+    }
+
+    // MARK: Review of a copy
+
+    @Test func aReviewSeesAChangedOrEndedCopy() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let calls = CallLog()
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_choice", key: "sync_choice_departed")
+        await fake.register(op: "sync_resolve") { _, _ in
+            calls.add("sync_resolve", nil)
+            return #"{"ok":true,"result":{"attempt":2}}"#
+        }
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        let reviewed = try #require(model.choice)
+        #expect(model.review(of: reviewed) == .current(reviewed))
+
+        await fake.register(op: "sync_choice") { _, _ in
+            #"{"ok":true,"result":{"kind":"departed","device":"Example Mac","at":1764876000,"token":"other-token","options":["merge"]}}"#
+        }
+        await model.reload()
+        let live = try #require(model.choice)
+        #expect(model.review(of: reviewed) == .changed(live))
+        await model.resolve("merge", choice: reviewed)
+        #expect(model.failure?.code == "changed")
+        #expect(calls.count == 0)
+        #expect(!model.busy)
+
+        try await registerFixture(fake, op: "sync_choice", key: "sync_choice_none")
+        await model.reload()
+        #expect(model.review(of: live) == .gone)
+    }
+
+    // MARK: Account devices and an open payment page
+
+    @Test func anOpenPaymentAsksFirstAndThenStartsTheAction() async throws {
+        let device = try JSONDecoder().decode(AccountDevice.self, from: Data(
+            #"{"id":"second","name":"Mac mini","this":false,"removable":true}"#.utf8
+        ))
+        let account = FakeDevicesAccount(devices: [device])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.paymentFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(
+            #"{"attempt":4,"kind":"checkout","step":"waiting"}"#.utf8
+        ))
+        let model = AccountDeviceModel()
+
+        model.startRemoval(device, using: account)
+        #expect(model.paymentWait == .removal(device))
+        #expect(account.calls.isEmpty)
+        model.keepPayment()
+        #expect(model.paymentWait == nil)
+        #expect(account.calls.isEmpty)
+
+        model.startRemoval(device, using: account)
+        await model.closePaymentAndContinue(using: account)
+        try await eventually { model.attempt == 7 }
+        #expect(account.calls == ["endPayment", "remove:second"])
+        model.close()
+
+        account.paymentFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(
+            #"{"attempt":5,"kind":"checkout","step":"waiting"}"#.utf8
+        ))
+        model.startLink(using: account)
+        #expect(model.paymentWait == .link)
+        model.close()
+        #expect(model.paymentWait == nil)
+    }
+
+    @Test func aPaymentOpenErrorHasItsOwnText() {
+        let failure = DevicesFailure.from(AccountSyncError(code: "payment_open", text: ""))
+        #expect(failure.code == "payment_open")
+        #expect(failure.message == "A payment page is open. Close it first.")
+        #expect(DevicesFailure.from(AccountSyncError(code: "other", text: "")).message
+                == "Apassy could not complete the request.")
+    }
+
+    // MARK: Clipboard
+
+    @Test func theCodeCopyClearsOnlyItsOwnClipboardContent() throws {
+        let board = NSPasteboard(name: NSPasteboard.Name("apassy-test-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+        let clipboard = ConcealedClipboard(board: board, limit: .seconds(60))
+        clipboard.copy("SYNTHETIC-CODE")
+        #expect(clipboard.holdsCopy)
+        #expect(board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) == true)
+        clipboard.clear()
+        #expect(board.string(forType: .string) == nil)
+
+        clipboard.copy("SYNTHETIC-CODE")
+        board.clearContents()
+        board.setString("something else", forType: .string)
+        #expect(!clipboard.holdsCopy)
+        clipboard.clear()
+        #expect(board.string(forType: .string) == "something else")
+    }
+
+    private func eventually(_ condition: () -> Bool) async throws {
+        for _ in 0..<100 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(condition())
+    }
+}
+
+private func syncFlow(_ attempt: UInt64, step: String) -> String {
+    #"{"ok":true,"result":{"attempt":\#(attempt),"vault":"work","kind":"resolve","step":"\#(step)","text":null,"error":null}}"#
+}
+
+private func syncCheck(attempt: UInt64) -> OwnerCheck {
+    OwnerCheck(
+        checkID: "sync-check-\(attempt)", attempt: attempt, question: nil, method: .touchID,
+        title: "Confirm the sync change", reason: "Confirm the sync change.",
+        fresh: true, allowPassphrase: true, error: nil, subject: "sync"
+    )
 }
 
 private func setupSyncFixture(_ fake: FakeTransport) async {
@@ -203,7 +436,7 @@ func registerFixture(_ fake: FakeTransport, op: String, key: String) async throw
 @MainActor
 private final class FakeDevicesAccount: AccountDevices {
     let devices: [AccountDevice]
-    var snapshot: AccountSnapshot? { nil }
+    var snapshot: AccountSnapshot?
     var deviceFlow: AccountFlow? { nil }
     var deviceErrorCode: String? { nil }
     var ownerCheck: OwnerCheck? { nil }
@@ -212,8 +445,23 @@ private final class FakeDevicesAccount: AccountDevices {
 
     init(devices: [AccountDevice]) { self.devices = devices }
 
-    func link() async throws -> UInt64 { throw CoreError.unavailable }
-    func remove(device: String) async throws -> UInt64 { throw CoreError.unavailable }
+    var paymentFlow: AccountFlow?
+    private(set) var calls: [String] = []
+
+    func link() async throws -> UInt64 {
+        calls.append("link")
+        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
+        throw CoreError.unavailable
+    }
+    func remove(device: String) async throws -> UInt64 {
+        calls.append("remove:\(device)")
+        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
+        return 7
+    }
+    func endPayment() async {
+        calls.append("endPayment")
+        paymentFlow = nil
+    }
     func confirmLink(attempt: UInt64, join: String) async {}
     func refuseLink(attempt: UInt64, join: String) async {}
     func secret(_ attempt: UInt64, kind: AccountSecretKind) async throws -> SecretReply { throw CoreError.unavailable }
@@ -242,3 +490,5 @@ private extension VaultSyncRow {
         ))
     }
 }
+
+private let syncOpenAccountSnapshot = #"{"state":"open","devices":[],"recovery":"ok","shared_vaults":0,"synced_vaults":0,"only_device":false,"can_recover":false}"#

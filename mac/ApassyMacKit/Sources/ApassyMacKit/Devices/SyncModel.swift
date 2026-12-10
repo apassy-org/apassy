@@ -169,22 +169,45 @@ public final class SyncModel {
         }
     }
 
+    /// A shared vault can turn sync off without deleting the copy (contract of `sync_off`).
     public func checkTurnOff() async {
-        guard let vault, let options, options.canChange, !options.shared else { return }
+        guard let vault, let options, options.canChange else { return }
         offCheck = nil
         await start(.init(op: "sync_off_check", vault: vault))
     }
 
+    public var canDeleteCopy: Bool {
+        offCheck?.lastDevice == true && offCheck?.canDelete == true && options?.shared == false
+    }
+
     public func turnOff(delete: Bool) async {
-        guard let vault, let offCheck, offCheck.vault == vault,
-              !delete || (offCheck.lastDevice == true && offCheck.canDelete == true) else { return }
+        guard let vault, let offCheck, offCheck.vault == vault, !delete || canDeleteCopy else { return }
         await start(.init(op: "sync_off", vault: vault, attempt: offCheck.attempt, delete_copy: delete), ownerCheck: delete)
     }
 
+    public enum Review: Equatable {
+        /// The copy that the owner reviews is still the one that Rust offers.
+        case current(SyncChoice)
+        /// Rust offers another copy or other options now. The owner must look again.
+        case changed(SyncChoice)
+        /// Nothing waits for a decision any more.
+        case gone
+    }
+
+    public func review(of reviewed: SyncChoice) -> Review {
+        guard let choice else { return .gone }
+        return choice == reviewed ? .current(choice) : .changed(choice)
+    }
+
     public func resolve(_ option: String, choice: SyncChoice) async {
-        guard let vault, self.choice == choice, choice.options.contains(option) else { return }
-        let needsCheck = choice.kind == "departed" || choice.kind == "refused"
-        await start(.init(op: "sync_resolve", vault: vault, token: choice.token, option: option), ownerCheck: needsCheck)
+        guard let vault, choice.options.contains(option) else { return }
+        guard self.choice == choice else {
+            failure = .init(code: "changed", message: "The copy changed. Review it again.")
+            return
+        }
+        // Rust asks the owner for each resolution that needs it (departed, refused,
+        // undo of a move). The check is accepted only for this attempt.
+        await start(.init(op: "sync_resolve", vault: vault, token: choice.token, option: option), ownerCheck: true)
     }
 
     public func retry() async {

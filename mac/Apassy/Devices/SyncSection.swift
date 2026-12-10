@@ -105,7 +105,6 @@ struct SyncSection: View {
         return VStack(alignment: .leading, spacing: DS.s2) {
             LabeledContent {
                 VStack(alignment: .trailing, spacing: DS.s2) {
-                    Tag(text: deviceDisplayText(row.tag))
                     if entry == nil, placeProblem == nil,
                        controls.failure == nil || controls.failure?.code == "cancelled" {
                         if current, let action = controls.action(for: row) {
@@ -117,7 +116,11 @@ struct SyncSection: View {
                     }
                 }
             } label: {
-                Text(deviceDisplayText(row.name))
+                // The state is a badge next to the name, never in the column of the action button.
+                HStack(spacing: DS.s2) {
+                    Text(deviceDisplayText(row.name))
+                    Tag(text: deviceDisplayText(row.tag), tone: syncTone(row.status))
+                }
                 if let place = row.place { Text(deviceDisplayText(row.kind == .relay ? "Your server" : place)) }
                 Text(deviceDisplayText(row.text))
                 if let at = row.at { Text("Last sync \(syncDate(at))") }
@@ -125,7 +128,7 @@ struct SyncSection: View {
             }
             if current, let options = controls.options {
                 if options.shared {
-                    Label { Text("This vault is shared. You cannot change this here yet.") } icon: { Icon(name: "user-round") }
+                    Label { Text("This vault is shared. You cannot change this here yet.") } icon: { Icon(name: "users") }
                         .font(.callout)
                 }
                 placePicker(row, model: model, options: options)
@@ -147,28 +150,39 @@ struct SyncSection: View {
                 Button { selectOff(row, controls: controls) } label: {
                     placeLabel("Off", selected: row.kind == .off)
                 }
-                ForEach(options.places) { place in
-                    Button { pick(place, row: row, controls: controls) } label: {
-                        placeLabel(placeName(place), selected: options.current == place.id)
+                // A shared vault can only turn sync off; it cannot change its place yet.
+                if !options.shared {
+                    ForEach(options.places) { place in
+                        Button { pick(place, row: row, controls: controls) } label: {
+                            placeLabel(placeName(place), selected: options.current == place.id)
+                        }
+                        .help(placeRestriction(place) ?? "")
+                        .disabled(!place.available && !["account", "plan"].contains(place.reason ?? ""))
                     }
-                    .help(placeRestriction(place) ?? "")
-                    .disabled(!place.available && !["account", "plan"].contains(place.reason ?? ""))
+                    Button("Choose Folder…") { chooseFolder = true }
                 }
-                Button("Choose Folder…") { chooseFolder = true }
             } label: {
                 Text(currentPlaceName(row, options: options))
             }
             .menuStyle(.borderedButton)
             .accessibilityLabel("Sync place")
             .accessibilityValue(currentPlaceName(row, options: options))
-            .disabled(!options.canChange || options.shared || controls.busy)
+            .disabled(!options.canChange || controls.busy || (options.shared && row.kind == .off))
         } label: {
             Text("Sync place")
-            ForEach(options.places) { place in
+            ForEach(options.shared ? [] : options.places) { place in
                 if let restriction = placeRestriction(place) {
                     Text("\(placeName(place)): \(restriction)")
                 }
             }
+        }
+    }
+
+    private func syncTone(_ status: VaultSyncStatus) -> Tone {
+        switch status {
+        case .upToDate: .success
+        case .off, .syncing, .waiting, .waitingForDevice, .offline, .unknown: .neutral
+        default: .warning
         }
     }
 
@@ -199,8 +213,8 @@ struct SyncSection: View {
         guard row.kind != .off else { return }
         placeProblem = nil
         attemptedPlace = nil
+        // The sheet starts the check when it appears.
         entry = .off(row)
-        Task { await controls.checkTurnOff() }
     }
 
     private func pick(_ place: SyncPlace, row: VaultSyncRow, controls: SyncModel) {
@@ -340,11 +354,19 @@ struct SyncDecisionSheet: View {
     let close: () -> Void
     @State private var deleteCopy = false
     @State private var submitted = false
+    // The copy this sheet shows. The live choice in `controls` can change or end while it is open.
+    @State private var reviewed: SyncChoice?
+
+    init(entry: SyncSection.Entry, controls: SyncModel, close: @escaping () -> Void) {
+        self.entry = entry
+        self.controls = controls
+        self.close = close
+        if case .review(let choice) = entry { _reviewed = State(initialValue: choice) }
+    }
 
     private var title: String {
         switch entry {
-        case .off(let row): "Turn Off Sync for “\(deviceDisplayText(row.name))”?"
-        case .switchPlace(let row, _): "Change the sync place for “\(deviceDisplayText(row.name))”?"
+        case .off(let row), .switchPlace(let row, _): "Turn Off Sync for “\(deviceDisplayText(row.name))”?"
         case .review(let choice):
             switch choice.kind {
             case "damaged": "Replace the damaged copy?"
@@ -355,14 +377,12 @@ struct SyncDecisionSheet: View {
         }
     }
 
-    // The asset catalog has no sync icon: the place uses the folder, a decision the alert.
-    private var icon: String {
-        if case .review = entry { return "circle-alert" }
-        return "folder"
+    private var review: SyncModel.Review? {
+        reviewed.map { controls.review(of: $0) }
     }
 
     var body: some View {
-        DeviceFlowSheet(title: title, icon: icon) {
+        DeviceFlowSheet(title: title, icon: "refresh-cw") {
             content
             if let failure = controls.failure {
                 DeviceFeedback(text: deviceDisplayText(failure.message))
@@ -390,8 +410,18 @@ struct SyncDecisionSheet: View {
                 }
             }
         }
+        .task {
+            // "Turn Off Sync" from any state opens this sheet; the sheet asks the core first.
+            if case .off = entry, !controls.busy, controls.offCheck == nil, controls.failure == nil {
+                await controls.checkTurnOff()
+            }
+        }
         .onChange(of: controls.busy) { _, busy in
             if !busy, controls.failure?.code == "cancelled" || (submitted && controls.failure == nil) { close() }
+        }
+        .onChange(of: controls.choice == nil) { _, gone in
+            // The copy was resolved elsewhere or is no longer offered: nothing is left to review.
+            if gone, reviewed != nil, !controls.busy, !submitted { close() }
         }
     }
 
@@ -405,36 +435,60 @@ struct SyncDecisionSheet: View {
             if controls.offCheck?.waitingChange == true {
                 Text("The latest changes are only on this Mac.").foregroundStyle(Color.warningText)
             }
-            if controls.offCheck?.lastDevice == true, controls.offCheck?.canDelete == true {
+            if controls.canDeleteCopy {
                 Toggle(row.kind == .connect ? "Also delete the copy at Apassy Connect" : "Also delete the copy on the server",
                        isOn: $deleteCopy)
                     .disabled(controls.busy)
             }
-        case .switchPlace:
-            Text("Your current sync place stays in use until the new place is ready.")
-        case .review(let choice):
-            if let device = choice.device { Text(deviceDisplayText(device)) }
-            if let at = choice.at { Text(syncDate(at)).font(.callout).foregroundStyle(.secondary) }
-            if choice.kind == "move" {
-                Text("Apassy will use the earlier sync place again.")
-            } else {
-                ForEach(choice.options.filter { $0 == "merge" || $0 == "replace" }, id: \.self) { option in
-                    VStack(alignment: .leading, spacing: DS.s1) {
-                        Button(option == "merge" ? "Merge the Copy into This Vault"
-                               : (choice.kind == "damaged" ? "Replace with This Mac’s Vault" : "Keep This Mac’s Vault"),
-                               role: option == "replace" ? .destructive : nil) {
-                            resolve(option, choice: choice)
-                        }
-                        .disabled(controls.busy)
-                        Text(option == "merge"
-                             ? "Adds its changes. Conflicting versions are kept as copies."
-                             : "Replaces the copy. Changes that exist only in the copy are lost.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
+        case .switchPlace(let row, _):
+            Text("The vault stays on this Mac. Other devices keep their vaults.")
+            if row.kind == .folder {
+                Text("The copy in \(deviceDisplayText(row.place ?? "the sync folder")) stays. Delete it in Finder if you do not need it.")
             }
+        case .review:
+            if let reviewed { reviewContent(reviewed) }
         case .passphrase:
             EmptyView()
+        }
+    }
+
+    @ViewBuilder private func reviewContent(_ choice: SyncChoice) -> some View {
+        Text(reviewSentence(choice))
+        if let at = choice.at { Text(syncDate(at)).font(.callout).foregroundStyle(.secondary) }
+        if case .changed = review {
+            Text("The copy changed. Review it again.").foregroundStyle(Color.warningText)
+        } else if choice.kind == "move" {
+            Text("Apassy will use the earlier sync place again.")
+        } else {
+            ForEach(choice.options.filter { $0 == "merge" || $0 == "replace" }, id: \.self) { option in
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    Button(option == "merge" ? "Merge the Copy into This Vault"
+                           : (choice.kind == "damaged" ? "Replace with This Mac’s Vault" : "Keep This Mac’s Vault"),
+                           role: option == "replace" ? .destructive : nil) {
+                        resolve(option, choice: choice)
+                    }
+                    .disabled(controls.busy)
+                    Text(option == "merge"
+                         ? "Adds its changes. Conflicting versions are kept as copies."
+                         : "Replaces the copy. Changes that exist only in the copy are lost.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func reviewSentence(_ choice: SyncChoice) -> String {
+        switch choice.kind {
+        case "departed":
+            if let device = choice.device {
+                "“\(deviceDisplayText(device))” was removed. It left changes that this Mac has not taken."
+            } else {
+                "A removed device left changes that this Mac has not taken."
+            }
+        case "refused": "The copy at Apassy Connect is older than, or different from, what this Mac knows."
+        case "damaged": "The copy cannot be read."
+        case "move": "The move to Apassy Connect did not finish."
+        default: "The sync copy needs a decision."
         }
     }
 
@@ -454,8 +508,15 @@ struct SyncDecisionSheet: View {
                 submitted = true
                 Task { await controls.turnOn(place) }
             }
-        case .review(let choice) where choice.kind == "move" && choice.options.contains("undo"):
-            Button("Undo the Move", role: .destructive) { resolve("undo", choice: choice) }
+        case .review:
+            if case .changed(let live) = review {
+                Button("Review Again") {
+                    controls.clearFailure()
+                    reviewed = live
+                }
+            } else if let reviewed, reviewed.kind == "move", reviewed.options.contains("undo") {
+                Button("Undo the Move", role: .destructive) { resolve("undo", choice: reviewed) }
+            }
         default:
             EmptyView()
         }
