@@ -336,7 +336,7 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
             "The placeholder works only for the listed hosts and ports before the request expires."
                 .into()
         },
-        "Allows one use attempt. Bouncer checks the command and can ask you again.".into(),
+        "Allows one use attempt. Apassy checks the command and can ask you again.".into(),
     ];
     facts.extend(c.local_review_reason);
     let digest = record.card.digest;
