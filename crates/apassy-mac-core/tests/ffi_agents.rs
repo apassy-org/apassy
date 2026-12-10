@@ -310,7 +310,7 @@ fn run_cases(root: &Path) {
     }
     .save(&data.join(SETTINGS_FILE))
     .unwrap();
-    let vault = data.join("test.apassy");
+    let vault = data.join("test.vault");
     drop(Vault::create(&vault, PASS).unwrap());
     let client = Client::new(&data, Some(&home), root);
     client.ok(json!({"op":"vault_open","path":vault}));

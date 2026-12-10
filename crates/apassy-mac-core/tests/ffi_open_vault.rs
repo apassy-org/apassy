@@ -35,6 +35,7 @@ struct Core(*mut ApassyMac);
 // SAFETY: the core handle takes calls from any thread (the app calls it from several
 // queues); the test frees it once, after every call returned.
 unsafe impl Send for Core {}
+// SAFETY: as for Send: the core serializes calls on one handle, and the test frees it once.
 unsafe impl Sync for Core {}
 
 impl Core {

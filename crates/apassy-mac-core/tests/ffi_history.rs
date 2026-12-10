@@ -198,7 +198,7 @@ impl Fixture {
         }
         .save(&dir.path().join(SETTINGS_FILE))
         .unwrap();
-        let path = dir.path().join("test.apassy");
+        let path = dir.path().join("test.vault");
         let project = dir.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&project).unwrap();
         let mut vault = Vault::create(&path, PASS).unwrap();
