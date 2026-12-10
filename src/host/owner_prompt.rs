@@ -56,6 +56,7 @@ struct Pending {
     subject: &'static str,
     passphrase: bool,
     automatic: bool,
+    allow_passphrase: bool,
     reply: Option<mpsc::Sender<PromptOutcome>>,
 }
 
@@ -127,7 +128,9 @@ impl OwnerPrompt {
                 let matches_id = constant_time_eq(id.as_bytes(), pending.id.as_bytes());
                 let matches_method = match outcome {
                     PromptOutcome::Cancelled => true,
-                    PromptOutcome::Passphrase(_) => pending.passphrase,
+                    PromptOutcome::Passphrase(_) => pending.passphrase && pending.allow_passphrase,
+                    // A check without a passphrase field has no passphrase fallback.
+                    PromptOutcome::UsePassphrase => !pending.passphrase && pending.allow_passphrase,
                     _ => !pending.passphrase,
                 };
                 if matches_id && matches_method {
@@ -201,6 +204,7 @@ impl OwnerPrompt {
                     subject: context.subject,
                     passphrase: presentation.passphrase,
                     automatic: presentation.automatic,
+                    allow_passphrase: presentation.allow_passphrase,
                     reply: Some(reply),
                 });
                 emit
@@ -220,7 +224,7 @@ impl OwnerPrompt {
                 title: presentation.title,
                 reason: presentation.reason,
                 fresh: true,
-                allow_passphrase: true,
+                allow_passphrase: presentation.allow_passphrase,
                 error: presentation.error,
             });
         }
@@ -263,6 +267,7 @@ impl OwnerPrompt {
                 error,
                 passphrase: true,
                 automatic,
+                allow_passphrase: true,
             },
             cancel,
         )? {
@@ -310,6 +315,9 @@ struct Presentation<'a> {
     error: Option<&'static str>,
     passphrase: bool,
     automatic: bool,
+    /// False for a check that has no vault to check a passphrase against: the panel
+    /// shows no passphrase field, and Rust refuses Use Passphrase and a passphrase.
+    allow_passphrase: bool,
 }
 
 pub(crate) struct PromptContext {
@@ -386,11 +394,44 @@ pub(crate) fn authorize_prompted(
     }
 }
 
+/// Ask the owner gate for fresh proof by Touch ID or system authentication only. For
+/// the start-screen steps that run while no vault is unlocked
+/// ([`OwnerAction::allowed_without_vault`]): there is no vault to check a passphrase
+/// against. The panel shows no passphrase field, Use Passphrase ends the check as
+/// cancelled, and when Touch ID is unavailable the check ends with
+/// [`OwnerAuthError::TouchIdUnavailable`]. Nothing falls back to a passphrase.
+pub(crate) fn authorize_touch_id_prompted(
+    prompt: &Arc<OwnerPrompt>,
+    gate: &OwnerGate,
+    action: &OwnerAction,
+    context: Arc<PromptContext>,
+    cancel: &AuthCancel,
+) -> Result<OwnerProof, OwnerAuthError> {
+    let mut error = None;
+    let mut failures = 0;
+    loop {
+        let authenticator =
+            PromptAuthenticator::touch_id_only(Arc::clone(prompt), Arc::clone(&context), error);
+        let gate = gate
+            .clone()
+            .with_local_authenticator(Arc::new(authenticator));
+        match gate.authorize_deferred(action.clone(), OwnerCheck::TouchId, cancel) {
+            Err(OwnerAuthError::TouchIdFailed) if failures < 2 => {
+                failures += 1;
+                error = Some("touch_id_failed");
+            }
+            Err(OwnerAuthError::PassphraseRequested) => return Err(OwnerAuthError::Cancelled),
+            result => return result,
+        }
+    }
+}
+
 struct PromptAuthenticator {
     prompt: Arc<OwnerPrompt>,
     context: Arc<PromptContext>,
     error: Option<&'static str>,
     automatic: bool,
+    allow_passphrase: bool,
 }
 
 impl PromptAuthenticator {
@@ -405,6 +446,19 @@ impl PromptAuthenticator {
             context,
             error,
             automatic,
+            allow_passphrase: true,
+        }
+    }
+
+    /// The check of [`authorize_touch_id_prompted`]: no passphrase field, no fallback.
+    fn touch_id_only(
+        prompt: Arc<OwnerPrompt>,
+        context: Arc<PromptContext>,
+        error: Option<&'static str>,
+    ) -> Self {
+        Self {
+            allow_passphrase: false,
+            ..Self::for_attempt(prompt, context, error, false)
         }
     }
 }
@@ -424,6 +478,7 @@ impl LocalAuthenticator for PromptAuthenticator {
                 error: self.error,
                 passphrase: false,
                 automatic: self.automatic,
+                allow_passphrase: self.allow_passphrase,
             },
             cancel,
         )?;
@@ -431,7 +486,8 @@ impl LocalAuthenticator for PromptAuthenticator {
             PromptOutcome::Passed => return Ok(()),
             PromptOutcome::Cancelled => HelperErrorCode::Cancelled,
             PromptOutcome::Failed => HelperErrorCode::Failed,
-            PromptOutcome::UsePassphrase => HelperErrorCode::Fallback,
+            PromptOutcome::UsePassphrase if self.allow_passphrase => HelperErrorCode::Fallback,
+            PromptOutcome::UsePassphrase => HelperErrorCode::Cancelled,
             PromptOutcome::Unavailable => HelperErrorCode::NotAvailable,
             PromptOutcome::NotEnrolled => HelperErrorCode::NotEnrolled,
             PromptOutcome::LockedOut => HelperErrorCode::LockedOut,
@@ -479,6 +535,7 @@ mod tests {
         assert_eq!(check["subject"], "history");
         assert_eq!(check.get("question"), Some(&serde_json::Value::Null));
         assert_eq!(check["item"], 42);
+        assert_eq!(check["allow_passphrase"], true);
         assert!(prompt.finish(check["check_id"].as_str().unwrap(), PromptOutcome::Passed));
         assert_eq!(worker.join().unwrap(), Ok(()));
     }
@@ -531,6 +588,84 @@ mod tests {
             );
             assert!(!prompt.busy());
             assert!(!prompt.finish(id, PromptOutcome::Passed));
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn start_check() -> (
+        Arc<OwnerPrompt>,
+        mpsc::Receiver<serde_json::Value>,
+        thread::JoinHandle<Result<OwnerProof, OwnerAuthError>>,
+        OwnerAction,
+    ) {
+        let (send, events) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: OwnerPromptEvent<'_>| {
+                send.send(serde_json::to_value(event).unwrap()).unwrap();
+            },
+        )));
+        let context = Arc::new(PromptContext {
+            attempt: 7,
+            subject: "open",
+            question: None,
+            item: None,
+            deadline: prompt.deadline(),
+            still_shown: Box::new(|| true),
+        });
+        // No vault: only the start session can confirm this action.
+        let gate = OwnerGate::new(Arc::new(Mutex::new(None)), None)
+            .with_start_session(Arc::new(|| Some([7; 32])));
+        let action = OwnerAction::TakeCopyWithoutHistory {
+            team_id: "synthetic-team".to_owned(),
+            version: 3,
+            head: "synthetic-head".to_owned(),
+        };
+        let worker_prompt = Arc::clone(&prompt);
+        let worker_action = action.clone();
+        let worker = thread::spawn(move || {
+            authorize_touch_id_prompted(
+                &worker_prompt,
+                &gate,
+                &worker_action,
+                context,
+                &AuthCancel::new(),
+            )
+        });
+        (prompt, events, worker, action)
+    }
+
+    #[test]
+    fn a_check_without_a_vault_hides_and_refuses_the_passphrase() {
+        let (prompt, events, worker, action) = start_check();
+        let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(check["subject"], "open");
+        assert_eq!(check["method"], "touch_id");
+        assert_eq!(check["allow_passphrase"], false);
+        let id = check["check_id"].as_str().unwrap();
+        assert!(!prompt.finish(id, PromptOutcome::UsePassphrase));
+        assert!(!prompt.finish(
+            id,
+            PromptOutcome::Passphrase(Zeroizing::new("Synthetic passphrase".to_owned())),
+        ));
+        assert!(prompt.finish(id, PromptOutcome::Passed));
+        let proof = worker.join().unwrap().unwrap();
+        assert!(proof.check(&action, &[7; 32]).is_ok());
+        assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_check_without_a_vault_ends_without_a_fallback() {
+        for outcome in [PromptOutcome::Unavailable, PromptOutcome::NotEnrolled] {
+            let (prompt, events, worker, _) = start_check();
+            let check = events.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(prompt.finish(check["check_id"].as_str().unwrap(), outcome));
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(OwnerAuthError::TouchIdUnavailable { .. })
+            ));
+            // No passphrase panel follows.
+            assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
+            assert!(!prompt.busy());
         }
     }
 }
