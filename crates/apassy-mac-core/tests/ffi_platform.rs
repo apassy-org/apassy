@@ -360,7 +360,7 @@ fn run_platform(dir: &Path) {
     let socket = dir.join("test.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let path = dir.join("autofill.apassy");
+    let path = dir.join("autofill.vault");
     let (coded, other, existing, public_key) = {
         let mut vault = Vault::create(&path, PASS).unwrap();
         vault.unlock(PASS).unwrap();
@@ -578,7 +578,7 @@ fn run_platform(dir: &Path) {
     );
     assert_eq!(bridge.reply(15)["error"]["code"], "not_found");
     assert!(cards.pending().is_none());
-    let other_path = dir.join("other.apassy");
+    let other_path = dir.join("other.vault");
     const OTHER_RP: &str = "other.example.test";
     let reused_id = {
         let mut vault = Vault::create(&other_path, PASS).unwrap();
