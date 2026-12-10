@@ -1089,8 +1089,46 @@ pub fn sync_now(host: &Mutex<Host>, id: &str) -> Result<()> {
         return devices::sync_now(|| lock_host(host), id);
     }
     let relay = sync.as_relay().ok_or_else(changed)?;
-    let result = relay.sync_shared(&target.slot, |vault| target.accept(vault));
-    target.sync_result(host, result)
+    if relay.store_deleted().is_some() {
+        return Err(Error::new(
+            "unavailable",
+            "The copy was deleted when the account was recovered.",
+        ));
+    }
+    // The sync worker runs the relay round: it holds the vault only for its local steps,
+    // and it applies a result only to the vault session that it started with. This call
+    // only starts the schedule again, so it never waits for the network.
+    let host = lock_host(host)?;
+    if !target.matches(&host) {
+        return Err(changed());
+    }
+    host.sync.worker.reset();
+    Ok(())
+}
+
+/// The state of a relay or Connect row that the engine tells only through its error.
+pub(crate) fn relay_state(status: &UiStatus) -> Option<&'static str> {
+    let UiStatus::Problem(text) = status else {
+        return None;
+    };
+    Some(match devices::sync_words::problem(text)? {
+        SyncError::RelayUnreachable => "offline",
+        SyncError::RemovedFromRelay => "removed",
+        SyncError::ChecksDeviceList => "checking_devices",
+        SyncError::WaitsForAccountDevice => "waiting_for_device",
+        SyncError::StaleCopy | SyncError::ForkedCopy | SyncError::UnknownSigner => "refused",
+        _ => return None,
+    })
+}
+
+/// The states of [`relay_state`] by vault ID, from the statuses of the sync worker.
+pub fn relay_states(host: &Host) -> std::collections::BTreeMap<String, &'static str> {
+    host.sync
+        .worker
+        .statuses()
+        .into_iter()
+        .filter_map(|(id, status)| Some((id, relay_state(&status)?)))
+        .collect()
 }
 
 pub fn sync_passphrase(host: &Mutex<Host>, id: &str, passphrase: &str) -> Result<()> {
@@ -1209,6 +1247,28 @@ pub fn sync_before_sign_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_relay_error_with_a_state_of_its_own_has_that_state() {
+        let state = |error: SyncError| relay_state(&UiStatus::Problem(error.to_string()));
+        assert_eq!(state(SyncError::RelayUnreachable), Some("offline"));
+        assert_eq!(state(SyncError::RemovedFromRelay), Some("removed"));
+        assert_eq!(state(SyncError::ChecksDeviceList), Some("checking_devices"));
+        assert_eq!(
+            state(SyncError::WaitsForAccountDevice),
+            Some("waiting_for_device")
+        );
+        for refused in [
+            SyncError::StaleCopy,
+            SyncError::ForkedCopy,
+            SyncError::UnknownSigner,
+        ] {
+            assert_eq!(state(refused), Some("refused"));
+        }
+        assert_eq!(state(SyncError::RelayBusy), None);
+        assert_eq!(relay_state(&UiStatus::Damaged), None);
+        assert_eq!(relay_state(&UiStatus::Problem("other".to_owned())), None);
+    }
 
     #[test]
     fn sign_out_sync_is_an_error_without_the_same_account_or_after_a_cancel() {
