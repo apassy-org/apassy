@@ -242,6 +242,22 @@ fn status_locked_and_logins() {
 }
 
 #[test]
+fn browser_requests_update_the_last_request_time() {
+    let client = Client::new();
+    let last = || client.call(json!({"op":"tools_activity"}))["last_request_seconds"].clone();
+    assert_eq!(last(), Value::Null);
+
+    // As in egui, a request refused by the peer check is not a browser request.
+    let logins = json!({"v":1,"cmd":"logins","url":ORIGIN});
+    assert_eq!(client.raw_socket(logins.clone())["code"], "unsupported");
+    assert_eq!(last(), Value::Null);
+
+    let (_, reply) = client.ask(logins);
+    answer(&reply);
+    assert_eq!(last(), json!(0));
+}
+
+#[test]
 fn fill_approval_and_cancel() {
     let client = Client::new();
     let item = client.open_vault();

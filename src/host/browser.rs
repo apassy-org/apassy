@@ -2341,6 +2341,28 @@ mod service_tests {
         );
         assert!(host.browser.check.is_none());
         assert!(host.browser.intake.is_empty());
+        // As in egui, a request refused before it is handled does not count as seen.
+        assert!(host.browser.last_seen.is_none());
+    }
+
+    #[test]
+    fn native_browser_request_marks_the_browser_seen() {
+        let (send, receive) = mpsc::channel();
+        let (reply, result) = mpsc::channel();
+        let mut host = Host::idle();
+        host.browser.inbox = Some(ServiceInbox::new(receive, true));
+        assert!(host.browser.last_seen.is_none());
+        let request = BrowserWire::parse(br#"{"v":1,"cmd":"status"}"#).unwrap();
+        request
+            .peer_checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = Instant::now();
+        send.send(Envelope { request, reply }).unwrap();
+
+        service_tick(&mut host);
+        result.recv_timeout(WAIT).unwrap();
+        let seen = host.browser.last_seen.expect("browser request recorded");
+        assert!(seen >= before);
     }
 
     fn registration(host: &mut Host) -> mpsc::Receiver<Response> {
