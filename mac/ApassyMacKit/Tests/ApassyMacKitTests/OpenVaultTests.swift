@@ -45,6 +45,43 @@ struct OpenVaultTests {
         #expect(model.presentation == nil)
     }
 
+    @Test func anotherErrorAsksTheCoreOnlyWhenItCanBeASyncedCopy() async throws {
+        let fake = FakeTransport(state: .locked)
+        let count = OpenCount()
+        try await registerFixture(fake, op: "open_status", key: "open_status_idle")
+        await fake.register(op: "vault_open") { fake, _ in
+            count.value += 1
+            return try fake.failure("not_found", "Vault not found.")
+        }
+        let core = MacCore(transport: fake)
+        let session = SessionModel(core: core)
+        let model = OpenVaultModel(core: core)
+        await model.probe()
+        #expect(await !model.openFile(URL(fileURLWithPath: "/private/tmp/missing.db"), session: session))
+        #expect(count.value == 1)
+        #expect(session.error == .notFound)
+        #expect(model.presentation == nil)
+    }
+
+    @Test func aSecondOpenThatSucceedsLeavesNoOldError() async throws {
+        let fake = FakeTransport(state: .locked)
+        let count = OpenCount()
+        try await registerFixture(fake, op: "open_status", key: "open_status_idle")
+        await fake.register(op: "vault_open") { fake, _ in
+            count.value += 1
+            if count.value == 1 { return try fake.failure("io_error", "The disk was busy.") }
+            return #"{"ok":true,"result":{"state":"locked","vault":{"name":"Personal","path":"/private/tmp/fake.db"},"touch_id_unlock":false}}"#
+        }
+        let core = MacCore(transport: fake)
+        let session = SessionModel(core: core)
+        let model = OpenVaultModel(core: core)
+        await model.probe()
+        #expect(await model.openFile(URL(fileURLWithPath: "/private/tmp/fake.db"), session: session))
+        #expect(count.value == 2)
+        #expect(session.error == nil)
+        #expect(model.presentation == nil)
+    }
+
     @Test func aRequestShowsTheMainWindowAndReplacesOneThatNoWindowShows() async throws {
         let fake = FakeTransport(state: .unlocked)
         try await registerFixture(fake, op: "open_status", key: "open_status_idle")
@@ -140,4 +177,9 @@ struct OpenVaultTests {
         #expect(model.status?.step == "passphrase")
         return model
     }
+}
+
+/// Read and written only inside the fake core's isolation and after it returns.
+private final class OpenCount: @unchecked Sendable {
+    var value = 0
 }

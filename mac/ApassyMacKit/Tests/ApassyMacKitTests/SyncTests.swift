@@ -250,7 +250,7 @@ struct SyncTests {
         let calls = CallLog()
         await setupSyncFixture(fake)
         await fake.register(op: "sync_options") { _, _ in
-            #"{"ok":true,"result":{"places":[{"id":"connect","kind":"connect","name":"Apassy Connect","available":true},{"id":"icloud","kind":"icloud","name":"iCloud Drive","available":true}],"current":"connect","can_change":true,"shared":\#(shared)}}"#
+            #"{"ok":true,"result":{"places":[{"id":"connect","kind":"connect","name":"Apassy Connect","available":true},{"id":"icloud","kind":"icloud","name":"iCloud Drive","available":true}],"current":"connect","can_change":\#(!shared),"shared":\#(shared)}}"#
         }
         try await registerFixture(fake, op: "sync_off_check", key: "sync_off_check")
         try await registerFixture(fake, op: "sync_flow", key: "sync_flow_done")
@@ -265,6 +265,9 @@ struct SyncTests {
         }
         let model = SyncModel(core: MacCore(transport: fake))
         await model.showControls()
+        // Rust sends `can_change: false` for a shared vault; Off stays possible.
+        #expect(model.options?.canChange == !shared)
+        #expect(model.canTurnOff)
         await model.turnOn(.known("icloud"))
         #expect(calls.entries.map(\.op) == (shared ? [] : ["sync_on"]))
         if !shared { return }
@@ -276,6 +279,24 @@ struct SyncTests {
         await model.turnOff(delete: false)
         #expect(calls.entries.map(\.op) == ["sync_off"])
         #expect(calls.entries.first?.attempt == 1)
+    }
+
+    @Test func offAfterAFailedTurnOnStartsTheCheck() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        await fake.register(op: "sync_on") { _, _ in #"{"ok":true,"result":{"attempt":1}}"# }
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_failed")
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        await model.turnOn(.known("connect"))
+        #expect(model.failure?.code == "unavailable")
+        model.prepareTurnOff()
+        #expect(model.failure == nil && model.offCheck == nil)
+        try await registerFixture(fake, op: "sync_off_check", key: "sync_off_check")
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_done")
+        await model.checkTurnOff()
+        #expect(model.offCheck?.vault == "work")
+        #expect(model.failure == nil)
     }
 
     @Test func aRemovedMacCanTurnOffSync() async throws {
@@ -400,6 +421,27 @@ struct SyncTests {
         #expect(!model.busy)
     }
 
+    @Test func theSheetShowsOnlyTheCheckOfItsOwnLink() async throws {
+        let account = FakeDevicesAccount(devices: [])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.linkDelay = .milliseconds(300)
+        let model = AccountDeviceModel()
+        model.startLink(using: account)
+        try await eventually { account.calls == ["link"] }
+        #expect(model.busy && model.attempt == nil)
+        // No device flow yet: a check of another account action is not this sheet's.
+        #expect(!model.owns(deviceCheck(attempt: 9), account: account))
+        account.deviceFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(#"{"attempt":9,"kind":"remove","step":"owner_check"}"#.utf8))
+        #expect(!model.owns(deviceCheck(attempt: 9), account: account))
+        account.deviceFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(#"{"attempt":9,"kind":"link","step":"owner_check"}"#.utf8))
+        #expect(model.owns(deviceCheck(attempt: 9), account: account))
+        #expect(!model.owns(deviceCheck(attempt: 8), account: account))
+        try await eventually { model.attempt == 9 }
+        #expect(model.owns(deviceCheck(attempt: 9), account: account))
+        #expect(!model.owns(deviceCheck(attempt: 8), account: account))
+        model.close()
+    }
+
     @Test func aPaymentOpenErrorHasItsOwnText() {
         let failure = DevicesFailure.from(AccountSyncError(code: "payment_open", text: ""))
         #expect(failure.code == "payment_open")
@@ -417,6 +459,7 @@ struct SyncTests {
         clipboard.copy("SYNTHETIC-CODE")
         #expect(clipboard.holdsCopy)
         #expect(board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")) == true)
+        #expect(board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) == true)
         clipboard.clear()
         #expect(board.string(forType: .string) == nil)
 
@@ -439,6 +482,14 @@ struct SyncTests {
 
 private func syncFlow(_ attempt: UInt64, step: String) -> String {
     #"{"ok":true,"result":{"attempt":\#(attempt),"vault":"work","kind":"resolve","step":"\#(step)","text":null,"error":null}}"#
+}
+
+private func deviceCheck(attempt: UInt64) -> OwnerCheck {
+    OwnerCheck(
+        checkID: "device-check-\(attempt)", attempt: attempt, question: nil, method: .touchID,
+        title: "Add “Mac mini” to the account", reason: "Add a device.",
+        fresh: true, allowPassphrase: true, error: nil, subject: "account"
+    )
 }
 
 private func syncCheck(attempt: UInt64) -> OwnerCheck {
@@ -475,7 +526,7 @@ func registerFixture(_ fake: FakeTransport, op: String, key: String) async throw
 private final class FakeDevicesAccount: AccountDevices {
     let devices: [AccountDevice]
     var snapshot: AccountSnapshot?
-    var deviceFlow: AccountFlow? { nil }
+    var deviceFlow: AccountFlow?
     var deviceErrorCode: String? { nil }
     var ownerCheck: OwnerCheck? { nil }
     var message: String? { nil }
@@ -489,9 +540,15 @@ private final class FakeDevicesAccount: AccountDevices {
     /// The core opened a payment page after the model looked: the next call refuses.
     var paymentOpensBeforeNextCall = false
 
+    var linkDelay: Duration?
+
     func link() async throws -> UInt64 {
         calls.append("link")
         try refuseWhilePaying()
+        if let linkDelay {
+            try await Task.sleep(for: linkDelay)
+            return 9
+        }
         throw CoreError.unavailable
     }
     func remove(device: String) async throws -> UInt64 {
