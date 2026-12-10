@@ -7,7 +7,7 @@ use super::decide::BrokerContext;
 use crate::agent::wire::WireResponse;
 use crate::browser::site::{Page, Website, is_website_field};
 use crate::browser::trust::InstanceIdentity;
-#[cfg(any(feature = "desktop", test))]
+#[cfg(any(feature = "host", test))]
 use crate::browser::wire::Response;
 use crate::browser::wire::{BrowserDocument, Data};
 use crate::contracts::CredentialKind;
@@ -47,7 +47,7 @@ impl Drop for Demand {
 pub(crate) fn set_demand_wake(wake: Option<DemandWake>) {
     *lock(&DEMAND_WAKE) = wake;
 }
-#[cfg(any(feature = "desktop", test))]
+#[cfg(any(feature = "host", test))]
 pub(crate) fn pending() -> bool {
     DEMAND.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
@@ -73,7 +73,7 @@ struct Target {
     identity: Option<InstanceIdentity>,
     history: Vec<Job>,
 }
-#[cfg_attr(not(all(feature = "desktop", feature = "vault")), allow(dead_code))]
+#[cfg_attr(not(all(feature = "host", feature = "vault")), allow(dead_code))]
 struct Job {
     document: BrowserDocument,
     completed: bool,
@@ -99,7 +99,7 @@ pub(super) struct Fill {
     pub agent_can_read_page: bool,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) fn pending_epoch() -> Option<u64> {
     pending().then(|| DEMAND_EPOCH.load(std::sync::atomic::Ordering::SeqCst))
 }
@@ -117,7 +117,7 @@ pub fn agent_fill_allowed_in(
 }
 
 /// Untrusted metadata can only veto a fill, never authorize delivery.
-#[cfg(feature = "desktop")]
+#[cfg(feature = "host")]
 pub(crate) fn blocked(instance: &str, url: &str) {
     let mut targets = lock(&TARGETS);
     if targets.len() < 16 || targets.contains_key(instance) {
@@ -508,7 +508,7 @@ fn run_inner(
 }
 
 /// Called only after the native host and socket peer caller guards pass.
-#[cfg(any(feature = "desktop", test))]
+#[cfg(any(feature = "host", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn poll(
     instance: &str,
