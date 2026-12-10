@@ -97,20 +97,11 @@ public final class OpenVaultModel: OpenVaultPresenting {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await session.open(path: url.path)
-        // Today `synced_copy` arrives as an `internal` error (no own kind until the integration PR).
-        // Only that case asks the core for the code; every other error stays as it is.
         guard let error = session.error else { return true }
-        guard case .internal = error.kind, isAvailable else { return false }
-        do {
-            let _: Session = try await core.devicesReply(.init(op: "vault_open", path: url.path))
-            // The core opened it this time: the session reads the new state, and the old error goes.
-            session.clearError()
-            await session.load()
-            return session.error == nil
-        } catch let error as DevicesFailure where error.code == "synced_copy" {
-            session.clearError()
-            presentOpenVault(file: url)
-        } catch {}
+        // Only a synced copy goes to the sheet; every other error stays as it is.
+        guard error == .syncedCopy, isAvailable else { return false }
+        session.clearError()
+        presentOpenVault(file: url)
         return false
     }
 
