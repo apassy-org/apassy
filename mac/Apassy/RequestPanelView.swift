@@ -442,8 +442,10 @@ private struct RequestCard: View {
             submit: { passphrase in
                 Task { await model.submit(passphrase: passphrase, questionID: question.id, checkID: checkID) }
             },
-            cancel: { Task { await model.cancel(checkID: checkID) } }
+            cancel: { Task { await model.cancel(checkID: checkID) } },
+            firstInput: { if let checkID { model.engagePassphrase(checkID: checkID) } }
         )
+        .id(checkID)
     }
 
     private func result(icon: String, title: String, subtitle: String?, tint: Color? = nil) -> some View {

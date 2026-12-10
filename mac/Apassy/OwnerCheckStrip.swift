@@ -138,6 +138,8 @@ struct PassphraseRow: View {
     let isWorking: Bool
     let submit: (VaultPassphrase) -> Void
     let cancel: () -> Void
+    var firstInput: (() -> Void)? = nil
+    @State private var enteredText = false
     // As in the unlock view, SwiftUI binds the field to a @State String.
     // Clear it on send and on disappear. VaultPassphrase converts it to UTF-8 bytes before the core call.
     @State private var passphrase = ""
@@ -154,6 +156,11 @@ struct PassphraseRow: View {
                         .labelsHidden()
                         .focused($focused)
                         .onSubmit(send)
+                        .onChange(of: passphrase.isEmpty) { _, isEmpty in
+                            guard !isEmpty, !enteredText else { return }
+                            enteredText = true
+                            firstInput?()
+                        }
                         .disabled(isWorking)
                     if let error {
                         Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(2)
@@ -180,13 +187,14 @@ struct PassphraseRow: View {
 }
 
 extension PassphraseRow {
-    init(action: String, check: OwnerCheck, model: any OwnerCheckHandling) {
+    init(action: String, check: OwnerCheck, model: any OwnerCheckHandling, firstInput: (() -> Void)? = nil) {
         self.init(
             action: action, error: check.error?.message ?? model.message, isWorking: model.isSending,
             submit: { passphrase in
                 Task { await model.submitOwnerCheck(passphrase: passphrase, checkID: check.checkID) }
             },
-            cancel: { Task { await model.cancel(checkID: check.checkID) } }
+            cancel: { Task { await model.cancel(checkID: check.checkID) } },
+            firstInput: firstInput
         )
     }
 }

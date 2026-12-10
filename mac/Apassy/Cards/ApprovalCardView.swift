@@ -61,12 +61,14 @@ struct ApprovalCardView: View {
             VStack(alignment: .leading, spacing: DS.s2) {
                 rows(card.rows.filter { $0.kind != .detail })
                 if card.choices.count == 1, let choice = card.choices.first {
-                    accountText(choice)
+                    HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
+                        rowLabel("Account")
+                        accountText(choice)
+                    }
                 }
                 ForEach(Array(card.facts.enumerated()), id: \.offset) { _, fact in
                     Text(verbatim: fact)
                         .font(.callout)
-                        .lineLimit(8)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -115,8 +117,7 @@ struct ApprovalCardView: View {
         VStack(alignment: .leading, spacing: DS.s1) {
             ForEach(Array(values.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-                    Text(verbatim: row.label).font(.callout).foregroundStyle(.secondary)
-                        .frame(width: 105, alignment: .leading)
+                    rowLabel(row.label)
                     switch row.kind {
                     case .production:
                         Tag(text: row.value, tone: .production)
@@ -125,10 +126,7 @@ struct ApprovalCardView: View {
                             Icon(name: "circle-alert").foregroundStyle(Color.productionText)
                         }
                     default:
-                        Text(verbatim: row.value)
-                            .lineLimit(lineLimit(for: row))
-                            .truncationMode(row.kind == .origin ? .head : .tail)
-                            .textSelection(.enabled)
+                        CardRowValue(row: row, showFullValue: card.source == .mail)
                     }
                 }
                 .font(.callout)
@@ -138,12 +136,9 @@ struct ApprovalCardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func lineLimit(for row: CardRow) -> Int? {
-        switch row.kind {
-        case .origin: 1
-        case .recipient, .destinations: nil
-        default: card.source == .mail ? nil : 2
-        }
+    private func rowLabel(_ label: String) -> some View {
+        Text(verbatim: label).font(.callout).foregroundStyle(.secondary)
+            .frame(width: 105, alignment: .leading)
     }
 
     private var warnings: some View {
@@ -186,9 +181,9 @@ struct ApprovalCardView: View {
 
     private func accountText(_ choice: CardChoice) -> some View {
         VStack(alignment: .leading, spacing: DS.s0_5) {
-            Text(verbatim: choice.label).font(.callout.weight(.medium)).lineLimit(1)
+            Text(verbatim: choice.label).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             if !choice.detail.isEmpty {
-                Text(verbatim: choice.detail).font(.caption).lineLimit(1).truncationMode(.head)
+                Text(verbatim: choice.detail).font(.caption).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -239,7 +234,10 @@ struct ApprovalCardView: View {
                 OwnerCheckStrip(check: check, model: model, title: check.title)
             }
         case .passphrase(let check):
-            PassphraseRow(action: "Allow", check: check, model: model).id(check.checkID)
+            PassphraseRow(action: "Allow", check: check, model: model) {
+                model.engagePassphrase(checkID: check.checkID)
+            }
+            .id(check.checkID)
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small)
@@ -266,5 +264,50 @@ struct ApprovalCardView: View {
             Spacer()
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+
+private struct CardRowValue: View {
+    let row: CardRow
+    let showFullValue: Bool
+    @State private var expanded = false
+    @State private var fullHeight: CGFloat = 0
+    @State private var shownHeight: CGFloat = 0
+
+    private var lineLimit: Int? {
+        switch row.kind {
+        case .target, .recipient, .destinations: nil
+        case .origin: 1
+        default:
+            if row.label == "Project identity" { 2 } else { showFullValue ? nil : 2 }
+        }
+    }
+
+    private var text: some View {
+        Text(verbatim: row.value)
+            .truncationMode(row.kind == .origin ? .head : .tail)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.s0_5) {
+            text.lineLimit(expanded ? nil : lineLimit)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shownHeight = $0 }
+                .background(alignment: .topLeading) {
+                    if lineLimit != nil && !expanded {
+                        text.lineLimit(nil).hidden()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                            .accessibilityHidden(true)
+                    }
+                }
+            if expanded || fullHeight > shownHeight + 1 {
+                Button(expanded ? "Show less" : "Show more") { expanded.toggle() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+        }
     }
 }

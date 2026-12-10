@@ -1,7 +1,7 @@
 import Foundation
 
 public enum CardsDomain {
-    public static let readOperations: Set<String> = ["cards"]
+    public static let readOperations: Set<String> = ["cards", "owner_check_engaged"]
 }
 
 public enum CardSource: String, Codable, Equatable, Sendable {
@@ -29,7 +29,7 @@ public struct CardChoice: Codable, Equatable, Sendable {
 
 public struct CardRow: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Equatable, Sendable {
-        case value, delete, production, destinations, origin, recipient, detail
+        case value, delete, production, destinations, origin, recipient, target, detail
     }
 
     public let label: String
