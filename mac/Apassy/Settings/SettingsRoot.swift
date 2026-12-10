@@ -57,6 +57,9 @@ struct SettingsRoot: View, AppDomain {
                     }
                 }
                 .navigationSplitViewColumnWidth(190)
+                // A Settings window shows its toolbar in a separate row below the title.
+                // Without the sidebar button that row stays away.
+                .toolbar(removing: .sidebarToggle)
                 .disabled(settings.action != nil)
             } detail: {
                 VStack(spacing: 0) {
