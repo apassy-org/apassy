@@ -17,6 +17,7 @@ struct AccountFlowSheet: View {
     @State private var codeClipboard: Int?
     @State private var selectedInterval: String?
     @State private var savedCode = false
+    @State private var saveFailed = false
     @FocusState private var focus: Field?
 
     init(
@@ -122,14 +123,18 @@ struct AccountFlowSheet: View {
     private var content: some View {
         if showCode {
             recoveryCodeContent
+        } else if model.paymentBlocksSheet {
+            Text("A payment page is open. Close it first?")
+            Text("If you still pay on that page, your plan appears later.")
+                .font(.callout).foregroundStyle(.secondary)
         } else if let code = model.errorCode {
             failure(code)
         } else if let check = model.ownerCheck {
             Text(AccountText.plain(check.title))
         } else if pending {
-            ProgressView(progressText).controlSize(.small)
+            progress(progressText)
         } else if paymentPage {
-            ProgressView("Waiting for the payment in your browser…").controlSize(.small)
+            progress("Waiting for the payment in your browser…")
         } else {
             switch sheet {
             case .create:
@@ -162,7 +167,7 @@ struct AccountFlowSheet: View {
                 if flow?.step == "open_url" {
                     Text("Manage your payment method in your browser.")
                 } else {
-                    ProgressView("Opening billing…").controlSize(.small)
+                    progress("Opening billing…")
                 }
             case .signOut:
                 let count = model.snapshot?.syncedVaults ?? 0
@@ -195,7 +200,7 @@ struct AccountFlowSheet: View {
                 Text("Compare these words with your other device.")
                 wordGrid(model.joinWords, numbered: false)
             }
-            ProgressView("Waiting for your other device…").controlSize(.small)
+            progress("Waiting for your other device…")
         case "done":
             Label {
                 Text("This Mac was added.").fontWeight(.semibold)
@@ -211,10 +216,12 @@ struct AccountFlowSheet: View {
 
     @ViewBuilder
     private var recoveryCodeContent: some View {
-        if codeUnavailable {
+        if saveFailed {
+            DeviceFeedback(text: "Apassy could not save this. Try again.")
+        } else if codeUnavailable {
             DeviceFeedback(text: "Apassy could not show the recovery code. Make a new code in Account.")
         } else if recoveryCode.isEmpty {
-            ProgressView(savedCode ? "Saving…" : "Opening the recovery code…").controlSize(.small)
+            progress(savedCode ? "Saving…" : "Opening the recovery code…")
         } else {
             Text("It recovers the account if every device is lost. It is shown once. Save it and the account ID in another password manager.")
             if let id = model.snapshot?.accountId {
@@ -328,6 +335,12 @@ struct AccountFlowSheet: View {
             text = "Other people use this account. Remove the other people first."
         case (_, "cancelled"):
             text = "The action stopped. Try again."
+        case (_, "busy"):
+            text = "Another account action is running. Wait until it ends, then try again."
+        case (_, "payment_open"):
+            text = "A payment page is open. Close it first, then try again."
+        case (_, "locked"):
+            text = "The vault is locked. Unlock it, then try again."
         case (_, "changed"):
             text = "The account changed during the check. Try again."
         case (_, "invalid_input"):
@@ -369,12 +382,18 @@ struct AccountFlowSheet: View {
     @ViewBuilder
     private var actions: some View {
         if showCode {
-            if codeUnavailable {
+            if saveFailed {
+                closeButton("Close")
+                PrimaryButton(title: "Try Again") { retrySave() }
+            } else if codeUnavailable {
                 closeButton("Close")
             } else {
                 closeButton("Close")
                 PrimaryButton(title: "I Saved It", enabled: !recoveryCode.isEmpty) { saveCode() }
             }
+        } else if model.paymentBlocksSheet {
+            closeButton("Cancel")
+            PrimaryButton(title: "Close the Payment Page") { Task { await model.endPayment() } }
         } else if model.errorCode != nil {
             if model.errorCode == "invalid_url", checkout {
                 closeButton("Close")
@@ -512,8 +531,32 @@ struct AccountFlowSheet: View {
         savedCode = true
         Task {
             await model.acknowledgeCode(attempt: attempt)
-            if model.errorCode != nil { codeUnavailable = true }
+            if model.errorCode != nil {
+                savedCode = false
+                saveFailed = true
+            }
         }
+    }
+
+    private func retrySave() {
+        guard let attempt = flow?.attempt else { return }
+        saveFailed = false
+        savedCode = true
+        Task {
+            await model.acknowledgeCode(attempt: attempt)
+            if model.errorCode != nil {
+                savedCode = false
+                saveFailed = true
+            }
+        }
+    }
+
+    private func progress(_ text: String) -> some View {
+        HStack(spacing: DS.s2) {
+            ProgressView().controlSize(.small)
+            Text(text).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func eraseSecrets() {

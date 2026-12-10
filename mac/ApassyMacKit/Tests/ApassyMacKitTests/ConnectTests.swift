@@ -39,7 +39,7 @@ import Testing
         ("account_none", nil), ("account_loading", nil), ("account_locked", AccountAction.unlock),
         ("account_signed_out", .signIn), ("account_unreachable", .refresh), ("account_removed", .forget),
         ("account_old", .forgetOld), ("account_open", nil), ("account_unsupported", nil),
-        ("account_future_state", nil), ("plan_none", .choosePlan), ("plan_pending", .reopenPayment),
+        ("account_future_state", nil), ("plan_none", .choosePlan), ("plan_pending", .checkAgain),
         ("plan_active", .manageBilling), ("plan_trialing", .manageBilling), ("plan_past_due", .manageBilling),
         ("plan_read_only", .choosePlan), ("plan_suspended", .manageBilling),
         ("recovery_unseen", .newCode), ("recovery_changed", .acknowledgeCode)
@@ -166,16 +166,132 @@ import Testing
         #expect(fake.calls.filter { $0 == "account_checkout" }.count == 1)
     }
 
-    @Test func paymentRowWithoutAWaitingPageOnlyOffersThePlans() async throws {
+    @Test func pendingPlanWithoutAKnownPageStartsNoCheckout() async throws {
         let fake = try await testCore("plan_pending")
         var urls: [URL] = []
         let model = ConnectModel(core: MacCore(transport: fake.transport), openURL: { urls.append($0) })
         await model.showPane()
+        let plan = try #require(model.snapshot?.plan)
+        #expect(model.notice(for: plan)?.action == .checkAgain)
         await model.reopenPayment()
-        #expect(model.sheet == .plans)
+        #expect(model.sheet == nil)
         #expect(urls.isEmpty)
-        #expect(fake.calls.contains("account_plans"))
+        #expect(!fake.calls.contains("account_plans"))
         #expect(!fake.calls.contains("account_checkout"))
+    }
+
+    @Test func closedPaymentPageDoesNotBlockOtherActions() async throws {
+        let fake = try await testCore("account_open")
+        var urls: [URL] = []
+        let model = ConnectModel(
+            core: MacCore(transport: fake.transport), openURL: { urls.append($0) },
+            now: { Date(timeIntervalSince1970: 1) }
+        )
+        await model.showPane()
+        model.show(.plans)
+        await fake.select("flow_checkout_open_url")
+        await model.checkout(.init(id: "personal", name: "Personal", interval: "month", price: "€3.00"))
+        #expect(urls.count == 1)
+        model.dismissSheet(cancel: false)
+        await model.reload()
+        #expect(model.sheet == nil)
+        #expect(model.paymentFlow?.kind == "checkout")
+        #expect(!fake.calls.contains("account_cancel"))
+        let plan = try JSONDecoder().decode(AccountPlan.self, from: Data(#"""
+            {"id":"personal","name":"Personal","status":"pending","can_buy":true,"can_manage":false}
+            """#.utf8))
+        #expect(model.notice(for: plan)?.action == .reopenPayment)
+        await model.reopenPayment()
+        #expect(urls.count == 2)
+
+        // Another action opens its sheet and asks to close the payment first.
+        model.show(.newCode)
+        #expect(model.sheet == .newCode)
+        #expect(model.paymentBlocksSheet)
+        await model.newCode()
+        #expect(!fake.calls.contains("account_new_code"))
+        model.dismissSheet()
+        await #expect(throws: AccountSyncError.self) { try await model.link() }
+        #expect(!fake.calls.contains("account_link"))
+
+        model.show(.newCode)
+        await model.endPayment()
+        #expect(fake.calls.contains("account_cancel"))
+        await fake.select("account_open")
+        #expect(model.paymentFlow == nil)
+        #expect(!model.paymentBlocksSheet)
+        await model.newCode()
+        #expect(fake.calls.contains("account_new_code"))
+        model.dismissSheet()
+        _ = try await model.link()
+        #expect(fake.calls.contains("account_link"))
+    }
+
+    @Test func paymentAfterRestartWaitsInThePlanRow() async throws {
+        let fake = try await testCore("flow_checkout_open_url")
+        var urls: [URL] = []
+        let model = ConnectModel(
+            core: MacCore(transport: fake.transport), openURL: { urls.append($0) },
+            now: { Date(timeIntervalSince1970: 1) }
+        )
+        await model.showPane()
+        #expect(model.sheet == nil)
+        #expect(model.paymentFlow?.attempt == 1)
+        #expect(urls.isEmpty)
+        model.show(.signOut)
+        #expect(model.sheet == .signOut)
+        #expect(model.paymentBlocksSheet)
+    }
+
+    @Test func sessionEventWithoutALockKeepsTheRecoveryCode() async throws {
+        let fake = try await testCore("flow_create_show_code")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await model.create(name: "Test Account", device: "Test Mac")
+        let attempt = try #require(model.flow?.attempt)
+        _ = try await model.secret(attempt, kind: .recoveryCode)
+        // A Touch ID or passphrase setting also sends `session`.
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        await model.receive(CoreEvent(topics: ["session", "connect"]))?.value
+        #expect(model.sheet == .create)
+        #expect(model.flow?.step == "show_code")
+        #expect(!fake.calls.contains("account_cancel"))
+        await fake.transport.simulateAutoLock()
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        #expect(model.sheet == nil)
+        #expect(model.flow == nil)
+    }
+
+    @Test func lockClickInTheSessionStopsAccountActionsAtOnce() async throws {
+        let fake = try await testCore("flow_link_compare")
+        let session = SessionModel(core: MacCore(transport: fake.transport))
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        model.follow(session)
+        let attempt = try await model.link()
+        #expect(model.deviceFlow?.step == "compare")
+        await fake.transport.register(op: "lock") { fake, _ in
+            try fake.success(Session(state: .locked, vault: nil, touchIDUnlock: false))
+        }
+        await fake.transport.registerCallGate(op: "lock") { _, _ in
+            try await Task.sleep(for: .milliseconds(150))
+            return nil
+        }
+        await session.load()
+        let lock = Task { await session.lock() }
+        try await eventually { session.isLocking }
+        // While the session locks, the model sends nothing and no secret leaves.
+        await #expect(throws: CoreError.self) { try await model.secret(attempt, kind: .linkCode) }
+        await model.confirmLink(attempt: attempt, join: "example-join")
+        await model.refresh()
+        await model.signIn()
+        await model.acknowledgeCode()
+        try await eventually { model.deviceFlow == nil }
+        await lock.value
+        for op in ["account_link_confirm", "account_refresh", "account_sign_in", "account_recovery_seen",
+                   "account_secret"] {
+            #expect(!fake.calls.contains(op))
+        }
     }
 
     @Test func lockClickBlocksNewAccountActionsUntilTheReply() async throws {
@@ -315,6 +431,7 @@ import Testing
         if lockClick {
             model.setLocking(true)
         } else {
+            await fake.transport.simulateAutoLock()
             await model.receive(CoreEvent(topics: ["session"]))?.value
         }
         #expect(model.deviceFlow == nil)
