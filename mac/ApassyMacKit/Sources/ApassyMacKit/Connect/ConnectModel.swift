@@ -17,7 +17,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
     public private(set) var message: String?
-    public private(set) var errorCode: String?
+    public private(set) var errorCode: String? { didSet { errorText = nil } }
+    /// The core's text for the error. The sheets show it only for a code they do not know.
+    public private(set) var errorText: String?
     public private(set) var recoveryCopies: UInt64 = 0
     public private(set) var joinWords: [String] = []
     /// A checkout that waits for the payment while no sheet shows it. It never holds the sheet's attempt,
@@ -424,7 +426,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         guard self.sheet == sheet, !isStarting, paymentFlow == nil else { return }
         do { _ = try await begin(request, expectedSheet: sheet, code: code) }
         catch CoreError.cancelled {}
-        catch { errorCode = Self.code(for: error) }
+        catch { fail(error) }
     }
 
     /// The wire code of the core, or a local code. A local failure never reads as "cannot be reached".
@@ -433,11 +435,26 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         switch error {
         case CoreError.busy: return "busy"
         case CoreError.changed: return "changed"
+        case CoreError.exists: return "exists"
         case CoreError.invalidInput: return "invalid_input"
         case CoreError.locked, CoreError.noVault: return "locked"
+        case CoreError.notFound: return "not_found"
         case CoreError.unavailable: return "unavailable"
+        case CoreError.wrongPassphrase: return "wrong_passphrase"
         default: return "internal"
         }
+    }
+
+    /// The text that goes with `code(for:)`: the core's own text for a code Swift does not know.
+    static func text(for error: any Error) -> String? {
+        if let error = error as? AccountSyncError { return error.text }
+        if let error = error as? CoreError, case .internal = error.kind { return error.message }
+        return nil
+    }
+
+    private func fail(_ error: any Error) {
+        errorCode = Self.code(for: error)
+        errorText = Self.text(for: error)
     }
 
     private func beginDevice(_ request: AccountRequest) async throws -> UInt64 {
@@ -521,7 +538,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         } catch CoreError.cancelled {
         } catch {
             guard generation == before else { return }
-            errorCode = Self.code(for: error)
+            fail(error)
         }
     }
 
@@ -557,7 +574,10 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         if next.kind == "join", let words = next.words { joinWords = words }
         if next.step != "owner_check" { setCheck(nil) }
         if next.kind == "recover", let count = next.deletedCopies { recoveryCopies = count }
-        if next.step == "failed" { errorCode = next.error?.code ?? "unavailable" }
+        if next.step == "failed" {
+            errorCode = next.error?.code ?? "unavailable"
+            errorText = next.error?.text
+        }
         presentResumableFlow()
         bindPendingCheck()
 

@@ -328,35 +328,9 @@ struct AccountFlowSheet: View {
     }
 
     private func failure(_ code: String) -> some View {
-        let text: String
-        switch (sheet, code) {
-        case (.signOut, "unavailable"), (.signOut, "network"), (.signOut, "offline"):
-            text = "Apassy Connect cannot be reached. This Mac is still signed in. Try again when you are online."
-        case (.delete, "conflict"), (.delete, "group_not_empty"):
-            text = "Other people use this account. Remove the other people first."
-        case (_, "cancelled"):
-            text = "The action stopped. Try again."
-        case (_, "busy"):
-            text = "Another account action is running. Wait until it ends, then try again."
-        case (_, "payment_open"):
-            text = "A payment page is open. Stop waiting for the payment, then try again."
-        case (_, "locked"):
-            text = "The vault is locked. Unlock it, then try again."
-        case (_, "changed"):
-            text = "The account changed during the check. Try again."
-        case (_, "invalid_input"):
-            text = "Apassy could not use the information you entered. Check it and try again."
-        case (.plans, "invalid_url"):
-            text = "Apassy could not open the payment page. Close this and choose the plan again."
-        case (_, "invalid_url"):
-            text = "Apassy could not open the page. Try again."
-        case (_, "expired"):
-            text = "The request expired. Try again."
-        default:
-            text = "Apassy could not finish this action. Try again."
-        }
-        return DeviceFeedback(text: text)
+        DeviceFeedback(text: AccountFailure.text(sheet: sheet, code: code, text: model.errorText))
     }
+
 
     @ViewBuilder
     private var tray: some View {
@@ -398,8 +372,8 @@ struct AccountFlowSheet: View {
         } else if model.errorCode != nil {
             if model.errorCode == "invalid_url", checkout {
                 closeButton("Close")
-            } else if sheet == .delete, ["conflict", "group_not_empty"].contains(model.errorCode ?? "") {
-                // Trying again cannot help while other people use the account.
+            } else if AccountFailure.isFinal(sheet: sheet, code: model.errorCode ?? "") {
+                // Trying again cannot help: the account or this Mac must change first.
                 closeButton("Close")
             } else {
                 PrimaryButton(title: "Try Again") {

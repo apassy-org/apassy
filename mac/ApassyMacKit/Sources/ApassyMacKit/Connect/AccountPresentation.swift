@@ -115,6 +115,84 @@ public extension AccountFlow {
     }
 }
 
+/// One sentence for each error code of the account contract (`connect.md`, Errors) in the account sheets.
+/// Only a code Apassy does not know shows the core's text.
+public enum AccountFailure {
+    public static func text(sheet: AccountSheet, code: String, text: String?) -> String {
+        switch (sheet, code) {
+        case (.signOut, "unavailable"), (.signOut, "network"):
+            return "Apassy Connect cannot be reached. This Mac is still signed in. Try again when you are online."
+        case (.delete, "conflict"), (.delete, "group_not_empty"):
+            return "Other people use this account. Remove the other people first."
+        case (.join, "cancelled"):
+            return "Your other device did not add this Mac. Try again."
+        case (_, "cancelled"):
+            return "The action stopped. Try again."
+        case (.join, "expired"):
+            return "The code from your other device expired. Make a new code there and try again."
+        case (.plans, "expired"):
+            return "The payment page expired. Try again."
+        case (_, "expired"):
+            return "The time to confirm ran out. Try again."
+        case (_, "wrong_passphrase"):
+            return "The passphrase was not correct. Try again."
+        case (_, "owner_check_failed"):
+            return "Apassy could not confirm that it is you. Try again."
+        case (_, "busy"):
+            return "Another account action is running. Wait until it ends, then try again."
+        case (_, "payment_open"):
+            return "A payment page is open. Stop waiting for the payment, then try again."
+        case (_, "locked"):
+            return "The vault is locked. Unlock it, then try again."
+        case (_, "changed"):
+            return "The account changed during the check. Nothing was sent. Try again."
+        case (_, "network"):
+            return "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."
+        case (_, "limit"):
+            return "The account reached a limit. Try again later."
+        case (_, "removed"):
+            return "This Mac was removed from the account."
+        case (_, "signed_out"):
+            return "macOS did not open your account. Close this and sign in again."
+        case (_, "plan_needed"):
+            return "This needs a plan. Close this and choose a plan first."
+        case (_, "not_ready"):
+            return "The list of devices is not ready yet. Try again in a moment."
+        case (.recover, "not_found"):
+            return "Apassy Connect does not know this account. Check the account ID and try again."
+        case (_, "not_found"):
+            return "This action is no longer available. Try again."
+        case (_, "exists"):
+            return "This Mac already has an account."
+        case (.recover, "invalid_input"), (.join, "invalid_input"):
+            return "The code or the account ID is not valid. Check it and try again."
+        case (_, "invalid_input"):
+            return "Apassy could not use the information you entered. Check it and try again."
+        case (_, "io"):
+            return "Apassy could not read or write the account file on this Mac. Try again."
+        case (_, "unavailable"):
+            return "Account actions are not available now. Try again later."
+        case (.plans, "invalid_url"):
+            return "Apassy could not open the payment page. Close this and choose the plan again."
+        case (_, "invalid_url"):
+            return "Apassy could not open the page. Try again."
+        default:
+            return unknownText(text) ?? "Apassy could not finish this action. Try again."
+        }
+    }
+
+    /// A code that Try Again cannot help.
+    public static func isFinal(sheet: AccountSheet, code: String) -> Bool {
+        if ["removed", "exists", "signed_out", "plan_needed"].contains(code) { return true }
+        return sheet == .delete && ["conflict", "group_not_empty"].contains(code)
+    }
+
+    private static func unknownText(_ text: String?) -> String? {
+        let plain = AccountText.plain(text ?? "")
+        return plain.isEmpty ? nil : plain
+    }
+}
+
 public enum AccountText {
     /// Treat account and device labels as one line of plain text.
     public static func plain(_ value: String) -> String {

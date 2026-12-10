@@ -56,6 +56,72 @@ import Testing
         }
     }
 
+    /// The codes of `connect.md`, Errors, that the account sheets can show.
+    static let contractCodes = [
+        "busy", "locked", "not_found", "changed", "invalid_input", "unavailable", "cancelled", "expired",
+        "wrong_passphrase", "owner_check_failed", "network", "limit", "removed", "signed_out", "plan_needed",
+        "not_ready", "exists", "io",
+    ]
+    static let sheets: [AccountSheet] = [.create, .join, .recover, .plans, .portal, .signOut, .newCode, .delete, .forget]
+
+    @Test func everyContractCodeHasItsOwnSentence() {
+        let generic = AccountFailure.text(sheet: .create, code: "internal", text: nil)
+        for sheet in Self.sheets {
+            for code in Self.contractCodes {
+                let text = AccountFailure.text(sheet: sheet, code: code, text: "Core text.")
+                #expect(text != generic, "\(sheet) \(code)")
+                #expect(text != "Core text.", "\(sheet) \(code)")
+            }
+        }
+    }
+
+    @Test(arguments: [AccountSheet.create, .recover, .signOut, .newCode, .delete, .forget])
+    func anExpiredOwnerCheckSaysTheTimeRanOut(_ sheet: AccountSheet) {
+        #expect(AccountFailure.text(sheet: sheet, code: "expired", text: nil) == "The time to confirm ran out. Try again.")
+        #expect(AccountFailure.text(sheet: sheet, code: "cancelled", text: nil) != "The time to confirm ran out. Try again.")
+    }
+
+    @Test func anUnknownCodeShowsItsTextAsOneLine() {
+        #expect(AccountFailure.text(sheet: .create, code: "future_code", text: "New\nreason.") == "New reason.")
+        #expect(AccountFailure.text(sheet: .create, code: "future_code", text: "  ")
+                == "Apassy could not finish this action. Try again.")
+        #expect(AccountFailure.isFinal(sheet: .forget, code: "removed"))
+        #expect(!AccountFailure.isFinal(sheet: .forget, code: "expired"))
+    }
+
+    @Test func aFailedFlowKeepsTheCoreTextForAnUnknownCode() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.newCode)
+        // The fixture's `account_new_code` returns attempt 1.
+        await fake.transport.register(op: "account") { _, _ in
+            """
+            {"ok":true,"result":{"state":"open","devices":[],"recovery":"ok","shared_vaults":0,"synced_vaults":0,
+            "only_device":false,"can_recover":false,"flow":{"attempt":1,"kind":"new_code","step":"failed",
+            "error":{"code":"expired","text":"Core text."}}}}
+            """
+        }
+        await model.newCode()
+        await model.reload()
+        #expect(model.errorCode == "expired")
+        #expect(model.errorText == "Core text.")
+        model.retrySheet()
+        #expect(model.errorText == nil)
+    }
+
+    @Test func theAccountContractShapeOfPR2Decodes() throws {
+        let json = """
+            {"attempt":1,"kind":"link","step":"compare","words":["one"],"join":{"id":"42","device":"Other Mac"},
+            "url":null,"expires_at":1764875000,"plans":null,"deleted_copies":null,"has_remote_vaults":null,
+            "waiting_change_vault":"Work","waiting_change_count":2,"error":null}
+            """
+        let flow = try JSONDecoder().decode(AccountFlow.self, from: Data(json.utf8))
+        #expect(flow.join?.id == "42")
+        #expect(flow.waitingChangeCount == 2)
+        #expect(flow.waitingChangeWarning == "The latest changes of “Work” and 1 other vault are only on this Mac.")
+    }
+
     @Test(arguments: [
         ("", "The latest changes of “Work” are only on this Mac."),
         (#","waiting_change_count":2"#, "The latest changes of “Work” and 1 other vault are only on this Mac."),
@@ -228,7 +294,7 @@ import Testing
     }
 
     private func session(unlockID: String?, path: String = "/tmp/apassy-test/Personal.apassy") -> String {
-        let unlock = unlockID.map { #","unlock_id":"\#($0)""# } ?? ""
+        let unlock = #","unlock_id":"# + (unlockID.map { "\"\($0)\"" } ?? "null")
         return """
             {"ok":true,"result":{"state":"unlocked","vault":{"name":"Personal","path":"\(path)"},\
             "touch_id_unlock":false\(unlock)}}
@@ -305,6 +371,25 @@ import Testing
         await useSession(fake, unlockID: "second")
         await model.receive(CoreEvent(topics: ["session"]))?.value
         #expect(model.sheet == nil)
+    }
+
+    @Test func theLockClickPushEndsTheSheetAndTheNextUnlockKeepsItClosed() async throws {
+        let fake = try await testCore("account_none")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await useSession(fake, unlockID: "first")
+        await model.showPane()
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        model.show(.join)
+        // While a lock click pushes its last change, the session is unlocked without an unlock ID.
+        await useSession(fake, unlockID: nil)
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        #expect(model.sheet == nil)
+        await useSession(fake, unlockID: "second")
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        model.show(.recover)
+        await useSession(fake, unlockID: "second")
+        await model.receive(CoreEvent(topics: ["session"]))?.value
+        #expect(model.sheet == .recover)
     }
 
     @Test func withoutAnUnlockIDTypedCodeFormsClose() async throws {
@@ -404,6 +489,7 @@ import Testing
         model.follow(session)
         let attempt = try await model.link()
         #expect(model.deviceFlow?.step == "compare")
+        let join = try #require(model.deviceFlow?.join?.id)
         await fake.transport.register(op: "lock") { fake, _ in
             try fake.success(Session(state: .locked, vault: nil, touchIDUnlock: false))
         }
@@ -416,7 +502,7 @@ import Testing
         try await eventually { session.isLocking }
         // While the session locks, the model sends nothing and no secret leaves.
         await #expect(throws: CoreError.self) { try await model.secret(attempt, kind: .linkCode) }
-        await model.confirmLink(attempt: attempt, join: "example-join")
+        await model.confirmLink(attempt: attempt, join: join)
         await model.refresh()
         await model.signIn()
         await model.acknowledgeCode()
