@@ -205,7 +205,7 @@ import Testing
         #expect(urls.map(\.absoluteString) == (allowed ? [url] : []))
     }
 
-    @Test func paymentRetryReusesTheWaitingPage() async throws {
+    @Test func theWaitingPaymentPageOpensOnlyOnce() async throws {
         let fake = try await testCore("account_open")
         var urls: [URL] = []
         let model = ConnectModel(
@@ -226,9 +226,11 @@ import Testing
         }
         await model.reload()
         #expect(urls.count == 1)
+        // Contract: a URL opens only at `open_url`, once for each attempt. No new checkout starts.
+        #expect(!model.canReopenPayment)
         await model.reopenPayment()
-        #expect(urls.count == 2)
-        #expect(urls.first == urls.last)
+        #expect(urls.count == 1)
+        #expect(model.errorCode == nil)
         #expect(fake.calls.filter { $0 == "account_checkout" }.count == 1)
     }
 
@@ -266,9 +268,10 @@ import Testing
         let plan = try JSONDecoder().decode(AccountPlan.self, from: Data(#"""
             {"id":"personal","name":"Personal","status":"pending","can_buy":true,"can_manage":false}
             """#.utf8))
-        #expect(model.notice(for: plan)?.action == .reopenPayment)
+        // The page was opened once for this attempt; the row checks again instead of opening it again.
+        #expect(model.notice(for: plan)?.action == .checkAgain)
         await model.reopenPayment()
-        #expect(urls.count == 2)
+        #expect(urls.count == 1)
 
         // Another action opens its sheet and asks to close the payment first.
         model.show(.newCode)
@@ -444,6 +447,27 @@ import Testing
         #expect(!fake.calls.contains("account_refresh"))
         #expect(!fake.calls.contains("account_sign_in"))
         #expect(!fake.calls.contains("account_secret"))
+    }
+
+    @Test func aPaymentPageThatNoSheetOpenedOpensOnceByHand() async throws {
+        let fake = try await testCore("flow_checkout_open_url")
+        var urls: [URL] = []
+        let model = ConnectModel(
+            core: MacCore(transport: fake.transport), openURL: { urls.append($0) },
+            now: { Date(timeIntervalSince1970: 1) }
+        )
+        await model.showPane()
+        #expect(urls.isEmpty)
+        let plan = try JSONDecoder().decode(AccountPlan.self, from: Data(#"""
+            {"id":"personal","name":"Personal","status":"pending","can_buy":true,"can_manage":false}
+            """#.utf8))
+        #expect(model.canReopenPayment)
+        #expect(model.notice(for: plan)?.action == .reopenPayment)
+        await model.reopenPayment()
+        await model.reopenPayment()
+        #expect(urls.count == 1)
+        #expect(!model.canReopenPayment)
+        #expect(model.notice(for: plan)?.action == .checkAgain)
     }
 
     @Test func paymentAfterRestartWaitsInThePlanRow() async throws {
@@ -657,4 +681,219 @@ import Testing
         #expect(model.deviceFlow == nil)
         #expect(!model.isDeviceFlowActive)
     }
+
+    // MARK: Seams of the merged S10-12
+
+    private func flowReply(_ attempt: UInt64, kind: String, step: String, state: String = "open",
+                           error: String? = nil) -> String {
+        let failure = error.map { #","error":{"code":"\#($0)","text":"Core text."}"# } ?? ""
+        return """
+            {"ok":true,"result":{"state":"\(state)","name":"Test Account","account_id":"example-account",
+            "devices":[],"recovery":"ok","shared_vaults":0,"synced_vaults":0,"only_device":false,
+            "can_recover":true,"flow":{"attempt":\(attempt),"kind":"\(kind)","step":"\(step)",
+            "deleted_copies":2\(failure)}}}
+            """
+    }
+
+    private func reply(_ fake: FakeConnect, _ json: String) async {
+        await fake.transport.register(op: "account") { _, _ in json }
+    }
+
+    @Test(arguments: ["create", "new_code"])
+    func aCancelThatComesTooLateStillShowsTheRecoveryCode(_ kind: String) async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        let sheet: AccountSheet = kind == "create" ? .create : .newCode
+        model.show(sheet)
+        await reply(fake, flowReply(1, kind: kind, step: "working"))
+        if kind == "create" {
+            await model.create(name: "Test Account", device: "Test Mac")
+        } else {
+            await model.newCode()
+        }
+        #expect(model.flow?.step == "working")
+        // The core already sends the approved change: the cancel answers `busy`.
+        await fake.transport.register(op: "account_cancel") { fake, _ in
+            try fake.failure("busy", "An approved change is being sent.")
+        }
+        model.dismissSheet()
+        #expect(model.sheet == nil)
+        try await eventually { model.isFinishing && model.flow?.attempt == 1 }
+        #expect(model.sheet == sheet)
+        // While it finishes, the sheet has no Cancel and stays.
+        model.dismissSheet()
+        model.dismissSheetFromWindow()
+        #expect(model.sheet == sheet)
+
+        await reply(fake, flowReply(1, kind: kind, step: "show_code"))
+        await model.reload()
+        #expect(model.sheet == sheet)
+        #expect(model.flow?.step == "show_code")
+        #expect(!model.isFinishing)
+        let secret = try await model.secret(1, kind: .recoveryCode)
+        #expect(!(try AccountSecretKind.recoveryCode.takeCode(from: secret)).isEmpty)
+    }
+
+    @Test(arguments: ["none", "other"])
+    func aFinishingAttemptThatEndsUnseenClosesItsSheet(_ next: String) async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await reply(fake, flowReply(1, kind: "create", step: "working"))
+        await model.create(name: "Test Account", device: "Test Mac")
+        // The core clears the flow (an unlock or a vault switch) before any snapshot shows it again.
+        await reply(fake, next == "none"
+                    ? #"{"ok":true,"result":{"state":"open","devices":[],"recovery":"unseen","shared_vaults":0,"synced_vaults":0,"only_device":false,"can_recover":false,"flow":null}}"#
+                    : flowReply(2, kind: "plans", step: "choose"))
+        let cancels = CancelCount()
+        await fake.transport.register(op: "account_cancel") { fake, _ in
+            cancels.value += 1
+            return try fake.failure("busy", "An approved change is being sent.")
+        }
+        model.dismissSheet()
+        try await eventually { cancels.value == 1 }
+        try await eventually { !model.isFinishing && model.sheet == nil }
+        await model.reload()
+        #expect(model.sheet == nil)
+        #expect(!model.isFinishing)
+        #expect(model.flow == nil)
+        // Nothing stays blocked: another sheet opens and closes.
+        model.show(.newCode)
+        #expect(model.sheet == .newCode)
+        model.dismissSheet()
+        #expect(model.sheet == nil)
+    }
+
+    @Test func aCancelThatTheCoreTakesRetiresTheAttempt() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await reply(fake, flowReply(1, kind: "create", step: "working"))
+        await model.create(name: "Test Account", device: "Test Mac")
+        model.dismissSheet()
+        try await eventually { fake.calls.contains("account_cancel") }
+        // A late snapshot of the cancelled attempt does not come back.
+        await reply(fake, flowReply(1, kind: "create", step: "show_code"))
+        await model.reload()
+        try await Task.sleep(for: .milliseconds(20))
+        await model.reload()
+        #expect(model.sheet == nil)
+        #expect(model.flow == nil)
+        #expect(!model.isFinishing)
+    }
+
+    @Test func aRecoveryThatTheCoreResumesAfterAnUnlockShowsItsCode() async throws {
+        let fake = try await testCore("account_none")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.recover)
+        await reply(fake, flowReply(1, kind: "recover", step: "working", state: "none"))
+        await model.recover(accountID: "example-account", device: "Test Mac", code: AccountCodeInput("one two three"))
+        #expect(model.flow?.attempt == 1)
+
+        // The Lock click ends the sheet; the core clears the flow and keeps the pending recovery.
+        model.setLocking(true)
+        #expect(model.sheet == nil)
+        try await eventually { fake.calls.contains("account_cancel") }
+        try await Task.sleep(for: .milliseconds(20))
+        model.setLocking(false)
+        await reply(fake, flowReply(1, kind: "recover", step: "show_code"))
+        await model.reload()
+        #expect(model.sheet == nil, "the old attempt never comes back")
+
+        // After the unlock the core resumes the recovery with a new attempt.
+        await reply(fake, flowReply(2, kind: "recover", step: "working"))
+        await model.reload()
+        #expect(model.sheet == .recover)
+        #expect(model.flow?.attempt == 2)
+        await reply(fake, flowReply(2, kind: "recover", step: "show_code"))
+        await model.reload()
+        #expect(model.sheet == .recover)
+        #expect(model.flow?.step == "show_code")
+        #expect(model.recoveryCopies == 2)
+        let secret = try await model.secret(2, kind: .recoveryCode)
+        #expect(!(try AccountSecretKind.recoveryCode.takeCode(from: secret)).isEmpty)
+        await model.acknowledgeCode(attempt: 2)
+        #expect(model.sheet == nil)
+        #expect(fake.calls.contains("account_recovery_seen"))
+    }
+
+    @Test func aCodeThatNoSheetAskedForShowsWhenThePaneOpens() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await reply(fake, flowReply(3, kind: "new_code", step: "show_code"))
+        await model.reload()
+        #expect(model.sheet == nil)
+        await model.showPane()
+        #expect(model.sheet == .newCode)
+        #expect(model.flow?.attempt == 3)
+        // A link code belongs to the device sheet; it is never taken over here.
+        let other = ConnectModel(core: MacCore(transport: fake.transport))
+        await reply(fake, flowReply(4, kind: "link", step: "show_code"))
+        await other.showPane()
+        #expect(other.sheet == nil)
+        #expect(other.flow == nil)
+    }
+
+    @Test func aWrongRecoveryCodeKeepsTheFormOpen() async throws {
+        let fake = try await testCore("account_none")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.recover)
+        await reply(fake, flowReply(1, kind: "recover", step: "failed", state: "none", error: "invalid_input"))
+        await model.recover(accountID: "example-account", device: "Test Mac", code: AccountCodeInput("wrong words"))
+        #expect(model.sheet == .recover)
+        #expect(model.errorCode == "invalid_input")
+        #expect(model.keepsFormAfterError)
+        #expect(AccountFailure.text(sheet: .recover, code: "invalid_input", text: model.errorText)
+                == "The code or the account ID is not valid. Check it and try again.")
+        #expect(!AccountFailure.isFinal(sheet: .recover, code: "invalid_input"))
+        // The owner corrects the entry and sends it again from the same form.
+        await reply(fake, flowReply(2, kind: "recover", step: "working", state: "none"))
+        await fake.transport.register(op: "account_recover") { fake, _ in try fake.success(AccountSyncAttempt(attempt: 2)) }
+        await model.recover(accountID: "example-account", device: "Test Mac", code: AccountCodeInput("right words"))
+        #expect(model.errorCode == nil)
+        #expect(!model.keepsFormAfterError)
+        #expect(model.flow?.attempt == 2)
+    }
+
+    @Test func anAccountThatOthersUseIsNotDeleted() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.delete)
+        await reply(fake, flowReply(1, kind: "delete", step: "failed", error: "group_not_empty"))
+        await model.deleteAccount()
+        #expect(model.flow?.error?.code == "group_not_empty")
+        #expect(model.errorCode == "group_not_empty")
+        #expect(AccountFailure.text(sheet: .delete, code: "group_not_empty", text: model.errorText)
+                == "Other people use this account or its shared vaults. Remove the other people first.")
+        // Try Again cannot help: the sheet offers only Close.
+        #expect(AccountFailure.isFinal(sheet: .delete, code: "group_not_empty"))
+    }
+
+    @Test func anUnknownCallErrorKeepsTheCoreTextAsOneLineOfPlainText() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        await fake.transport.register(op: "account_sign_in") { fake, _ in
+            try fake.failure("future_code", "A **new**\nreason.")
+        }
+        await model.signIn()
+        #expect(model.errorCode == "future_code")
+        #expect(model.errorText == "A **new**\nreason.")
+        #expect(AccountFailure.text(sheet: .create, code: "future_code", text: model.errorText) == "A **new** reason.")
+        // A known code keeps deciding by code.
+        await fake.transport.register(op: "account_sign_in") { fake, _ in try fake.failure("busy", "Other text.") }
+        await model.signIn()
+        #expect(AccountFailure.text(sheet: .create, code: model.errorCode ?? "", text: model.errorText)
+                == "Another account action is running. Wait until it ends, then try again.")
+    }
+}
+
+private final class CancelCount: @unchecked Sendable {
+    var value = 0
 }

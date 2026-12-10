@@ -63,23 +63,33 @@ struct OpenVaultTests {
         #expect(model.presentation == nil)
     }
 
-    @Test func aSecondOpenThatSucceedsLeavesNoOldError() async throws {
+    @Test func anotherErrorOpensOnceAndStays() async throws {
         let fake = FakeTransport(state: .locked)
         let count = OpenCount()
         try await registerFixture(fake, op: "open_status", key: "open_status_idle")
         await fake.register(op: "vault_open") { fake, _ in
             count.value += 1
-            if count.value == 1 { return try fake.failure("io_error", "The disk was busy.") }
-            return #"{"ok":true,"result":{"state":"locked","vault":{"name":"Personal","path":"/private/tmp/fake.db"},"touch_id_unlock":false}}"#
+            return try fake.failure("io_error", "The disk was busy.")
         }
         let core = MacCore(transport: fake)
         let session = SessionModel(core: core)
         let model = OpenVaultModel(core: core)
         await model.probe()
-        #expect(await model.openFile(URL(fileURLWithPath: "/private/tmp/fake.db"), session: session))
-        #expect(count.value == 2)
-        #expect(session.error == nil)
+        #expect(await !model.openFile(URL(fileURLWithPath: "/private/tmp/fake.db"), session: session))
+        // The core names a synced copy by its own code; no second `vault_open` asks for it.
+        #expect(count.value == 1)
+        #expect(session.error?.userMessage == "The disk was busy.")
         #expect(model.presentation == nil)
+    }
+
+    @Test func theSyncedCopyCodeHasItsOwnKind() throws {
+        let envelope = try JSONDecoder().decode(
+            CoreEnvelope<EmptyResult>.self,
+            from: Data(#"{"ok":false,"error":{"code":"synced_copy","message":"Use a Vault from Another Mac to open this synced copy."}}"#.utf8)
+        )
+        let error = try #require(envelope.error).error
+        #expect(error == .syncedCopy)
+        #expect(error.userMessage == "Use a Vault from Another Mac to open this synced copy.")
     }
 
     @Test func aRequestShowsTheMainWindowAndReplacesOneThatNoWindowShows() async throws {

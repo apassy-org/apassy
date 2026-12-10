@@ -4,7 +4,10 @@ import Observation
 @MainActor @Observable
 public final class AccountDeviceModel {
     public private(set) var attempt: UInt64?
+    /// The sentence of a failed start, chosen by the error code (`AccountFailure`).
     public private(set) var error: String?
+    /// The code of a failed start, or `nil`.
+    public private(set) var errorCode: String?
     public private(set) var busy = false
 
     @ObservationIgnored private var startTask: Task<Void, Never>?
@@ -77,9 +80,29 @@ public final class AccountDeviceModel {
 
     public func keepPayment() { paymentWait = nil }
 
+    /// The one sentence that the sheet shows for its own attempt, chosen by code, or `nil`.
+    /// A failed start comes first, then the error of the flow, then a message of the account's owner check.
+    public func failureText(_ account: any AccountDevices, action: AccountDeviceAction) -> String? {
+        if let error { return error }
+        guard let flow = flow(account) else { return nil }
+        if let failure = flow.error {
+            return AccountFailure.text(device: action, code: failure.code, text: failure.text)
+        }
+        if let message = account.message { return message }
+        return account.deviceErrorCode.map { AccountFailure.text(device: action, code: $0, text: nil) }
+    }
+
+    private func fail(_ error: any Error, action: PaymentWait) {
+        let code: String = if (error as? CoreError) == .cancelled { "cancelled" } else { ConnectModel.code(for: error) }
+        let device: AccountDeviceAction = if case .link = action { .link } else { .remove }
+        errorCode = code
+        self.error = AccountFailure.text(device: device, code: code, text: ConnectModel.text(for: error))
+    }
+
     private func wait(_ action: PaymentWait) {
         guard !busy, attempt == nil else { return }
         error = nil
+        errorCode = nil
         paymentWait = action
     }
 
@@ -89,6 +112,7 @@ public final class AccountDeviceModel {
         started = action
         busy = true
         error = nil
+        errorCode = nil
         startTask = Task { [weak self] in
             do {
                 let id = try await operation()
@@ -101,7 +125,7 @@ public final class AccountDeviceModel {
                 // A payment page opened after the check: ask the same question as before the start.
                 if !Task.isCancelled { self?.paymentWait = action }
             } catch {
-                if !Task.isCancelled { self?.error = DevicesFailure.from(error).displayMessage }
+                if !Task.isCancelled { self?.fail(error, action: action) }
             }
             if !Task.isCancelled { self?.busy = false }
         }
@@ -116,6 +140,7 @@ public final class AccountDeviceModel {
         attempt = nil
         started = nil
         error = nil
+        errorCode = nil
         paymentWait = nil
         busy = false
     }
