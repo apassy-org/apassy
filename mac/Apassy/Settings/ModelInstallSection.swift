@@ -19,10 +19,12 @@ struct ModelInstallSection: View {
         }
         .task(id: progress) { info = await model.modelInstallInfo() }
         .confirmationDialog("Install the local model?", isPresented: $confirmInstall, titleVisibility: .visible) {
-            Button("Install") { Task { await model.setModelInstall() } }
+            Button(progress?.state == .failed ? "Try Again" : "Install") { Task { await model.setModelInstall() } }
         } message: {
             if let info {
-                Text("Apassy downloads Python packages and about \(size(info.downloadBytes)) of model weights.")
+                Text(info.weightsOnly == true
+                    ? "Apassy downloads about \(size(info.downloadBytes)) of model weights."
+                    : "Apassy downloads Python packages and about \(size(info.downloadBytes)) of model weights.")
             }
         }
     }
@@ -66,17 +68,20 @@ struct ModelInstallSection: View {
             }
             if offersInstall, info.canInstall || info.spaceProblem != nil {
                 LabeledContent("Download") {
-                    Text("Python packages and about \(size(info.downloadBytes)) of model weights")
+                    Text(info.weightsOnly == true
+                        ? "About \(size(info.downloadBytes)) of model weights"
+                        : "Python packages and about \(size(info.downloadBytes)) of model weights")
                         .foregroundStyle(.secondary)
                 }
                 if let needed = info.neededBytes {
                     LabeledContent("Space needed", value: size(needed))
                 }
-                LabeledContent("Free space", value: info.availableBytes.map { size($0) } ?? "Unknown")
+                LabeledContent("Free space", value: info.availableBytes.map { size($0, roundDown: true) } ?? "Unknown")
                 if let space = info.spaceProblem {
                     Text(verbatim: space).foregroundStyle(Color.productionText)
                 }
-                Button(progress?.state == .failed ? "Try Again…" : "Install…") { confirmInstall = true }
+                // A Yes/No confirmation is not more input: no ellipsis.
+                Button(progress?.state == .failed ? "Try Again" : "Install") { confirmInstall = true }
                     .disabled(!info.canInstall || model.action != nil)
             } else if let detail = info.detail, progress?.state != .installing {
                 Text(verbatim: detail).foregroundStyle(.secondary)
@@ -120,7 +125,7 @@ struct ModelInstallSection: View {
         .padding(.vertical, DS.s1)
     }
 
-    private func size(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal)
+    private func size(_ bytes: Int64, roundDown: Bool = false) -> String {
+        ModelInstallSize.text(bytes, roundDown: roundDown)
     }
 }

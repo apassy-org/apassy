@@ -131,24 +131,26 @@ pub const WEIGHTS_NEEDED_BYTES: u64 = 1_000_000_000;
 /// How long [`ModelServer::shutdown`] waits for the install thread to clean up.
 const INSTALL_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
-/// "Apassy needs 4 GB of free space. This Mac has 1.2 GB."
+/// "Apassy needs 4 GB of free space. This Mac has 1.2 GB." The need rounds up and
+/// the free space rounds down, so the sentence never shows two equal numbers.
 pub fn space_text(needed: u64, available: u64) -> String {
-    fn gigabytes(bytes: u64) -> String {
-        let tenths = (bytes + 50_000_000) / 100_000_000;
-        if tenths % 10 == 0 {
+    const TENTH: u64 = 100_000_000;
+    fn gigabytes(tenths: u64) -> String {
+        if tenths.is_multiple_of(10) {
             format!("{} GB", tenths / 10)
         } else {
             format!("{}.{} GB", tenths / 10, tenths % 10)
         }
     }
+    let needed = gigabytes(needed.div_ceil(TENTH));
+    let available = gigabytes(available / TENTH);
     format!(
         concat!(
             "Apassy needs {} of free space. This ",
             crate::computer!(),
             " has {}."
         ),
-        gigabytes(needed),
-        gigabytes(available)
+        needed, available
     )
 }
 
@@ -2376,9 +2378,10 @@ impl ModelServer {
             return None;
         }
         if let Some(checkpoint) = self.layout.checkpoints.iter().find(|path| path.is_file()) {
-            let name = checkpoint
-                .file_stem()
-                .map_or_else(|| "apassy-base-v1".to_owned(), |stem| stem.to_string_lossy().into_owned());
+            let name = checkpoint.file_stem().map_or_else(
+                || "apassy-base-v1".to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
             return Some((name, fs::metadata(checkpoint).ok().map(|meta| meta.len())));
         }
         let weights = self.host.hf_cache.as_deref().map(|hub| {
@@ -2461,12 +2464,9 @@ impl ModelServer {
             Err(InstallEnd::Failed(reason)) if disk_full(&reason, &tail) => Err(
                 InstallEnd::Failed(space_text(needed, self.disk_available().unwrap_or(0))),
             ),
-            Err(InstallEnd::WeightsFailed(reason)) if disk_full(&reason, &tail) => {
-                Err(InstallEnd::WeightsFailed(space_text(
-                    needed,
-                    self.disk_available().unwrap_or(0),
-                )))
-            }
+            Err(InstallEnd::WeightsFailed(reason)) if disk_full(&reason, &tail) => Err(
+                InstallEnd::WeightsFailed(space_text(needed, self.disk_available().unwrap_or(0))),
+            ),
             other => other,
         };
         let note = match &result {
@@ -4303,9 +4303,11 @@ mod tests {
         let server = ModelServer::start(Some(settings_path), layout(&debug));
         assert!(server.isolated.is_some());
         assert_eq!(server.client().unwrap().port(), Some(address.port()));
-        wait_until(Duration::from_secs(10), "the outside server answers", || {
-            matches!(server.state(), ServerState::External { up: Some(true), .. })
-        });
+        wait_until(
+            Duration::from_secs(10),
+            "the outside server answers",
+            || matches!(server.state(), ServerState::External { up: Some(true), .. }),
+        );
         assert_eq!(server.before_model(), Ok(()));
         assert!(server.lock().child.is_none(), "External starts nothing");
         server.shutdown();
@@ -4581,10 +4583,7 @@ mod tests {
         assert!(preflight(&layout).is_ok());
         fs::write(layout.install_marker(), b"").expect("marker");
         assert!(!layout.venv_ready(), "a crash during the install");
-        assert!(matches!(
-            preflight(&layout),
-            Err(Problem::NoVenv { .. })
-        ));
+        assert!(matches!(preflight(&layout), Err(Problem::NoVenv { .. })));
     }
 
     #[test]
@@ -4659,7 +4658,10 @@ mod tests {
         });
         assert_eq!(server.install_state(), InstallState::Idle);
         assert!(layout.venv_ready(), "the environment stays");
-        assert!(!blobs.join("part.incomplete").exists(), "partial weights go");
+        assert!(
+            !blobs.join("part.incomplete").exists(),
+            "partial weights go"
+        );
         assert_eq!(fs::read(blobs.join("done")).expect("blob"), b"complete");
         server.shutdown();
     }
@@ -4670,6 +4672,21 @@ mod tests {
             space_text(INSTALL_NEEDED_BYTES, 1_234_000_000),
             format!(
                 "Apassy needs 4 GB of free space. This {} has 1.2 GB.",
+                crate::computer!()
+            )
+        );
+        // Free space rounds down: never "needs 4 GB ... has 4 GB".
+        assert_eq!(
+            space_text(INSTALL_NEEDED_BYTES, 3_999_000_000),
+            format!(
+                "Apassy needs 4 GB of free space. This {} has 3.9 GB.",
+                crate::computer!()
+            )
+        );
+        assert_eq!(
+            space_text(WEIGHTS_NEEDED_BYTES, 999_999_999),
+            format!(
+                "Apassy needs 1 GB of free space. This {} has 0.9 GB.",
                 crate::computer!()
             )
         );

@@ -126,9 +126,9 @@ struct ToolsRoot: View, AppDomain {
     private func browsers(_ snapshot: ToolsSnapshot, tools: ToolsModel) -> some View {
         Section("Browser extension") {
             if let note = snapshot.browserSetup {
+                // This session cannot see the browsers: only the reason.
                 Text(verbatim: note).foregroundStyle(.secondary)
-            }
-            if snapshot.presentBrowsers.isEmpty {
+            } else if snapshot.presentBrowsers.isEmpty {
                 Text("No supported browser is on this Mac. Use Chrome, Brave, Edge, Arc, Vivaldi, or Helium.")
                     .foregroundStyle(.secondary)
             }
@@ -138,7 +138,7 @@ struct ToolsRoot: View, AppDomain {
                     if snapshot.browserSetup == nil {
                         switch browser.state {
                         case .connected:
-                            if snapshot.canOpenStore == true {
+                            if snapshot.canOpenStore == true, waitingForExtension(tools) {
                                 Button("Open Store") { Task { await tools.openStore(browser: browser.id) } }
                                     .accessibilityLabel("Open Store in \(browser.name)")
                             }
@@ -156,16 +156,21 @@ struct ToolsRoot: View, AppDomain {
                     if browser.state == .conflict, let location = browser.path {
                         path(location)
                         Text("Another program uses this file. Apassy does not replace it. Remove it, then come back to this window.")
-                    } else if browser.state == .connected, tools.activity?.lastRequestSeconds == nil {
-                        Text("Add the Apassy extension in this browser: click Add to Chrome on its store page.")
                     }
                 }
             }
             if let old = snapshot.oldChromium {
-                Text(verbatim: old.text).foregroundStyle(Color.warningText)
-                if let error = old.error {
-                    LabeledContent("Apassy could not remove") { path(old.path) }
-                    Text(verbatim: error).foregroundStyle(.secondary)
+                // The manifest of an older Apassy: removed, or a warning if it stayed.
+                LabeledContent {
+                    Text(old.error == nil ? "Removed" : "Not removed")
+                        .foregroundStyle(old.error == nil ? Color.secondary : Color.warningText)
+                } label: {
+                    Text("Chromium")
+                    Text(verbatim: old.text)
+                    if let error = old.error {
+                        path(old.path)
+                        Text(verbatim: error)
+                    }
                 }
             }
             LabeledContent("Last request", value: lastRequest(tools.activity?.lastRequestSeconds))
@@ -269,10 +274,16 @@ struct ToolsRoot: View, AppDomain {
         switch state {
         case .missing: "Not on this Mac"
         case .notConnected: "Not connected"
-        case .connected: tools.activity?.lastRequestSeconds == nil ? "Waiting for the extension" : "Connected"
+        case .connected: waitingForExtension(tools) ? "Waiting for the extension" : "Connected"
         case .conflict: "Blocked by another file"
         case .unavailable: "Unavailable"
         }
+    }
+
+    /// No request since Apassy started. The time is not per browser: a request does
+    /// not say which browser sent it.
+    private func waitingForExtension(_ tools: ToolsModel) -> Bool {
+        tools.activity?.lastRequestSeconds == nil
     }
 
     private func autoFillLabel(_ state: ToolsAutoFill.State) -> String {

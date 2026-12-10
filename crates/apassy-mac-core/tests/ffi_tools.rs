@@ -127,9 +127,8 @@ fn bundle_tools_write_only_to_a_temporary_home() {
     let manifest = install::manifest_path(home, browser);
 
     // An older Apassy also connected Chromium. The snapshot removes its manifest once.
-    let chromium = home.join(
-        "Library/Application Support/Chromium/NativeMessagingHosts/com.wydrox.apassy.json",
-    );
+    let chromium = home
+        .join("Library/Application Support/Chromium/NativeMessagingHosts/com.wydrox.apassy.json");
     fs::create_dir_all(chromium.parent().unwrap()).unwrap();
     fs::write(
         &chromium,
@@ -149,7 +148,12 @@ fn bundle_tools_write_only_to_a_temporary_home() {
             .contains("Chromium")
     );
     let activity = core.ok(json!({"op":"tools_activity"}));
-    assert!(activity.as_object().unwrap().contains_key("browser_problem"));
+    assert!(
+        activity
+            .as_object()
+            .unwrap()
+            .contains_key("browser_problem")
+    );
 
     fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     fs::write(&manifest, b"existing manifest").unwrap();

@@ -64,7 +64,9 @@ Error codes include `invalid_input`, `no_vault`, `locked`, `unavailable`,
 A failure can report `reason`.
 
 - `bouncer_install_info` returns `can_install`, estimated weight
-  `download_bytes`, the free space that the install needs in `needed_bytes`,
+  `download_bytes`, `weights_only` (true when the environment is ready, so an
+  install or retry downloads only the weights), the free space that the install
+  needs in `needed_bytes`,
   available disk space in `available_bytes`, `space_problem` ("Apassy needs X GB
   of free space. This Mac has Y GB.") when the space is too small, the install
   `log` path if present, optional `detail`, and `installed` (`name` and the size

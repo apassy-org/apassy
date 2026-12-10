@@ -168,7 +168,7 @@ struct RestoreSheet: View {
                     Text(pathError).foregroundStyle(Color.productionText)
                 }
                 TextField("Vault name", text: $name)
-                SecureField("Backup passphrase", text: $passphrase).focused($focused)
+                SecureField("Backup passphrase", text: $passphrase, prompt: Text("Required")).focused($focused)
             } footer: {
                 Text("Apassy restores the backup to a new locked vault. Use the passphrase from the time of the backup.")
             }

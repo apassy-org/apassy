@@ -344,3 +344,11 @@ private func awaitSettingsCheck(_ model: SettingsModel, method: OwnerCheck.Metho
     await installed.hide()
     installed.stop()
 }
+
+@Test func modelInstallSizesUseADotAndRoundFreeSpaceDown() {
+    #expect(ModelInstallSize.text(4_000_000_000) == "4 GB")
+    #expect(ModelInstallSize.text(1_050_000_001) == "1.1 GB")
+    #expect(ModelInstallSize.text(3_999_000_000, roundDown: true) == "3.9 GB")
+    #expect(ModelInstallSize.text(999_999_999, roundDown: true) == "0.9 GB")
+    #expect(ModelInstallSize.text(1_000_000_000, roundDown: true) == "1 GB")
+}

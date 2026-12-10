@@ -592,6 +592,8 @@ impl SettingsDesk {
             "can_install": can_install(&status) && space_problem.is_none(),
             "download_bytes": 800_000_000u64,
             "needed_bytes": server.install_needed_bytes(),
+            // A retry after a failed weights download fetches only the weights.
+            "weights_only": status.venv_ready,
             "available_bytes": server.disk_available(),
             "space_problem": space_problem,
             "installed": server.installed_model().map(|(name, bytes)| json!({"name": name, "bytes": bytes})),

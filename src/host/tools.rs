@@ -355,9 +355,7 @@ mod mac {
         fn retire_old_chromium(&self, host: Option<&Path>) -> Option<install::OldChromium> {
             let home = self.home.as_deref()?;
             // Only an app bundle cleans up after an older Apassy, as in egui.
-            if host.is_none() {
-                return None;
-            }
+            host?;
             let mut checked = self
                 .old_chromium
                 .lock()
@@ -492,13 +490,21 @@ mod mac {
             if !self.device_settings {
                 return Err(error(
                     "unavailable",
-                    format!("Open {} in {} and click Add to Chrome.", install::STORE_URL, browser.name),
+                    format!(
+                        "Open {} in {} and click Add to Chrome.",
+                        install::STORE_URL,
+                        browser.name
+                    ),
                 ));
             }
             install::open_store_page(browser).map_err(|_| {
                 error(
                     "unavailable",
-                    format!("{} did not open. Open {} in it.", browser.name, install::STORE_URL),
+                    format!(
+                        "{} did not open. Open {} in it.",
+                        browser.name,
+                        install::STORE_URL
+                    ),
                 )
             })
         }

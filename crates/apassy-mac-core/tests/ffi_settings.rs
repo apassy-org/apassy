@@ -593,6 +593,7 @@ fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
     assert_eq!(info["needed_bytes"], 4_000_000_000u64);
     assert!(info["available_bytes"].as_u64().unwrap() > 4_000_000_000);
     assert_eq!(info["space_problem"], Value::Null);
+    assert_eq!(info["weights_only"], false);
     mac.ok(json!({"op":"bouncer_install"}));
     wait_for(|| install() == "failed");
     assert!(!dir.join("laya/.venv").exists());
@@ -625,4 +626,5 @@ fn local_model_install_can_fail_retry_and_cancel_without_a_download() {
     assert_eq!(info["can_install"], false);
     assert_eq!(info["installed"]["name"], "Laya base model");
     assert_eq!(info["needed_bytes"], 1_000_000_000u64);
+    assert_eq!(info["weights_only"], true);
 }

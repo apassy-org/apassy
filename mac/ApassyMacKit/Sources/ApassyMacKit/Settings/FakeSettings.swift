@@ -345,7 +345,9 @@ private struct FakeSettings: Sendable {
         let space = lowDisk ? "Apassy needs 4 GB of free space. This Mac has 1.2 GB." : nil
         return ModelInstallInfo(
             canInstall: space == nil && (state == .failed || (state == .idle && approvals.state == .notInstalled)),
-            downloadBytes: 800_000_000, neededBytes: 4_000_000_000, availableBytes: available,
+            downloadBytes: 800_000_000,
+            neededBytes: state == .failed || state == .done ? 1_000_000_000 : 4_000_000_000,
+            weightsOnly: state == .failed || state == .done, availableBytes: available,
             spaceProblem: space,
             log: state == .idle ? nil : "/fake/logs/bouncer-install.log", detail: nil,
             installed: state == .done ? .init(name: "Laya base model", bytes: 798_000_000) : nil

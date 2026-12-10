@@ -247,6 +247,17 @@ extension MacCore {
     }
 }
 
+/// Sizes as the Rust sentences write them: "800 MB", "4 GB", "1.2 GB", with a dot in
+/// every locale. `roundDown` is for free space, so it never reads as more than it is.
+public enum ModelInstallSize {
+    public static func text(_ bytes: Int64, roundDown: Bool = false) -> String {
+        // The same text as the host's space message (model_server::space_text).
+        let bytes = max(bytes, 0)
+        let tenths = roundDown ? bytes / 100_000_000 : (bytes + 99_999_999) / 100_000_000
+        return tenths % 10 == 0 ? "\(tenths / 10) GB" : "\(tenths / 10).\(tenths % 10) GB"
+    }
+}
+
 public struct ModelInstallProgress: Codable, Equatable, Sendable {
     public enum State: String, Codable, Sendable { case idle, installing, cancelling, done, failed }
 
@@ -266,6 +277,8 @@ public struct ModelInstallInfo: Codable, Equatable, Sendable {
     public let canInstall: Bool
     public let downloadBytes: Int64
     public var neededBytes: Int64? = nil
+    /// The environment is ready: an install or retry downloads only the weights.
+    public var weightsOnly: Bool? = nil
     public let availableBytes: Int64?
     /// "Apassy needs X GB of free space. This Mac has Y GB." Install is off while set.
     public var spaceProblem: String? = nil
@@ -278,6 +291,7 @@ public struct ModelInstallInfo: Codable, Equatable, Sendable {
         case canInstall = "can_install"
         case downloadBytes = "download_bytes"
         case neededBytes = "needed_bytes"
+        case weightsOnly = "weights_only"
         case availableBytes = "available_bytes"
         case spaceProblem = "space_problem"
     }
