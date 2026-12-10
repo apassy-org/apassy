@@ -376,7 +376,10 @@ The release build has its own cache. Only pushes to `main` save these caches; pu
 The advisory job caches the pinned `cargo-audit` executable and refreshes the advisory database on each run.
 On a qualifying main push, test and advisory results are reused as described below.
 
-The binary artifact contains five executables and `manifest.json`.
+The production artifact contains the five egui executables and `manifest.json`.
+Schema 2 records the UI and the SHA-256 and size of each file. For a SwiftUI
+artifact, the file list also includes the files of the Swift resource bundle.
+The verifier requires the requested UI. It accepts schema 1 for egui.
 Its name is `apassy-release-COMMIT-ATTEMPT`, and GitHub retains it for seven days.
 Release selects it from a specific successful CI run; it never selects the newest artifact by name alone.
 Pull request artifacts cannot enter the release process.
@@ -690,9 +693,15 @@ The release workflow selects `/Applications/Xcode_26.3.app` with `DEVELOPER_DIR`
 
 To test the signed provider without a release, start the job `provider-check` of the release workflow by hand:
 
+```sh
+gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=egui
+gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=swiftui
 ```
-gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check
-```
+
+The job uses `egui` on macOS 15 by default. A `swiftui` test build uses
+macOS 26. The production Mac job uses egui. Manual runs that select
+`mac_ui=swiftui` require `ci_run_id=provider-check` on a branch other than
+`main`.
 
 The value `provider-check` of `ci_run_id` is a switch. It only works for a branch of this repository that is not `main`. The job builds the exact commit of the branch (Rust included), signs it with a private, temporary keychain, embeds the profiles, notarizes the app and the image, attests the image like a release (with the branch as the source ref), and keeps `Apassy-<version>.dmg`, `test-build.json` (image name, commit, SHA-256, SDK, run), `latest.json`, `macos-binaries.json`, and the SBOM as a GitHub Actions artifact for 3 days. It does not use R2, the site, or the CI artifact, and the job `macos` does not run. The artifact is test output. It is not a release, and it does not prove that macOS lists Apassy as a provider. That needs a manual check on a Mac.
 

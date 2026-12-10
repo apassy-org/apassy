@@ -1,0 +1,17 @@
+{
+  "read": {
+    "request": {"op":"notices"},
+    "reply": {
+      "ok":true,
+      "result":{"notices":[{"id":1,"source":"autofill","kind":"warning","text":"The passkey is saved in Apassy, but macOS stopped waiting."}]}
+    }
+  },
+  "dismiss": {
+    "request":{"op":"notice_dismiss","id":1},
+    "reply":{"ok":true,"result":{}}
+  },
+  "empty": {
+    "request":{"op":"notices"},
+    "reply":{"ok":true,"result":{"notices":[]}}
+  }
+}

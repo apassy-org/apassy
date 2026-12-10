@@ -13,6 +13,10 @@ impl Host {
         path: &Path,
         proof: OwnerProof,
     ) -> ModelResult<()> {
+        // The backup closes the vault, and the node records the end of its sessions while
+        // the vault is still open. After a refused backup the node starts again.
+        self.record_remote_sessions_before_lock();
+        self.stop_node();
         let result = self.session.backup_checked(path, proof);
         self.end_waiting_runs();
         self.cli.sessions.clear();
