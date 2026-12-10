@@ -731,25 +731,24 @@ impl SettingsPlan {
     pub(crate) fn prepare(self) -> Result<PreparedSettings, SetupError> {
         use super::files::Change;
 
-        let mut changes = Vec::new();
-        changes.push(Change::prepare(
+        let config = Change::prepare(
             self.config,
             self.config_bytes.as_bytes(),
             0o600,
             true,
             "config_write",
-        )?);
+        )?;
         #[cfg(feature = "insecure-test-kdf")]
         wait_for_test_write(self.confined_home.as_deref())?;
-        changes.push(Change::prepare(
+        let hooks = Change::prepare(
             self.hooks,
             self.hooks_bytes.as_bytes(),
             0o600,
             true,
             "hooks_write",
-        )?);
+        )?;
         Ok(PreparedSettings {
-            changes,
+            changes: vec![config, hooks],
             confined_home: self.confined_home,
         })
     }
