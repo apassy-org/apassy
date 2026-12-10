@@ -342,7 +342,7 @@ impl Host {
         }
         host.begin(&options, waker);
         host.load_vault_list(options.data_dir.clone(), true);
-        host.set_question_feed(options.question_feed);
+        host.set_question_feed(options.question_feed && !saved_feed_off(&options.data_dir));
         match host.open_last_vault() {
             Ok(Some(id)) => {
                 host.mark_vault_opened(&id);
@@ -708,6 +708,34 @@ impl Drop for Host {
     }
 }
 
+/// Whether the owner turned "Show agents on my other devices" off on this Mac. The setting
+/// is `feed_off` in `<data dir>/ui.json` (relay-feed-v1 section 8), written by the egui
+/// window. A shell without the switch keeps the choice. A missing, large, or damaged file
+/// leaves the feed on, as the egui window reads it.
+fn saved_feed_off(data_dir: &Path) -> bool {
+    use std::io::Read;
+
+    const MAX_FILE_BYTES: u64 = 64 * 1024;
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        feed_off: bool,
+    }
+    let Ok(file) = std::fs::File::open(data_dir.join("ui.json")) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_FILE_BYTES
+    {
+        return false;
+    }
+    serde_json::from_slice::<Saved>(&bytes).is_ok_and(|saved| saved.feed_off)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +851,29 @@ mod tests {
             assert_eq!(host.native_state(), Some(&state));
         }
         assert_eq!(topics.try_iter().collect::<Vec<_>>(), [Topic::Settings]);
+    }
+
+    #[test]
+    fn the_saved_feed_choice_of_the_egui_window_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        assert!(!saved_feed_off(dir.path()), "no file: the feed is on");
+        for (text, off) in [
+            (
+                r#"{"feed_off":true,"sidebar_hidden":true,"list_order":"name"}"#,
+                true,
+            ),
+            (r#"{"feed_off":false}"#, false),
+            (r#"{"sidebar_hidden":true}"#, false),
+            (r#"{"feed_off":"yes"}"#, false),
+            ("not json", false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(saved_feed_off(dir.path()), off, "{text}");
+        }
+        let large = format!(r#"{{"feed_off":true,"pad":"{}"}}"#, "x".repeat(64 * 1024));
+        std::fs::write(&path, large).unwrap();
+        assert!(!saved_feed_off(dir.path()), "a large file is ignored");
     }
 
     #[test]
