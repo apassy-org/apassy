@@ -1433,10 +1433,10 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                     ) {
                         return fail(401, "unauthenticated");
                     }
-                    if let Some(team_id) = relay.connect_keys.get(&public_key) {
-                        if relay.teams[team_id].standalone_root.as_ref() != Some(&root) {
-                            return fail(409, "connect_key_used");
-                        }
+                    if let Some(team_id) = relay.connect_keys.get(&public_key)
+                        && relay.teams[team_id].standalone_root.as_ref() != Some(&root)
+                    {
+                        return fail(409, "connect_key_used");
                     }
                 }
                 let mut message =
@@ -1659,12 +1659,12 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                     }
                     _ => None,
                 };
-                if let Some(writer) = writer {
-                    if !team.devices.iter().any(|d| {
+                if let Some(writer) = writer
+                    && !team.devices.iter().any(|d| {
                         d.id == writer.device_id && encode_b64u(&d.public_key) == writer.identity
-                    }) {
-                        return fail(403, "forbidden");
-                    }
+                    })
+                {
+                    return fail(403, "forbidden");
                 }
             }
             // The signed registry ends sync authority. It does not delete the
@@ -2078,12 +2078,10 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                     }
                     if let Some(digest) =
                         standalone_link_digest(link.standalone_enrollment.as_ref())
-                    {
-                        if request.json()["approval_enrollment_digest"].as_str()
+                        && request.json()["approval_enrollment_digest"].as_str()
                             != Some(digest.as_str())
-                        {
-                            return fail(409, "conflict");
-                        }
+                    {
+                        return fail(409, "conflict");
                     }
                     if link.state == LinkState::Confirmed {
                         return match team
@@ -2820,7 +2818,7 @@ fn settle_question(
 const FEED_BYTES: usize = 262_144;
 // Exact ciphertext ceiling of the production feed action route: original field
 // budget + b64u(APQ2 || ML-DSA-65) - legacy DER text + AEAD tag.
-const ACTION_BYTES: usize = 4096 + ((4 + 3309) * 4 + 2) / 3 - 96 + 16;
+const ACTION_BYTES: usize = 4096 + ((4usize + 3309) * 4).div_ceil(3) - 96 + 16;
 const FEED_SETTLE_BYTES: usize = 1_040;
 const MAX_FEED_SEQ: u64 = 9_007_199_254_740_991;
 

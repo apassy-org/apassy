@@ -130,10 +130,9 @@ fn credential_entry(vault: &Vault, remote: &RemoteCredential) -> Option<Value> {
     }))
 }
 
-pub(super) fn entries(
-    host: &Host,
-    vault: &Vault,
-) -> Vec<((u64, Duration, u64), Value, Option<OwnerAction>)> {
+type QuestionEntry = ((u64, Duration, u64), Value, Option<OwnerAction>);
+
+pub(super) fn entries(host: &Host, vault: &Vault) -> Vec<QuestionEntry> {
     let Some(worker) = &host.questions else {
         return Vec::new();
     };

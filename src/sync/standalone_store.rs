@@ -125,7 +125,7 @@ fn platform(
     // constructor must never open the user's Keychain or data directory in tests.
     #[cfg(test)]
     {
-        return Err(StoreError::Unavailable);
+        Err(StoreError::Unavailable)
     }
     #[cfg(not(test))]
     platform_default(origin, team, device_id, identity, account)
@@ -156,7 +156,7 @@ fn platform_default(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (dir, account);
-        return Err(StoreError::Unavailable);
+        Err(StoreError::Unavailable)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Store::in_directory(&dir, origin, team, device_id, identity, protected)
@@ -278,7 +278,7 @@ fn pending_platform(digest: &str) -> Result<PendingDraft, StoreError> {
     }
     #[cfg(test)]
     {
-        return Err(StoreError::Unavailable);
+        Err(StoreError::Unavailable)
     }
     #[cfg(not(test))]
     {
@@ -301,7 +301,7 @@ fn pending_platform(digest: &str) -> Result<PendingDraft, StoreError> {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (dir, account);
-            return Err(StoreError::Unavailable);
+            Err(StoreError::Unavailable)
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Ok(PendingDraft::in_directory(&dir, digest, protected))

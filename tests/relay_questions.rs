@@ -1865,7 +1865,7 @@ fn a_prepared_mac_grant_is_refused_after_origin_root_revocation() {
     let (prepared, signature) = prepare(&opened);
     let sender = world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap());
     let sender_id = b.client.device_id().unwrap();
-    let owner = world.with_a(standalone_sync::owner);
+    let owner = world.with_a(|vault| standalone_sync::owner(vault));
     let root_membership = world.with_a(|vault| questions_membership(vault).unwrap().unwrap());
     let origin = RelayUrl::parse(&world.relay.url).unwrap();
     let post = |path: &str, body: Value| {
@@ -2602,24 +2602,16 @@ fn a_question_of_mac_b_shows_on_mac_a_and_its_answers_reach_b() {
     );
     // A proof for another answer does not count either.
     let gate_a = OwnerGate::new(Arc::clone(&world.shared_a), None);
+    let mut other_question =
+        remote_owner_action(answering.question(), &Choice::ApproveOnce).expect("approving");
+    let apassy::broker::approvals::OwnerAction::AnswerRemoteQuestion { qid, .. } =
+        &mut other_question
+    else {
+        panic!("expected a remote question answer");
+    };
+    *qid = "AAAAAAAAAAAAAAAAAAAAAA".to_owned();
     let never = gate_a
-        .authorize(
-            remote_owner_action(answering.question(), &Choice::ApproveOnce)
-                .map(|action| match action {
-                    apassy::broker::approvals::OwnerAction::AnswerRemoteQuestion {
-                        asker,
-                        answer,
-                        ..
-                    } => apassy::broker::approvals::OwnerAction::AnswerRemoteQuestion {
-                        qid: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                        asker,
-                        answer,
-                    },
-                    other => other,
-                })
-                .expect("approving"),
-            OwnerCheck::passphrase(PASS),
-        )
+        .authorize(other_question, OwnerCheck::passphrase(PASS))
         .expect("proof");
     assert_eq!(
         answering
@@ -3489,8 +3481,10 @@ mod credential_requests {
     use apassy::questions::credential_request::{
         self as credential, AnswerValue, SecretText, VerifiedCard,
     };
+    use apassy::relay::membership::join_questions_team;
     use apassy::vault::agent_items::{CredentialRequestState, NewCredentialRequest};
     use apassy::vault::request_fields::{RequestField, normalize_fields};
+    use apassy::vault::{MembershipPurpose, RelayMembership};
 
     const CLIENT_ID: &str = "synthetic-relay-client-id-1";
     const CLIENT_SECRET: &str = "FAKE-relay-client-secret-canary-55";
@@ -4239,7 +4233,7 @@ mod credential_requests {
         .unwrap();
         let sender = world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap());
         let sender_id = b.client.device_id().unwrap();
-        let owner = world.with_a(standalone_sync::owner);
+        let owner = world.with_a(|vault| standalone_sync::owner(vault));
         let root_membership = world.with_a(|vault| questions_membership(vault).unwrap().unwrap());
         let origin = RelayUrl::parse(&world.relay.url).unwrap();
         let post = |path: &str, body: Value| {

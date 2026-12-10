@@ -1137,7 +1137,7 @@ mod tests {
             Authority::bootstrap(
                 f.authority.pin().clone(),
                 &other.public_key(),
-                &[signed.clone()]
+                std::slice::from_ref(&signed)
             ),
             Err(AuthorityError::RootMismatch)
         );
@@ -1198,7 +1198,7 @@ mod tests {
         forged.record.sequence += 1;
         assert!(f.authority.apply(&[add.clone(), forged]).is_err());
         assert_eq!(f.authority, before);
-        f.authority.apply(&[add.clone()]).unwrap();
+        f.authority.apply(std::slice::from_ref(&add)).unwrap();
         let accepted = f.authority.clone();
         f.authority.apply(&[add]).unwrap();
         assert_eq!(f.authority, accepted, "exact accepted retry is harmless");
@@ -1474,7 +1474,7 @@ mod tests {
                         .unwrap(),
                 )
                 .unwrap();
-            f.authority.apply(&[revoke.clone()]).unwrap();
+            f.authority.apply(std::slice::from_ref(&revoke)).unwrap();
             assert!(f.authority.live_writer(device_id).is_none());
             let revoked = f.authority.clone();
             f.authority.apply(&[revoke]).unwrap();

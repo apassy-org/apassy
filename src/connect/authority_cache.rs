@@ -247,6 +247,12 @@ pub(super) fn committed(path: &Path, bytes: &[u8]) -> Result<(), ConnectError> {
     prune(path, &references(&value))
 }
 
+/// Remove only generated public cache blobs after an explicit account forget.
+/// The caller still holds the stable account lock.
+pub(super) fn forgotten(path: &Path) -> Result<(), ConnectError> {
+    prune(path, &BTreeSet::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,10 +389,4 @@ mod tests {
         fs::write(cache, bytes).unwrap();
         assert_eq!(AccountState::load(&path), Err(ConnectError::NotVerified));
     }
-}
-
-/// Remove only generated public cache blobs after an explicit account forget.
-/// The caller still holds the stable account lock.
-pub(super) fn forgotten(path: &Path) -> Result<(), ConnectError> {
-    prune(path, &BTreeSet::new())
 }

@@ -527,6 +527,158 @@ impl RelaySync {
     }
 }
 
+/// A removal plan contains only this device's membership identity. It does not
+/// install writer authority, including when a revoked device cannot open sync.
+pub struct DeviceRemoval {
+    session: Arc<Session>,
+    cached: Option<Arc<Session>>,
+}
+impl DeviceRemoval {
+    pub(super) fn new(session: Arc<Session>) -> Self {
+        Self {
+            session,
+            cached: None,
+        }
+    }
+    pub(super) fn with_cached(session: Arc<Session>, cached: Option<Arc<Session>>) -> Self {
+        Self { session, cached }
+    }
+    pub fn is_standalone(&self) -> bool {
+        !self.session.key.is_account()
+    }
+    fn cancelled(&self) -> bool {
+        self.session.cancel.is_closed()
+            || self.cached.as_ref().is_some_and(|s| s.cancel.is_closed())
+    }
+    fn deny_local_writer(&self) {
+        let deny = |session: &Session| {
+            *lock(&session.standalone) = None;
+            if let Some(SignerSource::Shared(slot)) = &session.signer_keys {
+                *lock(slot) = None;
+            }
+            session.close();
+        };
+        deny(&self.session);
+        if let Some(cached) = &self.cached
+            && cached.url.as_str() == self.session.url.as_str()
+            && cached.team_id == self.session.team_id
+            && cached.device_id() == self.session.device_id()
+            && cached.key.public_key() == self.session.key.public_key()
+        {
+            deny(cached);
+        }
+    }
+    /// A successful own removal is backed by a protected root-signed retirement
+    /// receipt. A generic refusal or an old classical token can never establish it.
+    pub fn execute(self, device_id: u64) -> Result<(), SyncError> {
+        if self.session.key.is_account() {
+            return super::devices::remove_device_on(&self.session, device_id);
+        }
+        let own = self.session.device_id().ok_or(SyncError::NotEnabled)?;
+        let loaded = standalone_store::platform_load_authenticated(
+            self.session.url.as_str(),
+            &self.session.team_id,
+            own,
+            self.session.key.public_key(),
+        );
+        let saved = match loaded {
+            Err(standalone_store::StoreError::Retired) if device_id == own => {
+                self.deny_local_writer();
+                return Ok(());
+            }
+            Ok(Some(saved)) => saved,
+            _ => return Err(SyncError::StandaloneEnrollmentRequired),
+        };
+        if self.cancelled() {
+            return Err(SyncError::Vault(crate::vault::VaultErrorKind::Locked));
+        }
+        if device_id != own {
+            if saved.authority.writer(device_id).is_none()
+                || saved.authority.live_writer(device_id).is_some()
+            {
+                return Err(SyncError::StandaloneAuthorityChanged);
+            }
+            return super::devices::remove_device_on(&self.session, device_id);
+        }
+        let writer = saved
+            .authority
+            .writer(own)
+            .ok_or(SyncError::StandaloneAuthorityChanged)?;
+        if writer.identity != self.session.key.public_key_b64u()
+            || writer.public_key != saved.writer.public_key()
+        {
+            return Err(SyncError::StandaloneAuthorityChanged);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RetirementChallenge {
+            nonce: String,
+            expires_at: u64,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RetirementReceipt {
+            record: SignedRecord,
+        }
+        let mut body = serde_json::json!({"team_id":self.session.team_id,"device_id":own,
+            "public_key":self.session.key.public_key_b64u(),"authority_head":saved.authority.head_hash()});
+        let mut request = json_request("POST", "/v1/standalone/retirement/challenge", None, &body);
+        self.session.bind(&mut request, None);
+        let challenge: RetirementChallenge =
+            call(&self.session.url, &request).map_err(|error| match error {
+                ApiError::Relay {
+                    status: 401 | 403, ..
+                } => SyncError::StandaloneAuthorityChanged,
+                error => sync_error(error),
+            })?;
+        if challenge.expires_at <= unix_now()
+            || challenge.expires_at > unix_now().saturating_add(60)
+            || decode_b64u(&challenge.nonce)
+                .is_none_or(|n| n.len() != 32 || encode_b64u(&n) != challenge.nonce)
+        {
+            return Err(SyncError::StandaloneAuthorityChanged);
+        }
+        let signature = saved
+            .writer
+            .sign_retirement(
+                saved.authority.pin(),
+                writer,
+                saved.authority.head_hash(),
+                &challenge.nonce,
+            )
+            .map_err(invalid)?;
+        body["nonce"] = challenge.nonce.into();
+        body["signature"] = signature.into();
+        let mut request = json_request("POST", "/v1/standalone/retirement", None, &body);
+        self.session.bind(&mut request, None);
+        let receipt: RetirementReceipt =
+            call(&self.session.url, &request).map_err(|error| match error {
+                ApiError::Relay {
+                    status: 401 | 403 | 409,
+                    ..
+                } => SyncError::StandaloneAuthorityChanged,
+                error => sync_error(error),
+            })?;
+        saved
+            .authority
+            .verify_retirement_receipt(&receipt.record, own)
+            .map_err(invalid)?;
+        if self.cancelled() {
+            return Err(SyncError::Vault(crate::vault::VaultErrorKind::Locked));
+        }
+        standalone_store::platform_persist_own_denial(
+            self.session.url.as_str(),
+            &self.session.team_id,
+            own,
+            self.session.key.public_key(),
+            &receipt.record,
+        )
+        .map_err(invalid)?;
+        self.deny_local_writer();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,7 +752,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        authority.apply(&[add.clone()]).unwrap();
+        authority.apply(std::slice::from_ref(&add)).unwrap();
         authority.apply(&[add]).unwrap(); // lost publication response: exact retry
         let package = Handoff {
             pin: pin.clone(),
@@ -710,7 +862,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        authority.apply(&[revoke.clone()]).unwrap();
+        authority.apply(std::slice::from_ref(&revoke)).unwrap();
         authority.apply(&[revoke]).unwrap();
         assert!(!authority.verify_head(&head));
         assert!(authority.verify_historical_head(&head));
@@ -906,158 +1058,5 @@ mod tests {
                 .standalone_open(&recipient, "Second Mac", &writer.public_key(), 1, &sealed)
                 .is_none()
         );
-    }
-}
-
-/// A removal plan contains only this device's membership identity. It does not
-/// install writer authority, including when a revoked device cannot open sync.
-pub struct DeviceRemoval {
-    session: Arc<Session>,
-    cached: Option<Arc<Session>>,
-}
-impl DeviceRemoval {
-    pub(super) fn new(session: Arc<Session>) -> Self {
-        Self {
-            session,
-            cached: None,
-        }
-    }
-    pub(super) fn with_cached(session: Arc<Session>, cached: Option<Arc<Session>>) -> Self {
-        Self { session, cached }
-    }
-    pub fn is_standalone(&self) -> bool {
-        !self.session.key.is_account()
-    }
-    fn cancelled(&self) -> bool {
-        self.session.cancel.is_closed()
-            || self.cached.as_ref().is_some_and(|s| s.cancel.is_closed())
-    }
-    fn deny_local_writer(&self) {
-        let deny = |session: &Session| {
-            *lock(&session.standalone) = None;
-            if let Some(SignerSource::Shared(slot)) = &session.signer_keys {
-                *lock(slot) = None;
-            }
-            session.close();
-        };
-        deny(&self.session);
-        if let Some(cached) = &self.cached {
-            if cached.url.as_str() == self.session.url.as_str()
-                && cached.team_id == self.session.team_id
-                && cached.device_id() == self.session.device_id()
-                && cached.key.public_key() == self.session.key.public_key()
-            {
-                deny(cached);
-            }
-        }
-    }
-    /// A successful own removal is backed by a protected root-signed retirement
-    /// receipt. A generic refusal or an old classical token can never establish it.
-    pub fn execute(self, device_id: u64) -> Result<(), SyncError> {
-        if self.session.key.is_account() {
-            return super::devices::remove_device_on(&self.session, device_id);
-        }
-        let own = self.session.device_id().ok_or(SyncError::NotEnabled)?;
-        let loaded = standalone_store::platform_load_authenticated(
-            self.session.url.as_str(),
-            &self.session.team_id,
-            own,
-            self.session.key.public_key(),
-        );
-        let saved = match loaded {
-            Err(standalone_store::StoreError::Retired) if device_id == own => {
-                self.deny_local_writer();
-                return Ok(());
-            }
-            Ok(Some(saved)) => saved,
-            _ => return Err(SyncError::StandaloneEnrollmentRequired),
-        };
-        if self.cancelled() {
-            return Err(SyncError::Vault(crate::vault::VaultErrorKind::Locked));
-        }
-        if device_id != own {
-            if saved.authority.writer(device_id).is_none()
-                || saved.authority.live_writer(device_id).is_some()
-            {
-                return Err(SyncError::StandaloneAuthorityChanged);
-            }
-            return super::devices::remove_device_on(&self.session, device_id);
-        }
-        let writer = saved
-            .authority
-            .writer(own)
-            .ok_or(SyncError::StandaloneAuthorityChanged)?;
-        if writer.identity != self.session.key.public_key_b64u()
-            || writer.public_key != saved.writer.public_key()
-        {
-            return Err(SyncError::StandaloneAuthorityChanged);
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RetirementChallenge {
-            nonce: String,
-            expires_at: u64,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RetirementReceipt {
-            record: SignedRecord,
-        }
-        let mut body = serde_json::json!({"team_id":self.session.team_id,"device_id":own,
-            "public_key":self.session.key.public_key_b64u(),"authority_head":saved.authority.head_hash()});
-        let mut request = json_request("POST", "/v1/standalone/retirement/challenge", None, &body);
-        self.session.bind(&mut request, None);
-        let challenge: RetirementChallenge =
-            call(&self.session.url, &request).map_err(|error| match error {
-                ApiError::Relay {
-                    status: 401 | 403, ..
-                } => SyncError::StandaloneAuthorityChanged,
-                error => sync_error(error),
-            })?;
-        if challenge.expires_at <= unix_now()
-            || challenge.expires_at > unix_now().saturating_add(60)
-            || decode_b64u(&challenge.nonce)
-                .is_none_or(|n| n.len() != 32 || encode_b64u(&n) != challenge.nonce)
-        {
-            return Err(SyncError::StandaloneAuthorityChanged);
-        }
-        let signature = saved
-            .writer
-            .sign_retirement(
-                saved.authority.pin(),
-                writer,
-                saved.authority.head_hash(),
-                &challenge.nonce,
-            )
-            .map_err(invalid)?;
-        body["nonce"] = challenge.nonce.into();
-        body["signature"] = signature.into();
-        let mut request = json_request("POST", "/v1/standalone/retirement", None, &body);
-        self.session.bind(&mut request, None);
-        let receipt: RetirementReceipt =
-            call(&self.session.url, &request).map_err(|error| match error {
-                ApiError::Relay {
-                    status: 401 | 403 | 409,
-                    ..
-                } => SyncError::StandaloneAuthorityChanged,
-                error => sync_error(error),
-            })?;
-        saved
-            .authority
-            .verify_retirement_receipt(&receipt.record, own)
-            .map_err(invalid)?;
-        if self.cancelled() {
-            return Err(SyncError::Vault(crate::vault::VaultErrorKind::Locked));
-        }
-        standalone_store::platform_persist_own_denial(
-            self.session.url.as_str(),
-            &self.session.team_id,
-            own,
-            self.session.key.public_key(),
-            &receipt.record,
-        )
-        .map_err(invalid)?;
-        self.deny_local_writer();
-        Ok(())
     }
 }

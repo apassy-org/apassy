@@ -1619,7 +1619,7 @@ mod service_identity_tests {
             service_identities().read().unwrap()[origin],
             before.checked().unwrap().1
         );
-        install_service_identities(&[after.clone()]).unwrap();
+        install_service_identities(std::slice::from_ref(&after)).unwrap();
         assert_eq!(
             service_identities().read().unwrap()[origin],
             after.checked().unwrap().1

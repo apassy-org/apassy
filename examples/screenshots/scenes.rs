@@ -35,7 +35,7 @@ use eframe::egui;
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::fake_connect::{FakeConnect, StoreGuard, StoreRelay};
+use super::fake_connect::{FakeConnect, StoreGuard, StoreRelay, StoreSyncVerifier};
 use super::fake_relay::FakeRelay;
 use super::{PASS, item_draft};
 
@@ -77,6 +77,9 @@ impl StoreRelay for FakeRelay {
     }
     fn set_store_guard(&self, guard: StoreGuard) {
         FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: StoreSyncVerifier) {
+        FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }
 

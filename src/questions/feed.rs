@@ -98,7 +98,7 @@ const LEGACY_ACTION_BYTES: usize = 4096;
 const LEGACY_SIGNATURE_TEXT_BYTES: usize = 96;
 /// Canonical unpadded b64u of APQ2 plus one ML-DSA-65 signature.
 const OWNER_SIGNATURE_TEXT_BYTES: usize =
-    ((4 + super::owner_approval_v2::SIGNATURE_BYTES) * 4 + 2) / 3;
+    ((4 + super::owner_approval_v2::SIGNATURE_BYTES) * 4).div_ceil(3);
 /// Only the signature wrapper grows; action fields retain the original budget.
 pub const MAX_ACTION_BYTES: usize =
     LEGACY_ACTION_BYTES + OWNER_SIGNATURE_TEXT_BYTES - LEGACY_SIGNATURE_TEXT_BYTES;

@@ -480,7 +480,7 @@ impl StagingServer {
         })
     }
 }
-fn respond(mut request: tiny_http::Request, reply: Reply) {
+fn respond(request: tiny_http::Request, reply: Reply) {
     request.abort_input();
     let mut response = tiny_http::Response::from_data(reply.body).with_status_code(reply.status);
     for (name, value) in [

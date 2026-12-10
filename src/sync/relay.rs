@@ -5217,9 +5217,13 @@ mod tests {
             Err(SyncError::Damaged)
         );
         assert_eq!(
-            link_chain(2, &legacy.hash(), Some(3), &[current.clone()], |h| Ok(
-                h.verify_pq(pair.public_key().as_ref())
-            )),
+            link_chain(
+                2,
+                &legacy.hash(),
+                Some(3),
+                std::slice::from_ref(&current),
+                |h| Ok(h.verify_pq(pair.public_key().as_ref()))
+            ),
             Ok((3, current.hash()))
         );
         assert_eq!(

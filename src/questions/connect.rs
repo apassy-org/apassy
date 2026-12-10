@@ -643,13 +643,10 @@ impl Shared {
             };
             let mut enrollments = BTreeMap::new();
             for device in &devices {
-                match vault.owner_approval_enrollment(&device.uuid) {
-                    Ok(Some(enrollment)) => {
-                        enrollments.insert(device.uuid.clone(), enrollment);
-                    }
-                    // An unavailable or invalid enrollment cannot grant, but must not
-                    // block an otherwise authenticated denial.
-                    Ok(None) | Err(_) => {}
+                // An unavailable or invalid enrollment cannot grant, but must not
+                // block an otherwise authenticated denial.
+                if let Ok(Some(enrollment)) = vault.owner_approval_enrollment(&device.uuid) {
+                    enrollments.insert(device.uuid.clone(), enrollment);
                 }
             }
             (devices, enrollments)

@@ -59,7 +59,7 @@ use zeroize::Zeroizing;
 
 use apassy::sync::{
     Cancel, DEFAULT_RELAY_URL, PendingJoin, RelayCallError, RelayMember, SyncError, decode_b64u,
-    encode_b64u, verify_signature,
+    encode_b64u,
 };
 use apassy::vault::{
     MembershipPurpose, RelayMembership, TrustedDevice, TrustedDeviceKind, Vault, VaultErrorKind,
