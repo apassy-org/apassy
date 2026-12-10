@@ -1,5 +1,6 @@
 //! Supplies the native sync worker with the open account's verified policy.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -17,6 +18,9 @@ use super::shared::{self, HeadChecks, is_unlisted_signer};
 const REFRESH: Duration = Duration::from_secs(30 * 60);
 const WATCH: Duration = Duration::from_secs(15);
 const RETRY: Duration = Duration::from_secs(60);
+/// The shares are read at most this often while an owner window is visible (egui reads
+/// them every minute only while Settings › Connect shows; any visible window counts here).
+const VISIBLE_SHARES: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Session {
@@ -45,6 +49,8 @@ struct Job {
     relays: Vec<Linked>,
     refresh: bool,
     shares: bool,
+    /// Set by [`Feed::clear`] (a lock, another session): no further request of this job.
+    cancel: Arc<AtomicBool>,
 }
 
 struct Prepared {
@@ -85,6 +91,8 @@ pub struct Feed {
     shares_at: Option<Instant>,
     watched_until: Option<Instant>,
     visible: bool,
+    /// The cancel flag of the jobs of this session ([`Job::cancel`]).
+    cancel: Arc<AtomicBool>,
     needs_refresh: bool,
     relays: BTreeMap<String, RelayLink>,
     checks: HeadChecks,
@@ -129,6 +137,7 @@ impl Feed {
             shares_at: None,
             watched_until: None,
             visible: false,
+            cancel: Arc::new(AtomicBool::new(false)),
             needs_refresh: false,
             relays: BTreeMap::new(),
             checks: HeadChecks::default(),
@@ -148,9 +157,10 @@ impl Feed {
         self.wake();
     }
 
-    /// Select how often the feed reads shares: every minute while an owner window is visible,
-    /// every 30 minutes otherwise. A window that appears brings the next read forward, but
-    /// never to less than a minute after the last one, so windows that flicker send no requests.
+    /// Select how often the feed reads shares: every 5 minutes while an owner window is
+    /// visible, every 30 minutes otherwise. A window that appears brings the next read
+    /// forward, but never to less than 5 minutes after the last one, so windows that
+    /// flicker send no requests.
     pub(crate) fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible {
             return false;
@@ -160,7 +170,7 @@ impl Feed {
             self.next_shares = self
                 .next_shares
                 .zip(self.shares_at)
-                .map(|(next, at)| next.min(at + RETRY));
+                .map(|(next, at)| next.min(at + VISIBLE_SHARES));
         }
         true
     }
@@ -170,6 +180,9 @@ impl Feed {
     }
 
     pub(crate) fn clear(&mut self, host: &Host) {
+        // The job on its way sends no further request; the next session gets a new flag.
+        self.cancel.store(true, Ordering::SeqCst);
+        self.cancel = Arc::new(AtomicBool::new(false));
         let relays = host
             .sync
             .relay_cache
@@ -244,7 +257,7 @@ impl Feed {
 
     pub(crate) fn poll(&mut self, host: &mut Host) {
         let account = host.connect_session();
-        let epoch = host.session().epoch().or_else(|| account.start_epoch());
+        let epoch = host.sync_epoch().or_else(|| account.start_epoch());
         let signer = account.signer().filter(|_| account.epoch() == epoch);
         let session = epoch.zip(signer.as_ref()).map(|(epoch, signer)| Session {
             epoch,
@@ -271,6 +284,7 @@ impl Feed {
         let statuses = host.sync.worker.statuses();
         let now = Instant::now();
         let mut check_due = false;
+        let mut asked_list = false;
         let mut ended = Vec::new();
         if let (Some(prepared), Some(listed)) = (&self.prepared, &self.listed) {
             for Target {
@@ -336,6 +350,7 @@ impl Feed {
                     } else {
                         None
                     };
+                    asked_list |= asked.is_some();
                     note_list(relay, shared, listed.verified_at, asked);
                     Some(if unlisted && quiet {
                         ShareNotice::Checking
@@ -358,7 +373,10 @@ impl Feed {
                 }
             }
             host.sync.worker.set_account(Some(account.slot()));
-            if changed || shares_read {
+            // A new policy or plan, or the list that a shared store waited for, starts the
+            // schedule again. A plain read of the shares does not: it would end the
+            // worker's backoff and waits each time.
+            if restarts_sync(changed, asked_list) {
                 host.sync.worker.reset();
             }
         }
@@ -411,7 +429,13 @@ impl Feed {
         }
         if refresh_shares {
             self.shares_at = Some(now);
-            self.next_shares = Some(now + if self.visible { RETRY } else { REFRESH });
+            self.next_shares = Some(
+                now + if self.visible {
+                    VISIBLE_SHARES
+                } else {
+                    REFRESH
+                },
+            );
         }
         self.relays = links;
         self.active = self
@@ -421,6 +445,7 @@ impl Feed {
                 relays,
                 refresh,
                 shares: refresh_shares,
+                cancel: Arc::clone(&self.cancel),
             })
             .is_ok();
     }
@@ -488,6 +513,13 @@ fn prepare(
     )
 }
 
+/// Whether a round of the feed starts the sync schedule again: a new policy or plan, or
+/// the list that a shared store waited for. Not a plain read of the shares, which comes
+/// every 5 minutes while a window shows and would end the worker's backoff and waits.
+fn restarts_sync(changed: bool, asked_list: bool) -> bool {
+    changed || asked_list
+}
+
 fn list_time(shared: bool, plain: Option<Instant>, share: Option<Instant>) -> Option<Instant> {
     if shared { share } else { plain }
 }
@@ -507,18 +539,21 @@ fn run(
     Option<Box<ShareStatus>>,
 ) {
     let mut shares = None;
+    // A lock or another session ends the job before each request. The Connect client
+    // cannot stop a request on its way (each call has its own deadline).
+    let current = || !job.cancel.load(Ordering::SeqCst) && job.session.is_current(account);
     let plan = account.with_account(|open| {
-        if !job.session.is_current(account) {
+        if !current() {
             return Err(ConnectError::SignedOut);
         }
         let (prepared, local, own) = prepare(open, &job, account);
         reply(Reply::Prepared(job.session.clone(), prepared));
-        let plan = if job.refresh {
+        let plan = if job.refresh && current() {
             Some(StorePlan::from_view(&open.view()?.plan))
         } else {
             None
         };
-        if job.shares && job.session.is_current(account) {
+        if job.shares && current() {
             shares = open.refresh_shares_with(&local, &own).ok().map(Box::new);
         }
         Ok(plan)
@@ -549,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn a_visible_window_reads_shares_sooner_but_at_most_once_a_minute() {
+    fn a_visible_window_reads_shares_sooner_but_at_most_every_five_minutes() {
         let host = Host::idle();
         let mut feed = Feed::spawn(host.connect_session(), Arc::new(|_| {}));
         // Without a signal the feed uses the hidden rate.
@@ -565,12 +600,12 @@ mod tests {
         feed.shares_at = Some(read);
         feed.next_shares = Some(read + REFRESH);
         assert!(feed.set_visible(true));
-        assert_eq!(feed.next_shares, Some(read + RETRY));
+        assert_eq!(feed.next_shares, Some(read + VISIBLE_SHARES));
         // Hiding keeps the time; showing again does not bring it forward.
         assert!(feed.set_visible(false));
-        assert_eq!(feed.next_shares, Some(read + RETRY));
+        assert_eq!(feed.next_shares, Some(read + VISIBLE_SHARES));
         assert!(feed.set_visible(true));
-        assert_eq!(feed.next_shares, Some(read + RETRY));
+        assert_eq!(feed.next_shares, Some(read + VISIBLE_SHARES));
         assert!(!feed.set_visible(true));
 
         // An earlier time, for example a retry after an error, stays.
@@ -579,6 +614,13 @@ mod tests {
         feed.set_visible(true);
         assert_eq!(feed.next_shares, Some(read + Duration::from_secs(5)));
         feed.stop().join().unwrap();
+    }
+
+    #[test]
+    fn a_plain_read_of_the_shares_keeps_the_sync_schedule() {
+        assert!(!restarts_sync(false, false));
+        assert!(restarts_sync(true, false));
+        assert!(restarts_sync(false, true));
     }
 
     #[test]

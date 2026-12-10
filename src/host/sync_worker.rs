@@ -1423,6 +1423,13 @@ impl SyncWorker {
         self.shared.wake_waiter();
     }
 
+    /// Follow `vault` for the same open vault, without a new schedule: the push of a lock
+    /// click holds the vault outside the shared slot ([`crate::host::sync::LockPush`]),
+    /// and the worker must not take the empty shared slot for a lock.
+    pub(crate) fn follow_vault(&self, vault: SharedVault) {
+        lock(&self.shared.plan).vault = Some(vault);
+    }
+
     /// The synced vaults of the list, through a folder or through the relay. Wakes the
     /// thread when they changed.
     pub(crate) fn set_synced_all(&self, synced: Vec<(String, VaultSync)>) {
