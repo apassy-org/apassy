@@ -1,4 +1,4 @@
-0	smoke-test: desktop model check passed. This check does not open a window.|smoke-test: owner vault round trip passed. No real credentials were used.	--smoke-test
+0	smoke-test: host engine check passed. This check does not open a window.|smoke-test: owner vault round trip passed. No real credentials were used.	--smoke-test
 0	the Apassy owner command line	--help
 0	Usage: apassy owner	owner --help
 0	the CLI of the Apassy team relay	team --help
