@@ -10,10 +10,12 @@ struct ModelInstallSection: View {
     @State private var confirmInstall = false
 
     var body: some View {
-        Group {
-            if hasContent {
-                Section("Local model") { content }
-            }
+        // The section always exists, so its task loads the install info; it has rows
+        // and a header only when there is something to show.
+        Section {
+            if hasContent { content }
+        } header: {
+            if hasContent { Text("Local model") }
         }
         .task(id: progress) { info = await model.modelInstallInfo() }
         .confirmationDialog("Install the local model?", isPresented: $confirmInstall, titleVisibility: .visible) {
