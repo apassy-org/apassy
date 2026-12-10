@@ -224,6 +224,7 @@ impl RunChecks {
 }
 
 pub struct QuestionDesk {
+    cards: super::cards::CardDesk,
     vault: SharedVault,
     queue: Option<Arc<ApprovalQueue>>,
     prompt: Arc<OwnerPrompt>,
@@ -243,12 +244,29 @@ impl QuestionDesk {
         host.cards()
             .set_run_checks(RunChecks(Arc::downgrade(&state)));
         Self {
+            cards: host.cards().clone(),
             vault: host.session().shared_vault(),
             queue,
             prompt,
             state,
             wake,
         }
+    }
+
+    /// Claim the active check when the owner acts on it.
+    pub fn mark_engaged(&self, id: &str, passphrase: bool) -> bool {
+        let mut state = lock(&self.state);
+        let Some(attempt) = state.attempt.as_mut().filter(|attempt| attempt.checking()) else {
+            return false;
+        };
+        if !self
+            .prompt
+            .mark_engaged(id, attempt.view.id, &["question", "credential"], passphrase)
+        {
+            return false;
+        }
+        attempt.automatic = false;
+        true
     }
 
     pub fn tick(&self) {
@@ -505,13 +523,24 @@ impl QuestionDesk {
             return Err(QuestionError::Changed);
         }
         if automatic
+            && state
+                .priority_cards
+                .iter()
+                .any(|card| card.upgrade().is_some_and(|card| card.showing()))
+        {
+            let can_handoff = !state.attempt.as_ref().is_some_and(|attempt| {
+                attempt.checking() && (!attempt.automatic || attempt.committing)
+            });
+            drop(state);
+            if can_handoff {
+                self.cards.prioritize_waiting_for_run(id);
+            }
+            return Err(QuestionError::NotOffered);
+        }
+        if automatic
             && (pending.first().is_none_or(|(head, _)| head.id != id)
                 || state.credential_first(run, *left)
                 || state.auto_started.contains(&id)
-                || state
-                    .priority_cards
-                    .iter()
-                    .any(|card| card.upgrade().is_some_and(|card| card.showing()))
                 || run.question.reason == ReasonKind::CloudAgent
                 || run.question.classifiable_item().is_some()
                 || window_covers)
@@ -1175,6 +1204,7 @@ mod tests {
         cards: super::super::cards::CardDesk,
         prompt: Arc<OwnerPrompt>,
         events: mpsc::Receiver<Value>,
+        card_wakes: mpsc::Receiver<Topic>,
     }
 
     impl ServicePriorityFixture {
@@ -1194,15 +1224,23 @@ mod tests {
                     send.send(serde_json::to_value(event).unwrap()).unwrap();
                 },
             )));
+            let (cards, _) = super::super::cards::CardDesk::fake();
             let desk = QuestionDesk {
+                cards: cards.clone(),
                 vault,
                 queue: Some(Arc::clone(&queue)),
                 prompt: Arc::clone(&prompt),
                 state: Arc::new(Mutex::new(State::default())),
                 wake: Arc::new(|_| {}),
             };
-            let (cards, _) = super::super::cards::CardDesk::fake();
-            cards.attach_test_prompt(epoch, Arc::clone(&prompt));
+            let (wake, card_wakes) = mpsc::channel();
+            cards.attach_test_prompt(
+                epoch,
+                Arc::clone(&prompt),
+                Arc::new(move |topic| {
+                    let _ = wake.send(topic);
+                }),
+            );
             cards.set_run_checks(RunChecks(Arc::downgrade(&desk.state)));
             Self {
                 _dir: dir,
@@ -1213,6 +1251,7 @@ mod tests {
                 cards,
                 prompt,
                 events,
+                card_wakes,
             }
         }
 
@@ -1340,6 +1379,92 @@ mod tests {
     }
 
     #[test]
+    fn card_before_automatic_start_takes_priority() {
+        use super::super::cards::{CardAnswer, CardEnd};
+        let fixture = ServicePriorityFixture::new();
+        let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+        let mut ticket = fixture.post(false);
+        assert_eq!(fixture.card_wakes.try_recv(), Ok(Topic::Cards));
+        assert!(
+            serde_json::to_value(fixture.cards.snapshot()).unwrap()["interrupted_run"].is_null()
+        );
+        assert_eq!(
+            fixture.start_run(&run, true),
+            Err(QuestionError::NotOffered)
+        );
+        assert_eq!(fixture.card_wakes.try_recv(), Ok(Topic::Cards));
+        let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+        assert_eq!(snapshot["interrupted_run"], run.id);
+        assert_eq!(snapshot["questions"][0]["priority"], true);
+        assert_eq!(snapshot["questions"][0]["auto_start"], true);
+        assert!(!lock(&fixture.desk.state).auto_started.contains(&run.id));
+
+        let id = snapshot["questions"][0]["id"].as_u64().unwrap();
+        fixture
+            .cards
+            .answer_with_choice(fixture.gate.clone(), id, CardAnswer::Allow, None, true)
+            .unwrap();
+        let check = fixture.event("check");
+        assert_eq!(check["subject"], "card");
+        assert!(fixture.pass(&check));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ticket
+            .try_take()
+            .is_none_or(|end| !matches!(end, CardEnd::Passed(_)))
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fixture.queue.is_waiting(&run));
+        assert!(fixture.queue.ends_since(0).0.is_empty());
+        fixture.desk.shutdown();
+        fixture.queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+    }
+
+    #[test]
+    fn untouched_automatic_passphrase_yields_but_owner_input_makes_it_busy() {
+        use super::super::owner_prompt::PromptOutcome;
+        for engaged in [false, true] {
+            let fixture = ServicePriorityFixture::new();
+            let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+            fixture.start_run(&run, true).unwrap();
+            let touch = fixture.event("check");
+            assert!(fixture.prompt.finish(
+                touch["check_id"].as_str().unwrap(),
+                PromptOutcome::Unavailable
+            ));
+            let field = fixture.event("check");
+            let check_id = field["check_id"].as_str().unwrap();
+            assert_eq!(field["method"], "passphrase");
+            assert!(!fixture.cards.is_busy());
+            assert!(
+                !fixture
+                    .desk
+                    .mark_engaged(touch["check_id"].as_str().unwrap(), true)
+            );
+            if engaged {
+                assert!(fixture.desk.mark_engaged(check_id, true));
+                assert!(fixture.cards.is_busy());
+            }
+            let _ticket = fixture.post(false);
+            let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+            if engaged {
+                assert!(snapshot["interrupted_run"].is_null());
+                assert!(fixture.prompt.finish(check_id, PromptOutcome::Cancelled));
+            } else {
+                assert_eq!(snapshot["interrupted_run"], run.id);
+                assert_eq!(fixture.event("cancel")["check_id"], check_id);
+                assert!(!fixture.prompt.finish(check_id, PromptOutcome::Cancelled));
+            }
+            assert!(fixture.queue.is_waiting(&run));
+            fixture.desk.shutdown();
+            fixture.queue.invalidate_all();
+            assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+        }
+    }
+
+    #[test]
     fn a_card_does_not_interrupt_a_clicked_or_committing_run_or_spend_its_check() {
         use super::super::cards::CardAnswer;
 
@@ -1400,6 +1525,7 @@ mod tests {
                 },
             )));
             let desk = QuestionDesk {
+                cards: super::super::cards::CardDesk::default(),
                 vault,
                 queue: Some(Arc::clone(&queue)),
                 prompt: Arc::clone(&prompt),
@@ -1456,6 +1582,7 @@ mod tests {
             },
         )));
         let desk = QuestionDesk {
+            cards: super::super::cards::CardDesk::default(),
             vault,
             queue: Some(Arc::clone(&queue)),
             prompt: Arc::clone(&prompt),
@@ -1562,6 +1689,7 @@ mod tests {
         let (next, waiter) = wait(&work.queue, "Next agent", Duration::from_secs(10));
         let next_view = view(&entry(&next));
         let desk = QuestionDesk {
+            cards: super::super::cards::CardDesk::default(),
             vault,
             queue: Some(Arc::clone(&work.queue)),
             prompt: Arc::clone(&work.prompt),

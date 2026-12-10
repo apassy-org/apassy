@@ -12,7 +12,9 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   other Mac. `notification_key` identifies the remote request to open after a click.
   `rows` supplies plain-text `label` and `value` fields with a `kind` for each
   row. The kinds are `value`, `delete`, `production`, `destinations`, `origin`,
-  `recipient`, and `detail`. The panel keeps `detail` rows in Details. It places
+  `recipient`, `target`, and `detail`. A `target` row contains an account,
+  credential, or similar value that the panel shows in full. Each destination
+  and recipient gets its own row. The panel keeps `detail` rows in Details. It places
   `warnings` outside the scroll area and shows `mail_body` in a separate box.
   `choices` lists the plain-text `label` and `detail` of each account. Its index
   identifies the account. `auto_start` gives the panel permission to start one
@@ -20,8 +22,8 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 - `attempt`. The current or last answer attempt, or null. It uses the
   [questions attempt fields](questions.md). The card answer `allow` appears as
   `once` in the attempt.
-- `interrupted_run`. The run ID whose automatic check ended for a service card,
-  or null. Cards with `priority: true` go in front of this run. The run stays
+- `interrupted_run`. The run ID whose automatic check ended or was blocked
+  before it started for a service card, or null. Cards with `priority: true` go in front of this run. The run stays
   in the queue.
 
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
@@ -40,13 +42,19 @@ Use `post_choice(card, choices)` to post an account list. An empty list returns
 `Denied`. A single account behaves like `post` for that account. After
 `try_take` returns `Passed`, `chosen()` gives the index for a choice card.
 Other results leave `chosen()` empty. `is_busy()` reports a waiting service
-card, a check that the owner started with a click, or a run answer that started
-its commit. An automatic check and a local list entry that only waits do not
-make the desk busy.
+card, a check that the owner started or acted on, or a run answer that started
+its commit. Selecting Use Passphrase, first entering text, or submitting the
+passphrase makes an automatic check the owner's. An untouched automatic check
+and a local list entry that only waits do not make the desk busy.
+
+Posting more than 256 facts returns `Denied`. The core keeps all facts for a
+card that fits this count. If a target value exceeds the display limit of 2,000
+characters, `can_allow` is false and Rust refuses Allow. An untyped service
+fact can contain a target, so the same limit applies to every service fact.
 
 The panel sends `auto: true` only for an eligible service card at the front
-of the queue. Browser debugging and cards with several accounts require an
-explicit answer. An automatic check cannot use an open owner window. If the
+of the queue. Browser debugging, cards with several accounts, and cards with
+more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
 existing browser gesture, AutoFill, browser debugging, or local owner policy
@@ -72,7 +80,7 @@ Rust removes the card and discards later proof. The service checks its own
 request again before it uses a proof. Its service keeps the secret values.
 
 A mail task presents From, all recipients, Subject, Purpose, and the complete
-body. Allow stays off until the end of the body is visible. Allow lets Bouncer
+body. Allow stays off until the end of the body is visible. Allow lets Apassy
 decide individual sends.
 
 `{"op":"notification_activation"}` reads one pending notification click. The

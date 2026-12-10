@@ -745,6 +745,10 @@ impl NotificationCenter {
     /// UI must clear its previous selection for Requests, and must not substitute
     /// the newest waiting item. No method here can approve or unlock a vault.
     pub fn take_activation(&self) -> Option<NotificationDestination> {
+        self.take_activation_for(false)
+    }
+
+    fn take_activation_for(&self, native: bool) -> Option<NotificationDestination> {
         let route = {
             let mut routing = self
                 .shared
@@ -756,7 +760,7 @@ impl NotificationCenter {
         };
         Some(
             route.map_or(NotificationDestination::Requests, |destination| {
-                self.revalidate_destination(&destination)
+                self.revalidate_destination_for(&destination, native)
             }),
         )
     }
@@ -767,6 +771,14 @@ impl NotificationCenter {
     pub fn revalidate_destination(
         &self,
         destination: &NotificationDestination,
+    ) -> NotificationDestination {
+        self.revalidate_destination_for(destination, false)
+    }
+
+    fn revalidate_destination_for(
+        &self,
+        destination: &NotificationDestination,
+        native: bool,
     ) -> NotificationDestination {
         if matches!(
             destination,
@@ -799,9 +811,10 @@ impl NotificationCenter {
             .vault
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if vault
-            .as_ref()
-            .is_some_and(|open| open.path() == vault_path && open.is_locked())
+        if native
+            && vault
+                .as_ref()
+                .is_some_and(|open| open.path() == vault_path && open.is_locked())
         {
             return NotificationDestination::Unlock;
         }
@@ -1606,7 +1619,7 @@ impl crate::host::Host {
 
     /// The watcher wakes Questions when a click is ready.
     pub fn take_activation(&self) -> Option<NotificationDestination> {
-        self.notifications.as_ref()?.take_activation()
+        self.notifications.as_ref()?.take_activation_for(true)
     }
 }
 
@@ -1742,14 +1755,31 @@ mod tests {
             vault_path: path,
             session_epoch: epoch,
         };
+        let click = || {
+            let mut routing = center.shared.routing.lock().unwrap();
+            let token = "synthetic-click".to_owned();
+            routing.routes.insert(token.clone(), finished.clone());
+            routing.activations.push_back(token);
+        };
+        click();
+        assert_eq!(
+            center.take_activation_for(true),
+            Some(NotificationDestination::Requests)
+        );
+        vault.lock().unwrap().as_mut().unwrap().lock().unwrap();
+        click();
+        assert_eq!(
+            center.take_activation(),
+            Some(NotificationDestination::Requests)
+        );
         assert_eq!(
             center.revalidate_destination(&finished),
             NotificationDestination::Requests
         );
-        vault.lock().unwrap().as_mut().unwrap().lock().unwrap();
+        click();
         assert_eq!(
-            center.revalidate_destination(&finished),
-            NotificationDestination::Unlock
+            center.take_activation_for(true),
+            Some(NotificationDestination::Unlock)
         );
         assert_eq!(
             center.revalidate_destination(&NotificationDestination::Missed),

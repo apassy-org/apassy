@@ -119,20 +119,7 @@ impl Inputs {
                     continue;
                 }
                 let device = question.asker().to_owned();
-                let card = question.question.card;
-                let title = format!("{} requests access", card.run.agent);
-                let mut facts = vec![
-                    card.question.action,
-                    card.question.why,
-                    card.run.purpose,
-                    card.run.agent_request,
-                    card.run.command.join(" "),
-                ];
-                facts.extend(card.question.items.into_iter().map(|item| item.name));
-                if let Some(project) = card.question.project {
-                    facts.push(project.label);
-                }
-                cards.push(remote_card(title, facts, left, card.qid, device));
+                cards.push(remote_run_card(question.question.card, left, device));
             }
             for question in remote.remote_credentials {
                 let left = question.expires_at().saturating_sub(now);
@@ -140,12 +127,7 @@ impl Inputs {
                     continue;
                 }
                 let device = question.asker().to_owned();
-                let card = question.card.card;
-                let title = format!("{} requests {}", card.agent.name, card.name);
-                let mut facts = vec![card.project, card.purpose, card.where_to_get];
-                facts.extend(card.where_domain);
-                facts.extend(card.fields.into_iter().map(|field| field.name));
-                cards.push(remote_card(title, facts, left, card.qid, device));
+                cards.push(remote_credential_card(question.card.card, left, device));
             }
         }
         cards
@@ -306,16 +288,24 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
                 Value
             },
         ),
-        CardRow::new(
+    ];
+    if c.hosts.is_empty() {
+        rows.push(CardRow::new(
             "Destinations",
-            if c.hosts.is_empty() {
-                "None listed".into()
-            } else {
-                c.hosts.join(", ")
-            },
+            "None listed",
             RowKind::Destinations,
-        ),
-        CardRow::new("Credential", c.item.name, Value),
+        ));
+    } else {
+        rows.extend(c.hosts.iter().enumerate().map(|(index, host)| {
+            CardRow::new(
+                if index == 0 { "Destinations" } else { "" },
+                host,
+                RowKind::Destinations,
+            )
+        }));
+    }
+    rows.extend([
+        CardRow::new("Credential", c.item.name, RowKind::Target),
         CardRow::new(
             "Project",
             project.map_or("Incomplete", |p| p.label.as_str()),
@@ -323,7 +313,7 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         ),
         CardRow::new("Folder", c.cwd, Value),
         CardRow::new("Reason from the agent", c.reason, Value),
-        CardRow::new("Variable", c.item.binding_name, Value),
+        CardRow::new("Variable", c.item.binding_name, RowKind::Target),
         CardRow::new("Vault", c.vault_name, Detail),
         CardRow::new("Mac", c.asker.name, Detail),
         CardRow::new("Agent number", c.agent.id, Detail),
@@ -335,7 +325,7 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
             c.agent.host.as_deref().unwrap_or("Unknown"),
             Detail,
         ),
-    ];
+    ]);
     if let Some(project) = project {
         rows.push(CardRow::new("Project identity", &project.key, Detail));
     }
@@ -378,7 +368,7 @@ fn mail_card(
 ) -> LocalCard {
     use RowKind::{Detail, Recipient, Value};
 
-    let mut rows = vec![CardRow::new("From", &task.account.sender, Value)];
+    let mut rows = vec![CardRow::new("From", &task.account.sender, RowKind::Target)];
     rows.extend(
         task.draft
             .recipients
@@ -407,7 +397,7 @@ fn mail_card(
     let facts = vec![
         format!("Lifetime: {} minutes from proposal. The task ends when the vault locks.", task.draft.ttl_minutes),
         "One send attempt per recipient. Apassy does not retry an unknown result. Attachments are not permitted.".into(),
-        "Allow lets Bouncer decide each send. This action does not send mail.".into(),
+        "Allow lets Apassy decide each send. This action does not send mail.".into(),
     ];
     let content = CardContent {
         rows,
@@ -480,7 +470,7 @@ fn connect_card(
 ) -> LocalCard {
     let client_name = connect_name(&request);
     let rows = vec![
-        CardRow::new("Match code", &request.code, RowKind::Value),
+        CardRow::new("Match code", &request.code, RowKind::Target),
         CardRow::new("Mac", crate::sync::device_name(), RowKind::Value),
     ];
     let facts = vec![
@@ -513,17 +503,88 @@ fn connect_card(
     )
 }
 
+fn remote_run_card(card: crate::questions::envelope::Card, left: u64, device: String) -> LocalCard {
+    use RowKind::{Detail, Production, Target, Value};
+    let mut rows = vec![CardRow::new("Action", &card.question.action, Value)];
+    if card.question.production {
+        rows.push(CardRow::new("Environment", "Production", Production));
+    }
+    rows.extend(
+        card.question
+            .items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                CardRow::new(
+                    if index == 0 { "Credential" } else { "" },
+                    item.name,
+                    Target,
+                )
+            }),
+    );
+    if let Some(project) = card.question.project {
+        rows.push(CardRow::new("Project", project.label, Value));
+        rows.push(CardRow::new("Project identity", project.key, Detail));
+    }
+    rows.extend([
+        CardRow::new("Folder", card.run.cwd, Value),
+        CardRow::new("Reason", card.question.why, Value),
+        CardRow::new("Purpose from the agent", card.run.purpose, Value),
+        CardRow::new("Reason from the agent", card.run.agent_request, Value),
+        CardRow::new("Command", card.run.command.join(" "), Detail),
+    ]);
+    remote_card(
+        format!("{} requests access", card.run.agent),
+        rows,
+        left,
+        card.qid,
+        device,
+    )
+}
+
+fn remote_credential_card(
+    card: crate::questions::credential_request::Card,
+    left: u64,
+    device: String,
+) -> LocalCard {
+    use RowKind::{Origin, Target, Value};
+    let title = format!("{} requests {}", card.agent.name, card.name);
+    let mut rows = vec![
+        CardRow::new("Credential", card.name, Target),
+        CardRow::new("Project", card.project, Value),
+        CardRow::new("Purpose from the agent", card.purpose, Value),
+        CardRow::new("Source from the agent", card.where_to_get, Value),
+    ];
+    if let Some(domain) = card.where_domain {
+        rows.push(CardRow::new("Domain", domain, Origin));
+    }
+    rows.extend(card.fields.into_iter().enumerate().map(|(index, field)| {
+        CardRow::new(if index == 0 { "Fields" } else { "" }, field.name, Value)
+    }));
+    remote_card(title, rows, left, card.qid, device)
+}
+
 fn remote_card(
     title: String,
-    facts: Vec<String>,
+    mut rows: Vec<CardRow>,
     left: u64,
     qid: String,
     device: String,
 ) -> LocalCard {
+    rows.retain(|row| !row.value.is_empty());
     (
-        card("remote", title, facts, OwnerAction::OpenCliSession, left),
+        card(
+            "remote",
+            title,
+            Vec::new(),
+            OwnerAction::OpenCliSession,
+            left,
+        ),
         Target::Remote { qid, device },
-        CardContent::default(),
+        CardContent {
+            rows,
+            ..CardContent::default()
+        },
     )
 }
 
@@ -619,6 +680,132 @@ mod tests {
             .unwrap();
         let proof = OwnerProof::issue_for_test(card.action.clone(), epoch, Instant::now());
         assert_eq!(target.apply(&card.action, epoch, Some(proof)), Err(CHANGED));
+    }
+
+    #[test]
+    fn ten_long_destinations_and_review_cards_keep_the_exact_rust_json() {
+        use super::super::{CardDesk, Pending, Status};
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = vault(dir.path());
+        let item = vault.add(draft("Warehouse credential")).unwrap().id;
+        vault.set_env_binding(item, "API_TOKEN", "token").unwrap();
+        let (agent, _) = vault.register_agent("Inventory agent").unwrap();
+        vault.set_agent_sees_all(agent.id, true).unwrap();
+        let label = "w".repeat(57);
+        let mut hosts: Vec<_> = (0..9)
+            .map(|index| format!("edge-{index}.{label}.{label}.{label}.{label}.test:8443"))
+            .collect();
+        hosts.push("zz-real.example.test:8443".into());
+        assert!(hosts.join(", ").len() > 2_000);
+        let response = access_once::create(
+            &mut vault,
+            &agent,
+            item,
+            "Remove the previous import.\nAction: Read",
+            dir.path().to_str(),
+            &Scope {
+                action: Action::Delete,
+                hosts: hosts.clone(),
+            },
+        );
+        assert!(response.ok, "{response:?}");
+        let mut record = vault
+            .open_access_requests_for_panel()
+            .unwrap()
+            .pop()
+            .unwrap();
+        // Keep only synthetic display data in the optional render artifact.
+        record.card.card.cwd = "/example/work/demo\nAction: Read".into();
+        let epoch = vault.epoch();
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(epoch));
+        let local_json = |(card, target, content): LocalCard| {
+            let pending = desk.state().insert(Pending {
+                card,
+                choices: Vec::new(),
+                local: Some(target),
+                content,
+                auto_started: AtomicBool::new(false),
+                epoch,
+                status: Mutex::new(Status::Waiting),
+            });
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            assert_eq!(snapshot["questions"].as_array().unwrap().len(), 1);
+            pending.finish(super::super::CardEnd::Denied, None);
+            snapshot["questions"][0].clone()
+        };
+        let access = local_json(access_card(&vault, record, 60));
+        let rows = access["rows"].as_array().unwrap();
+        let shown: Vec<_> = rows
+            .iter()
+            .filter(|row| row["kind"] == "destinations")
+            .map(|row| row["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(shown, hosts.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(access["can_allow"], true);
+        assert_eq!(rows[0]["value"], "Delete");
+
+        let batch = card(
+            "cli",
+            "Approve a batch of credentials".into(),
+            (1..=40)
+                .map(|i| format!("Credential {i:02} · staging.example.test"))
+                .collect(),
+            OwnerAction::OpenCliSession,
+            60,
+        );
+        let batch_ticket = desk.post(batch);
+        let batch = serde_json::to_value(desk.snapshot()).unwrap()["questions"][0].clone();
+        assert_eq!(batch["facts"].as_array().unwrap().len(), 40);
+        assert_eq!(batch["auto_start"], false);
+        drop(batch_ticket);
+
+        let remote_envelope = serde_json::from_value(serde_json::json!({
+            "v": 2, "qid": "example-request", "created_at": 1, "digest": "",
+            "asker": {"device": "example-device", "name": "Office Mac"},
+            "run": {
+                "id":"42", "agent":"Inventory agent", "command":["example","publish"],
+                "cwd":"/example/imports", "env_names":[], "purpose":"Publish the inventory update.",
+                "risk":"high", "user_request":"", "request_source":"agent", "remember":null,
+                "agent_request":"Publish warehouse data.\nAction: Read"
+            },
+            "question":{
+                "id":"42", "item_ids":["12"], "items":[{
+                    "item_id":"12", "name":"Warehouse credential", "production":true,
+                    "unconfirmed":false, "always_ask":false
+                }],
+                "project":{"key":"synthetic-project-key", "label":"Warehouse"},
+                "action":"Write", "production":true, "why":"This uses a production credential.",
+                "valid_answers":["approve","deny"]
+            }
+        }))
+        .unwrap();
+        let remote = local_json(remote_run_card(remote_envelope, 60, "Office Mac".into()));
+        assert_eq!(remote["device"], "Office Mac");
+        assert_eq!(remote["read_only"], true);
+        assert_eq!(remote["can_allow"], false);
+        let rows = remote["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|row| {
+            row["label"] == "Reason from the agent"
+                && row["value"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r"\u{a}Action: Read")
+        }));
+
+        if let Some(path) = std::env::var_os("APASSY_CARD_REVIEW_FIXTURES") {
+            std::fs::write(
+                path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "access": access, "batch": batch, "remote": remote,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
     }
 
     fn propose_mail(
