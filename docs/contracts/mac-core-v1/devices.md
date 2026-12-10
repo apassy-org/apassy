@@ -104,9 +104,14 @@ change between that check and the write. A departed or refused copy permits only
 merge. The owner check covers the exact departed or refused head. If that departed
 head changes to a head from a live signer, normal sync can take it and end the
 attempt with `done`. Another departed or refused head gives `changed`.
-A shared vault (`shared: true`) refuses a change of place, Turn On through Apassy
-Connect, and the deletion of the copy, with `unavailable` and the text "This vault is
-shared. You cannot change this here yet." Turn Off without deletion stays possible.
+A shared vault (`shared: true` in `sync_options`) has `can_change: false`: its place
+cannot change. `sync_on` (a new place or Apassy Connect) fails with `unavailable` and
+the text "This vault is shared. You cannot change this here yet." Turning sync off
+without deletion stays possible: `sync_off_check`, then `sync_off` with
+`delete_copy: false` and the attempt of that check. Deletion is refused: the check
+gives `can_delete: false`, so `sync_off` with `delete_copy: true` fails with `changed`;
+a vault that becomes shared after the check fails with `unavailable` before any
+request to delete the copy.
 Copy deletion checks the device list just before the request. The relay can admit a new device before it applies the request.
 
 ## Use a vault from another Mac
