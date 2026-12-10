@@ -105,7 +105,8 @@ fn unavailable_services_refuse_all_three_socket_requests_promptly() {
         // S10-04 serves owner.sock: a command without a valid session is refused before any card.
         assert_eq!(owner["code"], "session_required");
         assert_eq!(browser["code"], "stopped");
-        assert_eq!(platform["result"]["error"]["code"], "stopped");
+        // S10-06 serves the platform socket: an unknown operation is refused at once.
+        assert_eq!(platform["result"]["error"]["code"], "unsupported");
         return;
     }
     let dir = private_dir();

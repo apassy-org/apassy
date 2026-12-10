@@ -64,7 +64,32 @@ func appexWireTests() {
     let assertCall = PasskeyAssertCall(id: 3, rpId: "example.com", credentialId: credential, clientDataHash: hash32)
     expect((try? encodeCall(assertCall)).flatMap { try? checkRequest($0) }?.op == .passkeyAssert, "the bridge accepts an assertion of the extension")
     expect((try? encodeCall(IdentitiesCall())).flatMap { try? checkRequest($0) }?.op == .credentialIdentities, "the bridge accepts the identity call")
-    expect((try? encodeCall(ItemCall(op: "autofill_code", id: 9))).flatMap { try? checkRequest($0) }?.op == .autofillCode, "the bridge accepts a code call")
+    let vault = String(repeating: "a1", count: 32)
+    let choice = FillSelection(vault: vault, service: "https://example.com:8443")
+    let codeCall = ItemCall(op: "autofill_code", id: 9, selection: choice)
+    let checked = (try? encodeCall(codeCall)).flatMap { try? checkRequest($0) }
+    let binding = checked?.payload["selection"] as? [String: String]
+    expect(checked?.op == .autofillCode && binding?["vault"] == vault && binding?["service"] == choice.service,
+           "the bridge passes the code selection")
+    let picker = ItemCall(op: "autofill_credential", id: 9, selection: FillSelection(vault: vault, service: nil))
+    expect((try? encodeCall(picker)).flatMap { try? checkRequest($0) }?.op == .autofillCredential,
+           "the bridge passes a selection from the provider list")
+    let record = AutoFillRecord(vault: vault, id: 9)
+    expect(AutoFillRecord.parse(record.identifier)?.vault == vault
+           && AutoFillRecord.parse("9") == nil, "only new password and code records bind to a vault")
+    expect((try? checkRequest(json(["op": "autofill_code", "id": 9])))?.payload["selection"] == nil,
+           "the bridge passes an old request for the app to refuse")
+    for fields: [String: Any] in [
+        ["vault": "bad"], ["vault": 9], ["vault": vault, "extra": true],
+        ["vault": vault, "service": 9], ["vault": vault, "service": ""],
+        ["vault": vault, "service": "example.com\u{202E}"],
+        ["vault": vault, "service": "example. com"],
+        ["vault": vault, "service": String(repeating: "a", count: WireLimits.maxDomainBytes + 1)],
+    ] {
+        expectThrows("the bridge refuses a malformed selection") {
+            _ = try checkRequest(json(["op": "autofill_code", "id": 9, "selection": fields]))
+        }
+    }
 
     // Answers.
     let listed = json(["ok": true, "result": ["passkeys": [[
