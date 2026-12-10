@@ -20,9 +20,12 @@ const TEAM: &str = "ABCDE12345";
 const COMMIT: &str = "abcdef0123456789abcdef0123456789abcdef01";
 const VERSION: &str = "99.0.0";
 const IMAGE: &[u8] = b"Synthetic update image.";
+/// A session read while an update operation waits must stay interactive.
+const READ_LIMIT: Duration = Duration::from_millis(200);
 
 type ExitCallback = Box<dyn FnOnce() + Send>;
 type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+type NodeStops = Box<dyn Fn() -> usize + Send + Sync>;
 
 #[derive(Default)]
 struct FakeSystem {
@@ -38,6 +41,8 @@ struct FakeSystem {
     download_gate: Mutex<Option<Gate>>,
     launch_gate: Mutex<Option<Gate>>,
     order: Mutex<Vec<&'static str>>,
+    /// Counts the stops of a running remote node when a test has one.
+    node_stops: Mutex<Option<NodeStops>>,
 }
 
 impl UpdateSystem for FakeSystem {
@@ -160,7 +165,13 @@ impl UpdateSystem for FakeSystem {
         job: &TestInstallJob,
         exited: Option<ExitCallback>,
     ) -> Result<(), String> {
-        self.order.lock().unwrap().push("installer");
+        let node_stops = self.node_stops.lock().unwrap().as_ref().map(|stops| stops());
+        self.order.lock().unwrap().push(match node_stops {
+            None => "installer",
+            Some(0) => "installer while the node runs",
+            Some(1) => "installer after one node stop",
+            Some(_) => "installer after more node stops",
+        });
         if let Some((entered, release)) = self.launch_gate.lock().unwrap().take() {
             entered.send(()).unwrap();
             release.recv_timeout(Duration::from_secs(8)).unwrap();
@@ -183,9 +194,13 @@ unsafe impl Sync for Client {}
 
 impl Client {
     fn new(dir: &Path, enabled: bool) -> Self {
+        Self::with_broker(dir, enabled, false)
+    }
+
+    fn with_broker(dir: &Path, enabled: bool, broker: bool) -> Self {
         let config = CString::new(
             json!({
-                "data_dir": dir, "start_broker": false, "log_decisions": false, "updates": enabled
+                "data_dir": dir, "start_broker": broker, "log_decisions": false, "updates": enabled
             })
             .to_string(),
         )
@@ -375,8 +390,10 @@ fn verification_does_not_block_session_and_quit_timeout_keeps_the_app_usable() {
         let prepare = scope.spawn(|| client.prepare(false));
         entered.recv_timeout(Duration::from_secs(4)).unwrap();
         let read = Instant::now();
-        assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
-        assert!(read.elapsed() < Duration::from_secs(2));
+        let session = client.ok(json!({"op":"session"}));
+        let took = read.elapsed();
+        assert_eq!(session["state"], "locked");
+        assert!(took < READ_LIMIT, "The session read took {took:?}.");
         release.send(()).unwrap();
         prepare.join().unwrap()
     });
@@ -668,9 +685,11 @@ fn session_responds_while_the_download_is_blocked() {
     client.download();
     entered.recv_timeout(Duration::from_secs(8)).unwrap();
     client.wait_for("downloading");
-    let started = Instant::now();
-    assert_eq!(client.ok(json!({"op":"session"}))["state"], "no_vault");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    let read = Instant::now();
+    let session = client.ok(json!({"op":"session"}));
+    let took = read.elapsed();
+    assert_eq!(session["state"], "no_vault");
+    assert!(took < READ_LIMIT, "The session read took {took:?}.");
     release.send(()).unwrap();
     client.wait_for("ready");
     client.ok(json!({"op":"updates_set", "auto_install":false}));
@@ -705,5 +724,310 @@ fn the_previous_installer_result_is_visible_until_dismissed() {
         let hidden = client.ok(json!({"op":"updates"}));
         assert_eq!(hidden["show_install_report"], false);
         assert_eq!(hidden["last_install"], status["last_install"]);
+    }
+}
+
+/// A running remote node during a manual restart. The fakes are those of `ffi_remote.rs`.
+#[cfg(debug_assertions)]
+mod remote_node {
+    use super::{Client, FakeSystem, temp_dir};
+    use apassy::host::node::register_test_remote_node;
+    use apassy::host::update::with_test_system;
+    use apassy::node::NodeOptions;
+    use apassy::node::backend::{
+        AuditRow, CatalogItem, CreatedAgent, NewCloudAgent, NodeAgentId, NodeBackend, NodeConfig,
+        NodeError, NodeRunId, NodeSecret, NodeTeamId, PendingRun, RunState, RunningNode,
+        SyncReport,
+    };
+    use apassy::node::funnel::{CliOutput, TailscaleCli};
+    use apassy::node::master_key::NoKeychain;
+    use apassy::vault::Vault;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const PASS: &str = "Synthetic remote vault passphrase";
+    const WAIT: Duration = Duration::from_secs(8);
+    const DNS: &str = "mac.example.ts.net";
+    type Pause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    #[derive(Default)]
+    struct FakeCli(
+        Mutex<Option<(String, String)>>,
+        Mutex<Option<Pause>>,
+        Mutex<Option<(String, String)>>,
+        AtomicBool,
+        AtomicUsize,
+    );
+
+    impl TailscaleCli for FakeCli {
+        fn run(&self, args: &[&str]) -> Option<CliOutput> {
+            if args == ["status", "--json"] {
+                self.4.fetch_add(1, Ordering::SeqCst);
+            }
+            if let ["funnel", "--bg", ..] = args {
+                if self.3.load(Ordering::SeqCst) {
+                    return Some(CliOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "Funnel is not available on your tailnet.".into(),
+                    });
+                }
+                let p = self.1.lock().unwrap().take();
+                if let Some((entered, release)) = p {
+                    entered.send(()).unwrap();
+                    let _ = release.recv_timeout(WAIT);
+                }
+            }
+            let mut route = self.0.lock().unwrap();
+            let stdout = match args {
+                ["status", "--json"] => json!({
+                    "BackendState": "Running", "TailscaleIPs": ["100.64.9.9"], "Self": {"DNSName": format!("{DNS}."), "TailscaleIPs": ["100.64.9.9"]}
+                }),
+                ["serve", "status", "--json"] => match route.as_ref() {
+                    Some((port, target)) => {
+                        let host = format!("{DNS}:{port}");
+                        let mut tcp = json!({port: {"HTTPS": true}});
+                        if let Some((p, t)) = self.2.lock().unwrap().as_ref() {
+                            tcp[p] = json!({"TCPForward": t, "ProxyProtocol": 1});
+                        }
+                        json!({
+                            "TCP": tcp,
+                            "Web": {&host: {"Handlers": {"/": {"Proxy": target}}}},
+                            "AllowFunnel": {&host: true}
+                        })
+                    }
+                    None => match self.2.lock().unwrap().as_ref() {
+                        Some((port, target)) => {
+                            json!({"TCP": {port: {"TCPForward": target, "ProxyProtocol": 1}}})
+                        }
+                        None => json!({}),
+                    },
+                },
+                ["serve", "--bg", tcp, _, target] => {
+                    *self.2.lock().unwrap() = Some((
+                        tcp.trim_start_matches("--tcp=").into(),
+                        target.trim_start_matches("tcp://").into(),
+                    ));
+                    json!({})
+                }
+                ["serve", _, "off"] => {
+                    *self.2.lock().unwrap() = None;
+                    json!({})
+                }
+                ["funnel", "--bg", port, target] => {
+                    *route = Some((port.trim_start_matches("--https=").into(), (*target).into()));
+                    json!({})
+                }
+                ["funnel", _, "off"] => {
+                    *route = None;
+                    json!({})
+                }
+                other => panic!("Unexpected fake Tailscale call: {other:?}"),
+            };
+            Some(CliOutput {
+                success: true,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Counts {
+        starts: AtomicUsize,
+        stops: AtomicUsize,
+        revocations: Mutex<Vec<u64>>,
+        reject_revoke_once: AtomicBool,
+        stop_pause: Mutex<Option<Pause>>,
+    }
+
+    #[derive(Default)]
+    struct FakeBackend {
+        counts: Arc<Counts>,
+        fail: bool,
+        pause: Mutex<Option<Pause>>,
+    }
+
+    impl NodeBackend for FakeBackend {
+        fn start(&self, config: NodeConfig) -> Result<Box<dyn RunningNode>, NodeError> {
+            self.counts.starts.fetch_add(1, Ordering::SeqCst);
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.send(()).unwrap();
+                let _ = release.recv_timeout(WAIT);
+            }
+            if self.fail {
+                return Err(NodeError::new(
+                    "test_failure",
+                    "The test node cannot start.",
+                ));
+            }
+            Ok(Box::new(FakeRunning {
+                counts: self.counts.clone(),
+                public: config.public_listen,
+            }))
+        }
+
+        fn start_on_tailnet(
+            &self,
+            config: NodeConfig,
+            _: Option<apassy::node::backend::NodeTailnet>,
+        ) -> Result<Box<dyn RunningNode>, NodeError> {
+            self.start(config)
+        }
+    }
+
+    struct FakeRunning {
+        counts: Arc<Counts>,
+        public: Option<SocketAddr>,
+    }
+
+    impl RunningNode for FakeRunning {
+        fn node_addr(&self) -> SocketAddr {
+            ([127, 0, 0, 1], 0).into()
+        }
+        fn public_addr(&self) -> Option<SocketAddr> {
+            self.public
+        }
+        fn tailnet_addr(&self) -> Option<SocketAddr> {
+            Some(([127, 0, 0, 1], 9).into())
+        }
+        fn local_route_addr(&self) -> Option<SocketAddr> {
+            self.tailnet_addr()
+        }
+        fn create_team(&self, _: &str) -> Result<NodeTeamId, NodeError> {
+            Ok(NodeTeamId("synthetic-team".into()))
+        }
+        fn has_team(&self, team: &NodeTeamId) -> bool {
+            team.0 == "synthetic-team"
+        }
+        fn check_value(&self, _: &NodeSecret) -> Result<(), NodeError> {
+            Ok(())
+        }
+        fn sync_items(&self, _: &NodeTeamId, _: &[CatalogItem]) -> Result<SyncReport, NodeError> {
+            Ok(SyncReport::default())
+        }
+        fn create_agent(&self, _: &NodeTeamId, _: &NewCloudAgent) -> Result<CreatedAgent, NodeError> {
+            unreachable!("The fixture creates agents in the vault.")
+        }
+        fn set_agent_items(
+            &self,
+            _: &NodeTeamId,
+            _: NodeAgentId,
+            _: &[String],
+        ) -> Result<(), NodeError> {
+            Ok(())
+        }
+        fn revoke_agent(&self, _: &NodeTeamId, agent: NodeAgentId) -> Result<(), NodeError> {
+            if self.counts.reject_revoke_once.swap(false, Ordering::SeqCst) {
+                return Err(NodeError::new(
+                    "test_failure",
+                    "The test revoke did not reach the node.",
+                ));
+            }
+            self.counts.revocations.lock().unwrap().push(agent.0);
+            Ok(())
+        }
+        fn wait_pending(&self, _: &NodeTeamId, _: Duration) -> Result<Vec<PendingRun>, NodeError> {
+            thread::sleep(Duration::from_millis(5));
+            Ok(vec![])
+        }
+        fn release(
+            &self,
+            _: &NodeTeamId,
+            _: NodeRunId,
+            _: Vec<NodeSecret>,
+            _: Option<&str>,
+        ) -> Result<RunState, NodeError> {
+            unreachable!("The fake backend has no runs.")
+        }
+        fn deny(&self, _: &NodeTeamId, _: NodeRunId, _: &str) -> Result<RunState, NodeError> {
+            unreachable!("The fake backend has no runs.")
+        }
+        fn run_state(&self, _: &NodeTeamId, _: NodeRunId) -> Result<RunState, NodeError> {
+            unreachable!("The fake backend has no runs.")
+        }
+        fn recent_audit(
+            &self,
+            _: &NodeTeamId,
+            _: Option<NodeRunId>,
+            _: u32,
+        ) -> Result<Vec<AuditRow>, NodeError> {
+            Ok(vec![])
+        }
+        fn stop(self: Box<Self>) {
+            let pause = self.counts.stop_pause.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.send(()).unwrap();
+                let _ = release.recv_timeout(WAIT);
+            }
+            self.counts.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_restart_stops_the_running_node_once_before_the_installer() {
+        let dir = temp_dir();
+        let path = dir.path().join("test.apassy");
+        let mut vault = Vault::create(&path, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        vault.set_cloud_route_on(true).unwrap();
+        vault.set_cloud_node_team(Some("synthetic-team")).unwrap();
+        drop(vault);
+        let backend = Arc::new(FakeBackend::default());
+        register_test_remote_node(
+            dir.path(),
+            NodeOptions {
+                backend: backend.clone(),
+                cli: Arc::new(FakeCli::default()),
+                keys: Arc::new(NoKeychain),
+                data_dir: dir.path().join("node"),
+            },
+        );
+        let counts = backend.counts.clone();
+        let fake = Arc::new(FakeSystem {
+            installed: dir.path().join("Apassy.app"),
+            node_stops: Mutex::new(Some(Box::new(move || {
+                counts.stops.load(Ordering::SeqCst)
+            }))),
+            ..FakeSystem::default()
+        });
+        let client = with_test_system(dir.path().to_owned(), fake.clone(), || {
+            Client::with_broker(dir.path(), true, true)
+        });
+        client.ok(json!({"op":"vault_open", "path":path}));
+        client.ok(json!({"op":"remote_visibility", "visible":true}));
+        assert_eq!(
+            client.ok(json!({"op":"unlock", "passphrase":PASS}))["state"],
+            "unlocked"
+        );
+        let deadline = Instant::now() + WAIT;
+        while !client.ok(json!({"op":"remote"}))["address"].is_string() {
+            assert!(Instant::now() < deadline, "The fake node did not start.");
+            thread::sleep(Duration::from_millis(15));
+        }
+        let stops = || backend.counts.stops.load(Ordering::SeqCst);
+        assert_eq!(stops(), 0);
+
+        client.ready();
+        let ticket = client.prepare(false);
+        assert_eq!(stops(), 0, "prepare is non-destructive");
+        client.ok(json!({"op":"updates_restart", "step":"commit", "ticket":ticket}));
+        assert_eq!(
+            *fake.order.lock().unwrap(),
+            [
+                "stop with unlocked vault",
+                "lock",
+                "installer after one node stop"
+            ]
+        );
+        assert_eq!(client.ok(json!({"op":"session"}))["state"], "locked");
+        drop(client);
+        assert_eq!(stops(), 1, "the quit does not stop the node again");
+        assert_eq!(fake.installs.lock().unwrap().len(), 1);
     }
 }

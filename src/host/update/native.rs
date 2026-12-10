@@ -552,11 +552,16 @@ impl Restart {
         let node = {
             let mut host = lock_host()?;
             self.validate(&host, prompt, busy())?;
+            // The node records the end of its sessions while the vault is still open, as a lock does.
+            host.record_remote_sessions_before_lock();
             // Keep the backend out of the poller until stop and lock end.
             let node = host.node.node.take();
             host.stop_node();
             node
         };
+        // The native life cycle stops the node in a task. Node::stop is serialized and does
+        // nothing for a stopped node, so this call only waits for that stop, outside Host,
+        // and the vault locks after the node.
         if let Some(node) = &node {
             node.stop();
         }
