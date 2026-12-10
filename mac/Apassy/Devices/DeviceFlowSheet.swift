@@ -50,7 +50,7 @@ struct DeviceFlowOwnerCheck: View {
             HStack(spacing: DS.s3) {
                 TouchIDGlyph(check: check, model: owner, label: deviceDisplayText(check.title), simulated: simulated)
                 if allowsPassphrase {
-                    OwnerCheckStrip(check: check, model: owner, title: deviceDisplayText(check.title))
+                    DeviceFlowCheckStrip(check: check, owner: owner)
                 } else {
                     Text(deviceDisplayText(check.title)).font(.callout)
                     Spacer()
@@ -72,5 +72,35 @@ struct DeviceFlowOwnerCheck: View {
         #else
         false
         #endif
+    }
+}
+
+/// `OwnerCheckStrip` with a title that wraps: device and sync checks name a vault or a device,
+/// and a sheet is too narrow for one line.
+private struct DeviceFlowCheckStrip: View {
+    let check: OwnerCheck
+    let owner: any OwnerCheckHandling
+
+    var body: some View {
+        HStack(spacing: DS.s3) {
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text(check.error == .touchIDFailed ? "Touch ID didn’t match" : deviceDisplayText(check.title))
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: DS.s1) {
+                    if let message = check.error?.message {
+                        Text(message).foregroundStyle(Color.productionText)
+                    }
+                    if check.allowPassphrase {
+                        Button("Use Passphrase") { Task { await owner.usePassphrase(checkID: check.checkID) } }
+                            .buttonStyle(.link)
+                    }
+                }
+                .font(.callout)
+            }
+            Spacer(minLength: DS.s2)
+            Button("Cancel") { Task { await owner.cancel(checkID: check.checkID) } }.fixedSize()
+        }
     }
 }

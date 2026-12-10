@@ -39,7 +39,7 @@ struct AccountDeviceSheet: View {
                     DeviceFeedback(text: "Apassy could not show the code. Get a new code.")
                 }
             } tray: {
-                if let check = account.ownerCheck, model.attempt.map({ check.attempt == $0 }) ?? model.busy {
+                if let check = account.ownerCheck, model.owns(check, account: account) {
                     DeviceFlowOwnerCheck(check: check, owner: account)
                 } else {
                     HStack(spacing: DS.s2) { actions(expired: expired) }
@@ -156,7 +156,8 @@ struct AccountDeviceSheet: View {
                         .accessibilityLabel("Safety words, \(words.map { deviceDisplayText($0) }.joined(separator: ", "))")
                     }
                 case "done":
-                    Text(approvedName.map { "“\($0)” was added. It can now use your synced vaults." }
+                    Text((approvedName ?? flow.join.map { deviceDisplayText($0.device) })
+                        .map { "“\($0)” was added. It can now use your synced vaults." }
                          ?? "The device was added. It can now use your synced vaults.")
                 case "failed":
                     if flow.error == nil { Text("Apassy could not add this Mac.") }

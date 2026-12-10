@@ -22,6 +22,7 @@ public final class ConcealedClipboard {
         let item = NSPasteboardItem()
         item.setString(value, forType: .string)
         item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         board.clearContents()
         board.writeObjects([item])
         change = board.changeCount

@@ -27,6 +27,20 @@ public final class AccountDeviceModel {
     /// Set while "A payment page is open. Close it first?" waits for an answer.
     public private(set) var paymentWait: PaymentWait?
 
+    /// The action that this sheet started, until the sheet closes.
+    @ObservationIgnored private var started: PaymentWait?
+
+    /// An owner check belongs to this sheet only for its own attempt. Before the attempt
+    /// returns, only a check of a device flow of the same kind (link or remove) counts.
+    public func owns(_ check: OwnerCheck, account: any AccountDevices) -> Bool {
+        if let attempt { return check.attempt == attempt }
+        guard busy, let started, let flow = account.deviceFlow, flow.attempt == check.attempt else { return false }
+        switch started {
+        case .link: return flow.kind == "link"
+        case .removal: return flow.kind == "remove"
+        }
+    }
+
     public func startLink(using account: any AccountDevices) {
         guard account.paymentFlow == nil else { return wait(.link) }
         start(.link, using: account) { try await account.link() }
@@ -72,6 +86,7 @@ public final class AccountDeviceModel {
     private func start(_ action: PaymentWait, using account: any AccountDevices, _ operation: @escaping @MainActor () async throws -> UInt64) {
         guard !busy, attempt == nil else { return }
         self.account = account
+        started = action
         busy = true
         error = nil
         startTask = Task { [weak self] in
@@ -99,6 +114,7 @@ public final class AccountDeviceModel {
         if let attempt { account?.endDeviceFlow(attempt: attempt) }
         account = nil
         attempt = nil
+        started = nil
         error = nil
         paymentWait = nil
         busy = false
