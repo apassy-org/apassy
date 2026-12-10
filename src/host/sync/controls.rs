@@ -1434,9 +1434,14 @@ mod tests {
                 row["tag"],
                 "{row}"
             );
+            // The fixture is the Mac contract; on Linux the same words name the computer.
+            let text = row["text"]
+                .as_str()
+                .unwrap()
+                .replace("Mac", crate::computer!());
             assert_eq!(
                 devices::sync_words::words_of(&status, None, connect),
-                row["text"],
+                text,
                 "{row}"
             );
             seen += 1;
