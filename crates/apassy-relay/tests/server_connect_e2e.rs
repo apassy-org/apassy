@@ -14,13 +14,17 @@ mod fake_stripe;
 #[path = "common/relay.rs"]
 mod relay;
 
-use apassy::connect::{ConnectAccount, ConnectClient};
+use apassy::broker::SharedVault;
+use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate, OwnerProof};
+use apassy::connect::{ConnectAccount, ConnectClient, ShareNames};
+use apassy::vault::Vault;
 use apassy_relay::config::EdgeMode;
 use apassy_relay::hostkeys::encode_b64;
 use apassy_relay::server::tunnel::frame::{self, Kind};
 use apassy_relay::server::tunnel::ws::close;
 use connect::{Connect, Pusher, send, start_with_config};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 const VAULT: &str = "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77";
 /// A node certificate pin: b64u of 32 bytes (synthetic).
@@ -94,6 +98,40 @@ fn store_token(c: &Connect, account: &ConnectAccount, team: &str) -> String {
     granted["token"].as_str().unwrap().to_string()
 }
 
+/// A distinct local owner gate for each side of the synthetic sharing ceremony.
+/// These proofs use the same passphrase check and exact-action binding as the app.
+struct SharingOwner {
+    _dir: tempfile::TempDir,
+    shared: SharedVault,
+    gate: OwnerGate,
+}
+
+impl SharingOwner {
+    const PASS: &'static str = "synthetic-connect-e2e-share-owner";
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&dir.path().join("share-owner.db"), Self::PASS).unwrap();
+        vault.unlock(Self::PASS).unwrap();
+        let shared: SharedVault = Arc::new(Mutex::new(Some(vault)));
+        let gate = OwnerGate::new(Arc::clone(&shared), None);
+        Self {
+            _dir: dir,
+            shared,
+            gate,
+        }
+    }
+
+    fn proof(&self, action: OwnerAction) -> (OwnerProof, [u8; 32]) {
+        let proof = self
+            .gate
+            .authorize(action, OwnerCheck::passphrase(Self::PASS))
+            .unwrap();
+        let epoch = self.shared.lock().unwrap().as_ref().unwrap().epoch();
+        (proof, epoch)
+    }
+}
+
 #[test]
 fn connect_works_end_to_end_with_the_app_client() {
     let c = start_with_config(|cfg| cfg.edge = EdgeMode::Off);
@@ -161,16 +199,32 @@ fn connect_works_end_to_end_with_the_app_client() {
         ("active", true, Some("family"))
     );
     assert_eq!(view.email.as_deref(), Some("person@example.test"));
-    assert!(owner.entitlement().expect("entitlement").is_some());
+    let known = owner.client().well_known().expect("v2 published keys");
+    assert_eq!(known.v, 2);
+    assert_eq!(known.origin, owner.client().origin());
+    assert_eq!(
+        known.keys()[0].public_key.len(),
+        apassy::connect::entitlement::PUBLIC_KEY_BYTES
+    );
+    {
+        let entitlement = owner.entitlement().expect("entitlement").expect("entitled");
+        assert_eq!(entitlement.claims().v, 2);
+        assert_eq!(entitlement.claims().acc, owner_id);
+        assert!(
+            entitlement.token().len() > 2048,
+            "the full ML-DSA token crosses the old size cap"
+        );
+        assert!(entitlement.token().len() <= apassy::connect::entitlement::MAX_TOKEN_CHARS);
+    }
 
     // 4. A vault store and a push signed with the app's account key.
     let store = owner.create_vault_store(VAULT, "Family").expect("store");
     let team = store.team_id.clone();
     let token = store_token(&c, &owner, &team);
     let signer = owner.signer().unwrap();
-    let sign = |message: &[u8]| signer.sign(message).unwrap();
+    let sign = |message: &[u8]| signer.sign_sync_head_pq(message).unwrap();
     let mut pusher = Pusher::new(&team, VAULT);
-    let pushed = pusher.try_push_with(&base, &token, 1, &sign, b"ciphertext version one");
+    let pushed = pusher.try_push_pq_with(&base, &token, 1, &sign, b"ciphertext version one");
     assert_eq!(pushed.status, 200, "{}", pushed.body);
     pusher.pushed(1, b"ciphertext version one");
     let pulled = send(
@@ -232,52 +286,98 @@ fn connect_works_end_to_end_with_the_app_client() {
         ("member", "active")
     );
     assert!(anna_view.plan.entitled);
-    // The member's Mac joins the shared store, after the owner's signed `peer` of Anna's
-    // root and `share` of the store (connect-account-v1 section 16).
-    let anna_device = anna.state().device_id.clone();
-    let anna_key = anna.state().public_key.clone();
-    for (op, root, store) in [
-        ("peer", Some(anna_key.clone()), None),
-        ("share", None, Some(team.to_string())),
-    ] {
-        owner.view().unwrap();
-        let state = owner.state().clone();
-        let origin = owner.client().origin().to_owned();
-        let (signature, _) = owner
-            .signer()
+    // The owner-confirmed sharing ceremony binds both independently created PQ
+    // roots. The real client stages each peer/share/join proof before its mutation.
+    let owner_check = SharingOwner::new();
+    let anna_check = SharingOwner::new();
+    let mut names = ShareNames::default();
+    names.vaults.insert(team.clone(), "Family".into());
+    let link = owner.start_share(&anna_id, &team).expect("share code");
+    assert_eq!(
+        apassy::connect::words::ShareCode::parse_v2(link.code())
             .unwrap()
-            .sign_share_entry(
-                &origin,
-                &state.account_id,
-                (state.list_version + 1, &state.list_head),
-                op,
-                &anna_id,
-                root.as_deref(),
-                store.as_deref(),
-            )
-            .unwrap();
-        with_account(
-            &mut owner,
-            &base,
-            "POST",
-            "/v1/account/list",
-            Some(
-                &json!({"version": state.list_version + 1, "op": op, "account_id": anna_id,
-                         "root": root, "team_id": store, "statement": encode_b64(&signature)}),
-            ),
-        )
-        .expect(op);
-    }
-    let added = with_account(
-        &mut owner,
-        &base,
-        "POST",
-        &format!("/v1/account/vaults/{team}/devices"),
-        Some(&json!({"device_id": anna_device, "public_key": anna_key})),
-    )
-    .expect("add Anna's Mac");
-    assert_eq!(added["store_device_id"], 2);
-    assert!(anna.vault_stores().unwrap()[0].shared);
+            .fingerprint()
+            .len(),
+        64
+    );
+    let answer = anna
+        .accept_code(link.code())
+        .expect("Anna answers the share code");
+    let requests = owner.share_requests(&link).expect("share requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].account_id, anna_id);
+    assert_eq!(
+        requests[0].words, answer.words,
+        "both owners compare the PQ-bound words"
+    );
+    let action = owner
+        .share_action(&link, &requests[0], &names)
+        .expect("share action");
+    let (proof, epoch) = owner_check.proof(action);
+    let confirmed = owner
+        .confirm_share(&link, &requests[0], &names, proof, &epoch)
+        .expect("owner confirms Family sharing");
+    assert!(confirmed.not_added.is_empty(), "{confirmed:?}");
+    assert_eq!(confirmed.added.len(), 1);
+    assert_eq!(confirmed.added[0].store_device_id, 2);
+    assert_eq!(confirmed.added[0].device_id, anna.state().device_id);
+    let action = anna
+        .accept_action(&answer, &names)
+        .expect("Anna's accept action");
+    let (proof, epoch) = anna_check.proof(action);
+    anna.accept_share(&answer, &names, proof, &epoch)
+        .expect("Anna confirms the matching words");
+    let status = anna
+        .refresh_shares(&[])
+        .expect("Anna reads the verified Family offer");
+    assert!(
+        status
+            .offers
+            .iter()
+            .any(|offer| offer.team_id == team && offer.owner == owner_id)
+    );
+    let (proof, epoch) = anna_check.proof(anna.join_action(&team, &owner_id, &names));
+    anna.join_shared_store(&team, &owner_id, &[], &names, proof, &epoch)
+        .expect("Anna joins Family");
+    assert!(
+        anna.vault_stores()
+            .unwrap()
+            .iter()
+            .any(|store| store.team_id == team && store.shared)
+    );
+    let owner_root = &owner
+        .state()
+        .pq_authority
+        .as_ref()
+        .unwrap()
+        .pin
+        .root_public_key;
+    let anna_root = &anna
+        .state()
+        .pq_authority
+        .as_ref()
+        .unwrap()
+        .pin
+        .root_public_key;
+    assert!(
+        owner
+            .state()
+            .pq_authority
+            .as_ref()
+            .unwrap()
+            .peers
+            .iter()
+            .any(|peer| peer.account_id == anna_id && &peer.public_key == anna_root)
+    );
+    assert!(
+        anna.state()
+            .pq_authority
+            .as_ref()
+            .unwrap()
+            .peers
+            .iter()
+            .any(|peer| peer.account_id == owner_id && &peer.public_key == owner_root)
+    );
 
     // 6. The tunnel: the owner's Mac registers its node and keeps its WebSocket; the
     // owner grants Anna's account, and Anna's Mac dials the node: bytes go through.
@@ -361,7 +461,7 @@ fn connect_works_end_to_end_with_the_app_client() {
         ("read_only", false)
     );
     assert!(view.plan.read_only_until.is_some() && view.plan.delete_at.is_some());
-    let refused = pusher.try_push_with(&base, &token, 1, &sign, b"ciphertext version two");
+    let refused = pusher.try_push_pq_with(&base, &token, 1, &sign, b"ciphertext version two");
     assert_eq!(
         (refused.status, refused.body["error"]["code"].as_str()),
         (403, Some("plan_required"))

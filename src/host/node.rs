@@ -1045,6 +1045,72 @@ impl RemoteRequest {
         Ok(())
     }
 
+    /// Replace a legacy node identity only after a fresh local owner check that
+    /// names the complete fingerprint and the original unlocked vault session.
+    pub fn migrate_identity(
+        self,
+        pin: &str,
+        prompt: &Arc<OwnerPrompt>,
+    ) -> Result<crate::net::Pin, NodeError> {
+        if self.changing_node || prompt.busy() {
+            return Err(NodeError::new(
+                "busy",
+                "A node change or owner check is active.",
+            ));
+        }
+        if !self.is_current() {
+            return Err(changed());
+        }
+        let action = OwnerAction::MigrateNodeIdentity {
+            pin: pin.to_owned(),
+        };
+        let control = self.control.clone();
+        let vault = self.vault.clone();
+        let epoch = self.epoch;
+        let revision = self.revision;
+        let context = Arc::new(PromptContext {
+            attempt: control.attempt.fetch_add(1, Ordering::Relaxed),
+            subject: "remote",
+            question: None,
+            item: None,
+            deadline: prompt.deadline(),
+            still_shown: Box::new(move || {
+                control.current(revision) && with_epoch(&vault, epoch, |_| ()).is_some()
+            }),
+        });
+        let proof = authorize_prompted(
+            prompt,
+            &self.gate,
+            &action,
+            context,
+            false,
+            &AuthCancel::default(),
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            _ if !self.is_current() => changed(),
+            OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => {
+                NodeError::new("cancelled", error.message())
+            }
+            _ => NodeError::new("owner_check_failed", error.message()),
+        })?;
+        if !self.is_current() {
+            return Err(changed());
+        }
+        let result = self
+            .control
+            .node
+            .as_ref()
+            .expect("request has a node")
+            .migrate_identity(&self.vault, pin, proof);
+        // Migration stops the old routes even if commit then fails. Reconcile the
+        // lifecycle and re-read the stored identity before allowing another start.
+        self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+        self.control.retry_revision.fetch_add(1, Ordering::SeqCst);
+        self.control.refresh();
+        result
+    }
+
     pub fn off(self) -> Result<(), NodeError> {
         self.set_route(false, |_| Ok(()))
     }

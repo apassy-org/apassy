@@ -72,6 +72,8 @@ pub fn create(relay: &str, team: &str, name: &str, device: Option<&str>) -> Resu
         "team": team, "member": name, "device_name": name_device}),
     )?;
     let payload = body(&TeamCreateRef {
+        standalone_root: None,
+        standalone_sync: false,
         code: code.expose(),
         team,
         owner: name,

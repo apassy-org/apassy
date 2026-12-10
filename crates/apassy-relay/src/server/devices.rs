@@ -1,6 +1,6 @@
 //! Device sign-in, enrollment, revocation, and host authorization (SPEC section 23).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
 use ring::hmac;
@@ -198,6 +198,11 @@ struct State {
     // This table deliberately contains no role, member, public key, or bearer token.
     access: HashMap<TokenHash, (DeviceId, u64)>,
     access_order: VecDeque<TokenHash>,
+    /// Explicit PQ-authenticated standalone sync sessions. Generic device tokens
+    /// never obtain snapshot or registry access.
+    sync_access: HashSet<TokenHash>,
+    /// Limit expensive public registry proofs per live identity.
+    sync_challenges: HashMap<DeviceId, VecDeque<u64>>,
     /// The nonces of a vault store (`TeamKind::Account`), which keep no state until used.
     store: StoreNonces,
 }
@@ -214,6 +219,8 @@ impl State {
             .retain(|nonce| self.nonces.contains_key(nonce));
         self.access_order
             .retain(|hash| self.access.contains_key(hash));
+        self.sync_access
+            .retain(|hash| self.access.contains_key(hash));
     }
 }
 
@@ -223,6 +230,15 @@ pub struct DeviceAuthState(Mutex<State>);
 impl DeviceAuthState {
     pub fn clear(&self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = State::default();
+    }
+
+    pub fn resolve_sync(&self, token: &str, now: u64) -> RelayResult<DeviceId> {
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let hash = token_hash(token);
+        match state.access.get(&hash) {
+            Some((id, expiry)) if *expiry > now && state.sync_access.contains(&hash) => Ok(*id),
+            _ => Err(RelayError::unauthenticated()),
+        }
     }
 
     pub(crate) fn resolve(&self, token: &str, now: u64) -> RelayResult<DeviceId> {
@@ -389,11 +405,59 @@ pub fn challenge_for(
             .issue(&core.team, &key_hash, now)?;
         let origin = challenge_origin(&core.config.sign_in_origins(), host).to_string();
         return json_value(&Challenge {
+            device_id: None,
+            authority_head: None,
+            standalone_authority: None,
             nonce,
             expires_at,
             origin,
         });
     }
+    let (authority, authority_transport) = if request.standalone_sync {
+        {
+            let mut state = core
+                .device_auth
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.sync_challenges.retain(|_, times| {
+                times.retain(|at| at.saturating_add(NONCE_SECS) > now);
+                !times.is_empty()
+            });
+            if !state.sync_challenges.contains_key(&id)
+                && state.sync_challenges.len() >= STORE_USED_NONCES
+            {
+                return Err(RelayError::new(
+                    codes::BUSY,
+                    "The sync sign-in challenge table is full.",
+                ));
+            }
+            let times = state.sync_challenges.entry(id).or_default();
+            if times.len() >= STORE_USED_NONCES_PER_KEY {
+                return Err(RelayError::new(
+                    codes::RATE_LIMITED,
+                    "This device requested too many sync challenges. Try again in a minute.",
+                ));
+            }
+            times.push_back(now);
+        }
+        let authority = core.store.with(|conn| {
+            let authority = super::standalone_authority::current(conn)?;
+            let writer = authority
+                .live_writer(id.0)
+                .ok_or_else(RelayError::unauthenticated)?;
+            if writer.identity != request.public_key {
+                return Err(RelayError::unauthenticated());
+            }
+            Ok(authority.head_hash().to_string())
+        })?;
+        (
+            Some(authority),
+            Some(super::standalone_authority::get(core)?),
+        )
+    } else {
+        (None, None)
+    };
     let nonce = device::new_nonce()
         .map_err(|_| RelayError::internal("The system has no random source."))?;
     let mut state = core
@@ -425,6 +489,9 @@ pub fn challenge_for(
     state.nonces.insert(nonce.clone(), (id, expires_at));
     let origin = challenge_origin(&core.config.sign_in_origins(), host).to_string();
     json_value(&Challenge {
+        device_id: Some(id),
+        authority_head: authority,
+        standalone_authority: authority_transport,
         nonce,
         expires_at,
         origin,
@@ -519,6 +586,9 @@ pub fn token(core: &Core, request: &TokenRequest, now: u64) -> RelayResult<Value
             let signed = core.config.sign_in_origins().iter().any(|origin| {
                 device::verify(&public, &device::sign_in_message(origin, &core.team, &request.public_key, &request.nonce), &signature)
             });
+            if core.kind != TeamKind::Account && request.standalone_sync {
+                super::standalone_authority::verify_login_on(core, conn, id, &public, &request.nonce, request.standalone_authority_head.as_deref(), request.standalone_signature.as_deref())?;
+            }
             if stored != public || !signed {
                 return Err(RelayError::unauthenticated());
             }
@@ -552,6 +622,7 @@ pub fn token(core: &Core, request: &TokenRequest, now: u64) -> RelayResult<Value
             }
             let hash = token_hash(access.expose());
             state.access.insert(hash, (id, expires_at));
+            if core.kind != TeamKind::Account && request.standalone_sync { state.sync_access.insert(hash); }
             state.access_order.push_back(hash);
             Ok((response, id, hash))
         })
@@ -628,6 +699,7 @@ pub fn revoke(core: &Core, by: &MemberAuth, id: DeviceId, now: u64) -> RelayResu
         crate::server::auth::require_member(conn, by, crate::server::auth::Need::Member, now)?;
         let target = view(conn, id, None)?;
         if by.role != Role::Owner && target.member_id != by.id { return Err(RelayError::not_found("device")); }
+        if core.kind != TeamKind::Account { super::standalone_authority::require_writer_revoked_on(conn, &[id])?; }
         // No change may leave the team without an owner who can sign in (review).
         if !crate::server::admin::owner_can_sign_in_after(conn, now, None, Some(id))? {
             return Err(RelayError::new(codes::CONFLICT, "This would leave no owner who can sign in: the last device of the last owner cannot be revoked."));
@@ -853,6 +925,7 @@ mod tests {
                 let made = challenge(
                     &core,
                     &ChallengeRequest {
+                        standalone_sync: false,
                         team_id: core.team.clone(),
                         public_key: key.public_key_b64(),
                     },
@@ -867,6 +940,7 @@ mod tests {
         let before = core.device_auth.0.lock().unwrap().nonces.clone();
         assert_eq!(before.len(), 1000);
         let request = ChallengeRequest {
+            standalone_sync: false,
             team_id: core.team.clone(),
             public_key: keys[250].public_key_b64(),
         };
@@ -876,6 +950,7 @@ mod tests {
         );
         assert_eq!(core.device_auth.0.lock().unwrap().nonces, before);
         let full_key_request = ChallengeRequest {
+            standalone_sync: false,
             team_id: core.team.clone(),
             public_key: keys[0].public_key_b64(),
         };

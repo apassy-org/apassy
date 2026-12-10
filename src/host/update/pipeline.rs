@@ -88,6 +88,15 @@ impl Urls {
         {
             return Self::for_base(&base);
         }
+        // A private release candidate has a build-time origin, never an unsigned
+        // manifest-selected origin or a release-build environment override.
+        if let Some(base) = option_env!("APASSY_RELEASE_BASE")
+            && valid_override(base)
+            && super::release_signature::provisioned_roots()
+                .is_ok_and(|roots| roots.iter().all(|root| root.channel == "private-staging"))
+        {
+            return Self::for_base(base);
+        }
         Self::for_base(SITE)
     }
 }
@@ -186,12 +195,13 @@ pub(super) fn run_reporting_compatibility(
     let _ = report(Phase::Checking);
     let bytes = check.sys.fetch(&check.urls.manifest)?;
     let macos = check.sys.macos_version()?;
-    let manifest = Manifest::parse(&bytes, &macos).map_err(|err| {
-        if let ManifestError::NeedsMacos(needed) = &err {
-            *minimum_macos = Some(needed.clone());
-        }
-        err.to_string()
-    })?;
+    let manifest =
+        Manifest::parse_verified(&bytes, &macos, &check.sys.release_roots()?).map_err(|err| {
+            if let ManifestError::NeedsMacos(needed) = &err {
+                *minimum_macos = Some(needed.clone());
+            }
+            err.to_string()
+        })?;
     if !is_newer(&manifest, check.build) {
         return Ok(Outcome::UpToDate);
     }
@@ -247,6 +257,10 @@ pub(super) fn run_reporting_compatibility(
         });
     }
     let kind = download_and_verify(check, &manifest, &team, writable, report)?;
+    // The local state is never trusted: retain the original signed manifest and
+    // exact image so restored stages and every install re-verify both.
+    fs::write(check.dir.join("release-manifest.json"), &bytes)
+        .map_err(|err| format!("Cannot retain signed release manifest: {err}"))?;
     Ok(Outcome::Ready(Staged {
         version: manifest.version,
         build: manifest.build,
@@ -270,11 +284,12 @@ fn image_matches(dir: &Path, staged: &Staged, manifest: &Manifest) -> bool {
 pub(crate) fn clean(dir: &Path) {
     let _ = fs::remove_dir_all(dir.join("Apassy.app.part"));
     let _ = fs::remove_dir_all(staged_app(dir));
+    let _ = fs::remove_file(dir.join("release-manifest.json"));
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("mount-") {
+            if name.starts_with("mount-") || name.starts_with("recheck-") {
                 let _ = fs::remove_dir(entry.path());
             } else if is_image_name(&name) {
                 let _ = fs::remove_file(entry.path());
@@ -363,10 +378,10 @@ fn download_and_verify(
     });
     let result = verify_image(check, manifest, team, &image, writable);
     match &result {
-        Ok(StagedKind::App) | Err(_) => {
+        Err(_) => {
             let _ = fs::remove_file(&image);
         }
-        Ok(StagedKind::Image) => {}
+        Ok(StagedKind::Image) | Ok(StagedKind::App) => {}
     }
     result
 }
@@ -406,9 +421,8 @@ fn verify_image(
 /// of `latest.json`. The version is checked apart: only a higher version gets this
 /// far (ADR 0015).
 fn check_build(manifest: &Manifest, info: &super::system::BundleInfo) -> Result<(), String> {
-    if let Some(commit) = &info.build_commit
-        && *commit != manifest.commit
-    {
+    if info.build_commit.as_deref() != Some(manifest.commit.as_str()) {
+        let commit = info.build_commit.as_deref().unwrap_or("missing");
         return Err(format!(
             "The app in the disk image is build {}, but the update information says {}.",
             commit.get(..7).unwrap_or(commit),
@@ -469,7 +483,7 @@ pub(crate) fn revalidate_staged_for_team(
     dir: &Path,
     staged: &Staged,
     team: &str,
-) -> Result<(), StagedCheck> {
+) -> Result<String, StagedCheck> {
     use StagedCheck::{Mismatch, Unavailable};
     if staged.kind != StagedKind::App {
         return Err(Mismatch(
@@ -507,9 +521,8 @@ pub(crate) fn revalidate_staged_for_team(
             info.version, staged.version
         )));
     }
-    if let Some(commit) = &info.build_commit
-        && *commit != staged.commit
-    {
+    if info.build_commit.as_deref() != Some(staged.commit.as_str()) {
+        let commit = info.build_commit.as_deref().unwrap_or("missing");
         return Err(Mismatch(format!(
             "The staged app is build {}, not {}. Apassy does not install it. Check again.",
             commit.get(..7).unwrap_or(commit),
@@ -540,7 +553,119 @@ pub(crate) fn revalidate_staged_for_team(
         )),
         ToolError::Unavailable(text) => Unavailable(text),
     })?;
-    Ok(())
+    let digest = revalidate_release(sys, dir, staged)?;
+    sys.assess(&app).map_err(Unavailable)?;
+    Ok(digest)
+}
+
+/// Re-authenticate the manifest and image, then compare the staged app to that
+/// exact image. A second Apple-signed app with the same version/commit is not an
+/// acceptable substitute for the artifact authorized by the PQ release signer.
+fn revalidate_release(
+    sys: &dyn UpdateSystem,
+    dir: &Path,
+    staged: &Staged,
+) -> Result<String, StagedCheck> {
+    use StagedCheck::{Mismatch, Unavailable};
+    let manifest = revalidate_retained_manifest(sys, dir, staged)?;
+    let mount = tempfile::Builder::new()
+        .prefix("recheck-")
+        .tempdir_in(dir)
+        .map_err(|e| Unavailable(format!("Cannot create release recheck folder: {e}")))?;
+    sys.attach(&staged_image(dir, &manifest.version), mount.path())
+        .map_err(Unavailable)?;
+    let source = mount.path().join("Apassy.app");
+    let same = same_bundle(&staged_app(dir), &source);
+    // Capture the install identity from the read-only authenticated image, never
+    // from a mutable staged bundle after comparison.
+    let digest = sys.code_directory_sha256(&source);
+    let detached = sys.detach(mount.path());
+    if detached.is_err() {
+        let _ = mount.keep();
+    }
+    detached.map_err(Unavailable)?;
+    if !same.map_err(|e| Mismatch(format!("Cannot compare the staged release: {e}")))? {
+        return Err(Mismatch(
+            "The staged app differs from the post-quantum signed disk image.".into(),
+        ));
+    }
+    digest.map_err(Unavailable)
+}
+
+/// Recheck the retained proof and exact image also before manually opening it.
+pub(crate) fn revalidate_retained_manifest(
+    sys: &dyn UpdateSystem,
+    dir: &Path,
+    staged: &Staged,
+) -> Result<Manifest, StagedCheck> {
+    use StagedCheck::{Mismatch, Unavailable};
+    let mut bytes = Vec::new();
+    fs::File::open(dir.join("release-manifest.json"))
+        .and_then(|file| {
+            file.take(super::manifest::MAX_MANIFEST_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| Mismatch("The signed release manifest is missing. Check again.".into()))?;
+    let manifest = Manifest::parse_verified(
+        &bytes,
+        &sys.macos_version().map_err(Unavailable)?,
+        &sys.release_roots().map_err(Mismatch)?,
+    )
+    .map_err(|error| Mismatch(error.to_string()))?;
+    if manifest.version != staged.version
+        || manifest.commit != staged.commit
+        || manifest.build != staged.build
+    {
+        return Err(Mismatch(
+            "The stage differs from the signed release identity.".into(),
+        ));
+    }
+    if !image_matches(dir, staged, &manifest) {
+        return Err(Mismatch(
+            "The retained image differs from the signed release digest.".into(),
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Compare names, types, permissions, symlink targets and every regular file's
+/// digest without following symlinks. Ignore ownership and extended attributes:
+/// those change during copying; Apple codesign and Gatekeeper are checked apart.
+fn same_bundle(left: &Path, right: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let lm = fs::symlink_metadata(left)?;
+    let rm = fs::symlink_metadata(right)?;
+    if lm.file_type() != rm.file_type()
+        || lm.permissions().mode() & 0o777 != rm.permissions().mode() & 0o777
+    {
+        return Ok(false);
+    }
+    if lm.is_symlink() {
+        return Ok(fs::read_link(left)? == fs::read_link(right)?);
+    }
+    if lm.is_file() {
+        return Ok(lm.len() == rm.len() && sha256_file(left)? == sha256_file(right)?);
+    }
+    if !lm.is_dir() {
+        return Ok(false);
+    }
+    let names = |path: &Path| -> io::Result<Vec<std::ffi::OsString>> {
+        let mut names = fs::read_dir(path)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
+    let names_left = names(left)?;
+    if names_left != names(right)? {
+        return Ok(false);
+    }
+    for name in names_left {
+        if !same_bundle(&left.join(&name), &right.join(&name))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The saved `staged.team` must be `team`, the team of the running app. Cheap: the
@@ -641,6 +766,7 @@ pub(crate) mod tests {
     /// point.
     pub(crate) struct Fake {
         pub(crate) manifest: Vec<u8>,
+        pub(crate) authenticate_fixture: bool,
         pub(crate) image: Vec<u8>,
         pub(crate) location: Location,
         pub(crate) running_team: Option<String>,
@@ -685,6 +811,7 @@ pub(crate) mod tests {
                 digest
             };
             Self {
+                authenticate_fixture: true,
                 manifest: manifest_json(&[
                     ("size", serde_json::json!(image.len())),
                     ("sha256", serde_json::json!(digest)),
@@ -728,12 +855,31 @@ pub(crate) mod tests {
     }
 
     impl UpdateSystem for Fake {
+        fn release_roots(&self) -> Result<Vec<super::super::release_signature::Root>, String> {
+            Ok(super::super::release_signature::test_support::roots())
+        }
+
         fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
             self.call("fetch");
             assert!(url.starts_with("https://"));
             match &self.fetch_error {
                 Some(err) => Err(err.clone()),
-                None => Ok(self.manifest.clone()),
+                None => {
+                    // Already-signed bytes are passed through to exercise forged proofs.
+                    let value: Result<serde_json::Value, _> =
+                        serde_json::from_slice(&self.manifest);
+                    match value {
+                        Ok(value)
+                            if self.authenticate_fixture
+                                && value.get("release_proof").is_none() =>
+                        {
+                            Ok(super::super::release_signature::test_support::signed(
+                                &self.manifest,
+                            ))
+                        }
+                        _ => Ok(self.manifest.clone()),
+                    }
+                }
             }
         }
 
@@ -824,6 +970,10 @@ pub(crate) mod tests {
                 version: self.app_version.clone(),
                 build_commit: self.app_commit.clone(),
             })
+        }
+
+        fn code_directory_sha256(&self, _app: &Path) -> Result<String, String> {
+            Ok("a".repeat(64))
         }
 
         fn signing_team(&self, _app: &Path) -> Result<Option<String>, String> {
@@ -945,6 +1095,96 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn macos_compatibility_is_reported_only_after_release_authentication() {
+        for authenticated in [false, true] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let mut fake = Fake::new(temp.path());
+            fake.authenticate_fixture = authenticated;
+            let mut manifest: serde_json::Value = serde_json::from_slice(&fake.manifest).unwrap();
+            manifest["minimum_macos"] = "99.0".into();
+            fake.manifest = serde_json::to_vec(&manifest).unwrap();
+            let build = running();
+            let dir = temp.path().join("update");
+            let urls = Urls::for_base(SITE);
+            let check = Check {
+                sys: &fake,
+                build: &build,
+                dir: &dir,
+                urls: &urls,
+                download: true,
+                staged: None,
+                forget_staged: &|_, _| panic!("no stage"),
+                unchecked_staged: &|_| panic!("no stage"),
+            };
+            let mut minimum = None;
+            assert!(run_reporting_compatibility(&check, &mut |_| true, &mut minimum).is_err());
+            assert_eq!(minimum.as_deref(), authenticated.then_some("99.0"));
+            assert!(!fake.calls().contains(&"download".to_owned()));
+        }
+    }
+
+    #[test]
+    fn pq_authentication_rejects_unsigned_and_tampered_releases_before_download() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut fake = Fake::new(temp.path());
+        fake.authenticate_fixture = false;
+        let dir = temp.path().join("update");
+        let original = fake.manifest.clone();
+        assert!(check_with(&fake, &dir, true, None).0.is_err());
+        assert!(!fake.calls().contains(&"download".to_owned()));
+        let signed = super::super::release_signature::test_support::signed(&original);
+        let value: serde_json::Value = serde_json::from_slice(&signed).unwrap();
+        for field in ["version", "commit", "sha256", "arch", "file"] {
+            let mut forged = value.clone();
+            forged[field] = "attacker-modified".into();
+            fake.manifest = super::super::release_signature::canonical(&forged).unwrap();
+            assert!(check_with(&fake, &dir, true, None).0.is_err(), "{field}");
+            assert!(!fake.calls().contains(&"download".to_owned()));
+        }
+        fake.manifest = signed;
+        assert!(matches!(
+            check_with(&fake, &dir, true, None).0,
+            Ok(Outcome::Ready(_))
+        ));
+    }
+
+    #[test]
+    fn install_recheck_requires_the_signed_manifest_exact_image_and_exact_bundle() {
+        for attack in ["manifest", "image", "bundle"] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let fake = Fake::new(temp.path());
+            let dir = temp.path().join("update");
+            let Ok(Outcome::Ready(staged)) = check_with(&fake, &dir, true, None).0 else {
+                panic!("stage");
+            };
+            assert!(revalidate_staged(&fake, &dir, &staged).is_ok());
+            match attack {
+                "manifest" => {
+                    fs::write(dir.join("release-manifest.json"), &fake.manifest).unwrap();
+                }
+                "image" => {
+                    fs::write(staged_image(&dir, &staged.version), b"forged image").unwrap();
+                }
+                "bundle" => {
+                    fs::write(
+                        staged_app(&dir).join("Contents/Info.plist"),
+                        b"forged but fake codesign still accepts",
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    revalidate_staged(&fake, &dir, &staged),
+                    Err(StagedCheck::Mismatch(_))
+                ),
+                "{attack}"
+            );
+        }
+    }
+
+    #[test]
     fn a_newer_version_is_downloaded_checked_and_staged() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let dir = temp.path().join("update");
@@ -971,8 +1211,11 @@ pub(crate) mod tests {
             fake.downloads(),
             ["https://apassy.wyderka.cc/download/Apassy.dmg"]
         );
-        // The app is staged; the image and the mount folder are gone.
-        assert_eq!(files(&dir), ["Apassy.app"]);
+        // The authenticated image and manifest are retained for install rechecks.
+        assert_eq!(
+            files(&dir),
+            ["Apassy-0.3.1.dmg", "Apassy.app", "release-manifest.json"]
+        );
         assert!(staged_present(&dir, &staged));
         assert_eq!(
             fake.calls(),
@@ -1023,16 +1266,13 @@ pub(crate) mod tests {
             "same version, other build: no files"
         );
 
-        // A higher version installs also from an app without the build identity keys.
+        // A release without the exact build commit is never installable.
         let temp = tempfile::TempDir::new().expect("temp dir");
         let dir = temp.path().join("update");
         let mut fake = Fake::new(temp.path());
         fake.app_commit = None;
         let (result, _) = check_with(&fake, &dir, true, None);
-        assert!(
-            matches!(result, Ok(Outcome::Ready(_))),
-            "app without a build commit: {result:?}"
-        );
+        assert!(result.is_err(), "app without a build commit: {result:?}");
     }
 
     /// A quit during a check stops it before it touches the update folder.
@@ -1504,7 +1744,7 @@ pub(crate) mod tests {
         assert_eq!(staged.kind, StagedKind::Image);
         // The local image has the version in its name, also when latest.json uses
         // the old name.
-        assert_eq!(files(&dir), ["Apassy-0.3.1.dmg"]);
+        assert_eq!(files(&dir), ["Apassy-0.3.1.dmg", "release-manifest.json"]);
         assert_eq!(
             fs::read(staged_image(&dir, "0.3.1")).expect("image"),
             fake.image
@@ -1577,7 +1817,7 @@ pub(crate) mod tests {
             ["https://apassy.wyderka.cc/download/Apassy-0.3.1.dmg"]
         );
         assert_eq!(staged.kind, StagedKind::Image);
-        assert_eq!(files(&dir), ["Apassy-0.3.1.dmg"]);
+        assert_eq!(files(&dir), ["Apassy-0.3.1.dmg", "release-manifest.json"]);
         assert!(staged_present(&dir, &staged));
 
         // A staged image under the old name of 0.4.1 is not the staged version.

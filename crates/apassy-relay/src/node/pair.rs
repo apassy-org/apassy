@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use super::config::admin_socket;
+use super::config::{FRONT_DIR, admin_socket};
 use super::serve::{self, ServeState};
 use super::{NodeCliError, PROGRAM, node_dir, parse_options, qr, utc_text};
 use crate::server::operator::{self, Command};
@@ -226,9 +226,88 @@ pub fn print_text(paired: &PairLink) {
     println!("Expires: {}", utc_text(paired.expires_at));
 }
 
-/// `apassy pair [--minutes N] [--json] [--data-dir DIR]`.
+/// Local-owner maintenance only. Filesystem ownership and the existing node key
+/// provide the same authority as the headless operator commands; no remote route
+/// can invoke this operation. The service must be stopped before confirmation.
+fn upgrade_identity(
+    dir: &Path,
+    expected: apassy::net::Pin,
+    credentials_dir: Option<&Path>,
+) -> Result<serde_json::Value, NodeCliError> {
+    use apassy::net::certificate::{NodeCertificate, NodeIdentityLease};
+    if super::config::read_small(&dir.join(super::config::SETTINGS_FILE))?.is_none() {
+        return Err(NodeCliError::failed(
+            "Identity upgrade requires an initialized headless node. This command does not migrate a desktop app's node.",
+        ));
+    }
+    super::config::NodeSettings::load(dir)?;
+    if NodeCertificate::stored_pin(&dir.join(FRONT_DIR))
+        .map_err(|error| NodeCliError::failed(error.to_string()))?
+        .is_none()
+    {
+        return Err(NodeCliError::failed(
+            "There is no existing node identity to upgrade.",
+        ));
+    }
+    let lease =
+        NodeIdentityLease::acquire(dir).map_err(|error| NodeCliError::failed(error.to_string()))?;
+    // Older servers predate the lifetime lock. Refuse an established server too.
+    if serve::is_running(dir) {
+        return Err(NodeCliError::failed(
+            "Stop the node service before upgrading its identity.",
+        ));
+    }
+    let (key, _) = super::keys::load(dir, credentials_dir, false)?;
+    let (certificate, changed) = NodeCertificate::migrate_legacy(
+        &lease,
+        key.expose().as_bytes(),
+        &apassy::sync::device_name(),
+        expected,
+    )
+    .map_err(|error| NodeCliError::failed(error.to_string()))?;
+    Ok(json!({
+        "previous_pin": expected.text(), "pin": certificate.pin.text(),
+        "changed": changed, "re_pair_required": true,
+    }))
+}
+
+/// `apassy pair [--minutes N] [--json] [--data-dir DIR]`, or explicit stopped-node
+/// maintenance with `--upgrade-identity --confirm-pin <full-old-pin>`.
 pub fn command(args: &[String]) -> Result<i32, NodeCliError> {
-    let options = parse_options(args, &["minutes"], &[])?;
+    let options = parse_options(args, &["minutes", "confirm-pin"], &["upgrade-identity"])?;
+    if options.flag("upgrade-identity") {
+        if options.value("minutes").is_some() {
+            return Err(NodeCliError::usage(
+                "--minutes cannot be combined with --upgrade-identity.",
+            ));
+        }
+        let expected = options.value("confirm-pin").and_then(apassy::net::pin::parse)
+            .ok_or_else(|| NodeCliError::usage(
+                "No identity was changed. Stop the node, read its full pin with `apassy status --json`, then explicitly confirm with `apassy pair --upgrade-identity --confirm-pin <old-pin>`. All devices must pair again."
+            ))?;
+        let result = upgrade_identity(
+            &node_dir(&options)?,
+            expected,
+            super::keys::credentials_dir().as_deref(),
+        )?;
+        if options.json {
+            println!("{result}");
+        } else {
+            println!(
+                "Post-quantum node identity: {}",
+                result["pin"].as_str().unwrap_or_default()
+            );
+            println!(
+                "Start the node, then run `apassy pair` and verify this full fingerprint on each device. Every device must pair again. Existing vaults and accounts are unchanged."
+            );
+        }
+        return Ok(0);
+    }
+    if options.value("confirm-pin").is_some() {
+        return Err(NodeCliError::usage(
+            "--confirm-pin requires --upgrade-identity.",
+        ));
+    }
     let minutes = options.number("minutes", 1, DEFAULT_MINUTES, DEFAULT_MINUTES)?;
     let dir = node_dir(&options)?;
     let paired = make(&dir, minutes)?;
@@ -250,6 +329,115 @@ mod tests {
         "apassy_tcd_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
     /// node-pairing-v1 section 12, accepted link 3.
     const VECTOR_3: &str = "https://100.64.0.7:8444/pair#apassy_tcd_cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd&pin=u7Ri74l_xMBm74XnZDWpOC6Z4p6n4aUqwWmsV6firLE&alt=apassy-mini.tail0123.ts.net,[fd7a:115c:a1e0::7]:8444&name=build-box";
+
+    #[test]
+    fn missing_confirmation_and_unknown_options_do_not_change_files() {
+        let dir = tempfile::tempdir().expect("synthetic node");
+        for options in [
+            vec!["--upgrade-identity"],
+            vec!["--upgrade-identity", "--confirm-pin", "unknown"],
+            vec![
+                "--upgrade-identity",
+                "--confirm-pin",
+                PIN,
+                "--minutes",
+                "10",
+            ],
+            vec!["--confirm-pin", PIN],
+            vec!["--upgrade-identity", "--confirm-pin", PIN, "--yes"],
+            vec![
+                "--upgrade-identity",
+                "--upgrade-identity",
+                "--confirm-pin",
+                PIN,
+            ],
+            vec!["--upgrade-identity=false", "--confirm-pin", PIN],
+        ] {
+            let mut args: Vec<String> = options.into_iter().map(str::to_owned).collect();
+            args.extend([
+                "--data-dir".to_owned(),
+                dir.path().to_string_lossy().into_owned(),
+            ]);
+            assert_eq!(
+                command(&args)
+                    .expect_err("explicit valid confirmation required")
+                    .code,
+                2
+            );
+            assert_eq!(
+                std::fs::read_dir(dir.path()).expect("node files").count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn local_upgrade_preserves_master_and_returns_one_new_fingerprint_on_retry() {
+        use apassy::net::{
+            Pin,
+            certificate::{CERT_FILE, KEY_FILE, NodeCertificate, NodeIdentityLease},
+            sealed_key::{self, FRONT_INFO},
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().expect("synthetic node");
+        super::super::config::NodeSettings::default()
+            .save(dir.path())
+            .expect("headless settings");
+        let (master, _) =
+            super::super::keys::load(dir.path(), None, true).expect("synthetic master");
+        let front = dir.path().join(FRONT_DIR);
+        fs::create_dir(&front).expect("front");
+        fs::set_permissions(&front, fs::Permissions::from_mode(0o700)).expect("mode");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("legacy key");
+        let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+            .expect("params")
+            .self_signed(&key)
+            .expect("cert");
+        let old_pin = Pin::of_certificate(cert.der());
+        let mut context = b"apassy-node-front-cert\0".to_vec();
+        context.extend_from_slice(old_pin.as_bytes());
+        let sealed = sealed_key::seal(
+            master.expose().as_bytes(),
+            FRONT_INFO,
+            &context,
+            &key.serialize_der(),
+        )
+        .expect("sealed");
+        fs::write(front.join(CERT_FILE), cert.der()).expect("cert file");
+        fs::write(front.join(KEY_FILE), &sealed).expect("key file");
+        fs::set_permissions(front.join(KEY_FILE), fs::Permissions::from_mode(0o600))
+            .expect("key mode");
+        fs::write(
+            dir.path().join("vault-sentinel"),
+            b"unchanged synthetic vault",
+        )
+        .expect("sentinel");
+        let master_bytes =
+            fs::read(dir.path().join(super::super::keys::KEY_FILE)).expect("master file");
+
+        let lease = NodeIdentityLease::acquire(dir.path()).expect("other operation");
+        assert!(upgrade_identity(dir.path(), old_pin, None).is_err());
+        drop(lease);
+        assert!(upgrade_identity(dir.path(), Pin::of_certificate(b"unknown"), None).is_err());
+        let result = upgrade_identity(dir.path(), old_pin, None).expect("explicit upgrade");
+        assert_eq!(result["changed"], true);
+        assert_ne!(result["pin"], old_pin.text());
+        let retry = upgrade_identity(dir.path(), old_pin, None).expect("retry same operation");
+        assert_eq!(retry["changed"], false);
+        assert_eq!(retry["pin"], result["pin"]);
+        assert_eq!(
+            fs::read(dir.path().join(super::super::keys::KEY_FILE)).expect("master file"),
+            master_bytes
+        );
+        assert_eq!(
+            fs::read(dir.path().join("vault-sentinel")).expect("sentinel"),
+            b"unchanged synthetic vault"
+        );
+        assert_eq!(fs::read(front.join(KEY_FILE)).expect("legacy key"), sealed);
+        let loaded = NodeCertificate::load_or_make(&front, master.expose().as_bytes(), "node")
+            .expect("new active identity");
+        assert_eq!(result["pin"], loaded.pin.text());
+    }
 
     #[test]
     fn the_link_is_the_contract_vector() {

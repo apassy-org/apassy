@@ -25,7 +25,7 @@ use crate::server::directory::TeamLimitsUpdate;
 use crate::server::hub::Hub;
 
 /// The longest request line.
-const MAX_LINE: u64 = 4096;
+const MAX_LINE: u64 = 256 * 1024;
 
 /// One command of the operator. One at a time, read from a line: the size of the
 /// `Limits` variant does not matter.
@@ -33,6 +33,17 @@ const MAX_LINE: u64 = 4096;
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
+    /// A public signed sync enrollment from the owner device. The operator must
+    /// independently compare the complete fingerprint displayed on that device.
+    StandaloneEnroll {
+        enrollment: apassy::sync::standalone_bootstrap::OperatorEnrollment,
+        confirmed_fingerprint: String,
+    },
+    /// Local operator authority, independently confirmed owner fingerprint required.
+    HostEnroll {
+        enrollment: crate::host_identity::Enrollment,
+        confirmed_fingerprint: String,
+    },
     /// A one-time code that makes one team (`apassy-team create`).
     TeamCode {
         hours: u64,
@@ -96,6 +107,34 @@ pub fn run(hub: &Hub, command: &Command, now: u64) -> RelayResult<Value> {
         ));
     }
     match command {
+        Command::StandaloneEnroll {
+            enrollment,
+            confirmed_fingerprint,
+        } => {
+            enrollment.verify(confirmed_fingerprint)
+                .map_err(|_| RelayError::invalid("The full root fingerprint or signed writer registry does not match the owner device."))?;
+            let team = TeamId::parse(&enrollment.pin.scope.team_id)
+                .ok_or_else(|| RelayError::invalid("The enrollment team is invalid."))?;
+            let core = hub
+                .team(&team)
+                .ok_or_else(|| RelayError::not_found("team"))?;
+            crate::server::standalone_authority::provision_and_install(
+                &core,
+                &enrollment.pin,
+                &enrollment.root_public_key,
+                &enrollment.records,
+                now,
+            )
+        }
+        Command::HostEnroll {
+            enrollment,
+            confirmed_fingerprint,
+        } => {
+            let core = hub
+                .team(&enrollment.team_id)
+                .ok_or_else(|| RelayError::not_found("team"))?;
+            crate::server::host::enroll_identity(&core, enrollment, confirmed_fingerprint, now)
+        }
         Command::TeamCode { hours } => {
             let (code, expires_at) = hub.directory.new_team_code(*hours, now)?;
             Ok(json!({"code": code.expose(), "expires_at": expires_at}))

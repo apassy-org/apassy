@@ -7,9 +7,8 @@
 //! - **A request of this Mac**: Save adds one item with the origin of the request and
 //!   needs no owner check (a new item moves no authority), as a paste always did.
 //! - **A request of another Mac of the vault** (contract relay-credential-request-v1):
-//!   the same form. Save passes the owner check on this Mac, then this Mac signs the
-//!   values with its relay key and sends them inside the end-to-end encrypted answer; the
-//!   asking Mac checks and saves them. Not Now dismisses it there.
+//!   Save requires the current standalone writer enrollment and fresh local owner
+//!   consent to these values. Not Now still dismisses it there.
 //!
 //! The typed values are secret: Debug shows none, and another selection, an answer, a
 //! lock, and a drop erase them. No value goes to a log, a notification, or a status line.
@@ -85,6 +84,22 @@ impl Form {
             && self.values.iter().zip(fields).any(|(value, field)| {
                 field.secret && value.trim().len() < crate::vault::request_fields::MIN_SECRET_BYTES
             })
+    }
+
+    fn answer_values(&self, owner: Owner, fields: &[CardField]) -> Option<Vec<AnswerValue>> {
+        if !self.filled(owner, fields.len()) || self.short_secret(owner, fields) {
+            return None;
+        }
+        Some(
+            fields
+                .iter()
+                .zip(&self.values)
+                .map(|(field, value)| AnswerValue {
+                    name: field.name.clone(),
+                    value: SecretText::new(value.trim().to_owned()),
+                })
+                .collect(),
+        )
     }
 
     /// Every field of `owner` has a value.
@@ -396,8 +411,7 @@ pub(super) fn remote_detail(
     answer
 }
 
-/// The answer of the owner to a request of another Mac: Save opens the owner check of
-/// this Mac first; Not Now goes at once.
+/// Save asks for consent to the exact form; Not Now still goes at once.
 pub(super) fn apply_remote(
     app: &mut DesktopApp,
     ctx: &egui::Context,
@@ -411,33 +425,30 @@ pub(super) fn apply_remote(
             app.send_remote_credential(remote.id, Choice::Dismiss, None);
         }
         RequestAnswer::Save => {
-            if !app
+            let Some(values) = app
                 .ui
                 .decisions
                 .fields
-                .filled(Owner::Remote(remote.id), remote.card.card.fields.len())
-            {
-                app.set_err("Fill every field. Nothing was sent.");
+                .answer_values(Owner::Remote(remote.id), &remote.card.card.fields)
+            else {
+                app.set_err(
+                    "Fill every field; a secret needs at least 4 characters. Nothing was sent.",
+                );
                 return;
-            }
-            if app
-                .ui
-                .decisions
-                .fields
-                .short_secret(Owner::Remote(remote.id), &remote.card.card.fields)
-            {
-                app.set_err(TOO_SHORT);
-                return;
-            }
+            };
             let Some(questions) = &app.host.questions else {
                 app.set_err("Questions through the relay are not running. Nothing was sent.");
                 return;
             };
-            match questions.credential_answering(remote.id) {
-                Ok(answering) => app.ask_owner(
+            let action = questions
+                .credential_answering(remote.id)
+                .and_then(|answering| answering.owner_action(&values));
+            drop(values);
+            match action {
+                Ok(action) => app.ask_owner(
                     OwnerRequest::SaveRemoteCredential {
                         remote_id: remote.id,
-                        action: answering.owner_action(),
+                        action,
                     },
                     Some(ctx),
                 ),
@@ -449,8 +460,7 @@ pub(super) fn apply_remote(
 
 impl DesktopApp {
     /// Send the answer to the credential request `remote_id` of another Mac on a thread of
-    /// its own. A save takes the typed values out of the form (they are erased here) and
-    /// needs `proof`; a dismissal needs none.
+    /// its own. The proof must name these exact values; a dismissal needs none.
     pub(crate) fn send_remote_credential(
         &mut self,
         remote_id: u64,
@@ -468,25 +478,20 @@ impl DesktopApp {
                 return;
             }
         };
-        let mut values = Vec::new();
-        if choice == Choice::Save {
-            let form = &mut self.ui.decisions.fields;
-            let fields = &answering.request().card.card.fields;
-            if !form.filled(Owner::Remote(remote_id), fields.len()) {
-                form.erase();
-                self.set_err("The values were erased. Fill the fields again.");
+        let values = if choice == Choice::Save {
+            let values = self.ui.decisions.fields.answer_values(
+                Owner::Remote(remote_id),
+                &answering.request().card.card.fields,
+            );
+            self.ui.decisions.fields.erase();
+            let Some(values) = values else {
+                self.set_err("The credential form changed. Nothing was sent.");
                 return;
-            }
-            for (field, typed) in fields.iter().zip(form.values.iter_mut()) {
-                let value = SecretText::new(typed.trim().to_owned());
-                typed.zeroize();
-                values.push(AnswerValue {
-                    name: field.name.clone(),
-                    value,
-                });
-            }
-            form.erase();
-        }
+            };
+            values
+        } else {
+            Vec::new()
+        };
         self.spawn_credential_answer(move || answering.send(choice, values, proof));
     }
 }

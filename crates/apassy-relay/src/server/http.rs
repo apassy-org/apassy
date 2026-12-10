@@ -102,6 +102,11 @@ const _: () = assert!(60 * TUNNEL_STREAM_FAILURES_MAX < TUNNEL_DEVICE_FAILURES_M
 pub enum Scope {
     /// Every route: the hosted relay, and the loopback listener of an embedded node.
     Node,
+    /// Explicit loopback-only staging service: existing Connect account, tunnel and
+    /// vault-sync routes. Never mounted by the normal Relay::start entry point.
+    PrelaunchConnect,
+    /// Isolated authenticated carrier; only explicitly guarded account routes.
+    CarrierConnect,
     /// `POST /mcp` and `/p/` only: the listener of an embedded node that Tailscale
     /// Funnel reaches. Every other request, `/healthz` included, is 404 `not_found`.
     Public,
@@ -157,6 +162,14 @@ impl Scope {
     pub fn serves(self, method: &str, path: &str) -> bool {
         match self {
             Self::Node => true,
+            Self::CarrierConnect => super::connect_ingress::supports(method, path),
+            Self::PrelaunchConnect => {
+                (method == "GET" && matches!(path, paths::HEALTH | "/v1/plans"))
+                    || account::route(method, path).is_ok()
+                    || tunnel_routes::route(method, path).is_ok()
+                    || route(method, path)
+                        .is_ok_and(|(_, endpoint)| endpoint.serves_in_connect_mode())
+            }
             Self::Public => {
                 (method == "POST" && path == paths::MCP) || path.starts_with(paths::PROXY_PREFIX)
             }
@@ -174,13 +187,14 @@ impl Scope {
     /// The MCP authorization flow is served on this listener (with `RelayConfig::oauth`):
     /// on the node and public listeners, never on the tailnet listener.
     pub fn serves_oauth(self) -> bool {
-        !matches!(self, Self::Tailnet { .. })
+        matches!(self, Self::Node | Self::Public)
     }
 
     /// The kind of the audit row of a listener at its limit.
     fn limit_kind(self) -> &'static str {
         match self {
             Self::Node => "auth_limit_node",
+            Self::PrelaunchConnect | Self::CarrierConnect => "auth_limit_prelaunch",
             Self::Public => "auth_limit_public",
             Self::Tailnet { .. } => "auth_limit_tailnet",
         }
@@ -189,6 +203,8 @@ impl Scope {
     fn name(self) -> &'static str {
         match self {
             Self::Node => "node",
+            Self::PrelaunchConnect => "prelaunch_connect",
+            Self::CarrierConnect => "carrier_connect",
             Self::Public => "public",
             Self::Tailnet { .. } => "tailnet",
         }
@@ -700,6 +716,10 @@ pub enum Endpoint {
     HostRelease(u64),
     HostDeny(u64),
     Mcp,
+    StandaloneAuthorityGet,
+    StandaloneAuthorityInstall,
+    StandaloneRetirementChallenge,
+    StandaloneRetirement,
     SyncHead,
     SyncSnapshot,
     SyncPush,
@@ -966,6 +986,20 @@ pub fn route(method: &str, path: &str) -> RelayResult<Routed> {
             pick(method, &[("POST", Need::Owner, HostDeny(id(n)?))])
         }
         ["v1", "sync"] => pick(method, &[("DELETE", Need::Owner, SyncDelete)]),
+        ["v1", "standalone", "authority"] => pick(
+            method,
+            &[
+                ("GET", Need::Member, StandaloneAuthorityGet),
+                ("POST", Need::Edge, StandaloneAuthorityInstall),
+            ],
+        ),
+        ["v1", "standalone", "retirement", "challenge"] => pick(
+            method,
+            &[("POST", Need::Edge, StandaloneRetirementChallenge)],
+        ),
+        ["v1", "standalone", "retirement"] => {
+            pick(method, &[("POST", Need::Edge, StandaloneRetirement)])
+        }
         ["v1", "sync", "head"] => pick(method, &[("GET", Need::Member, SyncHead)]),
         ["v1", "sync", "snapshot"] => pick(
             method,
@@ -1276,7 +1310,11 @@ pub fn serve(serving: Serving) -> RelayResult<()> {
     // The maintenance of every team runs on its own thread, so many teams never slow the
     // accept loop. One for the relay: the public listener has none. The billing part has
     // a thread of its own: its Stripe calls never hold the teams' pass.
-    let maintenance = (scope == Scope::Node).then(|| {
+    let maintenance = matches!(
+        scope,
+        Scope::Node | Scope::PrelaunchConnect | Scope::CarrierConnect
+    )
+    .then(|| {
         let (hub, stop) = (hub.clone(), stop.clone());
         std::thread::Builder::new()
             .name("relay-maintenance".to_string())
@@ -1673,6 +1711,103 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (url.clone(), String::new()),
     };
+    if matches!(
+        listener.scope,
+        Scope::PrelaunchConnect | Scope::CarrierConnect
+    ) {
+        // This profile has no trusted reverse proxy and never accepts public callers'
+        // assertions about the edge, source address, or origin. The TLS transport
+        // reaches only this restricted backend; its normal handlers still authorize.
+        let authority = hub.config.public_url.strip_prefix("https://").unwrap_or("");
+        let hosts: Vec<_> = request
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv("Host"))
+            .collect();
+        let forbidden = request.headers().iter().any(|h| {
+            let name = h.field.as_str().as_str().to_ascii_lowercase();
+            name.eq_ignore_ascii_case(EDGE_HEADER)
+                || name.eq_ignore_ascii_case(CLIENT_PREFIX_HEADER)
+                || name.eq_ignore_ascii_case(CLIENT_PREFIX_MAC_HEADER)
+                || name == "forwarded"
+                || name == "x-real-ip"
+                || name.starts_with("x-forwarded-")
+                || name.starts_with("cf-")
+                || (listener.scope == Scope::CarrierConnect && name.starts_with("x-apassy-"))
+        });
+        if forbidden || hosts.len() != 1 || hosts[0].value.as_str() != authority {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::invalid(
+                    "The staging service refuses forwarded metadata or a different Host.",
+                ),
+            );
+            return;
+        }
+    }
+    let carrier_context = if listener.scope == Scope::CarrierConnect {
+        let context = request
+            .remote_addr()
+            .zip(listener.listen)
+            .and_then(|(source, target)| super::connect_ingress::lookup(*source, target));
+        let Some(context) = context else {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(codes::EDGE_REFUSED, "The carrier attribution is missing."),
+            );
+            return;
+        };
+        if !super::connect_ingress::supports(&method, &url) {
+            request.abort_input();
+            respond_error(request, &RelayError::new(codes::NOT_FOUND, "No such path."));
+            return;
+        }
+        // Preserve the edge's declared-body bound before authentication can answer
+        // early. This narrow profile uses explicit lengths, never chunked bodies.
+        let max_body = if method == "POST" && path == "/v1/account/list-authority" {
+            super::list_authority::MAX_CHECKPOINT_BODY
+        } else if method == "POST" {
+            api::MAX_JSON_BODY
+        } else {
+            0
+        };
+        let invalid_framing = header_value(&request, "Transfer-Encoding").is_some()
+            || (method == "POST" && request.body_length().is_none());
+        let oversized = request
+            .body_length()
+            .is_some_and(|length| length > max_body);
+        if invalid_framing || oversized {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(
+                    if oversized {
+                        codes::PAYLOAD_TOO_LARGE
+                    } else {
+                        codes::INVALID_REQUEST
+                    },
+                    "The carrier route requires a bounded body with Content-Length.",
+                ),
+            );
+            return;
+        }
+        if !context.route_allowed(&method, &url) {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(
+                    codes::RATE_LIMITED,
+                    "Too many requests. Try again in a minute.",
+                ),
+            );
+            return;
+        }
+        Some(context)
+    } else {
+        None
+    };
     // A relay that serves public links serves no service worker script, on any path
     // (connect-share-v1 section 5): a worker registered on this origin could see every
     // later open of a link. A browser names such a request with `Service-Worker: script`.
@@ -1806,7 +1941,16 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
     // Apassy Connect accounts (connect-account-v1): only with the account routes on, else
     // the paths fall through to the route table and are 404.
     if hub.config.connect.accounts && account::is_account_path(&path) {
-        respond_account(hub, listener, counted, request, &method, &path, now);
+        respond_account(
+            hub,
+            listener,
+            counted,
+            request,
+            &method,
+            &path,
+            now,
+            carrier_context.as_ref(),
+        );
         return;
     }
     // Public links (connect-share-v1): the public routes and the viewer page, only where
@@ -1911,6 +2055,9 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             | Endpoint::Token
             | Endpoint::Link
             | Endpoint::LinkCancel
+            | Endpoint::StandaloneAuthorityInstall
+            | Endpoint::StandaloneRetirementChallenge
+            | Endpoint::StandaloneRetirement
     ) {
         let authorization = header_value(&request, "Authorization");
         if auth::bearer(authorization.as_deref()).is_some() {
@@ -2064,6 +2211,23 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             return;
         }
     };
+    // A generic credential/host session has no standalone vault capability.
+    if core.kind != TeamKind::Account
+        && matches!(
+            endpoint,
+            Endpoint::SyncHead
+                | Endpoint::SyncSnapshot
+                | Endpoint::SyncPush
+                | Endpoint::SyncReceipt
+                | Endpoint::SyncDelete
+                | Endpoint::StandaloneAuthorityGet
+        )
+        && let Err(error) =
+            super::standalone_authority::authorize_session(&core, token.unwrap_or_default(), now)
+    {
+        respond_error(request, &error);
+        return;
+    }
     // A vault store of an account (connect-account-v1 section 8) serves relay sync only:
     // its devices come from their account, never from an invite or a device link, and it
     // has no items, agents, questions, feed, or push. Pushes need an entitled plan of the
@@ -2304,11 +2468,12 @@ fn respond_account(
     method: &str,
     path: &str,
     now: u64,
+    carrier_context: Option<&super::connect_ingress::Context>,
 ) {
     // Every answer of the routes of public links carries the marker (connect-share-v1
     // section 4): a client takes a 404 for a revoke as done only with it.
     let marker = links::is_account_links_path(path);
-    let (need, endpoint) = match account::route(method, path) {
+    let (need, endpoint) = match account::route(method, request.url()) {
         Ok(routed) => routed,
         Err(error) => {
             respond_error_marked(request, &error, marker);
@@ -2352,6 +2517,10 @@ fn respond_account(
             }
             _ => None,
         };
+        let prefix = carrier_context
+            .as_ref()
+            .map(|context| context.coarse.as_str())
+            .or(prefix);
         let created = endpoint == account::AccountEndpoint::Create;
         match account::dispatch_edge(hub, &endpoint, &body, prefix, now) {
             Ok(result) => respond_ok_marked(request, result, marker),
@@ -2421,7 +2590,12 @@ fn respond_account(
         );
         return;
     }
-    let body = match read_body(&mut request, body_method) {
+    let max = if endpoint == account::AccountEndpoint::ListAuthorityInstall {
+        super::list_authority::MAX_CHECKPOINT_BODY
+    } else {
+        api::MAX_JSON_BODY
+    };
+    let body = match read_body_max(&mut request, body_method, max) {
         Ok(body) => body,
         Err(error) => {
             respond_error_marked(request, &error, marker);
@@ -2687,7 +2861,7 @@ fn wants_upgrade(request: &Request) -> bool {
 /// with the account routes.
 fn upgrade_allowed(hub: &Hub, scope: Scope, method: &str, path: &str) -> bool {
     hub.config.connect.accounts
-        && scope == Scope::Node
+        && matches!(scope, Scope::Node | Scope::PrelaunchConnect)
         && tunnel_routes::is_upgrade_route(method, path)
 }
 
@@ -2958,6 +3132,21 @@ fn dispatch_edge(
                 .team(&request.team_id)
                 .ok_or_else(RelayError::unauthenticated)?;
             devices::challenge_for(&core, &request, host, now)
+        }
+        Endpoint::StandaloneRetirementChallenge => {
+            super::standalone_authority::retirement_challenge(&parse_body(body)?, now)
+        }
+        Endpoint::StandaloneRetirement => {
+            let request: super::standalone_authority::RetirementRequest = parse_body(body)?;
+            let core = hub.team(&request.team_id);
+            super::standalone_authority::retirement(core.as_deref(), &request, now)
+        }
+        Endpoint::StandaloneAuthorityInstall => {
+            let request: super::standalone_authority::InstallRequest = parse_body(body)?;
+            let core = hub
+                .team(&request.team_id)
+                .ok_or_else(RelayError::unauthenticated)?;
+            super::standalone_authority::install(&core, &request.records, now)
         }
         Endpoint::Token => {
             let request: TokenRequest = parse_body(body)?;
@@ -3410,6 +3599,10 @@ fn dispatch(
     }
     match endpoint {
         Me => admin::me(core, principal.ok_or_else(RelayError::unauthenticated)?),
+        StandaloneAuthorityGet => super::standalone_authority::get(core),
+        StandaloneAuthorityInstall | StandaloneRetirementChallenge | StandaloneRetirement => {
+            Err(RelayError::internal("This endpoint is served elsewhere."))
+        }
         DeviceEnroll => devices::enroll(core, member_of(principal)?, &parse_body(body)?, now),
         DeviceList => devices::list(core, member_of(principal)?),
         DeviceRevoke(id) => devices::revoke(core, member_of(principal)?, DeviceId(id), now),

@@ -141,8 +141,12 @@ A device opens an envelope only with the key whose `key_id` equals the envelope'
 | Envelope | Plaintext | Ciphertext (plaintext + 16) |
 | --- | --- | --- |
 | Card | at most 32768 bytes | at most 32784 bytes |
-| Answer | at most 8192 bytes | at most 8208 bytes |
+| Answer | at most 16384 bytes | at most 16400 bytes |
 | Settle | at most 1024 bytes | at most 1040 bytes |
+
+The enlarged answer carrier accommodates enrolled ML-DSA-65 proofs and credential-answer
+privacy padding. Inner protocols retain their own data limits; this carrier increase does not
+increase credential value sizes or change the outer envelope version.
 
 The relay refuses a larger ciphertext with `413 payload_too_large`. The asker never cuts a card to fit: the digest covers the exact fields. A run whose card is over the limit, or over a count limit of section 7.2, is not posted; the question stays on this Mac, and the card says "This question is too long for your other devices. Answer it on this Mac."
 
@@ -625,7 +629,7 @@ The relay side of the push (`POST /internal/push` on the Worker with the edge se
 | Waiting questions per agent | 1 (ADR 0024, ADR 0025 §3) | app |
 | Answers per device per question | 3 | relay: `403 too_many_answers` |
 | Answers per question | 20, and a byte budget of the team for answers | relay: `403 too_many_answers` |
-| Card / answer / settle ciphertext | 32784 / 8208 / 1040 bytes | relay: `413` |
+| Card / answer / settle ciphertext | 32784 / 16400 / 1040 bytes | relay: `413` |
 | Question long polls | 1 per device for the list, 1 per device for answers; `wait` 0 to 25 s | relay |
 | Questions in one list answer | 100 | relay |
 | Push tokens | 1 per device | relay |

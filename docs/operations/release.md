@@ -2,7 +2,7 @@
 
 Date: 2026-10-09.
 
-Each push to `main` that passes CI, names a released version (see [Release eligibility](#release-eligibility)), and has a version strictly newer than public `latest.json` publishes a signed and notarized `Apassy-<version>.dmg`. <https://apassy.wyderka.cc/download> redirects to it, for example `/download/Apassy-0.5.0.dmg`. The same image stays at `/download/Apassy.dmg` for apps before 0.5.0 ([Image names](#image-names)). A push that changes only `site/` or `design/` runs no CI, so it publishes no new build.
+Each push to `main` that passes CI, names a released version (see [Release eligibility](#release-eligibility)), and has a version strictly newer than public `latest.json` stages a signed and notarized `Apassy-<version>.dmg` for offline ML-DSA authorization. Public upload requires the verified promotion command in [the release-manifest procedure](../../scripts/RELEASE-MANIFEST.md#normal-production-publication-exact-offline-handoff). <https://apassy.wyderka.cc/download> redirects to it, for example `/download/Apassy-0.5.0.dmg`. The same image stays at `/download/Apassy.dmg` for apps before 0.5.0 ([Image names](#image-names)). A push that changes only `site/` or `design/` runs no CI, so it publishes no new build.
 The site is a static Astro page in `site/`, served by a Cloudflare Worker on the same domain.
 
 After “Re-run failed jobs”, automatic releases and manual `ci_run_id` dispatches still require the latest CI attempt to be successful for this repository’s push to `main` at the exact release commit. Release resolves the highest available artifact-producing attempt from GitHub’s run artifacts and attempt jobs, requires a successful `release-binaries` job and upload step, downloads by artifact ID, and verifies the manifest against that producing attempt (which can be earlier than the latest attempt). API errors, ambiguous results, and mismatched identities stop the release.
@@ -304,7 +304,7 @@ The release workflow first runs the job `ready` on `ubuntu-24.04`, then the job 
 6. It decodes the two provider profiles `MACOS_AUTOFILL_PROFILE` and `MACOS_PROVIDER_APP_PROFILE` into private files, and sets `APASSY_REQUIRE_PROVIDER=1`. See [AutoFill provider profiles](#autofill-provider-profiles).
 7. `scripts/build-app.sh` checks the binary artifact again, builds the native helpers and the AutoFill provider, and signs the app with the hardened runtime and a secure timestamp. It runs all existing bundle and signature checks. With `APASSY_REQUIRE_PROVIDER=1`, the build stops if the provider is not in the app. The program and the signed `Info.plist` use the commit and build date from CI ([updates](updates.md)).
 8. `scripts/build-dmg.sh --notarize` checks the provider in the app and in the mounted image, notarizes the app, staples it, makes the disk image `Apassy-<version>.dmg`, signs it, notarizes it, and staples it. `spctl` must accept both. The script stops when the version of the app is not the version of `Cargo.toml`, or has build metadata (`+...`), which the image name cannot carry.
-9. It checks the head of `main` again. If the commit still matches, it writes `macos-binaries.json` from the app in the disk image and attests the image, `latest.json`, and `macos-binaries.json`, and the SBOM of the image ([Attestations and SBOMs](#attestations-and-sboms)). A failed attestation uploads nothing. Then it reads the version of the `latest.json` in the bucket, uploads the image as `Apassy-<version>.dmg` and as `Apassy.dmg`, then uploads `latest.json`. Then it deletes the versioned image of the previous `latest.json`, unless that is the image it just uploaded. A failed delete is a warning, not a failure. The run summary names the versioned URL and shows `latest.json`.
+9. It checks the head of `main` again, records immutable Mach-O hashes and the exact compiled public-root fingerprint, and attests the image, original metadata, trust record, source-run handoff identity and SBOM. It retains the exact notarized DMG and proof files as `apassy-offline-signing-<version>-<attempt>` for seven days. It does **not** upload unsigned `latest.json` to R2. The operator signs the unchanged staged metadata offline, then `scripts/promote-pq-release.py` verifies that signature and every original artifact/source/Apple/version gate before publishing those same bytes. It uploads the versioned and compatibility images first and signed `latest.json` last, verifies live readback, then removes the prior versioned image. See [exact operator commands and provisioning](../../scripts/RELEASE-MANIFEST.md#normal-production-publication-exact-offline-handoff). No PQ private key enters CI.
 
 The bucket keeps only the latest build: `Apassy-<version>.dmg`, the same bytes as `Apassy.dmg`, and `latest.json`. The Worker serves only these keys. Other keys, such as `models/`, stay private. Both image keys download as `Apassy-<version>.dmg` (`Content-Disposition`). The upload sets `Cache-Control: no-cache` on each key, and the Worker passes it on, so the app and the site get a new `latest.json` at once. The redirect of `/download` has `Cache-Control: no-store`.
 
@@ -483,7 +483,7 @@ the SBOM. Only the jobs that attest have `id-token: write` and `attestations: wr
 
 | Artifact | Workflow (job) | Provenance subjects | SBOM: what syft scans, attested to | Proof files (Actions artifact) |
 | --- | --- | --- | --- | --- |
-| Mac disk image | `release.yml` (`macos`, after notarization, before the R2 upload) | `Apassy-<version>.dmg`, `latest.json`, `macos-binaries.json` | the app of the disk image and `Cargo.lock`, to the image | `apassy-proof-macos-<version>`: `macos-binaries.json`, `Apassy-<version>.spdx.json`, `latest.json` (90 days) |
+| Mac disk image | `release.yml` (`macos`, notarized offline-signing stage); explicit verified promotion publishes | `Apassy-<version>.dmg`, unsigned manifest, `macos-binaries.json`, `stage.json`, `release-trust.json` | the app of the disk image and `Cargo.lock`, to the image | `apassy-offline-signing-<version>-<attempt>`: exact image and complete signing handoff (7 days); existing `apassy-proof-macos-<version>` retains the unsigned proof files (90 days) |
 | Mac test build | `release.yml` (`provider-check`) | the same, source ref is the branch | the same | in `apassy-provider-test-<sha>-<attempt>` (3 days) |
 | Relay image | `relay-image.yml` (`image`) | `relay-image.tar.gz`, `relay-image.release.json` | the image `apassy-relay:release-<version>`, to the tarball | `relay-image.spdx.json` in `relay-image` (7 days) |
 | Linux node | `relay-image.yml` (`linux-node`, x86_64 and aarch64) | `apassy-<version>-linux-<arch>.tar.gz`, `apassy_<version>_<deb arch>.deb`, `release-linux-<arch>.json` | the stripped `apassy` and the workspace `Cargo.lock`, to both packages | `apassy-node-linux-<arch>.spdx.json` in `apassy-node-linux-<arch>` (7 days) |
@@ -759,4 +759,75 @@ For `npm run preview`, put test files in the local bucket with `npx wrangler r2 
 - Without `MACOS_KEYCHAIN_PROFILE`, the published app cannot unlock with Touch ID. See [Touch ID unlock](#touch-id-unlock).
 - The app runs on Apple silicon with macOS 15 or later only. The Linux button of the site opens a note with the team CLI `apassy-team` for Linux (x86-64), which the relay serves at `/dl/` with `SHA256SUMS` (relay OPERATIONS section 18); the note says that the app needs macOS, because the isolation of agents uses macOS Seatbelt. From 0.5.17 `/dl/` also serves the Linux node packages for x86_64 and aarch64 ([Linux node packages](#linux-node-packages)); the note of the site is the website's to change.
 - From 0.3.0, the app reads `latest.json`, downloads a newer build, and installs it at "Restart now" or at the next quit ([updates](updates.md), [ADR 0015](../adr/0015-automatic-updates.md)). An app before 0.3.0 does not update itself: install 0.3.0 from the site once. A copy without a Developer ID signature (an ad hoc build, or a build from source signed with Apple Development), or one outside an app bundle, only shows the new version and the download page. A build from source updates when its owner runs `scripts/install.sh` again.
-- The updater trusts the Developer ID team and Apple notarization, not the site. Each green CI run on `main` that names a released version strictly newer than public `latest.json` can publish a new image on the site. Installed apps install only a higher version: bump all six components and the files named in the coordinated release policy above to release. Each installed app with automatic install on then gets it within about 6 hours.
+- The updater requires a valid ML-DSA-65 release manifest under its compiled public roots, plus the same Developer ID team and Apple notarization. Each eligible green CI run on `main` stages the exact image; offline ML-DSA authorization and verified promotion are required before it becomes public. Installed apps install only a higher version: bump all six components and the files named in the coordinated release policy above to release. Each installed app with automatic install on then gets it within about 6 hours.
+
+
+## Independently provisioned public service trust
+
+Official installers require independently verified public service leaf identities.
+This repository supplies no production certificate pin, carrier endpoint or private
+key. Obtain the public JSON over the operator's trusted channel; never fetch a
+certificate from a first connection, a PR artifact or a pairing link to establish
+this trust. `scripts/service-trust.py` validates an operator-owned file supplied by
+`--identities /absolute/operator/service-identities.json`, or the environment
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES`. It emits canonical single-line JSON and can
+write a digest/origin record with `--output FILE`. Only `origin` and `leaf_sha256`
+are accepted per entry. The full canonical unpadded base64url SHA-256 leaf hash is
+required; duplicate origins, malformed JSON, unknown fields and more than 32
+entries or 16 KiB fail closed. All configured entries are retained. The official
+list must include the current Connect default `https://apassy-relay.wyderka.cc` and
+push default `https://push.apassy.wyderka.cc`; additional independently verified
+canonical HTTPS origins are permitted. These defaults describe the client routes,
+not evidence that any live endpoint supports strict post-quantum TLS.
+
+The repository owner configures the public repository variable
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES` through an independently trusted operator
+channel. A main-push CI build canonicalizes it before Cargo and reads it back from
+the resulting app. A missing variable leaves an unprovisioned CI artifact so
+unrelated tests and development can continue. Production Release always requires
+valid configuration and checks the exact canonical bytes in the immutable CI app
+before signing. It includes `service-trust.json` in the attested offline signing
+handoff. A changed pin requires a newly built artifact; changing the Release
+job's environment cannot retrofit an existing binary. Production UI eligibility
+is unchanged: `mac_ui=swiftui` remains a branch provider-check choice only.
+
+`image-release-<version>` tags already require the matching version and an ancestor
+of main. Every official image/node/vault/team-CLI build job validates the same
+owner variable. The image passes it explicitly as a public Docker build argument;
+Linux container jobs export the canonical value before Cargo. The produced node,
+vault, image CLI and Darwin CLI are checked for those exact bytes. `image-test-*`
+builds remain unprovisioned and do not read this repository variable. Docker build
+arguments contain public hashes only, never service TLS private keys. The legacy
+singular `APASSY_CONNECT_SERVICE_IDENTITY` must be unset in an official build so
+there is only one verified installer trust input.
+
+For an uploaded iPhone/Apple Watch release, the operator supplies the same public
+`APASSY_FIRST_PARTY_SERVICE_IDENTITIES` and a separately verified
+`APASSY_WATCH_CARRIER_JSON` before running `scripts/ios-testflight.sh`. The latter
+contains exactly `carrier_origin`, `carrier_leaf_sha256`, `target_origin` and
+`target_leaf_sha256`. Its target must be the Connect default and match that
+origin's independently supplied service leaf hash. Its carrier origin and leaf
+hash come from the carrier operator, never from an online discovery request.
+The script verifies the committed source is on freshly fetched main, validates
+both public inputs, and creates the ignored `Watch/Resources/ApassyWatchCarrier.json`
+resource for this archive only. It refuses a preexisting resource and removes its
+own generated file on exit. XcodeGen includes it through the existing Watch
+resource directory. Both phone/watch Rust slices inherit the exact canonical
+service JSON. Before export/upload, the gate reads it from both linked main app
+executables and compares the Watch's bundled carrier file byte for byte.
+
+The iPhone build record is format 2 and includes `service_identities_sha256` and
+`watch_carrier_sha256`. The main-only `ios-build-record.yml` workflow validates
+both owner repository variables and requires matching digests before attestation.
+This remains an operator build claim: App Store re-signing/encryption prevents it
+from proving the delivered app's bytes. `--no-upload` archives need neither input;
+they cannot publish a build record. The Xcode Cloud `Apassy iOS tests` hook runs
+Simulator tests only and unsets all official service/carrier provisioning inputs.
+No Cloud archive/distribution workflow is configured by this change.
+
+A syntactically valid public pin is not evidence that a production route works.
+The carrier, strict TLS services, certificate rotation plan and physical
+phone/watch Wi-Fi, LTE and paired-phone acceptance remain operator prerequisites.
+The present Watch carrier is fixed to one Connect target; it does not establish a
+push carrier or general paired-node routing. Do not mark those paths delivered
+from source checks or a release artifact alone.

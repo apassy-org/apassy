@@ -116,7 +116,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
-              let question, question.answers.once else { return nil }
+              let question, question.remoteDevice == nil, question.answers.once else { return nil }
         if question.kind != .run {
             guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2,
                   !unseenTargets.contains(question.id) else { return nil }
@@ -168,7 +168,8 @@ public final class QuestionsModel: OwnerCheckHandling {
             switch activation.kind {
             case .run: question.kind == .run && question.id == id
             case .credential: question.kind == .credential && question.notificationKey == id
-            case .remote: question.card?.source == .remote && question.notificationKey == id
+            case .remote:
+                (question.remoteDevice != nil || question.card?.source == .remote) && question.notificationKey == id
             default: false
             }
         }

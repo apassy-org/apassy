@@ -122,7 +122,7 @@ private struct RequestCard: View {
     }
 
     private var metadata: some View {
-        Text(([question.projectText, question.action] + Array(question.hosts.prefix(2)))
+        Text(([question.remoteDevice.map { "From \($0)" } ?? "", question.projectText, question.action] + Array(question.hosts.prefix(2)))
             .filter { !$0.isEmpty }.joined(separator: " · "))
             .font(.callout).foregroundStyle(.secondary).lineLimit(2)
     }
@@ -222,7 +222,9 @@ private struct RequestCard: View {
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small).frame(width: DS.lead)
-                Text(model.message ?? (model.tray.answer == .save ? "Apassy saves the credential." : "Apassy checks the answer."))
+                Text(model.message ?? (model.tray.answer == .save
+                    ? (question.remoteDevice == nil ? "Apassy saves the credential." : "Apassy sends the credential.")
+                    : "Apassy checks the answer."))
                     .font(.callout)
                 Spacer()
             }
@@ -246,6 +248,7 @@ private struct RequestCard: View {
         switch model.tray.answer {
         case .inProject: "Allow in Project"
         case .useExisting: "Use This Credential"
+        case .save: question.remoteDevice == nil ? "Save Credential" : "Send Credential"
         default: "Allow Once"
         }
     }
@@ -255,9 +258,9 @@ private struct RequestCard: View {
             HStack(spacing: DS.s3) {
                 TouchIDGlyph(
                     check: check, model: model,
-                    label: "Touch ID to use this credential", simulated: simulatedTouchID
+                    label: check.title, simulated: simulatedTouchID
                 )
-                OwnerCheckStrip(check: check, model: model, title: "Touch ID to use this credential")
+                OwnerCheckStrip(check: check, model: model, title: check.title)
             }
         } else {
             VStack(alignment: .trailing, spacing: DS.s0_5) {
@@ -289,10 +292,10 @@ private struct RequestCard: View {
                             .disabled(model.isSending)
                         Button("Use Existing…") { pickingCredential = true }
                             .disabled(question.answers.useExisting != true || model.isSending)
-                        Button("Save to \(question.saveTo ?? vault)") { saveCredential() }
+                        Button(question.remoteDevice.map { "Send to \($0)" } ?? "Save to \(question.saveTo ?? vault)") { saveCredential() }
                             .buttonStyle(.borderedProminent)
                             .keyboardShortcut(.return, modifiers: .command)
-                            .help("Save (⌘↩)")
+                            .help(question.remoteDevice == nil ? "Save (⌘↩)" : "Send (⌘↩)")
                             .lineLimit(1)
                             .disabled(!canSave)
                     }
@@ -320,7 +323,8 @@ private struct RequestCard: View {
         switch answer {
         case .save:
             return announcedResult(
-                icon: "circle-check", title: "Saved to \(question.saveTo ?? vault) · Apassy decides each use.",
+                icon: "circle-check", title: question.remoteDevice.map { "Credential sent to \($0)." }
+                    ?? "Saved to \(question.saveTo ?? vault) · Apassy decides each use.",
                 tint: .successText
             )
         case .useExisting:

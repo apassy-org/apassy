@@ -82,3 +82,56 @@ private func remoteCheck(_ model: RemoteModel, method: OwnerCheck.Method = .touc
     }
     return try #require(nil as OwnerCheck?, "The remote owner check did not appear.")
 }
+
+@MainActor
+@Test func RemoteIdentityMigrationBindsTheShownPinAndAcceptsItsOwnerCheck() async throws {
+    let oldPin = "sha256:" + String(repeating: "1", count: 64)
+    let newPin = "sha256:" + String(repeating: "2", count: 64)
+    let fake = FakeTransport(state: .unlocked)
+    var initial = FakeRemote.snapshot(.off)
+    initial.identityPin = oldPin
+    initial.identityMigrated = false
+    let before = initial
+    var migrated = initial
+    migrated.identityPin = newPin
+    migrated.identityMigrated = true
+    let after = migrated
+    await fake.register(op: "remote") { fake, _ in try fake.success(before) }
+    await fake.register(op: "remote_migrate_identity") { fake, data in
+        let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
+        #expect(request.pin == oldPin)
+        fake.register(op: "remote") { fake, _ in try fake.success(after) }
+        return #"{"ok":true,"result":{"identity_pin":"\#(newPin)"}}"#
+    }
+    await fake.registerCallGate(op: "remote_migrate_identity") { fake, _ in
+        let (replies, reply) = AsyncStream<OwnerCheckOutcome>.makeStream()
+        fake.registerOwnerCheckFinish(subject: "remote") { fake, data in
+            let response = try JSONDecoder().decode(CoreRequest.self, from: data)
+            if response.checkID == "migration", let outcome = response.outcome { reply.yield(outcome) }
+            return try fake.success(EmptyResult())
+        }
+        fake.emitOwnerCheck(.check(OwnerCheck(
+            checkID: "migration", attempt: 1, question: nil, method: .touchID,
+            title: "Upgrade node identity", reason: "Every paired device must pair again.",
+            fresh: true, allowPassphrase: true, error: nil, subject: "remote"
+        )))
+        var iterator = replies.makeAsyncIterator()
+        let outcome = await iterator.next()
+        reply.finish()
+        guard outcome == .passed else { return try fake.failure("cancelled", "Owner check cancelled.") }
+        return nil
+    }
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    await model.migrateIdentity(pin: "stale fingerprint")
+    #expect(model.snapshot?.identityPin == oldPin)
+    let migration = Task { await model.migrateIdentity(pin: oldPin) }
+    let check = try await remoteCheck(model)
+    #expect(check.fresh)
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await migration.value
+    #expect(model.snapshot?.identityPin == newPin)
+    #expect(model.snapshot?.identityMigrated == true)
+    #expect(model.message?.contains("Every paired device must pair again") == true)
+}

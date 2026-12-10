@@ -34,7 +34,7 @@ use crate::server::store::{db, to_i, to_u};
 
 /// The largest ciphertext of a card, an answer, and a settle (plaintext + 16).
 pub const MAX_CARD_BYTES: usize = 32_784;
-pub const MAX_ANSWER_BYTES: usize = 8_208;
+pub const MAX_ANSWER_BYTES: usize = 16_400;
 pub const MAX_SETTLE_BYTES: usize = 1_040;
 /// Answers of one device to one question.
 pub const MAX_ANSWERS_PER_DEVICE: u64 = 3;

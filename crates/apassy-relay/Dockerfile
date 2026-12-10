@@ -8,7 +8,13 @@ ARG APASSY_RELEASE_COMMIT=unknown
 ENV APASSY_RELEASE_COMMIT=$APASSY_RELEASE_COMMIT
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p apassy-relay --bin apassy-relay --bin apassy-team
+# Public JSON only. An absent value must remain absent in rustc: Some("") is
+# malformed installer input and would break otherwise unprovisioned test builds.
+ARG APASSY_FIRST_PARTY_SERVICE_IDENTITIES
+RUN if [ -n "$APASSY_FIRST_PARTY_SERVICE_IDENTITIES" ]; then \
+      export APASSY_FIRST_PARTY_SERVICE_IDENTITIES; \
+    else unset APASSY_FIRST_PARTY_SERVICE_IDENTITIES; fi; \
+    cargo build --release --locked -p apassy-relay --bin apassy-relay --bin apassy-team
 
 FROM debian:trixie-slim
 ARG APASSY_RELEASE_VERSION

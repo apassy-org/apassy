@@ -81,9 +81,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -91,7 +89,13 @@ fn client_config(
     pin: Pin,
     versions: &[&'static rustls::SupportedProtocolVersion],
 ) -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // TLS 1.2 is an explicit negative-control client, so give it a viable
+    // classical group and let the ordinary node server reject its version.
+    let provider = if versions == [&rustls::version::TLS13] {
+        apassy::net::tls_crypto::paired_provider()
+    } else {
+        apassy::net::tls_crypto::external_provider()
+    };
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions)
         .expect("versions")

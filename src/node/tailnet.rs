@@ -241,8 +241,9 @@ pub fn pin_words(pin: &Pin) -> String {
 }
 
 /// The node certificate of `node_dir` (`front/`), made at the first start. A certificate
-/// whose key does not open with `master_key` (the node key is new) is replaced: the pin
-/// changes and every device pairs again. Returns the certificate and whether it is new.
+/// whose key does not open with `master_key` is preserved and refused. Replacing an
+/// established identity requires explicit owner action, never a startup retry.
+/// Returns the certificate and whether it is new.
 pub fn certificate(
     node_dir: &Path,
     master_key: &[u8],
@@ -256,15 +257,9 @@ pub fn certificate(
             format!("The node certificate cannot be made: {error}"),
         )
     };
-    match NodeCertificate::load_or_make(&dir, master_key, machine_name) {
-        Ok(certificate) => Ok((certificate, !had)),
-        Err(CertificateError::Unreadable) => {
-            NodeCertificate::replace(&dir, master_key, machine_name)
-                .map(|certificate| (certificate, true))
-                .map_err(failed)
-        }
-        Err(error) => Err(failed(error)),
-    }
+    NodeCertificate::load_or_make(&dir, master_key, machine_name)
+        .map(|certificate| (certificate, !had))
+        .map_err(failed)
 }
 
 fn front_error(error: &FrontError, port: u16) -> NodeError {
@@ -588,7 +583,7 @@ mod tests {
         let (cert, new) = certificate(dir.path(), &key, "Synthetic Mac").unwrap();
         assert!(new);
         let pin = cert.pin;
-        // The same key opens the same certificate; another key makes a new one.
+        // The same key opens the same certificate; another key must be refused.
         let (again, new) = certificate(dir.path(), &key, "Synthetic Mac").unwrap();
         assert!(!new);
         assert_eq!(again.pin, pin);
@@ -641,7 +636,11 @@ mod tests {
         );
         route.finish();
         assert_eq!(crate::sync::relay_http::local_route_for_test(&url), None);
-        let (_, replaced) = certificate(dir.path(), &[9u8; 32], "Synthetic Mac").unwrap();
-        assert!(replaced, "a new node key makes a new certificate");
+        assert!(certificate(dir.path(), &[9u8; 32], "Synthetic Mac").is_err());
+        let (unchanged, _) = certificate(dir.path(), &key, "Synthetic Mac").unwrap();
+        assert_eq!(
+            unchanged.pin, cert.pin,
+            "a changed master key must not rotate the pin"
+        );
     }
 }

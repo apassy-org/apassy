@@ -350,9 +350,13 @@ impl Client {
     }
 
     fn answer_enable(&self, outcome: &str) -> Value {
+        self.answer_operation(json!({"op":"remote_on"}), outcome)
+    }
+
+    fn answer_operation(&self, request: Value, outcome: &str) -> Value {
         thread::scope(|scope| {
             let handle = &self.handle;
-            let response = scope.spawn(move || handle.call(json!({"op":"remote_on"})));
+            let response = scope.spawn(move || handle.call(request));
             let check = next_check(&self.events);
             assert_eq!(check["subject"], "remote");
             assert_eq!(check["method"], "touch_id");
@@ -362,6 +366,64 @@ impl Client {
             response.join().unwrap()
         })
     }
+}
+
+#[test]
+fn native_identity_migration_requires_owner_consent_and_exposes_the_new_fingerprint() {
+    use apassy::net::{NodeCertificate, Pin, certificate, sealed_key};
+    let fx = Fixture::new(false, false, 0);
+    let node_dir = fx.dir.path().join("node");
+    let master = apassy::node::master_key::open_key(&NoKeychain, &node_dir).unwrap();
+    let front = node_dir.join("front");
+    std::fs::create_dir_all(&front).unwrap();
+    std::fs::set_permissions(&front, Permissions::from_mode(0o700)).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let old = Pin::of_certificate(cert.der());
+    let mut context = b"apassy-node-front-cert\0".to_vec();
+    context.extend_from_slice(old.as_bytes());
+    let sealed = sealed_key::seal(
+        master.secret.expose().as_bytes(),
+        sealed_key::FRONT_INFO,
+        &context,
+        &key.serialize_der(),
+    )
+    .unwrap();
+    std::fs::write(front.join(certificate::CERT_FILE), cert.der()).unwrap();
+    std::fs::write(front.join(certificate::KEY_FILE), sealed).unwrap();
+    std::fs::set_permissions(
+        front.join(certificate::KEY_FILE),
+        Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let client = fx.open();
+    client.handle.unlock();
+    let before = client
+        .handle
+        .wait_remote(|state| state["identity_pin"] == old.text());
+    assert_eq!(before["identity_migrated"], false);
+    let request = json!({"op":"remote_migrate_identity","pin":old.text()});
+    assert_eq!(
+        client.answer_operation(request.clone(), "cancelled")["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(NodeCertificate::stored_pin(&front).unwrap(), Some(old));
+    let result = client.answer_operation(request, "passed");
+    assert_eq!(result["ok"], true, "{result}");
+    let pin = NodeCertificate::stored_pin(&front).unwrap().unwrap();
+    assert_ne!(pin, old);
+    assert_eq!(result["result"]["identity_pin"], pin.text());
+    client.handle.wait_remote(|state| {
+        state["identity_pin"] == pin.text() && state["identity_migrated"] == true
+    });
+    assert_eq!(
+        client.handle.ok(json!({"op":"session"}))["state"],
+        "unlocked"
+    );
 }
 
 fn next_check(events: &mpsc::Receiver<Value>) -> Value {

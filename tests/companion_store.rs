@@ -15,7 +15,6 @@ use apassy::vault::{
     VaultErrorKind,
 };
 use companion_support::{DEVICE, PASS, PhoneKey, fixture};
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
 
 fn other_id(index: usize) -> String {
     format!("{index:032x}")
@@ -91,7 +90,7 @@ fn the_setting_and_the_port_change_without_a_proof_and_stay() {
 }
 
 #[test]
-fn the_certificate_is_made_once_and_is_a_usable_p256_key() {
+fn the_certificate_is_made_once_and_is_a_usable_ml_dsa_65_key() {
     let fx = fixture();
     let (first, second) = fx.with(|vault| {
         let first = vault.ensure_companion_certificate().expect("first");
@@ -108,23 +107,26 @@ fn the_certificate_is_made_once_and_is_a_usable_p256_key() {
     });
     assert_eq!(first.der, second.der);
     assert_eq!(first.key.as_slice(), second.key.as_slice());
-    // DER: a SEQUENCE. The key parses as ECDSA P-256 in PKCS#8.
     assert_eq!(first.der[0], 0x30);
-    let rng = ring::rand::SystemRandom::new();
-    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &first.key, &rng)
-        .expect("the key is an ECDSA P-256 PKCS#8 key");
-    // The listener can serve it: rustls accepts the certificate with its key, and checks
-    // that they belong together.
-    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(first.key.to_vec());
-    rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls::pki_types::CertificateDer::from(first.der.clone())],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key),
-        )
-        .expect("the certificate and the key match");
+    // Use the actual strict listener constructor, including its ML-DSA-65 check.
+    apassy::net::tls_front::server_config(&first.der, &first.key)
+        .expect("the ML-DSA-65 certificate and key serve strict paired TLS");
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(
+        &rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            first.key.as_slice(),
+        )),
+    )
+    .expect("parse ML-DSA-65 key");
+    assert!(
+        signing_key
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+            .is_some()
+    );
+    assert!(
+        signing_key
+            .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
+            .is_none()
+    );
     // The pin is the hash of the DER.
     assert_eq!(certificate_pin(&first.der).len(), 43);
     // Debug shows no key.
@@ -729,5 +731,115 @@ fn adopting_a_raw_generation_zero_vault_does_not_copy_companion_trust() {
             v.companion_certificate().unwrap().unwrap().der,
             certificate.der
         );
+    });
+}
+
+#[test]
+fn legacy_identity_is_readable_without_rotation_and_restore_revokes_only_local_trust() {
+    use apassy::contracts::CredentialKind;
+    use apassy::vault::{Field, ItemDraft, SecretValue};
+
+    let fx = fixture();
+    let item_id = fx.with(|vault| {
+        vault
+            .add(ItemDraft {
+                kind: CredentialKind::ApiKey,
+                title: "Preserved item".to_owned(),
+                fields: vec![Field {
+                    name: "token".to_owned(),
+                    value: SecretValue::new("synthetic-unrelated-secret".to_owned()),
+                    secret: true,
+                }],
+                notes: String::new(),
+                tags: vec![],
+            })
+            .expect("unrelated item")
+            .id
+    });
+    let legacy = companion_support::install_legacy_certificate(&fx);
+    let phone = PhoneKey::generate();
+    fx.pair(DEVICE, "Legacy iPhone", &phone.public(), &phone.public())
+        .unwrap();
+    fx.with(|vault| {
+        vault.set_companion_enabled(true).unwrap();
+        for _ in 0..2 {
+            let certificate = vault.ensure_companion_certificate().unwrap();
+            assert_eq!(certificate.der, legacy.der);
+            assert_eq!(certificate.key.as_slice(), legacy.key.as_slice());
+            assert!(
+                apassy::net::tls_front::server_config(&certificate.der, &certificate.key).is_err()
+            );
+        }
+        assert_eq!(vault.companion_devices().unwrap().len(), 1);
+    });
+    let backup = fx.dir.path().join("legacy-backup.db");
+    fx.with(|vault| vault.backup(&backup).unwrap());
+    let mut opened = Vault::open(&backup).unwrap();
+    opened.unlock(PASS).expect("legacy vault remains readable");
+    assert_eq!(
+        opened.ensure_companion_certificate().unwrap().der,
+        legacy.der
+    );
+    assert_eq!(opened.companion_devices().unwrap().len(), 1);
+    drop(opened);
+
+    let mut restored = Vault::restore(&backup, &fx.dir.path().join("restored.db"), PASS).unwrap();
+    restored.unlock(PASS).unwrap();
+    assert!(restored.companion_devices().unwrap().is_empty());
+    assert!(!restored.companion_setting().unwrap().enabled);
+    assert!(restored.companion_certificate().unwrap().is_none());
+    assert_eq!(
+        restored.reveal(item_id, "token").unwrap().expose(),
+        "synthetic-unrelated-secret"
+    );
+    let replacement = restored.ensure_companion_certificate().unwrap();
+    assert_ne!(replacement.der, legacy.der);
+    apassy::net::tls_front::server_config(&replacement.der, &replacement.key).unwrap();
+
+    let (mut adopted, _) =
+        Vault::adopt_sync_copy(&backup, &fx.dir.path().join("adopted.db"), PASS).unwrap();
+    adopted.unlock(PASS).unwrap();
+    assert!(adopted.companion_devices().unwrap().is_empty());
+    assert!(adopted.companion_certificate().unwrap().is_none());
+    assert!(!adopted.companion_setting().unwrap().enabled);
+    assert_eq!(
+        adopted.reveal(item_id, "token").unwrap().expose(),
+        "synthetic-unrelated-secret"
+    );
+}
+
+#[test]
+fn a_failed_explicit_reset_rolls_back_device_revocation_and_can_be_retried() {
+    let fx = fixture();
+    let legacy = companion_support::install_legacy_certificate(&fx);
+    let key = PhoneKey::generate();
+    fx.pair(DEVICE, "Legacy iPhone", &key.public(), &key.public())
+        .unwrap();
+    // Inject failure after the first DELETE in the reset transaction, rather than
+    // before it: the device deletion must roll back with the certificate deletion.
+    let conn = rusqlite::Connection::open(fx.dir.path().join("companion.db")).unwrap();
+    crate::common::key_raw(&conn, PASS).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_companion_reset BEFORE DELETE ON companion_certificate
+         BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END;",
+    )
+    .unwrap();
+    fx.with(|vault| {
+        assert!(vault.reset_companion_pairing().is_err());
+        assert_eq!(vault.companion_devices().unwrap().len(), 1);
+        assert_eq!(
+            vault.companion_certificate().unwrap().unwrap().der,
+            legacy.der
+        );
+    });
+    conn.execute_batch("DROP TRIGGER fail_companion_reset;")
+        .unwrap();
+    conn.close().map_err(|(_, e)| e).unwrap();
+    fx.with(|vault| {
+        vault.reset_companion_pairing().expect("explicit retry");
+        assert!(vault.companion_devices().unwrap().is_empty());
+        assert!(vault.companion_certificate().unwrap().is_none());
+        let replacement = vault.ensure_companion_certificate().unwrap();
+        apassy::net::tls_front::server_config(&replacement.der, &replacement.key).unwrap();
     });
 }

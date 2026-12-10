@@ -117,7 +117,7 @@ A grant lets the devices of another account dial the nodes of the granting accou
 
 A TCP listener on the Connect host (`APASSY_CONNECT_INGRESS_LISTEN`, hosted `0.0.0.0:443`, with a DNS-only wildcard record `*.node.apassy.wyderka.cc`; not through the Cloudflare Worker, which is HTTP only).
 
-1. Read the first TLS record, at most 16 KiB, within 5 seconds. Parse only the `server_name` extension of the ClientHello (one `host_name` entry).
+1. Read the complete TLS handshake records containing the first ClientHello, within one 5-second deadline. The ClientHello, including its 4-byte handshake header, may span records (including a split handshake header). Each record payload is 1 to 16 KiB; the total buffered wire bytes, including every 5-byte record header, MUST NOT exceed 16 KiB + 5 bytes, preserving the original single-record buffer bound. Stop after the record that completes the ClientHello, leaving following records unread. Reject invalid, incomplete, oversized, or extra handshake data. Parse only the `server_name` extension of the ClientHello (one `host_name` entry).
 2. The name must be `<10 characters>.<zone>` of a registered node with an open WebSocket, whose account is entitled. Else send a fatal alert record `15 03 03 00 02 02 70` (`unrecognized_name`) and close; the same answer for an unknown, offline, or not entitled node.
 3. Open a `public` stream with the exact bytes read so far as the payload of `open`, then copy both ways unchanged. Connect writes nothing else into the stream. The stream uses the ingress slots, open rate, and budget of section 8; over them the connection is closed.
 

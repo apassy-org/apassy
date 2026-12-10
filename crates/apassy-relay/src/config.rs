@@ -23,8 +23,8 @@
 //! | `APASSY_RELAY_CONNECT_LONG_POLLS` | Long polls that all Connect teams hold at once, 0 to 1024; a poll over it answers at once; `0`: every Connect poll answers at once | `96` |
 //! | `APASSY_RELAY_CONNECT_ACCOUNTS` | `1`: the routes of Apassy Connect accounts (connect-account-v1) on this relay, beside every other route (the transition); `0`: every account route is 404 `not_found` | `0` |
 //! | `APASSY_RELAY_MODE` | `relay` (every route of the relay), or `connect`: Apassy Connect only (ADR 0037 stage 7). In `connect` mode the master key is refused (`APASSY_RELAY_KEY` and `_FILE` must not be set), `relay.db` and the vault stores are plain SQLite files (`Store::open_plain`), shared team vaults are off, the account routes are on, the push settings are refused, no proxy is built, and every other route of the relay answers 410 `hosted_retired` (docs/SPEC.md section 37) | `relay` |
-//! | `APASSY_CONNECT_SIGNING_KEY_FILE` | The Ed25519 signing key of the entitlement token: a PKCS#8 file (DER or PEM). Without it `GET /v1/account/entitlement` is 503 `busy` for an entitled account and the well-known document lists no key. A key that this relay did not have before signs one hour after its first start (it is published first), unless it is the relay's first key | none |
-//! | `APASSY_CONNECT_PUBLISHED_KEYS_FILE` | More Ed25519 public keys for the well-known document, a JSON file `{"keys":[{"kid","public_key"}]}` (`kid` is `entitlement::key_id` of the key): the next signing key before a rotation, the previous one for a day after it. The signing key and these are the only published keys | none |
+//! | `APASSY_CONNECT_SIGNING_KEY_FILE` | The ML-DSA-65 signing key of the entitlement token: a PKCS#8 file (DER or PEM). Without it `GET /v1/account/entitlement` is 503 `busy` for an entitled account and the well-known document lists no key. A key that this relay did not have before signs one hour after its first start (it is published first), unless it is the relay's first key | none |
+//! | `APASSY_CONNECT_PUBLISHED_KEYS_FILE` | More ML-DSA-65 public keys for the well-known document, a JSON file `{"keys":[{"kid","public_key"}]}` (`kid` is `entitlement::key_id` of the key): the next signing key before a rotation, the previous one for a day after it. The signing key and these are the only published keys | none |
 //! | `APASSY_RELAY_CONNECT_ACCOUNTS_PER_DAY` | New Connect accounts (`POST /v1/account`) of the whole relay in 24 hours, 0 to 100000; over it 503 `busy`; `0`: no new account | `1000` |
 //! | `APASSY_RELAY_CONNECT_ACCOUNTS_MAX` | Connect accounts the relay holds, 0 to 10000000; at it `POST /v1/account` is 503 `busy` | `100000` |
 //! | `APASSY_CONNECT_SITE_URL` | The `https://` origin of the site: the Stripe return pages and the group invites | `https://apassy.wyderka.cc` |
@@ -136,9 +136,9 @@ pub const DEFAULT_CONNECT_SITE_URL: &str = "https://apassy.wyderka.cc";
 /// The zone of the nodes' public names (`APASSY_CONNECT_NODE_ZONE`, connect-tunnel-v1 section 2).
 pub const DEFAULT_CONNECT_NODE_ZONE: &str = "node.apassy.wyderka.cc";
 /// The largest signing key file of `APASSY_CONNECT_SIGNING_KEY_FILE`.
-const MAX_SIGNING_KEY_FILE_BYTES: u64 = 4096;
+const MAX_SIGNING_KEY_FILE_BYTES: u64 = 8192;
 /// The largest file of `APASSY_CONNECT_PUBLISHED_KEYS_FILE`, and its most keys.
-const MAX_PUBLISHED_KEYS_FILE_BYTES: u64 = 16_384;
+const MAX_PUBLISHED_KEYS_FILE_BYTES: u64 = 32_768;
 pub const MAX_PUBLISHED_KEYS: usize = 8;
 /// New Connect accounts of the whole relay in 24 hours (`APASSY_RELAY_CONNECT_ACCOUNTS_PER_DAY`).
 pub const DEFAULT_CONNECT_ACCOUNTS_PER_DAY: u64 = 1000;
@@ -407,7 +407,7 @@ pub enum RelayMode {
     Connect,
 }
 
-/// The Ed25519 signing key of the entitlement token, as the PKCS#8 DER of its file. Debug
+/// The ML-DSA-65 signing key of the entitlement token, as the PKCS#8 DER of its file. Debug
 /// is redacted; the bytes are zeroized on drop.
 #[derive(Clone)]
 pub struct ConnectSigningKey(std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>);
@@ -419,15 +419,22 @@ impl std::fmt::Debug for ConnectSigningKey {
 }
 
 impl ConnectSigningKey {
+    /// Offline operator provisioning (OpenSSL 3.5+): use a protected output directory
+    /// and `openssl genpkey -algorithm ML-DSA-65 -out connect-entitlement.pem`.
+    /// Configure that file only for the explicit v2 cutover; old Ed25519 files fail
+    /// closed. No process generates or replaces a deployment key at startup.
+    /// See <https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/>.
     /// A key from the bytes of a PKCS#8 file: DER, or PEM (`-----BEGIN PRIVATE KEY-----`,
-    /// as `openssl genpkey -algorithm ed25519` writes it). Refuses anything that `ring`
-    /// does not take as an Ed25519 key.
+    /// containing ML-DSA-65). Classical and other ML-DSA parameter sets are refused.
     pub fn from_file_bytes(bytes: &[u8]) -> RelayResult<Self> {
         let invalid = || {
             RelayError::invalid(
-                "APASSY_CONNECT_SIGNING_KEY_FILE is not an Ed25519 key in PKCS#8 (DER or PEM).",
+                "APASSY_CONNECT_SIGNING_KEY_FILE is not an ML-DSA-65 key in PKCS#8 (DER or PEM).",
             )
         };
+        if bytes.len() as u64 > MAX_SIGNING_KEY_FILE_BYTES {
+            return Err(invalid());
+        }
         let der = if bytes.starts_with(b"-----BEGIN") {
             use base64::prelude::{BASE64_STANDARD, Engine as _};
             let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
@@ -445,7 +452,11 @@ impl ConnectSigningKey {
         } else {
             zeroize::Zeroizing::new(bytes.to_vec())
         };
-        ring::signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|_| invalid())?;
+        aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+            &aws_lc_rs::signature::ML_DSA_65_SIGNING,
+            &der,
+        )
+        .map_err(|_| invalid())?;
         Ok(Self(std::sync::Arc::new(der)))
     }
 
@@ -1014,7 +1025,7 @@ fn mail_from(lookup: &impl Fn(&str) -> Option<String>) -> RelayResult<Option<Mai
 }
 
 /// The keys of `APASSY_CONNECT_PUBLISHED_KEYS_FILE`: `{"keys":[{"kid","public_key"}]}`,
-/// at most `MAX_PUBLISHED_KEYS`, each an Ed25519 public key (b64u, 32 bytes) named by its
+/// at most `MAX_PUBLISHED_KEYS`, each an ML-DSA-65 public key (b64u, 1952 bytes) named by its
 /// own `entitlement::key_id`, no kid twice.
 pub fn published_keys_from(
     bytes: &[u8],
@@ -1035,6 +1046,9 @@ pub fn published_keys_from(
             "APASSY_CONNECT_PUBLISHED_KEYS_FILE is not valid: {why}"
         ))
     };
+    if bytes.len() as u64 > MAX_PUBLISHED_KEYS_FILE_BYTES {
+        return Err(invalid("file too large"));
+    }
     let file: File = serde_json::from_slice(bytes)
         .map_err(|_| invalid("it is JSON {\"keys\":[{\"kid\",\"public_key\"}]}."))?;
     if file.keys.len() > MAX_PUBLISHED_KEYS {
@@ -1043,11 +1057,10 @@ pub fn published_keys_from(
     let mut keys: Vec<crate::server::entitlement::PublishedKey> = Vec::new();
     for entry in file.keys {
         let text = entry.public_key.trim();
-        let public_key: [u8; 32] = crate::hostkeys::decode_b64(text, 32)
+        let public_key = crate::hostkeys::decode_b64(text, 1952)
             .ok()
-            .filter(|_| text.len() == 43)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| invalid("a public key is not b64u of 32 bytes."))?;
+            .filter(|bytes| text.len() == 2603 && bytes.len() == 1952)
+            .ok_or_else(|| invalid("a public key is not b64u of 1952 bytes."))?;
         if entry.kid != crate::server::entitlement::key_id(&public_key) {
             return Err(invalid("a kid is not the key id of its public key."));
         }
@@ -2366,10 +2379,38 @@ mod tests {
     }
 
     #[test]
+    fn entitlement_pkcs8_loads_and_signs_v2_and_refuses_classical_keys() {
+        use crate::server::entitlement::{Claims, Entitlement, EntitlementSigner};
+        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+        use base64::Engine as _;
+        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let der = pair.to_pkcs8v1().unwrap();
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            base64::prelude::BASE64_STANDARD.encode(der.as_ref())
+        );
+        for bytes in [der.as_ref(), pem.as_bytes()] {
+            let key = ConnectSigningKey::from_file_bytes(bytes).unwrap();
+            let signer = EntitlementSigner::from_key(&key).unwrap();
+            let claims = Claims::new(signer.kid(), "acc_k7m2q4x3ca", "personal", None, 1000);
+            let token = Entitlement::sign(&signer, &claims).unwrap();
+            assert_eq!(
+                Entitlement::verify(&[signer.published()], &token, 1001).unwrap(),
+                claims
+            );
+        }
+        let old = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .unwrap();
+        assert!(ConnectSigningKey::from_file_bytes(old.as_ref()).is_err());
+        let wrong = PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_44_SIGNING).unwrap();
+        assert!(ConnectSigningKey::from_file_bytes(wrong.to_pkcs8v1().unwrap().as_ref()).is_err());
+    }
+
+    #[test]
     fn published_keys_come_from_their_file_with_their_own_key_ids() {
         use crate::server::entitlement::key_id;
         let key = |byte: u8| {
-            let public = [byte; 32];
+            let public = [byte; 1952];
             (key_id(&public), crate::hostkeys::encode_b64(&public))
         };
         let (kid_a, key_a) = key(1);
@@ -2382,7 +2423,7 @@ mod tests {
             keys.iter().map(|k| k.kid.as_str()).collect::<Vec<_>>(),
             [kid_a.as_str(), kid_b.as_str()]
         );
-        assert_eq!(keys[1].public_key, [2u8; 32]);
+        assert_eq!(keys[1].public_key, vec![2u8; 1952]);
         assert!(published_keys_from(br#"{"keys":[]}"#).unwrap().is_empty());
         for bad in [
             "{}".to_string(),

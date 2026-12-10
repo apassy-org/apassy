@@ -56,7 +56,8 @@ extension PreviewVaultService {
     return CredentialPrepared(
       bytes: Base64URL.encode(Data("synthetic:\(request.id):\(choice.rawValue):\(now)".utf8)),
       time: now, digest: request.digest, values_digest: String(repeating: "c", count: 64),
-      needs_face_id: choice == .save, retry_before: min(now + 50, request.card.expires_at))
+      needs_face_id: choice == .save, retry_before: min(now + 50, request.card.expires_at),
+      owner_approval: choice == .save ? request.owner_approval : nil)
   }
 
   public func credentialRequestAnswer(
@@ -87,7 +88,7 @@ extension PreviewVaultService {
       expires_at: c.expires_at)
     credentialPreviewRows[index] = RelayCredentialRequest(
       vault_id: request.vault_id, card: c, digest: request.digest, state: "settled",
-      receipt: receipt, answer_key: request.answer_key)
+      receipt: receipt, answer_key: request.answer_key, owner_approval: request.owner_approval)
     return SentCredentialAnswer(sent: true)
   }
 

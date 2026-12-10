@@ -115,7 +115,7 @@ pub(super) fn submit_checked(
 }
 
 fn tls_config() -> Result<Arc<ClientConfig>, MailError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::net::tls_crypto::external_provider();
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         .map_err(|_| MailError::at("certificate roots"))?;
     Ok(Arc::new(

@@ -3,6 +3,11 @@
 
 #[path = "common/relay.rs"]
 mod relay;
+#[path = "common/standalone_sync.rs"]
+mod standalone_sync;
+use apassy::sync::{HeadFields, standalone_authority::SigningKey};
+use standalone_sync::TeamAuthority;
+use std::sync::{Arc, Mutex};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -36,6 +41,8 @@ struct Mac {
     token: String,
     key: DeviceKey,
     id: u64,
+    writer: Option<Arc<SigningKey>>,
+    authority: Option<Arc<Mutex<TeamAuthority>>>,
 }
 
 /// An HTTP answer with its headers.
@@ -131,22 +138,19 @@ fn head_text(
     previous: &str,
 ) -> String {
     format!(
-        "apassy-relay-sync-head-v1\n{vault} {version} {} {}\n{previous} {team}/{device} 1790000000",
+        "apassy-relay-sync-head-v2-mldsa65\n{vault} {version} {} {}\n{previous} {team}/{device} 1790000000",
         hex(&Sha256::digest(body)),
         body.len()
     )
 }
 
 /// The headers of a push of `text` signed by `key`.
-fn push_headers(if_match: u64, text: &str, key: &DeviceKey) -> Vec<(&'static str, String)> {
+fn push_headers(if_match: u64, text: &str, key: &impl HeadSigner) -> Vec<(&'static str, String)> {
     vec![
         ("If-Match", format!("\"{if_match}\"")),
         ("Content-Type", "application/octet-stream".to_string()),
         ("X-Apassy-Sync-Head", encode_b64(text.as_bytes())),
-        (
-            "X-Apassy-Sync-Signature",
-            encode_b64(&key.sign(text.as_bytes()).unwrap()),
-        ),
+        ("X-Apassy-Sync-Signature", key.signature(text)),
     ]
 }
 
@@ -195,7 +199,7 @@ impl Pusher {
         let answer = put(
             &relay.url,
             mac,
-            push_headers(self.version, &text, &mac.key),
+            push_headers(self.version, &text, mac),
             body,
         );
         let result = answer.result();
@@ -227,15 +231,82 @@ fn sync_files(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A new team through a team code: the owner's Mac is device 1.
-fn personal_team(relay: &mut TestRelay) -> Mac {
+trait HeadSigner {
+    fn signature(&self, text: &str) -> String;
+}
+impl HeadSigner for DeviceKey {
+    fn signature(&self, text: &str) -> String {
+        encode_b64(&self.sign(text.as_bytes()).unwrap())
+    }
+}
+impl HeadSigner for SigningKey {
+    fn signature(&self, text: &str) -> String {
+        let head = self
+            .sign_head(HeadFields::parse_v2(text).expect("canonical v2 fixture head"))
+            .unwrap();
+        assert_eq!(head.text, text);
+        head.signature_b64u()
+    }
+}
+impl HeadSigner for Mac {
+    fn signature(&self, text: &str) -> String {
+        self.writer
+            .as_ref()
+            .expect("registered fixture writer")
+            .signature(text)
+    }
+}
+impl Mac {
+    fn refresh(&mut self, relay: &TestRelay) {
+        self.token = self.authority.as_ref().unwrap().lock().unwrap().login(
+            relay,
+            &self.key,
+            self.writer.as_ref().unwrap(),
+        );
+    }
+}
+
+fn generic_personal_team(relay: &mut TestRelay) -> Mac {
     let (token, key) = relay.new_team_device("Personal", "owner");
     relay.switch_team(&token);
-    Mac { token, key, id: 1 }
+    Mac {
+        token,
+        key,
+        id: 1,
+        writer: None,
+        authority: None,
+    }
+}
+
+fn activate(relay: &mut TestRelay, mac: &mut Mac) {
+    let (authority, writer) = TeamAuthority::provision(relay, &relay.team_id, mac.id, &mac.key);
+    mac.authority = Some(Arc::new(Mutex::new(authority)));
+    mac.writer = Some(writer);
+    mac.refresh(relay);
+    relay.owner_token = mac.token.clone();
+}
+
+/// Opt in this suite only; unrelated relay fixture consumers stay generic.
+fn personal_team(relay: &mut TestRelay) -> Mac {
+    let mut mac = generic_personal_team(relay);
+    activate(relay, &mut mac);
+    mac
+}
+
+fn enroll_existing(relay: &mut TestRelay, first: &mut Mac, mut added: Mac) -> Mac {
+    let authority = first.authority.as_ref().unwrap().clone();
+    added.writer = Some(authority.lock().unwrap().add(relay, added.id, &added.key));
+    added.authority = Some(authority);
+    // Registry changes intentionally invalidate all old tokens. Reauthenticate
+    // explicitly, so stale/revoked-token assertions never refresh themselves.
+    first.refresh(relay);
+    added.refresh(relay);
+    relay.owner_token = first.token.clone();
+    added
 }
 
 /// Adds a Mac of the same member through a confirmed device link.
-fn add_mac(relay: &TestRelay, first: &Mac, key: DeviceKey) -> Mac {
+fn add_mac(relay: &mut TestRelay, first: &mut Mac, key: DeviceKey) -> Mac {
     let team = team_of(&first.token);
     let made = relay.ok("POST", "/v1/devices/links", &first.token, None);
     let code = made["secret"].as_str().unwrap().to_string();
@@ -257,10 +328,17 @@ fn add_mac(relay: &TestRelay, first: &Mac, key: DeviceKey) -> Mac {
     );
     assert_eq!(added["public_key"], key.public_key_b64());
     let token = relay.sign_in(&team, &key);
-    Mac {
+    let added = Mac {
         token,
         key,
         id: added["id"].as_u64().unwrap(),
+        writer: None,
+        authority: None,
+    };
+    if first.authority.is_some() {
+        enroll_existing(relay, first, added)
+    } else {
+        added
     }
 }
 
@@ -345,8 +423,8 @@ fn read_answer(stream: TcpStream) -> (u16, Vec<(String, String)>, Value) {
 #[test]
 fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     let mut relay = start(UpstreamOptions::default());
-    let owner = personal_team(&mut relay);
-    let vector = add_mac(&relay, &owner, vector_key());
+    let mut owner = generic_personal_team(&mut relay);
+    let vector = add_mac(&mut relay, &mut owner, vector_key());
     assert_eq!(vector.id, 2);
     // Rename the team to the vector team id while the relay is stopped.
     let old = team_of(&owner.token);
@@ -362,7 +440,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     });
     let team = TeamId::parse(VECTOR_TEAM).unwrap();
     relay.team_id = team.clone();
-    let owner = Mac {
+    let mut owner = Mac {
         token: relay.sign_in(&team, &owner.key),
         ..owner
     };
@@ -370,7 +448,8 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
         token: relay.sign_in(&team, &vector.key),
         ..vector
     };
-    relay.owner_token = owner.token.clone();
+    activate(&mut relay, &mut owner);
+    let vector = enroll_existing(&mut relay, &mut owner, vector);
     let one: &[u8] = b"synthetic snapshot";
     let two: &[u8] = b"synthetic snapshot 2";
     let head1 = head_text(VECTOR_TEAM, 2, VAULT, 1, one, ZEROS);
@@ -378,15 +457,37 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     let head2 = head_text(VECTOR_TEAM, 2, VAULT, 2, two, &hash1);
     assert_eq!(
         head1,
-        "apassy-relay-sync-head-v1\n0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77 1 5b77343bd881a4f425bde1ec9979946ec1add11de02010d4c63159977bac4de8 18\n0000000000000000000000000000000000000000000000000000000000000000 t_7k2m5q4x3c/2 1790000000"
+        "apassy-relay-sync-head-v2-mldsa65\n0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77 1 5b77343bd881a4f425bde1ec9979946ec1add11de02010d4c63159977bac4de8 18\n0000000000000000000000000000000000000000000000000000000000000000 t_7k2m5q4x3c/2 1790000000"
     );
-    // Head 2 on an empty team: the version check comes before the previous check.
-    let answer = put(
+    // The retained P-256 identity and valid current token cannot admit a legacy head.
+    let legacy = head1.replacen(
+        "apassy-relay-sync-head-v2-mldsa65",
+        "apassy-relay-sync-head-v1",
+        1,
+    );
+    let denied = put(
         &relay.url,
         &vector,
-        push_headers(0, &head2, &vector.key),
-        two,
+        push_headers(0, &legacy, &vector.key),
+        one,
     );
+    assert_eq!(
+        (denied.status, denied.code()),
+        (403, "sync_head_invalid".into())
+    );
+    // Relabelling a P-256 signature as v2 fails the envelope grammar, too.
+    assert_eq!(
+        put(
+            &relay.url,
+            &vector,
+            push_headers(0, &head1, &vector.key),
+            one
+        )
+        .status,
+        400
+    );
+    // Head 2 on an empty team: the version check comes before the previous check.
+    let answer = put(&relay.url, &vector, push_headers(0, &head2, &vector), two);
     assert_eq!(
         (answer.status, answer.code()),
         (403, "sync_head_invalid".into())
@@ -398,7 +499,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
             .contains("version")
     );
     // Head 2 signed by another live device but naming device 2.
-    let answer = put(&relay.url, &owner, push_headers(0, &head1, &owner.key), one);
+    let answer = put(&relay.url, &owner, push_headers(0, &head1, &owner), one);
     assert_eq!(
         (answer.status, answer.code()),
         (403, "sync_head_invalid".into())
@@ -410,12 +511,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
             .contains("device")
     );
     // Head 1 on an empty team.
-    let answer = put(
-        &relay.url,
-        &vector,
-        push_headers(0, &head1, &vector.key),
-        one,
-    );
+    let answer = put(&relay.url, &vector, push_headers(0, &head1, &vector), one);
     let result = answer.result();
     assert_eq!(result["version"], 1);
     assert_eq!(result["head"], encode_b64(head1.as_bytes()));
@@ -423,12 +519,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     assert_eq!(result["device_name"], "Mac mini");
     assert_eq!(result["chain"], json!([]));
     // Head 1 after head 1.
-    let answer = put(
-        &relay.url,
-        &vector,
-        push_headers(1, &head1, &vector.key),
-        one,
-    );
+    let answer = put(&relay.url, &vector, push_headers(1, &head1, &vector), one);
     assert_eq!(
         (answer.status, answer.code()),
         (403, "sync_head_invalid".into())
@@ -444,7 +535,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     let answer = put(
         &relay.url,
         &vector,
-        push_headers(1, &resized, &vector.key),
+        push_headers(1, &resized, &vector),
         b"synthetic snapshot 2.",
     );
     assert_eq!(
@@ -460,7 +551,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     let answer = put(
         &relay.url,
         &vector,
-        push_headers(1, &head2, &vector.key),
+        push_headers(1, &head2, &vector),
         b"synthetic snapshot 3",
     );
     assert_eq!(
@@ -474,12 +565,7 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
             .contains("hash")
     );
     // Head 2 after head 1.
-    let answer = put(
-        &relay.url,
-        &vector,
-        push_headers(1, &head2, &vector.key),
-        two,
-    );
+    let answer = put(&relay.url, &vector, push_headers(1, &head2, &vector), two);
     assert_eq!(answer.result()["version"], 2);
     let since0 = get(&relay, &vector, "/v1/sync/head?since=0").result();
     assert_eq!(since0["chain_from"], 1);
@@ -489,9 +575,21 @@ fn the_vector_heads_chain_on_a_team_with_the_vector_ids() {
     assert_eq!(chain[0]["head"], encode_b64(head1.as_bytes()));
     assert_eq!(chain[1]["head"], encode_b64(head2.as_bytes()));
     for entry in chain {
-        let text = decode_b64(entry["head"].as_str().unwrap(), 512).unwrap();
-        let signature = decode_b64(entry["signature"].as_str().unwrap(), 72).unwrap();
-        assert!(device::verify(&vector.key.public_key(), &text, &signature));
+        let signed = apassy::sync::SignedHead::from_wire(
+            entry["head"].as_str().unwrap(),
+            entry["signature"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            vector
+                .authority
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .authority
+                .verify_historical_head(&signed)
+        );
     }
     let since1 = get(&relay, &vector, "/v1/sync/head?since=1").result();
     assert_eq!(since1["chain"].as_array().unwrap().len(), 1);
@@ -588,7 +686,7 @@ fn malformed_pushes_are_400_before_the_token() {
     let team = team_of(&mac.token);
     let body = b"snapshot";
     let text = head_text(team.as_str(), 1, VAULT, 1, body, ZEROS);
-    let good = push_headers(0, &text, &mac.key);
+    let good = push_headers(0, &text, &mac);
     let without = |name: &str| -> Vec<(&'static str, String)> {
         good.iter()
             .filter(|(key, _)| *key != name)
@@ -604,6 +702,8 @@ fn malformed_pushes_are_400_before_the_token() {
         token: "apassy_acc_t_abcdefgh23_00".into(),
         key: DeviceKey::generate().unwrap(),
         id: 1,
+        writer: None,
+        authority: None,
     };
     for headers in [
         without("If-Match"),
@@ -664,6 +764,8 @@ fn malformed_pushes_are_400_before_the_token() {
         token: member_token,
         key: DeviceKey::generate().unwrap(),
         id: 1,
+        writer: None,
+        authority: None,
     };
     assert_eq!(put(&relay.url, &member, good, body).status, 401);
 }
@@ -671,8 +773,8 @@ fn malformed_pushes_are_400_before_the_token() {
 #[test]
 fn pushes_are_compare_and_swap() {
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let mut pusher = Pusher::new(&team);
     pusher.push(&relay, &first, b"version one");
@@ -681,7 +783,7 @@ fn pushes_are_compare_and_swap() {
     let answer = put(
         &relay.url,
         &second,
-        push_headers(0, &text, &second.key),
+        push_headers(0, &text, &second),
         b"stale",
     );
     assert_eq!(
@@ -691,7 +793,7 @@ fn pushes_are_compare_and_swap() {
     assert_eq!(answer.header("ETag"), Some("\"1\""));
     // A bad signature: another key signs a head that names this device.
     let text = pusher.next(&second, b"two");
-    let stranger = DeviceKey::generate().unwrap();
+    let stranger = SigningKey::generate().unwrap();
     let answer = put(
         &relay.url,
         &second,
@@ -711,12 +813,7 @@ fn pushes_are_compare_and_swap() {
     // A head from a device the team does not have, and from another team.
     for (team_text, device) in [(team.as_str(), 99), ("t_abcdefgh23", second.id)] {
         let text = head_text(team_text, device, VAULT, 2, b"two", &pusher.previous);
-        let answer = put(
-            &relay.url,
-            &second,
-            push_headers(1, &text, &second.key),
-            b"two",
-        );
+        let answer = put(&relay.url, &second, push_headers(1, &text, &second), b"two");
         assert_eq!(
             (answer.status, answer.code()),
             (403, "sync_head_invalid".into())
@@ -730,12 +827,7 @@ fn pushes_are_compare_and_swap() {
     }
     // A broken chain: the previous hash is not the current head's.
     let text = head_text(team.as_str(), second.id, VAULT, 2, b"two", &"ab".repeat(32));
-    let answer = put(
-        &relay.url,
-        &second,
-        push_headers(1, &text, &second.key),
-        b"two",
-    );
+    let answer = put(&relay.url, &second, push_headers(1, &text, &second), b"two");
     assert!(
         answer.json()["error"]["message"]
             .as_str()
@@ -751,12 +843,7 @@ fn pushes_are_compare_and_swap() {
         b"two",
         &pusher.previous,
     );
-    let answer = put(
-        &relay.url,
-        &second,
-        push_headers(1, &text, &second.key),
-        b"two",
-    );
+    let answer = put(&relay.url, &second, push_headers(1, &text, &second), b"two");
     assert!(
         answer.json()["error"]["message"]
             .as_str()
@@ -765,12 +852,7 @@ fn pushes_are_compare_and_swap() {
     );
     // A size that is not the Content-Length.
     let text = pusher.next(&second, b"two").replace(" 3\n", " 4\n");
-    let answer = put(
-        &relay.url,
-        &second,
-        push_headers(1, &text, &second.key),
-        b"two",
-    );
+    let answer = put(&relay.url, &second, push_headers(1, &text, &second), b"two");
     assert!(
         answer.json()["error"]["message"]
             .as_str()
@@ -787,14 +869,14 @@ fn pushes_are_compare_and_swap() {
     let mut a = raw_push(
         &relay,
         &first,
-        &push_headers(1, &a_text, &first.key),
+        &push_headers(1, &a_text, &first),
         2000,
         &a_body[..1000],
     );
     let mut b = raw_push(
         &relay,
         &second,
-        &push_headers(1, &b_text, &second.key),
+        &push_headers(1, &b_text, &second),
         2000,
         &b_body[..1000],
     );
@@ -829,7 +911,7 @@ fn pushes_are_compare_and_swap() {
     .map(|(mac, text, body)| {
         let url = url.clone();
         std::thread::spawn(move || {
-            let status = put(&url, &mac, push_headers(2, &text, &mac.key), body).status;
+            let status = put(&url, &mac, push_headers(2, &text, &mac), body).status;
             (status, mac)
         })
     })
@@ -880,11 +962,11 @@ fn bodies_must_match_content_length_and_the_limit() {
     // outside the grammar, 400; the length is checked before the head's size.)
     let big = 67_108_865u64;
     let text = format!(
-        "apassy-relay-sync-head-v1\n{VAULT} 1 {} {}\n{ZEROS} {team}/1 1790000000",
+        "apassy-relay-sync-head-v2-mldsa65\n{VAULT} 1 {} {}\n{ZEROS} {team}/1 1790000000",
         "ab".repeat(32),
         big - 1
     );
-    let stream = raw_push(&relay, &mac, &push_headers(0, &text, &mac.key), big, b"");
+    let stream = raw_push(&relay, &mac, &push_headers(0, &text, &mac), big, b"");
     let (status, _, value) = read_answer(stream);
     assert_eq!(
         (status, value["error"]["code"].as_str()),
@@ -897,8 +979,10 @@ fn bodies_must_match_content_length_and_the_limit() {
         token: "apassy_acc_t_abcdefgh23_00".into(),
         key: DeviceKey::generate().unwrap(),
         id: 1,
+        writer: None,
+        authority: None,
     };
-    let stream = raw_push(&relay, &nobody, &push_headers(0, &text, &mac.key), big, b"");
+    let stream = raw_push(&relay, &nobody, &push_headers(0, &text, &mac), big, b"");
     let (status, _, value) = read_answer(stream);
     assert_eq!(
         (status, value["error"]["code"].as_str()),
@@ -910,7 +994,7 @@ fn bodies_must_match_content_length_and_the_limit() {
     let stream = raw_push(
         &relay,
         &mac,
-        &push_headers(0, &text, &mac.key),
+        &push_headers(0, &text, &mac),
         2000,
         &body[..1000],
     );
@@ -924,7 +1008,7 @@ fn bodies_must_match_content_length_and_the_limit() {
     assert_eq!(get(&relay, &mac, "/v1/sync/head").result()["version"], 0);
     // The same head with the whole body.
     assert_eq!(
-        put(&relay.url, &mac, push_headers(0, &text, &mac.key), &body).status,
+        put(&relay.url, &mac, push_headers(0, &text, &mac), &body).status,
         200
     );
     assert_eq!(sync_files(&dir), ["1.bin"]);
@@ -940,8 +1024,8 @@ fn bodies_must_match_content_length_and_the_limit() {
 #[test]
 fn the_long_poll_wakes_on_a_push_and_on_a_delete() {
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let mut pusher = Pusher::new(&team);
     pusher.push(&relay, &first, b"one");
@@ -981,7 +1065,10 @@ fn the_long_poll_wakes_on_a_push_and_on_a_delete() {
     let (elapsed, view) = waiting.join().unwrap();
     assert!(elapsed >= Duration::from_millis(600), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-    assert_eq!(view, json!({"version": 0, "chain": [], "receipts": []}));
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["snapshot_deleted"], true);
+    assert_eq!(view["chain"], json!([]));
+    assert_eq!(view["receipts"], json!([]));
     // `wait` over 25 is refused.
     assert_eq!(
         get(&relay, &second, "/v1/sync/head?since=0&wait=26").status,
@@ -992,17 +1079,20 @@ fn the_long_poll_wakes_on_a_push_and_on_a_delete() {
 #[test]
 fn delete_is_for_an_owner_device_with_the_current_version() {
     let mut relay = start(UpstreamOptions::default());
-    let owner = personal_team(&mut relay);
+    let mut owner = personal_team(&mut relay);
     let team = team_of(&owner.token);
     let (_, member_token, member_key) = relay.join_device("member", "alice");
     let member = Mac {
         token: member_token,
         key: member_key,
         id: 2,
+        writer: None,
+        authority: None,
     };
+    let member = enroll_existing(&mut relay, &mut owner, member);
     let mut pusher = Pusher::new(&team);
     pusher.push(&relay, &owner, b"one");
-    // No role limits a push in this stage.
+    // A registered member writer can push; only the owner can delete.
     pusher.push(&relay, &member, b"two");
     let delete = |mac: &Mac, if_match: Option<&str>| {
         let headers: Vec<(&str, String)> = if_match
@@ -1026,18 +1116,28 @@ fn delete_is_for_an_owner_device_with_the_current_version() {
         json!({"last_version": 2})
     );
     assert!(sync_files(&relay.config.sync_dir(&team)).is_empty());
-    assert!(
+    assert_eq!(
         relay
             .vault_rows("SELECT version, size FROM sync_head")
-            .is_empty()
+            .len(),
+        2
     );
+    let tombstone = get(&relay, &owner, "/v1/sync/head").result();
+    assert_eq!(tombstone["version"], 2);
+    assert_eq!(tombstone["snapshot_deleted"], true);
     assert_eq!(
-        delete(&owner, Some("\"0\"")).result(),
-        json!({"last_version": 0})
+        get(&relay, &owner, "/v1/sync/snapshot?version=2").status,
+        404
     );
-    // The next push is version 1 with zeros as the previous hash.
-    let mut pusher = Pusher::new(&team);
+    assert_eq!(delete(&owner, Some("\"0\"")).status, 412);
+    // Ciphertext removal retains the signed replay floor. Only version 3 can follow.
+    let replay = head_text(team.as_str(), owner.id, VAULT, 1, b"one", ZEROS);
+    assert_eq!(
+        put(&relay.url, &owner, push_headers(0, &replay, &owner), b"one").status,
+        412
+    );
     pusher.push(&relay, &member, b"again");
+    assert_eq!(get(&relay, &owner, "/v1/sync/head").result()["version"], 3);
     let audit = relay.ok("GET", "/v1/audit?limit=500", &owner.token, None);
     let deleted: Vec<&Value> = audit
         .as_array()
@@ -1052,8 +1152,8 @@ fn delete_is_for_an_owner_device_with_the_current_version() {
 #[test]
 fn receipts_show_in_the_head() {
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let mut pusher = Pusher::new(&team);
     let result = pusher.push(&relay, &first, b"one");
@@ -1088,6 +1188,14 @@ fn receipts_show_in_the_head() {
     assert_eq!(receipts[0]["device_name"], "Mac mini");
     assert_eq!(receipts[0]["version"], 1);
     // A revoked device's receipt is not shown, and its token is 401.
+    first
+        .authority
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .revoke(&relay, second.id);
+    first.refresh(&relay);
     relay.ok(
         "DELETE",
         &format!("/v1/devices/{}", second.id),
@@ -1099,13 +1207,7 @@ fn receipts_show_in_the_head() {
     assert_eq!(get(&relay, &second, "/v1/sync/head").status, 401);
     let text = pusher.next(&second, b"two");
     assert_eq!(
-        put(
-            &relay.url,
-            &second,
-            push_headers(1, &text, &second.key),
-            b"two"
-        )
-        .status,
+        put(&relay.url, &second, push_headers(1, &text, &second), b"two").status,
         401
     );
 }
@@ -1131,6 +1233,8 @@ fn a_team_sees_nothing_of_another_team() {
         token: a.token.replace(team_a.as_str(), team_b.as_str()),
         key: DeviceKey::generate().unwrap(),
         id: 1,
+        writer: None,
+        authority: None,
     };
     let text = pusher.next(&forged, b"x");
     assert_eq!(get(&relay, &forged, "/v1/sync/head").status, 401);
@@ -1139,7 +1243,7 @@ fn a_team_sees_nothing_of_another_team() {
         401
     );
     assert_eq!(
-        put(&relay.url, &forged, push_headers(1, &text, &a.key), b"x").status,
+        put(&relay.url, &forged, push_headers(1, &text, &a), b"x").status,
         401
     );
     let deleted = send(
@@ -1162,7 +1266,7 @@ fn a_team_sees_nothing_of_another_team() {
     assert_eq!(receipt.status, 401);
     // A's own push of a head naming team B is refused, and B is untouched.
     let text = head_text(team_b.as_str(), 1, VAULT, 1, b"x", ZEROS);
-    let answer = put(&relay.url, &a, push_headers(0, &text, &a.key), b"x");
+    let answer = put(&relay.url, &a, push_headers(0, &text, &a), b"x");
     assert_eq!(answer.code(), "sync_head_invalid");
     assert_eq!(sync_files(&relay.config.sync_dir(&team_b)), files_b);
     assert_eq!(
@@ -1175,8 +1279,8 @@ fn a_team_sees_nothing_of_another_team() {
 #[test]
 fn sync_limits_and_the_operator() {
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let set = |update: Value| {
         relay
@@ -1215,7 +1319,7 @@ fn sync_limits_and_the_operator() {
     let mut held = raw_push(
         &relay,
         &second,
-        &push_headers(1, &text, &second.key),
+        &push_headers(1, &text, &second),
         4096,
         &body[..100],
     );
@@ -1234,12 +1338,7 @@ fn sync_limits_and_the_operator() {
     // Two pushes in the hour: the third is 403 team_limit with one limit row.
     let text = pusher.next(&first, b"three");
     for _ in 0..2 {
-        let answer = put(
-            &relay.url,
-            &first,
-            push_headers(2, &text, &first.key),
-            b"three",
-        );
+        let answer = put(&relay.url, &first, push_headers(2, &text, &first), b"three");
         assert_eq!((answer.status, answer.code()), (403, "team_limit".into()));
     }
     let rows: Vec<Value> = relay
@@ -1256,7 +1355,7 @@ fn sync_limits_and_the_operator() {
     set(json!({"sync_pushes_per_hour": 600, "sync_bytes": 1_048_576}));
     let big = vec![7u8; 1_048_577];
     let text = pusher.next(&first, &big);
-    let answer = put(&relay.url, &first, push_headers(2, &text, &first.key), &big);
+    let answer = put(&relay.url, &first, push_headers(2, &text, &first), &big);
     assert_eq!(
         (answer.status, answer.code()),
         (413, "payload_too_large".into())
@@ -1330,12 +1429,21 @@ fn backups_hold_the_snapshots_and_a_deleted_team_loses_them() {
 #[test]
 fn a_removed_device_signs_its_old_heads_only() {
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let mut pusher = Pusher::new(&team);
     pusher.push(&relay, &first, b"one");
     pusher.push(&relay, &second, b"two");
+    first
+        .authority
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .revoke(&relay, second.id);
+    first.refresh(&relay);
+    relay.owner_token = first.token.clone();
     relay.ok(
         "DELETE",
         &format!("/v1/devices/{}", second.id),
@@ -1360,7 +1468,7 @@ fn a_removed_device_signs_its_old_heads_only() {
         put(
             &relay.url,
             &second,
-            push_headers(2, &text, &second.key),
+            push_headers(2, &text, &second),
             b"three"
         )
         .status,
@@ -1386,8 +1494,8 @@ fn a_device_removed_before_the_commit_gets_no_head() {
     use apassy_relay::server::sync::{self, PushRequest};
 
     let mut relay = start(UpstreamOptions::default());
-    let first = personal_team(&mut relay);
-    let second = add_mac(&relay, &first, DeviceKey::generate().unwrap());
+    let mut first = personal_team(&mut relay);
+    let second = add_mac(&mut relay, &mut first, DeviceKey::generate().unwrap());
     let team = team_of(&first.token);
     let hub = relay.hub();
     let core = hub.for_token(&second.token).expect("core");
@@ -1397,7 +1505,7 @@ fn a_device_removed_before_the_commit_gets_no_head() {
     };
     let body = b"one".to_vec();
     let text = Pusher::new(&team).next(&second, &body);
-    let mut headers = push_headers(0, &text, &second.key);
+    let mut headers = push_headers(0, &text, &second);
     headers.push(("Content-Length", body.len().to_string()));
     let request = PushRequest::from_headers(|name| {
         headers

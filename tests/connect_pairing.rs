@@ -20,6 +20,9 @@
 //!   first question went round through the new route, and only then takes them off.
 //! - A revoke on the node holds at the next request of the iPhone through the dial.
 
+#[path = "common/approval_fixture.rs"]
+mod approval_fixture;
+
 use crate::common::fake_relay;
 
 use std::io::{Read, Write};
@@ -37,8 +40,7 @@ use apassy::questions::device_link::link_device_name;
 use apassy::questions::envelope::{Sealed, new_qid};
 use apassy::relay::membership::{
     adopt_questions_team, finish_move_to_connect, leave_hosted_team, move_questions_keeping_hosted,
-    new_questions_team, new_questions_team_at, questions_membership, register_linked_device,
-    retiring_questions_membership,
+    new_questions_team, new_questions_team_at, questions_membership, retiring_questions_membership,
 };
 use apassy::relay::pairing::PairingChannel;
 use apassy::sync::{
@@ -231,12 +233,15 @@ fn pair(
     let answer = DeviceKey::generate().expect("answer key");
     let name = link_device_name(IPHONE, answer.public_key()).expect("name");
     let key = DeviceKey::generate().expect("key");
-    let pending = PendingJoin::request_via(
+    let pq = approval_fixture::ApprovalKey::new();
+    let capsule = pq.capsule(&channel, mac.team_id(), key.public_key(), &name);
+    let pending = PendingJoin::request_via_enrolled(
         &link,
         DEFAULT_RELAY_URL,
         &name,
         key,
         Some(dialer as Arc<dyn TunnelDialer>),
+        &capsule,
     )
     .expect("request through the dial");
     // The Mac: the same words, then the confirmation and the row of the iPhone.
@@ -244,35 +249,42 @@ fn pair(
     assert_eq!(links.len(), 1);
     // The six words of the handoff (ADR 0032), as the add sheet shows them.
     assert_eq!(
-        channel.mac_safety(mac.team_id(), &links[0].public_key, &links[0].device_name),
+        channel.mac_safety_with_enrollment(
+            mac.team_id(),
+            &links[0].public_key,
+            &links[0].device_name,
+            Some(&capsule)
+        ),
         Some(pending.safety.clone()),
         "both devices show the same words"
     );
     let device = mac.confirm_link(&links[0]).expect("confirm");
-    register_linked_device(
-        vault,
-        mac.team_id(),
-        device.id,
-        &links[0].device_name,
-        &links[0].public_key,
-    )
-    .expect("register")
-    .expect("an iPhone row");
+    approval_fixture::register(vault, PASS, &channel, &links[0], device.id);
     let sealed = channel
-        .seal(vault, mac.team_id(), &links[0].public_key)
+        .seal_with_enrollment(vault, mac.team_id(), &links[0].public_key, Some(&capsule))
         .expect("seal");
     channel.send(mac, now() + 300, &sealed).expect("send");
     // The iPhone: confirmed, then the handoff through the dial.
     let joined = pending.poll().expect("poll").expect("confirmed");
     let phone_key = DeviceKey::from_pkcs8(joined.key_pkcs8().expect("key")).expect("key");
     assert_eq!(
-        phone_channel.phone_safety(mac.team_id(), &phone_key, &name),
-        channel.mac_safety(mac.team_id(), phone_key.public_key(), &name),
+        phone_channel.phone_safety_with_enrollment(
+            mac.team_id(),
+            &phone_key,
+            &name,
+            Some(&capsule)
+        ),
+        channel.mac_safety_with_enrollment(
+            mac.team_id(),
+            phone_key.public_key(),
+            &name,
+            Some(&capsule)
+        ),
         "both devices compute the same words"
     );
     let client = QuestionsClient::from_member(joined.member());
     let handoff = phone_channel
-        .receive(&client, mac.team_id(), &phone_key, &name)
+        .receive_with_enrollment(&client, mac.team_id(), &phone_key, &name, Some(&capsule))
         .expect("receive")
         .expect("the handoff");
     Phone {

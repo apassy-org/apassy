@@ -3,8 +3,9 @@
 //!
 //! The signature comes from the caller: an iPhone signs an approving answer with its Face
 //! ID answer key and every other answer with its relay key; a Mac signs every answer with
-//! its relay key, an approving one only after a local Touch ID for
-//! [`OwnerAction::AnswerRemoteQuestion`] ([`answer_from_mac`]). The relay accepting an
+//! its relay key for non-grants. An approving Mac additionally needs its enrolled
+//! writer co-key and a fresh local check for [`OwnerAction::AnswerRemoteQuestion`]
+//! (`mac_run_proof::prepare_mac_run`). The relay accepting an
 //! answer does not mean that it counted: only the settle says what happened.
 
 use super::client::{AnswerReceipt, QuestionRecord, QuestionsClient, QuestionsError};
@@ -149,6 +150,8 @@ pub enum AnswerError {
     Unbuildable,
     /// An approving answer of a Mac needs a fresh owner check for exactly this answer.
     NeedsOwnerCheck,
+    /// A remote Mac grant needs an independently enrolled protected writer identity.
+    PostQuantumEnrollmentRequired,
     /// The signature could not be made.
     Sign,
     /// `409 question_settled`: "Already answered".
@@ -175,6 +178,7 @@ impl AnswerError {
             Self::NeedsOwnerCheck => {
                 concat!("Confirm with ", crate::touch_id!(), " to send this answer.").to_owned()
             }
+            Self::PostQuantumEnrollmentRequired => "This Mac has no enrolled approval identity for this Questions team. Approve on the Mac that is running the request, or use an enrolled iPhone. A generic Questions membership or Connect sign-in is not approval enrollment.".to_owned(),
             Self::Sign => "Apassy could not sign the answer.".to_owned(),
             Self::AlreadyAnswered => "Already answered.".to_owned(),
             Self::Expired => "Expired.".to_owned(),
@@ -331,13 +335,17 @@ pub fn remote_owner_action(opened: &OpenedQuestion, choice: &Choice) -> Option<O
     Some(OwnerAction::AnswerRemoteQuestion {
         qid: opened.record.qid.clone(),
         asker: opened.card.asker.name.clone(),
+        asker_device: opened.asker.uuid.clone(),
+        asker_key: opened.asker.sign_key.clone(),
+        team_id: opened.team_id.clone(),
         answer: Box::new(local_action(&opened.run, choice)?),
     })
 }
 
-/// Answer `opened` from this Mac (`by`, its trusted device UUID): an approving answer
-/// needs `proof` for [`remote_owner_action`] in the vault session `epoch`; every answer is
-/// signed with the relay key of `client` (the `sign_key` of this Mac).
+/// Send a non-grant from this Mac using its relay key. A valid local owner proof
+/// alone cannot upgrade this historical helper to authority: approving answers return
+/// [`AnswerError::PostQuantumEnrollmentRequired`]. The ordinary worker uses
+/// [`super::mac_run_proof::prepare_mac_run`] with the live vault for those answers.
 #[allow(clippy::too_many_arguments)]
 pub fn answer_from_mac(
     client: &QuestionsClient,
@@ -357,6 +365,7 @@ pub fn answer_from_mac(
         proof
             .check(&expected, epoch)
             .map_err(|_| AnswerError::NeedsOwnerCheck)?;
+        return Err(AnswerError::PostQuantumEnrollmentRequired);
     }
     let signature = client
         .sign(prepared.text.as_bytes())

@@ -488,12 +488,6 @@ fn reason_word(reason: Option<&str>) -> String {
 }
 
 fn run(config: &PushConfig, queue: &SharedSchedule, stop: &AtomicBool) {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_global(Some(config.timeout()))
-        .build()
-        .into();
     let mut last_failed = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         let mut schedule = queue.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -510,11 +504,11 @@ fn run(config: &PushConfig, queue: &SharedSchedule, stop: &AtomicBool) {
                     secret,
                     timeout: config.timeout(),
                 };
-                Targets::Tokens(send_job(&worker, &agent, &job, &mut last_failed))
+                Targets::Tokens(send_job(&worker, &job, &mut last_failed))
             }
             // A gateway push is sent once (push-gateway-v1 section 10): no retry.
             PushConfig::Gateway { gateways, .. } if !tokens => {
-                send_handles(gateways, config.timeout(), &agent, &job, &mut last_failed);
+                send_handles(gateways, config.timeout(), &job, &mut last_failed);
                 Targets::Handles(Vec::new())
             }
             _ => Targets::Tokens(Vec::new()),
@@ -582,15 +576,29 @@ fn current_targets(job: &Job, now: u64) -> Vec<PushTarget> {
     }).unwrap_or_default()
 }
 
+/// A push gateway/Worker is first-party: bearer-equivalent push secrets and APNs
+/// tokens never use the external-provider Web PKI transport. Re-resolve the exact
+/// origin before every attempt, including queued retries after configuration rotation.
+fn service_agent(url: &str, timeout: Duration) -> Option<ureq::Agent> {
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    let origin = format!("{}://{}", uri.scheme_str()?, uri.authority()?);
+    let origin = apassy::sync::RelayUrl::parse(&origin).ok()?;
+    crate::cli::client::Client::new(origin.as_str(), None, None)
+        .agent(timeout)
+        .ok()
+}
+
 /// One call to the Worker: the HTTP status and the per-token results (`None` when the
 /// answer is not one).
 fn call_worker(
     config: &WorkerRoute<'_>,
-    agent: &ureq::Agent,
     tokens: &[&str],
     environment: &str,
     expires_at: u64,
 ) -> (u16, Option<WorkerAnswer>) {
+    let Some(agent) = service_agent(config.url, config.timeout) else {
+        return (0, None);
+    };
     let body = json!({
         "tokens": tokens,
         "environment": environment,
@@ -635,7 +643,6 @@ fn call_worker(
 /// Sends the pushes of one job and records what happened.
 fn send_job(
     config: &WorkerRoute<'_>,
-    agent: &ureq::Agent,
     job: &Job,
     last_failed: &mut HashMap<(TeamId, u64), u64>,
 ) -> Vec<PushTarget> {
@@ -652,7 +659,7 @@ fn send_job(
         let mut sent = 0usize;
         for batch in targets.chunks(MAX_BATCH) {
             let tokens: Vec<&str> = batch.iter().map(|target| target.token.as_str()).collect();
-            let (status, answer) = call_worker(config, agent, &tokens, environment, job.expires_at);
+            let (status, answer) = call_worker(config, &tokens, environment, job.expires_at);
             let now = crate::now_unix();
             let Some(answer) = answer else {
                 // The Worker did not answer, or not with results: no push of this batch
@@ -883,7 +890,6 @@ struct GatewayAnswer {
 
 /// One `POST <gateway>/v1/push`.
 fn call_gateway(
-    agent: &ureq::Agent,
     timeout: Duration,
     target: &HandleTarget,
     body: String,
@@ -893,6 +899,10 @@ fn call_gateway(
     if remaining == 0 {
         return GatewayOutcome::Unreachable { status: 0 };
     }
+    let Some(agent) = service_agent(&target.gateway, timeout.min(Duration::from_secs(remaining)))
+    else {
+        return GatewayOutcome::Unreachable { status: 0 };
+    };
     let Ok(request) = ureq::http::Request::builder()
         .method("POST")
         .uri(format!("{}/v1/push", target.gateway))
@@ -942,7 +952,6 @@ fn call_gateway(
 fn send_handles(
     gateways: &[String],
     timeout: Duration,
-    agent: &ureq::Agent,
     job: &Job,
     last_failed: &mut HashMap<(TeamId, u64), u64>,
 ) {
@@ -956,7 +965,7 @@ fn send_handles(
             break;
         }
         let body = push_body(&target, at, job.expires_at, job.summary.as_deref());
-        let outcome = call_gateway(agent, timeout, &target, body, job.expires_at);
+        let outcome = call_gateway(timeout, &target, body, job.expires_at);
         let now = crate::now_unix();
         let action = gateway_action(&outcome);
         match action {
@@ -1235,6 +1244,107 @@ fn push_unavailable() -> RelayError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_attempts_require_current_service_identity_before_sending_tokens() {
+        use apassy::connect::client::{ConnectServiceIdentity, install_service_identity};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let url = format!("{origin}/internal/push");
+        let secret = SecretString::new("synthetic push secret".to_owned());
+        let route = WorkerRoute {
+            url: &url,
+            secret: &secret,
+            timeout: Duration::from_secs(5),
+        };
+        let expires = crate::now_unix() + 60;
+        assert_eq!(
+            call_worker(&route, &["synthetic-device-token"], "sandbox", expires).0,
+            0
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        listener.set_nonblocking(false).unwrap();
+        let old = apassy::net::NodeCertificate::generate("synthetic push service").unwrap();
+        let new = apassy::net::NodeCertificate::generate("rotated synthetic push service").unwrap();
+        let tls = apassy::net::tls_front::server_config(&old.der, &old.key).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(tls.clone()).unwrap(),
+                    tcp,
+                );
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if !request.is_empty() {
+                    let length = String::from_utf8_lossy(&request)
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).unwrap();
+                    request.extend_from_slice(&body);
+                    let response = br#"{"results":[]}"#;
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response.len()
+                    )
+                    .unwrap();
+                    stream.write_all(response).unwrap();
+                    stream.flush().unwrap();
+                }
+                observed.push(request);
+            }
+            observed
+        });
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: old.pin.text(),
+        })
+        .unwrap();
+        assert_eq!(
+            call_worker(&route, &["synthetic-device-token"], "sandbox", expires).0,
+            200
+        );
+        install_service_identity(&ConnectServiceIdentity {
+            origin,
+            leaf_sha256: new.pin.text(),
+        })
+        .unwrap();
+        assert_eq!(
+            call_worker(&route, &["synthetic-device-token"], "sandbox", expires).0,
+            0
+        );
+        let observed = server.join().unwrap();
+        let first = String::from_utf8_lossy(&observed[0]);
+        assert!(first.contains("synthetic push secret"));
+        assert!(first.contains("synthetic-device-token"));
+        assert!(
+            observed[1].is_empty(),
+            "retired push endpoint receives zero HTTP/auth bytes"
+        );
+    }
 
     #[test]
     fn the_push_deadlines_are_those_of_the_spec() {

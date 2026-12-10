@@ -17,6 +17,7 @@ pub(super) const OPS: &[&str] = &[
     "remote_off",
     "remote_agent_remove",
     "remote_retry",
+    "remote_migrate_identity",
 ];
 
 pub(super) struct State {
@@ -54,6 +55,11 @@ struct Retry {
     port: Option<u16>,
 }
 
+#[derive(Deserialize)]
+struct MigrateIdentity {
+    pin: String,
+}
+
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
     if op == "remote" {
         let snapshot = crate::lock_host(host)?.remote_snapshot();
@@ -78,6 +84,12 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
             return Ok(Reply::Json(json!({"restart": restart})));
         }
         "remote_retry" => request.retry(parse::<Retry>(input)?.port),
+        "remote_migrate_identity" => {
+            let pin = request
+                .migrate_identity(&parse::<MigrateIdentity>(input)?.pin, &state.prompt)
+                .map_err(node_error)?;
+            return Ok(Reply::Json(json!({"identity_pin": pin.text()})));
+        }
         _ => return Err(Error::invalid_input()),
     }
     .map_err(node_error)?;
@@ -134,6 +146,8 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
         "address": snapshot.address.filter(|_| problem.is_none()),
         "problem": problem,
         "agents": agents,
+        "identity_pin": snapshot.status.as_ref().and_then(|status| status.identity_pin.as_ref()),
+        "identity_migrated": snapshot.status.as_ref().is_some_and(|status| status.identity_migrated),
     })
 }
 

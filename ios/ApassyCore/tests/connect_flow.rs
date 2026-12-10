@@ -7,7 +7,8 @@
 #[path = "../../../tests/common/fake_connect.rs"]
 mod fake_connect;
 
-/// The fake Connect reads the app's sync module under this name.
+/// The fake Connect reads the app's public protocol modules under these names.
+use apassy::connect as connect_api;
 use apassy::sync as relay_api;
 
 use std::path::{Path, PathBuf};

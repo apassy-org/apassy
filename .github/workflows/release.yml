@@ -1,8 +1,9 @@
 name: Release
 
 # After each green CI run of a push to main: verify its unsigned binaries,
-# sign and notarize Apassy-<version>.dmg, then upload the image and
-# latest.json to the R2 bucket of apassy.wyderka.cc. The site serves them at
+# sign and notarize Apassy-<version>.dmg, then retain exact artifacts for offline
+# ML-DSA signing. scripts/promote-pq-release.py is the verified public boundary;
+# this workflow never uploads unsigned latest.json to R2. The site serves them at
 # /download/Apassy-<version>.dmg, at /download/Apassy.dmg for apps before 0.5.0,
 # and at /latest.json. See docs/operations/release.md.
 # The job ready first decides whether the version in Cargo.toml is a released
@@ -270,6 +271,23 @@ jobs:
             --run-id "$CI_RUN_ID" --run-attempt "$CI_RUN_ATTEMPT" \
             --github-env "$GITHUB_ENV"
 
+      - name: Verify the provisioned release roots in the immutable CI binary
+        if: steps.head.outputs.publish == 'true'
+        env:
+          APASSY_RELEASE_ROOTS_JSON: ${{ vars.APASSY_RELEASE_ROOTS_JSON }}
+        run: |
+          mkdir -p target/proof
+          python3 scripts/release-trust.py --binary "$RUNNER_TEMP/apassy-release/apassy" \
+            --output target/proof/release-trust.json
+
+      - name: Verify provisioned service identities in the immutable CI app
+        if: steps.head.outputs.publish == 'true'
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: |
+          python3 scripts/service-trust.py --binary "$RUNNER_TEMP/apassy-release/apassy" \
+            --output target/proof/service-trust.json
+
       # The checkpoint is not in the repository (docs/operations/base-model.md).
       # The owner uploads it once to models/ in the bucket. The Worker does not
       # serve that key. build-app.sh checks it against the manifest.
@@ -420,6 +438,31 @@ jobs:
           ditto "$mount/Apassy.app" "$RUNNER_TEMP/sbom-macos/Apassy.app"
           cp Cargo.lock "$RUNNER_TEMP/sbom-macos/Cargo.lock"
 
+      - name: Prepare the exact offline signing handoff
+        if: steps.publish-head.outputs.publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.ready.outputs.version }}
+          CI_RUN_ID: ${{ steps.ci.outputs.run_id }}
+          CI_ARTIFACT_ATTEMPT: ${{ steps.ci.outputs.artifact_attempt }}
+        run: |
+          mkdir -p target/offline-signing
+          cp "target/dist/Apassy-$RELEASE_VERSION.dmg" target/offline-signing/
+          cp target/dist/latest.json target/offline-signing/latest.unsigned.json
+          cp target/proof/release-trust.json target/proof/service-trust.json target/offline-signing/
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          identity = {
+              "schema": 1, "repository": os.environ["GITHUB_REPOSITORY"],
+              "commit": os.environ["COMMIT"], "version": os.environ["RELEASE_VERSION"],
+              "release_run_id": os.environ["GITHUB_RUN_ID"],
+              "release_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "ci_run_id": os.environ["CI_RUN_ID"],
+              "ci_artifact_attempt": os.environ["CI_ARTIFACT_ATTEMPT"],
+          }
+          Path("target/offline-signing/stage.json").write_text(json.dumps(identity, sort_keys=True))
+          PY
+
       - name: Attest the disk image, latest.json, and macos-binaries.json
         if: steps.publish-head.outputs.publish == 'true'
         uses: ./.github/actions/attest
@@ -428,6 +471,10 @@ jobs:
             target/dist/Apassy-${{ needs.ready.outputs.version }}.dmg
             target/dist/latest.json
             target/proof/macos-binaries.json
+            target/offline-signing/latest.unsigned.json
+            target/offline-signing/release-trust.json
+            target/offline-signing/service-trust.json
+            target/offline-signing/stage.json
           sbom-subject-path: target/dist/Apassy-${{ needs.ready.outputs.version }}.dmg
           sbom-path: ${{ runner.temp }}/sbom-macos
           sbom-output: target/proof/Apassy-${{ needs.ready.outputs.version }}.spdx.json
@@ -446,75 +493,31 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      # The image first, then latest.json, so latest.json never names a build
-      # that is not there yet. The same image goes up twice: as Apassy-<version>.dmg,
-      # and as Apassy.dmg, the only name that apps before 0.5.0 download.
-      # latest.json keeps "file": "Apassy.dmg" for them. Both keys download as
-      # Apassy-<version>.dmg. The bucket keeps only the current versioned image: the
-      # one of the previous latest.json goes after the upload. A failed delete only
-      # warns.
-      - name: Upload to R2
+      - name: Complete the downloadable offline signing handoff
         if: steps.publish-head.outputs.publish == 'true'
-        working-directory: site
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          RELEASE_VERSION: ${{ needs.ready.outputs.version }}
         run: |
-          # release_version FILE: the version of a latest.json when it can name an
-          # image (MAJOR.MINOR.PATCH[-PRE]), else nothing.
-          release_version() {
-            python3 - "$1" <<'PY' 2>/dev/null || true
-          import json, re, sys
-          version = json.load(open(sys.argv[1])).get("version")
-          if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version):
-              print(version)
-          PY
-          }
-          version="$(release_version ../target/dist/latest.json)"
-          if [ -z "$version" ] || [ "$version" != "$RELEASE_VERSION" ]; then
-            echo "::error::target/dist/latest.json names version '${version}', but the release is $RELEASE_VERSION."
-            exit 1
-          fi
-          image="Apassy-$version.dmg"
-          if [ ! -s "../target/dist/$image" ]; then
-            echo "::error::target/dist/$image is missing."
-            exit 1
-          fi
-          # The previous release, read before the upload replaces latest.json.
-          previous=""
-          if npx wrangler r2 object get "$BUCKET/latest.json" --file "$RUNNER_TEMP/previous-latest.json" --remote; then
-            previous="$(release_version "$RUNNER_TEMP/previous-latest.json")"
-          fi
-          for key in "$image" Apassy.dmg; do
-            npx wrangler r2 object put "$BUCKET/$key" --file "../target/dist/$image" --remote \
-              --content-type application/x-apple-diskimage \
-              --content-disposition "attachment; filename=\"$image\"" \
-              --cache-control no-cache
-          done
-          npx wrangler r2 object put "$BUCKET/latest.json" --file ../target/dist/latest.json --remote \
-            --content-type application/json \
-            --cache-control no-cache
-          removed="none"
-          if [ -n "$previous" ] && [ "Apassy-$previous.dmg" != "$image" ]; then
-            if npx wrangler r2 object delete "$BUCKET/Apassy-$previous.dmg" --remote; then
-              removed="Apassy-$previous.dmg"
-            else
-              removed="Apassy-$previous.dmg could not be deleted"
-              echo "::warning::Apassy-$previous.dmg is still in the bucket. Delete it by hand: npx wrangler r2 object delete $BUCKET/Apassy-$previous.dmg --remote"
-            fi
-          fi
+          cp target/proof/macos-binaries.json target/offline-signing/
+          cp target/proof/Apassy-*.spdx.json target/offline-signing/
+
+      - name: Keep the exact notarized image for offline signing
+        if: steps.publish-head.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apassy-offline-signing-${{ needs.ready.outputs.version }}-${{ github.run_attempt }}
+          path: target/offline-signing/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Report the offline signature gate
+        if: steps.publish-head.outputs.publish == 'true'
+        run: |
           {
-            echo "### $image"
-            echo
-            echo "Published to https://apassy.wyderka.cc/download/$image"
-            echo
-            echo "The same image is at https://apassy.wyderka.cc/download/Apassy.dmg for apps before 0.5.0."
-            echo "Previous versioned image removed: $removed."
-            echo
-            echo '```json'
-            cat ../target/dist/latest.json
-            echo '```'
+            echo '## Awaiting offline ML-DSA release signature'
+            echo 'The exact notarized image and unsigned metadata are retained in the apassy-offline-signing artifact above.'
+            echo 'Nothing was uploaded to R2. Do not rebuild or notarize a second image for the signature handoff.'
+            echo 'Use scripts/RELEASE-MANIFEST.md and scripts/promote-pq-release.py to verify and promote these exact artifacts.'
+            echo 'The private ML-DSA key never enters CI.'
           } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Remove the keychain and the notary key

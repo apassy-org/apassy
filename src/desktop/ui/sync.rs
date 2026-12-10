@@ -1447,6 +1447,7 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
     let mut action: Option<(String, Pick)> = None;
     let mut sheet = None;
     let mut sync_now = false;
+    let mut migrate_standalone = None;
     let mut open_synced = false;
     let mut move_to: Option<String> = None;
     let mut undo_move: Option<String> = None;
@@ -1685,6 +1686,10 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                             {
                                 sync_now = true;
                             }
+                            if on_relay && matches!(status, Some(UiStatus::Problem(message)) if message == &SyncError::RelayCopyDeleted.to_string())
+                                && kit::small_button(ui, concat!("Replace with this ", crate::computer!(), "'s vault…"), Style::Bordered).clicked() {
+                                sheet=Some(SyncSheet::ReplaceDamaged { id:entry.id.clone() });
+                            }
                             // A vault store has no device links: the devices of the
                             // account sync it, in Settings › Connect.
                             if on_connect && !removed {
@@ -1695,6 +1700,10 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
                                     open_connect = true;
                                 }
                             } else if on_relay && !removed {
+                                if kit::small_button(ui, "Upgrade node sync authority…", Style::Bordered)
+                                    .on_hover_text("Authorize the exact local sync checkpoint, then confirm the full root fingerprint on your node.").clicked() {
+                                    migrate_standalone = Some(entry.id.clone());
+                                }
                                 if kit::small_button(ui, "Add a Device…", Style::Bordered).clicked()
                                 {
                                     sheet = Some(SyncSheet::AddMac {
@@ -1753,6 +1762,8 @@ pub(super) fn settings_section(app: &mut DesktopApp, ui: &mut egui::Ui) {
         }
     } else if let Some(id) = undo_move {
         app.relay_ask_undo_move(&id, Some(&ctx));
+    } else if let Some(id) = migrate_standalone {
+        app.relay_migrate_standalone(&id);
     } else if sync_now {
         app.sync_now();
     } else if open_synced {
@@ -2097,10 +2108,22 @@ fn turn_off_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry)
 fn replace_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &VaultEntry) -> bool {
     let relay = entry.sync_relay().is_some();
     let busy = relay && app.relay_busy(&entry.id, Job::Replace);
+    let deleted = matches!(app.sync.statuses.get(&entry.id), Some(UiStatus::Problem(message)) if message == &SyncError::RelayCopyDeleted.to_string());
     let mut replace = false;
     let mut cancel = false;
     let response = kit::sheet(ctx, "sync-replace", 480.0, |ui| {
-        if relay {
+        if relay && deleted {
+            kit::sheet_title(
+                ui,
+                "Restore the deleted relay copy?",
+                Some(
+                    "The encrypted copy was explicitly deleted. Apassy will upload this device's vault as a new version after the last verified signed head. Check that this device has the contents you want to restore.",
+                ),
+            );
+            if busy {
+                kit::tone_note(ui, Job::Replace.progress(), Tone::Accent);
+            }
+        } else if relay {
             kit::sheet_title(
                 ui,
                 "Replace the damaged copy on the relay?",

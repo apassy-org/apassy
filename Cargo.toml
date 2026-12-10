@@ -20,7 +20,7 @@ default-members = ["."]
 # Apple Watch core (ADR 0039 section 4), because openssl-src cannot configure OpenSSL for watchOS.
 default = ["openssl"]
 openssl = ["rusqlite?/bundled-sqlcipher-vendored-openssl"]
-host = ["session-bus", "dep:toml_edit", "time?/local-offset"]
+host = ["dep:aws-lc-rs", "session-bus", "dep:toml_edit", "time?/local-offset"]
 # On macOS, debug builds with --all-features use an in-memory clipboard. A copy succeeds but cannot be pasted.
 test-clipboard = []
 desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr"]
@@ -28,7 +28,7 @@ desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:to
 # The host turns it on; a headless owner service may name it. No effect on macOS.
 session-bus = ["dep:zbus"]
 storage-probe = ["dep:rusqlite", "dep:tempfile"]
-vault = ["dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:rustls", "dep:rustls-platform-verifier", "dep:rcgen", "dep:time", "dep:ring", "dep:p256", "dep:flate2", "dep:ciborium", "dep:base64"]
+vault = ["dep:aws-lc-rs", "dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:rustls", "dep:rustls-platform-verifier", "dep:rcgen", "dep:time", "dep:ring", "dep:p256", "dep:flate2", "dep:ciborium", "dep:base64"]
 # Tests only (docs/operations/checks.md, "Test vault KDF"): in a debug build, a vault
 # file in a `tempfile` directory uses 2 PBKDF2 iterations. CI tests with --all-features.
 # The release builds name their features, and a release build keeps 256,000 also
@@ -49,11 +49,13 @@ rfd = { version = "=0.17.2", optional = true, default-features = false, features
 rusqlite = { version = "=0.42.0", optional = true, default-features = false, features = ["bundled-sqlcipher"] }
 tempfile = { version = "=3.27.0", optional = true }
 getrandom = { version = "=0.4.3", optional = true }
-# ADR 0005: TLS for connector destinations. ring backend, macOS trust store.
-rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+# FIPS 204 device, recovery and service signatures, using the same library as Rustls.
+aws-lc-rs = { version = "=1.19.0", optional = true }
+# ADR 0005: TLS for connector destinations and pinned nodes. Use the platform trust store for connectors.
+rustls = { version = "=0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-platform-verifier = { version = "=0.7.0", optional = true }
 # ADR 0011: the certificate authority of each proxied run and its host certificates.
-rcgen = { version = "=0.14.10", optional = true, default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "=0.14.10", optional = true, default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
 # ADR 0020: ECDSA P-256 verification, HMAC-SHA256, and SHA-256 for the iPhone companion.
 # The version and the features are the ones that rustls and rcgen already build.
 ring = { version = "=0.17.14", optional = true, default-features = false, features = ["alloc"] }
@@ -188,6 +190,16 @@ required-features = ["desktop", "vault"]
 [[example]]
 name = "companion_dev"
 path = "examples/companion_dev.rs"
+required-features = ["vault"]
+
+[[example]]
+name = "release-manifest"
+path = "examples/release-manifest.rs"
+required-features = ["vault"]
+
+[[example]]
+name = "owner-approval-v2-interop"
+path = "examples/owner-approval-v2-interop.rs"
 required-features = ["vault"]
 
 # All integration tests are one test program: tests/it.rs declares each tests/*.rs

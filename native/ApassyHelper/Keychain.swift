@@ -292,3 +292,100 @@ func handleKeychainExists(_ request: Request) throws -> Fields {
     }
     return ["ok": true, "exists": true, "biometry_changed": biometryChanged(attributes: attributes)]
 }
+
+// Standalone sync keys authorize an owner-enrolled transport identity, not an owner
+// approval. Their background use must not require Touch ID or a Touch ID keyboard.
+// These commands have a distinct service and never access biometric vault/Connect
+// items. The existing caller check admits only the signed containing Apassy app.
+let standaloneKeychainService = "com.wydrox.apassy.standalone-sync"
+let maxStandaloneSecretBytes = 3900
+
+func standaloneAccount(_ request: Request) throws -> String {
+    let account = try request.identifier("account")
+    let prefix = "standalone-v1."
+    guard account.hasPrefix(prefix), account.utf8.count == 57 else {
+        throw HelperError(.invalidRequest, "A standalone key needs its exact scoped account.")
+    }
+    let suffix = String(account.dropFirst(prefix.count))
+    let standard = suffix.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+    guard let digest = Data(base64Encoded: standard + "="), digest.count == 32,
+          digest.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") == suffix
+    else {
+        throw HelperError(.invalidRequest, "A standalone key needs a canonical SHA-256 account.")
+    }
+    return account
+}
+
+func standaloneQuery(group: String, account: String) -> Fields {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    return [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: standaloneKeychainService,
+        kSecAttrAccount as String: account,
+        kSecAttrAccessGroup as String: group,
+        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        kSecAttrSynchronizable as String: false,
+        kSecUseDataProtectionKeychain as String: true,
+        kSecUseAuthenticationContext as String: context,
+    ]
+}
+
+func standaloneKeychainError(_ status: OSStatus, _ action: String) -> HelperError {
+    if status == errSecItemNotFound {
+        return HelperError(.notFound, "No device-local standalone sync key is stored.")
+    }
+    if status == errSecInteractionNotAllowed || status == errSecAuthFailed {
+        return HelperError(.failed, "The device-local standalone sync key is unavailable while the Keychain is locked.")
+    }
+    return keychainError(status, action)
+}
+
+/// Atomic replacement preserves the previous key/checkpoint if an update fails.
+/// New records are device-only, nonsynchronizable and require no biometric hardware.
+func handleStandaloneKeyStore(_ request: Request) throws -> Fields {
+    let account = try standaloneAccount(request)
+    let encoded = try request.string("secret_b64")
+    guard var secret = Data(base64Encoded: encoded), (1...maxStandaloneSecretBytes).contains(secret.count) else {
+        throw HelperError(.invalidRequest, "The standalone key record must contain 1 to 3900 bytes.")
+    }
+    defer { secret.resetBytes(in: 0..<secret.count) }
+    let query = standaloneQuery(group: try requireAccessGroup(), account: account)
+    let changes: Fields = [kSecValueData as String: secret]
+    let updated = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+    if updated == errSecSuccess { return ["ok": true] }
+    guard updated == errSecItemNotFound else {
+        throw standaloneKeychainError(updated, "update standalone key")
+    }
+    var add = query
+    add[kSecValueData as String] = secret
+    add[kSecAttrLabel as String] = "Apassy standalone sync device key"
+    let status = SecItemAdd(add as CFDictionary, nil)
+    guard status == errSecSuccess else { throw standaloneKeychainError(status, "add standalone key") }
+    return ["ok": true]
+}
+
+func handleStandaloneKeyRead(_ request: Request) throws -> Fields {
+    let account = try standaloneAccount(request)
+    var query = standaloneQuery(group: try requireAccessGroup(), account: account)
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess, var secret = result as? Data,
+          (1...maxStandaloneSecretBytes).contains(secret.count)
+    else { throw standaloneKeychainError(status == errSecSuccess ? errSecDecode : status, "read standalone key") }
+    defer { secret.resetBytes(in: 0..<secret.count) }
+    return ["ok": true, "secret_b64": secret.base64EncodedString()]
+}
+
+func handleStandaloneKeyDelete(_ request: Request) throws -> Fields {
+    let account = try standaloneAccount(request)
+    let status = SecItemDelete(standaloneQuery(group: try requireAccessGroup(), account: account) as CFDictionary)
+    switch status {
+    case errSecSuccess: return ["ok": true, "deleted": true]
+    case errSecItemNotFound: return ["ok": true, "deleted": false]
+    default: throw standaloneKeychainError(status, "delete standalone key")
+    }
+}

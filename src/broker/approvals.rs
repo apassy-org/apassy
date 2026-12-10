@@ -82,7 +82,7 @@ pub use owner_auth::{
     CheckMethod, ConnectGroupChange, LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck,
     OwnerGate, OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words,
     grant_declarations, grant_has_production, link_lasts, remote_key, touch_id_detail,
-    verify_remote_action, verify_remote_answer,
+    verify_remote_action, verify_remote_action_enrolled, verify_remote_answer,
 };
 
 /// How often a waiting run checks that its vault session is still valid.

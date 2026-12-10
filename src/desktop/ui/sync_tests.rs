@@ -1585,6 +1585,7 @@ fn add_a_mac_shows_a_link_then_the_safety_words_and_confirm_needs_the_owner_chec
         link_id: links[0].id,
         device_name: "Synthetic Mac mini".to_owned(),
         public_key: links[0].public_key.clone(),
+        approval_enrollment_digest: None,
     };
     assert_eq!(request.action(), expected);
     assert_eq!(
@@ -3438,6 +3439,119 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
     );
 }
 
+/// The same typed capsule and proof used by native pairing, with software keys only
+/// in this synthetic product test. The actual desktop owner gate remains mandatory.
+fn approval_pair_request(link: &str, name: &str) -> crate::sync::PendingJoin {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    let (_, channel) = crate::relay::pairing::PairingChannel::parse(link).unwrap();
+    let recipient = crate::sync::DeviceKey::generate().unwrap();
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+    let mut enrollment = crate::questions::device_link::ApprovalLinkEnrollment {
+        v: 2,
+        key_id: crate::relay::membership::new_device_uuid().unwrap(),
+        epoch: 1,
+        public_key: crate::sync::encode_b64u(key.public_key().as_ref()),
+        proof: String::new(),
+    };
+    let message = channel
+        .approval_enrollment_message(
+            channel.team_id().unwrap(),
+            recipient.public_key(),
+            name,
+            &enrollment,
+        )
+        .unwrap();
+    let mut signature = vec![0; 3309];
+    assert_eq!(key.sign(&message, &mut signature).unwrap(), signature.len());
+    enrollment.proof = crate::sync::encode_b64u(&signature);
+    crate::sync::PendingJoin::request_via_enrolled(link, "", name, recipient, None, &enrollment)
+        .unwrap()
+}
+
+#[test]
+fn add_device_refuses_legacy_phone_and_watch_in_fresh_and_reopened_vaults() {
+    use crate::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate};
+    for watch in [false, true] {
+        let folders = folders();
+        let relay = fake_relay::FakeRelay::start();
+        let mut a = folders.mac("mac-a");
+        create(&mut a, "Personal", PASS, Some(&folders.icloud));
+        let id = current_id(&a);
+        let entry = a.host.vault_list.registry.get(&id).cloned().unwrap();
+        a.questions_ask_new_team(
+            &entry,
+            &relay.url,
+            Zeroizing::new(relay.team_code()),
+            "Synthetic MacBook",
+            None,
+        )
+        .unwrap();
+        a.confirm_owner_now(OwnerCheck::passphrase(PASS)).unwrap();
+        a.questions_settle_for_test();
+        if watch {
+            a.host.session.lock().unwrap();
+            unlock(&mut a, PASS);
+        }
+        super::open_settings(&mut a, super::SettingsSection::Devices);
+        a.questions_add_iphone(None);
+        settled_frames(&mut a);
+        let link = a.relay_add_mac_link_for_test().unwrap();
+        let presence = crate::sync::DeviceKey::generate().unwrap();
+        let name = if watch {
+            crate::questions::device_link::watch_link_device_name(
+                "Legacy Watch",
+                presence.public_key(),
+            )
+        } else {
+            crate::questions::device_link::link_device_name("Legacy Phone", presence.public_key())
+        }
+        .unwrap();
+        let pending = crate::sync::PendingJoin::request(&link, "", &name).unwrap();
+        a.relay_add_mac_poll_for_test();
+        let listed = a.relay_add_mac_links_for_test();
+        assert_eq!(listed.len(), 1);
+        let rendered = frames(&mut a);
+        assert!(
+            rendered.contains("Update Apassy on the phone or watch"),
+            "{rendered}"
+        );
+        a.relay_ask_confirm_for_test(listed[0].id);
+        assert!(a.owner.check.is_none());
+        // A genuine owner proof still cannot make the final confirmation grant legacy
+        // authority if an alternate caller skips the rendered screen.
+        let action = OwnerAction::ConfirmSyncDevice {
+            link_id: listed[0].id,
+            device_name: name,
+            public_key: listed[0].public_key.clone(),
+            approval_enrollment_digest: None,
+        };
+        let proof = OwnerGate::new(a.host.session.shared_vault(), None)
+            .authorize(action, OwnerCheck::passphrase(PASS))
+            .unwrap();
+        a.relay_confirm_link(&id, listed[0].id, proof);
+        a.relay_settle_for_test();
+        assert!(pending.poll().unwrap().is_none());
+        assert!(
+            a.host
+                .session
+                .with_vault(|v| v
+                    .trusted_devices()
+                    .unwrap()
+                    .iter()
+                    .all(|d| d.kind == crate::vault::TrustedDeviceKind::Mac))
+                .unwrap()
+        );
+        assert!(
+            a.status_text.contains("post-quantum approval key"),
+            "{}",
+            a.status_text
+        );
+        pending.cancel().unwrap();
+    }
+}
+
 /// "Add an iPhone…" of a notifications-only team shows the link as a QR code. The
 /// iPhone that joins with it (`join_attach`) shows the safety words; "Confirm…" needs the
 /// owner check for exactly that iPhone, and a wrong passphrase adds nothing. After the
@@ -3447,7 +3561,6 @@ fn questions_through_a_notifications_only_team_need_the_owner_check() {
 fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerCheck};
     use crate::desktop::owner_check::OwnerRequest;
-    use crate::sync::PendingJoin;
     use crate::vault::TrustedDeviceKind;
     let folders = folders();
     let relay = fake_relay::FakeRelay::start();
@@ -3516,7 +3629,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     let link_name =
         crate::questions::device_link::link_device_name("Test iPhone", phone_key.public_key())
             .expect("name");
-    let pending = PendingJoin::request(&link, "", &link_name).expect("join");
+    let pending = approval_pair_request(&link, &link_name);
     assert_eq!(pending.safety.split_whitespace().count(), 6);
     a.relay_add_mac_poll_for_test();
     let links = a.relay_add_mac_links_for_test();
@@ -3559,6 +3672,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
             // The proof covers the answer key in the name.
             device_name: link_name.clone(),
             public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: links[0].enrollment_digest(),
         }
     );
     assert_eq!(
@@ -3669,7 +3783,7 @@ fn add_an_iphone_to_the_questions_shows_a_qr_code_and_needs_the_owner_check() {
     let ipad_name =
         crate::questions::device_link::link_device_name("Test iPad", ipad_key.public_key())
             .expect("name");
-    let ipad_pending = PendingJoin::request(&ipad_link, "", &ipad_name).expect("join");
+    let ipad_pending = approval_pair_request(&ipad_link, &ipad_name);
     a.relay_add_mac_poll_for_test();
     let ipad_links = a.relay_add_mac_links_for_test();
     assert_eq!(
@@ -3867,7 +3981,6 @@ fn connect_an_apple_watch_from_a_relay_synced_vault() {
 fn connect_watch_from_devices(relay_sync: bool) {
     use crate::broker::approvals::{OwnerAction, OwnerCheck};
     use crate::desktop::owner_check::OwnerRequest;
-    use crate::sync::PendingJoin;
     use crate::vault::TrustedDeviceKind;
     let folders = folders();
     let relay = fake_relay::FakeRelay::start();
@@ -3908,7 +4021,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
     let watch_name =
         crate::questions::device_link::watch_link_device_name("Test Watch", watch_key.public_key())
             .expect("name");
-    let pending = PendingJoin::request(&link, "", &watch_name).expect("join");
+    let pending = approval_pair_request(&link, &watch_name);
     a.relay_add_mac_poll_for_test();
     let links = a.relay_add_mac_links_for_test();
     assert_eq!(links.len(), 1);
@@ -3941,6 +4054,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
             link_id: links[0].id,
             device_name: watch_name.clone(),
             public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: links[0].enrollment_digest(),
         }
     );
     assert!(

@@ -48,6 +48,8 @@ pub mod device_policy;
 pub mod linux;
 /// Session lock, sleep and inactivity events and the lock rule, without a UI.
 pub mod session_lock;
+#[cfg(feature = "vault")]
+mod standalone;
 
 #[cfg(all(feature = "vault", feature = "host"))]
 pub(crate) mod owner_lifecycle;

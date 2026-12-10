@@ -2862,6 +2862,24 @@ pub(super) fn remote_choice(run: &PendingRun, answer: &Answer) -> Option<Choice>
     })
 }
 
+/// Check the independently enrolled remote-Mac role before opening an owner prompt.
+/// The sender and receiver enforce it again when the action is signed and applied.
+fn remote_grant_ready(
+    app: &DesktopApp,
+    opened: &crate::questions::OpenedQuestion,
+    choice: &Choice,
+) -> Result<(), AnswerError> {
+    let shared = app.host.session.shared_vault();
+    let guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vault = guard
+        .as_ref()
+        .filter(|vault| !vault.is_locked())
+        .ok_or(AnswerError::Gone)?;
+    crate::questions::mac_run_proof::can_approve(vault, opened, choice)
+}
+
 /// Do the answer of the owner to a question of another Mac. An answer that gives
 /// authority opens the owner check for `OwnerAction::AnswerRemoteQuestion`; a stricter
 /// one goes at once. "Disconnect" asks once, as on this Mac.
@@ -2890,6 +2908,10 @@ pub(super) fn apply_remote(
         return;
     }
     if choice.needs_owner_check() {
+        if let Err(error) = remote_grant_ready(app, &remote.question, &choice) {
+            app.set_err(error.message());
+            return;
+        }
         let Some(action) = remote_owner_action(&remote.question, &choice) else {
             app.set_err("This question does not offer this answer.");
             return;
@@ -4212,6 +4234,14 @@ fn start_window_check(app: &mut DesktopApp, ctx: &egui::Context, prompt: &Prompt
         app.ui.decisions.started.insert(attempt);
         return;
     };
+    if let Prompt::Remote(remote) = prompt
+        && let OwnerRequest::AnswerRemoteQuestion { choice, .. } = &request
+        && let Err(error) = remote_grant_ready(app, &remote.question.question, choice)
+    {
+        app.ui.decisions.started.insert(attempt);
+        app.set_err(error.message());
+        return;
+    }
     if app.owner_gate().window_covers(&request.action(), click) {
         return;
     }

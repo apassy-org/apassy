@@ -9,7 +9,9 @@ struct CredentialRequestBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s3) {
-            let use = question.project.map {
+            let use = question.remoteDevice.map {
+                "These credentials will be sent to \($0) for \(question.agent)."
+            } ?? question.project.map {
                 "\(question.agent) can use it in \($0.label) after you save."
             } ?? "\(question.agent) can use it after you save."
             Text(verbatim: [question.purpose, use].compactMap { $0 }.joined(separator: " "))

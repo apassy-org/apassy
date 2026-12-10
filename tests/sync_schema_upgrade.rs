@@ -41,6 +41,19 @@ const CURRENT: i64 = apassy::vault::SCHEMA_VERSION;
 const MID: i64 = 18;
 const OLD: i64 = 17;
 
+/// Fixture rollback of schema 38 refuses to erase owner authority or a restore barrier.
+const SCHEMA38_ONLY: &str = "
+CREATE TEMP TABLE no_active_approval (n INTEGER CHECK(n = 0));
+INSERT INTO no_active_approval SELECT
+    (SELECT count(*) FROM owner_approval_key) +
+    (SELECT count(*) FROM owner_approval_restore WHERE device_uuid = '*') +
+    (SELECT count(*) FROM standalone_sync_restore);
+DROP TABLE no_active_approval;
+DROP TABLE owner_approval_key;
+DROP TABLE owner_approval_restore;
+DROP TABLE standalone_sync_restore;
+";
+
 /// What a file of schema 35 has and a file of schema 34 has not (`src/vault/schema35.rs`):
 /// the public links, and several folders per credential with tombstones. The way back
 /// keeps the first live folder of each credential. The rebuilt `item_folder` has no triggers; the step to 35
@@ -211,6 +224,10 @@ fn set_schema(path: &Path, passphrase: &str, version: i64, digest: bool) {
         content_digest(&conn),
         "the test digest is the algorithm of the app"
     );
+    if version < 38 {
+        // Never synthesize an older copy by erasing an enrollment or restore barrier.
+        conn.execute_batch(SCHEMA38_ONLY).unwrap();
+    }
     if version < 37 {
         conn.execute_batch(
             "DROP TABLE answer_clock;

@@ -61,6 +61,7 @@ struct RemoteSection: View {
 
     @State private var removal: Removal?
     @State private var agentsHeight: CGFloat = 0
+    @State private var migrationPin: String?
 
     var body: some View {
         if let state = model.snapshot, state.available, state.unlocked {
@@ -112,6 +113,20 @@ struct RemoteSection: View {
                     ownerCheck(check)
                 }
 
+                if let pin = state.identityPin {
+                    VStack(alignment: .leading, spacing: DS.s1) {
+                        Text("Node identity").font(.callout.weight(.semibold))
+                        Text(pin).font(.caption.monospaced()).textSelection(.enabled)
+                        if state.identityMigrated == true {
+                            Text("Node identity upgraded. Every previously paired device must pair again. Open Devices and use Add a Device.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        } else {
+                            Button("Upgrade Node Identity…") { migrationPin = pin }
+                                .disabled(model.changing)
+                        }
+                    }
+                }
+
                 if !state.agents.isEmpty {
                     agentList(state.agents)
                 }
@@ -126,7 +141,21 @@ struct RemoteSection: View {
             .padding(DS.s3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
-            .onChange(of: model.sessionRevision) { removal = nil }
+            .onChange(of: model.sessionRevision) {
+                removal = nil
+                migrationPin = nil
+            }
+            .confirmationDialog("Upgrade node identity?", isPresented: Binding(
+                get: { migrationPin != nil },
+                set: { shown in if !shown { migrationPin = nil } }
+            ), titleVisibility: .visible, presenting: migrationPin) { pin in
+                Button("Upgrade Node Identity", role: .destructive) {
+                    Task { await model.migrateIdentity(pin: pin) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { pin in
+                Text("Replace the node identity with fingerprint \(pin)? Every paired device must pair again using Devices > Add a Device. Apassy will require a fresh owner check.")
+            }
             .confirmationDialog("Remove remote agent?", isPresented: Binding(
                 get: { removal != nil },
                 set: { shown in if !shown { removal = nil } }
@@ -178,7 +207,7 @@ struct RemoteSection: View {
 
     @ViewBuilder
     private func ownerCheck(_ check: OwnerCheck) -> some View {
-        let title = "Turn on remote access from the internet"
+        let title = check.title
         switch check.method {
         case .touchID:
             HStack(spacing: DS.s3) {
@@ -188,7 +217,7 @@ struct RemoteSection: View {
         case .passphrase:
             VStack(alignment: .leading, spacing: DS.s1) {
                 Text(title).font(.callout.weight(.semibold))
-                PassphraseRow(action: "Turn On", check: check, model: model).id(check.checkID)
+                PassphraseRow(action: "Confirm", check: check, model: model).id(check.checkID)
             }
         case .unknown:
             Button("Cancel", role: .cancel) {

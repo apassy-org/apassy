@@ -78,22 +78,23 @@ pub fn item_request(collection: u64, env_name: &str, sealed: &SealedItem, extra:
 }
 
 /// The release body that the host sends for `run_key`: the keys of `keys`, sealed to it.
-pub fn release_body(
-    run_key: &str,
-    run_id: u64,
-    keys: &[(String, &Key32)],
-    reason: Option<&str>,
-) -> Value {
+pub fn release_body(offer: &Value, keys: &[(String, &Key32)], reason: Option<&str>) -> Value {
+    let offer: apassy_relay::api::HostRequestView =
+        serde_json::from_value(offer.clone()).expect("v2 offer");
+    let run_id = offer.run_id.0;
+    let context = offer.release_context().expect("v2 context");
     let key_texts: Vec<_> = keys
         .iter()
         .map(|(uid, key)| json!({"uid": uid, "key": hostkeys::encode_key(key).as_str()}))
         .collect();
     let plain = json!({"run_id": run_id, "keys": key_texts}).to_string();
-    let run_key: [u8; 32] = hostkeys::decode_array(run_key).expect("run key");
-    let release = hostkeys::seal_release(&run_key, run_id, plain.as_bytes()).expect("seal");
+    let run_key = hostkeys::decode_b64(&offer.run_key, hostkeys::RUN_KEY_BYTES).expect("run key");
+    let release = hostkeys::seal_release(&run_key, &context, plain.as_bytes()).expect("seal");
     let mut body = json!({
-        "host_key": hostkeys::encode_b64(&release.host_key),
-        "nonce": hostkeys::encode_b64(&release.nonce),
+        "host_proof": "",
+        "version": hostkeys::RELEASE_VERSION,
+        "suite": hostkeys::RELEASE_SUITE,
+        "encapped_key": hostkeys::encode_b64(&release.encapped_key),
         "sealed_keys": hostkeys::encode_b64(&release.sealed_keys),
     });
     if let Some(reason) = reason {
@@ -637,12 +638,39 @@ impl TestRelay {
                 (uid, key)
             })
             .collect();
-        release_body(
-            request["run_key"].as_str().expect("run key"),
-            request["run_id"].as_u64().expect("run id"),
-            &keys,
-            reason,
+        let mut body = release_body(request, &keys, reason);
+        self.sign_host_release(request, &mut body);
+        body
+    }
+
+    pub fn enroll_host_at(&self, dir: &std::path::Path) -> apassy_relay::host_identity::SigningKey {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _lock = LOCK.lock().unwrap();
+        let enrollment =
+            apassy_relay::cli::host_identity::prepare(dir, &self.url, &self.team_id, 1).unwrap();
+        let public = hostkeys::decode_b64(
+            &enrollment.public_key,
+            apassy_relay::host_identity::PUBLIC_BYTES,
         )
+        .unwrap();
+        self.operator(apassy_relay::server::operator::Command::HostEnroll {
+            enrollment,
+            confirmed_fingerprint: apassy_relay::host_identity::fingerprint(&public),
+        })
+        .unwrap();
+        apassy_relay::cli::host_identity::load(dir, &self.url, &self.team_id)
+            .unwrap()
+            .0
+    }
+
+    pub fn sign_host_release(&self, offer: &Value, body: &mut Value) {
+        let signer = self.enroll_host_at(&self.dir.path().join("synthetic-host-identity"));
+        let offer: apassy_relay::api::HostRequestView =
+            serde_json::from_value(offer.clone()).unwrap();
+        let mut request: apassy_relay::api::ReleaseRequest =
+            serde_json::from_value(body.clone()).unwrap();
+        signer.sign_release(&offer, 1, &mut request).unwrap();
+        *body = serde_json::to_value(request).unwrap();
     }
 
     /// Plays the host: releases a pending run with the keys of its items. Returns the

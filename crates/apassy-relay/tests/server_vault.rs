@@ -257,11 +257,10 @@ fn a_vault_from_the_first_alpha_is_refused() {
 }
 
 #[test]
-fn a_new_vault_is_version_8_with_no_value_column() {
+fn a_new_vault_uses_the_current_schema_with_no_value_column() {
     let relay = start(UpstreamOptions::default());
     let version = relay.vault_rows("SELECT user_version, '' FROM pragma_user_version");
-    assert_eq!(version[0].0, b"8");
-    assert_eq!(store::SCHEMA_VERSION, 8);
+    assert_eq!(version[0].0, store::SCHEMA_VERSION.to_string().as_bytes());
 }
 
 #[test]

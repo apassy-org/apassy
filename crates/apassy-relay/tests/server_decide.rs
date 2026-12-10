@@ -72,7 +72,15 @@ fn a_known_safe_command_with_a_user_request_is_pending_with_an_allow_suggestion(
     assert_eq!(request["cwd"], "/work");
     assert_eq!(request["ttl_secs"], 60);
     assert_eq!(request["expires_at"], view["expires_at"]);
-    assert_eq!(request["run_key"].as_str().unwrap().len(), 43);
+    assert_eq!(
+        apassy_relay::hostkeys::decode_b64(
+            request["run_key"].as_str().unwrap(),
+            apassy_relay::hostkeys::RUN_KEY_BYTES
+        )
+        .unwrap()
+        .len(),
+        apassy_relay::hostkeys::RUN_KEY_BYTES
+    );
     let items = request["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], team.item);

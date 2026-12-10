@@ -312,13 +312,17 @@ impl Core {
                 // The key comes into memory under the vault mutex; the call runs
                 // without it.
                 Some(relay) => {
-                    match self.with_vault(|vault| Ok(relay.relay_transport(vault).map(|_| ())?)) {
-                        Ok(()) => match relay.remove_device(KeySource::Memory, device) {
-                            // Another device removed this one already.
-                            Ok(()) | Err(SyncError::RemovedFromRelay) => Leave::Left,
-                            Err(SyncError::Relay(RelayRefusal::Conflict)) => Leave::Last,
-                            Err(error) => Leave::Failed(error.into()),
-                        },
+                    match self.with_vault(|vault| Ok(relay.prepare_device_removal(vault)?)) {
+                        Ok(removal) => {
+                            let standalone = removal.is_standalone();
+                            match removal.execute(device) {
+                                // Another device removed this one already.
+                                Ok(()) => Leave::Left,
+                                Err(SyncError::RemovedFromRelay) if !standalone => Leave::Left,
+                                Err(SyncError::Relay(RelayRefusal::Conflict)) => Leave::Last,
+                                Err(error) => Leave::Failed(error.into()),
+                            }
+                        }
                         Err(error) => Leave::Failed(error),
                     }
                 }

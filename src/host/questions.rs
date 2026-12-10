@@ -1,6 +1,7 @@
 //! Local questions and their answer attempts.
 
 mod credential;
+mod remote;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
@@ -337,6 +338,10 @@ impl QuestionDesk {
                 );
             }
         }
+        if let Some(vault) = live {
+            entries.extend(remote::entries(host, vault));
+            entries.sort_by_key(|(order, _, _)| *order);
+        }
         let attempt = state
             .attempt
             .as_ref()
@@ -352,14 +357,18 @@ impl QuestionDesk {
                 entry["position"] = json!(index + 1);
                 entry["count"] = json!(count);
                 entry["seconds_left"] = json!(left.as_secs() + u64::from(left.subsec_nanos() != 0));
-                entry["fresh"] = json!(action.is_some_and(|action| {
-                    let source = if matches!(action, OwnerAction::LinkCredentialRequest { .. }) {
-                        LocalWindowSource::LocalOwner
-                    } else {
-                        LocalWindowSource::AllowOnceClick
-                    };
-                    !gate.window_covers(&action, source)
-                }));
+                entry["fresh"] = json!(
+                    entry["remote_device"].is_string()
+                        || action.is_some_and(|action| {
+                            let source =
+                                if matches!(action, OwnerAction::LinkCredentialRequest { .. }) {
+                                    LocalWindowSource::LocalOwner
+                                } else {
+                                    LocalWindowSource::AllowOnceClick
+                                };
+                            !gate.window_covers(&action, source)
+                        })
+                );
                 entry
             })
             .collect();
@@ -463,7 +472,9 @@ impl QuestionDesk {
     }
 
     pub fn answer(&self, host: &Host, request: AnswerRequest<'_>) -> Result<Value, QuestionError> {
-        if request.id >= credential::BASE {
+        if request.id >= remote::BASE {
+            remote::answer(self, host, request)
+        } else if request.id >= credential::BASE {
             self.answer_credential(host, request)
         } else {
             self.answer_run(host.owner_gate(), host.session().is_locked(), request)

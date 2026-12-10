@@ -18,8 +18,9 @@
 //!   `GET /v1/questions`), opens and checks each card ([`open_question`]), and keeps the
 //!   open ones in the view ([`QuestionsView::remote`]): Decisions lists them next to the
 //!   questions of this Mac. [`QuestionsWorker::answering`] gives what it takes to answer
-//!   one from this Mac ([`RemoteAnswering::send`], signed with the relay key of this Mac,
-//!   an approving answer only with a fresh owner check).
+//!   one from this Mac ([`RemoteAnswering::send`], signed with the relay key of this Mac;
+//!   an approving answer additionally requires an independently enrolled writer co-key
+//!   and a fresh local owner check).
 //!
 //! Three more threads carry the feeds of the agents (contract relay-feed-v1): the
 //! publisher (`super::feed`), which puts the sealed feed of this Mac on the relay after a
@@ -538,7 +539,7 @@ impl Remote {
         let mut invalid = false;
         let mut deferred: Option<u64> = None;
         for record in &list.questions {
-            if record.key_id == crate::relay::pairing::HANDOFF_KEY_ID
+            if crate::relay::pairing::is_pairing_control_key(&record.key_id)
                 || record.state != "open"
                 || record.expires_at <= now
             {
@@ -679,16 +680,49 @@ impl RemoteAnswering {
         choice: Choice,
         proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
-        let result = answer_from_mac(
-            &self.client,
-            &self.question,
-            &self.by,
-            choice,
-            unix_now(),
-            &self.keys,
-            proof,
-            &self.epoch,
-        );
+        let result = if choice.needs_owner_check() {
+            let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+            if proof.is_none() {
+                return Err(AnswerError::NeedsOwnerCheck);
+            }
+            let (prepared, signature) = super::mac_run_proof::with_fresh_authority(
+                &shared.vault,
+                &self.epoch,
+                &self.by,
+                &self.question.team_id,
+                |vault, _, _, _| {
+                    Ok(super::mac_run_proof::prepare_mac_run(
+                        vault,
+                        &self.client,
+                        &self.question,
+                        &self.by,
+                        choice,
+                        unix_now(),
+                        proof,
+                        &self.epoch,
+                    ))
+                },
+            )
+            .map_err(|_| AnswerError::PostQuantumEnrollmentRequired)??;
+            super::answer::send_answer(
+                &self.client,
+                &self.question,
+                &prepared,
+                &signature,
+                &self.keys,
+            )
+        } else {
+            answer_from_mac(
+                &self.client,
+                &self.question,
+                &self.by,
+                choice,
+                unix_now(),
+                &self.keys,
+                proof,
+                &self.epoch,
+            )
+        };
         if let Some(shared) = self.shared.upgrade() {
             match &result {
                 // No receipt yet: the asking Mac checks the answer, and only the run going
@@ -732,15 +766,24 @@ impl CredentialAnswering {
         &self.remote
     }
 
-    /// The owner check that a save needs on this Mac: the card exactly as shown.
-    pub fn owner_action(&self) -> OwnerAction {
-        let card = &self.remote.card;
-        OwnerAction::SaveRemoteCredential {
-            qid: card.card.qid.clone(),
-            digest: card.digest.clone(),
-            asker: card.card.asker.name.clone(),
-            name: card.card.name.clone(),
-        }
+    /// Consent binds the exact credential values, destination and current vault session.
+    pub fn owner_action(
+        &self,
+        values: &[super::credential_request::AnswerValue],
+    ) -> Result<OwnerAction, AnswerError> {
+        let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+        let guard = lock(&shared.vault);
+        let vault = guard
+            .as_ref()
+            .filter(|vault| !vault.is_locked() && vault.epoch() == self.epoch)
+            .ok_or(AnswerError::Gone)?;
+        super::mac_credential_proof::can_save(
+            vault,
+            &self.remote.card,
+            &self.by,
+            values.to_vec(),
+            unix_now(),
+        )
     }
 
     /// Sign, seal, and post the answer. A save carries `values` (one for each field of the
@@ -754,23 +797,31 @@ impl CredentialAnswering {
         proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
         use super::credential_request::{Answer, Choice, Error};
-        if choice == Choice::Save {
-            proof
-                .ok_or(AnswerError::NeedsOwnerCheck)?
-                .check(&self.owner_action(), &self.epoch)
-                .map_err(|_| AnswerError::NeedsOwnerCheck)?;
-        }
         let card = &self.remote.card;
-        let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
-            |error| match error {
-                Error::Expired => AnswerError::Expired,
-                Error::Bounds | Error::Short => AnswerError::Unbuildable,
-                _ => AnswerError::NotOffered,
-            },
-        )?;
-        let message = answer.message(card).map_err(|_| AnswerError::Unbuildable)?;
-        let signature = self.client.sign(&message).map_err(|_| AnswerError::Sign)?;
-        answer.signature = crate::sync::encode_b64u(&signature);
+        let answer =
+            if choice == Choice::Save {
+                let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+                super::mac_credential_proof::prepare_live(
+                    &shared.vault,
+                    &self.epoch,
+                    &self.client,
+                    card,
+                    &self.by,
+                    values,
+                    proof,
+                )?
+            } else {
+                let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now())
+                    .map_err(|error| match error {
+                        Error::Expired => AnswerError::Expired,
+                        Error::Bounds | Error::Short => AnswerError::Unbuildable,
+                        _ => AnswerError::NotOffered,
+                    })?;
+                let message = answer.message(card).map_err(|_| AnswerError::Unbuildable)?;
+                let signature = self.client.sign(&message).map_err(|_| AnswerError::Sign)?;
+                answer.signature = crate::sync::encode_b64u(&signature);
+                answer
+            };
         let key = super::answer::key_named(&self.keys, &card.card.key_id)
             .ok_or(AnswerError::Unbuildable)?;
         let device_id = self.client.device_id().ok_or(AnswerError::Unbuildable)?;
@@ -2562,11 +2613,11 @@ impl Shared {
             vault.question_key().ok().flatten()
         };
         Ok(CredentialAnswering {
+            epoch: active.epoch,
             client: active.client.clone(),
             remote,
             by: active.me.uuid.clone(),
             keys: key.into_iter().collect(),
-            epoch: active.epoch,
             shared: Arc::downgrade(me),
         })
     }
@@ -2815,6 +2866,28 @@ mod receive_tests {
             settled_at: None,
             settle: None,
         }
+    }
+
+    #[test]
+    fn exact_pairing_control_markers_never_become_unreadable_user_questions() {
+        let now = 1_790_000_000;
+        let mut remote = Remote::default();
+        let mut old = sealed_record(1, now);
+        old.key_id = crate::relay::pairing::HANDOFF_KEY_ID.into();
+        let mut standalone = sealed_record(2, now);
+        standalone.key_id = crate::relay::pairing::STANDALONE_HANDOFF_KEY_ID.into();
+        let genuine = sealed_record(3, now);
+        let list = QuestionList {
+            seq: 3,
+            questions: vec![old, standalone, genuine.clone()],
+        };
+        assert!(!remote.receive_list(&list, 0, "t_synthetic1", &[], &[], now));
+        assert_eq!(remote.since, 3);
+        assert_eq!(remote.pending.len(), 1);
+        assert_eq!(
+            remote.pending.get(&genuine.qid).unwrap().reason,
+            Unreadable::NoKey
+        );
     }
 
     #[test]

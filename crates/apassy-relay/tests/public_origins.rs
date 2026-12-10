@@ -974,7 +974,7 @@ fn front_get(public: SocketAddr, sni: &str, path: &str, headers: &[(&str, &str)]
         let stop = Arc::new(AtomicBool::new(false));
         tls_front::serve_connection(stream, config, public, FrontLimits::default(), &stop);
     });
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = apassy::net::tls_crypto::external_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("versions")

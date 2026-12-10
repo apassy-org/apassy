@@ -1,6 +1,6 @@
 //! The node certificate of the TLS front (plan D2).
 //!
-//! rcgen, ECDSA P-256, self-signed, 10 years, subject `Apassy node <machine name>`. It is
+//! rcgen, ML-DSA-65, self-signed, 10 years, subject `Apassy node <machine name>`. It is
 //! made at the first start. The DER is in `<dir>/cert.der`; the PKCS#8 key is sealed
 //! (`super::sealed_key`, info `apassy-node-front-v1`, the SHA-256 of the DER as the
 //! associated data) in `<dir>/key.sealed`, mode 0600. `<dir>` is `node/front` and has
@@ -10,8 +10,15 @@
 //! pin counts. A pin that pairings know must not change silently: when both files are
 //! there and the key does not open (another master key), loading fails and the caller
 //! decides ([`NodeCertificate::replace`] makes a new pin, so every device pairs again).
+//! Existing P-256 certificates remain readable and keep their pin. They require
+//! explicit replacement and owner-verified pairing before the strict TLS front
+//! can serve them; loading a certificate never upgrades its identity implicitly.
+//! An explicit headless migration atomically writes `identity-v2.json` (0600),
+//! containing the certificate and sealed key. Its authenticated predecessor pin
+//! identifies retries after a lost response. Every loader prefers this record;
+//! malformed or unreadable records never fall back to the retained legacy files.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -19,6 +26,8 @@ use std::path::{Path, PathBuf};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose,
 };
+use rustix::fs::{FlockOperation, OFlags, flock};
+use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
@@ -29,11 +38,145 @@ use super::sealed_key::{self, FRONT_INFO, SealError};
 pub const CERT_FILE: &str = "cert.der";
 /// The file of the sealed private key.
 pub const KEY_FILE: &str = "key.sealed";
+/// A committed migration: certificate, sealed key and authenticated predecessor pin.
+/// Legacy files stay intact; every loader gives this atomic record precedence.
+pub const MIGRATED_FILE: &str = "identity-v2.json";
 /// A file of the front is at most this long.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// The machine name in the subject has at most this many characters.
 const MAX_NAME_CHARS: usize = 40;
 const VALID_DAYS: i64 = 3650;
+
+/// Excludes a headless server and local identity migration for the entire operation.
+/// The persistent lock file must never be unlinked; the kernel releases the lock.
+#[derive(Debug)]
+pub struct NodeIdentityLease {
+    _file: File,
+    node_dir: PathBuf,
+}
+
+impl NodeIdentityLease {
+    pub fn acquire(node_dir: &Path) -> Result<Self, CertificateError> {
+        ensure_private_dir(node_dir)?;
+        Ok(Self {
+            _file: lock_file(node_dir, "identity-operation.lock")?,
+            node_dir: node_dir.to_owned(),
+        })
+    }
+}
+
+fn lock_file(dir: &Path, name: &str) -> Result<File, CertificateError> {
+    let path = dir.join(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(&path)
+        .map_err(|_| files_error("cannot open the identity lock", &path))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| files_error("cannot inspect the identity lock", &path))?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return Err(files_error(
+            "the identity lock is not private and owned by this user",
+            &path,
+        ));
+    }
+    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        files_error(
+            "the node or an identity operation is running; stop it and retry",
+            &path,
+        )
+    })?;
+    Ok(file)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigratedIdentity {
+    version: u8,
+    predecessor_pin: String,
+    der: Vec<u8>,
+    sealed: Vec<u8>,
+}
+
+impl MigratedIdentity {
+    fn read(dir: &Path) -> Result<Option<Self>, CertificateError> {
+        let Some(bytes) = read_file(&dir.join(MIGRATED_FILE), true)? else {
+            return Ok(None);
+        };
+        let stored: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            files_error(
+                "invalid migrated identity; no legacy fallback is allowed",
+                dir,
+            )
+        })?;
+        if stored.version != 2
+            || super::pin::parse(&stored.predecessor_pin).is_none()
+            || stored.der.is_empty()
+        {
+            return Err(files_error("unsupported migrated identity", dir));
+        }
+        Ok(Some(stored))
+    }
+
+    fn context(&self) -> Vec<u8> {
+        let mut context = b"apassy-node-identity-v2\0".to_vec();
+        context.extend_from_slice(Pin::of_certificate(&self.der).as_bytes());
+        context.extend_from_slice(self.predecessor_pin.as_bytes());
+        context
+    }
+
+    fn open(self, master_key: &[u8]) -> Result<NodeCertificate, CertificateError> {
+        let key = sealed_key::open(master_key, FRONT_INFO, &self.context(), &self.sealed)?;
+        super::tls_front::server_config(&self.der, &key)
+            .map_err(|_| CertificateError::Unreadable)?;
+        Ok(NodeCertificate {
+            pin: Pin::of_certificate(&self.der),
+            der: self.der,
+            key,
+        })
+    }
+
+    fn save(
+        certificate: &NodeCertificate,
+        dir: &Path,
+        master_key: &[u8],
+        predecessor: Pin,
+    ) -> Result<(), CertificateError> {
+        let mut stored = Self {
+            version: 2,
+            predecessor_pin: predecessor.text(),
+            der: certificate.der.clone(),
+            sealed: Vec::new(),
+        };
+        stored.sealed =
+            sealed_key::seal(master_key, FRONT_INFO, &stored.context(), &certificate.key)?;
+        let bytes = serde_json::to_vec(&stored)
+            .map_err(|_| CertificateError::Make("cannot encode the identity".into()))?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(CertificateError::Make(
+                "identity exceeds the storage limit".into(),
+            ));
+        }
+        write_replacing(&dir.join(MIGRATED_FILE), &bytes)?;
+        File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| {
+                files_error(
+                    "identity committed but directory sync failed; retry with the same old pin",
+                    dir,
+                )
+            })
+    }
+}
 
 /// Why the certificate is not there.
 #[derive(Debug)]
@@ -54,7 +197,7 @@ impl std::fmt::Display for CertificateError {
         match self {
             Self::Files(why) => write!(f, "the node certificate files: {why}"),
             Self::Unreadable => f.write_str(
-                "the node certificate key does not open with this node key; pairing again makes a new certificate",
+                "the node certificate is incomplete, does not match, or cannot open with this node key; restore the matching identity/key or explicitly replace it before pairing again",
             ),
             Self::WeakKey => f.write_str("the node master key is too short"),
             Self::Make(why) => write!(f, "the node certificate cannot be made: {why}"),
@@ -131,7 +274,7 @@ impl NodeCertificate {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.not_before = now - Duration::days(1);
         params.not_after = now + Duration::days(VALID_DAYS);
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
+        let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).map_err(fail)?;
         let cert = params.self_signed(&key).map_err(fail)?;
         let der = cert.der().to_vec();
         Ok(Self {
@@ -141,7 +284,7 @@ impl NodeCertificate {
         })
     }
 
-    /// Load the certificate of `dir`, or make and write one when either file is
+    /// Load the certificate of `dir`, or make and write one when both legacy files are
     /// missing. Both files there and a key that does not open: [`CertificateError::Unreadable`].
     pub fn load_or_make(
         dir: &Path,
@@ -149,6 +292,18 @@ impl NodeCertificate {
         machine_name: &str,
     ) -> Result<Self, CertificateError> {
         ensure_private_dir(dir)?;
+        let _lock = lock_file(dir, "identity-storage.lock")?;
+        Self::load_or_make_locked(dir, master_key, machine_name)
+    }
+
+    fn load_or_make_locked(
+        dir: &Path,
+        master_key: &[u8],
+        machine_name: &str,
+    ) -> Result<Self, CertificateError> {
+        if let Some(stored) = MigratedIdentity::read(dir)? {
+            return stored.open(master_key);
+        }
         let der = read_file(&dir.join(CERT_FILE), false)?;
         let sealed = read_file(&dir.join(KEY_FILE), true)?;
         match (der, sealed) {
@@ -159,15 +314,98 @@ impl NodeCertificate {
                     der,
                     key,
                 };
-                // The key must belong to the certificate.
-                super::tls_front::server_config(&certificate.der, &certificate.key)
+                // Validate storage independently of the current transport minimum:
+                // a legacy identity must stay readable, never silently replaced.
+                super::tls_front::validate_identity(&certificate.der, &certificate.key)
                     .map_err(|_| CertificateError::Unreadable)?;
                 Ok(certificate)
             }
-            // A start that stopped between the two writes, or a first start. No device
-            // can know a pin of a front that never had both files.
-            _ => Self::replace(dir, master_key, machine_name),
+            (None, None) => Self::replace_locked(dir, master_key, machine_name),
+            // A missing file might belong to a previously paired identity. Never
+            // turn loss or an interrupted write into an implicit pin rotation.
+            _ => Err(CertificateError::Unreadable),
         }
+    }
+
+    /// Read the active public fingerprint without opening its key. A malformed
+    /// committed migration is an error, never a reason to return the legacy pin.
+    pub fn stored_pin(dir: &Path) -> Result<Option<Pin>, CertificateError> {
+        Ok(Self::stored_identity(dir)?.map(|(pin, _)| pin))
+    }
+
+    /// One public status snapshot: never combine a legacy pin read before commit
+    /// with a migration flag read after it.
+    pub fn stored_identity(dir: &Path) -> Result<Option<(Pin, Option<Pin>)>, CertificateError> {
+        if let Some(stored) = MigratedIdentity::read(dir)? {
+            return Ok(Some((
+                Pin::of_certificate(&stored.der),
+                super::pin::parse(&stored.predecessor_pin),
+            )));
+        }
+        Ok(read_file(&dir.join(CERT_FILE), false)?.map(|der| (Pin::of_certificate(&der), None)))
+    }
+
+    /// Public migration receipt hint for settings/retry selection. The migration
+    /// operation still authenticates this value before accepting a completed retry.
+    pub fn migration_predecessor(dir: &Path) -> Result<Option<Pin>, CertificateError> {
+        Ok(Self::stored_identity(dir)?.and_then(|(_, predecessor)| predecessor))
+    }
+
+    /// Explicit local-owner migration, after stopping all users of this identity.
+    /// `expected` must be the full old fingerprint the owner confirmed. A retry of
+    /// that same committed migration returns its existing identity. Other pins fail.
+    /// The caller holds [`NodeIdentityLease`] across the operation and key loading.
+    pub fn migrate_legacy(
+        lease: &NodeIdentityLease,
+        master_key: &[u8],
+        machine_name: &str,
+        expected: Pin,
+    ) -> Result<(Self, bool), CertificateError> {
+        let front = lease.node_dir.join("front");
+        let dir = front.as_path();
+        ensure_private_dir(dir)?;
+        let _lock = lock_file(dir, "identity-storage.lock")?;
+        if let Some(stored) = MigratedIdentity::read(dir)? {
+            if stored.predecessor_pin != expected.text() {
+                return Err(files_error(
+                    "the confirmed pin does not identify this migration",
+                    dir,
+                ));
+            }
+            let certificate = stored.open(master_key)?;
+            // A previous attempt may have committed the rename but reported a
+            // directory-sync failure. A successful retry must make it durable.
+            File::open(dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| {
+                    files_error(
+                        "cannot make the committed identity durable; retry with the same old pin",
+                        dir,
+                    )
+                })?;
+            return Ok((certificate, false));
+        }
+        let Some(pin) = Self::stored_pin(dir)? else {
+            return Err(files_error("there is no existing identity to migrate", dir));
+        };
+        if pin != expected {
+            return Err(files_error(
+                "the confirmed pin does not match the stored identity",
+                dir,
+            ));
+        }
+        let current = Self::load_or_make_locked(dir, master_key, machine_name)?;
+        if super::tls_front::server_config(&current.der, &current.key).is_ok() {
+            return Err(files_error(
+                "the identity already meets the post-quantum policy; no migration was committed",
+                dir,
+            ));
+        }
+        let replacement = Self::generate(machine_name)?;
+        super::tls_front::server_config(&replacement.der, &replacement.key)
+            .map_err(|error| CertificateError::Make(error.to_string()))?;
+        MigratedIdentity::save(&replacement, dir, master_key, expected)?;
+        Ok((replacement, true))
     }
 
     /// Make a new certificate and write it over the files of `dir`. The pin changes:
@@ -178,16 +416,33 @@ impl NodeCertificate {
         machine_name: &str,
     ) -> Result<Self, CertificateError> {
         ensure_private_dir(dir)?;
+        let _lock = lock_file(dir, "identity-storage.lock")?;
+        Self::replace_locked(dir, master_key, machine_name)
+    }
+
+    fn replace_locked(
+        dir: &Path,
+        master_key: &[u8],
+        machine_name: &str,
+    ) -> Result<Self, CertificateError> {
         let certificate = Self::generate(machine_name)?;
+        if let Some(stored) = MigratedIdentity::read(dir)? {
+            MigratedIdentity::save(
+                &certificate,
+                dir,
+                master_key,
+                Pin::of_certificate(&stored.der),
+            )?;
+            return Ok(certificate);
+        }
         let sealed = sealed_key::seal(
             master_key,
             FRONT_INFO,
             &seal_context(&certificate.der),
             &certificate.key,
         )?;
-        // The key first: a key without its certificate never opens (the context is the
-        // hash of the certificate), so a stop between the two renames makes a new pair
-        // at the next start.
+        // The key first: a stop between the two renames leaves an identity that
+        // refuses to load. Startup never guesses whether the old pin was paired.
         write_replacing(&dir.join(KEY_FILE), &sealed)?;
         write_replacing(&dir.join(CERT_FILE), &certificate.der)?;
         Ok(certificate)
@@ -201,7 +456,11 @@ fn files_error(why: &str, path: &Path) -> CertificateError {
 /// Make `dir` a real directory of this user with mode 0700.
 fn ensure_private_dir(dir: &Path) -> Result<(), CertificateError> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == rustix::process::geteuid().as_raw() =>
+        {
             if meta.permissions().mode() & 0o077 != 0 {
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
                     .map_err(|_| files_error("the directory cannot be made private", dir))?;
@@ -227,7 +486,11 @@ fn read_file(path: &Path, private: bool) -> Result<Option<Vec<u8>>, CertificateE
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(files_error("cannot be read", path)),
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+    {
         return Err(files_error("not a plain file", path));
     }
     if private && meta.mode() & 0o077 != 0 {
@@ -236,6 +499,7 @@ fn read_file(path: &Path, private: bool) -> Result<Option<Vec<u8>>, CertificateE
     let mut bytes = Vec::new();
     OpenOptions::new()
         .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
         .open(path)
         .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
         .map_err(|_| files_error("cannot be read", path))?;
@@ -267,8 +531,242 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), CertificateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::SignatureScheme;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     const MASTER: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn legacy_identity(dir: &Path) -> NodeCertificate {
+        ensure_private_dir(dir).expect("private front");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("legacy key");
+        let cert = CertificateParams::new(Vec::<String>::new())
+            .expect("params")
+            .self_signed(&key)
+            .expect("legacy certificate");
+        let der = cert.der().to_vec();
+        let key = Zeroizing::new(key.serialize_der());
+        let sealed =
+            sealed_key::seal(MASTER, FRONT_INFO, &seal_context(&der), &key).expect("sealed key");
+        write_replacing(&dir.join(KEY_FILE), &sealed).expect("key file");
+        write_replacing(&dir.join(CERT_FILE), &der).expect("certificate file");
+        NodeCertificate {
+            pin: Pin::of_certificate(&der),
+            der,
+            key,
+        }
+    }
+
+    #[test]
+    fn migration_requires_the_old_pin_and_retries_the_same_atomic_commit() {
+        let node = tempfile::tempdir().expect("node");
+        let front = node.path().join("front");
+        let old = legacy_identity(&front);
+        let old_sealed = fs::read(front.join(KEY_FILE)).expect("legacy sealed key");
+        let lease = NodeIdentityLease::acquire(node.path()).expect("stopped node lease");
+        let unknown = Pin::of_certificate(b"unknown identity");
+        assert!(NodeCertificate::migrate_legacy(&lease, MASTER, "node", unknown).is_err());
+        assert!(!front.join(MIGRATED_FILE).exists());
+        assert!(NodeCertificate::migrate_legacy(&lease, &[9; 32], "node", old.pin).is_err());
+        assert!(!front.join(MIGRATED_FILE).exists());
+
+        // A crash before rename leaves an uncommitted temporary record. Loading
+        // still yields the original complete identity; retry can safely replace it.
+        fs::write(front.join("identity-v2.tmp"), b"incomplete pending write").expect("stage");
+        let untouched =
+            NodeCertificate::load_or_make(&front, MASTER, "node").expect("old identity");
+        assert_eq!(untouched.pin, old.pin);
+        let (first, changed) =
+            NodeCertificate::migrate_legacy(&lease, MASTER, "node", old.pin).expect("migration");
+        assert!(changed);
+        assert_ne!(first.pin, old.pin);
+        assert_eq!(
+            fs::read(front.join(CERT_FILE)).expect("old cert retained"),
+            old.der
+        );
+        assert_eq!(
+            fs::read(front.join(KEY_FILE)).expect("old key retained"),
+            old_sealed
+        );
+        assert_eq!(
+            fs::metadata(front.join(MIGRATED_FILE))
+                .expect("record")
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            NodeCertificate::stored_pin(&front).expect("active pin"),
+            Some(first.pin)
+        );
+
+        // A lost response after commit must not create another key/pin. The receipt
+        // authenticates the exact old pin under the existing node master key.
+        let committed = fs::read(front.join(MIGRATED_FILE)).expect("committed record");
+        let (retry, changed) =
+            NodeCertificate::migrate_legacy(&lease, MASTER, "node", old.pin).expect("retry");
+        assert!(!changed);
+        assert_eq!(retry.pin, first.pin);
+        assert_eq!(
+            fs::read(front.join(MIGRATED_FILE)).expect("unchanged record"),
+            committed
+        );
+        assert!(NodeCertificate::migrate_legacy(&lease, MASTER, "node", first.pin).is_err());
+        let reopened = NodeCertificate::load_or_make(&front, MASTER, "node").expect("reopen");
+        assert_eq!(reopened.pin, first.pin);
+
+        let mut tampered: MigratedIdentity = serde_json::from_slice(&committed).expect("record");
+        tampered.predecessor_pin = unknown.text();
+        write_replacing(
+            &front.join(MIGRATED_FILE),
+            &serde_json::to_vec(&tampered).expect("json"),
+        )
+        .expect("tamper receipt");
+        assert!(NodeCertificate::migrate_legacy(&lease, MASTER, "node", unknown).is_err());
+        assert!(
+            NodeCertificate::load_or_make(&front, MASTER, "node").is_err(),
+            "never fall back to the old cert"
+        );
+    }
+
+    #[test]
+    fn identity_leases_and_storage_locks_refuse_concurrent_writers() {
+        let node = tempfile::tempdir().expect("node");
+        let front = node.path().join("front");
+        let old = legacy_identity(&front);
+        let lease = NodeIdentityLease::acquire(node.path()).expect("first lease");
+        assert!(NodeIdentityLease::acquire(node.path()).is_err());
+        let storage = lock_file(&front, "identity-storage.lock").expect("storage writer");
+        assert!(NodeCertificate::migrate_legacy(&lease, MASTER, "node", old.pin).is_err());
+        assert!(NodeCertificate::load_or_make(&front, MASTER, "node").is_err());
+        drop(storage);
+        drop(lease);
+        assert!(NodeIdentityLease::acquire(node.path()).is_ok());
+        assert_eq!(
+            NodeCertificate::load_or_make(&front, MASTER, "node")
+                .expect("unchanged")
+                .pin,
+            old.pin
+        );
+    }
+
+    #[test]
+    fn malformed_or_public_migration_records_never_fall_back_to_legacy_identity() {
+        let node = tempfile::tempdir().expect("node");
+        let front = node.path().join("front");
+        let old = legacy_identity(&front);
+        let lease = NodeIdentityLease::acquire(node.path()).expect("lease");
+        let (new, _) =
+            NodeCertificate::migrate_legacy(&lease, MASTER, "node", old.pin).expect("migration");
+        fs::set_permissions(front.join(MIGRATED_FILE), fs::Permissions::from_mode(0o644))
+            .expect("public");
+        assert!(NodeCertificate::load_or_make(&front, MASTER, "node").is_err());
+        assert!(NodeCertificate::stored_pin(&front).is_err());
+        fs::set_permissions(front.join(MIGRATED_FILE), fs::Permissions::from_mode(0o600))
+            .expect("private");
+        assert_eq!(
+            NodeCertificate::load_or_make(&front, MASTER, "node")
+                .expect("reopen")
+                .pin,
+            new.pin
+        );
+        write_replacing(&front.join(MIGRATED_FILE), b"{}").expect("incomplete committed record");
+        assert!(NodeCertificate::load_or_make(&front, MASTER, "node").is_err());
+    }
+
+    #[test]
+    fn new_certificates_use_the_maintained_ml_dsa_65_tls_signer() {
+        let certificate = NodeCertificate::generate("PQ node").expect("generate");
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(&certificate.key[..]));
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
+            .expect("AWS-LC parses the rcgen ML-DSA PKCS#8 key");
+        let signer = signing_key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .expect("ML-DSA-65 signer");
+        assert_eq!(signer.scheme(), SignatureScheme::ML_DSA_65);
+        assert!(
+            signing_key
+                .choose_scheme(&[
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ED25519,
+                    SignatureScheme::RSA_PSS_SHA256,
+                    SignatureScheme::ML_DSA_44,
+                    SignatureScheme::ML_DSA_87,
+                ])
+                .is_none()
+        );
+        super::super::tls_front::server_config(&certificate.der, &certificate.key)
+            .expect("the certificate and key match and meet the strict server policy");
+    }
+
+    #[test]
+    fn legacy_identity_keeps_its_pin_until_explicit_replacement_and_pairing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("legacy key");
+        let cert = CertificateParams::new(Vec::<String>::new())
+            .expect("params")
+            .self_signed(&key)
+            .expect("legacy certificate");
+        let der = cert.der().to_vec();
+        let old_pin = Pin::of_certificate(&der);
+        let sealed = sealed_key::seal(
+            MASTER,
+            FRONT_INFO,
+            &seal_context(&der),
+            &key.serialize_der(),
+        )
+        .expect("seal legacy key");
+        write_replacing(&dir.path().join(KEY_FILE), &sealed).expect("write key");
+        write_replacing(&dir.path().join(CERT_FILE), &der).expect("write certificate");
+
+        let loaded = NodeCertificate::load_or_make(dir.path(), MASTER, "PQ node")
+            .expect("loading must not rotate a legacy identity");
+        assert_eq!(loaded.pin, old_pin);
+        assert_eq!(loaded.der, der);
+        assert_eq!(
+            fs::read(dir.path().join(KEY_FILE)).expect("key file"),
+            sealed
+        );
+        assert!(super::super::tls_front::server_config(&loaded.der, &loaded.key).is_err());
+
+        // This is the explicit re-pair primitive. It is never called just because
+        // the existing identity uses an older signature algorithm.
+        let replaced = NodeCertificate::replace(dir.path(), MASTER, "PQ node").expect("replace");
+        assert_ne!(replaced.pin, old_pin);
+        super::super::tls_front::server_config(&replaced.der, &replaced.key)
+            .expect("new identity meets the server policy");
+        let reloaded = NodeCertificate::load_or_make(dir.path(), MASTER, "PQ node")
+            .expect("reopen the new identity");
+        assert_eq!(reloaded.pin, replaced.pin);
+    }
+
+    #[test]
+    fn an_openable_key_must_still_match_its_certificate() {
+        let dir = tempfile::tempdir().expect("dir");
+        let certificate =
+            NodeCertificate::load_or_make(dir.path(), MASTER, "PQ node").expect("make certificate");
+        let other = NodeCertificate::generate("other node").expect("other key");
+        let sealed = sealed_key::seal(
+            MASTER,
+            FRONT_INFO,
+            &seal_context(&certificate.der),
+            &other.key,
+        )
+        .expect("seal mismatched key with the correct certificate context");
+        write_replacing(&dir.path().join(KEY_FILE), &sealed).expect("write key");
+
+        assert!(matches!(
+            NodeCertificate::load_or_make(dir.path(), MASTER, "PQ node"),
+            Err(CertificateError::Unreadable)
+        ));
+        assert_eq!(
+            fs::read(dir.path().join(CERT_FILE)).expect("certificate file"),
+            certificate.der
+        );
+        assert_eq!(
+            fs::read(dir.path().join(KEY_FILE)).expect("key file"),
+            sealed
+        );
+    }
 
     #[test]
     fn the_subject_names_the_machine_cleanly() {
@@ -335,12 +833,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_half_makes_a_new_pair_and_a_readable_key_file_is_refused() {
+    fn a_missing_half_preserves_the_identity_and_a_readable_key_file_is_refused() {
         let dir = tempfile::tempdir().expect("dir");
         let first = NodeCertificate::load_or_make(dir.path(), MASTER, "Mac").expect("make");
         fs::remove_file(dir.path().join(CERT_FILE)).expect("remove");
-        let second = NodeCertificate::load_or_make(dir.path(), MASTER, "Mac").expect("remake");
-        assert_ne!(second.pin, first.pin);
+        assert!(matches!(
+            NodeCertificate::load_or_make(dir.path(), MASTER, "Mac"),
+            Err(CertificateError::Unreadable)
+        ));
+        fs::write(dir.path().join(CERT_FILE), &first.der).expect("restore certificate");
         fs::set_permissions(dir.path().join(KEY_FILE), fs::Permissions::from_mode(0o644))
             .expect("chmod");
         assert!(matches!(

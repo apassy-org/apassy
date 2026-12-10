@@ -313,11 +313,9 @@ impl DesktopApp {
         self.stop_companion();
         match self.host.session.reset_companion_pairing() {
             Ok(()) => {
-                self.set_ok(concat!(
-                    "Pairing is reset. Every iPhone is removed, and this ",
-                    crate::computer!(),
-                    " has a new certificate. Pair each iPhone again."
-                ));
+                self.set_ok(
+                    "Wi-Fi pairing is reset. Every Wi-Fi iPhone is removed. Use Settings > Devices > Add a Device… > iPhone to link through Questions.",
+                );
                 self.sync_companion();
             }
             Err(error) => self.set_err(error.message),

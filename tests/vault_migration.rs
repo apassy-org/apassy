@@ -2398,8 +2398,7 @@ fn version_19_migration_moves_relay_device_and_is_atomic() {
     // Schema 36 (allowed programs), 35 (folders and links), 34 (the account key source),
     // 32 (short-lived credentials), 29 (the host of the bouncer brain), and 28 (the pinned
     // trust of a membership) first.
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    downgrade_after_schema35(&conn).expect("drop changes after schema 35");
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2578,8 +2577,7 @@ fn build_schema27(path: &Path) {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    downgrade_after_schema35(&conn).expect("drop changes after schema 35");
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2765,8 +2763,7 @@ fn build_previous(path: &Path) -> u64 {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    downgrade_after_schema35(&conn).expect("drop changes after schema 35");
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2906,8 +2903,7 @@ fn build_before_32(path: &Path) -> u64 {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    downgrade_after_schema35(&conn).expect("drop changes after schema 35");
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2983,17 +2979,32 @@ fn schema_32_adds_short_lived_and_member_key() {
     assert_eq!(raw_versions(&blocked), (CURRENT_VERSION, CURRENT_VERSION));
 }
 
-/// The changes after schema 35 (`src/vault/schema36.rs` and `src/vault/schema37.rs`):
-/// allowed programs, answer durations, and the local answer clock.
-const AFTER_SCHEMA35: &str = "
-DROP TABLE answer_clock;
+/// Fixture rollback of schema 38 refuses to erase owner authority or a restore barrier.
+const SCHEMA38_ONLY: &str = "
+CREATE TEMP TABLE no_active_approval (n INTEGER CHECK(n = 0));
+INSERT INTO no_active_approval SELECT
+    (SELECT count(*) FROM owner_approval_key) +
+    (SELECT count(*) FROM owner_approval_restore WHERE device_uuid = '*') +
+    (SELECT count(*) FROM standalone_sync_restore);
+DROP TABLE no_active_approval;
+DROP TABLE owner_approval_key;
+DROP TABLE owner_approval_restore;
+DROP TABLE standalone_sync_restore;
+";
+
+/// The changes after schema 35: owner enrollment, answer durations and allowed programs.
+fn downgrade_after_schema35(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA38_ONLY)?;
+    conn.execute_batch(
+        "DROP TABLE answer_clock;
 DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
 ALTER TABLE owner_answer DROP COLUMN unlock_id;
 ALTER TABLE owner_answer DROP COLUMN expires_at;
 DROP TRIGGER program_approval_agent_revoke;
 DROP TRIGGER program_approval_agent_delete;
-DROP TABLE program_approval;
-";
+DROP TABLE program_approval;",
+    )
+}
 
 /// What a file of schema 35 has and a file of schema 34 has not (`src/vault/schema35.rs`):
 /// the public links, and several folders per credential with tombstones. The way back
@@ -3068,8 +3079,7 @@ fn build_before_34(path: &Path) {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    downgrade_after_schema35(&conn).expect("drop changes after schema 35");
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(&format!(
@@ -3156,4 +3166,175 @@ fn a_failed_migration_to_34_keeps_the_previous_schema_and_data() {
     assert_eq!(vault.search("").expect("search").len(), 1);
     drop(vault);
     assert_eq!(raw_versions(&path), (CURRENT_VERSION, CURRENT_VERSION));
+}
+
+/// A current encrypted vault with one credential for the migration answer fixtures.
+fn current_vault_with_migration_item(path: &Path) {
+    let mut vault = Vault::create(path, PASS).expect("create");
+    vault.unlock(PASS).expect("unlock");
+    let item = vault
+        .add(apassy::vault::ItemDraft {
+            title: "Migration item".into(),
+            kind: CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: vec![apassy::vault::Field {
+                name: "token".into(),
+                value: apassy::vault::SecretValue::new("synthetic-migration-token".into()),
+                secret: true,
+            }],
+        })
+        .expect("item");
+    assert_eq!(item.id, 1);
+}
+
+/// A real encrypted mainline schema 37 file keeps its timed answer and clock while
+/// adding empty enrollment tables. Its final DDL agrees with a freshly created vault.
+#[test]
+fn schema37_upgrade_preserves_answer_expiry_and_clock() {
+    let dir = real_kdf_dir();
+    let path = dir.path().join("v37.db");
+    current_vault_with_migration_item(&path);
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.pragma_update(None, "key", PASS).expect("key");
+    conn.execute_batch(SCHEMA38_ONLY).expect("remove schema 38");
+    let created = now();
+    conn.execute(
+        "INSERT INTO owner_answer
+         (item_id, project_key, project_label, action_kind, scope, created_at, answered_on,
+          hosts, includes_codes, includes_values, expires_at)
+         VALUES (1, '/synthetic/migration', 'Migration', 'read', 'project', ?1, 'iPhone',
+                 '[\"example.test\"]', 1, 1, ?2)",
+        (created, created + 86400),
+    )
+    .expect("timed answer");
+    conn.execute(
+        "INSERT OR REPLACE INTO answer_clock VALUES (1, ?1)",
+        [created],
+    )
+    .expect("clock");
+    conn.execute_batch(
+        "UPDATE vault_meta SET schema_version = 37 WHERE id = 1; PRAGMA user_version = 37;",
+    )
+    .expect("mainline schema 37 marks");
+    drop(conn);
+
+    let mut vault = Vault::open(&path).expect("open vault");
+    vault.unlock(PASS).expect("mainline schema 37 to 38");
+    drop(vault);
+    assert_eq!(raw_versions(&path), (CURRENT_VERSION, CURRENT_VERSION));
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.pragma_update(None, "key", PASS).expect("key");
+    let answer: (i64, i64, Option<Vec<u8>>, String) = conn
+        .query_row(
+            "SELECT created_at, expires_at, unlock_id, hosts FROM owner_answer",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("answer stays");
+    assert_eq!(
+        answer,
+        (created, created + 86400, None, "[\"example.test\"]".into())
+    );
+    let clock: i64 = conn
+        .query_row(
+            "SELECT high_water FROM answer_clock WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("clock stays");
+    assert_eq!(clock, created);
+    for table in [
+        "owner_approval_key",
+        "owner_approval_restore",
+        "standalone_sync_restore",
+    ] {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0, "{table} starts empty");
+    }
+    drop(conn);
+    let fresh = dir.path().join("fresh.db");
+    drop(Vault::create(&fresh, PASS).expect("fresh"));
+    assert_eq!(schema_ddl(&path), schema_ddl(&fresh));
+}
+
+/// A failure in schema 38 rolls back the preceding schema 37 step too, retaining
+/// schema 36 and every original answer. Removing the blocker permits a clean retry.
+#[test]
+fn failed_schema38_upgrade_keeps_schema36_answers_and_columns() {
+    let dir = real_kdf_dir();
+    let path = dir.path().join("v36.db");
+    current_vault_with_migration_item(&path);
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.pragma_update(None, "key", PASS).expect("key");
+    conn.execute_batch(SCHEMA38_ONLY).expect("remove schema 38");
+    conn.execute_batch(
+        "DROP TABLE answer_clock;
+         ALTER TABLE owner_answer DROP COLUMN unlock_id;
+         ALTER TABLE owner_answer DROP COLUMN expires_at;
+         INSERT INTO owner_answer
+             (item_id, project_key, project_label, action_kind, scope, created_at, answered_on)
+             VALUES (1, '/synthetic/migration', 'Migration', 'read', 'project', 1, 'iPhone');
+         UPDATE vault_meta SET schema_version = 36 WHERE id = 1;
+         PRAGMA user_version = 36;
+         CREATE TRIGGER block_schema38 BEFORE UPDATE OF schema_version ON vault_meta
+             WHEN NEW.schema_version = 38 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .expect("schema 36 with late migration blocker");
+    drop(conn);
+    let before = schema_ddl(&path);
+    let mut vault = Vault::open(&path).expect("open vault");
+    assert!(vault.unlock(PASS).is_err());
+    assert!(vault.is_locked());
+    drop(vault);
+    assert_eq!(raw_versions(&path), (36, 36));
+    assert_eq!(
+        schema_ddl(&path),
+        before,
+        "neither migration leaves partial DDL"
+    );
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.pragma_update(None, "key", PASS).expect("key");
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM owner_answer", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "original answer stays after failure");
+    conn.execute_batch("DROP TRIGGER block_schema38")
+        .expect("unblock");
+    drop(conn);
+    let mut vault = Vault::open(&path).expect("open vault");
+    vault.unlock(PASS).expect("retry both migrations");
+    drop(vault);
+    assert_eq!(raw_versions(&path), (CURRENT_VERSION, CURRENT_VERSION));
+    let conn = rusqlite::Connection::open(&path).expect("open");
+    conn.pragma_update(None, "key", PASS).expect("key");
+    let expiry: (Option<i64>, Option<Vec<u8>>) = conn
+        .query_row("SELECT expires_at, unlock_id FROM owner_answer", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("legacy answer stays Always");
+    assert_eq!(expiry, (None, None));
+}
+
+#[test]
+fn schema_fixture_rollback_refuses_enrollments_and_restore_barriers() {
+    for insert in [
+        "INSERT INTO owner_approval_key VALUES ('synthetic', 'synthetic-enrollment', zeroblob(65), zeroblob(65), 'iphone')",
+        "INSERT INTO owner_approval_restore VALUES ('*')",
+        "INSERT INTO standalone_sync_restore VALUES (1)",
+    ] {
+        let dir = real_kdf_dir();
+        let path = dir.path().join("active.db");
+        drop(Vault::create(&path, PASS).expect("create"));
+        let conn = rusqlite::Connection::open(&path).expect("open");
+        conn.pragma_update(None, "key", PASS).expect("key");
+        conn.execute_batch(insert).expect("activation or barrier");
+        let before = schema_ddl(&path);
+        assert!(downgrade_after_schema35(&conn).is_err());
+        drop(conn);
+        assert_eq!(raw_versions(&path), (CURRENT_VERSION, CURRENT_VERSION));
+        assert_eq!(schema_ddl(&path), before, "no persistent DDL is dropped");
+    }
 }

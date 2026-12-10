@@ -115,6 +115,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public var fields: [RequestField]? = nil
     public var card: CardRequest? = nil
     public var notificationKey: UInt64? = nil
+    public var remoteDevice: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, view, position, count, agent, credentials, title, project, action, hosts
@@ -125,6 +126,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
         case saveTo = "save_to"
         case card
         case notificationKey = "notification_key"
+        case remoteDevice = "remote_device"
         case projectText = "project_text"
         case defaultOnce = "default_once"
         case secondsLeft = "seconds_left"
@@ -139,7 +141,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public var queueLabel: String? { count > 1 ? "\(position) of \(count)" : nil }
 
     public var allowsReturn: Bool {
-        kind == .run && defaultOnce && answers.once && !production && !isDelete
+        kind == .run && remoteDevice == nil && defaultOnce && answers.once && !production && !isDelete
     }
 
     public var isDelete: Bool { action.caseInsensitiveCompare("delete") == .orderedSame }
@@ -225,6 +227,7 @@ extension Question {
         fields = try data.decodeIfPresent([RequestField].self, forKey: .fields)
         card = try data.decodeIfPresent(CardRequest.self, forKey: .card)
         notificationKey = try data.decodeIfPresent(UInt64.self, forKey: .notificationKey)
+        remoteDevice = try data.decodeIfPresent(String.self, forKey: .remoteDevice)
     }
 }
 

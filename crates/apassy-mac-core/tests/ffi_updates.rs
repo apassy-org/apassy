@@ -1,8 +1,13 @@
 #![cfg(target_os = "macos")]
 
 use apassy::host::update::{
-    BundleInfo, Location, TestInstallJob, ToolError, UpdateSystem, with_test_system,
+    BundleInfo, Location, ReleaseRoot, TestInstallJob, ToolError, UpdateSystem, with_test_system,
 };
+// Reuse the offline signer only in this test executable. No fixture private key or
+// signing hook is compiled into the application library.
+#[allow(dead_code)]
+#[path = "../../../src/host/update/release_signature.rs"]
+mod release_signature;
 use apassy::owner::owner_store::ENDED_BY_QUIT;
 use apassy::vault::{ActivityDecision, NewActivity, Vault};
 use apassy_mac_core::{
@@ -46,6 +51,17 @@ struct FakeSystem {
 }
 
 impl UpdateSystem for FakeSystem {
+    fn release_roots(&self) -> Result<Vec<ReleaseRoot>, String> {
+        Ok(release_signature::test_support::roots()
+            .into_iter()
+            .map(|root| ReleaseRoot {
+                key_id: root.key_id,
+                channel: root.channel,
+                public_key: root.public_key,
+            })
+            .collect())
+    }
+
     fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
         assert_eq!(url, "https://updates.invalid/latest.json");
         if self.fail_fetch.load(Ordering::SeqCst) {
@@ -56,14 +72,16 @@ impl UpdateSystem for FakeSystem {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        Ok(json!({
-            "version": VERSION, "commit": COMMIT, "build": &COMMIT[..7],
-            "date": "2026-10-01T00:00:00Z", "file": "Apassy.dmg",
-            "size": IMAGE.len(), "sha256": sha256, "notarized": true,
-            "arch": "arm64", "minimum_macos": "26.0"
-        })
-        .to_string()
-        .into_bytes())
+        Ok(release_signature::test_support::signed(
+            json!({
+                "version": VERSION, "commit": COMMIT, "build": &COMMIT[..7],
+                "date": "2026-10-01T00:00:00Z", "file": "Apassy.dmg",
+                "size": IMAGE.len(), "sha256": sha256, "notarized": true,
+                "arch": "arm64", "minimum_macos": "26.0"
+            })
+            .to_string()
+            .as_bytes(),
+        ))
     }
 
     fn download(
@@ -121,6 +139,9 @@ impl UpdateSystem for FakeSystem {
     }
     fn signing_team(&self, _: &Path) -> Result<Option<String>, String> {
         Ok(Some(TEAM.to_owned()))
+    }
+    fn code_directory_sha256(&self, _: &Path) -> Result<String, String> {
+        Ok("a".repeat(64))
     }
     fn verify_signature(&self, _: &Path, team: &str) -> Result<(), ToolError> {
         assert_eq!(team, TEAM);

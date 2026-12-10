@@ -461,12 +461,20 @@ impl Method {
 
 impl StripeClient {
     pub fn new(config: StripeConfig) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(config.timeout))
-            .build()
-            .into();
+        let agent: ureq::Agent =
+            ureq::Agent::config_builder()
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .unversioned_rustls_crypto_provider(
+                            apassy::net::tls_crypto::external_provider(),
+                        )
+                        .build(),
+                )
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .timeout_global(Some(config.timeout))
+                .build()
+                .into();
         Self {
             config,
             agent,

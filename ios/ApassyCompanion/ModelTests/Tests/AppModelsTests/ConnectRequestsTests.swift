@@ -21,13 +21,15 @@ struct ConnectRequestsTests {
             let defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             model = QuestionsModel(
-                service: service, signer: signer, push: ScriptedPush(allows: true), deviceName: "Test iPhone",
-                defaults: defaults, retryInterval: .milliseconds(10))
+                service: service, signers: SharedAnswerSigners(signer: signer),
+                push: ScriptedPush(allows: true), deviceName: "Test iPhone",
+                defaults: defaults, retryInterval: .milliseconds(10), ownerKeys: signer)
         }
 
         func withConnect() async -> RemoteQuestion {
             let question = PreviewVaultService.sampleConnectQuestion()
-            await service.setQuestions(enabled: true, questions: [question])
+            await service.setQuestions(enabled: true, questions: [question], answerKey: signer.key)
+            await service.setQuestionsOwnerApproval(signer.enrollment)
             await model.refresh()
             return question
         }
@@ -89,7 +91,8 @@ struct ConnectRequestsTests {
                 == ["allow \"Grok Bot\", which returns to grok.example, to connect to Mac mini (office)"])
         let sent = await fixture.service.sentAnswers()
         #expect(sent.map(\.answer.kind) == [.allowConnect])
-        #expect(sent[0].signature == Data("signature".utf8))
+        let first = try #require(sent.first)
+        #expect(first.signature == Data("APQ2".utf8) + Data(repeating: 4, count: 3309))
         #expect(fixture.model.delivery(for: question) == .sent(.allowConnect))
         #expect(!fixture.model.canAnswerConnect(fixture.model.questions[0], now: Date()))
         // Sent once: a second tap sends nothing.

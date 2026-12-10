@@ -62,9 +62,10 @@ pub const ACCOUNT_LINK_DOMAIN: &str = "apassy-connect link v1";
 pub const ACCOUNT_SAFETY_DOMAIN: &str = "apassy-connect safety v1";
 pub const ACCOUNT_LINK_KEYS_DOMAIN: &str = "apassy-connect link-keys v1";
 pub const ACCOUNT_RECOVERY_KEY_DOMAIN: &str = "apassy-connect recovery key v1";
-/// The length of an Ed25519 public key (the recovery key) and of its signature.
-pub const RECOVERY_KEY_BYTES: usize = 32;
-pub const RECOVERY_SIGNATURE_BYTES: usize = 64;
+/// The maximum recovery key envelope and signature lengths (ML-DSA-65 v2).
+pub const RECOVERY_KEY_BYTES: usize = apassy::connect::words::RECOVERY_KEY_MAGIC.len()
+    + apassy::connect::words::RECOVERY_PUBLIC_BYTES;
+pub const RECOVERY_SIGNATURE_BYTES: usize = apassy::connect::words::RECOVERY_SIGNATURE_BYTES;
 
 /// The parts joined with one `0x00` byte, no trailing `0x00`.
 fn joined_bytes(parts: &[&[u8]]) -> Vec<u8> {
@@ -375,7 +376,7 @@ pub fn account_link_fingerprint(root_key: &[u8], confirmer_key: &[u8]) -> String
         .collect()
 }
 
-/// The Ed25519 seed of the recovery key of a recovery code's 16 bytes:
+/// Historical v1 fixture derivation only: the Ed25519 seed of 16 recovery bytes:
 /// SHA-256(`"apassy-connect recovery key v1" 0x00 bytes`).
 pub fn account_recovery_seed(code: &[u8]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(
@@ -387,11 +388,8 @@ pub fn account_recovery_seed(code: &[u8]) -> Zeroizing<[u8; 32]> {
     )
 }
 
-/// The recovery key of an account: the Ed25519 key pair of [`account_recovery_seed`].
-/// Connect holds its public key only; the recovery code stays with the person.
-pub struct RecoveryKey {
-    pair: ring::signature::Ed25519KeyPair,
-}
+/// Shared versioned recovery primitive; legacy code parsing exists for migration.
+pub struct RecoveryKey(apassy::connect::words::RecoveryKey);
 
 impl std::fmt::Debug for RecoveryKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -400,53 +398,40 @@ impl std::fmt::Debug for RecoveryKey {
 }
 
 impl RecoveryKey {
-    /// The recovery key of the 16 bytes of a recovery code.
     pub fn from_code(code: &[u8]) -> Result<Self, DeviceKeyError> {
-        let seed = account_recovery_seed(code);
-        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed.as_slice())
-            .map_err(|_| DeviceKeyError)?;
-        Ok(Self { pair })
+        apassy::connect::words::RecoveryKey::from_code(code)
+            .map(Self)
+            .map_err(|_| DeviceKeyError)
     }
 
-    /// The 32 bytes of the public key.
-    pub fn public_key(&self) -> [u8; RECOVERY_KEY_BYTES] {
-        let mut key = [0u8; RECOVERY_KEY_BYTES];
-        key.copy_from_slice(self.pair.public_key().as_ref());
-        key
+    pub fn public_key(&self) -> Vec<u8> {
+        self.0.public_key()
     }
 
-    /// The public key on the wire: b64u, 43 characters.
     pub fn public_key_b64(&self) -> String {
-        encode_b64(&self.public_key())
+        self.0.public_key_b64u()
     }
 
-    /// The 64-byte Ed25519 signature of `message`.
-    pub fn sign(&self, message: &[u8]) -> [u8; RECOVERY_SIGNATURE_BYTES] {
-        let mut signature = [0u8; RECOVERY_SIGNATURE_BYTES];
-        signature.copy_from_slice(self.pair.sign(message).as_ref());
-        signature
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, DeviceKeyError> {
+        self.0.sign_recover(message).map_err(|_| DeviceKeyError)
     }
 }
 
-/// Decodes a recovery key from the wire: b64u of 32 bytes, 43 characters.
-pub fn decode_recovery_key(text: &str) -> Result<[u8; RECOVERY_KEY_BYTES], DeviceKeyError> {
-    if text.len() != 43 {
+/// Canonical b64u of a tagged ML-DSA-65 key, or a historical 32-byte key.
+pub fn decode_recovery_key(text: &str) -> Result<Vec<u8>, DeviceKeyError> {
+    let bytes = decode_b64(text, RECOVERY_KEY_BYTES).map_err(|_| DeviceKeyError)?;
+    if encode_b64(&bytes) != text || !apassy::connect::words::valid_recovery_public_key(&bytes) {
         return Err(DeviceKeyError);
     }
-    decode_b64(text, RECOVERY_KEY_BYTES)
-        .map_err(|_| DeviceKeyError)?
-        .try_into()
-        .map_err(|_| DeviceKeyError)
+    Ok(bytes)
 }
 
-/// True when `signature` (64 bytes) is the Ed25519 signature of `message` by the recovery
-/// key `public_key` (32 bytes).
+pub fn is_pq_recovery_key(key: &[u8]) -> bool {
+    apassy::connect::words::is_pq_recovery_public_key(key)
+}
+
 pub fn verify_recovery(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-    public_key.len() == RECOVERY_KEY_BYTES
-        && signature.len() == RECOVERY_SIGNATURE_BYTES
-        && ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
-            .verify(message, signature)
-            .is_ok()
+    apassy::connect::words::verify_recovery(public_key, message, signature)
 }
 
 /// The six safety words of an account device link (section 7.3):
@@ -917,7 +902,7 @@ mod tests {
         assert!(decode_recovery_key(&encode_b64(&[1u8; 33])).is_err());
         assert!(decode_recovery_key("").is_err());
         let message = account_recover_message("https://c.test", "acc_a", "PK", "RK");
-        let signature = key.sign(&message);
+        let signature = key.sign(&message).unwrap();
         assert!(verify_recovery(&key.public_key(), &message, &signature));
         let other = RecoveryKey::from_code(&[0u8; 16]).unwrap();
         assert_ne!(other.public_key(), key.public_key());

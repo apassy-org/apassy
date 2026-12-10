@@ -68,6 +68,8 @@ struct Raw {
 /// Why the app refuses a `latest.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ManifestError {
+    /// The release is not authenticated by a provisioned post-quantum root.
+    Untrusted(String),
     /// More than [`MAX_MANIFEST_BYTES`].
     TooLarge,
     /// Not JSON, a field is missing, or a field has the wrong type.
@@ -91,6 +93,7 @@ pub(crate) enum ManifestError {
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let field = match self {
+            Self::Untrusted(message) => return f.write_str(message),
             Self::TooLarge => return f.write_str("The update information is too large."),
             Self::Malformed => {
                 return f.write_str("The update information is not in the expected format.");
@@ -172,6 +175,16 @@ pub(crate) fn parse_utc(text: &str) -> Option<i64> {
 }
 
 impl Manifest {
+    /// Real updater entry point: authentication precedes all release decisions.
+    pub(crate) fn parse_verified(
+        bytes: &[u8],
+        running_macos: &str,
+        roots: &[super::release_signature::Root],
+    ) -> Result<Self, ManifestError> {
+        super::release_signature::verify(bytes, roots).map_err(ManifestError::Untrusted)?;
+        Self::parse(bytes, running_macos)
+    }
+
     /// Parse and check `bytes`. `running_macos` is the output of
     /// `sw_vers -productVersion`.
     pub(crate) fn parse(bytes: &[u8], running_macos: &str) -> Result<Self, ManifestError> {

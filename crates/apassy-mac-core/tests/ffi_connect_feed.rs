@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use apassy::connect as connect_api;
 use std::ffi::{CStr, CString};
 
 use apassy_mac_core::{
@@ -189,6 +190,8 @@ use apassy::{
 mod fake_connect;
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
+#[path = "common/standalone.rs"]
+mod standalone;
 
 use fake_connect::FakeConnect;
 use fake_relay::FakeRelay;
@@ -843,9 +846,15 @@ impl OwnKey {
         let mut registry = Registry::new();
         let id = registry.add("Own", &path, now()).unwrap();
         let sync = RelaySync::new(RelayConfig::in_data_dir(dir.path(), &path, &relay.url, &id));
-        let report = sync
-            .create_team(&mut vault, "Own", &relay.team_code(), "Test Mac")
-            .unwrap();
+        let report = standalone::create_team(
+            &sync,
+            &mut vault,
+            PASS,
+            "Own",
+            &relay.team_code(),
+            "Test Mac",
+        )
+        .unwrap();
         let team = report.link.team_id.clone();
         assert!(!report.link.connect);
         registry.entry_mut(&id).unwrap().sync = Some(SyncLink::relay(&id, report.link));
@@ -1092,7 +1101,7 @@ fn the_next_policy_refuses_a_later_copy_from_a_removed_device() {
         snapshot_sha256: sha256_hex(&bytes),
         size: bytes.len() as u64,
         device_id,
-        ..HeadFields::parse(&last.text).unwrap()
+        ..HeadFields::parse_v2(&last.text).unwrap()
     };
     let signed = signer.sign_head(fields).unwrap();
     let downloads = cloud.relay.count("GET /v1/sync/snapshot");
@@ -1164,5 +1173,8 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
     }
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }

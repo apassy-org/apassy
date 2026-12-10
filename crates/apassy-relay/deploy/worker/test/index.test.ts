@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 
 import worker, { type RelayService } from "../src/index.ts";
-import { MAX_FEED_LENGTH, MAX_JSON_LENGTH, MAX_LINK_LENGTH, MAX_PROXY_LENGTH, MAX_SNAPSHOT_LENGTH, MAX_STRIPE_WEBHOOK_LENGTH } from "../src/limits.ts";
+import { MAX_LIST_CHECKPOINT_LENGTH, MAX_FEED_LENGTH, MAX_JSON_LENGTH, MAX_LINK_LENGTH, MAX_PROXY_LENGTH, MAX_SNAPSHOT_LENGTH, MAX_STRIPE_WEBHOOK_LENGTH } from "../src/limits.ts";
 
 const SECRET = "edge-secret-synthetic-0123456789abcdef0123";
 const PUBLIC = "https://apassy-relay.wyderka.cc";
@@ -413,6 +413,24 @@ describe("body length", () => {
     ["POST", "/v1/join"],
     ["POST", "/mcp"],
   ];
+
+  it("bounds only the exact owner checkpoint POST at its larger cap", async () => {
+    const { forwarded, relay } = recordingRelay();
+    const path = "/v1/account/list-authority";
+    const allowed = await call(path, { method: "POST", body: "x", headers: { "content-length": String(MAX_LIST_CHECKPOINT_LENGTH) } }, { RELAY: relay });
+    assert.equal(allowed.status, 201);
+    assert.equal(forwarded.length, 1);
+    for (const [method, target, length] of [
+      ["POST", path, MAX_LIST_CHECKPOINT_LENGTH + 1],
+      ["PUT", path, MAX_JSON_LENGTH + 1],
+      ["POST", `${path}/`, MAX_JSON_LENGTH + 1],
+      ["POST", `${path}/acc_abcdefghij`, MAX_JSON_LENGTH + 1],
+    ] as const) {
+      const denied = await call(target, { method, body: "x", headers: { "content-length": String(length) } }, { RELAY: relay });
+      assert.equal(denied.status, 413);
+    }
+    assert.equal(forwarded.length, 1);
+  });
 
   it("refuses a large declared length on every other route, before the limiter and the relay", async () => {
     const { forwarded, relay } = recordingRelay();

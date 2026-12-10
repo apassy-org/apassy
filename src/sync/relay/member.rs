@@ -58,6 +58,9 @@ impl fmt::Debug for RelayMember {
 }
 
 impl RelayMember {
+    pub(super) fn from_session(session: Arc<Session>) -> Self {
+        Self { session }
+    }
     /// The device `device_id` of `team_id` on `relay_url`, with its PKCS#8 key (a relay
     /// membership of the vault).
     pub fn new(
@@ -81,8 +84,9 @@ impl RelayMember {
             return Err(SyncError::Damaged);
         }
         let key = DeviceKey::from_pkcs8(key_pkcs8)?;
+        let session = Session::new(url, team_id, key, Some(device_id)).for_membership();
         Ok(Self {
-            session: Arc::new(Session::new(url, team_id, key, Some(device_id))),
+            session: Arc::new(session),
         })
     }
 
@@ -96,6 +100,20 @@ impl RelayMember {
             membership.device_id,
             membership.key_pkcs8.clone(),
         )
+    }
+
+    /// Re-read standalone writer authority with a fresh challenge and co-signed
+    /// login. This bypasses cached bearer tokens and persists signed revocations
+    /// before a remote owner grant can use the registry. Call outside the vault lock.
+    pub(crate) fn refresh_standalone_authority(&self) -> Result<(), SyncError> {
+        if self.session.key.is_account() {
+            return Err(SyncError::StandaloneEnrollmentRequired);
+        }
+        self.session.require_standalone_sync()?;
+        self.session
+            .sign_in(None)
+            .map(|_| ())
+            .map_err(super::sync_error)
     }
 
     /// The relay address with its trust and alternatives.
@@ -247,6 +265,178 @@ impl JoinedDevice {
 /// The address of the relay membership `membership`: its origin with its pin and its
 /// alternatives when it keeps them (vault schema 28).
 pub fn membership_relay_url(membership: &RelayMembership) -> Result<RelayUrl, SyncError> {
+    if membership.uses_account_key() {
+        return Ok(RelayUrl::parse(&membership.relay_url)?.require_service_identity());
+    }
     let trust = TlsTrust::from_pin_text(membership.pin.as_deref())?;
-    RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)
+    Ok(RelayUrl::parse_with_trust(&membership.relay_url, trust)?
+        .alternatives(&membership.alt)?
+        .require_first_party_identity())
+}
+
+#[cfg(test)]
+mod service_trust_tests {
+    use super::*;
+    use crate::connect::client::{ConnectServiceIdentity, install_service_identity};
+    use crate::questions::QuestionsClient;
+    use crate::vault::MembershipPurpose;
+    use std::collections::BTreeSet;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn reloaded_questions_membership_never_sends_proofs_or_cached_tokens_without_current_service_trust()
+     {
+        let old = crate::net::NodeCertificate::generate("synthetic questions service").unwrap();
+        let new =
+            crate::net::NodeCertificate::generate("synthetic rotated questions service").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let key = DeviceKey::generate().unwrap();
+        // This is the persisted generic membership shape, not an account SessionKey.
+        let membership = RelayMembership {
+            relay_url: origin.clone(),
+            team_id: "t_7k2m5q4x3c".to_owned(),
+            device_id: 1,
+            public_key: key.public_key().to_vec(),
+            key_pkcs8: key.pkcs8().unwrap().clone(),
+            purposes: BTreeSet::from([MembershipPurpose::Questions]),
+            created_at: 1,
+            pin: None,
+            alt: Vec::new(),
+        };
+        let client = QuestionsClient::from_membership(&membership).unwrap();
+        assert!(client.list(0, Duration::ZERO).is_err());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "missing service trust must fail before even opening TCP"
+        );
+        listener.set_nonblocking(false).unwrap();
+        let probe = listener.try_clone().unwrap();
+        let old_config = crate::net::tls_front::server_config(&old.der, &old.key).unwrap();
+        let new_config = crate::net::tls_front::server_config(&new.der, &new.key).unwrap();
+        let server_origin = origin.clone();
+        let server = std::thread::spawn(move || {
+            let mut observed = Vec::new();
+            for attempt in 0..5 {
+                let (tcp, _) = listener.accept().unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let config = if attempt == 4 {
+                    new_config.clone()
+                } else {
+                    old_config.clone()
+                };
+                let mut stream =
+                    rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), tcp);
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if head.is_empty() {
+                    observed.push(Vec::new());
+                    continue;
+                }
+                let length = String::from_utf8_lossy(&head)
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                head.extend_from_slice(&body);
+                let result = match attempt {
+                    0 => {
+                        serde_json::json!({"origin": server_origin, "nonce": crate::sync::encode_b64u(&[8; 32])})
+                    }
+                    1 => {
+                        serde_json::json!({"token": format!("apassy_acc_t_7k2m5q4x3c_{}", "ab".repeat(32)), "team_id": "t_7k2m5q4x3c", "device_id": 1, "expires_at": super::super::unix_now() + 300})
+                    }
+                    _ => serde_json::json!({"seq": 0, "questions": []}),
+                };
+                let body =
+                    serde_json::to_vec(&serde_json::json!({"ok": true, "result": result})).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+                stream.flush().unwrap();
+                observed.push(head);
+            }
+            observed
+        });
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: old.pin.text(),
+        })
+        .unwrap();
+        assert!(client.list(0, Duration::ZERO).unwrap().questions.is_empty());
+        install_service_identity(&ConnectServiceIdentity {
+            origin,
+            leaf_sha256: new.pin.text(),
+        })
+        .unwrap();
+        assert!(
+            client.list(0, Duration::ZERO).is_err(),
+            "cached bearer cannot use retired service identity"
+        );
+        assert!(client.list(0, Duration::ZERO).unwrap().questions.is_empty());
+        let observed = server.join().unwrap();
+        assert!(
+            String::from_utf8_lossy(&observed[1]).contains("signature"),
+            "normal membership proof path was exercised"
+        );
+        assert!(
+            String::from_utf8_lossy(&observed[2]).contains("Authorization: Bearer apassy_acc_")
+        );
+        assert!(
+            observed[3].is_empty(),
+            "retired service receives zero HTTP/auth bytes"
+        );
+        assert!(!observed[4].is_empty());
+        client.close();
+        assert!(client.list(0, Duration::ZERO).is_err());
+        probe.set_nonblocking(true).unwrap();
+        assert_eq!(
+            probe.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "cancelled membership opens no replacement socket"
+        );
+    }
+
+    #[test]
+    fn membership_policy_preserves_paired_node_pins_and_explicit_http_loopback() {
+        let key = DeviceKey::generate().unwrap();
+        let pin = crate::net::pin::Pin::of_certificate(b"synthetic paired node");
+        let url =
+            RelayUrl::parse_with_trust("https://127.0.0.1:9449", TlsTrust::Pinned(pin)).unwrap();
+        let member =
+            RelayMember::with_url(url, "t_7k2m5q4x3c", 1, key.pkcs8().unwrap().clone()).unwrap();
+        assert_eq!(member.url().pin(), Some(pin));
+        assert!(!member.url().is_private_service());
+        let local = RelayMember::new(
+            "http://127.0.0.1:9449",
+            "t_7k2m5q4x3c",
+            1,
+            key.pkcs8().unwrap().clone(),
+        )
+        .unwrap();
+        assert!(local.url().is_loopback());
+        assert!(!local.url().is_private_service());
+    }
 }

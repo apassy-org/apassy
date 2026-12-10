@@ -59,6 +59,7 @@ fn start_host(
     options: HostOptions,
     mut answer: impl FnMut(&HostRequestView) -> Answer + Send + 'static,
 ) -> Host {
+    relay.enroll_host_at(keys_dir);
     let stop = Arc::new(AtomicBool::new(false));
     let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
     let (stop2, asked2) = (stop.clone(), asked.clone());

@@ -9,7 +9,7 @@ use crate::broker::mail_tasks::{MailTaskSnapshot, MailTaskState};
 use crate::broker::{SharedVault, access_once};
 use crate::node::{Node, backend::PendingConnect, connect_name};
 use crate::questions::access_request::{Choice, Delivery, HostSource};
-use crate::questions::{envelope::connect_returns_to, worker::QuestionsView};
+use crate::questions::envelope::connect_returns_to;
 use crate::vault::{Vault, access_once::AccessRecord};
 
 const CHANGED: &str = "The request changed or ended.";
@@ -21,7 +21,6 @@ pub(super) struct Inputs {
     vault: SharedVault,
     approvals: Option<Arc<ApprovalQueue>>,
     node: Option<Arc<Node>>,
-    remote: Option<QuestionsView>,
 }
 
 pub(super) enum Target {
@@ -41,10 +40,8 @@ pub(super) enum Target {
         node: Arc<Node>,
         request: Box<PendingConnect>,
     },
-    Remote {
-        qid: String,
-        device: String,
-    },
+    #[allow(dead_code)]
+    Remote { qid: String, device: String },
 }
 
 impl Inputs {
@@ -53,7 +50,6 @@ impl Inputs {
             vault: host.session.shared_vault(),
             approvals: host.approvals(),
             node: host.node.node.clone(),
-            remote: host.questions.as_ref().map(|worker| worker.view()),
         }
     }
 
@@ -110,24 +106,6 @@ impl Inputs {
                 if request.expires_at > now {
                     cards.push(connect_card(&self.vault, &node, request, now));
                 }
-            }
-        }
-        if let Some(remote) = self.remote {
-            for question in remote.remote {
-                let left = question.expires_at().saturating_sub(now);
-                if left == 0 || question.sent.is_some() {
-                    continue;
-                }
-                let device = question.asker().to_owned();
-                cards.push(remote_run_card(question.question.card, left, device));
-            }
-            for question in remote.remote_credentials {
-                let left = question.expires_at().saturating_sub(now);
-                if left == 0 || question.sent.is_some() {
-                    continue;
-                }
-                let device = question.asker().to_owned();
-                cards.push(remote_credential_card(question.card.card, left, device));
             }
         }
         cards
@@ -503,6 +481,7 @@ fn connect_card(
     )
 }
 
+#[cfg(test)]
 fn remote_run_card(card: crate::questions::envelope::Card, left: u64, device: String) -> LocalCard {
     use RowKind::{Detail, Production, Target, Value};
     let mut rows = vec![CardRow::new("Action", &card.question.action, Value)];
@@ -542,6 +521,8 @@ fn remote_run_card(card: crate::questions::envelope::Card, left: u64, device: St
     )
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn remote_credential_card(
     card: crate::questions::credential_request::Card,
     left: u64,
@@ -564,6 +545,7 @@ fn remote_credential_card(
     remote_card(title, rows, left, card.qid, device)
 }
 
+#[cfg(test)]
 fn remote_card(
     title: String,
     mut rows: Vec<CardRow>,

@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use apassy::connect::{
-    ConnectAccount, ConnectClient, DeviceKeyError, DeviceKeyStore, JoinRequest, MemoryKeyStore,
-    account_file, has_pending_join, has_pending_recovery,
+    self as connect_api, ConnectAccount, ConnectClient, DeviceKeyError, DeviceKeyStore,
+    JoinRequest, MemoryKeyStore, account_file, has_pending_join, has_pending_recovery,
 };
 use apassy::host::owner_prompt::OwnerPromptEvent;
 use apassy::sync as relay_api;

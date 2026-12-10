@@ -21,7 +21,7 @@ use crate::questions::{QuestionsClient, QuestionsError};
 use crate::relay::connect::{self, ConnectError};
 use crate::relay::membership::{
     QuestionsAvailability, adopt_questions_team, enable_questions, on_hosted_relay,
-    questions_availability, questions_membership, register_linked_device,
+    questions_availability, questions_membership, register_approval_device,
 };
 use crate::relay::pairing::PairingChannel;
 use crate::sync::{DEFAULT_RELAY_URL, LinkCode, PendingLink, SyncError, device_name};
@@ -307,7 +307,16 @@ pub(crate) fn handoff_words(
     client: &QuestionsClient,
     link: &PendingLink,
 ) -> Option<String> {
-    channel.mac_safety(client.team_id(), &link.public_key, &link.device_name)
+    if link.standalone_enrollment.is_some() {
+        return None;
+    }
+    let enrollment = link.approval_enrollment.as_ref()?;
+    channel.mac_safety_with_enrollment(
+        client.team_id(),
+        &link.public_key,
+        &link.device_name,
+        Some(enrollment),
+    )
 }
 
 pub(crate) fn confirm_action(link: &PendingLink) -> OwnerAction {
@@ -315,6 +324,7 @@ pub(crate) fn confirm_action(link: &PendingLink) -> OwnerAction {
         link_id: link.id,
         device_name: link.device_name.clone(),
         public_key: link.public_key.clone(),
+        approval_enrollment_digest: link.enrollment_digest(),
     }
 }
 
@@ -324,7 +334,12 @@ pub(crate) fn seal_handoff(
     team: &str,
     link: &PendingLink,
 ) -> std::result::Result<Sealed, crate::vault::VaultError> {
-    channel.seal(vault, team, &link.public_key)
+    channel.seal_with_enrollment(
+        vault,
+        team,
+        &link.public_key,
+        link.approval_enrollment.as_ref(),
+    )
 }
 
 fn connect_error(error: ConnectError) -> Error {
@@ -832,29 +847,32 @@ impl Worker {
         challenge: &Challenge,
     ) -> Result<()> {
         let action = confirm_action(&challenge.link);
-        let proof = authorize(prompt, gate, attempt, &action, &self.vault, &self.cancel)?;
+        let mut proof = authorize(prompt, gate, attempt, &action, &self.vault, &self.cancel)?;
         let (seed, code) = self.vault.with(|vault| {
             self.membership(vault)?;
-            let seed = checked(proof, &action, &self.cancel, vault)?;
+            if self.cancel.is_cancelled() {
+                return Err(Error::cancelled());
+            }
+            proof
+                .check(&action, &vault.epoch())
+                .map_err(|_| Error::changed())?;
+            let seed = proof.take_window_seed();
             let mut state = lock(&self.state);
             state.live()?;
             if challenge.link.expires_at <= crate::vaults::now() {
                 return Err(Error::expired());
             }
             let code = state.code.clone().ok_or_else(Error::changed)?;
+            if handoff_words(&code.channel, &self.client, &challenge.link).is_none() {
+                return Err(Error::changed());
+            }
             state.committing = true;
             Ok((seed, code))
         })?;
         let device = self.client.confirm_link(&challenge.link)?;
         let handoff = self.vault.with(|vault| {
             let member = self.membership(vault)?;
-            register_linked_device(
-                vault,
-                &member.team_id,
-                device.id,
-                &challenge.link.device_name,
-                &challenge.link.public_key,
-            )?;
+            register_approval_device(vault, &code.channel, &challenge.link, device.id, &proof)?;
             Ok(seal_handoff(
                 vault,
                 &code.channel,
@@ -873,5 +891,67 @@ impl Worker {
             seed.apply();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::questions::device_link::{ApprovalLinkEnrollment, link_device_name};
+    use crate::sync::{DeviceKey, encode_b64u};
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+    #[test]
+    fn native_pairing_words_require_enrollment_bound_to_this_channel_and_device() {
+        const TEAM: &str = "t_7k2m5q4x3c";
+        let raw = format!(
+            "https://relay.example.test/link#apassy_lnk_{TEAM}_{}",
+            "ab".repeat(32)
+        );
+        let channel = PairingChannel::generate(&raw).unwrap();
+        let mac = DeviceKey::generate().unwrap();
+        let client = QuestionsClient::new(
+            "https://relay.example.test",
+            TEAM,
+            1,
+            mac.pkcs8().unwrap().clone(),
+        )
+        .unwrap();
+        let recipient = DeviceKey::generate().unwrap();
+        let presence = DeviceKey::generate().unwrap();
+        let name = link_device_name("Phone", presence.public_key()).unwrap();
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[91; 32]).unwrap();
+        let mut enrollment = ApprovalLinkEnrollment {
+            v: 2,
+            key_id: "8f6cd820-d964-4ce7-bfeb-f4ffbaf82eba".to_owned(),
+            epoch: 1,
+            public_key: encode_b64u(key.public_key().as_ref()),
+            proof: String::new(),
+        };
+        let transcript = channel
+            .approval_enrollment_message(TEAM, recipient.public_key(), &name, &enrollment)
+            .unwrap();
+        let mut signature = vec![0; crate::questions::owner_approval_v2::SIGNATURE_BYTES];
+        key.sign(&transcript, &mut signature).unwrap();
+        enrollment.proof = encode_b64u(&signature);
+        let mut link = PendingLink {
+            id: 17,
+            device_name: name,
+            public_key: recipient.public_key().to_vec(),
+            created_at: 1,
+            expires_at: u64::MAX,
+            safety: Some("owner compares the words".into()),
+            approval_enrollment: Some(enrollment),
+            standalone_enrollment: None,
+        };
+        assert!(handoff_words(&channel, &client, &link).is_some());
+        let other_channel = PairingChannel::generate(&raw).unwrap();
+        assert!(handoff_words(&other_channel, &client, &link).is_none());
+        let shown = confirm_action(&link);
+        link.approval_enrollment.as_mut().unwrap().epoch += 1;
+        assert!(handoff_words(&channel, &client, &link).is_none());
+        assert_ne!(shown, confirm_action(&link));
+        link.approval_enrollment = None;
+        assert!(handoff_words(&channel, &client, &link).is_none());
     }
 }

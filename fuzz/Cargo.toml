@@ -18,7 +18,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 apassy = { path = "..", features = ["vault"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 
 [[bin]]
 name = "tls_front_pump"

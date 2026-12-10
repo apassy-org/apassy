@@ -102,6 +102,10 @@ fn the_host_list_is_oldest_first_and_has_every_field() {
         "suggestion",
         "note",
         "run_key",
+        "release_version",
+        "release_suite",
+        "release_origin",
+        "release_team_id",
         "expires_at",
     ] {
         assert!(request.get(field).is_some(), "{field} is missing");
@@ -112,7 +116,7 @@ fn the_host_list_is_oldest_first_and_has_every_field() {
         "Not a known safe command. The relay has no model, so a person decides."
     );
     assert_eq!(list[0]["suggestion"], "allow");
-    // The run key is a public key: 32 bytes, base64url, and it differs from run to run.
+    // The run key is an X-Wing public key: 1216 bytes, base64url, and it differs from run to run.
     let keys: Vec<&str> = list
         .iter()
         .map(|r| r["run_key"].as_str().unwrap())
@@ -120,7 +124,10 @@ fn the_host_list_is_oldest_first_and_has_every_field() {
     assert_ne!(keys[0], keys[1]);
     assert_ne!(keys[1], keys[2]);
     for key in keys {
-        assert!(hostkeys::decode_array::<32>(key).is_ok(), "{key}");
+        assert!(
+            hostkeys::decode_array::<{ hostkeys::RUN_KEY_BYTES }>(key).is_ok(),
+            "{key}"
+        );
     }
     // A denied run leaves the list.
     relay.ok(
@@ -376,13 +383,20 @@ fn a_release_for_another_run_is_release_invalid_and_makes_no_session() {
 /// Seals a plaintext of our own to the key of a run, for a run id of our choosing.
 fn forged(relay: &TestRelay, run: u64, plain: &Value, aad_run: u64) -> Value {
     let request = relay.host_request(run);
-    let run_key: [u8; 32] = hostkeys::decode_array(request["run_key"].as_str().unwrap()).unwrap();
-    let release = hostkeys::seal_release(&run_key, aad_run, plain.to_string().as_bytes()).unwrap();
-    json!({
-        "host_key": hostkeys::encode_b64(&release.host_key),
-        "nonce": hostkeys::encode_b64(&release.nonce),
-        "sealed_keys": hostkeys::encode_b64(&release.sealed_keys),
-    })
+    let offer: apassy_relay::api::HostRequestView = serde_json::from_value(request).unwrap();
+    let run_key = hostkeys::decode_b64(&offer.run_key, hostkeys::RUN_KEY_BYTES).unwrap();
+    let mut context = offer.release_context().unwrap();
+    context.run_id = aad_run;
+    let release = hostkeys::seal_release(&run_key, &context, plain.to_string().as_bytes()).unwrap();
+    let mut body = release_json(&release);
+    relay.sign_host_release(&serde_json::to_value(offer).unwrap(), &mut body);
+    body
+}
+
+fn release_json(release: &hostkeys::Release) -> Value {
+    json!({"host_proof": "", "version": hostkeys::RELEASE_VERSION, "suite": hostkeys::RELEASE_SUITE,
+        "encapped_key": hostkeys::encode_b64(&release.encapped_key),
+        "sealed_keys": hostkeys::encode_b64(&release.sealed_keys)})
 }
 
 /// The uid and the key text of each item of a host request, from the handle.
@@ -433,47 +447,48 @@ fn a_release_that_does_not_check_denies_the_run() {
             }),
         ),
         (
-            "a changed nonce",
+            "a changed version",
             Box::new(|relay, run, _| {
                 let mut body = relay.release_for(&relay.host_request(run), None);
-                let mut bytes = hostkeys::decode_b64(body["nonce"].as_str().unwrap(), 12).unwrap();
+                body["version"] = json!(1);
+                body
+            }),
+        ),
+        (
+            "a changed encapsulated key",
+            Box::new(|relay, run, _| {
+                let mut body = relay.release_for(&relay.host_request(run), None);
+                let mut bytes = hostkeys::decode_b64(
+                    body["encapped_key"].as_str().unwrap(),
+                    hostkeys::ENCAP_KEY_BYTES,
+                )
+                .unwrap();
                 bytes[0] ^= 1;
-                body["nonce"] = json!(hostkeys::encode_b64(&bytes));
+                body["encapped_key"] = json!(hostkeys::encode_b64(&bytes));
                 body
             }),
         ),
         (
-            "a changed host key",
+            "a legacy 32-byte key",
             Box::new(|relay, run, _| {
                 let mut body = relay.release_for(&relay.host_request(run), None);
-                let mut bytes =
-                    hostkeys::decode_b64(body["host_key"].as_str().unwrap(), 32).unwrap();
-                bytes[0] ^= 1;
-                body["host_key"] = json!(hostkeys::encode_b64(&bytes));
+                body["encapped_key"] = json!(hostkeys::encode_b64(&[0u8; 32]));
                 body
             }),
         ),
         (
-            "a host key that is not on the curve in a useful way (all zero)",
+            "a truncated encapsulated key",
             Box::new(|relay, run, _| {
                 let mut body = relay.release_for(&relay.host_request(run), None);
-                body["host_key"] = json!(hostkeys::encode_b64(&[0u8; 32]));
+                body["encapped_key"] = json!(hostkeys::encode_b64(&[9u8; 31]));
                 body
             }),
         ),
         (
-            "a host key of 31 bytes",
+            "a changed suite",
             Box::new(|relay, run, _| {
                 let mut body = relay.release_for(&relay.host_request(run), None);
-                body["host_key"] = json!(hostkeys::encode_b64(&[9u8; 31]));
-                body
-            }),
-        ),
-        (
-            "a nonce of 11 bytes",
-            Box::new(|relay, run, _| {
-                let mut body = relay.release_for(&relay.host_request(run), None);
-                body["nonce"] = json!(hostkeys::encode_b64(&[9u8; 11]));
+                body["suite"] = json!("X25519");
                 body
             }),
         ),
@@ -593,14 +608,19 @@ fn a_release_that_does_not_check_denies_the_run() {
             "a plaintext that is not JSON",
             Box::new(|relay, run, _| {
                 let request = relay.host_request(run);
-                let run_key: [u8; 32] =
-                    hostkeys::decode_array(request["run_key"].as_str().unwrap()).unwrap();
-                let release = hostkeys::seal_release(&run_key, run, b"not json").unwrap();
-                json!({
-                    "host_key": hostkeys::encode_b64(&release.host_key),
-                    "nonce": hostkeys::encode_b64(&release.nonce),
-                    "sealed_keys": hostkeys::encode_b64(&release.sealed_keys),
-                })
+                let offer: apassy_relay::api::HostRequestView =
+                    serde_json::from_value(request).unwrap();
+                let run_key =
+                    hostkeys::decode_b64(&offer.run_key, hostkeys::RUN_KEY_BYTES).unwrap();
+                let release = hostkeys::seal_release(
+                    &run_key,
+                    &offer.release_context().unwrap(),
+                    b"not json",
+                )
+                .unwrap();
+                let mut body = release_json(&release);
+                relay.sign_host_release(&serde_json::to_value(offer).unwrap(), &mut body);
+                body
             }),
         ),
         (
@@ -657,6 +677,155 @@ fn a_release_that_does_not_check_denies_the_run() {
 }
 
 #[test]
+fn unprovisioned_host_with_valid_classical_token_and_self_chosen_pq_key_is_refused() {
+    let relay = start(UpstreamOptions::default());
+    let team = relay.setup("staging");
+    let run = pending_run(&relay, &team, &["git", "status"]);
+    let offer: apassy_relay::api::HostRequestView =
+        serde_json::from_value(relay.host_request(run)).unwrap();
+    let keys = keys_of(&relay, run);
+    let plaintext = json!({"run_id": run, "keys": keys.iter().map(|(uid,key)| json!({"uid":uid,"key":key})).collect::<Vec<_>>()});
+    let recipient = hostkeys::decode_b64(&offer.run_key, hostkeys::RUN_KEY_BYTES).unwrap();
+    let encrypted = hostkeys::seal_release(
+        &recipient,
+        &offer.release_context().unwrap(),
+        plaintext.to_string().as_bytes(),
+    )
+    .unwrap();
+    let mut request: apassy_relay::api::ReleaseRequest =
+        serde_json::from_value(release_json(&encrypted)).unwrap();
+    apassy_relay::host_identity::SigningKey::generate()
+        .unwrap()
+        .sign_release(&offer, 1, &mut request)
+        .unwrap();
+    let (status, answer) = post_release(&relay, run, &serde_json::to_value(request).unwrap());
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(count(&relay, "host_identity_enrolled"), 0);
+    assert_eq!(count(&relay, "session_started"), 0);
+}
+
+#[test]
+fn classical_owner_token_alone_cannot_release_or_replace_host_authority() {
+    use apassy_relay::{host_identity, server::operator::Command};
+    let relay = start(UpstreamOptions::default());
+    let team = relay.setup("staging");
+    let run = pending_run(&relay, &team, &["git", "status"]);
+    let offer = relay.host_request(run);
+    let mut body = relay.release_for(&offer, None); // explicit fixture operator enrollment
+    body["host_proof"] = json!("");
+    assert_eq!(post_release(&relay, run, &body).0, 403);
+    assert_eq!(count(&relay, "session_started"), 0);
+    let attacker = host_identity::SigningKey::generate().unwrap();
+    let enrollment = attacker.enrollment(&relay.url, &relay.team_id, 1).unwrap();
+    let fingerprint = host_identity::fingerprint(attacker.public());
+    assert!(
+        relay
+            .operator(Command::HostEnroll {
+                enrollment: enrollment.clone(),
+                confirmed_fingerprint: fingerprint
+            })
+            .is_err()
+    );
+    assert!(
+        relay
+            .operator(Command::HostEnroll {
+                enrollment: enrollment.clone(),
+                confirmed_fingerprint: "unverified".into()
+            })
+            .is_err()
+    );
+    let (status, _) = relay.call(
+        "POST",
+        "/v1/host/identity",
+        Some(&relay.owner_token),
+        Some(&serde_json::to_value(enrollment).unwrap()),
+    );
+    assert_ne!(status, 200); // no remote enrollment route exists
+    let run = pending_run(&relay, &team, &["git", "status"]);
+    let offer = relay.host_request(run);
+    let mut body = relay.release_for(&offer, None);
+    let offer: apassy_relay::api::HostRequestView = serde_json::from_value(offer).unwrap();
+    let mut request: apassy_relay::api::ReleaseRequest = serde_json::from_value(body).unwrap();
+    attacker.sign_release(&offer, 1, &mut request).unwrap();
+    body = serde_json::to_value(request).unwrap();
+    assert_eq!(post_release(&relay, run, &body).0, 403);
+    assert_eq!(count(&relay, "session_started"), 0);
+    let run = pending_run(&relay, &team, &["git", "status"]);
+    relay.release_ok(run);
+}
+
+#[test]
+fn host_proof_binds_the_actual_command_and_member() {
+    let relay = start(UpstreamOptions::default());
+    let team = relay.setup("staging");
+    for wrong_member in [false, true] {
+        let run = pending_run(&relay, &team, &["git", "status"]);
+        let offer_json = relay.host_request(run);
+        let body = relay.release_for(&offer_json, None);
+        let signer = relay.enroll_host_at(&relay.dir.path().join("synthetic-host-identity"));
+        let mut offer: apassy_relay::api::HostRequestView =
+            serde_json::from_value(offer_json).unwrap();
+        if !wrong_member {
+            offer.command = vec!["different approved command".into()];
+        }
+        let mut request: apassy_relay::api::ReleaseRequest = serde_json::from_value(body).unwrap();
+        signer
+            .sign_release(&offer, if wrong_member { 2 } else { 1 }, &mut request)
+            .unwrap();
+        assert_eq!(
+            post_release(&relay, run, &serde_json::to_value(request).unwrap()).0,
+            403
+        );
+    }
+    assert_eq!(count(&relay, "session_started"), 0);
+}
+
+#[test]
+fn legacy_release_wire_is_rejected_without_opening_a_session() {
+    let relay = start(UpstreamOptions::default());
+    let team = relay.setup("staging");
+    let run = pending_run(&relay, &team, &["git", "status"]);
+    let legacy = json!({"host_key": hostkeys::encode_b64(&[9; 32]),
+        "nonce": hostkeys::encode_b64(&[9; 12]), "sealed_keys": "AAAA"});
+    assert_eq!(post_release(&relay, run, &legacy).0, 400);
+    assert_eq!(count(&relay, "session_started"), 0);
+    assert_eq!(view(&relay, &team, run)["status"], "pending");
+    relay.release_ok(run);
+}
+
+#[test]
+fn release_scope_tampering_is_rejected_on_the_http_path() {
+    let relay = start(UpstreamOptions::default());
+    let team = relay.setup("staging");
+    for field in ["release_origin", "release_team_id", "expires_at", "items"] {
+        let run = pending_run(&relay, &team, &["git", "status"]);
+        let mut offer = relay.host_request(run);
+        let keys = keys_of(&relay, run);
+        match field {
+            "expires_at" => offer[field] = json!(offer[field].as_u64().unwrap() + 1),
+            "items" => offer[field][0]["uid"] = json!("0".repeat(32)),
+            _ => offer[field] = json!("wrong-binding"),
+        }
+        let offer: apassy_relay::api::HostRequestView = serde_json::from_value(offer).unwrap();
+        let recipient = hostkeys::decode_b64(&offer.run_key, hostkeys::RUN_KEY_BYTES).unwrap();
+        let plain = json!({"run_id": run, "keys": keys.iter().map(|(uid,key)| json!({"uid":uid,"key":key})).collect::<Vec<_>>()});
+        let sealed = hostkeys::seal_release(
+            &recipient,
+            &offer.release_context().unwrap(),
+            plain.to_string().as_bytes(),
+        )
+        .unwrap();
+        let mut body = release_json(&sealed);
+        relay.sign_host_release(&serde_json::to_value(offer).unwrap(), &mut body);
+        let (status, answer) = post_release(&relay, run, &body);
+        assert_eq!(status, 403, "{field}: {answer}");
+        assert_eq!(answer["error"]["code"], "release_invalid");
+        assert_eq!(view(&relay, &team, run)["status"], "denied");
+    }
+    assert_eq!(count(&relay, "session_started"), 0);
+}
+
+#[test]
 fn a_release_body_with_an_unknown_field_or_no_json_is_a_400_and_keeps_the_key() {
     let relay = start(UpstreamOptions::default());
     let team = relay.setup("staging");
@@ -666,10 +835,10 @@ fn a_release_body_with_an_unknown_field_or_no_json_is_a_400_and_keeps_the_key() 
     extra["other"] = json!(1);
     assert_eq!(post_release(&relay, run, &extra).0, 400);
     let mut missing = good.clone();
-    missing.as_object_mut().unwrap().remove("nonce");
+    missing.as_object_mut().unwrap().remove("version");
     assert_eq!(post_release(&relay, run, &missing).0, 400);
     let mut wrong_type = good.clone();
-    wrong_type["host_key"] = json!(5);
+    wrong_type["encapped_key"] = json!(5);
     assert_eq!(post_release(&relay, run, &wrong_type).0, 400);
     let (status, _) = relay.call(
         "POST",
@@ -822,7 +991,7 @@ fn a_pending_run_ends_explicitly_at_restart_without_replaying_the_command() {
             .is_empty()
     );
     assert!(relay.host_requests().is_empty());
-    let body = json!({"host_key": "x", "nonce": "x", "sealed_keys": "x"});
+    let body = json!({"host_proof": "", "version": hostkeys::RELEASE_VERSION, "suite": hostkeys::RELEASE_SUITE, "encapped_key": "x", "sealed_keys": "x"});
     let (status, answer) = post_release(&relay, run, &body);
     assert_eq!(status, 409, "{answer}");
     assert_eq!(answer["error"]["code"], "run_not_pending");
@@ -866,12 +1035,16 @@ fn run_keys_are_made_for_every_pending_run_and_used_once() {
     // key of our own and seal to it.
     let ours = RunKey::generate().unwrap();
     let plain = json!({"run_id": a, "keys": []}).to_string();
-    let release = hostkeys::seal_release(&ours.public(), a, plain.as_bytes()).unwrap();
-    let body = json!({
-        "host_key": hostkeys::encode_b64(&release.host_key),
-        "nonce": hostkeys::encode_b64(&release.nonce),
-        "sealed_keys": hostkeys::encode_b64(&release.sealed_keys),
-    });
+    let offer: apassy_relay::api::HostRequestView =
+        serde_json::from_value(relay.host_request(a)).unwrap();
+    let release = hostkeys::seal_release(
+        &ours.public(),
+        &offer.release_context().unwrap(),
+        plain.as_bytes(),
+    )
+    .unwrap();
+    let mut body = release_json(&release);
+    relay.sign_host_release(&serde_json::to_value(offer).unwrap(), &mut body);
     let (status, answer) = post_release(&relay, a, &body);
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["error"]["code"], "release_invalid");

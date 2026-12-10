@@ -40,6 +40,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Validate owner-provisioned public service identities
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+          APASSY_WATCH_CARRIER_JSON: ${{ vars.APASSY_WATCH_CARRIER_JSON }}
+        run: python3 scripts/service-trust.py --watch-carrier --output service-trust.json
+
       # The input goes through the environment only, never into the script text.
       - name: Check and write the record
         env:
@@ -60,13 +66,17 @@ jobs:
               record = json.loads(raw)
           except json.JSONDecodeError as error:
               fail(f"The record is not JSON: {error}")
-          expected = {"format", "kind", "version", "build", "commit", "xcode", "sdk", "uploaded", "ipa_sha256", "binaries"}
+          expected = {"format", "kind", "version", "build", "commit", "xcode", "sdk", "uploaded", "ipa_sha256", "binaries", "service_identities_sha256", "watch_carrier_sha256"}
           if not isinstance(record, dict) or set(record) != expected:
               fail(f"The record must have exactly the fields {sorted(expected)}.")
-          if record["format"] != 1 or record["kind"] != "apassy-ios-build-record":
+          if record["format"] != 2 or record["kind"] != "apassy-ios-build-record":
               fail("Unknown record format or kind.")
           if record["uploaded"] is not True:
               fail("The record is of a test build (--no-upload); publish only the record of an uploaded build.")
+          trust = json.loads(Path("service-trust.json").read_text())
+          for field in ("service_identities_sha256", "watch_carrier_sha256"):
+              if record[field] != trust[field]:
+                  fail("The uploaded build does not claim the currently verified official service/Watch trust; rebuild it.")
           version, build, commit = record["version"], record["build"], record["commit"]
           if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
               fail("version must be MAJOR.MINOR.PATCH.")

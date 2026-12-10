@@ -1,8 +1,8 @@
 //! The entitlement token of Apassy Connect (contract connect-account-v1 section 10).
 //!
 //! `<payload b64u>.<signature b64u>`: the payload is the compact UTF-8 JSON of
-//! [`EntitlementClaims`], the signature is Ed25519 over
-//! `"apassy-connect entitlement v1" 0x00 <payload b64u>` with the Connect signing key,
+//! [`EntitlementClaims`], the signature is ML-DSA-65 over
+//! `"apassy-connect entitlement v2" 0x00 <payload b64u>` with the Connect signing key,
 //! whose public keys `GET /.well-known/apassy-connect.json` publishes. A service checks
 //! it with [`verify`] and never calls Connect for a request. The token is not a
 //! credential for Connect, and the Mac never sends it to the bouncer brain (the brain
@@ -13,23 +13,27 @@
 
 use std::fmt;
 
-use ring::signature::{ED25519, UnparsedPublicKey};
-use serde::Deserialize;
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::sync::decode_b64u;
 
 /// The domain of the signature.
-pub const ENTITLEMENT_TAG: &str = "apassy-connect entitlement v1";
+pub const ENTITLEMENT_TAG: &str = "apassy-connect entitlement v2";
 /// The longest life of a token: 24 hours.
 pub const MAX_LIFETIME: u64 = 86_400;
 /// How far `iat` may be ahead of the clock of the checking service.
 pub const CLOCK_SKEW: u64 = 300;
 /// A token text longer than this is refused before any decode.
-const MAX_TOKEN_CHARS: usize = 2048;
+pub const MAX_TOKEN_CHARS: usize = 8192;
+/// Fixed FIPS 204 ML-DSA-65 wire sizes.
+pub const PUBLIC_KEY_BYTES: usize = 1952;
+pub const SIGNATURE_BYTES: usize = 3309;
+pub const ENTITLEMENT_ALGORITHM: &str = "ML-DSA-65";
 
 /// A plan of the claims.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Plan {
     Personal,
@@ -38,7 +42,7 @@ pub enum Plan {
 }
 
 /// A feature of the claims, sorted by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Feature {
     Brain,
@@ -47,7 +51,7 @@ pub enum Feature {
 }
 
 /// The claims of a token. Unknown fields are refused.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntitlementClaims {
     pub v: u8,
@@ -60,24 +64,33 @@ pub struct EntitlementClaims {
     pub exp: u64,
 }
 
-/// A published key: its id and its Ed25519 public key (32 bytes).
+/// A trusted issuer key: its id and raw ML-DSA-65 public key (1952 bytes).
+/// Provision independently, or obtain it through the PQ-authenticated Connect client.
+/// Parsing a well-known document by itself does not establish issuer trust.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntitlementKey {
     pub kid: String,
-    pub public_key: [u8; 32],
+    pub public_key: Vec<u8>,
 }
 
 impl EntitlementKey {
-    /// A key of the well-known document: `alg` must be `Ed25519` and the key 32 bytes of
+    /// A key of the well-known document: `alg` must be `ML-DSA-65` and the key 1952 bytes of
     /// b64u.
     pub fn from_published(kid: &str, alg: &str, public_key_b64u: &str) -> Option<Self> {
-        if alg != "Ed25519" || kid.is_empty() || kid.len() > 64 {
+        if alg != ENTITLEMENT_ALGORITHM
+            || kid.is_empty()
+            || kid.len() > 64
+            || public_key_b64u.len() != 2603
+        {
             return None;
         }
         let bytes = decode_b64u(public_key_b64u)?;
+        if bytes.len() != PUBLIC_KEY_BYTES {
+            return None;
+        }
         Some(Self {
             kid: kid.to_owned(),
-            public_key: bytes.try_into().ok()?,
+            public_key: bytes,
         })
     }
 }
@@ -91,7 +104,7 @@ pub enum EntitlementError {
     UnknownKey,
     /// The signature does not verify.
     Signature,
-    /// `v` is not 1, `feats` is not sorted without repeats, or `exp - iat` is too long.
+    /// `v` is not 2, `feats` is not sorted without repeats, or `exp - iat` is too long.
     Claims,
     /// `now >= exp`, or `iat` is too far ahead.
     Expired,
@@ -118,7 +131,7 @@ impl fmt::Display for EntitlementError {
 impl std::error::Error for EntitlementError {}
 
 /// The claims of `token` after every check of section 10: two parts of canonical b64u, a
-/// known `kid`, the signature, strict claims, `v` 1, `now < exp`, `iat <= now + 300`,
+/// known `kid`, the signature, strict claims, `v` 2, `now < exp`, `iat <= now + 300`,
 /// `exp - iat <= 86400`, `feature` in `feats`, and `acc == account`.
 pub fn verify(
     token: &str,
@@ -155,7 +168,7 @@ pub fn verify_signed(
     };
     let payload = decode_b64u(payload_b64u).ok_or(EntitlementError::Malformed)?;
     let signature = decode_b64u(signature_b64u).ok_or(EntitlementError::Malformed)?;
-    if signature.len() != 64 {
+    if signature.len() != SIGNATURE_BYTES {
         return Err(EntitlementError::Malformed);
     }
     let claims: EntitlementClaims =
@@ -168,11 +181,11 @@ pub fn verify_signed(
     message.extend_from_slice(ENTITLEMENT_TAG.as_bytes());
     message.push(0);
     message.extend_from_slice(payload_b64u.as_bytes());
-    UnparsedPublicKey::new(&ED25519, key.public_key)
+    UnparsedPublicKey::new(&ML_DSA_65, &key.public_key)
         .verify(&message, &signature)
         .map_err(|_| EntitlementError::Signature)?;
     let sorted = claims.feats.windows(2).all(|pair| pair[0] < pair[1]);
-    if claims.v != 1
+    if claims.v != 2
         || !sorted
         || claims.exp <= claims.iat
         || claims.exp - claims.iat > MAX_LIFETIME
@@ -187,7 +200,7 @@ pub fn verify_signed(
     Ok(claims)
 }
 
-fn check_time(claims: &EntitlementClaims, now: u64) -> Result<(), EntitlementError> {
+pub fn check_time(claims: &EntitlementClaims, now: u64) -> Result<(), EntitlementError> {
     if now >= claims.exp || claims.iat > now.saturating_add(CLOCK_SKEW) {
         return Err(EntitlementError::Expired);
     }

@@ -40,6 +40,61 @@ const WATCH_KIND: char = 'W';
 /// The longest name of a watch before its key: 17 bytes.
 const MAX_SHOWN_WATCH_NAME_BYTES: usize = MAX_SHOWN_NAME_BYTES - WATCH_KIND.len_utf8();
 
+/// Bounded, versioned approval key carried separately from the legacy display name.
+/// The relay transports this capsule; only the owner-confirmed QR channel authenticates it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalLinkEnrollment {
+    pub v: u32,
+    pub key_id: String,
+    pub epoch: u64,
+    pub public_key: String,
+    pub proof: String,
+}
+
+impl ApprovalLinkEnrollment {
+    pub const MAX_JSON_BYTES: usize = 8192;
+
+    pub fn public_key_bytes(&self) -> Option<Vec<u8>> {
+        if self.v != 2
+            || self.epoch != 1
+            || !crate::relay::membership::valid_device_uuid(&self.key_id)
+            || self.public_key.len() != 2603
+        {
+            return None;
+        }
+        let key = decode_b64u(&self.public_key)?;
+        (key.len() == crate::questions::owner_approval_v2::PUBLIC_KEY_BYTES
+            && encode_b64u(&key) == self.public_key)
+            .then_some(key)
+    }
+
+    pub fn proof_bytes(&self) -> Option<Vec<u8>> {
+        if self.proof.len() != 4412 {
+            return None;
+        }
+        let proof = decode_b64u(&self.proof)?;
+        (proof.len() == crate::questions::owner_approval_v2::SIGNATURE_BYTES
+            && encode_b64u(&proof) == self.proof)
+            .then_some(proof)
+    }
+
+    pub fn valid_shape(&self) -> bool {
+        self.public_key_bytes().is_some() && self.proof_bytes().is_some()
+    }
+
+    /// Full SHA-256, never truncated to fit a display name.
+    pub fn digest(&self) -> Option<String> {
+        if !self.valid_shape() {
+            return None;
+        }
+        let canonical = serde_json::to_vec(self).ok()?;
+        Some(encode_b64u(
+            ring::digest::digest(&ring::digest::SHA256, &canonical).as_ref(),
+        ))
+    }
+}
+
 type U256 = [u64; 4];
 
 /// The prime of P-256, little-endian limbs.

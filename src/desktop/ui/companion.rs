@@ -126,7 +126,7 @@ pub(super) fn reset_sheet(app: &mut DesktopApp, ctx: &egui::Context) -> bool {
             ui,
             "Reset Pairing?",
             Some(
-                "Apassy removes every paired iPhone and makes a new certificate. Each iPhone must pair again, and an iPhone that pinned the old certificate cannot connect.",
+                "Apassy removes every Wi-Fi pairing and replaces the saved Wi-Fi identity on the next listener start. Previously paired iPhones will lose access. New Wi-Fi pairing is no longer available. After resetting, use Settings > Devices > Add a Device… > iPhone to link through Questions.",
             ),
         );
         kit::sheet_buttons(

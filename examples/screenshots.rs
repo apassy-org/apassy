@@ -44,7 +44,8 @@ use apassy::vault::{
 };
 use eframe::egui;
 
-/// The fake relay reads the app's sync module under this name.
+/// The test fakes read the app's Connect and sync modules under these names.
+use apassy::connect as connect_api;
 use apassy::sync as relay_api;
 #[path = "../tests/common/fake_connect.rs"]
 mod fake_connect;

@@ -332,6 +332,7 @@ struct TurnedOn {
 
 /// The answer of a relay call of the owner.
 enum Reply {
+    StandaloneMigration(Result<String, String>),
     TurnedOn(Box<TurnedOn>),
     Link(Result<LinkCode, SyncError>),
     Links(Result<Vec<PendingLink>, SyncError>),
@@ -339,10 +340,7 @@ enum Reply {
         qid: String,
         result: Result<(), String>,
     },
-    Confirmed {
-        link: PendingLink,
-        result: Result<DeviceView, SyncError>,
-    },
+    Confirmed(Box<ConfirmedLink>),
     Refused {
         link_id: u64,
         name: String,
@@ -390,6 +388,12 @@ enum Reply {
     Nothing,
 }
 
+struct ConfirmedLink {
+    proof: OwnerProof,
+    link: PendingLink,
+    result: Result<DeviceView, SyncError>,
+}
+
 /// The answer of "Move the relay copy to Connect".
 struct Moved {
     connect: RelaySync,
@@ -408,6 +412,8 @@ struct Running {
 
 /// "Add a Device…" while its sheet is open.
 struct AddMac {
+    standalone: bool,
+    standalone_retry: Option<PendingLink>,
     older: Vec<(crate::vault::TrustedDevice, String)>,
     /// The vault (list ID).
     id: String,
@@ -439,9 +445,36 @@ struct AddMac {
     added_device: Option<(String, TrustedDeviceKind)>,
 }
 
+const APPROVAL_PAIRING_REQUIRED: &str = "This device cannot approve requests with its old key. Update Apassy on the phone or watch, cancel this link, then choose Add a Device and scan a new code to pair its post-quantum approval key.";
+
+fn approval_pairing_allowed(add: &AddMac, link: &PendingLink) -> bool {
+    let linked = split_linked_device_name(&link.device_name).1.is_some();
+    if !linked && link.approval_enrollment.is_none() {
+        // Ordinary Mac membership does not create a phone/Watch approval row.
+        return true;
+    }
+    if link.standalone_enrollment.is_some() {
+        return false;
+    }
+    add.channel
+        .as_ref()
+        .zip(add.via.as_ref())
+        .zip(link.approval_enrollment.as_ref())
+        .is_some_and(|((channel, client), enrollment)| {
+            channel.verify_approval_enrollment(
+                client.team_id(),
+                &link.public_key,
+                &link.device_name,
+                enrollment,
+            )
+        })
+}
+
 impl AddMac {
     fn new(id: &str, error: Option<String>, via: Option<QuestionsClient>) -> Self {
         Self {
+            standalone: false,
+            standalone_retry: None,
             older: Vec::new(),
             id: id.to_owned(),
             code: None,
@@ -528,7 +561,7 @@ enum Resolved {
     /// A vault store of the account that lists this Mac: no link is used.
     Store(JoinedDevice),
     /// A relay team at that origin: the link was sent with a key of its own.
-    Link(PendingJoin),
+    Link(Arc<PendingJoin>),
 }
 
 enum Phase {
@@ -718,9 +751,26 @@ impl Departed {
     }
 }
 
+#[derive(Clone)]
+struct StandaloneSetup {
+    id: String,
+    relay: RelaySync,
+    before: Option<SyncLink>,
+    name: String,
+    team_code: Option<Zeroizing<String>>,
+    codeless: bool,
+    device: String,
+    pending: Arc<crate::sync::standalone_bootstrap::PendingBootstrap>,
+}
+
 /// The relay part of the sync state of the app.
 #[derive(Default)]
 pub(crate) struct RelayUi {
+    standalone_setup: Option<StandaloneSetup>,
+    join_writer: Option<(
+        Zeroizing<String>,
+        Arc<crate::sync::standalone_authority::SigningKey>,
+    )>,
     /// The source of "Use a vault from another Mac".
     pub(crate) source: OpenSource,
     /// The way of the "Apassy relay" sheet.
@@ -733,6 +783,8 @@ pub(crate) struct RelayUi {
     /// "Relay with a team code" on the hosted relay (plan s7 unit S0): the team code
     /// field instead of a relay copy without a code.
     pub(crate) with_code: bool,
+    /// Explicit operator-enabled codeless setup on a self-hosted relay only.
+    selfhost_codeless: bool,
     /// The name of this Mac on the relay.
     pub(crate) device_input: String,
     /// The pasted link from the other Mac.
@@ -1046,8 +1098,8 @@ const HOSTED_STORE_WORDS: &str = concat!(
 
 /// Whether "New relay copy" asks for a team code (plan s7 unit S0): on the hosted relay
 /// (an empty address is the hosted one) only when the owner chose "Relay with a team
-/// code"; on a relay that the owner runs always, since its operator decides whether
-/// Connect teams get relay sync.
+/// code"; on a relay that the owner runs by default. The separate explicit
+/// operator-enabled code-free option in the setup sheet may override that default.
 pub(crate) fn needs_team_code(url_input: &str, with_code: bool) -> bool {
     let url = match url_input.trim() {
         "" => DEFAULT_RELAY_URL,
@@ -1593,16 +1645,23 @@ impl DesktopApp {
     /// Show the answer of a relay call of the vault `id`.
     fn relay_apply(&mut self, id: &str, reply: Reply) {
         match reply {
+            Reply::StandaloneMigration(result) => match result {
+                Ok(message) => {
+                    self.sync.relay.standalone_setup = None;
+                    self.set_ok(message);
+                    self.sync_track_open_vault();
+                }
+                Err(message) => self.set_err(message),
+            },
             Reply::TurnedOn(turned_on) => self.relay_turned_on(id, *turned_on),
             Reply::Link(result) => {
                 if let Some(add) = self.sync.relay.add.as_mut().filter(|add| add.id == id) {
                     match result {
                         Ok(code) => {
-                            add.channel = add
-                                .via
-                                .as_ref()
-                                .and_then(|_| crate::host::pairing::code_channel(&code));
-                            if add.via.is_some() && add.channel.is_none() {
+                            add.channel = (add.standalone || add.via.is_some())
+                                .then(|| crate::host::pairing::code_channel(&code))
+                                .flatten();
+                            if (add.standalone || add.via.is_some()) && add.channel.is_none() {
                                 add.error = Some(
                                     "Could not make a secure pairing code. Try again.".to_owned(),
                                 );
@@ -1673,19 +1732,72 @@ impl DesktopApp {
                     match result {
                         Ok(mut links) => {
                             if let (Some(channel), Some(client)) = (&add.channel, &add.via) {
-                                links.retain(|link| {
-                                    crate::host::pairing::handoff_words(channel, client, link)
-                                        .is_some()
-                                });
+                                for link in &mut links {
+                                    if crate::host::pairing::handoff_words(channel, client, link)
+                                        .is_none()
+                                    {
+                                        link.safety = None;
+                                    }
+                                }
+                            }
+                            if add.standalone {
+                                if let Some(retry) = add
+                                    .standalone_retry
+                                    .as_ref()
+                                    .filter(|l| l.expires_at > kit::now())
+                                    && !links.iter().any(|link| link.id == retry.id)
+                                {
+                                    links.push(retry.clone());
+                                }
+                                if let Some(channel) = &add.channel {
+                                    for link in &mut links {
+                                        link.safety = link
+                                            .standalone_enrollment
+                                            .as_ref()
+                                            .filter(|e| {
+                                                e.verifies(
+                                                    channel,
+                                                    &link.public_key,
+                                                    &link.device_name,
+                                                )
+                                            })
+                                            .and_then(|e| {
+                                                channel.mac_safety(
+                                                    channel.team_id()?,
+                                                    &link.public_key,
+                                                    &format!(
+                                                        "{}\0standalone-v2:{}",
+                                                        link.device_name,
+                                                        e.digest()?
+                                                    ),
+                                                )
+                                            });
+                                    }
+                                }
+                            }
+                            let rejected = links
+                                .iter()
+                                .any(|link| !approval_pairing_allowed(add, link));
+                            for link in &mut links {
+                                if !approval_pairing_allowed(add, link) {
+                                    link.safety = None;
+                                }
                             }
                             add.links = links;
-                            add.error = None;
+                            add.error = rejected.then(|| APPROVAL_PAIRING_REQUIRED.to_owned());
                         }
                         Err(error) => add.error = Some(call_error(error)),
                     }
                 }
             }
-            Reply::Confirmed { link, result } => self.relay_confirmed(id, &link, result),
+            Reply::Confirmed(confirmed) => {
+                let ConfirmedLink {
+                    link,
+                    result,
+                    proof,
+                } = *confirmed;
+                self.relay_confirmed(id, &link, result, proof);
+            }
             Reply::Refused {
                 link_id,
                 name,
@@ -1983,6 +2095,16 @@ impl DesktopApp {
     /// copy has another passphrase asks for it; any other failed join removes its
     /// device.
     fn relay_turned_on(&mut self, id: &str, turned_on: TurnedOn) {
+        if turned_on.result.is_ok()
+            && self
+                .sync
+                .relay
+                .standalone_setup
+                .as_ref()
+                .is_some_and(|setup| setup.id == id)
+        {
+            self.sync.relay.standalone_setup = None;
+        }
         let TurnedOn {
             relay,
             name,
@@ -2193,6 +2315,8 @@ impl DesktopApp {
         relay.link_input.zeroize();
         relay.pair_input.zeroize();
         relay.join_key = None;
+        relay.standalone_setup = None;
+        relay.join_writer = None;
         // A lock ends the calls of "Add an iPhone…" at once.
         if let Some(client) = relay.add.take().and_then(|add| add.via) {
             client.close();
@@ -2312,26 +2436,7 @@ impl DesktopApp {
             return Ok(());
         }
         let relay = self.relay_staged(&entry, &url);
-        let before = entry.sync.clone();
-        let slot = self.relay_slot();
-        let name = entry.name;
-        let job = relay.clone();
-        self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
-            let result =
-                relay.create_team_shared(&slot, same_file(&relay), &name, &team_code, &device);
-            Reply::TurnedOn(Box::new(TurnedOn {
-                relay: job,
-                name,
-                joined: false,
-                before,
-                result,
-                device: None,
-                typed: false,
-                rekeyed: false,
-                refused: None,
-            }))
-        });
-        Ok(())
+        self.relay_prepare_standalone(id, relay, entry, Some(team_code), device, false)
     }
 
     /// Turn on relay sync for the open, unlocked vault `id` on the owner's own node ("Your
@@ -2367,26 +2472,239 @@ impl DesktopApp {
             return Ok(());
         }
         let relay = self.relay_staged(&entry, &url);
-        let before = entry.sync.clone();
-        let slot = self.relay_slot();
-        let name = entry.name;
-        let job = relay.clone();
-        self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
-            let result =
-                relay.create_team_shared(&slot, same_file(&relay), &name, &team_code, &device);
-            Reply::TurnedOn(Box::new(TurnedOn {
-                relay: job,
-                name,
-                joined: false,
-                before,
-                result,
-                device: None,
-                typed: false,
-                rekeyed: false,
-                refused: None,
-            }))
+        self.relay_prepare_standalone(id, relay, entry, Some(team_code), device, false)
+    }
+
+    fn relay_prepare_standalone(
+        &mut self,
+        id: &str,
+        relay: RelaySync,
+        entry: VaultEntry,
+        team_code: Option<Zeroizing<String>>,
+        device: String,
+        codeless: bool,
+    ) -> Result<(), String> {
+        let url = relay.config().relay_url().map_err(|e| e.to_string())?;
+        // Retry the same local keys and root after an unanswered creation/install.
+        let previous = self.sync.relay.standalone_setup.as_ref().filter(|old| {
+            old.id == id
+                && old.team_code == team_code
+                && old.codeless == codeless
+                && old.device == device
+                && old.relay.config().relay_url().ok().as_ref() == Some(&url)
         });
+        let pending = if let Some(old) = previous {
+            Arc::clone(&old.pending)
+        } else if team_code.is_some() || codeless {
+            let scope_text = Zeroizing::new(format!(
+                "{}\0{}\0{}",
+                url.as_str(),
+                id,
+                team_code
+                    .as_deref()
+                    .map(|v| v.as_str())
+                    .unwrap_or("codeless-sync-v2")
+            ));
+            let scope = crate::sync::sha256_hex(scope_text.as_bytes());
+            Arc::new(
+                crate::sync::standalone_bootstrap::PendingBootstrap::load_or_new(&url, &scope)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            let state = relay
+                .state()
+                .map_err(|e| e.to_string())?
+                .ok_or("No local sync checkpoint is available. Enroll this device again.")?;
+            Arc::new(
+                self.host
+                    .session
+                    .with_vault(|vault| {
+                        crate::sync::standalone_bootstrap::PendingBootstrap::migration(
+                            &url, vault, &state,
+                        )
+                    })
+                    .ok_or("Unlock the vault first.")?
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        let action = pending.action();
+        self.sync.relay.standalone_setup = Some(StandaloneSetup {
+            id: id.to_owned(),
+            relay,
+            before: entry.sync,
+            name: entry.name,
+            team_code,
+            codeless,
+            device,
+            pending,
+        });
+        self.ask_owner(
+            OwnerRequest::AuthorizeStandaloneSync {
+                vault: id.to_owned(),
+                action,
+            },
+            None,
+        );
         Ok(())
+    }
+
+    pub(crate) fn relay_authorize_standalone(&mut self, id: &str, proof: OwnerProof) {
+        let Some(setup) = self
+            .sync
+            .relay
+            .standalone_setup
+            .as_ref()
+            .filter(|s| s.id == id)
+            .cloned()
+        else {
+            self.set_err("This sync setup expired. Start it again.");
+            return;
+        };
+        if setup.codeless {
+            let slot = self.relay_slot();
+            let relay = setup.relay;
+            let job = relay.clone();
+            self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
+                use crate::relay::connect::ConnectError;
+                let (result, refused) = match relay.create_team_standalone_codeless_shared(
+                    &slot,
+                    same_file(&relay),
+                    &setup.name,
+                    &setup.pending,
+                    &proof,
+                ) {
+                    Ok(report) => (Ok(report), None),
+                    Err(ConnectError::Sync(error)) => (Err(error), None),
+                    Err(other) => (
+                        Err(SyncError::Relay(RelayRefusal::Error)),
+                        Some(other.to_string()),
+                    ),
+                };
+                Reply::TurnedOn(Box::new(TurnedOn {
+                    relay: job,
+                    name: setup.name,
+                    joined: false,
+                    before: setup.before,
+                    result,
+                    device: None,
+                    typed: false,
+                    rekeyed: false,
+                    refused,
+                }))
+            });
+        } else if let Some(team_code) = setup.team_code {
+            let slot = self.relay_slot();
+            let relay = setup.relay;
+            let job = relay.clone();
+            self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
+                let result = relay.create_team_standalone_shared(
+                    &slot,
+                    same_file(&relay),
+                    &setup.name,
+                    &team_code,
+                    &setup.device,
+                    &setup.pending,
+                    &proof,
+                );
+                Reply::TurnedOn(Box::new(TurnedOn {
+                    relay: job,
+                    name: setup.name,
+                    joined: false,
+                    before: setup.before,
+                    result,
+                    device: None,
+                    typed: false,
+                    rekeyed: false,
+                    refused: None,
+                }))
+            });
+        } else {
+            let result = self.host.session.with_vault(|vault| {
+                // Recheck local state immediately before exporting a migration.
+                let state = setup.relay.state()?.ok_or(SyncError::NotEnabled)?;
+                if let OwnerAction::AuthorizeStandaloneSync {
+                    checkpoint: Some((vault_id, version, hash)),
+                    ..
+                } = setup.pending.action()
+                {
+                    if state.vault_id != vault_id
+                        || state.last_remote_version != version
+                        || state.last_head_sha256.as_deref() != Some(&hash)
+                    {
+                        return Err(SyncError::StaleCopy);
+                    }
+                } else {
+                    return Err(SyncError::StandaloneEnrollmentRequired);
+                }
+                setup.pending.prepare_migration(&proof, &vault.epoch())
+            });
+            match result {
+                Some(Ok(package)) => {
+                    let path = crate::paths::data_dir()
+                        .join(format!("sync-authority-{}.json", package.pin.scope.team_id));
+                    let written = (|| -> Result<(), std::io::Error> {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let bytes = serde_json::to_vec_pretty(&package)?;
+                        let mut file = match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&path)
+                        {
+                            Ok(file) => file,
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                if std::fs::symlink_metadata(&path)?.is_file()
+                                    && std::fs::read(&path)? == bytes
+                                {
+                                    return Ok(());
+                                }
+                                return Err(error);
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        file.write_all(&bytes)?;
+                        file.sync_all()
+                    })();
+                    if let Err(error) = written {
+                        self.set_err(format!(
+                            "The public enrollment package could not be saved: {error}."
+                        ));
+                    } else {
+                        let slot = self.relay_slot();
+                        self.relay_spawn(id, Job::Confirm, move || {
+                            let activation=setup.pending.activate_migration(&package);
+                            if let Err(error)=activation {
+                                return Reply::StandaloneMigration(Err(format!("Public sync enrollment saved to {}. On your node run apassy sync-authority --file FILE --confirm-root {}. Compare this full root fingerprint here before confirming. Then choose Upgrade node sync authority again to finish. Activation is not complete: {error}",path.display(),package.pin.root_sha256)));
+                            }
+                            let result=(|| -> Result<String,String> {
+                                let mut guard=lock(&slot);
+                                let vault=guard.as_mut().filter(|v|same_file(&setup.relay)(v)).ok_or("Unlock this vault again to finish enrollment.")?;
+                                proof.check(&setup.pending.action(),&vault.epoch()).map_err(|e|e.message().to_owned())?;
+                                let OwnerAction::AuthorizeStandaloneSync {origin,team_id,device_id,identity,..}=setup.pending.action() else { return Err("The enrollment action changed.".into()); };
+                                let identity=crate::sync::decode_b64u(&identity).ok_or("The device identity is invalid.")?;
+                                vault.complete_standalone_sync_reenrollment(&origin,&team_id,device_id,&identity).map_err(|e|e.to_string())?;
+                                Ok("The node sync authority is verified. Your vault and identifiers are preserved. Retry Sync Now.".into())
+                            })();
+                            Reply::StandaloneMigration(result)
+                        });
+                    }
+                }
+                Some(Err(error)) => self.set_err(error.to_string()),
+                None => self.set_err("Unlock the vault first."),
+            }
+        }
+    }
+
+    pub(crate) fn relay_migrate_standalone(&mut self, id: &str) {
+        let result = (|| {
+            let entry = self.relay_target(id)?;
+            let relay = self.relay_of(id).ok_or("Sync is not enabled.")?;
+            self.relay_prepare_standalone(id, relay, entry, None, device_name(), false)
+        })();
+        if let Err(error) = result {
+            self.set_err(error);
+        }
     }
 
     /// Turn on relay sync for the open, unlocked vault `id` without a team code (plans
@@ -2409,34 +2727,22 @@ impl DesktopApp {
             return Ok(());
         }
         let relay = self.relay_staged(&entry, &url);
-        let before = entry.sync.clone();
-        let slot = self.relay_slot();
-        let name = entry.name;
-        let job = relay.clone();
-        self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
-            use crate::relay::connect::ConnectError;
-            let (result, refused) =
-                match relay.create_team_codeless_shared(&slot, same_file(&relay), &name, &device) {
-                    Ok(report) => (Ok(report), None),
-                    Err(ConnectError::Sync(error)) => (Err(error), None),
-                    Err(other) => (
-                        Err(SyncError::Relay(RelayRefusal::Error)),
-                        Some(other.to_string()),
-                    ),
-                };
-            Reply::TurnedOn(Box::new(TurnedOn {
-                relay: job,
-                name,
-                joined: false,
-                before,
-                result,
-                device: None,
-                typed: false,
-                rekeyed: false,
-                refused,
-            }))
-        });
-        Ok(())
+        if crate::relay::membership::on_hosted_relay(url.as_str()) {
+            return Err(SyncError::Relay(RelayRefusal::FreeEnded).to_string());
+        }
+        let fresh = self
+            .host
+            .session
+            .with_vault(|vault| -> Result<bool, crate::vault::VaultError> {
+                Ok(vault.pending_connect()?.is_none()
+                    && crate::relay::membership::existing_questions_team(vault)?.is_none())
+            })
+            .ok_or("Unlock this vault first.")?
+            .map_err(|error| error.to_string())?;
+        if !fresh {
+            return Err("This vault has an existing connection or pending attempt. Complete its explicit owner-authorized enrollment; creating another team would lose that identity.".into());
+        }
+        self.relay_prepare_standalone(id, relay, entry, None, device, true)
     }
 
     /// Turn on the sync of the open, unlocked vault `id` through Apassy Connect with the
@@ -3696,6 +4002,9 @@ impl DesktopApp {
             ready.as_ref().err().map(|error| call_error(*error)),
             None,
         ));
+        if let Some(add) = self.sync.relay.add.as_mut() {
+            add.standalone = ready.as_ref().is_ok_and(|r| r.is_standalone_sync());
+        }
         if let Ok(relay) = ready {
             self.relay_spawn(id, Job::NewLink, move || {
                 Reply::Link(relay.create_link(KeySource::Memory))
@@ -3836,19 +4145,23 @@ impl DesktopApp {
         let Some(add) = self.sync.relay.add.as_ref() else {
             return;
         };
-        let Some(link) = add
-            .links
-            .iter()
-            .find(|link| link.id == link_id && link.safety.is_some())
-        else {
+        let Some(link) = add.links.iter().find(|link| link.id == link_id) else {
             return;
         };
+        if !approval_pairing_allowed(add, link) {
+            self.set_err(APPROVAL_PAIRING_REQUIRED);
+            return;
+        }
+        if link.safety.is_none() {
+            return;
+        }
         let request = if add.via.is_some() {
             OwnerRequest::ConfirmQuestionsDevice {
                 vault: add.id.clone(),
                 link_id,
                 device_name: link.device_name.clone(),
                 public_key: link.public_key.clone(),
+                approval_enrollment_digest: link.enrollment_digest(),
             }
         } else {
             OwnerRequest::ConfirmSyncDevice {
@@ -3856,6 +4169,7 @@ impl DesktopApp {
                 link_id,
                 device_name: link.device_name.clone(),
                 public_key: link.public_key.clone(),
+                approval_enrollment_digest: link.enrollment_digest(),
             }
         };
         self.ask_owner(request, ctx);
@@ -3882,10 +4196,15 @@ impl DesktopApp {
             self.set_err("This pairing code expired. Make a new code.");
             return;
         }
+        if add.is_none_or(|add| !approval_pairing_allowed(add, &link)) {
+            self.set_err(APPROVAL_PAIRING_REQUIRED);
+            return;
+        }
         let expected = OwnerAction::ConfirmSyncDevice {
             link_id,
             device_name: link.device_name.clone(),
             public_key: link.public_key.clone(),
+            approval_enrollment_digest: link.enrollment_digest(),
         };
         let relay = match via {
             Some(_) => None,
@@ -3912,13 +4231,28 @@ impl DesktopApp {
                 return;
             }
         }
+        if link.standalone_enrollment.is_some()
+            && let Some(add) = self.sync.relay.add.as_mut()
+        {
+            add.standalone_retry = Some(link.clone());
+        }
+        let channel = self.sync.relay.add.as_ref().and_then(|a| a.channel.clone());
+        let epoch = self.host.session.epoch();
         self.relay_spawn(id, Job::Confirm, move || {
             let result = match (relay, via) {
-                (Some(relay), _) => relay.confirm_link(KeySource::Memory, &link),
+                (Some(relay), _) => match (channel.as_ref(), epoch.as_ref()) {
+                    (Some(channel), Some(epoch)) if link.standalone_enrollment.is_some() => relay
+                        .confirm_standalone_link(KeySource::Memory, &link, channel, &proof, epoch),
+                    _ => relay.confirm_link(KeySource::Memory, &link),
+                },
                 (None, Some(client)) => client.confirm_link(&link).map(team_device_view),
                 (None, None) => Err(SyncError::NotEnabled),
             };
-            Reply::Confirmed { link, result }
+            Reply::Confirmed(Box::new(ConfirmedLink {
+                link,
+                result,
+                proof,
+            }))
         });
     }
 
@@ -3928,11 +4262,31 @@ impl DesktopApp {
         id: &str,
         link: &PendingLink,
         result: Result<DeviceView, SyncError>,
+        proof: OwnerProof,
     ) {
+        let expected = OwnerAction::ConfirmSyncDevice {
+            link_id: link.id,
+            device_name: link.device_name.clone(),
+            public_key: link.public_key.clone(),
+            approval_enrollment_digest: link.enrollment_digest(),
+        };
+        if link.expires_at <= kit::now()
+            || !self.relay_open(id)
+            || !matches!(
+                self.host
+                    .session
+                    .with_vault(|vault| proof.check(&expected, &vault.epoch())),
+                Some(Ok(()))
+            )
+        {
+            self.set_err("The vault or pairing confirmation changed. Pair again with a new code.");
+            return;
+        }
         let link_id = link.id;
         let forget_link = |app: &mut Self| {
             if let Some(add) = app.sync.relay.add.as_mut().filter(|add| add.id == id) {
                 add.links.retain(|link| link.id != link_id);
+                add.standalone_retry = None;
             }
         };
         match result {
@@ -3951,7 +4305,7 @@ impl DesktopApp {
                 // row of an iPhone or an Apple Watch is written here, from them
                 // (relay-questions-v1 section 5.2). A Mac writes its own row after its
                 // own owner check.
-                let iphone = self.relay_register_linked(id, link, device.id);
+                let iphone = self.relay_register_linked(id, link, device.id, &proof);
                 if matches!(&iphone, Some(Ok(()))) {
                     // A device in the node team of a move: the approvals move now.
                     let team = self
@@ -3989,6 +4343,7 @@ impl DesktopApp {
                         if let Some(team) = team {
                             let sealed = self.host.session.with_vault(|vault| {
                                 crate::host::pairing::seal_handoff(vault, &channel, &team, link)
+
                             });
                             match sealed {
                                 Some(Ok(sealed)) => {
@@ -4052,6 +4407,7 @@ impl DesktopApp {
                     " does not match. Nothing was added."
                 ));
             }
+            Err(error) if link.standalone_enrollment.is_some() => self.set_err(format!("Device enrollment has not finished. Keep this screen open and confirm this same device again to retry. {}",call_error(error))),
             Err(error) => self.set_err(format!("Nothing was added. {}", call_error(error))),
         }
     }
@@ -4065,6 +4421,7 @@ impl DesktopApp {
         id: &str,
         link: &PendingLink,
         device_id: u64,
+        proof: &OwnerProof,
     ) -> Option<Result<(), SyncError>> {
         let (name, found) = split_linked_device_name(&link.device_name);
         let kind = match found?.0 {
@@ -4082,18 +4439,27 @@ impl DesktopApp {
         if !self.relay_open(id) {
             return Some(Err(SyncError::Vault(VaultErrorKind::Locked)));
         }
+        let channel = self
+            .sync
+            .relay
+            .add
+            .as_ref()
+            .filter(|add| add.id == id)
+            .and_then(|add| add.channel.clone());
+        let Some(channel) = channel else {
+            return Some(Err(SyncError::Vault(VaultErrorKind::InvalidInput)));
+        };
         let mut older = Vec::new();
         let written = self.host.session.with_vault(|vault| {
             let team = match via_team {
                 Some(team) => team,
                 None => vault.relay_device()?.ok_or(SyncError::NotEnabled)?.team_id,
             };
-            crate::relay::membership::register_linked_device(
-                vault,
-                &team,
-                device_id,
-                &link.device_name,
-                &link.public_key,
+            if channel.team_id() != Some(team.as_str()) {
+                return Err(SyncError::Vault(VaultErrorKind::InvalidInput));
+            }
+            crate::relay::membership::register_approval_device(
+                vault, &channel, link, device_id, proof,
             )?;
             older = older_devices(
                 vault.trusted_devices()?,
@@ -4159,9 +4525,26 @@ impl DesktopApp {
         }
     }
 
-    /// Remove another Mac from the relay team, after the confirmation of "Devices…". It
-    /// needs no owner check: it only takes authority away (contract section 9).
+    /// Remove another Mac from the relay team after the confirmation in Devices.
+    /// Standalone writers require a fresh owner check before a signed revocation.
     fn relay_remove_device(&mut self, id: &str, device_id: u64, name: &str) {
+        if let Ok(relay) = self.relay_ready(id)
+            && relay.is_standalone_sync()
+        {
+            match relay.standalone_revoke_action(KeySource::Memory, device_id, name) {
+                Ok(action) => self.ask_owner(
+                    OwnerRequest::RevokeStandaloneSync {
+                        vault: id.into(),
+                        device_id,
+                        device_name: name.into(),
+                        action,
+                    },
+                    None,
+                ),
+                Err(error) => self.set_err(call_error(error)),
+            }
+            return;
+        }
         let name = name.to_owned();
         // The device leaves the questions too, whatever the relay answers: its trusted
         // device of the sync team is removed, and the vault gets a new question key.
@@ -4175,6 +4558,51 @@ impl DesktopApp {
             }),
             Err(error) => self.set_err(format!("“{name}” is not removed. {}", call_error(error))),
         }
+    }
+
+    pub(crate) fn relay_revoke_standalone(
+        &mut self,
+        id: &str,
+        device_id: u64,
+        name: &str,
+        proof: OwnerProof,
+    ) {
+        let Some(epoch) = self.host.session.epoch() else {
+            self.set_err("Unlock the vault first.");
+            return;
+        };
+        let relay = match self.relay_ready(id) {
+            Ok(relay) => relay,
+            Err(error) => {
+                self.set_err(call_error(error));
+                return;
+            }
+        };
+        let checked = relay
+            .standalone_revoke_action(KeySource::Memory, device_id, name)
+            .and_then(|action| {
+                proof
+                    .check(&action, &epoch)
+                    .map_err(|_| SyncError::StandaloneAuthorityChanged)
+            });
+        if let Err(error) = checked {
+            self.set_err(call_error(error));
+            return;
+        }
+        if self.relay_open(id) && self.questions_forget_relay_device(device_id).is_some() {
+            self.wake_questions();
+        }
+        let name = name.to_owned();
+        self.relay_spawn(id, Job::Remove, move || Reply::Removed {
+            name: name.clone(),
+            result: relay.revoke_standalone_device(
+                KeySource::Memory,
+                device_id,
+                &name,
+                &proof,
+                &epoch,
+            ),
+        });
     }
 
     /// Whether this Mac is the last device of the team, for "Turn off…".
@@ -4280,6 +4708,27 @@ impl DesktopApp {
             }
         };
         let team = link_code_team(&code).unwrap_or_default().to_owned();
+        let writer = if account.is_none() {
+            let existing = relay
+                .join_writer
+                .as_ref()
+                .filter(|(old, _)| old.as_str() == code.as_str())
+                .map(|(_, key)| Arc::clone(key));
+            let writer = match existing {
+                Some(writer) => writer,
+                None => match crate::sync::standalone_authority::SigningKey::generate() {
+                    Ok(key) => Arc::new(key),
+                    Err(_) => {
+                        relay.join_error = Some("Could not create this device's sync key.".into());
+                        return;
+                    }
+                },
+            };
+            relay.join_writer = Some((code.clone(), Arc::clone(&writer)));
+            Some(writer)
+        } else {
+            None
+        };
         relay.join_key = key.pkcs8().map(|pkcs8| (code, pkcs8.clone()));
         self.relay_join_cancel();
         if let Some(account) = account {
@@ -4310,7 +4759,7 @@ impl DesktopApp {
                 match store {
                     Some(joined) => Ok(Resolved::Store(joined)),
                     None => PendingJoin::request_with_key(&text, &url_field, &device, key)
-                        .map(Resolved::Link)
+                        .map(|pending| Resolved::Link(Arc::new(pending)))
                         .map_err(join_error),
                 }
             });
@@ -4324,7 +4773,13 @@ impl DesktopApp {
             return;
         }
         let task = Task::spawn(ctx.cloned(), move || {
-            PendingJoin::request_with_key(&text, &url_field, &device, key)
+            PendingJoin::request_standalone_with_key(
+                &text,
+                &url_field,
+                &device,
+                key,
+                writer.ok_or(SyncError::StandaloneEnrollmentRequired)?,
+            )
         });
         self.sync.relay.join = Some(Join {
             target,
@@ -4350,6 +4805,10 @@ impl DesktopApp {
             drop(joined);
             return;
         }
+        if joined.needs_owner_revocation() {
+            self.set_err("This device was already authorized. On the owner device, open Devices and remove it to revoke its sync key.");
+            return;
+        }
         self.relay_end(move || match sole(joined) {
             Some(device) => {
                 device.cancel();
@@ -4364,6 +4823,7 @@ impl DesktopApp {
     fn relay_end_pending(&mut self, pending: Arc<PendingJoin>) {
         self.relay_end(move || match sole(pending).map(PendingJoin::cancel) {
             Some(Ok(())) => None,
+            Some(Err(SyncError::StandaloneAuthorityChanged)) => Some("This device was already confirmed. Remove it in Devices on the owner device to revoke its sync key.".to_owned()),
             Some(Err(_)) | None => Some(NOT_CANCELLED.to_owned()),
         });
     }
@@ -4401,7 +4861,11 @@ impl DesktopApp {
                     }
                     TaskPoll::Waiting => return Some(NOT_CANCELLED.to_owned()),
                     TaskPoll::Done(Ok(Resolved::Link(pending))) => {
-                        return pending.cancel().err().map(|_| NOT_CANCELLED.to_owned());
+                        return match sole(pending).map(PendingJoin::cancel) {
+                            Some(Ok(())) => None,
+                            Some(Err(SyncError::StandaloneAuthorityChanged)) => Some("This device was already confirmed. Remove it in Devices on the owner device to revoke its sync key.".to_owned()),
+                            Some(Err(_)) | None => Some(NOT_CANCELLED.to_owned()),
+                        };
                     }
                     TaskPoll::Done(_) | TaskPoll::Lost => return None,
                 }
@@ -4524,7 +4988,7 @@ impl DesktopApp {
                     team.clone_from(&pending.team);
                     safety.clone_from(&pending.safety);
                     Some(Phase::Waiting {
-                        pending: Arc::new(pending),
+                        pending,
                         poll: None,
                         next_poll: now + POLL_EVERY,
                     })
@@ -5656,9 +6120,12 @@ pub(super) fn setup_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vau
             (SetupMode::NewCopy, None) => {
                 // The hosted relay needs no team code (plan s7 unit S0).
                 let hosted = !needs_team_code(&app.sync.relay.url_input, false);
-                let code = needs_team_code(&app.sync.relay.url_input, app.sync.relay.with_code);
+                let code = needs_team_code(&app.sync.relay.url_input, app.sync.relay.with_code)
+                    && !(app.sync.relay.selfhost_codeless && !hosted);
                 let words = if code {
-                    concat!("The operator of the relay gives you a team code. It works once. Apassy makes a key for this ", crate::computer!(), " and keeps it in the vault.").to_owned()
+                    concat!("The operator of the relay gives you a team code. It works once. Apassy makes a key for this ", crate::computer!(), " and keeps its sync authority keys on this device.").to_owned()
+                } else if !hosted {
+                    "Your relay operator must enable code-free teams and sync storage. Apassy asks you to authorize this device's root, then uploads only the encrypted vault copy.".to_owned()
                 } else {
                     codeless_copy_words()
                 };
@@ -5677,6 +6144,9 @@ pub(super) fn setup_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vau
                             Some("For a team code from the operator of the relay."),
                             &mut app.sync.relay.with_code,
                         );
+                    }
+                    if !hosted {
+                        s.toggle("Operator enabled code-free setup", Some("Use only when your relay operator enabled code-free teams and sync storage. The relay's existing limits still apply."), &mut app.sync.relay.selfhost_codeless);
                     }
                     // A one-time secret: masked, and erased after each try.
                     if code {
@@ -5806,7 +6276,11 @@ pub(super) fn setup_sheet(app: &mut DesktopApp, ctx: &egui::Context, entry: &Vau
         if let Err(text) = app.relay_enable_node(&entry.id, &link, &device) {
             app.set_err(text);
         }
-    } else if turn_on && !needs_team_code(&app.sync.relay.url_input, app.sync.relay.with_code) {
+    } else if turn_on
+        && (!needs_team_code(&app.sync.relay.url_input, app.sync.relay.with_code)
+            || (app.sync.relay.selfhost_codeless
+                && !crate::relay::membership::on_hosted_relay(app.sync.relay.url_input.trim())))
+    {
         let (url, device) = (
             app.sync.relay.url_input.clone(),
             app.sync.relay.device_input.clone(),
@@ -6023,10 +6497,11 @@ pub(super) fn add_mac_sheet(
                     let bound_words = app.sync.relay.add.as_ref().and_then(|add| {
                         let channel = add.channel.as_ref()?;
                         let client = add.via.as_ref()?;
-                        channel.mac_safety(
+                        channel.mac_safety_with_enrollment(
                             client.team_id(),
                             &pending.public_key,
                             &pending.device_name,
+                            pending.approval_enrollment.as_ref(),
                         )
                     });
                     if watch {
@@ -6168,7 +6643,12 @@ fn questions_add_sheet(
         let add = app.sync.relay.add.as_ref()?;
         let channel = add.channel.as_ref()?;
         let client = add.via.as_ref()?;
-        channel.mac_safety(client.team_id(), &pending.public_key, &pending.device_name)
+        channel.mac_safety_with_enrollment(
+            client.team_id(),
+            &pending.public_key,
+            &pending.device_name,
+            pending.approval_enrollment.as_ref(),
+        )
     });
     let mut choice = None;
     let mut check = false;

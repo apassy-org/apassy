@@ -788,12 +788,8 @@ fn an_item_without_a_sealed_value_fails_closed_on_the_http_release() {
     // A host that has some key for the uid: the release still fails closed.
     let host = relay.host_request(run);
     let key = hostkeys::new_key().unwrap();
-    let body = release_body(
-        host["run_key"].as_str().unwrap(),
-        run,
-        &[(uid.clone(), &key)],
-        None,
-    );
+    let mut body = release_body(&host, &[(uid.clone(), &key)], None);
+    relay.sign_host_release(&host, &mut body);
     relay.fails(
         "POST",
         &format!("/v1/host/requests/{run}/release"),

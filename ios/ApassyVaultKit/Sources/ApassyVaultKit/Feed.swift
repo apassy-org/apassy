@@ -34,6 +34,7 @@ public struct FeedVault: Decodable, Sendable, Equatable, Identifiable {
     public var registered: Bool
     /// The row has an answer key: it can send the Face ID kinds (`never`, `always_ask`).
     public var answerKey: Bool
+    public var ownerApproval: AccessOwnerApproval?
     /// The code of the last relay call of this vault that failed (`feed_unavailable`,
     /// `relay_unreachable`, `removed`, …), until one works.
     public var error: String?
@@ -46,13 +47,14 @@ public struct FeedVault: Decodable, Sendable, Equatable, Identifiable {
 
     public init(
         vaultID: String, vaultName: String, teamID: String, registered: Bool = true, answerKey: Bool = true,
-        error: String? = nil, relayEnded: Bool = false, macs: [FeedMac]
+        error: String? = nil, relayEnded: Bool = false, macs: [FeedMac], ownerApproval: AccessOwnerApproval? = nil
     ) {
         self.vaultID = vaultID
         self.vaultName = vaultName
         self.teamID = teamID
         self.registered = registered
         self.answerKey = answerKey
+        self.ownerApproval = ownerApproval
         self.error = error
         self.relayEnded = relayEnded
         self.macs = macs
@@ -65,6 +67,7 @@ public struct FeedVault: Decodable, Sendable, Equatable, Identifiable {
         case vaultName = "vault_name"
         case teamID = "team_id"
         case answerKey = "answer_key"
+        case ownerApproval = "owner_approval"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -74,6 +77,7 @@ public struct FeedVault: Decodable, Sendable, Equatable, Identifiable {
         teamID = container.text(forKey: .teamID)
         registered = container.flag(forKey: .registered)
         answerKey = container.flag(forKey: .answerKey)
+        ownerApproval = try container.decodeIfPresent(AccessOwnerApproval.self, forKey: .ownerApproval)
         error = container.optionalText(forKey: .error)
         relayEnded = container.flag(forKey: .relayEnded)
         macs = container.lossy(FeedMac.self, forKey: .macs)
@@ -493,6 +497,7 @@ public struct PreparedFeedAction: Decodable, Sendable, Equatable {
     public var feedSeq: UInt64?
     public var actionString: String
     public var needsFaceID: Bool
+    public var ownerApproval: AccessOwnerApproval?
     /// The text of the Face ID prompt.
     public var faceIDReason: String
     /// The names that the action string signs, as the list shows them: the app sends nothing
@@ -504,7 +509,7 @@ public struct PreparedFeedAction: Decodable, Sendable, Equatable {
     public init(
         vaultID: String, teamID: String, actionID: String, time: Int64, feedSeq: UInt64? = nil, actionString: String,
         needsFaceID: Bool, faceIDReason: String, agentName: String? = nil, credentialName: String? = nil,
-        macName: String? = nil
+        macName: String? = nil, ownerApproval: AccessOwnerApproval? = nil
     ) {
         self.vaultID = vaultID
         self.teamID = teamID
@@ -513,6 +518,7 @@ public struct PreparedFeedAction: Decodable, Sendable, Equatable {
         self.feedSeq = feedSeq
         self.actionString = actionString
         self.needsFaceID = needsFaceID
+        self.ownerApproval = ownerApproval
         self.faceIDReason = faceIDReason
         self.agentName = agentName
         self.credentialName = credentialName
@@ -527,6 +533,7 @@ public struct PreparedFeedAction: Decodable, Sendable, Equatable {
         case feedSeq = "feed_seq"
         case actionString = "action_string"
         case needsFaceID = "needs_face_id"
+        case ownerApproval = "owner_approval"
         case faceIDReason = "face_id_reason"
         case agentName = "agent_name"
         case credentialName = "credential_name"
@@ -543,6 +550,7 @@ public struct PreparedFeedAction: Decodable, Sendable, Equatable {
         actionString = try container.decode(String.self, forKey: .actionString)
         // Missing: ask for Face ID. A wrong guess fails at the core, never silently.
         needsFaceID = (try? container.decodeIfPresent(Bool.self, forKey: .needsFaceID)) ?? true
+        ownerApproval = try container.decodeIfPresent(AccessOwnerApproval.self, forKey: .ownerApproval)
         faceIDReason = container.text(forKey: .faceIDReason)
         agentName = container.optionalText(forKey: .agentName)
         credentialName = container.optionalText(forKey: .credentialName)

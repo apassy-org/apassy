@@ -19,8 +19,27 @@ use super::errors::{CoreError, CoreResult};
 use super::wire::{Empty, Secret, ok, params};
 use super::{Core, guard, now};
 
-/// A join in progress. Its device key is in memory only until a vault holds it.
+mod draft;
+
+struct JoinWork<'a>(&'a std::sync::atomic::AtomicU64);
+impl<'a> JoinWork<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+impl Drop for JoinWork<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A join in progress. Its proposal is retained in device-only protected storage
+/// until adoption succeeds, including across response loss, cancellation and lock.
 pub struct Joining {
+    draft_scope: String,
+    draft_identity: String,
+    closes: u64,
     pending: Option<PendingJoin>,
     joined: Option<JoinedDevice>,
     download: Option<RelayDownload>,
@@ -80,17 +99,39 @@ impl Joining {
         }
     }
 
-    /// Give the join up: cancel the link, or remove the device after a confirmation.
-    /// Best effort; the relay ends a link after 10 minutes.
-    pub fn abandon(mut self) {
+    /// Process/lifecycle cleanup cannot revoke a signed membership. Keep the durable
+    /// proposal so the same QR can resume with the same keys after unlock/restart.
+    pub fn abandon(self) {
+        drop(self);
+    }
+
+    fn cancel(mut self) -> CoreResult<()> {
         self.download = None;
         if let Some(pending) = self.pending.take() {
-            let _ = pending.cancel();
+            match pending.cancel() {
+                Err(apassy::sync::SyncError::StandaloneAuthorityChanged) => {
+                    return Err(owner_revocation());
+                }
+                result => result.map_err(|error| join_error(error.into()))?,
+            }
         }
         if let Some(joined) = self.joined.take() {
+            if joined.needs_owner_revocation() {
+                return Err(owner_revocation());
+            }
             joined.cancel();
         }
+        // Even a successful cancellation keeps its protected proposal: a delayed
+        // owner confirmation must never lead to a replacement writer on retry.
+        Ok(())
     }
+}
+
+fn owner_revocation() -> CoreError {
+    CoreError::new(
+        "join_owner_revocation_required",
+        "The owner already admitted this iPhone. Remove it on the owner Mac to cancel its access, or scan the same code to resume. Its joining identity is retained on this iPhone.",
+    )
 }
 
 #[derive(Deserialize)]
@@ -142,7 +183,7 @@ impl Core {
             }
             "join_poll" => Ok(ok(&self.join_poll()?)),
             "join_cancel" => {
-                self.end_join();
+                self.end_join(0)?;
                 Ok(ok(&Empty {}))
             }
             "join_finish" => {
@@ -155,23 +196,47 @@ impl Core {
     }
 
     /// Give up the join that waits, if any. The relay calls run without the mutex.
-    fn end_join(&self) {
+    fn end_join(&self, own_work: u64) -> CoreResult<u64> {
+        let (joining, generation, uncertain) = {
+            let mut slot = guard(&self.join);
+            let generation = self.joins.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            (
+                slot.take(),
+                generation,
+                self.join_working.load(Ordering::SeqCst) > own_work,
+            )
+        };
+        if let Some(joining) = joining {
+            joining.cancel()?;
+        }
+        if uncertain {
+            return Err(CoreError::new(
+                "join_cancellation_unconfirmed",
+                "A joining request is still in flight, so its cancellation could not be confirmed. Retry the same code to resume, or remove this iPhone on the owner Mac. Its protected identity is retained.",
+            ));
+        }
+        Ok(generation)
+    }
+
+    /// Lock/suspend has no authority to cancel an owner-admitted writer remotely.
+    pub(super) fn suspend_join(&self) {
         let joining = {
             let mut slot = guard(&self.join);
             self.joins.fetch_add(1, Ordering::SeqCst);
             slot.take()
         };
-        if let Some(joining) = joining {
-            joining.abandon();
-        }
+        drop(joining);
     }
 
     /// Put a join back after a call that ran without the mutex, unless a start or a
     /// cancel came in between: then the join is given up.
-    fn put_back(&self, joining: Joining, joins: u64) {
+    fn put_back(&self, joining: Joining, joins: u64) -> bool {
         let rest = {
             let mut slot = guard(&self.join);
-            if self.joins.load(Ordering::SeqCst) == joins && slot.is_none() {
+            if self.joins.load(Ordering::SeqCst) == joins
+                && self.closes.load(Ordering::SeqCst) == joining.closes
+                && slot.is_none()
+            {
                 *slot = Some(joining);
                 None
             } else {
@@ -180,27 +245,61 @@ impl Core {
         };
         if let Some(joining) = rest {
             joining.abandon();
+            return false;
         }
+        true
     }
 
     fn join_start(&self, link: &str, device_name: &str) -> CoreResult<JoinOut> {
-        self.end_join();
-        let joins = self.joins.load(Ordering::SeqCst);
+        let _starting = self
+            .join_starting
+            .try_lock()
+            .map_err(|_| CoreError::new("busy", "A join is already starting. Try again."))?;
+        let _work = JoinWork::new(&self.join_working);
+        let closes = self.closes.load(Ordering::SeqCst);
+        let initial_generation = self.joins.load(Ordering::SeqCst);
         let paired = PendingJoin::parse_paired(link, DEFAULT_RELAY_URL)?;
         let url = paired.url()?;
         let team_id = link_code_team(&paired.code).unwrap_or_default().to_owned();
+        let draft_scope = draft::scope(link, &url, &team_id)?;
+        let draft_identity = apassy::sync::sha256_hex(device_name.as_bytes());
+        {
+            let slot = guard(&self.join);
+            if let Some(joining) = slot
+                .as_ref()
+                .filter(|j| j.draft_scope == draft_scope && j.draft_identity == draft_identity)
+            {
+                return Ok(joining.view());
+            }
+        }
+        // Persist/load before replacing the current operation or making any request.
+        // A locked/missing protected store cannot fall back to a volatile identity.
+        let draft = draft::Draft::load(&draft_scope, device_name)?;
+        let joins = self.end_join(1)?;
+        if joins != initial_generation.wrapping_add(1) {
+            return Err(CoreError::new(
+                "join_interrupted",
+                "The join was interrupted. Scan the same code to resume with its saved identity.",
+            ));
+        }
+        if self.closes.load(Ordering::SeqCst) != closes {
+            return Err(CoreError::locked());
+        }
         // The join, and the download after it, reach a node through its Connect route
         // when the tailnet does not answer (the transport of this core).
-        let key = apassy::sync::DeviceKey::generate().map_err(|error| join_error(error.into()))?;
-        let pending = PendingJoin::request_via(
+        let pending = PendingJoin::request_standalone_via(
             link,
             DEFAULT_RELAY_URL,
             device_name,
-            key,
+            draft.key,
+            draft.writer,
             self.transport.dialer(),
         )
         .map_err(|error| join_error(error.into()))?;
         let joining = Joining {
+            draft_scope,
+            draft_identity,
+            closes,
             url,
             node_name: paired.name.clone(),
             team_id,
@@ -216,11 +315,17 @@ impl Core {
             download: None,
         };
         let view = joining.view();
-        self.put_back(joining, joins);
+        if !self.put_back(joining, joins) {
+            return Err(CoreError::new(
+                "join_interrupted",
+                "The join was interrupted. Scan the same code to resume with its saved identity.",
+            ));
+        }
         Ok(view)
     }
 
     fn join_poll(&self) -> CoreResult<JoinOut> {
+        let _work = JoinWork::new(&self.join_working);
         // The relay calls run with the join taken out, so `join_cancel` and `info` do
         // not wait for them. A cancel or a new start in between counts in `joins`, and
         // the join of this poll is given up instead of put back.
@@ -256,7 +361,12 @@ impl Core {
         match result {
             Ok(()) => {
                 let view = joining.view();
-                self.put_back(joining, joins);
+                if !self.put_back(joining, joins) {
+                    return Err(CoreError::new(
+                        "join_interrupted",
+                        "The join was interrupted. Scan the same code to resume with its saved identity.",
+                    ));
+                }
                 Ok(view)
             }
             // The Mac refused, or the link expired: the join ends.
@@ -272,6 +382,7 @@ impl Core {
     }
 
     fn join_finish(&self, passphrase: &str) -> CoreResult<VaultEntry> {
+        let _work = JoinWork::new(&self.join_working);
         // The two key derivations run with the join taken out, as a poll does.
         let (joining, joins) = {
             let mut slot = guard(&self.join);
@@ -280,7 +391,11 @@ impl Core {
         let joining = joining.ok_or_else(|| CoreError::invalid("No join waits."))?;
         match self.adopt_joined(&joining, passphrase) {
             Ok(entry) => {
-                // The join is done: its key is in the vault now.
+                // The recipient already verified/committed the owner-root handoff;
+                // only now are the vault and its selected sync state durable too.
+                // A failed cleanup safely retains the same proposal for retry.
+                let _ =
+                    apassy::sync::standalone_store::platform_pending_delete(&joining.draft_scope);
                 self.joins.fetch_add(1, Ordering::SeqCst);
                 Ok(entry)
             }
@@ -346,8 +461,8 @@ impl Core {
             return Err(CoreError::io());
         }
         let _ = fs::remove_file(super::sidecar(&temp_file));
-        // The session of the adoption ends only now: until the files have their names, a
-        // cancel can still remove the device from the relay.
+        // The session of the adoption ends only now. A standalone admission is
+        // removed only by an owner-signed revocation, never by dropping this session.
         relay.forget();
         let entry = VaultEntry {
             id,
@@ -374,5 +489,60 @@ impl Core {
         self.select_relay()?;
         self.unlock(passphrase, false)?;
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_join_rejects_a_legacy_link_before_transport_or_key_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            &serde_json::json!({"data_dir": directory.path(), "role": "app"}).to_string(),
+        )
+        .unwrap();
+        let link = format!(
+            "https://relay.example.test/link#apassy_lnk_t_7k2m5q4x3c_{}",
+            "ab".repeat(32)
+        );
+        let answer: serde_json::Value = serde_json::from_str(
+            &core.call(&serde_json::json!({"op":"join_start", "link":link}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["error"]["code"], "standalone_enrollment_required");
+        assert!(guard(&core.join).is_none());
+    }
+
+    #[test]
+    fn lifecycle_lock_invalidates_inflight_join_without_network_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            &serde_json::json!({"data_dir": directory.path(), "role": "app"}).to_string(),
+        )
+        .unwrap();
+        let generation = core.joins.load(Ordering::SeqCst);
+        core.close(super::super::Closing::Lock);
+        assert!(core.joins.load(Ordering::SeqCst) > generation);
+        assert!(guard(&core.join).is_none());
+        assert_eq!(owner_revocation().code, "join_owner_revocation_required");
+    }
+
+    #[test]
+    fn explicit_cancel_cannot_claim_success_while_a_join_request_is_inflight() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            &serde_json::json!({"data_dir": directory.path(), "role": "app"}).to_string(),
+        )
+        .unwrap();
+        let _work = JoinWork::new(&core.join_working);
+        let generation = core.joins.load(Ordering::SeqCst);
+        let result: serde_json::Value =
+            serde_json::from_str(&core.call(r#"{"op":"join_cancel"}"#)).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "join_cancellation_unconfirmed");
+        assert!(core.joins.load(Ordering::SeqCst) > generation);
     }
 }

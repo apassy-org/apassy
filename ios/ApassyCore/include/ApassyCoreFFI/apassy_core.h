@@ -45,14 +45,52 @@ bool apassy_core_set_account_key_store(ApassyCore *_Nonnull core,
     apassy_account_key_read _Nonnull read, apassy_account_key_write _Nonnull write,
     apassy_account_key_delete _Nonnull delete_key, void *_Nullable context);
 
+/// Process-lived scoped standalone writer store, installed once before core_new.
+/// Identifier is exactly standalone-v1. + canonical base64url SHA256(binding), 57
+/// characters. Values are 1..3900 bytes. Read: 0 copied,1 missing,other unavailable;
+/// write: atomically update/add without delete-first,0 success; delete:0 deleted,1 absent.
+/// No callback retains buffers. The host provides device-only, nonsynchronizing
+/// Keychain storage and a private backup-excluded absolute support directory.
+typedef int32_t (*apassy_scoped_key_read)(void *_Nullable, const char *_Nonnull,
+    uint8_t *_Nonnull, size_t, size_t *_Nonnull);
+typedef int32_t (*apassy_scoped_key_write)(void *_Nullable, const char *_Nonnull,
+    const uint8_t *_Nonnull, size_t);
+typedef int32_t (*apassy_scoped_key_delete)(void *_Nullable, const char *_Nonnull);
+bool apassy_core_register_standalone_key_store(const char *_Nonnull data_dir,
+    apassy_scoped_key_read _Nonnull read, apassy_scoped_key_write _Nonnull write,
+    apassy_scoped_key_delete _Nonnull delete_key, void *_Nullable context);
+
 /// One call (contract section 4). Safe from several threads at once.
 char *_Nonnull apassy_core_call(ApassyCore *_Nonnull core, const char *_Nonnull request);
 
 /// Erase an answer and free it.
 void apassy_core_free_string(char *_Nullable answer);
 
-/// The external HTTP transport (contract section 2.1, ADR 0039 section 5): the Apple
-/// Watch performs each relay request with URLSession.
+/// The companion's strict pinned TLS over host TCP bytes (never plaintext HTTP).
+/// Callbacks/context remain live until exchange returns. Read/write return byte
+/// counts or -1, retain no buffer, honor timeout_ms plus a five-second total deadline
+/// and cancellation. Close is idempotent. Free the answer with core_free_string.
+typedef intptr_t (*apassy_pipe_read)(void *_Nonnull, uint8_t *_Nonnull, size_t, uint64_t);
+typedef intptr_t (*apassy_pipe_write)(void *_Nonnull, const uint8_t *_Nonnull, size_t, uint64_t);
+typedef void (*apassy_pipe_close)(void *_Nonnull);
+char *_Nonnull apassy_companion_exchange(const char *_Nonnull request_json,
+    apassy_pipe_read _Nonnull read, apassy_pipe_write _Nonnull write,
+    apassy_pipe_close _Nonnull close, void *_Nonnull context);
+
+/// Install a process-wide bounded ciphertext carrier. Open validates exact trusted
+/// origin/pin metadata and returns an owned pipe without networking (NULL refuses).
+/// Read/write transfer TLS bytes only and honor deadlines. Cancel interrupts I/O,
+/// idempotently; release frees the handle once, after all I/O/cancellation references.
+/// Callbacks and installation context live for the process. Install before core_new.
+typedef void *_Nullable (*apassy_stream_open)(void *_Nullable context, const char *_Nonnull metadata);
+bool apassy_core_set_pinned_stream_transport(apassy_stream_open _Nonnull open,
+    apassy_pipe_read _Nonnull read, apassy_pipe_write _Nonnull write,
+    apassy_pipe_close _Nonnull cancel, apassy_pipe_close _Nonnull release,
+    void *_Nullable context);
+
+/// Legacy external HTTP transport (contract section 2.1, ADR 0039 section 5).
+/// Watch first-party HTTPS now requires the separate ciphertext carrier above;
+/// plaintext HTTP callbacks must not substitute platform TLS for that policy.
 ///
 /// `send` gets the request as JSON: {"id": u64, "method": "GET", "url": "https://...",
 /// "headers": [["name", "value"], ...], "body_b64u": "..." (absent without a body),

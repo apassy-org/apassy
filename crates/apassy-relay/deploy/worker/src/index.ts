@@ -30,7 +30,7 @@
 // the length limits live in limits.ts. Type exports are fine: they are erased.
 
 import { handleInternal, type PushEnv } from "./apns.ts";
-import { MAX_FEED_LENGTH, MAX_JSON_LENGTH, MAX_LINK_LENGTH, MAX_PROXY_LENGTH, MAX_SNAPSHOT_LENGTH, MAX_STRIPE_WEBHOOK_LENGTH } from "./limits.ts";
+import { MAX_LIST_CHECKPOINT_LENGTH, MAX_FEED_LENGTH, MAX_JSON_LENGTH, MAX_LINK_LENGTH, MAX_PROXY_LENGTH, MAX_SNAPSHOT_LENGTH, MAX_STRIPE_WEBHOOK_LENGTH } from "./limits.ts";
 
 /** A Workers VPC service binding: a tunnel from the relay's host, no public origin. */
 export interface RelayService {
@@ -204,6 +204,10 @@ function lengthError(request: Request, path: string, connectMode: boolean): Resp
   } else if (webhook) {
     if (Number(length) > MAX_STRIPE_WEBHOOK_LENGTH) {
       return jsonError(413, "payload_too_large", "The webhook body is larger than 256 KiB.");
+    }
+  } else if (request.method === "POST" && path === "/v1/account/list-authority") {
+    if (Number(length) > MAX_LIST_CHECKPOINT_LENGTH) {
+      return jsonError(413, "payload_too_large", "The list checkpoint is larger than 256 KiB.");
     }
   } else if (path.startsWith(LINK_PREFIX)) {
     if (Number(length) > MAX_LINK_LENGTH) {
@@ -493,8 +497,10 @@ export default {
     // minute in each budget).
     const isPeerRead =
       (request.method === "POST" && url.pathname === PEER_LISTS_PATH) ||
-      (request.method === "GET" && PEER_VIEW_PATH.test(url.pathname));
-    const isPeers = url.pathname === ACCOUNT_LIST_PATH || url.pathname.startsWith(PEERS_PREFIX);
+      (request.method === "GET" && (PEER_VIEW_PATH.test(url.pathname) ||
+        /^\/v1\/account\/list-authority(?:\/acc_[a-z2-7]{10}(?:\/reset)?)?$/.test(url.pathname)));
+    const isPeers = url.pathname === ACCOUNT_LIST_PATH || url.pathname.startsWith(PEERS_PREFIX) ||
+      url.pathname === "/v1/account/list-authority" || isPeerRead;
     const limiter = limiterFor(request.method, url.pathname, env);
     if (limiter || isConnect || isAccount || isDial || isNode || isPeers || isLinkOpen || isLinkCode || linkWrite) {
       // Fail open if a binding is missing or fails: the relay itself checks codes, keys, and

@@ -190,7 +190,7 @@ impl ServerCertVerifier for PinVerifier {
 
 /// One HTTPS exchange with the pinned certificate. The answer is the status and the body.
 fn exchange(port: u16, pin: &str, raw: &str) -> std::io::Result<(u16, String)> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::net::tls_crypto::external_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("versions")
@@ -855,7 +855,36 @@ fn reset_pairing_removes_every_device_and_makes_a_new_certificate() {
         1
     );
 
-    app.ui.sheet = None;
+    assert!(
+        text.contains("Previously paired iPhones will lose access"),
+        "{text}"
+    );
+    assert!(
+        text.contains("New Wi-Fi pairing is no longer available"),
+        "{text}"
+    );
+    assert!(text.contains("Add a Device… > iPhone"), "{text}");
+    // Escape cancels the real reset sheet without revoking devices or changing pins.
+    let escape = egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let output = ctx.run_ui(input(0.0, vec![escape]), |ui| super::draw(&mut app, ui));
+    output.drop_without_applying_deltas();
+    assert!(app.ui.sheet.is_none());
+    assert_eq!(pin(&app), old_pin);
+    assert_eq!(app.host.session.companion_devices().unwrap().len(), 1);
+    // A listener retry also keeps its enrolled identity and device authorization.
+    app.retry_companion();
+    assert_eq!(pin(&app), old_pin);
+    assert_eq!(
+        phone.status(port, &old_pin).expect("status after retry").0,
+        200
+    );
+
     app.reset_companion();
     assert!(app.owner.check.is_none(), "a reset needs no owner check");
     assert!(

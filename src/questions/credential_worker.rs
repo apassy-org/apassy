@@ -398,11 +398,32 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
             continue;
         };
         drop(plaintext);
+        // Fresh authenticated readback must happen outside the vault mutex. The
+        // private receipt is rebound and checked under the mutex before saving.
+        let mac_proof = if answer.kind == Choice::Save && answer.v == 3 {
+            super::mac_credential_proof::verify_live(
+                &shared.vault,
+                &active.epoch,
+                &entry.card,
+                &answer,
+                record.device_id,
+            )
+            .ok()
+        } else {
+            None
+        };
         let mut guard = lock(&shared.vault);
         let Some(vault) = Shared::vault_of(&mut guard, active) else {
             return;
         };
-        let result = apply(vault, active, &entry.card, answer, record.device_id);
+        let result = apply(
+            vault,
+            active,
+            &entry.card,
+            answer,
+            record.device_id,
+            mac_proof,
+        );
         drop(guard);
         match result {
             Ok(device) => {
@@ -477,6 +498,7 @@ fn apply(
     card: &VerifiedCard,
     answer: Answer,
     device_id: u64,
+    mac_proof: Option<super::mac_credential_proof::VerifiedMacCredential>,
 ) -> Result<(String, String, DeviceKind), &'static str> {
     let c = &card.card;
     let devices = vault.trusted_devices().unwrap_or_default();
@@ -526,7 +548,30 @@ fn apply(
     let Some(key) = key else {
         return refuse(vault, &name, "the device has no key for this answer");
     };
-    if answer.verify(card, &key, unix_now()).is_err() {
+    let verified = if answer.kind == Choice::Save && sender.kind == TrustedDeviceKind::Mac {
+        let Some(proof) = mac_proof else {
+            return refuse(
+                vault,
+                &name,
+                "this Mac has no current enrolled credential proof; use the asking Mac or an enrolled iPhone",
+            );
+        };
+        proof
+            .check(vault, card, &answer, &sender)
+            .map_err(|_| protocol::Error::Signature)
+    } else if answer.kind == Choice::Save {
+        let Ok(Some(enrollment)) = vault.owner_approval_enrollment(&sender.uuid) else {
+            return refuse(
+                vault,
+                &name,
+                "reconnect this iPhone with owner approval before saving credentials",
+            );
+        };
+        answer.verify_owner_save(card, &sender, Some(&enrollment), unix_now())
+    } else {
+        answer.verify(card, &key, unix_now())
+    };
+    if verified.is_err() {
         return refuse(
             vault,
             &name,

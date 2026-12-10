@@ -7,7 +7,7 @@ import Testing
 @testable import AppModels
 
 /// The answer key of the fixture: counts each Face ID signature and the reason it shows.
-private final class CredentialSigner: AnswerSigner {
+private final class CredentialSigner: AnswerSigner, AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt {
   struct State {
     var count = 0
     var reasons: [String] = []
@@ -17,6 +17,22 @@ private final class CredentialSigner: AnswerSigner {
   let state = Mutex(State())
   var canSignAccess: Bool { state.withLock { $0.supported } }
   var count: Int { state.withLock { $0.count } }
+  func publicKey(keyID: String) throws -> Data {
+    guard canSignAccess else { throw CompanionKeyError.biometryChanged }
+    return Data(repeating: 6, count: 1952)
+  }
+  func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+  func cancel() {}
+  func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+    throw VaultError(.notAllowed, "Wrong protocol for credential fixture")
+  }
+  func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data,
+                     expires: UInt64, reason: String) async throws -> Data {
+    guard purpose == "credential-save" else { throw VaultError(.notAllowed, "Wrong fixture purpose") }
+    state.withLock { $0.count += 1; $0.reasons.append(reason) }
+    if let error = state.withLock({ $0.failure }) { throw error }
+    return Data("synthetic-PQ-credential-proof".utf8)
+  }
   func publicKey() throws -> Data { Data([4] + [UInt8](repeating: 1, count: 64)) }
   func renew() throws -> Data { try publicKey() }
   func sign(_ message: Data, reason: String) async throws -> Data { Data("ordinary".utf8) }
@@ -32,6 +48,27 @@ private final class CredentialSigner: AnswerSigner {
   }
 }
 
+/// Synthetic provider exercises dispatch only; Rust tests verify the cryptography.
+private final class CredentialPQKeys: AccessOwnerApprovalKeys, AccessOwnerApprovalAttempt, @unchecked Sendable {
+  let publicKeyBytes = Data(repeating: 7, count: 1952)
+  let purposes = Mutex<[String]>([])
+  var count: Int { purposes.withLock { $0.count } }
+  func publicKey(keyID: String) throws -> Data { publicKeyBytes }
+  func attempt(keyID: String) throws -> any AccessOwnerApprovalAttempt { self }
+  func cancel() {}
+  func sign(request: RelayAccessRequest, prepared: PreparedAccessAnswer, reason: String) async throws -> Data {
+    throw VaultError(.notAllowed, "Wrong protocol for credential fixture")
+  }
+  func signAuthority(enrollment: AccessOwnerApproval, purpose: String, message: Data,
+                     expires: UInt64, reason: String) async throws -> Data {
+    guard purpose == "credential-save", enrollment.role == "phone", !message.isEmpty else {
+      throw VaultError(.notAllowed, "Wrong credential proof context")
+    }
+    purposes.withLock { $0.append(purpose) }
+    return Data("synthetic-PQ-credential-proof".utf8)
+  }
+}
+
 @MainActor
 struct CredentialRequestsModelTests {
   private static let secret = "FAKE-client-secret-canary-7781"
@@ -41,9 +78,15 @@ struct CredentialRequestsModelTests {
   {
     let service = PreviewVaultService()
     let signer = CredentialSigner()
+    let enrollment = AccessOwnerApproval(account: "questions-vault:\(row.card.vault_id)",
+      team: row.card.team_id, vault: row.card.vault_id,
+      device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+      key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(Data(repeating: 6, count: 1952)), role: "phone")
+    let row = RelayCredentialRequest(vault_id: row.vault_id, card: row.card, digest: row.digest,
+      state: row.state, receipt: row.receipt, answer_key: row.answer_key, owner_approval: enrollment)
     await service.setCredentialRequests([row])
     let model = CredentialRequestsModel(
-      service: service, signers: SharedAnswerSigners(signer: signer))
+      service: service, signers: SharedAnswerSigners(signer: signer), ownerKeys: signer)
     await model.refresh()
     return (service, signer, model, row)
   }
@@ -51,6 +94,66 @@ struct CredentialRequestsModelTests {
   private func fill(_ model: CredentialRequestsModel, _ row: RelayCredentialRequest) {
     model.setValue("synthetic-client-id-0001", for: row, at: 0)
     model.setValue(Self.secret, for: row, at: 1)
+  }
+
+  @Test func legacyRequestRemainsReadableButCannotSaveWithoutEnrollment() async {
+    let row = PreviewVaultService.sampleCredentialRequest()
+    let service = PreviewVaultService()
+    let signer = CredentialSigner()
+    await service.setCredentialRequests([row])
+    let model = CredentialRequestsModel(service: service, signers: SharedAnswerSigners(signer: signer), ownerKeys: signer)
+    await model.refresh()
+    fill(model, row)
+    #expect(model.waiting().count == 1)
+    #expect(!model.canSave(row))
+    await model.save(row)
+    #expect(signer.count == 0)
+    #expect(await service.credentialPosts().isEmpty)
+    #expect(model.statusText(row, at: .now)?.contains("Reconnect") == true)
+    await model.dismiss(row)
+    #expect(await service.credentialPosts().count == 1)
+  }
+
+  @Test func enrolledCredentialUsesPQProviderAndNeverClassicalSigner() async {
+    let old = PreviewVaultService.sampleCredentialRequest()
+    let pq = CredentialPQKeys()
+    let enrollment = AccessOwnerApproval(account: "questions-vault:\(old.card.vault_id)",
+      team: old.card.team_id, vault: old.card.vault_id,
+      device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+      key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(pq.publicKeyBytes), role: "phone")
+    let row = RelayCredentialRequest(vault_id: old.vault_id, card: old.card, digest: old.digest,
+      state: old.state, receipt: nil, answer_key: old.answer_key, owner_approval: enrollment)
+    let service = PreviewVaultService()
+    await service.setCredentialRequests([row])
+    let legacy = CredentialSigner()
+    let model = CredentialRequestsModel(service: service, signers: SharedAnswerSigners(signer: legacy), ownerKeys: pq)
+    await model.refresh()
+    fill(model, row)
+    await model.save(row)
+    #expect(pq.count == 1)
+    #expect(legacy.count == 0)
+    #expect(await service.credentialPosts().count == 1)
+  }
+
+  @Test func watchCredentialEnrollmentCannotFallBackToClassicalSigner() async {
+    let old = PreviewVaultService.sampleCredentialRequest()
+    let pq = CredentialPQKeys()
+    let enrollment = AccessOwnerApproval(account: "questions-vault:\(old.card.vault_id)",
+      team: old.card.team_id, vault: old.card.vault_id,
+      device: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", relay_device_id: 3, epoch: 1,
+      key_id: "00000000-0000-4000-8000-000000000001", public_key: Base64URL.encode(pq.publicKeyBytes), role: "watch")
+    let row = RelayCredentialRequest(vault_id: old.vault_id, card: old.card, digest: old.digest,
+      state: old.state, receipt: nil, answer_key: old.answer_key, owner_approval: enrollment)
+    let service = PreviewVaultService()
+    await service.setCredentialRequests([row])
+    let legacy = CredentialSigner()
+    let model = CredentialRequestsModel(service: service, signers: SharedAnswerSigners(signer: legacy), ownerKeys: pq)
+    await model.refresh()
+    fill(model, row)
+    await model.save(row)
+    #expect(!model.canSign(row))
+    #expect(pq.count == 0 && legacy.count == 0)
+    #expect(await service.credentialPosts().isEmpty)
   }
 
   @Test func theFixtureCardDecodesWithEveryField() throws {

@@ -561,6 +561,7 @@ pub enum OwnerRequest {
         link_id: u64,
         device_name: String,
         public_key: Vec<u8>,
+        approval_enrollment_digest: Option<String>,
     },
     /// Add an iPhone or a Mac to the notifications-only questions team of the vault
     /// `vault` (plan §A7): the same proof as [`OwnerRequest::ConfirmSyncDevice`] for the
@@ -573,6 +574,7 @@ pub enum OwnerRequest {
         link_id: u64,
         device_name: String,
         public_key: Vec<u8>,
+        approval_enrollment_digest: Option<String>,
     },
     /// Turn "Send questions through the relay" on (relay-questions-v1): through the relay
     /// sync team `team_id` of the vault, or through a new notifications-only team on
@@ -633,6 +635,27 @@ pub enum OwnerRequest {
     /// Delete the Apassy Connect account (section 6).
     DeleteConnectAccount {
         account_id: String,
+    },
+    /// Revoke the exact standalone sync enrollment confirmed by the owner.
+    RevokeStandaloneSync {
+        vault: String,
+        device_id: u64,
+        device_name: String,
+        action: OwnerAction,
+    },
+    AuthorizeStandaloneSync {
+        vault: String,
+        action: OwnerAction,
+    },
+    EnableConnectPqAuthority {
+        account_id: String,
+        list_version: u64,
+        list_head: String,
+        root_fingerprint: String,
+    },
+    EnableConnectPqLogin {
+        account_id: String,
+        device_id: String,
     },
     /// "New Recovery Code…" of the Apassy Connect account (section 9.1).
     NewRecoveryCode {
@@ -780,6 +803,10 @@ pub enum OwnerRequest {
     /// S2–S3, unit N7). The node checks nothing itself: the caller asks first.
     SetTailnetRoute {
         on: bool,
+    },
+    /// Explicit local migration of the existing full node certificate fingerprint.
+    MigrateNodeIdentity {
+        pin: String,
     },
     /// Revoke… in Settings > Devices (unit N7): a device of the node team, a device of
     /// another relay, or a Linux node, as the sheet named it.

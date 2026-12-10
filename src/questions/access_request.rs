@@ -552,7 +552,7 @@ impl Answer {
     pub fn check(&self, card: &VerifiedCard, now: u64) -> Result<(), Error> {
         let c = &card.card;
         if self.protocol != PROTOCOL
-            || self.v != 1
+            || !(self.v == 1 || (self.v == 2 && self.kind == Choice::AllowOnce))
             || self.part != "answer"
             || self.qid != c.qid
             || self.request_id != c.request_id
@@ -576,6 +576,9 @@ impl Answer {
         Ok(())
     }
     pub fn verify(&self, card: &VerifiedCard, key: &[u8], now: u64) -> Result<(), Error> {
+        if self.v != 1 {
+            return Err(Error::Signature);
+        }
         self.check(card, now)?;
         let sig = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
         if sig.len() > 72 || !verify_ecdsa(key, &self.message(card)?, &sig) {

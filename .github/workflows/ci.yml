@@ -929,14 +929,28 @@ jobs:
         run: |
           echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      - name: Provision public service identities on trusted main builds
+        # Missing configuration leaves an unprovisioned CI artifact. The production
+        # Release gate rejects it; unrelated development/test CI remains usable.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES != ''
+        env:
+          APASSY_FIRST_PARTY_SERVICE_IDENTITIES: ${{ vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES }}
+        run: python3 scripts/service-trust.py --github-env "$GITHUB_ENV"
       - name: Build the release binaries
+        # Public trust comes only from owner-managed repository configuration on
+        # a main push. PR/development artifacts never provision production trust.
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
+          APASSY_RELEASE_ROOTS_JSON: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APASSY_RELEASE_ROOTS_JSON || '' }}
         run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+
+      - name: Read back provisioned service trust from the CI app
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APASSY_FIRST_PARTY_SERVICE_IDENTITIES != ''
+        run: python3 scripts/service-trust.py --binary target/release/apassy-app
 
       - name: Record the artifact identity and hashes
         run: |

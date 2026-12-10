@@ -3,7 +3,12 @@
 //! No redirects and no status-as-error: the client sees every status. A secret in a
 //! request body or a response body lives in a `Zeroizing` string or a `SecretString`.
 
+use std::io::{Read, Write};
 use std::time::Duration;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, TcpConnector, Transport,
+    TransportAdapter,
+};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -197,14 +202,37 @@ impl Client {
         &self.base
     }
 
-    fn agent(timeout: Duration) -> ureq::Agent {
-        ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .timeout_global(Some(timeout))
-                .build(),
-        )
+    /// Shared by first-party relay push senders; construct afresh for each attempt
+    /// so retired service identities and pooled sockets are not reused.
+    pub(crate) fn agent(&self, timeout: Duration) -> Result<ureq::Agent, RawError> {
+        // Resolve enrolled identity before constructing a request with any credential.
+        // This rejects unconfigured services and remote HTTP. Loopback is an explicit
+        // local fixture/deployment exception in the shared service transport policy.
+        let tls = apassy::connect::client::service_tls(&self.base).map_err(|_| RawError {
+            status: None,
+            message:
+                "The relay needs an enrolled post-quantum service identity for this exact origin."
+                    .into(),
+            maybe_sent: false,
+            usage: true,
+            api: None,
+        })?;
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .proxy(None)
+            .timeout_global(Some(timeout))
+            .build();
+        match tls {
+            Some(_) => Ok(ureq::Agent::with_parts(
+                config,
+                TcpConnector::default().chain(ServiceTlsConnector {
+                    origin: self.base.clone(),
+                }),
+                ureq::unversioned::resolver::DefaultResolver::default(),
+            )),
+            None => Ok(ureq::Agent::new_with_config(config)),
+        }
     }
 
     /// One request. `accept` overrides the `Accept` header.
@@ -255,6 +283,7 @@ impl Client {
         accept: Option<&str>,
         timeout: Duration,
     ) -> Result<RawReply, RawError> {
+        let agent = self.agent(timeout)?;
         let url = format!("{}{}", self.base, path);
         let mut builder = ureq::http::Request::builder()
             .method(method.as_str())
@@ -286,7 +315,7 @@ impl Client {
                 usage: false,
                 api: None,
             })?;
-        let mut response = Self::agent(timeout).run(request).map_err(|e| RawError {
+        let mut response = agent.run(request).map_err(|e| RawError {
             status: None,
             message: format!("Cannot reach the relay: {}", transport_words(&e)),
             maybe_sent: !failed_before_send(&e),
@@ -353,8 +382,94 @@ impl Client {
     }
 }
 
-/// True when the failure came before the request could leave: no address, a refused
-/// connection, a failed handshake. Then the relay did not get the request.
+/// ureq adapter for the core's already-validated, pinned PQ TLS configuration.
+/// Handshake completes before ureq can write an HTTP header or body.
+#[derive(Debug)]
+struct ServiceTlsConnector {
+    origin: String,
+}
+
+impl<In: Transport> Connector<In> for ServiceTlsConnector {
+    type Out = ServiceTlsTransport;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let authority = details
+            .uri
+            .authority()
+            .ok_or(ureq::Error::Tls("Missing service authority"))?;
+        if !details.needs_tls() || format!("https://{authority}") != self.origin {
+            return Err(ureq::Error::Tls("Service origin mismatch"));
+        }
+        let transport = chained.ok_or(ureq::Error::ConnectionFailed)?;
+        let name = rustls::pki_types::ServerName::try_from(
+            authority
+                .host()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned(),
+        )
+        .map_err(|_| ureq::Error::Tls("Invalid service name"))?;
+        // A retry can open a fresh socket after trusted configuration rotates.
+        // Resolve again here; the agent's construction-time preflight is not a pin cache.
+        let tls = apassy::connect::client::service_tls(&self.origin)
+            .map_err(|_| ureq::Error::Tls("Service identity is not provisioned"))?
+            .ok_or(ureq::Error::Tls("Service identity requires HTTPS"))?;
+        let mut conn = rustls::ClientConnection::new(tls.client_config(), name)?;
+        let mut sock = TransportAdapter::new(transport.boxed());
+        sock.set_timeout(details.timeout);
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock)
+                .map_err(|_| ureq::Error::Tls("Post-quantum service handshake failed"))?;
+        }
+        Ok(Some(ServiceTlsTransport {
+            buffers: LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            ),
+            stream: rustls::StreamOwned { conn, sock },
+        }))
+    }
+}
+
+struct ServiceTlsTransport {
+    buffers: LazyBuffers,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TransportAdapter>,
+}
+
+impl std::fmt::Debug for ServiceTlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServiceTlsTransport(<redacted>)")
+    }
+}
+
+impl Transport for ServiceTlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.sock.set_timeout(timeout);
+        self.stream.write_all(&self.buffers.output()[..amount])?;
+        Ok(())
+    }
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.sock.set_timeout(timeout);
+        let amount = self.stream.read(self.buffers.input_append_buf())?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+    fn is_open(&mut self) -> bool {
+        self.stream.sock.get_mut().is_open()
+    }
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+/// True when a failure occurred before the HTTP request could leave.
 fn failed_before_send(err: &ureq::Error) -> bool {
     match err {
         ureq::Error::HostNotFound
@@ -419,6 +534,148 @@ pub fn parse_reply<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, Ca
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_identity_and_remote_plaintext_refuse_before_connect() {
+        let token = SecretString::new("synthetic-host-token".into());
+        for origin in [
+            "https://unconfigured-host-release.invalid",
+            "http://192.0.2.1:8080",
+        ] {
+            let client = Client::new(origin, Some(&token), None);
+            let error = client
+                .raw(
+                    Method::Get,
+                    "/v1/host/requests",
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                )
+                .err()
+                .unwrap();
+            assert!(!error.maybe_sent);
+            assert!(error.usage);
+            assert!(error.message.contains("enrolled post-quantum"));
+        }
+    }
+
+    #[test]
+    fn cli_control_channel_requires_enrolled_pq_identity_before_token() {
+        use apassy::connect::client::{ConnectServiceIdentity, install_service_identity};
+        use apassy::net::{certificate::NodeCertificate, tls_front};
+        use std::net::TcpListener;
+        for wrong_pin in [false, true] {
+            let cert = NodeCertificate::generate("localhost").unwrap();
+            let config = tls_front::server_config(&cert.der, &cert.key).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!(
+                "https://127.0.0.1:{}",
+                listener.local_addr().unwrap().port()
+            );
+            install_service_identity(&ConnectServiceIdentity {
+                origin: origin.clone(),
+                leaf_sha256: if wrong_pin {
+                    apassy::net::pin::Pin::of_certificate(b"wrong certificate").text()
+                } else {
+                    cert.pin.text()
+                },
+            })
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut stream = rustls::StreamOwned::new(conn, socket);
+                let mut bytes = vec![0u8; 8192];
+                let read = stream.read(&mut bytes);
+                if wrong_pin {
+                    assert!(read.is_err() || read.unwrap() == 0);
+                    return;
+                }
+                let n = read.unwrap();
+                let request = std::str::from_utf8(&bytes[..n]).unwrap();
+                assert!(request.contains("synthetic-host-token"));
+                assert!(request.starts_with("GET /v1/host/requests "));
+                assert_eq!(
+                    stream.conn.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                );
+                assert_eq!(
+                    stream.conn.negotiated_key_exchange_group().unwrap().name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":[]}").unwrap();
+                stream.flush().unwrap();
+            });
+            let token = SecretString::new("synthetic-host-token".into());
+            let result = Client::new(&origin, Some(&token), None).raw(
+                Method::Get,
+                "/v1/host/requests",
+                None,
+                None,
+                Duration::from_secs(3),
+            );
+            if wrong_pin {
+                let error = result.err().unwrap();
+                assert!(!error.maybe_sent);
+            } else {
+                assert_eq!(result.unwrap().status, 200);
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_existing_agent_rechecks_service_rotation_before_a_new_socket() {
+        use apassy::connect::client::{ConnectServiceIdentity, install_service_identity};
+        let cert = apassy::net::NodeCertificate::generate("synthetic retired service").unwrap();
+        let tls = apassy::net::tls_front::server_config(&cert.der, &cert.key).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: cert.pin.text(),
+        })
+        .unwrap();
+        let agent = Client::new(&origin, None, None)
+            .agent(Duration::from_secs(3))
+            .unwrap();
+        install_service_identity(&ConnectServiceIdentity {
+            origin: origin.clone(),
+            leaf_sha256: apassy::net::pin::Pin::of_certificate(b"synthetic replacement leaf")
+                .text(),
+        })
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream =
+                rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), socket);
+            let mut application = [0; 1024];
+            assert!(
+                stream.read(&mut application).unwrap_or(0) == 0,
+                "agent constructed before rotation must send zero HTTP/auth to retired leaf"
+            );
+        });
+        let request = ureq::http::Request::builder()
+            .method("GET")
+            .uri(format!("{origin}/v1/host/requests"))
+            .header("Authorization", "Bearer synthetic old-agent token")
+            .body(())
+            .unwrap();
+        assert!(agent.run(request).is_err());
+        server.join().unwrap();
+    }
 
     #[test]
     fn a_failure_before_the_send_is_told_from_one_that_may_have_sent() {

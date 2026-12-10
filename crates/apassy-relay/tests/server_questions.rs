@@ -633,20 +633,23 @@ fn limits_sizes_and_forms() {
             Some(&json!({"v": 1, "key_id": key_id, "nonce": ANSWER_NONCE, "ciphertext": encode_b64(&ciphertext)})),
         )
     };
-    let (status, value) = send(vec![2; 8_209], KEY_ID);
+    let (status, value) = send(vec![2; questions::MAX_ANSWER_BYTES + 1], KEY_ID);
     assert_eq!((status, code(&value)), (413, "payload_too_large"));
     // The size comes before the qid is looked up.
     let (status, value) = relay.call(
         "POST",
         &format!("/v1/questions/{}/answers", qid(9)),
         Some(&phone.token),
-        Some(&sealed(ANSWER_NONCE, &encode_b64(&[2; 8_209]))),
+        Some(&sealed(
+            ANSWER_NONCE,
+            &encode_b64(&vec![2; questions::MAX_ANSWER_BYTES + 1]),
+        )),
     );
     assert_eq!((status, code(&value)), (413, "payload_too_large"));
     let (status, value) = send(vec![2; 20], "0000000000000000");
     assert_eq!((status, code(&value)), (400, "invalid_request"));
     for _ in 0..3 {
-        assert_eq!(send(vec![2; 8_208], KEY_ID).0, 200);
+        assert_eq!(send(vec![2; questions::MAX_ANSWER_BYTES], KEY_ID).0, 200);
     }
     let (status, value) = send(vec![2; 20], KEY_ID);
     assert_eq!((status, code(&value)), (403, "too_many_answers"));
@@ -1498,16 +1501,13 @@ fn question_storage_has_a_budget_and_ended_questions_lose_their_ciphertext() {
             .unwrap()
             .contains("question_bytes")
     );
-    // Answers count too: three full answers fit, a fourth does not.
+    // Answers count too: three legacy-size answers fit, a fourth does not.
     let full_answer = |n: u8| {
         relay.call(
             "POST",
             &format!("/v1/questions/{}/answers", qid(n)),
             Some(&phone.token),
-            Some(&sealed(
-                ANSWER_NONCE,
-                &encode_b64(&vec![2; questions::MAX_ANSWER_BYTES]),
-            )),
+            Some(&sealed(ANSWER_NONCE, &encode_b64(&vec![2; 8_208]))),
         )
     };
     for _ in 0..3 {
@@ -1968,4 +1968,96 @@ fn answered_unsettled_and_expired_questions_are_not_replayed_after_restart() {
         0
     );
     assert_eq!(worker.calls.lock().unwrap().len(), 2);
+}
+
+/// Standalone enrollment uses an exact QID and the original ciphertext even after
+/// the asker has settled publication. Existing limits and retention stay unchanged.
+#[test]
+fn settled_pairing_control_frees_open_capacity_and_survives_relay_restart() {
+    let mut relay = start(UpstreamOptions::default());
+    let (token, owner_key) = relay.new_team_device("Personal", "owner");
+    relay.switch_team(&token);
+    let owner = device_of(&relay, token);
+    let team = team_of(&owner.token);
+    let recipient_key = DeviceKey::generate().unwrap();
+    let made = relay.ok("POST", "/v1/devices/links", &owner.token, None);
+    let code = made["secret"].as_str().unwrap();
+    let pending = relay.ok(
+        "POST",
+        "/v1/devices/link",
+        "",
+        Some(&json!({
+            "code": code, "device_name": "Recipient", "public_key": recipient_key.public_key_b64()
+        })),
+    );
+    let safety = device::safety_words(&team, code, &recipient_key.public_key());
+    relay.ok(
+        "POST",
+        &format!("/v1/devices/links/{}/confirm", pending["id"]),
+        &owner.token,
+        Some(&json!({"safety": safety})),
+    );
+    let recipient = device_of(&relay, relay.sign_in(&team, &recipient_key));
+    relay
+        .operator(Command::Limits {
+            team: team.clone(),
+            set: Some(TeamLimitsUpdate {
+                device_open_questions: Some(1),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    let control = qid(201);
+    let mut payload = card(&control, "member", now_unix() + 600, &encode_b64(&[29; 80]));
+    payload["key_id"] = json!("c011ec7000000002");
+    relay.ok("POST", "/v1/questions", &owner.token, Some(&payload));
+    let mut publication = sealed(SETTLE_NONCE, &encode_b64(&[31; 25]));
+    publication["key_id"] = payload["key_id"].clone();
+    let path = format!("/v1/questions/{control}/settle");
+    assert_eq!(
+        relay
+            .call("POST", &path, Some(&recipient.token), Some(&publication))
+            .0,
+        403
+    );
+    let settled = relay.ok("POST", &path, &owner.token, Some(&publication));
+    assert_eq!(
+        relay.ok("POST", &path, &owner.token, Some(&publication)),
+        settled
+    );
+    assert_eq!(
+        relay
+            .call("POST", "/v1/questions", Some(&owner.token), Some(&payload))
+            .0,
+        409
+    );
+    ask(&relay, &owner, &qid(202), "member"); // The control no longer uses the open slot.
+    let assert_payload = |relay: &TestRelay, recipient: &Device| {
+        let rows = list(relay, recipient, 0);
+        let row = rows["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["qid"] == control)
+            .expect("exact settled QID");
+        assert_eq!(row["state"], "settled");
+        assert_eq!(row["ciphertext"], payload["ciphertext"]);
+        assert_eq!(row["nonce"], payload["nonce"]);
+        assert_eq!(row["expires_at"], payload["expires_at"]);
+    };
+    assert_payload(&relay, &recipient);
+    let relay = relay.restart();
+    let recipient = device_of(&relay, relay.sign_in(&team, &recipient_key));
+    assert_payload(&relay, &recipient);
+    let owner = device_of(&relay, relay.sign_in(&team, &owner_key));
+    assert_eq!(
+        relay.ok("POST", &path, &owner.token, Some(&publication)),
+        settled
+    );
+    let settled_at = settled["settled_at"].as_u64().unwrap();
+    let core = relay.hub().team(&team).unwrap();
+    questions::maintenance(&core, settled_at + 599).unwrap();
+    assert_payload(&relay, &recipient);
+    questions::maintenance(&core, settled_at + 600).unwrap();
+    assert!(!qids(&list(&relay, &recipient, 0)).contains(&control));
 }

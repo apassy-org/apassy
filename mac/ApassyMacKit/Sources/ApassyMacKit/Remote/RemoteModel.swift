@@ -88,11 +88,16 @@ public final class RemoteModel: OwnerCheckHandling {
         await change(RemoteRequest(op: "remote_retry", port: port))
     }
 
+    public func migrateIdentity(pin: String) async {
+        guard snapshot?.identityPin == pin else { return }
+        await change(RemoteRequest(op: "remote_migrate_identity", pin: pin))
+    }
+
     private func change(_ request: RemoteRequest) async {
         guard !changing, snapshot?.unlocked == true else { return }
         changing = true
         let session = sessionRevision
-        checkRevision = request.op == "remote_on" ? sessionRevision : nil
+        checkRevision = ["remote_on", "remote_migrate_identity"].contains(request.op) ? sessionRevision : nil
         message = nil
         defer {
             changing = false
@@ -103,6 +108,9 @@ public final class RemoteModel: OwnerCheckHandling {
             let result: RemoteMutation = try await core.send(request)
             if result.restart == true, session == sessionRevision {
                 message = "Removed here. Remote access restarts to finish it."
+            }
+            if let pin = result.identityPin, session == sessionRevision {
+                message = "Node identity upgraded. New fingerprint: \(pin). Every paired device must pair again. Open Devices and use Add a Device."
             }
         } catch let error as CoreError where error == .cancelled || error == .locked {
             // The core withdrew or cancelled the check.

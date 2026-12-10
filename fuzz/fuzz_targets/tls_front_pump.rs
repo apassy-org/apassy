@@ -88,9 +88,7 @@ impl ServerCertVerifier for PinVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_65]
     }
 }
 
@@ -99,7 +97,7 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(|| {
         let certificate = NodeCertificate::generate("fuzz").expect("certificate");
         let server = server_config(&certificate.der, &certificate.key).expect("server config");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = apassy::net::tls_crypto::paired_provider();
         let mut client = ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("versions")

@@ -419,7 +419,12 @@ final class JoinModel {
         openedWith = nil
         switch step {
         case .waiting, .passphrase, .starting:
-            try? await service.joinCancel()
+            do {
+                try await service.joinCancel()
+            } catch {
+                cancellationFailed(error)
+                return
+            }
             try? await service.connectJoinCancel()
         case .connectWaiting:
             try? await service.connectJoinCancel()
@@ -437,12 +442,26 @@ final class JoinModel {
     static let relayEmptyMessage =
         "Your Mac keeps this vault out of the relay. Open it from iCloud Drive, then select Connect this iPhone in Requests."
 
-    /// Before "Vault in iCloud Drive" of a failed join: the join ends on the relay, so the device
-    /// key of this try leaves memory.
-    func endJoin() async {
+    /// The protected proposal remains if a cancellation is uncertain or the owner
+    /// already admitted the device. Do not silently leave that warning behind.
+    @discardableResult
+    func endJoin() async -> Bool {
         stopPolling()
         offersICloud = false
-        try? await service.joinCancel()
+        do {
+            try await service.joinCancel()
+            return true
+        } catch {
+            cancellationFailed(error)
+            return false
+        }
+    }
+
+    private func cancellationFailed(_ error: any Error) {
+        offersICloud = false
+        let title = (error as? VaultError)?.code == .joinOwnerRevocationRequired
+            ? "Remove this iPhone on the owner Mac" : "Could not cancel this join"
+        step = .failed(title: title, message: error.localizedDescription)
     }
 
     /// After a failure: scan a new code.
@@ -468,6 +487,11 @@ final class JoinModel {
         case .linkInvalid?: title = "This code does not work"
         case .pinMismatch?: title = "The certificate does not match"
         case .joinRefused?: title = "The Mac did not add this iPhone"
+        case .joinOwnerRevocationRequired?: title = "Remove this iPhone on the owner Mac"
+        case .standaloneAuthorityChanged?, .standaloneEnrollmentRequired?, .relayCopyDeleted?:
+            title = "Check this vault on the owner Mac"
+        case .joinIdentityChanged?, .joinInterrupted?, .joinCancellationUnconfirmed?, .deviceKeyUnavailable?:
+            title = "Resume this iPhone's join"
         case .alreadyConnected?: title = "This iPhone is on Apassy Connect already"
         case .safetyMismatch?: title = "The words do not match"
         case .relayUnreachable?: title = "The relay does not answer"

@@ -41,7 +41,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use base64::Engine as _;
 use rustls::ServerConfig;
-use rustls::crypto::ring::sign::any_supported_type;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -121,6 +121,15 @@ impl CertPicker {
             ));
         }
         let node = certified(vec![CertificateDer::from(node.der.clone())], &node.key)?;
+        if node
+            .key
+            .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+            .is_none()
+        {
+            return Err(io::Error::other(
+                "the paired node identity requires explicit replacement with ML-DSA-65",
+            ));
+        }
         Ok(Self {
             public_name,
             node: Arc::new(node),
@@ -188,7 +197,11 @@ impl CertPicker {
     /// data. `public`: TLS 1.2 and 1.3 (cloud agents are ordinary HTTPS clients), ALPN
     /// `http/1.1`, no tickets, no early data. `acme`: `None`.
     pub fn config(self: &Arc<Self>, kind: Kind) -> Option<Arc<ServerConfig>> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = match kind {
+            Kind::Device => crate::net::tls_crypto::paired_provider(),
+            Kind::Public => crate::net::tls_crypto::external_provider(),
+            Kind::Acme => return None,
+        };
         let builder = ServerConfig::builder_with_provider(provider);
         let builder = match kind {
             Kind::Device => builder.with_protocol_versions(&[&rustls::version::TLS13]),

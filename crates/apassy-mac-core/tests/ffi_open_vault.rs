@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use apassy::broker::approvals::{OwnerCheck, OwnerGate};
 use apassy::connect::{
-    ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore, account_file,
+    self as connect_api, ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore,
+    account_file,
 };
 use apassy::host::owner_prompt::OwnerPromptEvent;
 use apassy::sync::{self as relay_api, RelayConfig, RelaySync};
@@ -489,6 +490,9 @@ impl fake_connect::StoreRelay for FakeRelay {
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         self.set_store_guard(guard);
     }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        FakeRelay::set_store_sync_verifier(self, verifier);
+    }
 }
 
 struct Cloud {
@@ -614,7 +618,7 @@ impl Cloud {
             snapshot_sha256: relay_api::sha256_hex(&bytes),
             size: bytes.len() as u64,
             device_id: device,
-            ..relay_api::HeadFields::parse(&last.text).unwrap()
+            ..relay_api::HeadFields::parse_v2(&last.text).unwrap()
         };
         let signed = signer.sign_head(fields).unwrap();
         self.relay.replace_store_from(

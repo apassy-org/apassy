@@ -106,7 +106,7 @@ A device opens an envelope only with the key whose `key_id` equals the envelope'
 | Envelope | Plaintext | Ciphertext (plaintext + 16) |
 | --- | --- | --- |
 | Feed | at most 262128 bytes | at most 262144 bytes (256 KiB) |
-| Action | at most 4096 bytes | at most 4112 bytes |
+| Action | at most 8418 bytes | at most 8434 bytes |
 | Settle | at most 1024 bytes | at most 1040 bytes |
 
 The relay refuses a larger ciphertext with `413 payload_too_large`. The publisher fits the feed before it seals (section 7.3).
@@ -296,11 +296,33 @@ The days are pairs and triples, not objects, so that the fields of v2 of 64 agen
 
 | `kind` | `exception.kind` | Effect at the target | Gives authority back | Signed by (iPhone) | Face ID |
 | --- | --- | --- | --- | --- | --- |
-| `remove_exception` | `never` | `remove_agent_exception(agent, item, Never)`: the agent may use the item again (the bouncer decides) | yes | `answer_key` | yes |
-| `remove_exception` | `always_ask` | `remove_agent_exception(agent, item, AlwaysAsk)`: uses stop waiting for the owner each time | yes | `answer_key` | yes |
+| `remove_exception` | `never` | `remove_agent_exception(agent, item, Never)`: the agent may use the item again (the bouncer decides) | yes | active enrolled hardware owner key only | yes |
+| `remove_exception` | `always_ask` | `remove_agent_exception(agent, item, AlwaysAsk)`: uses stop waiting for the owner each time | yes | active enrolled hardware owner key only | yes |
 | `remove_exception` | `only` | `remove_agent_exception(agent, item, Only)`: the item leaves the "only these items" list of the agent, which then sees fewer items | no: stricter | `sign_key` | no |
 
 Removing a `never` or `always_ask` row is the remote form of `OwnerAction::RemoveAgentException`, which needs the owner check on the Mac. Removing an `only` row takes authority away (`src/vault/exceptions.rs`); its signature still must verify with `sign_key`, so the relay cannot make one. The marker row of a restriction is never a target: lifting a restriction is not an action in v1. A sender is an iPhone in v1: the target refuses an action whose `by` is a Mac.
+
+Authority-restoring removals require an explicitly enrolled iPhone and the canonical b64u
+`APQ2` ML-DSA-65 proof from [owner-approval-v2](owner-approval-v2.md) in the existing
+`signature` field of the v2 names envelope. The transcript uses role `phone`, purpose
+`feed-remove`, the authenticated enrollment scope and epoch, expiry `time + 61`, and the
+complete v2 action string as its prepared message. The existing inclusive 60-second window
+still applies. The names, target, exception identity, feed sequence, action ID, and time are
+therefore all bound. The larger action ceiling adds exactly 4322 bytes to the old 4096-byte
+budget: the difference between a 4418-character PQ proof and a 96-character DER signature.
+Both serialization and parsing require the canonical action JSON, with its signature replaced
+by 96 characters, to fit the original 4096-byte field/metadata budget; the extra capacity
+cannot hold longer action fields. The relay and test carrier accept at most 8434 ciphertext
+bytes on `POST /v1/feed/actions` and reject 8435 before routing. The 64 KiB generic relay
+JSON-body cap and existing edge JSON cap already contain this envelope and are unchanged.
+
+The iPhone compares preparation with its live enrollment, trusted rows, relay membership key
+and relay device number before posting. Swift requires the prepared enrollment to equal the
+list projection and loads only that hardware key. Both the Mac worker and final `OwnerGate`
+read the current registry and verify its selected suite; classical or stripped proofs cannot
+restore authority. Missing enrollment returns `owner_approval_required` before preparation or
+sending, with an instruction to reconnect the iPhone. Historical feeds remain readable. A missing hardware key never causes a classical retry.
+Watch and Mac senders remain refused. Removing `only` still uses the relay signing key.
 
 ### 9.2 Schema
 
@@ -386,10 +408,10 @@ While the vault is unlocked and the feed is on, the target long-polls `GET /v1/f
 5. `time` is within the window of section 9.4. Else `refused` ("too old").
 6. Once: the target checks it first, as step 0.
 7. `agent` is an agent of this vault on this Mac that is not revoked, and `item` is the `uuid` of a live item. Else `stale` ("the agent or the credential is not on this Mac").
-8. The signature verifies over the rebuilt action string (section 9.3), with the key of the kind, before any check of what the action says, so that no Activity line about the names or the version is blamed on a device that did not sign: `answer_key` for `never` and `always_ask`, `sign_key` for `only`. A signature by the other key of the device is invalid. Else `refused` ("its signature does not verify").
+8. The signature verifies over the rebuilt action string (section 9.3), with the key of the kind, before any check of what the action says, so that no Activity line about the names or the version is blamed on a device that did not sign: the registry-selected ML-DSA-65 owner proof for `never`/`always_ask` removals; missing enrollment is refused; `sign_key` for `only`. A signature by the other key of the device is invalid. Else `refused` ("its signature does not verify").
 8a. **The version and the names.** A v1 action (no `names`) that gives authority back (`never`, `always_ask`) is `refused` ("update Apassy on <iPhone> to remove this from it, or remove it on this Mac"); a v1 action for an `only` row goes on, since removing it takes authority away and a false label errs on the safe side. For v2, `names` must be the digest of section 9.3 of this Mac's own names: the agent's name as its feed sends it (`agent.name` cleaned and cut to 64 bytes, "Agent" when empty), the name of its own `trusted_device` row as the vault holds it now, and the item's title in either form that a reader shows (its own copy: `item.title` whole; no copy: the feed's `item_title`, cleaned and cut to 128 bytes), each with control and format characters as `?`. The two forms of the title differ whenever the cleaning changes the title: a control character, white space at either end (Unicode white space is trimmed), or a title over 128 bytes. Else `stale` ("the names on the iPhone did not match this Mac"): the reader showed other names than this Mac's, from a lying feed or a copy of the vault that has not synced a rename yet. The sender then shows that the list changed (section 9.6).
 8b. The owner check, for `never` and `always_ask`:
-   - through `OwnerGate::authorize(OwnerAction::RemoveAgentException { agent_id, item_id, kind }, OwnerCheck::RemoteAction { signed, signature })`. The gate loads the live `trusted_device`, rebuilds `to` (the `trusted_device.uuid` of this Mac in the questions team of the vault) and the team id (the questions team of the vault) from the vault and refuses an action whose `to` or team differs (`RemoteRejected`), whatever its caller passed; refuses a v1 action, and rebuilds the names of step 8a from the vault and refuses other names (`RemoteRejected`); checks the window, rebuilds the string, verifies with `answer_key` (a NULL `answer_key` or a `mac` row is `RemoteRejected`), and checks the vault session before and after, as `OwnerCheck::Remote` (questions section 12.4). `CheckMethod::Remote` is recorded. A remote check can make a proof for `RemoveAgentException` with `never` or `always_ask` only through `RemoteAction`, and `RemoteAction` makes no other proof.
+   - through `OwnerGate::authorize(OwnerAction::RemoveAgentException { agent_id, item_id, kind }, OwnerCheck::RemoteAction { signed, signature })`. The gate loads the live `trusted_device`, rebuilds `to` (the `trusted_device.uuid` of this Mac in the questions team of the vault) and the team id (the questions team of the vault) from the vault and refuses an action whose `to` or team differs (`RemoteRejected`), whatever its caller passed; refuses a v1 action, and rebuilds the names of step 8a from the vault and refuses other names (`RemoteRejected`); checks the window, rebuilds the string, reads the current enrollment and verifies its selected suite (no classical fallback, including a row without enrollment; a `mac` or `watch` row is `RemoteRejected`), and checks the vault session before and after, as `OwnerCheck::Remote` (questions section 12.4). `CheckMethod::Remote` is recorded. A remote check can make a proof for `RemoveAgentException` with `never` or `always_ask` only through `RemoteAction`, and `RemoteAction` makes no other proof.
    - `only`: no owner check; the signature of step 8 is its check. Else `refused`.
 9. `feed_seq` is at most its last published `seq`, and the row `(agent, item, kind)` exists with `created_at` equal to `exception.created_at`. Else `stale`.
 10. Under the vault lock of the removal, it checks the names of step 8a again (the proof of the owner check does not bind them, so a rename that synced in since is caught here; `stale` as in step 8a), removes the row (`Vault::remove_agent_exception`), writes the Activity line ("Removed on <iPhone name>: “Not for this agent” for <agent> and <item>"; for a v1 `only` removal the line goes on: ". <iPhone name> did not sign the names; update Apassy on it"), counts one owner interaction for `never` and `always_ask` (ADR 0025 §1, as a remote answer), settles with `applied`, and publishes a new feed when section 12 allows.
@@ -556,7 +578,7 @@ The routing set of a feed and of an action is computed by the relay at each requ
 | Feeds per device | 1, replaced by each `PUT` | relay |
 | Feed rate | 1 accepted feed per device per 10 s (relay clock) | relay: `403 feed_limit` |
 | Feed bytes of a team (`feed_bytes`) | 4 MiB by default (1 MiB to 64 MiB); 1 MiB in the `connect` preset; one member at most three quarters of it | relay: `403 feed_limit` |
-| Action / settle ciphertext | 4112 / 1040 bytes | relay: `413` |
+| Action / settle ciphertext | 8434 / 1040 bytes | relay: `413` |
 | Actions | 60 per hour per team (`feed_actions_per_hour`); 20 open per team; 15 open and 45 per hour per member; 10 open per sending device | relay: `403 too_many_actions` |
 | Action lifetime | 300 s on the relay (`expires_at`); 60 s window of `time` at the target | relay; app |
 | Feed reads | 16 MiB of text per device per minute | relay: `403 feed_rate` |

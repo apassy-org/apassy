@@ -27,6 +27,9 @@ pub use native::{BusyReport, Restart, RestartMode, UpdateAction, UpdateStatus};
 #[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
 pub use system::{BundleInfo, Location, ToolError, UpdateSystem};
 mod pipeline;
+mod release_signature;
+#[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+pub use release_signature::Root as ReleaseRoot;
 mod store;
 mod system;
 mod version;
@@ -589,6 +592,15 @@ impl Updater {
             .staged
             .clone()
             .ok_or("No new version is ready.")?;
+        if !staged_is_newer(&staged, &self.build) {
+            return Err("The staged image is not newer than this copy.".into());
+        }
+        pipeline::revalidate_retained_manifest(self.sys.as_ref(), &paths.dir, &staged).map_err(
+            |error| match error {
+                pipeline::StagedCheck::Mismatch(message)
+                | pipeline::StagedCheck::Unavailable(message) => message,
+            },
+        )?;
         open(pipeline::staged_image(&paths.dir, &staged.version).as_os_str())
     }
 
@@ -650,8 +662,13 @@ impl Updater {
             Some(None) => return Err(NoJob::Later(pipeline::NO_TEAM.to_owned())),
             None => return Err(NoJob::Later(TEAM_UNKNOWN.to_owned())),
         };
-        match pipeline::revalidate_staged_for_team(self.sys.as_ref(), &paths.dir, &staged, &team) {
-            Ok(()) => {}
+        let code_directory_sha256 = match pipeline::revalidate_staged_for_team(
+            self.sys.as_ref(),
+            &paths.dir,
+            &staged,
+            &team,
+        ) {
+            Ok(digest) => digest,
             Err(pipeline::StagedCheck::Mismatch(err)) => {
                 return Err(NoJob::Refused(
                     match forget_staged(&self.shared, Some(paths), &staged, &err) {
@@ -667,12 +684,14 @@ impl Updater {
                     err.trim_end_matches('.')
                 )));
             }
-        }
+        };
         Ok(install::Job {
             pid: std::process::id(),
             staged: pipeline::staged_app(&paths.dir),
             installed,
             team,
+            code_directory_sha256,
+            commit: staged.commit,
             version: staged.version,
             running_version: self.build.version.clone(),
             log: install::log_path(&paths.dir),
@@ -1523,7 +1542,11 @@ mod tests {
         assert_eq!(job.team, TEAM);
         assert_eq!(job.version, "0.3.1");
         assert_eq!(job.running_version, "0.3.0");
-        assert_eq!(fake.calls(), ["running_team", "verify"], "a full check");
+        assert_eq!(
+            fake.calls(),
+            ["running_team", "verify", "attach", "detach", "assess"],
+            "a full check"
+        );
 
         // With automatic install off, a quit logs nothing.
         restored.set_auto_install(false);

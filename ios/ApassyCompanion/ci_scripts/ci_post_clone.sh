@@ -17,6 +17,10 @@ if [[ "${CI_WORKFLOW:-}" != "$workflow" ]]; then
   exit 0
 fi
 
+# This workflow executes repository-controlled Simulator tests, including PRs.
+# Never let Xcode Cloud workflow variables provision official installer trust.
+unset APASSY_FIRST_PARTY_SERVICE_IDENTITIES APASSY_CONNECT_SERVICE_IDENTITY APASSY_PROVISIONED_RELEASE APASSY_WATCH_CARRIER_JSON
+
 # A Test action clones and builds for testing, then runs the tests in a second environment
 # without the source. The core is needed only in the first.
 action=${CI_XCODEBUILD_ACTION:-}

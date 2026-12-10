@@ -58,11 +58,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apassy::broker::http::{TlsClient, parse_destination};
+use apassy::broker::http::parse_destination;
 use apassy::connect::ConnectError;
 use apassy::node::tunnel::ws::{self, Message, client, close};
 use apassy::node::tunnel::{Socket, frame, open_socket};
@@ -445,9 +445,9 @@ impl Routes {
         closes: u64,
     ) -> Result<DialPipe, Failure> {
         let destination = parse_destination(origin).map_err(|_| Failure::Refused)?;
-        let tls = platform_tls().ok_or(Failure::Unreachable)?;
+        let tls = apassy::connect::client::service_tls(origin).map_err(|_| Failure::Refused)?;
         let mut socket: Socket =
-            open_socket(&destination, tls, deadline).map_err(|_| Failure::Unreachable)?;
+            open_socket(&destination, tls.as_ref(), deadline).map_err(|_| Failure::Unreachable)?;
         let id = self.register(Arc::clone(&socket.shutdown));
         let failed = |socket: &Socket, failure: Failure| {
             (socket.shutdown)();
@@ -530,12 +530,6 @@ fn refusal(status: u16, body: &[u8]) -> Failure {
         (429, _) | (503, _) | (500..=599, _) => Failure::Unreachable,
         _ => Failure::Refused,
     }
-}
-
-/// The TLS client of the Connect origin: the platform roots.
-fn platform_tls() -> Option<&'static TlsClient> {
-    static TLS: OnceLock<Option<TlsClient>> = OnceLock::new();
-    TLS.get_or_init(|| TlsClient::platform().ok()).as_ref()
 }
 
 impl TunnelDialer for Routes {

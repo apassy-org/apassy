@@ -1,11 +1,12 @@
 #![cfg(feature = "vault")]
 //! No real vault, Keychain or external relay. Every request goes to a local fake.
+#[path = "common/approval_fixture.rs"]
+mod approval_fixture;
+
 use crate::common::fake_relay::FakeRelay;
 use apassy::questions::{QuestionsClient, device_link::link_device_name};
 use apassy::relay::connect::{ConnectError, create_connect, prepare_connect};
-use apassy::relay::membership::{
-    adopt_questions_team, questions_membership, register_linked_device,
-};
+use apassy::relay::membership::{adopt_questions_team, questions_membership};
 use apassy::relay::pairing::{HANDOFF_KEY_ID, PairingChannel};
 use apassy::sync::{DeviceKey, PendingJoin};
 use apassy::vault::{MembershipPurpose, Vault};
@@ -168,11 +169,15 @@ fn confirmed_join_hands_keys_only_to_the_confirmed_device_and_preserves_revocati
     let answer = DeviceKey::generate().unwrap();
     let name = link_device_name("Test iPhone", answer.public_key()).unwrap();
     let phone_key = DeviceKey::generate().unwrap();
-    let phone = PendingJoin::request_with_key(
+    let pq = approval_fixture::ApprovalKey::new();
+    let capsule = pq.capsule(&channel, &membership.team_id, phone_key.public_key(), &name);
+    let phone = PendingJoin::request_via_enrolled(
         &qr,
         &relay.url,
         &name,
         DeviceKey::from_pkcs8(phone_key.pkcs8().unwrap().clone()).unwrap(),
+        None,
+        &capsule,
     )
     .unwrap();
     assert!(phone.poll().unwrap().is_none());
@@ -201,13 +206,18 @@ fn confirmed_join_hands_keys_only_to_the_confirmed_device_and_preserves_revocati
             .all(|body| !body.contains("handoff=") && !body.contains(cap_secret))
     );
     let mac_words = channel
-        .mac_safety(&membership.team_id, &link.public_key, &name)
+        .mac_safety_with_enrollment(&membership.team_id, &link.public_key, &name, Some(&capsule))
         .unwrap();
     assert_eq!(mac_words.split_whitespace().count(), 6);
     assert_eq!(mac_words, phone.safety);
     assert_eq!(
         Some(mac_words.clone()),
-        phone_channel.phone_safety(&membership.team_id, &phone_key, &name)
+        phone_channel.phone_safety_with_enrollment(
+            &membership.team_id,
+            &phone_key,
+            &name,
+            Some(&capsule)
+        )
     );
     assert_ne!(
         Some(mac_words.clone()),
@@ -222,17 +232,26 @@ fn confirmed_join_hands_keys_only_to_the_confirmed_device_and_preserves_revocati
         phone_channel.phone_safety(&membership.team_id, &answer, &name)
     );
     let device = client.confirm_link(link).unwrap();
-    let trusted = register_linked_device(
-        &mut mac,
-        &membership.team_id,
-        device.id,
-        &link.device_name,
-        &link.public_key,
-    )
-    .unwrap()
-    .unwrap();
+    assert!(
+        apassy::relay::membership::register_linked_device(
+            &mut mac,
+            &membership.team_id,
+            device.id,
+            &link.device_name,
+            &link.public_key,
+        )
+        .is_err(),
+        "classical phone registration cannot create approval authority"
+    );
+    assert!(
+        mac.trusted_devices()
+            .unwrap()
+            .iter()
+            .all(|row| row.sign_key != link.public_key)
+    );
+    let trusted = approval_fixture::register(&mut mac, PASS, &channel, link, device.id);
     let sealed = channel
-        .seal(&mac, &membership.team_id, &link.public_key)
+        .seal_with_enrollment(&mac, &membership.team_id, &link.public_key, Some(&capsule))
         .unwrap();
     assert_eq!(sealed.key_id, HANDOFF_KEY_ID);
     let expiry = SystemTime::now()
@@ -258,7 +277,13 @@ fn confirmed_join_hands_keys_only_to_the_confirmed_device_and_preserves_revocati
         "a QR screenshot and relay ciphertext decrypt the phone's question key without its private key"
     );
     let handoff = phone_channel
-        .receive(&phone_client, &membership.team_id, &phone_key, &name)
+        .receive_with_enrollment(
+            &phone_client,
+            &membership.team_id,
+            &phone_key,
+            &name,
+            Some(&capsule),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(

@@ -51,9 +51,11 @@ struct TwoMacs {
 }
 
 fn two_macs() -> TwoMacs {
+    use crate::questions::mac_run_proof::test_support as standalone_sync;
     use crate::questions::{QuestionsConfig, QuestionsWorker};
     use crate::relay::membership::enable_questions;
-    use crate::sync::{PendingJoin, RelayConfig, RelaySync};
+    use crate::relay::pairing::PairingChannel;
+    use crate::sync::{DeviceKey, PendingJoin, RelayConfig, RelaySync};
 
     let dir = TempDir::new().unwrap();
     let relay = fake_relay::FakeRelay::start();
@@ -86,13 +88,39 @@ fn two_macs() -> TwoMacs {
     {
         let mut guard = a_shared.lock().unwrap();
         let a = guard.as_mut().unwrap();
-        a_sync
-            .create_team(a, "Personal", &relay.team_code(), "Asking Mac")
-            .unwrap();
+        standalone_sync::create_team(
+            &a_sync,
+            a,
+            PASS,
+            "Personal",
+            &relay.team_code(),
+            "Asking Mac",
+        )
+        .unwrap();
         let code = a_sync.create_link(&mut *a).unwrap();
-        let pending = PendingJoin::request(&code.link, "", "Answering Mac").unwrap();
+        let channel = PairingChannel::generate(&code.link).unwrap();
+        let pending = PendingJoin::request_standalone_with_key(
+            &channel.link(&code.link),
+            "",
+            "Answering Mac",
+            DeviceKey::generate().unwrap(),
+            Arc::new(crate::sync::standalone_authority::SigningKey::generate().unwrap()),
+        )
+        .unwrap();
         let links = a_sync.pending_links(&mut *a, Some(&code)).unwrap();
-        a_sync.confirm_link(&mut *a, &links[0]).unwrap();
+        let action = crate::broker::approvals::OwnerAction::ConfirmSyncDevice {
+            link_id: links[0].id,
+            device_name: links[0].device_name.clone(),
+            public_key: links[0].public_key.clone(),
+            approval_enrollment_digest: links[0].enrollment_digest(),
+        };
+        standalone_sync::with_owner(a, PASS, action, |shared, proof| {
+            let guard = shared.lock().unwrap();
+            let vault = guard.as_ref().unwrap();
+            a_sync
+                .confirm_standalone_link(vault.into(), &links[0], &channel, proof, &vault.epoch())
+                .unwrap();
+        });
         let joined = pending.poll().unwrap().unwrap();
         let download = joined.download(&b_data.join("sync")).unwrap();
         let (mut b, _) = b_sync.adopt(&joined, &download, PASS).unwrap();
@@ -2207,9 +2235,7 @@ pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQue
 /// answer; a stricter answer opens none, and "Disconnect" asks once. (The relay round
 /// trip is in `tests/relay_questions.rs`.)
 #[test]
-fn a_question_of_another_mac_waits_from_that_mac_and_allow_needs_the_owner_check() {
-    use crate::broker::approvals::OwnerAction;
-    use crate::desktop::owner_check::OwnerRequest;
+fn an_unenrolled_remote_mac_keeps_its_card_but_cannot_open_a_grant_prompt() {
     use crate::questions::{QuestionsConfig, QuestionsWorker};
     let dir = TempDir::new().expect("temp dir");
     let (mut app, item_id) = unlocked_app_with_item(&dir);
@@ -2264,45 +2290,15 @@ fn a_question_of_another_mac_waits_from_that_mac_and_allow_needs_the_owner_check
     // "Allow Once": the owner check of this Mac for exactly this answer.
     let remote = app.host.questions.as_ref().expect("worker").view().remote[0].clone();
     decisions::apply_remote(&mut app, &ctx, &remote, Answer::Once);
-    let request = app
-        .owner
-        .check
-        .as_ref()
-        .expect("owner check")
-        .request
-        .clone();
-    assert!(matches!(
-        request,
-        OwnerRequest::AnswerRemoteQuestion { remote_id: id, .. } if id == remote_id
-    ));
-    let action = request.action();
-    assert_eq!(
-        action,
-        OwnerAction::AnswerRemoteQuestion {
-            qid: opened.record.qid.clone(),
-            asker: "Synthetic Mac mini".to_owned(),
-            answer: Box::new(OwnerAction::ApproveRun(opened.run.clone())),
-        }
+    assert!(
+        app.owner.check.is_none(),
+        "unenrolled Mac must not prompt for an unusable grant"
     );
     assert!(
-        action.reason().ends_with(" on Synthetic Mac mini"),
-        "{}",
-        action.reason()
+        app.status_text
+            .contains("Approve on the Mac that is running the request")
     );
-    assert!(
-        request.describe().starts_with(
-            "Answer \"Allow Once\" to the question of claude-code on Synthetic Mac mini."
-        ),
-        "{}",
-        request.describe()
-    );
-    // A wrong passphrase sends nothing.
-    assert!(
-        app.confirm_owner_now(crate::broker::approvals::OwnerCheck::passphrase(WRONG))
-            .is_err()
-    );
-    app.settle_remote_answers_for_test();
-    assert!(app.owner.check.is_none());
+    assert!(app.status_text.contains("enrolled iPhone"));
 
     // A stricter answer: no owner check. Without a relay session it goes nowhere, and
     // says so.
@@ -3620,7 +3616,7 @@ mod window_check {
 
     use super::*;
     use crate::broker::approvals::{CheckMethod, OwnerAction, OwnerAuthError, OwnerProof};
-    use crate::desktop::owner_check::{OwnerRequest, QuestionTarget, Task};
+    use crate::desktop::owner_check::{OwnerRequest, Task};
     use crate::native::AuthCancel;
 
     type Shown = (String, Vec<(String, Pos2)>);
@@ -4753,7 +4749,7 @@ mod window_check {
     /// its run: the same run posted again under a new `qid` does not start the check
     /// again; another run does.
     #[test]
-    fn the_same_remote_run_under_a_new_qid_does_not_start_again() {
+    fn an_unenrolled_remote_run_never_starts_an_automatic_owner_check() {
         use crate::questions::{QuestionsConfig, QuestionsWorker};
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
@@ -4795,8 +4791,7 @@ mod window_check {
             .insert_remote_for_test(sealed(41, "qid-first"));
         let screen = WindowScreen::new();
         screen.frames(&mut app, 3);
-        assert!(app.owner.check.is_some(), "the check starts");
-        screen.click(&mut app, "Cancel");
+        assert!(app.status_text.contains("enrolled approval identity"));
         assert!(app.owner.check.is_none());
         // The asking computer posts the same run again under a new qid.
         app.host
@@ -4827,7 +4822,10 @@ mod window_check {
             .unwrap()
             .insert_remote_for_test(sealed(42, "qid-other"));
         screen.frames(&mut app, 3);
-        assert!(app.owner.check.is_some(), "another run starts its check");
+        assert!(
+            app.owner.check.is_none(),
+            "another run cannot bypass missing enrollment"
+        );
         app.close_owner_check(None);
     }
 
@@ -4836,7 +4834,7 @@ mod window_check {
     /// "Allow Once" for exactly that question and answer, as its click does.
     #[test]
     fn which_questions_start_the_check() {
-        use crate::questions::{Choice, QuestionsConfig, QuestionsWorker, remote_owner_action};
+        use crate::questions::{QuestionsConfig, QuestionsWorker};
         let dir = TempDir::new().unwrap();
         let (mut app, item_id) = unlocked_app_with_item(&dir);
         let queue = queue_of(&mut app, &dir);
@@ -4925,23 +4923,12 @@ mod window_check {
         let sealed = v2(44, ReasonKind::Other);
         let remote_id = insert(&app, sealed.clone());
         screen.frames(&mut app, 3);
-        let dialog = app.owner.check.as_ref().expect("the check starts");
-        assert!(matches!(
-            &dialog.request,
-            OwnerRequest::AnswerRemoteQuestion { remote_id: id, choice: Choice::ApproveOnce, .. }
-                if *id == remote_id
-        ));
-        assert_eq!(
-            Some(dialog.request.action()),
-            remote_owner_action(&sealed, &Choice::ApproveOnce)
+        assert!(
+            app.owner.check.is_none(),
+            "an unenrolled remote Mac keeps its buttons"
         );
-        assert_eq!(
-            dialog
-                .question
-                .as_ref()
-                .map(|question| (question.target, question.automatic)),
-            Some((QuestionTarget::Remote(remote_id), true))
-        );
+        assert!(app.status_text.contains("enrolled approval identity"));
+        assert!(remote_id > 0);
         app.close_owner_check(None);
     }
 }

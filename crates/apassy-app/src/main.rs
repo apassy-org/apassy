@@ -110,7 +110,13 @@ mod tests {
     #[test]
     #[cfg(feature = "window")]
     fn node_commands_go_to_the_node() {
-        for command in ["serve", "up --port 8444", "pair --json", "team me"] {
+        for command in [
+            "serve",
+            "up --port 8444",
+            "pair --json",
+            "team me",
+            "sync-authority --file enrollment.json --confirm-root fingerprint",
+        ] {
             assert!(is_node_command(&words(command)), "{command}");
         }
         let linux_or_headless = cfg!(target_os = "linux") || !cfg!(feature = "window");

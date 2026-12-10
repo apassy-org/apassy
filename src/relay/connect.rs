@@ -158,6 +158,12 @@ struct Challenge {
 }
 #[derive(Serialize)]
 struct Create<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    standalone_sync: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standalone_root: Option<&'a crate::sync::standalone_bootstrap::RootProposal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standalone_signature: Option<String>,
     v: u8,
     team: &'a str,
     device_name: &'a str,
@@ -182,7 +188,10 @@ fn post<T: DeserializeOwned>(
 ) -> Result<T, Failure> {
     let mut request = json_request("POST", path, None, body);
     request.deadline = Some(Instant::now() + Duration::from_secs(30));
-    let answer = relay_http::exchange(url, &request).map_err(|_| Failure::Offline)?;
+    // Codeless creation/recovery also sends signed device proofs before a Session
+    // exists. Resolve current service trust for every attempt and persisted retry.
+    let url = url.clone().require_first_party_identity();
+    let answer = relay_http::exchange(&url, &request).map_err(|_| Failure::Offline)?;
     if answer.status == 429
         && let Some(seconds) = answer
             .header("retry-after")
@@ -270,6 +279,9 @@ pub fn create_connect_for(
             format!("apassy-relay connect v1\0{}\0{public}", url.as_str()).into_bytes();
         // Only generic names go to the relay; `pending` keeps the local names.
         let request = Create {
+            standalone_sync: false,
+            standalone_root: None,
+            standalone_signature: None,
             v: 1,
             team: CODELESS_TEAM_NAME,
             device_name: CODELESS_DEVICE_NAME,
@@ -341,9 +353,137 @@ pub fn create_connect_for(
     })
 }
 
+/// Fresh PQ-root codeless creation on a deployment that still explicitly enables
+/// `/v1/connect`. Preserve v1 key proof, nonce recovery, capacity and rate limits.
+pub(crate) fn create_connect_with_root(
+    url: &RelayUrl,
+    key: &DeviceKey,
+    root: &crate::sync::standalone_bootstrap::RootProposal,
+    owner: &crate::sync::standalone_authority::SigningKey,
+) -> Result<super::membership::CreatedTeam, ConnectError> {
+    use crate::sync::standalone_bootstrap::codeless_bootstrap_message;
+    if root.origin != url.as_str() || owner.public_key() != root.root_public_key {
+        return Err(ConnectError::OriginChanged);
+    }
+    let public = key.public_key_b64u();
+    let mut message = format!("apassy-relay connect v1\0{}\0{public}", url.as_str()).into_bytes();
+    let sign_root = |nonce: Option<&str>| -> Result<String, ConnectError> {
+        owner
+            .sign_bootstrap_request(&codeless_bootstrap_message(
+                root,
+                &public,
+                CODELESS_TEAM_NAME,
+                CODELESS_DEVICE_NAME,
+                nonce,
+            )?)
+            .map_err(|_| ConnectError::Sync(SyncError::StandaloneEnrollmentRequired))
+    };
+    let request = Create {
+        v: 1,
+        team: CODELESS_TEAM_NAME,
+        device_name: CODELESS_DEVICE_NAME,
+        public_key: &public,
+        signature: encode_b64u(&key.sign(&message)?),
+        recovery_nonce: None,
+        standalone_sync: true,
+        standalone_root: Some(root),
+        standalone_signature: Some(sign_root(None)?),
+    };
+    let first = post::<Created>(url, "/v1/connect", &request);
+    let result = match first {
+        Err(Failure::Offline) => post(url, "/v1/connect", &request),
+        other => other,
+    };
+    let created = match result {
+        Ok(created) => created,
+        Err(Failure::Relay(409, code, _)) if code == "connect_key_used" => {
+            #[derive(Serialize)]
+            struct Ask<'a> {
+                public_key: &'a str,
+            }
+            let challenge: Challenge = post(
+                url,
+                "/v1/connect/challenge",
+                &Ask {
+                    public_key: &public,
+                },
+            )
+            .map_err(|error| match error {
+                Failure::Relay(404 | 405, _, _) => ConnectError::KeyUsed,
+                other => failure(other),
+            })?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs());
+            if challenge.origin.trim_end_matches('/') != url.as_str()
+                || challenge.expires_at <= now
+                || challenge.expires_at > now.saturating_add(120)
+                || !decode_b64u(&challenge.nonce).is_some_and(|bytes| bytes.len() == 32)
+            {
+                return Err(ConnectError::Refused);
+            }
+            message.extend_from_slice(b"\0recovery\0");
+            message.extend_from_slice(challenge.nonce.as_bytes());
+            let retry = Create {
+                signature: encode_b64u(&key.sign(&message)?),
+                recovery_nonce: Some(&challenge.nonce),
+                standalone_signature: Some(sign_root(Some(&challenge.nonce))?),
+                ..request
+            };
+            post(url, "/v1/connect", &retry).map_err(failure)?
+        }
+        Err(error) => return Err(failure(error)),
+    };
+    if !crate::sync::relay_crypto::valid_team_id(&created.team_id)
+        || created.device_id == 0
+        || created.kind != "connect"
+    {
+        return Err(ConnectError::Refused);
+    }
+    Ok(super::membership::CreatedTeam {
+        team_id: created.team_id,
+        device_id: created.device_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codeless_proof_requires_provisioned_service_before_opening_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = RelayUrl::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        let body = serde_json::json!({"signature": "synthetic private proof"});
+        assert!(matches!(
+            post::<serde_json::Value>(&url, "/v1/connect", &body),
+            Err(Failure::Offline)
+        ));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    #[test]
+    fn generic_connect_request_keeps_legacy_wire_without_standalone_fields() {
+        let request = Create {
+            v: 1,
+            team: "Vault",
+            device_name: "Mac",
+            public_key: "synthetic-public",
+            signature: "synthetic-signature".into(),
+            recovery_nonce: None,
+            standalone_sync: false,
+            standalone_root: None,
+            standalone_signature: None,
+        };
+        let encoded = serde_json::to_value(request).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"v":1,"team":"Vault","device_name":"Mac","public_key":"synthetic-public","signature":"synthetic-signature"})
+        );
+    }
     #[test]
     fn connect_capacity_errors_explain_the_different_bounds() {
         assert_eq!(

@@ -96,6 +96,8 @@ final class AgentsModel {
 
     @ObservationIgnored private let service: any VaultService
     @ObservationIgnored private let signers: any AnswerSigners
+    @ObservationIgnored private let ownerKeys: any AccessOwnerApprovalKeys
+    @ObservationIgnored private var ownerAttempts: [UUID: any AccessOwnerApprovalAttempt] = [:]
     /// The answer key that the row of this iPhone holds in `team` for the vault (from the
     /// questions), so that the signer of that row signs; nil when it is not known.
     @ObservationIgnored private let registeredKey: @MainActor (_ vaultID: String, _ team: String) -> Data?
@@ -118,10 +120,11 @@ final class AgentsModel {
         registeredKey: @escaping @MainActor (_ vaultID: String, _ team: String) -> Data? = { _, _ in nil },
         keys: AgentKeys = .none, now: @escaping @MainActor () -> Date = { Date() },
         retryInterval: Duration = .seconds(2),
-        actionWait: Int = 25
+        actionWait: Int = 25, ownerKeys: any AccessOwnerApprovalKeys = EnclaveAccessOwnerApprovalKeys()
     ) {
         self.service = service
         self.signers = signers
+        self.ownerKeys = ownerKeys
         self.registeredKey = registeredKey
         self.keys = keys
         self.now = now
@@ -292,6 +295,8 @@ final class AgentsModel {
     /// The vault locks: the core drops the feeds of every vault, and so does the tab.
     func vaultDidLock() {
         generation += 1
+        for attempt in ownerAttempts.values { attempt.cancel() }
+        ownerAttempts = [:]
         removals = [:]
         hidden = [:]
         showLocked()
@@ -301,6 +306,8 @@ final class AgentsModel {
     /// that waits for its Mac ends here, honestly.
     func vaultWillLeave() {
         generation += 1
+        for attempt in ownerAttempts.values { attempt.cancel() }
+        ownerAttempts = [:]
         for (removal, state) in removals {
             guard case .working = state else { continue }
             removals[removal] = .failed(
@@ -351,6 +358,10 @@ final class AgentsModel {
         if !entry.mac.canAct, !keys.canRead(entry.vaultID) { return AgentsText.selectVaultNote(entry.vaultName) }
         if !entry.registered {
             return "This iPhone can remove exceptions once the vault has synced from the Mac that confirmed it."
+        }
+        if exception.kind.needsFaceID,
+            vaults.first(where: { $0.vaultID == entry.vaultID })?.ownerApproval == nil {
+            return "Reconnect this iPhone with owner approval to remove this rule."
         }
         if exception.kind.needsFaceID, !entry.answerKey {
             return "Connect this iPhone again on a Mac to use Face ID here."
@@ -440,6 +451,10 @@ final class AgentsModel {
                 await refresh()
                 return
             }
+            let enrollment = vaults.first { $0.vaultID == removal.vaultID }?.ownerApproval
+            guard prepared.ownerApproval == (removal.kind.needsFaceID ? enrollment : nil) else {
+                throw VaultError(.notAllowed, "The enrolled approval identity changed. Nothing was sent.")
+            }
             var signature: Data?
             if prepared.needsFaceID || removal.kind.needsFaceID {
                 signature = try await sign(prepared, vaultID: removal.vaultID, agent: entry.agent.name)
@@ -465,6 +480,10 @@ final class AgentsModel {
             return
         } catch CompanionKeyError.biometryChanged {
             guard started == generation else { return }
+            if vaults.first(where: { $0.vaultID == removal.vaultID })?.ownerApproval != nil {
+                removals[removal] = .failed("The enrolled hardware approval key is unavailable. Reconnect this iPhone. Nothing was sent.")
+                return
+            }
             removals[removal] = .failed(
                 "Face ID changed on this iPhone, so Apassy made a new answer key. On a Mac, remove this iPhone in Settings › Devices, then connect it again. Remove the exception on the Mac for now."
             )
@@ -495,15 +514,22 @@ final class AgentsModel {
     /// Sign the action string with the answer key of the team of `prepared` after Face ID, with the
     /// core's reason. The row's registered key, when known, must be that key.
     private func sign(_ prepared: PreparedFeedAction, vaultID: String, agent: String) async throws -> Data {
-        let registered = registeredKey(vaultID, prepared.teamID)
-        guard let signer = signers.signer(team: prepared.teamID, registered: registered) else {
-            throw VaultError(.notRegistered, QuestionsModel.noKeyText)
+        if let enrolled = prepared.ownerApproval {
+            guard enrolled.role == "phone", enrolled.team == prepared.teamID,
+                enrolled.account == "questions-vault:\(enrolled.vault)", prepared.time >= 0,
+                try ownerKeys.publicKey(keyID: enrolled.key_id) == Base64URL.decode(enrolled.public_key)
+            else { throw VaultError(.notAllowed, "The enrolled hardware approval key changed. Nothing was sent.") }
+            let attempt = try ownerKeys.attempt(keyID: enrolled.key_id)
+            let id = UUID()
+            ownerAttempts[id] = attempt
+            defer { attempt.cancel(); ownerAttempts[id] = nil }
+            return try await withTaskCancellationHandler {
+                try await attempt.signAuthority(enrollment: enrolled, purpose: "feed-remove",
+                    message: Data(prepared.actionString.utf8), expires: UInt64(prepared.time) + 61,
+                    reason: prepared.faceIDReason.isEmpty ? Self.faceIDReason(agent: agent) : prepared.faceIDReason)
+            } onCancel: { attempt.cancel() }
         }
-        if let registered, try signer.publicKey() != registered {
-            throw VaultError(.notRegistered, QuestionsModel.keyChangedText)
-        }
-        let reason = prepared.faceIDReason.isEmpty ? Self.faceIDReason(agent: agent) : prepared.faceIDReason
-        return try await signer.sign(Data(prepared.actionString.utf8), reason: reason)
+        throw VaultError(.notAllowed, "Reconnect this iPhone with owner approval to remove this rule. Nothing was sent.")
     }
 
     /// The reason of the Face ID prompt when the core gives none (contract section 5.12).

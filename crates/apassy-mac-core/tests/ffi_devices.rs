@@ -26,6 +26,8 @@ use serde_json::{Value, json};
 mod common;
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
+#[path = "common/standalone.rs"]
+mod standalone;
 
 use common::assert_shape;
 use fake_relay::FakeRelay;
@@ -246,6 +248,37 @@ fn fixture(name: &str) -> Value {
     fixtures[name]["response"]["result"].clone()
 }
 
+fn approval_enrollment(
+    link: &str,
+    name: &str,
+    recipient: &DeviceKey,
+) -> apassy::questions::device_link::ApprovalLinkEnrollment {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+    let (_, channel) = PairingChannel::parse(link).unwrap();
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).unwrap();
+    let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+    let mut enrollment = apassy::questions::device_link::ApprovalLinkEnrollment {
+        v: 2,
+        key_id: apassy::relay::membership::new_device_uuid().unwrap(),
+        epoch: 1,
+        public_key: relay_api::encode_b64u(key.public_key().as_ref()),
+        proof: String::new(),
+    };
+    let message = channel
+        .approval_enrollment_message(
+            channel.team_id().unwrap(),
+            recipient.public_key(),
+            name,
+            &enrollment,
+        )
+        .unwrap();
+    let mut signature = vec![0; 3309];
+    assert_eq!(key.sign(&message, &mut signature).unwrap(), signature.len());
+    enrollment.proof = relay_api::encode_b64u(&signature);
+    enrollment
+}
+
 #[test]
 fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
     let relay = FakeRelay::start();
@@ -281,11 +314,14 @@ fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
     let phone_key = DeviceKey::generate().unwrap();
     let answer = DeviceKey::generate().unwrap();
     let name = link_device_name("Test iPhone", answer.public_key()).unwrap();
-    let pending = PendingJoin::request_with_key(
+    let enrollment = approval_enrollment(link, &name, &phone_key);
+    let pending = PendingJoin::request_via_enrolled(
         link,
         &relay.url,
         &name,
         DeviceKey::from_pkcs8(phone_key.pkcs8().unwrap().clone()).unwrap(),
+        None,
+        &enrollment,
     )
     .unwrap();
     let words = client.step(pairing, "words");
@@ -310,7 +346,13 @@ fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
     let phone = QuestionsClient::from_member(joined.member());
     let (_, channel) = PairingChannel::parse(link).unwrap();
     let handoff = channel
-        .receive(&phone, phone.team_id(), &phone_key, &name)
+        .receive_with_enrollment(
+            &phone,
+            phone.team_id(),
+            &phone_key,
+            &name,
+            Some(&enrollment),
+        )
         .unwrap()
         .unwrap();
     assert!(
@@ -319,16 +361,24 @@ fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
             .iter()
             .any(|device| device.answer_key.as_deref() == Some(answer.public_key()))
     );
+    assert_eq!(handoff.owner_approvals.len(), 1);
+    assert_eq!(handoff.owner_approvals[0].key_id, enrollment.key_id);
 
     let watch = client.ok(json!({"op":"pair_start","kind":"watch"}));
     let watch_pair = watch["pairing"].as_str().unwrap();
     let watch_qr = client.qr(watch_pair);
     let watch_key = DeviceKey::generate().unwrap();
     let watch_name = watch_link_device_name("Test Watch", watch_key.public_key()).unwrap();
-    let waiting_watch = PendingJoin::request(
-        watch_qr["result"]["link"].as_str().unwrap(),
+    let watch_link = watch_qr["result"]["link"].as_str().unwrap();
+    let watch_recipient = DeviceKey::generate().unwrap();
+    let watch_enrollment = approval_enrollment(watch_link, &watch_name, &watch_recipient);
+    let waiting_watch = PendingJoin::request_via_enrolled(
+        watch_link,
         &relay.url,
         &watch_name,
+        watch_recipient,
+        None,
+        &watch_enrollment,
     )
     .unwrap();
     assert_eq!(
@@ -405,7 +455,11 @@ fn refuses_a_join_replaces_the_code_expires_and_clears_on_cancel() {
     let link = qr["result"]["link"].as_str().unwrap();
     let answer = DeviceKey::generate().unwrap();
     let name = link_device_name("Refused iPhone", answer.public_key()).unwrap();
-    let phone = PendingJoin::request(link, &relay.url, &name).unwrap();
+    let recipient = DeviceKey::generate().unwrap();
+    let enrollment = approval_enrollment(link, &name, &recipient);
+    let phone =
+        PendingJoin::request_via_enrolled(link, &relay.url, &name, recipient, None, &enrollment)
+            .unwrap();
     client.step(id, "words");
     client.ok(json!({"op":"pair_refuse","pairing":id}));
     client.step(id, "refused");
@@ -499,14 +553,16 @@ fn relay_passphrase_recovery_leaves_other_ffi_calls_available() {
         &relay.url,
         "remote",
     ));
-    remote_sync
-        .create_team(&mut remote, "Personal", &relay.team_code(), "Other Mac")
-        .unwrap();
-    let link = remote_sync.create_link(&remote).unwrap();
-    let pending = PendingJoin::request(&link.link, "", "Test Mac").unwrap();
-    let links = remote_sync.pending_links(&remote, Some(&link)).unwrap();
-    remote_sync.confirm_link(&remote, &links[0]).unwrap();
-    let joined = pending.poll().unwrap().unwrap();
+    standalone::create_team(
+        &remote_sync,
+        &mut remote,
+        PASS,
+        "Personal",
+        &relay.team_code(),
+        "Other Mac",
+    )
+    .unwrap();
+    let joined = standalone::join(&remote_sync, &mut remote, PASS, "Test Mac");
 
     let dir = tempfile::tempdir().unwrap();
     let local_path = dir.path().join("Personal.apassy");

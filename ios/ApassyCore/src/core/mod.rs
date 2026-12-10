@@ -94,6 +94,7 @@ const WATCH_OPS: &[&str] = &[
     "access_request_cancel_prepared",
     "questions_wait",
     "watch_connect_start",
+    "approval_link_prepare",
     "watch_connect_poll",
     "watch_connect_cancel",
     "watch_status",
@@ -123,6 +124,10 @@ struct ConfigWire {
     /// a sandbox build name another one.
     #[serde(default)]
     connect_url: Option<String>,
+    /// From the signed app bundle or owner-verified self-host configuration only.
+    /// Never populate this from a network response or a scanned pairing code.
+    #[serde(default)]
+    connect_service_identity: Option<apassy::connect::client::ConnectServiceIdentity>,
 }
 
 /// The vault core of one process.
@@ -149,6 +154,8 @@ pub struct Core {
     /// The relay sync of the selected vault, when it syncs through the relay.
     relay: Mutex<Option<RelaySync>>,
     join: Mutex<Option<join::Joining>>,
+    join_starting: Mutex<()>,
+    join_working: AtomicU64,
     /// Counts each start, cancel, and end of a join. A poll that ran while the join was
     /// replaced or cancelled gives its join up instead of putting it back.
     joins: AtomicU64,
@@ -324,6 +331,20 @@ impl Core {
                 .map(|client| client.origin().to_owned())
                 .map_err(|_| CoreError::invalid("The Apassy Connect address is not valid."))?,
         };
+        // The shared Rust build embeds the same bounded installer list as desktop
+        // and CLI. Real phone/watch constructors need no process-environment bridge.
+        apassy::connect::client::validate_installer_service_identities().map_err(|_| {
+            CoreError::invalid("The first-party service identity list is not valid.")
+        })?;
+        if let Some(identity) = &config.connect_service_identity {
+            if identity.origin != connect_origin {
+                return Err(CoreError::invalid(
+                    "The Connect service identity names a different origin.",
+                ));
+            }
+            apassy::connect::client::install_service_identity(identity)
+                .map_err(|_| CoreError::invalid("The Connect service identity is not valid."))?;
+        }
         // The pairing codes that this process reads may name this Connect host only
         // (node-pairing-v1 section 7a).
         apassy::connect::set_configured_origin(&connect_origin);
@@ -352,6 +373,8 @@ impl Core {
             closes: AtomicU64::new(0),
             relay: Mutex::new(None),
             join: Mutex::new(None),
+            join_starting: Mutex::new(()),
+            join_working: AtomicU64::new(0),
             joins: AtomicU64::new(0),
             status: Mutex::new(sync::Memory::default()),
             icloud_pending: Mutex::new(None),
@@ -758,7 +781,10 @@ impl Core {
             // The push handle of the device (push-gateway-v1 sections 10 and 11) and the
             // summary keys of its notification extension (section 12): the app and the
             // watch, never AutoFill.
-            "push_token_set" | "push_token_clear" | "push_summary_keys" => {
+            "push_token_set"
+            | "push_token_clear"
+            | "push_summary_keys"
+            | "approval_link_prepare" => {
                 self.require_app_or_watch()?;
                 self.questions_call(&op, request)
             }
@@ -912,6 +938,9 @@ impl Core {
 
     /// Close the vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
+        if closing != Closing::Switch {
+            self.suspend_join();
+        }
         if let Some(relay) = guard(&self.relay).as_ref() {
             relay.forget();
         }

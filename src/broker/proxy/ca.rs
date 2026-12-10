@@ -114,7 +114,7 @@ impl RunCa {
         let cert = params.signed_by(&key, &self.issuer).map_err(error)?;
         let chain = vec![cert.der().clone(), self.cert_der.clone()];
         let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::net::tls_crypto::external_provider();
         let mut config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(error)?

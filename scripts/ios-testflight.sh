@@ -60,12 +60,35 @@ for arg in "$@"; do
   esac
 done
 
+# The resource is generated only for this archive and removed even on failure.
+# Refuse an existing file so a local/test archive cannot accidentally inherit it.
+carrier_resource="$ROOT/ios/ApassyCompanion/Watch/Resources/ApassyWatchCarrier.json"
+[ ! -e "$carrier_resource" ] && [ ! -L "$carrier_resource" ] || fail "remove the stale generated Watch carrier resource before building"
+created_carrier=0
+cleanup_carrier() { if [ "$created_carrier" = 1 ]; then rm -f "$carrier_resource"; fi; }
+trap cleanup_carrier EXIT
+
 commit="$(git rev-parse --verify HEAD)" || fail "cannot identify the source commit"
 if [ "$upload" = 1 ] && [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
   fail "commit the release changes before uploading to TestFlight"
 fi
 if [ -n "${APASSY_BUILD_COMMIT:-}" ] && [ "$APASSY_BUILD_COMMIT" != "$commit" ]; then
   fail "APASSY_BUILD_COMMIT does not match the checked-out source"
+fi
+
+# An upload is an official release build. Trust is independently supplied by the
+# owner, never fetched from an endpoint or accepted from a PR build environment.
+# Refresh main before the ancestry check; test archives need neither trust nor it.
+if [ "$upload" = 1 ]; then
+  git fetch --no-tags origin main || fail "cannot verify the release commit against main"
+  git merge-base --is-ancestor "$commit" FETCH_HEAD || fail "uploaded source must already be on main"
+  APASSY_FIRST_PARTY_SERVICE_IDENTITIES=$(python3 -I scripts/service-trust.py)
+  export APASSY_FIRST_PARTY_SERVICE_IDENTITIES
+  export APASSY_PROVISIONED_RELEASE=1
+  # XcodeGen includes Watch/Resources; only validated public configuration enters
+  # the generated resource, before project generation and archive signing.
+  python3 -I scripts/service-trust.py --watch-carrier-output "$carrier_resource" >/dev/null
+  created_carrier=1
 fi
 
 [ -n "${APASSY_TEAM:-}" ] || fail "set APASSY_TEAM to the team ID that signs the app"
@@ -103,7 +126,14 @@ xcodebuild -project ios/ApassyCompanion/ApassyCompanion.xcodeproj \
   APASSY_BUILD_COMMIT="$commit" \
   "${auth[@]}" archive -quiet
 
-destination=export
+# Read the exact public JSON back from the linked phone AND watch executables
+# before an upload can occur. Static-library validation alone is insufficient.
+if [ "${APASSY_PROVISIONED_RELEASE:-0}" = 1 ]; then
+  python3 -I scripts/service-trust.py --apple-archive "$archive" --watch-carrier \
+    --output "$out/service-trust.json" >/dev/null
+fi
+
+destination='export'
 [ "$upload" = 1 ] && destination=upload
 signing="<key>signingStyle</key>
   <string>automatic</string>"
@@ -168,10 +198,10 @@ python3 -I scripts/macos-binaries.py "${apps[0]}" --version "$version" --commit 
 xcode="$(xcodebuild -version | tr '\n' ' ' | sed 's/ *$//')"
 sdk="$(xcrun --sdk iphoneos --show-sdk-version)"
 python3 -I - "$out/archive-binaries.json" "$out/export/ApassyCompanion.ipa" "$record" \
-  "$version" "$build" "$commit" "$xcode" "$sdk" "$upload" <<'PY'
+  "$version" "$build" "$commit" "$xcode" "$sdk" "$upload" "$out/service-trust.json" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
-binaries, ipa, record, version, build, commit, xcode, sdk, upload = sys.argv[1:]
+binaries, ipa, record, version, build, commit, xcode, sdk, upload, trust = sys.argv[1:]
 # With the destination "upload", the export sends the .ipa and may keep no copy.
 ipa_sha256 = None
 if Path(ipa).is_file():
@@ -181,7 +211,7 @@ if Path(ipa).is_file():
             digest.update(chunk)
     ipa_sha256 = digest.hexdigest()
 data = {
-    "format": 1,
+    "format": 2,
     "kind": "apassy-ios-build-record",
     "version": version,
     "build": build,
@@ -189,6 +219,8 @@ data = {
     "xcode": xcode,
     "sdk": sdk,
     "uploaded": upload == "1",
+    "service_identities_sha256": json.loads(Path(trust).read_text())["service_identities_sha256"] if upload == "1" else None,
+    "watch_carrier_sha256": json.loads(Path(trust).read_text())["watch_carrier_sha256"] if upload == "1" else None,
     "ipa_sha256": ipa_sha256,
     "binaries": json.loads(Path(binaries).read_text())["files"],
 }

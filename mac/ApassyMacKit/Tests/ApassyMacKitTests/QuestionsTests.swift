@@ -48,6 +48,38 @@ private func check(
     #expect(try !fixture(action: "delete").allowsReturn)
 }
 
+@Test @MainActor func remoteQuestionsRequireAnExplicitAnswerAndRouteTheirNotification() async throws {
+    var remote = try fixture(id: 1 << 61)
+    remote.remoteDevice = "Work Mac"
+    remote.notificationKey = 91
+    let question = remote
+    #expect(!question.allowsReturn)
+    let roundTrip = try JSONDecoder().decode(Question.self, from: JSONEncoder().encode(question))
+    #expect(roundTrip.remoteDevice == "Work Mac")
+    let fake = FakeTransport(state: .unlocked)
+    await fake.register(op: "questions") { fake, _ in
+        try fake.success(QuestionSnapshot(broker: true, vault: .unlocked, questions: [question], closed: [], attempt: nil))
+    }
+    await fake.register(op: "question_answer") { fake, data in
+        let request = try JSONDecoder().decode(CoreRequest.self, from: data)
+        #expect(request.auto != true, "A remote request must never start an automatic owner check.")
+        #expect(request.id?.question == question.id)
+        #expect(request.view == question.view)
+        return try fake.success(QuestionAnswerReply(state: .done))
+    }
+    let model = await model(fake)
+    defer { model.stop() }
+    await model.panelDidShow()
+    #expect(model.ownerCheck == nil)
+    #expect(model.tray.state == .answers)
+    await model.later()
+    let activation = try JSONDecoder().decode(RequestActivation.self, from: Data(#"{"kind":"remote","id":91}"#.utf8))
+    #expect(await model.summon(activation: activation))
+    #expect(model.question?.id == question.id)
+    await model.answer(.once)
+    #expect(model.tray.state == .success(.once))
+}
+
 @Test func trayWaitsForCoreAfterTheCurrentTouchCheckPasses() throws {
     let question = try fixture()
     let check = try check()

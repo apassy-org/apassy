@@ -1204,6 +1204,69 @@ fn the_ingress_forwards_a_recorded_client_hello_unchanged_both_ways() {
 }
 
 #[test]
+fn the_ingress_routes_fragmented_hybrid_sized_hello_and_replays_exact_records() {
+    let h = Harness::new();
+    let node = echo_node(&h, "tok-a1", 33);
+    let sni = sni_listener(&h, IngressConfig::default());
+
+    // Synthetic hybrid-sized key_share (X25519 + ML-KEM-768 public share), then
+    // SNI. The fake node echoes bytes; this tests routing/framing, not TLS crypto.
+    let name = b"AAAAAAAAAA.node.example.test";
+    let mut extensions = vec![0x00, 0x33];
+    extensions.extend_from_slice(&1222u16.to_be_bytes());
+    extensions.extend_from_slice(&1220u16.to_be_bytes());
+    extensions.extend_from_slice(&0x11ecu16.to_be_bytes());
+    extensions.extend_from_slice(&1216u16.to_be_bytes());
+    extensions.extend_from_slice(&[0x5a; 1216]);
+    extensions.extend_from_slice(&[0, 0]);
+    extensions.extend_from_slice(&((5 + name.len()) as u16).to_be_bytes());
+    extensions.extend_from_slice(&((3 + name.len()) as u16).to_be_bytes());
+    extensions.push(0);
+    extensions.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(name);
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x5a; 32]);
+    body.extend_from_slice(&[0, 0, 2, 0x13, 1, 1, 0]);
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend(extensions);
+    let mut handshake = vec![1];
+    handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    handshake.extend(body);
+    let mut records = Vec::new();
+    let mut start = 0;
+    // Split the handshake header across TLS records and split the public share.
+    for end in [1, 3, 800, handshake.len()] {
+        records.extend_from_slice(&[0x16, 0x03, 0x03]);
+        records.extend_from_slice(&((end - start) as u16).to_be_bytes());
+        records.extend_from_slice(&handshake[start..end]);
+        start = end;
+    }
+    let mut segment = records.clone();
+    segment.extend_from_slice(b"\x17\x03\x03\x00\x03abc");
+    let mut agent = agent(sni.addr);
+    // Split TCP writes inside record headers as well as payloads.
+    for bytes in segment.chunks(7) {
+        agent.write_all(bytes).unwrap();
+    }
+    let (_, kind, flags, payload) = node.open();
+    assert_eq!((kind, flags), (Kind::Public, OPEN));
+    assert_eq!(payload, records, "open preserves every original TLS record");
+    let mut echoed = vec![0; segment.len()];
+    agent.read_exact(&mut echoed).unwrap();
+    assert_eq!(
+        echoed, segment,
+        "following application record is forwarded once"
+    );
+    agent.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut rest = Vec::new();
+    agent.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    wait_until("released", || h.open_streams("acc_a") == 0);
+    let stats: HashMap<_, _> = sni.stats.snapshot().into_iter().collect();
+    assert_eq!(stats["forwarded"], 1);
+}
+
+#[test]
 fn the_ingress_refuses_unknown_offline_and_foreign_names_with_unrecognized_name() {
     let h = Harness::new();
     let node = echo_node(&h, "tok-a1", 14);

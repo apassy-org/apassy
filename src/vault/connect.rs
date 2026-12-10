@@ -105,11 +105,19 @@ impl Vault {
             || membership.purposes
                 != std::collections::BTreeSet::from([super::MembershipPurpose::Questions])
             || handoff.team_id != membership.team_id
-            || handoff.v != 1
+            || !((handoff.v == 1 && handoff.owner_approvals.is_empty())
+                || (handoff.v == 2
+                    && handoff.owner_approvals.iter().any(|e| {
+                        handoff
+                            .devices
+                            .iter()
+                            .any(|d| d.uuid == e.device && d.sign_key == recipient)
+                    })))
             || handoff.vault_id != self.sync_identity()?.vault_id
             || handoff.recipient != recipient
             || handoff.question_key.len() != 32
             || handoff.key_updated_at < 0
+            || handoff.owner_approvals.len() > 50
             || handoff.devices.len() > 50
             || !handoff.devices.iter().any(|d| {
                 d.sign_key == recipient
@@ -166,6 +174,22 @@ impl Vault {
                 WHERE trusted_device.deleted_at IS NULL AND (trusted_device.updated_at, trusted_device.updated_by) < (excluded.updated_at, excluded.updated_by)",
                 rusqlite::params![device.uuid, device.name, device.kind.as_str(), relay_devices, device.sign_key, device.answer_key,
                     i64::try_from(device.created_at).map_err(|_| invalid())?, device.updated_at, device.updated_by]).map_err(|_| err(VaultErrorKind::Storage))?;
+        }
+        let mut enrolled = std::collections::BTreeSet::new();
+        for enrollment in &handoff.owner_approvals {
+            if !enrolled.insert(&enrollment.device)
+                || enrollment.team != handoff.team_id
+                || enrollment.vault != handoff.vault_id
+            {
+                return Err(invalid());
+            }
+            // Use the effective local row, not untrusted fields that lost the merge.
+            let device =
+                super::trusted_device::live_device(&tx, &enrollment.device)?.ok_or_else(invalid)?;
+            if !handoff.devices.iter().any(|d| d.uuid == device.uuid) {
+                return Err(invalid());
+            }
+            super::trusted_device::insert_approval_enrollment(&tx, enrollment, &device)?;
         }
         let newer: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM vault_secret WHERE name = 'question-key-v1' AND value != ?1 AND (updated_at, updated_by) > (?2, ?3))",
             rusqlite::params![handoff.question_key.as_slice(), handoff.key_updated_at, handoff.key_updated_by], |r| r.get(0)).map_err(|_| err(VaultErrorKind::Storage))?;

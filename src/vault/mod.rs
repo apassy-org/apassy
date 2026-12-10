@@ -57,7 +57,9 @@ mod schema34;
 mod schema35;
 mod schema36;
 mod schema37;
+mod schema38;
 mod short_lived;
+mod standalone_restore;
 pub mod stats;
 pub use connect::PendingConnect;
 mod suggestions;
@@ -171,8 +173,8 @@ pub use suggestions::{DeclarationField, SuggestedDeclaration, SuggestionOutcome,
 pub use sync::{AdoptedCopy, CopyPassphraseError, MAX_DEVICE_NAME_BYTES, SyncCopy, SyncIdentity};
 pub(crate) use sync::{copy_hashing, hash_open_file, sync_dir, to_hex};
 pub use trusted_device::{
-    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, RelayMembership, TrustedDevice,
-    TrustedDeviceKind,
+    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, OwnerApprovalEnrollment,
+    PendingApprovalEnrollment, RelayMembership, TrustedDevice, TrustedDeviceKind,
 };
 pub(crate) use types::is_passkey_field;
 pub use types::{
@@ -669,6 +671,10 @@ impl Vault {
         copy_into_new_file(&self.path, &dest)
     }
 
+    /// Restore item data and require fresh owner-confirmed phone/Watch enrollment.
+    /// A backup cannot prove the current remote device revocations or minimum approval
+    /// suite. Normal unlock remains available; synced device rows do not clear this
+    /// file's suspension of remote approval authority.
     pub fn restore(backup: &Path, destination: &Path, passphrase: &str) -> VaultResult<Self> {
         let dest = canonical_new_target(destination)?;
         let dest_lock = acquire_sidecar_lock(&dest)?;
@@ -1252,6 +1258,7 @@ fn verify_user_version(conn: &Connection) -> VaultResult<i64> {
         | schema34::ACCOUNT_KEY_SCHEMA_VERSION
         | schema35::MULTI_FOLDER_SCHEMA_VERSION
         | schema36::PROGRAM_APPROVAL_SCHEMA_VERSION
+        | schema37::ANSWER_EXPIRY_SCHEMA_VERSION
         | SCHEMA_VERSION) => Ok(version),
         _ => Err(err(VaultErrorKind::UnsupportedSchema)),
     }
@@ -1464,8 +1471,15 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
     } else {
         &[]
     };
-    let v37: &[&str] = if version >= schema37::ANSWER_EXPIRY_SCHEMA_VERSION {
+    let dev37 =
+        version == schema37::ANSWER_EXPIRY_SCHEMA_VERSION && schema38::is_dev37(conn, schema)?;
+    let v37: &[&str] = if version >= schema37::ANSWER_EXPIRY_SCHEMA_VERSION && !dev37 {
         &schema37::COLUMNS
+    } else {
+        &[]
+    };
+    let v38: &[&str] = if version >= schema38::OWNER_APPROVAL_SCHEMA_VERSION || dev37 {
+        &schema38::COLUMNS
     } else {
         &[]
     };
@@ -1501,6 +1515,7 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
         .chain(v35)
         .chain(v36)
         .chain(v37)
+        .chain(v38)
     {
         let sql = sql.replacen(" FROM ", &format!(" FROM {schema}."), 1);
         drop(
@@ -1542,6 +1557,7 @@ fn verify_readable_schema(conn: &Connection) -> VaultResult<i64> {
 /// Add the missing tables in one immediate transaction. Each step runs only for an
 /// older file. A failure rolls back every step, so the file keeps its old version.
 fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
+    let dev37 = from == schema37::ANSWER_EXPIRY_SCHEMA_VERSION && schema38::is_dev37(conn, "main")?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| err(VaultErrorKind::Storage))?;
@@ -1657,6 +1673,11 @@ fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
     if from < schema37::ANSWER_EXPIRY_SCHEMA_VERSION {
         schema37::add_schema_v37(&tx)?;
     }
+    if dev37 {
+        schema38::migrate_dev37(&tx)?;
+    } else if from < schema38::OWNER_APPROVAL_SCHEMA_VERSION {
+        schema38::add_schema_v38(&tx)?;
+    }
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     verify_expected_columns(conn, SCHEMA_VERSION)
 }
@@ -1665,7 +1686,17 @@ fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
 fn prepare_restored(path: &Path, passphrase: &str) -> VaultResult<()> {
     let mut conn = open_working_conn(path, passphrase)?;
     // A restored file is a new copy: it writes its changes under a new device ID.
-    let result = agents::prepare_restored(&mut conn).and_then(|()| merge::new_device(&conn));
+    let result = agents::prepare_restored(&mut conn).and_then(|()| {
+        // A pre-upgrade backup cannot attest the current suite or revocation state.
+        // Keep data and membership credentials, but require fresh owner-confirmed
+        // device enrollment before this restored file accepts remote approvals.
+        conn.execute_batch(
+            "DELETE FROM owner_approval_restore; INSERT INTO owner_approval_restore VALUES ('*');
+             INSERT OR REPLACE INTO standalone_sync_restore VALUES (1);",
+        )
+        .map_err(|_| err(VaultErrorKind::Storage))?;
+        merge::new_device(&conn)
+    });
     let close_result = close_conn(conn);
     result.and(close_result)
 }
@@ -1726,6 +1757,7 @@ fn initialize_new_db(path: &Path, passphrase: &str) -> VaultResult<()> {
     schema35::add_schema_v35(&tx)?;
     schema36::add_schema_v36(&tx)?;
     schema37::add_schema_v37(&tx)?;
+    schema38::add_schema_v38(&tx)?;
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     close_conn(conn)
 }

@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 use apassy::broker::SharedVault;
 use apassy::broker::approvals::{OwnerAction, OwnerCheck, OwnerGate, OwnerProof};
 use apassy::connect::{
-    AccountSigner, ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore,
-    account_file,
+    self as connect_api, AccountSigner, ConnectAccount, ConnectClient, JoinPoll, JoinRequest,
+    MemoryKeyStore, account_file,
 };
 use apassy::contracts::CredentialKind;
 use apassy::host::owner_prompt::OwnerPromptEvent;
 use apassy::sync::{
-    self as relay_api, FolderSync, HeadFields, PendingJoin, RelayConfig, RelaySync, SyncConfig,
-    sha256_hex,
+    self as relay_api, FolderSync, HeadFields, RelayConfig, RelaySync, SyncConfig, sha256_hex,
 };
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy::vaults::{Registry, SyncLink, now};
@@ -28,6 +27,8 @@ use serde_json::{Value, json};
 mod fake_connect;
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
+#[path = "common/standalone.rs"]
+mod standalone;
 
 use fake_connect::FakeConnect;
 use fake_relay::{FakeRelay, StoredHead};
@@ -59,6 +60,9 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
     }
     fn set_store_guard(&self, guard: fake_connect::StoreGuard) {
         fake_relay::FakeRelay::set_store_guard(self, guard);
+    }
+    fn set_store_sync_verifier(&self, verifier: fake_connect::StoreSyncVerifier) {
+        fake_relay::FakeRelay::set_store_sync_verifier(self, verifier);
     }
 }
 
@@ -576,9 +580,15 @@ fn plain_relay_can_turn_off_and_then_use_connect() {
         &relay.url,
         "plain",
     ));
-    let report = sync
-        .create_team(&mut home, "Work", &relay.team_code(), "Test Mac")
-        .unwrap();
+    let report = standalone::create_team(
+        &sync,
+        &mut home,
+        PASS,
+        "Work",
+        &relay.team_code(),
+        "Test Mac",
+    )
+    .unwrap();
     drop(home);
     let id = list_vault(
         root.path(),
@@ -661,9 +671,15 @@ fn a_head_that_changes_during_the_owner_check_is_not_taken() {
         &relay.url,
         "plain",
     ));
-    let report = sync
-        .create_team(&mut vault, "Work", &relay.team_code(), "Test Mac")
-        .unwrap();
+    let report = standalone::create_team(
+        &sync,
+        &mut vault,
+        PASS,
+        "Work",
+        &relay.team_code(),
+        "Test Mac",
+    )
+    .unwrap();
     for title in ["Second head", "Third head"] {
         vault.add(draft(title)).unwrap();
         assert!(sync.sync(&mut vault).unwrap().pushed);
@@ -885,19 +901,16 @@ fn a_new_passphrase_through_a_plain_relay_is_taken_over_the_host() {
         &relay.url,
         "a",
     ));
-    sync_a
-        .create_team(
-            &mut vault_a,
-            "Work",
-            &relay.team_code(),
-            "Synthetic MacBook",
-        )
-        .unwrap();
-    let code = sync_a.create_link(&vault_a).unwrap();
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").unwrap();
-    let links = sync_a.pending_links(&vault_a, Some(&code)).unwrap();
-    sync_a.confirm_link(&vault_a, &links[0]).unwrap();
-    let joined = pending.poll().unwrap().unwrap();
+    standalone::create_team(
+        &sync_a,
+        &mut vault_a,
+        PASS,
+        "Work",
+        &relay.team_code(),
+        "Synthetic MacBook",
+    )
+    .unwrap();
+    let joined = standalone::join(&sync_a, &mut vault_a, PASS, "Synthetic Mac mini");
     let path = root.path().join("local.db");
     let sync_b = RelaySync::new(RelayConfig::in_data_dir(
         root.path(),
@@ -1032,8 +1045,8 @@ fn departed() -> Departed {
     account_a.revoke(&target, proof, &epoch).unwrap();
 
     let heads = cloud.relay.heads_of(&team);
-    let device_a = HeadFields::parse(&heads[0].text).unwrap().device_id;
-    let device_b = HeadFields::parse(&heads.last().unwrap().text)
+    let device_a = HeadFields::parse_v2(&heads[0].text).unwrap().device_id;
+    let device_b = HeadFields::parse_v2(&heads.last().unwrap().text)
         .unwrap()
         .device_id;
     assert_ne!(device_a, device_b);
@@ -1080,7 +1093,7 @@ fn head_after(
         snapshot_sha256: sha256_hex(&bytes),
         size: bytes.len() as u64,
         device_id,
-        ..HeadFields::parse(&last.text).unwrap()
+        ..HeadFields::parse_v2(&last.text).unwrap()
     };
     let signed = signer.sign_head(fields).unwrap();
     (
@@ -1380,19 +1393,16 @@ fn joined_plain_relay(root: &Path, other: &Path, relay: &FakeRelay) -> (Vault, R
     let (mut vault_a, path_a) = vault_at(other, "a");
     vault_a.add(draft("Alpha")).unwrap();
     let sync_a = RelaySync::new(RelayConfig::in_data_dir(other, &path_a, &relay.url, "a"));
-    sync_a
-        .create_team(
-            &mut vault_a,
-            "Work",
-            &relay.team_code(),
-            "Synthetic MacBook",
-        )
-        .unwrap();
-    let code = sync_a.create_link(&vault_a).unwrap();
-    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").unwrap();
-    let links = sync_a.pending_links(&vault_a, Some(&code)).unwrap();
-    sync_a.confirm_link(&vault_a, &links[0]).unwrap();
-    let joined = pending.poll().unwrap().unwrap();
+    standalone::create_team(
+        &sync_a,
+        &mut vault_a,
+        PASS,
+        "Work",
+        &relay.team_code(),
+        "Synthetic MacBook",
+    )
+    .unwrap();
+    let joined = standalone::join(&sync_a, &mut vault_a, PASS, "Synthetic Mac mini");
     let path = root.join("local.db");
     let sync_b = RelaySync::new(RelayConfig::in_data_dir(root, &path, &relay.url, "plain"));
     let download = joined.download(&root.join("sync")).unwrap();

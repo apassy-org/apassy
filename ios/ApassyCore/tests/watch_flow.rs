@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use apassy::questions::access_request as access;
-use apassy::relay::{membership::register_linked_device, pairing::PairingChannel};
+use apassy::relay::pairing::PairingChannel;
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
 use apassy::vault::{TrustedDeviceKind, Vault};
 use apassy_core::Core;
@@ -266,10 +266,12 @@ fn a_watch_connects_to_a_pinned_mac_and_keeps_its_trust() {
     assert_eq!(failure(&watch, request(&wrong)).0, "pin_mismatch");
     assert_eq!(mac.relay.log().len(), seen, "wrong pin sends no request");
 
-    let waiting = call(&watch, request(&link));
+    let approval_key = approval_fixture::ApprovalKey::new();
+    let waiting = approval_start(&watch, &approval_key, request(&link));
     assert_eq!(waiting["state"], "waiting");
     mac.relay.confirm_links();
     let (id, name, public) = mac.relay.confirmed().pop().unwrap();
+    let pending = mac.relay.confirmed_link(id, &channel);
     let words = waiting["words"]
         .as_array()
         .unwrap()
@@ -278,13 +280,20 @@ fn a_watch_connects_to_a_pinned_mac_and_keeps_its_trust() {
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(
-        channel.mac_safety(TEAM, &public, &name).as_deref(),
+        channel
+            .mac_safety_with_enrollment(TEAM, &public, &name, pending.approval_enrollment.as_ref())
+            .as_deref(),
         Some(words.as_str())
     );
-    register_linked_device(&mut mac.vault, TEAM, id, &name, &public)
-        .unwrap()
+    approval_fixture::register(&mut mac.vault, PASS, &channel, &pending, id);
+    let sealed = channel
+        .seal_with_enrollment(
+            &mac.vault,
+            TEAM,
+            &public,
+            pending.approval_enrollment.as_ref(),
+        )
         .unwrap();
-    let sealed = channel.seal(&mac.vault, TEAM, &public).unwrap();
     mac.relay.post_question(
         channel.qid(),
         &sealed.key_id,
@@ -395,8 +404,10 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
     let (raw, _) = mac.relay.link();
     let channel = PairingChannel::generate(&raw).unwrap();
     let link = channel.link(&raw);
-    let waiting = call(
+    let approval_key = approval_fixture::ApprovalKey::new();
+    let waiting = approval_start(
         &watch,
+        &approval_key,
         json!({"op": "watch_connect_start", "link": link.as_str(), "name": "Test Watch",
                "answer_key": ANSWER_PUBLIC, "passphrase": WATCH_PASS}),
     );
@@ -414,11 +425,14 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
     // The owner confirms on the Mac: it writes a `watch` row from the link name.
     let ids = mac.relay.confirm_links();
     let (device_id, name, public) = mac.relay.confirmed().pop().unwrap();
+    let pending = mac.relay.confirmed_link(device_id, &channel);
     assert_eq!(ids, vec![device_id]);
     assert!(name.starts_with("Test Watch ~W"), "{name}");
     assert!(name.len() <= 64);
     assert_eq!(
-        channel.mac_safety(TEAM, &public, &name).unwrap(),
+        channel
+            .mac_safety_with_enrollment(TEAM, &public, &name, pending.approval_enrollment.as_ref())
+            .unwrap(),
         waiting["words"]
             .as_array()
             .unwrap()
@@ -432,11 +446,16 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
         call(&watch, json!({"op": "watch_connect_poll"}))["state"],
         "waiting"
     );
-    let row = register_linked_device(&mut mac.vault, TEAM, device_id, &name, &public)
-        .unwrap()
-        .unwrap();
+    let row = approval_fixture::register(&mut mac.vault, PASS, &channel, &pending, device_id);
     assert_eq!(row.kind, TrustedDeviceKind::Watch);
-    let sealed = channel.seal(&mac.vault, TEAM, &public).unwrap();
+    let sealed = channel
+        .seal_with_enrollment(
+            &mac.vault,
+            TEAM,
+            &public,
+            pending.approval_enrollment.as_ref(),
+        )
+        .unwrap();
     mac.relay.post_question(
         channel.qid(),
         &sealed.key_id,
@@ -540,14 +559,25 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
                "digest": allow_digest, "kind": "allow_once"}),
     );
     assert_eq!(prepared["needs_face_id"], true);
-    let answer_key =
-        DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap();
     let bytes = decode_b64u(prepared["bytes"].as_str().unwrap()).unwrap();
+    let expires = requests
+        .iter()
+        .find(|r| r["card"]["qid"] == allow_qid)
+        .unwrap()["card"]["expires_at"]
+        .as_u64()
+        .unwrap();
+    let signature = approval_signature(
+        &approval_key,
+        &prepared,
+        apassy::questions::owner_approval_v2::Purpose::AccessAllow,
+        &bytes,
+        expires,
+    );
     let sent = call(
         &watch,
         json!({"op": "access_request_answer", "vault_id": vault_id, "qid": allow_qid,
                "digest": allow_digest, "kind": "allow_once", "time": prepared["time"],
-               "signature": encode_b64u(&answer_key.sign(&bytes).unwrap())}),
+               "signature": signature}),
     );
     assert_eq!(sent["sent"], true);
     // Deny: signed by the relay key of the watch in the core.

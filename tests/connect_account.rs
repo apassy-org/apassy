@@ -33,7 +33,7 @@ use apassy::vault::Vault;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::common::fake_connect::{FakeConnect, KID};
+use crate::common::fake_connect::FakeConnect;
 use crate::common::fake_relay::FakeRelay;
 
 const PASS: &str = "synthetic-connect-pass";
@@ -494,7 +494,7 @@ fn the_vectors_reproduce_the_words_hashes_keys_and_messages() {
     }
 }
 
-/// The account key signs the nine tags of section 5 and nothing else.
+/// Account signing roles require their exact separator; unrelated roles stay refused.
 #[test]
 fn the_account_key_refuses_every_other_tag() {
     let store = MemoryKeyStore::new();
@@ -517,96 +517,35 @@ fn the_account_key_refuses_every_other_tag() {
             ConnectError::TagRefused
         );
     }
-    assert_eq!(apassy::connect::SIGNING_TAGS.len(), 12);
+    for tag in apassy::connect::SIGNING_TAGS {
+        assert_eq!(
+            signer.sign(tag.as_bytes()).unwrap_err(),
+            ConnectError::TagRefused
+        );
+        let wrong_separator = format!("{tag}!synthetic");
+        assert_eq!(
+            signer.sign(wrong_separator.as_bytes()).unwrap_err(),
+            ConnectError::TagRefused
+        );
+    }
 }
 
-/// The entitlement tokens of the vectors verify with the published key and fail with a
-/// changed claim, after `exp`, with another key, another account, or another feature.
+/// Historical Ed25519 tokens and algorithm labels are refused after the v2 cutover.
 #[test]
-fn the_entitlement_vectors_verify_and_fail_as_the_contract_says() {
+fn historical_entitlement_vectors_are_not_online_authority() {
     let v = vectors();
     let ent = &v["entitlement"];
-    let key = EntitlementKey::from_published(
-        ent["kid"].as_str().unwrap(),
-        "Ed25519",
-        ent["public_b64u"].as_str().unwrap(),
-    )
-    .expect("key");
-    assert_eq!(ent["kid"], KID);
-    assert_eq!(ent["public_b64u"], FakeConnect::entitlement_public_key());
-    let other = EntitlementKey {
-        kid: key.kid.clone(),
-        public_key: [7; 32],
-    };
-    for token in ent["tokens"].as_array().unwrap() {
-        let text = token["token"].as_str().unwrap();
-        let claims = &token["claims"];
-        let account = claims["acc"].as_str().unwrap();
-        let iat = claims["iat"].as_u64().unwrap();
-        let exp = claims["exp"].as_u64().unwrap();
-        let read = entitlement::verify(
-            text,
-            std::slice::from_ref(&key),
-            Feature::Brain,
-            account,
-            iat + 10,
+    assert!(
+        EntitlementKey::from_published(
+            ent["kid"].as_str().unwrap(),
+            "Ed25519",
+            ent["public_b64u"].as_str().unwrap()
         )
-        .expect("verifies");
-        assert_eq!(read.exp, exp);
-        assert_eq!(read.group.as_deref(), claims["group"].as_str());
+        .is_none()
+    );
+    for token in ent["tokens"].as_array().unwrap() {
         assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                exp
-            ),
-            Err(EntitlementError::Expired)
-        );
-        assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&other),
-                Feature::Brain,
-                account,
-                iat + 10
-            ),
-            Err(EntitlementError::Signature)
-        );
-        assert_eq!(
-            entitlement::verify(
-                text,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                "acc_aaaaaaaaaa",
-                iat
-            ),
-            Err(EntitlementError::OtherAccount)
-        );
-        // A changed claim breaks the signature.
-        let (payload, signature) = text.split_once('.').unwrap();
-        let mut claims_text = String::from_utf8(decode_b64u(payload).unwrap()).unwrap();
-        claims_text = claims_text.replace("\"exp\":", "\"exp\":9");
-        let forged = format!("{}.{signature}", encode_b64u(claims_text.as_bytes()));
-        assert_eq!(
-            entitlement::verify(
-                &forged,
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                iat
-            ),
-            Err(EntitlementError::Signature)
-        );
-        assert_eq!(
-            entitlement::verify(
-                &format!("{text}.x"),
-                std::slice::from_ref(&key),
-                Feature::Brain,
-                account,
-                iat
-            ),
+            entitlement::verify_signed(token["token"].as_str().unwrap(), &[]),
             Err(EntitlementError::Malformed)
         );
     }
@@ -676,6 +615,7 @@ fn creating_an_account_keeps_the_key_in_the_store_and_no_secret_in_the_file() {
         "token",
         "apassy_act_",
         "apassy_rec_",
+        "apassy_rec2_",
         "email",
         "pkcs8",
         "private",
@@ -745,6 +685,13 @@ fn a_lost_creation_answer_is_retried_with_the_same_body() {
     let bodies = creation_bodies(&connect);
     assert_eq!(bodies.len(), 4);
     assert!(bodies.iter().all(|body| *body == bodies[0]), "one body");
+    assert!(bodies[0]["login_pq_public_key"].as_str().is_some());
+    assert!(bodies[0]["login_pq_signature"].as_str().is_some());
+    assert!(account.signer().unwrap().login_pq_active());
+    assert_eq!(
+        bodies[0]["login_pq_public_key"].as_str(),
+        account.signer().unwrap().login_pq_public_key().as_deref()
+    );
     assert_eq!(connect.accounts(), [account.state().account_id.clone()]);
     assert_eq!(connect.live_devices(&account.state().account_id).len(), 1);
     // Nothing of the creation stays pending.
@@ -771,6 +718,10 @@ fn a_pending_creation_is_repeated_by_the_next_try() {
     let pending = a.path.with_file_name("pending-account.json");
     let text = std::fs::read_to_string(&pending).expect("pending creation");
     assert!(!text.contains("apassy_rec_"), "no recovery code: {text}");
+    assert!(
+        !text.contains("apassy_rec2_"),
+        "no v2 recovery code: {text}"
+    );
     let first = creation_bodies(&connect);
     assert!(first.len() >= 2, "{}", first.len());
     // Connect answers again: the same body, the account of the first try.
@@ -938,9 +889,12 @@ fn sign_in_refuses_a_challenge_from_another_origin() {
     let connect = FakeConnect::start();
     let a = device();
     let (mut account, _) = create(&connect, &a);
+    let tokens = connect.count("POST /v1/account/token");
+    let challenges = connect.count("POST /v1/account/challenge");
     connect.report_origin("https://connect.example.test");
     assert_eq!(account.sign_in().unwrap_err(), ConnectError::OriginMismatch);
-    assert_eq!(connect.count("POST /v1/account/token"), 0);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 0);
+    assert_eq!(connect.count("POST /v1/account/challenge") - challenges, 1);
     assert!(!account.is_signed_in());
 }
 
@@ -988,10 +942,12 @@ fn a_nonce_lost_at_the_token_signs_in_on_the_next_round() {
     let (mut account, _) = create(&connect, &a);
     let (sleeper, waits) = recorded_waits();
     account.set_sleeper(sleeper);
+    let challenges = connect.count("POST /v1/account/challenge");
+    let tokens = connect.count("POST /v1/account/token");
     connect.restart_before_next_tokens(1);
-    account.view().expect("signed in on the second round");
-    assert_eq!(connect.count("POST /v1/account/challenge"), 2);
-    assert_eq!(connect.count("POST /v1/account/token"), 2);
+    account.sign_in().expect("signed in on the second round");
+    assert_eq!(connect.count("POST /v1/account/challenge") - challenges, 2);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 2);
     assert_eq!(*waits.lock().unwrap(), [Duration::from_secs(1)]);
     assert_still_a_device(&account, &a);
     // A restart while no sign-in runs changes nothing either.
@@ -1008,6 +964,8 @@ fn challenges_of_a_stranger_end_no_challenge_of_this_mac() {
     let a = device();
     let (mut account, _) = create(&connect, &a);
     let state = account.state().clone();
+    let tokens = connect.count("POST /v1/account/token");
+    let challenges = connect.count("POST /v1/account/challenge");
     for _ in 0..12 {
         let nonce = http(
             &connect.url,
@@ -1021,7 +979,8 @@ fn challenges_of_a_stranger_end_no_challenge_of_this_mac() {
         assert!(nonce["nonce"].is_string());
     }
     account.sign_in().expect("sign in");
-    assert_eq!(connect.count("POST /v1/account/token"), 1);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 1);
+    assert_eq!(connect.count("POST /v1/account/challenge") - challenges, 13);
     assert_still_a_device(&account, &a);
 }
 
@@ -1032,17 +991,23 @@ fn a_busy_token_call_is_never_repeated_with_the_same_body() {
     let connect = FakeConnect::start();
     let a = device();
     let (mut account, _) = create(&connect, &a);
+    let bodies = connect.bodies().len();
+    let challenges = connect.count("POST /v1/account/challenge");
+    let tokens = connect.count("POST /v1/account/token");
     connect.busy_next_tokens(1);
     account.sign_in().expect("sign in");
     let nonces: Vec<String> = connect
         .bodies()
         .iter()
+        .skip(bodies)
         .filter_map(|body| serde_json::from_str::<Value>(body).ok())
         .filter(|body| body.get("nonce").is_some())
         .map(|body| body["nonce"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(nonces.len(), 2);
     assert_ne!(nonces[0], nonces[1]);
+    assert_eq!(connect.count("POST /v1/account/challenge") - challenges, 2);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 2);
     assert_still_a_device(&account, &a);
 }
 
@@ -1055,12 +1020,15 @@ fn refused_sign_in_rounds_are_unauthenticated_and_never_a_removal() {
     let (mut account, _) = create(&connect, &a);
     let (sleeper, waits) = recorded_waits();
     account.set_sleeper(sleeper);
+    let challenges = connect.count("POST /v1/account/challenge");
+    let tokens = connect.count("POST /v1/account/token");
     connect.refuse_next_tokens(3);
     assert_eq!(
         account.sign_in().unwrap_err(),
         ConnectError::Unauthenticated
     );
-    assert_eq!(connect.count("POST /v1/account/challenge"), 3);
+    assert_eq!(connect.count("POST /v1/account/challenge") - challenges, 3);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 3);
     assert_eq!(
         *waits.lock().unwrap(),
         [Duration::from_secs(1), Duration::from_secs(3)]
@@ -1097,7 +1065,16 @@ fn adding_a_device_needs_the_owner_check_and_both_sides_show_the_same_words() {
     assert!(!format!("{link:?}").contains(link.code()));
     let code = LinkCode::parse(link.code()).expect("code");
     let root = decode_b64u(&account.state().root).unwrap();
-    assert_eq!(code.fingerprint(), link_fingerprint(&root, &root));
+    let authority = account.state().pq_authority.as_ref().unwrap();
+    let root_binding = apassy::connect::list_authority::link_root(&authority.pin, &root);
+    let device_binding = apassy::connect::list_authority::link_device(
+        &root,
+        &account.signer().unwrap().login_pq_public_key().unwrap(),
+    );
+    assert_eq!(
+        code.fingerprint(),
+        apassy::connect::words::link_fingerprint_v2(&root_binding, &device_binding)
+    );
     let mut request =
         JoinRequest::start(client(&connect), &b.store, &b.path, link.code(), "iPhone")
             .expect("join");
@@ -1467,9 +1444,8 @@ fn a_rolled_back_or_forked_device_list_verifies_no_device() {
 
     // A rollback: the list of version 2.
     connect.set_device_list(&account_id, real[..2].to_vec());
-    let view = phone.view().expect("view");
-    assert!(!view.list_verified);
-    assert!(view.devices.iter().all(|device| !device.verified));
+    assert_eq!(phone.view().unwrap_err(), ConnectError::NotVerified);
+    assert_eq!(std::fs::read(&b.path).unwrap(), old_file);
     assert_eq!(phone.state(), &pinned);
     // A fork: version 3 is another entry, signed by a device of the list.
     let other = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
@@ -1494,14 +1470,15 @@ fn a_rolled_back_or_forked_device_list_verifies_no_device() {
         "by": account.state().public_key, "signature": encode_b64u(&statement)}),
     );
     connect.set_device_list(&account_id, forked);
-    let view = phone.view().expect("view");
-    assert!(!view.list_verified);
+    assert_eq!(phone.view().unwrap_err(), ConnectError::NotVerified);
+    assert_eq!(std::fs::read(&b.path).unwrap(), old_file);
     assert_eq!(phone.state(), &pinned);
     // A changed entry: its signature does not verify.
     let mut changed = real.clone();
     changed[2]["link_hash"] = json!(encode_b64u(&[6u8; 32]));
     connect.set_device_list(&account_id, changed);
-    assert!(!phone.view().expect("view").list_verified);
+    assert_eq!(phone.view().unwrap_err(), ConnectError::NotVerified);
+    assert_eq!(std::fs::read(&b.path).unwrap(), old_file);
     assert_eq!(phone.state(), &pinned);
     connect.set_device_list(&account_id, real);
     assert!(phone.view().expect("view").list_verified);
@@ -1574,10 +1551,16 @@ fn a_join_answered_with_an_older_valid_prefix_pins_nothing() {
     assert_eq!(real.len(), 3);
     let prefix = real[..2].to_vec();
 
-    // Connect answers the join, and the account after the confirmation, with the list of
-    // version 2, in which the tablet is still a device.
+    // A rolled-back list cannot mint another link. With the true list restored,
+    // a valid join can proceed; rolling it back after confirmation still pins nothing.
+    let pinned = account.state().clone();
     connect.set_device_list(&account_id, prefix.clone());
-    let link = account.start_link().expect("link");
+    assert_eq!(account.start_link().unwrap_err(), ConnectError::NotVerified);
+    assert_eq!(account.state(), &pinned);
+    connect.set_device_list(&account_id, real.clone());
+    let link = account
+        .start_link()
+        .expect("link with the real verified list");
     let mut request = JoinRequest::start(
         client(&connect),
         &j.store,
@@ -1620,9 +1603,9 @@ fn a_join_answered_with_an_older_valid_prefix_pins_nothing() {
     account.revoke(&phone_row, proof, &epoch).expect("revoke");
     connect.unrevoke(&phone_id);
     let pinned = phone.state().clone();
-    let view = phone.view().expect("view");
-    assert!(
-        !view.list_verified,
+    assert_eq!(
+        phone.view().unwrap_err(),
+        ConnectError::NotVerified,
         "a list without this device counts for nothing"
     );
     assert_eq!(phone.state(), &pinned);
@@ -1821,9 +1804,24 @@ fn an_account_sign_in_never_adds_a_device() {
     std::fs::write(&stranger.path, serde_json::to_vec(&forged).unwrap()).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&stranger.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let challenges = connect.count("POST /v1/account/challenge");
+    let tokens = connect.count("POST /v1/account/token");
+    assert_eq!(
+        ConnectAccount::open(&stranger.store, &stranger.path).unwrap_err(),
+        ConnectError::Local,
+        "a forged current file cannot replace its owner-pinned PQ identity"
+    );
+    assert_eq!(connect.count("POST /v1/account/challenge"), challenges);
+    // The historical schema had no PQ authority field. The relay must still refuse
+    // this old-shaped forged file instead of treating sign-in as enrollment.
+    let historical = AccountState {
+        pq_authority: None,
+        ..forged
+    };
+    std::fs::write(&stranger.path, serde_json::to_vec(&historical).unwrap()).unwrap();
     let mut intruder = ConnectAccount::open(&stranger.store, &stranger.path)
         .unwrap()
-        .expect("account");
+        .expect("historical account file");
     assert_eq!(
         intruder.sign_in().unwrap_err(),
         ConnectError::Unauthenticated
@@ -1831,7 +1829,7 @@ fn an_account_sign_in_never_adds_a_device() {
     assert_eq!(intruder.view().unwrap_err(), ConnectError::Unauthenticated);
     assert!(!intruder.is_removed());
     assert_eq!(connect.live_devices(&state.account_id), [state.device_id]);
-    assert_eq!(connect.count("POST /v1/account/token"), 0);
+    assert_eq!(connect.count("POST /v1/account/token") - tokens, 0);
 }
 
 /// A refused join ends on the new device, and a cancelled join ends too.
@@ -2160,8 +2158,23 @@ fn the_entitlement_token_is_checked_and_kept_in_memory() {
     assert!(account.entitlement().unwrap().is_none());
     connect.entitle(&account.state().account_id);
     let account_id = account.state().account_id.clone();
+    let known = account
+        .client()
+        .well_known()
+        .expect("v2 well-known document");
+    assert_eq!(known.v, 2);
+    assert_eq!(
+        known.keys()[0].public_key.len(),
+        entitlement::PUBLIC_KEY_BYTES
+    );
     {
         let token = account.entitlement().unwrap().expect("entitled");
+        assert_eq!(token.claims().v, 2);
+        assert!(
+            token.token().len() > 2048,
+            "the ML-DSA signature exceeds the v1 limit"
+        );
+        assert!(token.token().len() <= entitlement::MAX_TOKEN_CHARS);
         assert_eq!(token.claims().acc, account_id);
         assert!(
             token.has(Feature::Brain) && token.has(Feature::Sync) && token.has(Feature::Tunnel)
@@ -2177,7 +2190,8 @@ fn the_entitlement_token_is_checked_and_kept_in_memory() {
 // ---- Vault stores and relay sync (section 8). ----
 
 /// A vault store needs a plan; a vault row of key source `account` signs relay-sync-v1
-/// sign-ins and heads with the account key, and the fake relay verifies the head.
+/// sign-ins with the account identity; a standalone historical fake team verifies
+/// a historical P-256 head signed by that same identity.
 #[test]
 fn account_rows_sign_relay_heads_that_the_fake_relay_verifies() {
     let connect = FakeConnect::start();
@@ -2249,20 +2263,27 @@ fn account_rows_sign_relay_heads_that_the_fake_relay_verifies() {
     );
     let bearer = format!("Bearer {}", token["token"].as_str().unwrap());
 
-    // A head of version 1 signed with the account key: the fake relay checks it.
+    // This separately created standalone fake team exercises its explicit historical
+    // P-256 contract. Current account-store v2 writes are covered against the real
+    // relay in crates/apassy-relay/tests/app_vault_store.rs.
     let snapshot = b"synthetic ciphertext of the vault store".to_vec();
-    let head = signer
-        .sign_head(HeadFields {
-            vault_id: VAULT_ID.to_owned(),
-            version: 1,
-            snapshot_sha256: sha256_hex(&snapshot),
-            size: snapshot.len() as u64,
-            previous: NO_PREVIOUS.to_owned(),
-            team_id: team_id.clone(),
-            device_id,
-            time: 1_790_000_000,
-        })
-        .unwrap();
+    let fields = HeadFields {
+        vault_id: VAULT_ID.to_owned(),
+        version: 1,
+        snapshot_sha256: sha256_hex(&snapshot),
+        size: snapshot.len() as u64,
+        previous: NO_PREVIOUS.to_owned(),
+        team_id: team_id.clone(),
+        device_id,
+        time: 1_790_000_000,
+    };
+    let text = fields.text();
+    let signature = signer.sign(text.as_bytes()).unwrap();
+    let head = apassy::sync::SignedHead::from_wire(
+        &encode_b64u(text.as_bytes()),
+        &encode_b64u(&signature),
+    )
+    .unwrap();
     let pushed = http(
         &relay.url,
         "PUT",
@@ -3554,12 +3575,10 @@ fn an_unanswered_recovery_stays_pending_and_the_next_try_settles_it() {
     );
 }
 
-/// A pending recovery older than Connect's repeat window (a restart much later) is settled
-/// with a sign-in of the device's key: Connect took it, so the account file is written,
-/// with the mark of a code that nobody saw (the code went with the restart); a key that is
-/// no device of the account means Connect did not take it, and the pending recovery goes.
+/// A PQ replacement root keeps an exact durable recovery request through a restart.
+/// Its signed authority is replayed even after the historical v1 repeat window.
 #[test]
-fn an_old_pending_recovery_is_settled_by_a_sign_in() {
+fn a_pq_pending_recovery_replays_its_durable_body_after_a_restart() {
     let connect = FakeConnect::start();
     for taken in [true, false] {
         let a = device();
@@ -3579,7 +3598,7 @@ fn an_old_pending_recovery_is_settled_by_a_sign_in() {
                 &b.path,
                 &account_id,
                 &recovery.words(),
-                "MacBook Air",
+                "MacBook Air"
             )
             .unwrap_err(),
             ConnectError::RecoverUnanswered,
@@ -3587,41 +3606,132 @@ fn an_old_pending_recovery_is_settled_by_a_sign_in() {
         );
         connect.keep_answers();
         connect.clear_route_errors();
-        // A restart much later: no code in memory, and the window of the repeat is over.
         apassy::connect::account::forget_pending_creation_codes();
         let pending = b.path.with_file_name("pending-recovery.json");
-        let mut body: Value =
-            serde_json::from_str(&std::fs::read_to_string(&pending).unwrap()).unwrap();
-        body["sent_at"] = json!(1_000);
+        let mut body: Value = serde_json::from_slice(&std::fs::read(&pending).unwrap()).unwrap();
+        assert!(body["authority"].is_object());
+        body["sent_at"] = json!(1000);
         std::fs::write(&pending, serde_json::to_vec(&body).unwrap()).unwrap();
-        let recovers_before = connect.count("POST /v1/account/recover");
-        let resumed = ConnectAccount::resume_recovery(&b.store, &b.path).expect("resume");
+        let mut expected = body.clone();
+        for field in ["v", "origin", "sent_at"] {
+            expected.as_object_mut().unwrap().remove(field);
+        }
+        let recovers = connect.count("POST /v1/account/recover");
+        let (resumed, code, deleted) = ConnectAccount::resume_recovery(&b.store, &b.path)
+            .unwrap()
+            .expect("durable recovery settles");
+        assert_eq!(connect.count("POST /v1/account/recover") - recovers, 1);
+        let replayed = connect
+            .bodies()
+            .iter()
+            .filter_map(|body| serde_json::from_str::<Value>(body).ok())
+            .filter(|body| body.get("recovery_signature").is_some())
+            .last()
+            .unwrap();
+        assert_eq!(
+            replayed, expected,
+            "the signed replacement root is replayed exactly"
+        );
+        assert!(
+            code.is_none(),
+            "the recovery code was forgotten with the process"
+        );
+        assert_eq!(deleted, Some(0));
+        assert!(!pending.exists());
+        let state = AccountState::load(&b.path).unwrap().unwrap();
+        assert!(state.recovery_unseen && state.pq_authority.is_some());
+        assert_eq!(state.device_id, resumed.state().device_id);
+        assert_eq!(state.root, state.public_key);
+        assert_eq!(
+            encode_b64u(&connect.recovery_key(&account_id)),
+            expected["recovery_key"].as_str().unwrap()
+        );
+    }
+}
+
+/// The historical no-authority pending shape is settled only by sign-in after its
+/// repeat window. Both the accepted recovery and the untouched old account are
+/// restored as genuine pre-PQ state; no current binding is removed to construct them.
+#[test]
+fn an_old_pending_recovery_is_settled_by_a_sign_in() {
+    for taken in [true, false] {
+        let connect = FakeConnect::start();
+        let old = device();
+        let old_signer = AccountSigner::open_or_create(&old.store).unwrap();
+        let account = "acc_legacytest";
+        let old_code = RecoveryCode::from_bytes([61; 16]);
+        let next = RecoveryCode::from_bytes([62; 16]);
+        let (old_statement, _) = old_signer
+            .sign_root(&connect.url, account, "Old Mac")
+            .unwrap();
+        let old_id = connect.seed_historical_root(
+            account,
+            old_signer.public_key(),
+            &old_code.key().unwrap().public_key(),
+            "Old Mac",
+            &old_statement,
+        );
+        connect.revoke(&old_id);
+        let a = device();
+        let signer = AccountSigner::open_or_create(&a.store).unwrap();
+        assert!(signer.login_pq_public_key().is_none());
+        let (statement, _) = signer
+            .sign_root(&connect.url, account, "Recovered Mac")
+            .unwrap();
+        let recovery_key = next.key().unwrap().public_key_b64u();
+        let message = recover_message(
+            &connect.url,
+            account,
+            &signer.public_key_b64u(),
+            &recovery_key,
+        );
+        let request = json!({"account_id":account,"device_name":"Recovered Mac","platform":"mac",
+            "public_key":signer.public_key_b64u(),"recovery_key":recovery_key,
+            "signature":encode_b64u(&signer.sign(&message).unwrap()),
+            "recovery_signature":encode_b64u(&old_code.key().unwrap().sign_recover(&message).unwrap()),
+            "statement":encode_b64u(&statement)});
+        let recovered_id = taken.then(|| connect.seed_historical_accepted_recovery(&request));
+        let mut pending = request.clone();
+        pending["v"] = json!(4);
+        pending["origin"] = json!(connect.url);
+        pending["sent_at"] = json!(1000);
+        assert!(pending.get("authority").is_none());
+        let pending_path = a.path.with_file_name("pending-recovery.json");
+        std::fs::create_dir_all(pending_path.parent().unwrap()).unwrap();
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending_path)
+                .unwrap();
+            file.write_all(&serde_json::to_vec(&pending).unwrap())
+                .unwrap();
+        }
+        let recovers = connect.count("POST /v1/account/recover");
+        let resumed = ConnectAccount::resume_recovery(&a.store, &a.path).unwrap();
         assert_eq!(
             connect.count("POST /v1/account/recover"),
-            recovers_before,
-            "no repeat after the window"
+            recovers,
+            "historical pending request is not replayed after its window"
         );
-        assert!(!pending.exists(), "taken: {taken}");
+        assert!(!pending_path.exists());
         if taken {
-            let (account, code, deleted) = resumed.expect("the account");
+            let (account, code, deleted) =
+                resumed.expect("historical accepted recovery is found by sign-in");
             assert!(code.is_none());
             assert_eq!(deleted, None);
-            let state = AccountState::load(&b.path).unwrap().unwrap();
-            assert!(state.recovery_unseen);
-            assert_eq!(state.device_id, account.state().device_id);
-            assert_eq!(state.root, state.public_key);
+            assert_eq!(Some(account.state().device_id.clone()), recovered_id);
+            assert!(account.state().recovery_unseen);
+            assert!(account.state().pq_authority.is_none());
         } else {
             assert!(resumed.is_none());
-            assert!(AccountState::load(&b.path).unwrap().is_none());
-            recover_with(
-                client(&connect),
-                &b.store,
-                &b.path,
-                &account_id,
-                &recovery.words(),
-                "MacBook Air",
-            )
-            .expect("the old code still recovers");
+            assert!(AccountState::load(&a.path).unwrap().is_none());
+            assert_eq!(
+                connect.recovery_key(account),
+                old_code.key().unwrap().public_key()
+            );
         }
     }
 }

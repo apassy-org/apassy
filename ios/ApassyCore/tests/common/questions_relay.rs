@@ -38,6 +38,7 @@ struct Link {
     device_name: String,
     public_key: Vec<u8>,
     state: LinkState,
+    approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
 }
 
 /// A question as the relay stores it.
@@ -319,6 +320,39 @@ impl QuestionsRelay {
                 Some((device.id, link.device_name.clone(), link.public_key.clone()))
             })
             .collect()
+    }
+
+    /// The exact enrollment capsule posted by the phone, as the owner Mac receives it.
+    pub fn confirmed_link(
+        &self,
+        device_id: u64,
+        channel: &apassy::relay::pairing::PairingChannel,
+    ) -> apassy::sync::PendingLink {
+        let relay = lock(&self.shared.0);
+        let device = relay.devices.iter().find(|d| d.id == device_id).unwrap();
+        let (index, link) = relay
+            .links
+            .iter()
+            .enumerate()
+            .find(|(_, link)| {
+                link.state == LinkState::Confirmed && link.public_key == device.public_key
+            })
+            .unwrap();
+        apassy::sync::PendingLink {
+            id: index as u64 + 1,
+            device_name: link.device_name.clone(),
+            public_key: link.public_key.clone(),
+            created_at: now(),
+            expires_at: now() + 600,
+            safety: channel.mac_safety_with_enrollment(
+                &relay.team_id,
+                &link.public_key,
+                &link.device_name,
+                link.approval_enrollment.as_ref(),
+            ),
+            approval_enrollment: link.approval_enrollment.clone(),
+            standalone_enrollment: None,
+        }
     }
 
     /// The relay revokes device `id`.
@@ -990,6 +1024,10 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> (u16, Val
                 device_name,
                 public_key,
                 state: LinkState::Pending,
+                approval_enrollment: body
+                    .get("approval_enrollment")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()).unwrap()),
             });
             ok(
                 json!({"id": relay.links.len(), "team_id": team_id, "team": "Notifications",

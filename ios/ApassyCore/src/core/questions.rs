@@ -59,7 +59,7 @@ use zeroize::Zeroizing;
 
 use apassy::sync::{
     Cancel, DEFAULT_RELAY_URL, PendingJoin, RelayCallError, RelayMember, SyncError, decode_b64u,
-    encode_b64u, verify_signature,
+    encode_b64u,
 };
 use apassy::vault::{
     MembershipPurpose, RelayMembership, TrustedDevice, TrustedDeviceKind, Vault, VaultErrorKind,
@@ -98,6 +98,7 @@ const SYNC_FIRST: &str = "Sync this vault to read this question.";
 /// The questions of this process: a context for each vault unlocked in this session.
 #[derive(Default)]
 pub struct State {
+    approval_link: Option<PreparedApprovalLink>,
     access_prepared: BTreeMap<(String, String), access_requests::PreparedAccess>,
     /// The prepared credential answers, with their values: dropped with `access_prepared`.
     credential_prepared: BTreeMap<(String, String), credential_requests::PreparedCredential>,
@@ -456,9 +457,20 @@ struct ListAnswer {
     questions: Vec<Record>,
 }
 
+/// At most one unfinished enrollment, only in memory and invalidated by a lock.
+struct PreparedApprovalLink {
+    id: String,
+    link: Zeroizing<String>,
+    name: String,
+    key: apassy::sync::DeviceKey,
+    enrollment: apassy::questions::device_link::ApprovalLinkEnrollment,
+    deadline: std::time::Instant,
+}
+
 /// A join of a notifications-only team.
 struct Attaching {
     pending: PendingJoin,
+    approval_enrollment: Option<apassy::questions::device_link::ApprovalLinkEnrollment>,
     channel: Option<apassy::relay::pairing::PairingChannel>,
     answer_key: Option<Vec<u8>>,
     device_name: String,
@@ -502,6 +514,7 @@ struct StatusOut {
     device_uuid: Option<String>,
     /// The registered answer key, b64u, when there is one.
     answer_key: Option<String>,
+    owner_approval: Option<serde_json::Value>,
     /// Whether the vault holds a question key.
     has_key: bool,
     /// Whether the vault holds the row of this iPhone (written by the Mac that confirmed
@@ -539,6 +552,7 @@ impl StatusOut {
             relay_device_id: None,
             device_uuid: None,
             answer_key: None,
+            owner_approval: None,
             has_key: false,
             registered: false,
             removed: false,
@@ -558,6 +572,10 @@ impl StatusOut {
                 .as_ref()
                 .and_then(|own| own.answer_key.as_deref())
                 .map(encode_b64u),
+            owner_approval: keys
+                .owner_approval
+                .as_ref()
+                .map(|e| owner_approval_view(e, Role::App)),
             has_key: keys.key.is_some(),
             registered: keys.own.is_some(),
             removed: keys.is_removed(),
@@ -717,6 +735,7 @@ struct Prepared {
     time: u64,
     answer_string: String,
     needs_face_id: bool,
+    owner_approval: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -837,6 +856,15 @@ fn removed() -> CoreError {
         "removed",
         "This device was removed from questions. To answer again, connect it again with a new link from a Mac.",
     )
+}
+
+pub(super) fn owner_approval_view(
+    e: &apassy::vault::OwnerApprovalEnrollment,
+    role: Role,
+) -> serde_json::Value {
+    json!({"v":e.v,"account":e.account,"team":e.team,"vault":e.vault,"device":e.device,
+        "relay_device_id":e.relay_device_id,"epoch":e.epoch,"key_id":e.key_id,
+        "public_key":encode_b64u(&e.public_key),"role":if role==Role::Watch {"watch"} else {"phone"}})
 }
 
 fn answer_key_changed() -> CoreError {
@@ -969,6 +997,7 @@ pub(super) struct Keys {
     pub(super) key: Option<(String, Zeroizing<Vec<u8>>)>,
     pub(super) devices: Vec<TrustedDevice>,
     pub(super) own: Option<TrustedDevice>,
+    pub(super) owner_approval: Option<apassy::vault::OwnerApprovalEnrollment>,
     /// The key of the membership is the key of a removed device.
     removed: bool,
     /// The team is a notifications-only team (plan §A7): it carries no relay sync.
@@ -1203,9 +1232,16 @@ fn read_keys(vault: &Vault) -> CoreResult<Option<(RelayMembership, Keys)>> {
     let Some(membership) = questions_membership(vault)? else {
         return Ok(None);
     };
+    let own = own_device(vault, &membership.public_key)?;
+    let owner_approval = own
+        .as_ref()
+        .map(|d| vault.owner_approval_enrollment(&d.uuid))
+        .transpose()?
+        .flatten();
     let keys = Keys {
         vault_identity: vault.sync_identity()?.vault_id,
-        own: own_device(vault, &membership.public_key)?,
+        own,
+        owner_approval,
         removed: vault.trusted_key_removed(&membership.public_key)?,
         devices: vault.trusted_devices()?,
         key: question_key(vault)?,
@@ -1514,6 +1550,59 @@ impl Core {
             }
             "push_token_clear" => Ok(ok(&self.push_token_clear()?)),
             "push_summary_keys" => Ok(ok(&self.push_summary_keys())),
+            "approval_link_prepare" => {
+                #[derive(Deserialize)]
+                struct Prepare {
+                    link: Secret,
+                    device_name: Option<String>,
+                    answer_key: String,
+                    key_id: String,
+                    public_key: String,
+                }
+                let prepare: Prepare = params(request)?;
+                let name = prepare.device_name.as_deref().unwrap_or(&self.device_name);
+                let answer_key = decode_b64u(&prepare.answer_key)
+                    .ok_or_else(|| CoreError::invalid("Invalid presence key."))?;
+                let name = if self.role == Role::Watch {
+                    apassy::questions::device_link::watch_link_device_name(name, &answer_key)
+                } else {
+                    apassy::questions::device_link::link_device_name(name, &answer_key)
+                }
+                .ok_or_else(|| CoreError::invalid("Invalid presence key."))?;
+                let (_, channel) =
+                    apassy::relay::pairing::PairingChannel::parse(prepare.link.expose())
+                        .ok_or_else(|| {
+                            CoreError::invalid("A QR pairing code from the Mac is required.")
+                        })?;
+                let key = apassy::sync::DeviceKey::generate()?;
+                let enrollment = apassy::questions::device_link::ApprovalLinkEnrollment {
+                    v: 2,
+                    key_id: prepare.key_id,
+                    epoch: 1,
+                    public_key: prepare.public_key,
+                    proof: String::new(),
+                };
+                let message = channel
+                    .approval_enrollment_message(
+                        channel.team_id().unwrap_or_default(),
+                        key.public_key(),
+                        &name,
+                        &enrollment,
+                    )
+                    .ok_or_else(|| CoreError::invalid("Invalid approval enrollment."))?;
+                let id = apassy::relay::membership::new_device_uuid()?;
+                guard(&self.questions).approval_link = Some(PreparedApprovalLink {
+                    id: id.clone(),
+                    link: prepare.link.into_inner(),
+                    name,
+                    key,
+                    enrollment,
+                    deadline: std::time::Instant::now() + Duration::from_secs(600),
+                });
+                Ok(ok(
+                    &json!({"prepared": id, "message": encode_b64u(&message)}),
+                ))
+            }
             "join_attach" => {
                 #[derive(Deserialize)]
                 struct Start {
@@ -1524,11 +1613,15 @@ impl Core {
                     /// that confirms writes the row of this iPhone from it.
                     #[serde(default)]
                     answer_key: Option<String>,
+                    approval_prepared: Option<String>,
+                    approval_proof: Option<String>,
                 }
                 let Start {
                     link,
                     device_name,
                     answer_key,
+                    approval_prepared,
+                    approval_proof,
                 } = params(request)?;
                 let name = device_name
                     .map(|name| name.trim().to_owned())
@@ -1538,10 +1631,16 @@ impl Core {
                     CoreError::invalid("Connecting this iPhone needs its answer key.")
                 })?;
                 let name = link_name_with_key(&name, &answer_key)?;
-                Ok(ok(&self.attach_start(link.expose(), &name)?))
+                Ok(ok(&self.attach_start_enrolled(
+                    link.expose(),
+                    &name,
+                    approval_prepared.as_deref(),
+                    approval_proof.as_deref(),
+                )?))
             }
             "join_attach_poll" => Ok(ok(&self.attach_poll()?)),
             "join_attach_cancel" => {
+                guard(&self.questions).approval_link = None;
                 let attaching = guard(&self.questions).attach.take();
                 if let Some(attaching) = attaching {
                     let _ = attaching.pending.cancel();
@@ -1560,6 +1659,7 @@ impl Core {
     pub(super) fn questions_drop_all(&self) -> Ended {
         let mut state = guard(&self.questions);
         state.drops += 1;
+        state.approval_link = None;
         state.access_prepared.clear();
         state.credential_prepared.clear();
         let leftovers = std::mem::take(&mut state.leftovers);
@@ -1590,6 +1690,7 @@ impl Core {
         {
             let mut state = guard(&self.questions);
             state.access_prepared.clear();
+            state.approval_link = None;
             state.credential_prepared.clear();
         }
         Ended {
@@ -2118,7 +2219,7 @@ impl Core {
                     continue;
                 }
                 last = last.max(record.seq);
-                if record.key_id == apassy::relay::pairing::HANDOFF_KEY_ID {
+                if apassy::relay::pairing::is_pairing_control_key(&record.key_id) {
                     continue;
                 }
                 if let Some(old) = context.records.get(&record.qid) {
@@ -2376,6 +2477,8 @@ impl Core {
 
     /// The answer string of `answer` at `time`, checked against the card.
     fn prepare_answer(&self, answer: &AnswerIn, time: u64) -> CoreResult<(Prepared, Readied)> {
+        // A Watch is never a sender of run/Connect answers, including denials.
+        self.require_app()?;
         let using = self.context_for(&answer.qid, answer.vault_id.as_deref())?;
         let own = using.keys.own_row_as(self.role)?;
         let (record, card) = match self.opened_any(&answer.qid, &using)? {
@@ -2396,6 +2499,12 @@ impl Core {
             &card,
         )
         .map_err(CoreError::invalid)?;
+        if choice.needs_face_id() && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to approve requests. Nothing was sent.",
+            ));
+        }
         if self.request_history_enabled || self.request_history_required {
             let mut state = guard(&self.questions);
             let context = state.context_mut(&using.vault_id, &using.member)?;
@@ -2423,6 +2532,15 @@ impl Core {
             time,
             answer_string: text,
             needs_face_id: choice.needs_face_id(),
+            owner_approval: if choice.needs_face_id() {
+                using
+                    .keys
+                    .owner_approval
+                    .as_ref()
+                    .map(|e| owner_approval_view(e, self.role))
+            } else {
+                None
+            },
         };
         Ok((
             prepared,
@@ -2461,6 +2579,12 @@ impl Core {
         }
         let choice = ConnectChoice::parse(&answer.kind)
             .ok_or_else(|| CoreError::invalid("This question does not offer this answer."))?;
+        if choice.needs_face_id() && using.keys.owner_approval.is_none() {
+            return Err(CoreError::new(
+                "owner_approval_required",
+                "Reconnect this iPhone with owner approval to allow Connect requests. Nothing was sent.",
+            ));
+        }
         if record.answered.is_some() {
             return Err(CoreError::new(
                 "already_answered",
@@ -2481,6 +2605,15 @@ impl Core {
                 time,
                 answer_string: text,
                 needs_face_id: choice.needs_face_id(),
+                owner_approval: if choice.needs_face_id() {
+                    using
+                        .keys
+                        .owner_approval
+                        .as_ref()
+                        .map(|e| owner_approval_view(e, self.role))
+                } else {
+                    None
+                },
             },
             ConnectReady {
                 using,
@@ -2504,16 +2637,29 @@ impl Core {
         let member = &ready.using.member;
         let keys = &ready.using.keys;
         let signature = if prepared.needs_face_id {
-            let answer_key = ready.own.answer_key.as_deref().ok_or_else(not_registered)?;
+            let enrollment = keys.owner_approval.as_ref().ok_or_else(||
+                CoreError::new("owner_approval_required",
+                    "Reconnect this iPhone with owner approval to approve requests. Nothing was sent."))?;
             let signature = answer
                 .signature
                 .as_deref()
                 .and_then(decode_b64u)
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
-            if !verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature) {
+            let valid = apassy::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &ready.own,
+                apassy::questions::owner_approval_v2::Purpose::ConnectAllow,
+                &keys.team_id,
+                prepared.answer_string.as_bytes(),
+                time.saturating_add(61),
+                &signature,
+                now(),
+            )
+            .is_ok();
+            if !valid {
                 return Err(CoreError::new(
                     "not_registered",
-                    "The answer key of this iPhone changed. Turn answers off and on again on this iPhone.",
+                    "The enrolled approval proof did not verify. Nothing was sent.",
                 ));
             }
             signature
@@ -2561,6 +2707,9 @@ impl Core {
             let context = state.context_mut(&ready.using.vault_id, member)?;
             if context.keys.is_removed() {
                 return Err(removed());
+            }
+            if context.keys.owner_approval != keys.owner_approval {
+                return Err(not_registered());
             }
             if context
                 .records
@@ -2645,16 +2794,29 @@ impl Core {
         let member = &ready.using.member;
         let keys = &ready.using.keys;
         let signature = if prepared.needs_face_id {
-            let answer_key = ready.own.answer_key.as_deref().ok_or_else(not_registered)?;
+            let enrollment = keys.owner_approval.as_ref().ok_or_else(||
+                CoreError::new("owner_approval_required",
+                    "Reconnect this iPhone with owner approval to approve requests. Nothing was sent."))?;
             let signature = answer
                 .signature
                 .as_deref()
                 .and_then(decode_b64u)
                 .ok_or_else(|| CoreError::invalid("This answer needs Face ID."))?;
-            if !verify_signature(answer_key, prepared.answer_string.as_bytes(), &signature) {
+            let valid = apassy::questions::owner_approval_v2::verify_authority(
+                enrollment,
+                &ready.own,
+                apassy::questions::owner_approval_v2::Purpose::Question,
+                &keys.team_id,
+                prepared.answer_string.as_bytes(),
+                time.saturating_add(61),
+                &signature,
+                now(),
+            )
+            .is_ok();
+            if !valid {
                 return Err(CoreError::new(
                     "not_registered",
-                    "The answer key of this iPhone changed. Turn answers off and on again on this iPhone.",
+                    "The enrolled approval proof did not verify. Nothing was sent.",
                 ));
             }
             signature
@@ -2706,6 +2868,9 @@ impl Core {
             if context.keys.is_removed() {
                 return Err(removed());
             }
+            if context.keys.owner_approval != keys.owner_approval {
+                return Err(not_registered());
+            }
             let mut journal = self.history_load_context(&ready.using.vault_id, context, now())?;
             // Another concurrent answer may have persisted its intent after preparation.
             if !journal.permits_answer(&ready.record.qid, &ready.digest, &ready.choice, time) {
@@ -2741,6 +2906,13 @@ impl Core {
             self.history_save(&ready.using.vault_id, key_id, key, &journal)?;
             if let Some(record) = context.records.get_mut(&ready.record.qid) {
                 record.answered = Some(ready.choice.kind());
+            }
+        }
+        {
+            let mut state = guard(&self.questions);
+            let context = state.context_mut(&ready.using.vault_id, member)?;
+            if context.keys.is_removed() || context.keys.owner_approval != keys.owner_approval {
+                return Err(not_registered());
             }
         }
         let result = match member.call_answer_once(&path, &body) {
@@ -3253,7 +3425,60 @@ impl Core {
 
     // ---- A notifications-only team (plan §A7). ----
 
-    fn attach_start(&self, link: &str, device_name: &str) -> CoreResult<AttachOut> {
+    pub(super) fn take_approval_link(
+        &self,
+        link: &str,
+        name: &str,
+        prepared: Option<&str>,
+        proof: Option<&str>,
+    ) -> CoreResult<
+        Option<(
+            apassy::sync::DeviceKey,
+            apassy::questions::device_link::ApprovalLinkEnrollment,
+        )>,
+    > {
+        let (prepared, proof) = match (prepared, proof) {
+            (None, None) => return Ok(None),
+            (Some(prepared), Some(proof)) => (prepared, proof),
+            _ => return Err(CoreError::invalid("The approval enrollment is incomplete.")),
+        };
+        let mut state = guard(&self.questions);
+        let mut held = state
+            .approval_link
+            .take()
+            .ok_or_else(|| CoreError::invalid("Prepare this pairing again."))?;
+        if held.id != prepared
+            || held.link.as_str() != link
+            || held.name != name
+            || std::time::Instant::now() >= held.deadline
+        {
+            return Err(CoreError::invalid(
+                "The approval enrollment changed or expired.",
+            ));
+        }
+        held.enrollment.proof = proof.to_owned();
+        let (_, channel) = apassy::relay::pairing::PairingChannel::parse(link)
+            .ok_or_else(|| CoreError::invalid("Invalid pairing code."))?;
+        if !channel.verify_approval_enrollment(
+            channel.team_id().unwrap_or_default(),
+            held.key.public_key(),
+            name,
+            &held.enrollment,
+        ) {
+            return Err(CoreError::invalid(
+                "The new approval key did not prove possession.",
+            ));
+        }
+        Ok(Some((held.key, held.enrollment)))
+    }
+
+    fn attach_start_enrolled(
+        &self,
+        link: &str,
+        device_name: &str,
+        approval_prepared: Option<&str>,
+        approval_proof: Option<&str>,
+    ) -> CoreResult<AttachOut> {
         self.require_app()?;
         let entry = self.selected()?;
         // A vault with a questions team on this iPhone joins again only after the owner
@@ -3291,16 +3516,35 @@ impl Core {
         let channel = parsed.map(|(_, channel)| channel);
         // A pinned link with a Connect route joins through the dial when the tailnet does
         // not answer (node-pairing-v1 section 7a): the transport of this core.
-        let key = apassy::sync::DeviceKey::generate().map_err(join_link_error)?;
-        let pending = PendingJoin::request_via(
-            full_link,
-            DEFAULT_RELAY_URL,
-            device_name,
-            key,
-            self.transport.dialer(),
-        )
-        .map_err(join_link_error)?;
+        let enrolled =
+            self.take_approval_link(link, device_name, approval_prepared, approval_proof)?;
+        let (pending, approval_enrollment) = match enrolled {
+            Some((key, enrollment)) => (
+                PendingJoin::request_via_enrolled(
+                    full_link,
+                    DEFAULT_RELAY_URL,
+                    device_name,
+                    key,
+                    self.transport.dialer(),
+                    &enrollment,
+                )
+                .map_err(join_link_error)?,
+                Some(enrollment),
+            ),
+            None => (
+                PendingJoin::request_via(
+                    full_link,
+                    DEFAULT_RELAY_URL,
+                    device_name,
+                    apassy::sync::DeviceKey::generate().map_err(join_link_error)?,
+                    self.transport.dialer(),
+                )
+                .map_err(join_link_error)?,
+                None,
+            ),
+        };
         let attaching = Attaching {
+            approval_enrollment,
             device_name: device_name.to_owned(),
             answer_key: apassy::questions::device_link::split_link_device_name(device_name).1,
             channel,
@@ -3359,7 +3603,7 @@ impl Core {
         let handoff = if let Some(channel) = &attaching.channel {
             let member = joined.member();
             let client = apassy::questions::QuestionsClient::from_member(member);
-            match channel.receive(
+            match channel.receive_with_enrollment(
                 &client,
                 joined.member().team_id(),
                 &apassy::sync::DeviceKey::from_pkcs8(
@@ -3368,6 +3612,7 @@ impl Core {
                         .ok_or_else(|| CoreError::invalid("Missing pairing private key"))?,
                 )?,
                 &attaching.device_name,
+                attaching.approval_enrollment.as_ref(),
             ) {
                 Ok(Some(handoff)) => Some(handoff),
                 result => {
@@ -3513,6 +3758,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn approval_prepare_is_local_role_bound_and_invalidated_by_lock_or_selection() {
+        let raw = format!(
+            "https://relay.example.test/link#apassy_lnk_t_7k2m5q4x3c_{}",
+            "ab".repeat(32)
+        );
+        let channel = apassy::relay::pairing::PairingChannel::generate(&raw).unwrap();
+        let link = channel.link(&raw);
+        let presence = apassy::sync::DeviceKey::generate().unwrap();
+        for role in ["app", "watch"] {
+            let directory = tempfile::tempdir().unwrap();
+            let core = Core::new(&json!({"data_dir": directory.path(), "role": role}).to_string())
+                .unwrap();
+            let request = json!({"op":"approval_link_prepare", "link":link.as_str(), "device_name":"Synthetic",
+                "answer_key":encode_b64u(presence.public_key()), "key_id":"8f6cd820-d964-4ce7-bfeb-f4ffbaf82eba",
+                "public_key":encode_b64u(&[8;1952])}).to_string();
+            let output: serde_json::Value = serde_json::from_str(&core.call(&request)).unwrap();
+            assert_eq!(output["ok"], true, "{output}");
+            let message = decode_b64u(output["result"]["message"].as_str().unwrap()).unwrap();
+            assert!(message.starts_with(b"apassy.owner-approval.enrollment.v2\0"));
+            let held_name = guard(&core.questions)
+                .approval_link
+                .as_ref()
+                .unwrap()
+                .name
+                .clone();
+            assert_eq!(
+                apassy::questions::device_link::split_linked_device_name(&held_name)
+                    .1
+                    .unwrap()
+                    .0,
+                if role == "watch" {
+                    apassy::questions::device_link::LinkedDeviceKind::Watch
+                } else {
+                    apassy::questions::device_link::LinkedDeviceKind::Iphone
+                }
+            );
+            core.questions_drop_all().finish();
+            assert!(guard(&core.questions).approval_link.is_none());
+            assert!(
+                core.take_approval_link(
+                    &link,
+                    &held_name,
+                    output["result"]["prepared"].as_str(),
+                    Some("invalid")
+                )
+                .is_err()
+            );
+            let _ = core.call(&request);
+            let prepared = guard(&core.questions)
+                .approval_link
+                .as_ref()
+                .unwrap()
+                .id
+                .clone();
+            assert!(
+                core.take_approval_link(
+                    &link,
+                    "changed recipient",
+                    Some(&prepared),
+                    Some("invalid")
+                )
+                .is_err()
+            );
+            assert!(guard(&core.questions).approval_link.is_none());
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::new(&json!({"data_dir": directory.path(), "role":"autofill"}).to_string())
+            .unwrap();
+        let output: serde_json::Value =
+            serde_json::from_str(&core.call(r#"{"op":"approval_link_prepare"}"#)).unwrap();
+        assert_eq!(output["ok"], false);
+    }
+
+    #[test]
     fn retained_migration_material_never_restores_old_authority_and_drops_with_context() {
         let directory = tempfile::tempdir().unwrap();
         let core =
@@ -3533,6 +3852,7 @@ mod tests {
             key: Some((format!("key-{byte}"), Zeroizing::new(vec![byte; 32]))),
             devices: Vec::new(),
             own: None,
+            owner_approval: None,
             removed: false,
             node_origin: None,
             node_words: None,
@@ -3608,6 +3928,7 @@ mod tests {
             key: Some((key.key_id(), Zeroizing::new(key.bytes().to_vec()))),
             devices: vec![asker],
             own: None,
+            owner_approval: None,
             removed: false,
             node_origin: None,
             node_words: None,

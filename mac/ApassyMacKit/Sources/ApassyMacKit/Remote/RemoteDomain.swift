@@ -13,6 +13,8 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     public let address: String?
     public let problem: Problem?
     public let agents: [Agent]
+    public var identityPin: String? = nil
+    public var identityMigrated: Bool? = nil
 
     public struct Agent: Codable, Equatable, Identifiable, Sendable {
         public let id: UInt64
@@ -49,6 +51,8 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case available, unlocked, starting, running, loaded, address, problem, agents
         case routeOn = "route_on"
+        case identityPin = "identity_pin"
+        case identityMigrated = "identity_migrated"
     }
 }
 
@@ -57,8 +61,15 @@ struct RemoteRequest: Codable, Sendable {
     var id: UInt64? = nil
     var port: UInt16? = nil
     var visible: Bool? = nil
+    var pin: String? = nil
 }
 
 struct RemoteMutation: Decodable, Sendable {
     let restart: Bool?
+    let identityPin: String?
+
+    enum CodingKeys: String, CodingKey {
+        case restart
+        case identityPin = "identity_pin"
+    }
 }

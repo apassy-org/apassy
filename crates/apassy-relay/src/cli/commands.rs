@@ -128,6 +128,9 @@ fn execute_for(command: Command, selected: Option<&str>) -> Result<i32, CliError
         }
         Command::Mcp => crate::cli::mcp_stdio::run(&settings::load_for(selected)?),
         Command::Run(args) => crate::cli::exec::run(&settings::load_for(selected)?, args),
+        Command::HostIdentity { member_id } => {
+            crate::cli::host::prepare_identity(&settings::load_for(selected)?, member_id)
+        }
         Command::Host {
             ask_all,
             auto_limit,

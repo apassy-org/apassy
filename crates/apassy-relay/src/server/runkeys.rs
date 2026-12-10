@@ -1,7 +1,7 @@
 //! The one-time keys of pending runs, in memory only (docs/SPEC.md, "Host-held item
 //! keys").
 //!
-//! Each pending run has one X25519 key. Its public half goes to the owner's host; its
+//! Each pending run has one X-Wing key. Its public half goes to the owner's host; its
 //! private half never leaves this table and is never written to disk. A release
 //! takes the key out, so it is used once. A key is dropped when its run is released,
 //! denied, timed out, or invalidated by a revocation. A restart drops them all: a
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::api::Suggestion;
-use crate::hostkeys::{KEY_BYTES, RunKey};
+use crate::hostkeys::RunKey;
 use crate::ids::RunId;
 
 /// The key of one pending run, and the relay's own verdict on the run.
@@ -36,7 +36,7 @@ impl RunKeys {
     }
 
     /// The public key and the suggestion of a run, for the host. The private key stays.
-    pub fn offer(&self, run: RunId) -> Option<([u8; KEY_BYTES], Suggestion)> {
+    pub fn offer(&self, run: RunId) -> Option<(Vec<u8>, Suggestion)> {
         self.lock()
             .get(&run)
             .map(|pending| (pending.key.public(), pending.suggestion))

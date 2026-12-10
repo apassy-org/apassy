@@ -338,6 +338,10 @@ impl Vault {
                 vec![],
             ),
             (
+                "SELECT device_uuid,enrollment,sign_key,answer_key,kind FROM owner_approval_key ORDER BY device_uuid",
+                vec![],
+            ),
+            (
                 "SELECT team_id,relay_url,device_id,public_key,purposes,key_source,key_pkcs8 FROM relay_membership ORDER BY team_id",
                 vec![],
             ),

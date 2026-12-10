@@ -15,7 +15,7 @@ pub(super) const COLUMNS: [&str; 2] = [
     "SELECT id, high_water FROM answer_clock LIMIT 0",
 ];
 
-pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
+pub(super) fn add_expiry_columns(tx: &Transaction<'_>) -> VaultResult<()> {
     tx.execute_batch(&format!(
         "ALTER TABLE owner_answer ADD COLUMN expires_at INTEGER
              CHECK (expires_at IS NULL OR
@@ -27,8 +27,15 @@ pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
          CREATE TABLE answer_clock (
              id INTEGER PRIMARY KEY CHECK (id = 1),
              high_water INTEGER NOT NULL CHECK (typeof(high_water) = 'integer' AND high_water >= 0)
-         );
-         UPDATE vault_meta SET schema_version = {ANSWER_EXPIRY_SCHEMA_VERSION} WHERE id = 1;
+         );"
+    ))
+    .map_err(|_| err(VaultErrorKind::Storage))
+}
+
+pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
+    add_expiry_columns(tx)?;
+    tx.execute_batch(&format!(
+        "UPDATE vault_meta SET schema_version = {ANSWER_EXPIRY_SCHEMA_VERSION} WHERE id = 1;
          PRAGMA user_version = {ANSWER_EXPIRY_SCHEMA_VERSION};"
     ))
     .map_err(|_| err(VaultErrorKind::Storage))?;
@@ -38,12 +45,14 @@ pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
 /// Remove timed authority before removing its columns, including in test fixtures.
 #[cfg(test)]
 pub(super) fn downgrade_sql() -> String {
-    format!(
+    let mut sql = super::schema38::downgrade_sql();
+    sql.push_str(&format!(
         "DROP TABLE answer_clock;
          DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
          ALTER TABLE owner_answer DROP COLUMN unlock_id;
          ALTER TABLE owner_answer DROP COLUMN expires_at;
          UPDATE vault_meta SET schema_version = {PREVIOUS_SCHEMA_VERSION} WHERE id = 1;
          PRAGMA user_version = {PREVIOUS_SCHEMA_VERSION};"
-    )
+    ));
+    sql
 }
