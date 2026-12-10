@@ -39,6 +39,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -958,6 +959,9 @@ pub struct ConnectAccount {
     /// the earlier one as used ([`Self::made_new_key`]), and the account of an earlier join
     /// that still lists that key ([`Self::left_in_other_account`]).
     key_note: Option<Option<(String, String)>>,
+    /// While set and true, [`Self::with_token`] sends nothing: a caller in the background
+    /// (the Connect feed) ends its work between two requests after a lock.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for ConnectAccount {
@@ -1077,7 +1081,14 @@ impl ConnectAccount {
             verified_at: None,
             shares: share::ShareMemory::default(),
             key_note: None,
+            stop: None,
         }
+    }
+
+    /// From now on [`Self::with_token`] answers [`ConnectError::SignedOut`] without a
+    /// request once `stop` is true (`None`: no such check).
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
     }
 
     /// Publish the signers of the account file in `feed` now and after each write of the
@@ -1718,6 +1729,13 @@ impl ConnectAccount {
         &mut self,
         mut call: impl FnMut(&ConnectClient, &str) -> Result<T, ConnectError>,
     ) -> Result<T, ConnectError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        {
+            return Err(ConnectError::SignedOut);
+        }
         let token = self.fresh_token()?;
         match call(&self.client, token.as_str()) {
             Err(ConnectError::Unauthenticated) => {}

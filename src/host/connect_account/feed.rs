@@ -608,24 +608,31 @@ fn run(
     Option<Box<ShareStatus>>,
 ) {
     let mut shares = None;
-    // A lock or another session ends the job before each request. The Connect client
-    // cannot stop a request on its way (each call has its own deadline).
+    // A lock or another session ends the job before each request (also between the
+    // requests of one share read). The Connect client cannot stop a request on its way
+    // (each call has its own deadline).
     let current = || !job.cancel.load(Ordering::SeqCst) && job.session.is_current(account);
     let plan = account.with_account(|open| {
         if !current() {
             return Err(ConnectError::SignedOut);
         }
-        let (prepared, local, own) = prepare(open, &job, account);
-        reply(Reply::Prepared(job.session.clone(), prepared));
-        let plan = if job.refresh && current() {
-            Some(StorePlan::from_view(&open.view()?.plan))
-        } else {
-            None
-        };
-        if job.shares && current() {
-            shares = open.refresh_shares_with(&local, &own).ok().map(Box::new);
-        }
-        Ok(plan)
+        // The share read sends several requests: the flag ends it between two of them.
+        open.set_stop(Some(Arc::clone(&job.cancel)));
+        let work = (|| {
+            let (prepared, local, own) = prepare(open, &job, account);
+            reply(Reply::Prepared(job.session.clone(), prepared));
+            let plan = if job.refresh && current() {
+                Some(StorePlan::from_view(&open.view()?.plan))
+            } else {
+                None
+            };
+            if job.shares && current() {
+                shares = open.refresh_shares_with(&local, &own).ok().map(Box::new);
+            }
+            Ok(plan)
+        })();
+        open.set_stop(None);
+        work
     });
     (plan, shares)
 }

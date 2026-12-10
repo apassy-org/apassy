@@ -973,6 +973,7 @@ fn a_lock_stops_the_feed_before_its_next_request() {
     let cloud = Cloud::new();
     let mut host = cloud.unlocked_host(true);
     poll_until(&mut host, sync_ready);
+    first_share_read_done(&mut host);
     let reads = cloud.connect.count("GET /v1/account");
     cloud
         .connect
@@ -990,6 +991,45 @@ fn a_lock_stops_the_feed_before_its_next_request() {
     }
     assert_eq!(cloud.connect.count("GET /v1/account"), reads + 1);
     assert!(host.connect_session().with_account(|_| Ok(())).is_err());
+}
+
+/// Wait until the feed took the share read of the unlock, so that no request of it
+/// comes after the count of a test.
+fn first_share_read_done(host: &mut Host) {
+    wait_until(|| {
+        host.poll();
+        host.account_feed().unwrap().share_reads() > 0
+    });
+}
+
+#[test]
+fn a_lock_ends_a_share_read_between_its_requests() {
+    let cloud = Cloud::new();
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+    first_share_read_done(&mut host);
+    let stores = cloud.connect.count("GET /v1/account/vaults");
+    cloud
+        .connect
+        .slow_next_answers("GET /v1/account/vaults", 1, Duration::from_secs(2));
+    host.account_feed().unwrap().wake();
+    poll_until(&mut host, |_| {
+        cloud.connect.count("GET /v1/account/vaults") > stores
+    });
+    let sent = cloud.connect.log().len();
+    host.lock().unwrap();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        host.poll();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = cloud.connect.log();
+    assert_eq!(
+        log.len(),
+        sent,
+        "requests after the lock: {:?}",
+        &log[sent..]
+    );
 }
 
 #[test]
