@@ -762,11 +762,10 @@ fn configuration_cases(root: &Path) {
         let entries = hook_data["hooks"]["UserPromptSubmit"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["hooks"][0]["command"], "other-hook");
-        if host == "claude_code" {
-            other_vault_cases(&client, &paths, &data, &vault_file, &connected);
-        }
-        if host != "claude_code" {
+        if host == "t3_code" {
             client.ok(json!({"op":"agent_remove","id":connected["agent_id"]}));
+        } else {
+            other_vault_cases(&client, host, &paths, &data, &vault_file, &connected);
         }
 
         // A change during the owner check, and another between staging the two
@@ -890,11 +889,17 @@ fn configuration_cases(root: &Path) {
 
         // After the owner removes that agent of 0.5.23, its token is unknown and the
         // connection has no vault: the owner decides, and Replace connects again.
+        // The text does not claim another vault, because the connection names none.
         client.ok(json!({"op":"agent_remove","id":legacy.id}));
         let setup_id = add();
+        let error = client.setup(&setup_id, "failed")["error"].clone();
+        assert_eq!(error["reason"], "other_vault");
+        let name = setup.default_name();
         assert_eq!(
-            client.setup(&setup_id, "failed")["error"]["reason"],
-            "other_vault"
+            error["message"],
+            format!(
+                "{name} is connected with a token that this vault does not know. If you replace the connection, {name} stops using that token."
+            )
         );
         assert_eq!(stamp_without_identity(), before);
         let replaced = replace(&client, host);
@@ -902,7 +907,24 @@ fn configuration_cases(root: &Path) {
         let connection: Value = serde_json::from_slice(&fs::read(&identity).unwrap()).unwrap();
         assert_eq!(connection["agent_id"], replaced["agent_id"].to_string());
         assert!(connection["vault_id"].is_string());
+
+        // The token of that agent expires: setup replaces it without a question.
+        let later = home.join(".apassy-test-days-later");
+        fs::write(&later, "31").unwrap();
+        let expired_wrapper = fs::read(paths.wrapper(setup, "mcp")).unwrap();
+        let id = add();
+        client.finish(&client.check("agent_setup"), "passed");
+        let fresh = client.setup(&id, "done");
+        fs::remove_file(&later).unwrap();
+        assert_ne!(fresh["agent_id"], replaced["agent_id"]);
+        let connection: Value = serde_json::from_slice(&fs::read(&identity).unwrap()).unwrap();
+        assert_eq!(connection["agent_id"], fresh["agent_id"].to_string());
+        assert_ne!(
+            fs::read(paths.wrapper(setup, "mcp")).unwrap(),
+            expired_wrapper
+        );
         client.ok(json!({"op":"agent_remove","id":replaced["agent_id"]}));
+        client.ok(json!({"op":"agent_remove","id":fresh["agent_id"]}));
     }
     invalid_settings_and_rollback(root);
 }
@@ -919,6 +941,7 @@ fn replace(client: &Client, host: &str) -> Value {
 /// wrappers that the refusal showed.
 fn other_vault_cases(
     client: &Client,
+    host: &str,
     paths: &apassy::agent_hosts::SetupPaths,
     data: &Path,
     vault_file: &Path,
@@ -926,17 +949,29 @@ fn other_vault_cases(
 ) {
     use apassy::agent_hosts::SetupHost;
 
-    let setup = SetupHost::Claude;
+    let setup = if host == "codex" {
+        SetupHost::Codex
+    } else {
+        SetupHost::Claude
+    };
+    let name = setup.default_name();
     let add = |replace: bool| {
-        client.ok(json!({"op":"agent_add","host":"claude_code","name":null,"replace":replace}))
-            ["setup"]
+        client.ok(json!({"op":"agent_add","host":host,"name":null,"replace":replace}))["setup"]
             .clone()
     };
+    let other_vault = format!(
+        "{name} is connected to another vault. If you replace the connection, {name} stops using that vault."
+    );
+    // An agent of the other vault has the same number as the connected one.
     let other_path = data.join("other.apassy");
     let mut other = Vault::create(&other_path, PASS).unwrap();
     other.unlock(PASS).unwrap();
-    let (other_agent, _) = other.register_agent("Different vault").unwrap();
-    assert_eq!(json!(other_agent.id), connected["agent_id"]);
+    let other_agent = loop {
+        let (agent, _) = other.register_agent("Different vault").unwrap();
+        if json!(agent.id) == connected["agent_id"] {
+            break agent;
+        }
+    };
     drop(other);
     let sidecar = paths.connection(setup);
     let wrapper = paths.wrapper(setup, "mcp");
@@ -949,16 +984,12 @@ fn other_vault_cases(
     );
     // Replace needs a refusal that showed the wrappers.
     assert_eq!(
-        client.call(json!({"op":"agent_add","host":"claude_code","name":null,"replace":true}))["error"]
-            ["code"],
+        client.call(json!({"op":"agent_add","host":host,"name":null,"replace":true}))["error"]["code"],
         "invalid_input"
     );
     let error = client.setup(&add(false), "failed")["error"].clone();
     assert_eq!(error["reason"], "other_vault");
-    assert_eq!(
-        error["message"],
-        "Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault."
-    );
+    assert_eq!(error["message"], other_vault);
     assert!(
         !client
             .events
@@ -985,8 +1016,7 @@ fn other_vault_cases(
     assert_eq!(fs::read_to_string(&wrapper).unwrap(), changed);
     // The refusal was not a question, so Replace has nothing to replace.
     assert_eq!(
-        client.call(json!({"op":"agent_add","host":"claude_code","name":null,"replace":true}))["error"]
-            ["code"],
+        client.call(json!({"op":"agent_add","host":host,"name":null,"replace":true}))["error"]["code"],
         "invalid_input"
     );
     fs::write(&wrapper, &original).unwrap();
@@ -996,7 +1026,7 @@ fn other_vault_cases(
         client.setup(&add(false), "failed")["error"]["reason"],
         "other_vault"
     );
-    let in_other = client.setup(&replace(client, "claude_code"), "done");
+    let in_other = client.setup(&replace(client, host), "done");
     let bound: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
     assert_eq!(bound["agent_id"], in_other["agent_id"].to_string());
     assert_ne!(fs::read(&wrapper).unwrap(), original);
@@ -1007,7 +1037,7 @@ fn other_vault_cases(
         error["message"]
             .as_str()
             .unwrap()
-            .contains("\u{201c}Claude Code\u{201d}")
+            .contains(&format!("\u{201c}{name}\u{201d}"))
     );
 
     // Back in vault A, the same happens in the other direction, also after the
@@ -1015,11 +1045,10 @@ fn other_vault_cases(
     client.ok(json!({"op":"vault_open","path":vault_file}));
     client.ok(json!({"op":"unlock","passphrase":PASS}));
     client.ok(json!({"op":"agent_remove","id":connected["agent_id"]}));
-    assert_eq!(
-        client.setup(&add(false), "failed")["error"]["reason"],
-        "other_vault"
-    );
-    let back = client.setup(&replace(client, "claude_code"), "done");
+    let error = client.setup(&add(false), "failed")["error"].clone();
+    assert_eq!(error["reason"], "other_vault");
+    assert_eq!(error["message"], other_vault);
+    let back = client.setup(&replace(client, host), "done");
     client.ok(json!({"op":"agent_remove","id":back["agent_id"]}));
 }
 

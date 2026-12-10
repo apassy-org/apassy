@@ -1114,6 +1114,21 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// The time of the owner check. The FFI fixture moves it some days forward, so a
+/// token of the fixture has expired; the file is read only in a test build, whose
+/// setup refuses the real home.
+fn check_time(paths: &SetupPaths) -> u64 {
+    #[cfg(feature = "insecure-test-kdf")]
+    if let Some(days) = fs::read_to_string(paths.home.join(".apassy-test-days-later"))
+        .ok()
+        .and_then(|days| days.trim().parse::<u64>().ok())
+    {
+        return unix_now().saturating_add(days.saturating_mul(86_400));
+    }
+    let _ = paths;
+    unix_now()
+}
+
 struct SetupWork {
     id: String,
     host: AgentHost,
@@ -1334,12 +1349,18 @@ impl SetupWork {
                 ..failure("wrappers_changed", None)
             });
         }
-        let owner = with_vault(&self.vault, |vault| {
+        // Some(true): this vault wrote the connection; Some(false): another vault did;
+        // None: the connection does not name a vault (egui, the command line, or none).
+        let (owner, written_here) = with_vault(&self.vault, |vault| {
             if vault.epoch() != self.epoch {
                 return Err(cancelled());
             }
+            let written_here = match connection.as_ref().and_then(|c| c.vault_id.as_deref()) {
+                Some(id) => Some(id == vault.sync_identity()?.vault_id.as_str()),
+                None => None,
+            };
             if matches!(wrappers.owner, WrapperOwner::Unreadable) {
-                return Ok(Owner::Unknown);
+                return Ok((Owner::Unknown, written_here));
             }
             let mut found = Vec::new();
             for token in tokens {
@@ -1353,18 +1374,16 @@ impl SetupWork {
             // The vault finds no revoked agent by its token. A connection that this
             // vault wrote names its agent and vault, so it can identify a removed agent.
             let removed_here = match &connection {
-                Some(connection)
-                    if connection.vault_id.as_deref()
-                        == Some(vault.sync_identity()?.vault_id.as_str()) =>
-                {
-                    vault
-                        .list_agents()?
-                        .iter()
-                        .any(|agent| agent.id == connection.id && agent.revoked)
-                }
+                Some(connection) if written_here == Some(true) => vault
+                    .list_agents()?
+                    .iter()
+                    .any(|agent| agent.id == connection.id && agent.revoked),
                 _ => false,
             };
-            Ok(wrapper_owner(&found, removed_here, unix_now()))
+            Ok((
+                wrapper_owner(&found, removed_here, check_time(paths)),
+                written_here,
+            ))
         })?;
         match owner {
             Owner::Replaceable => Ok(wrappers.digest),
@@ -1376,9 +1395,19 @@ impl SetupWork {
                 ..failure("already_connected", None)
             }),
             Owner::Unknown if self.replace.is_some() => Ok(wrappers.digest),
+            // Only a connection that names another vault is called one. Without a
+            // vault in the connection, the text names only the unknown token.
             Owner::Unknown => Err(AgentError {
+                reason: Some("other_vault"),
                 replace: Some(wrappers.digest),
-                ..failure("other_vault", None)
+                ..failure(
+                    if written_here == Some(false) {
+                        "other_vault"
+                    } else {
+                        "unknown_token"
+                    },
+                    None,
+                )
             }),
         }
     }
@@ -1494,6 +1523,9 @@ fn host_failure(
         }
         "other_vault" => format!(
             "{name} is connected to another vault. If you replace the connection, {name} stops using that vault."
+        ),
+        "unknown_token" => format!(
+            "{name} is connected with a token that this vault does not know. If you replace the connection, {name} stops using that token."
         ),
         "already_connected" => format!("{name} is already connected. Remove that agent first."),
         "rollback_failed" => format!(
@@ -1740,6 +1772,7 @@ mod tests {
             "wrapper_foreign",
             "wrappers_changed",
             "other_vault",
+            "unknown_token",
             "already_connected",
             "rollback_failed",
             "json_ambiguous",
@@ -1755,7 +1788,10 @@ mod tests {
                 assert!(!message.contains("someone"), "{reason}: {message}");
                 assert!(
                     message.contains("~/")
-                        || matches!(reason, "other_vault" | "already_connected" | "failed"),
+                        || matches!(
+                            reason,
+                            "other_vault" | "unknown_token" | "already_connected" | "failed"
+                        ),
                     "{reason}: {message}"
                 );
                 assert!(messages.insert(message), "{reason} repeats a text");
@@ -1776,6 +1812,8 @@ mod tests {
             other.message,
             "Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault."
         );
+        let unknown = host_failure("unknown_token", SetupHost::Codex, &paths, None);
+        assert!(!unknown.message.contains("vault."), "{}", unknown.message);
         let foreign = host_failure(
             "wrapper_foreign",
             SetupHost::Claude,

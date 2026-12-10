@@ -36,8 +36,10 @@ Before the owner check, setup decides who owns the installed wrapper scripts fro
 | None, or the token of an expired agent of the open vault | Setup continues. |
 | The token of a removed agent, and a connection that the open vault wrote for that agent | Setup continues. |
 | The token of an active agent of the open vault | `failed` with reason `already_connected` and the agent's name. Remove that agent first. |
-| A token that the open vault does not know, or a script that cannot be read | `failed` with reason `other_vault`, before any owner check. |
+| A token that the open vault does not know, or no script that can be read | `failed` with reason `other_vault`, before any owner check. |
 | A file that setup did not write, a link or a folder | `failed` with reason `wrapper_foreign`. Setup never replaces it, also not with `replace`. |
+
+When one script can be read and the other cannot, the token that can be read decides. The `other_vault` message says "another vault" only when the connection file names a vault other than the open vault. A connection without a vault ID (from the egui app, the command line or 0.5.23 and earlier) gives `"{name} is connected with a token that this vault does not know. If you replace the connection, {name} stops using that token."` The app shows both texts with Cancel and Replace.
 
 For example, a refusal reads `{"state":"failed","agent_id":null,"error":{"code":"setup_failed","message":"Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault.","reason":"other_vault"},"token":null,"mcp_command":null}`, and the request after Replace is `{"op":"agent_add","host":"claude_code","name":null,"replace":true}`.
 

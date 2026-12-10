@@ -130,7 +130,7 @@ pub(crate) enum WrapperOwner {
     Managed(Vec<SecretText>),
     /// A file that setup did not write. Setup never replaces it.
     Foreign(PathBuf),
-    /// A wrapper that cannot be read.
+    /// No wrapper that can be read, and at least one that cannot.
     Unreadable,
 }
 
@@ -180,14 +180,16 @@ pub(crate) fn inspect_wrappers(paths: &SetupPaths, host: Host) -> Wrappers {
     }
     let digest =
         wrapper_digest([0, 1].map(|index| parts[index].as_ref().map(|bytes| bytes.as_slice())));
+    // A token that can be read decides the owner, also when the other wrapper
+    // cannot be read.
     let owner = if let Some(path) = foreign {
         WrapperOwner::Foreign(path)
+    } else if !tokens.is_empty() {
+        WrapperOwner::Managed(tokens)
     } else if unreadable {
         WrapperOwner::Unreadable
-    } else if tokens.is_empty() {
-        WrapperOwner::Absent
     } else {
-        WrapperOwner::Managed(tokens)
+        WrapperOwner::Absent
     };
     Wrappers { owner, digest }
 }
@@ -1145,6 +1147,42 @@ mod tests {
         assert!(matches!(
             inspect_wrappers(&paths, setup).owner,
             WrapperOwner::Foreign(_)
+        ));
+    }
+
+    #[test]
+    fn a_readable_token_decides_when_the_other_wrapper_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let paths = SetupPaths::in_home(home.path(), home.path().join("bin"));
+        let setup = Host::Codex;
+        let (mcp, hook) = (paths.wrapper(setup, "mcp"), paths.wrapper(setup, "hook"));
+        fs::create_dir_all(mcp.parent().unwrap()).unwrap();
+        let prefix = crate::owner::wire::AGENT_TOKEN_PREFIX;
+        fs::write(
+            &mcp,
+            format!(
+                "#!/bin/sh\n# Written by apassy setup. It holds an agent token: keep mode 0700, never commit it.\nAPASSY_AGENT_TOKEN='{prefix}m' exec '/a/apassy-mcp' \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(&hook, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&hook).is_ok() {
+            // A superuser reads every file: this case cannot be made here.
+            return;
+        }
+        match inspect_wrappers(&paths, setup).owner {
+            WrapperOwner::Managed(tokens) => {
+                assert_eq!(tokens.len(), 1);
+                assert_eq!(tokens[0].expose(), format!("{prefix}m"));
+            }
+            _ => panic!("the readable token must decide"),
+        }
+        fs::remove_file(&mcp).unwrap();
+        assert!(matches!(
+            inspect_wrappers(&paths, setup).owner,
+            WrapperOwner::Unreadable
         ));
     }
 }

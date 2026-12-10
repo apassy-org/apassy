@@ -140,7 +140,7 @@ struct AddAgentSheet: View {
                     Spacer()
                     Button("Cancel") { Task { await model.dismissAdd() } }
                         .keyboardShortcut(.cancelAction)
-                    // Not the default action: the other vault loses this connection.
+                    // Not the default action: the current connection stops working.
                     Button("Replace", role: .destructive) { Task { await model.replaceConnection() } }
                 case .done, .failed, .cancelled:
                     Spacer()
