@@ -1100,9 +1100,9 @@ fn joined_store(store: &StoreStatus, title: String, checking: &[String]) -> Othe
 
 // ---- The checks of heads whose signer is not verified yet (kept across locks). ----
 
-pub(crate) use crate::host::connect_account::shared::HeadChecks;
 #[cfg(test)]
-pub(crate) use crate::host::connect_account::shared::{CHECK_FIRST, CHECK_QUIET};
+pub(crate) use crate::host::connect_account::shared::CHECK_QUIET;
+pub(crate) use crate::host::connect_account::shared::HeadChecks;
 
 // ---- The vault build: the worker and the owner checks. ----
 

@@ -81,6 +81,7 @@ pub(super) const OPS: &[&str] = &[
     "unlock_touch_id",
     "lock",
     "activity",
+    "window_visibility",
     #[cfg(test)]
     "panic",
 ];
@@ -92,6 +93,7 @@ struct Request {
     name: Option<String>,
     passphrase: Option<Passphrase>,
     touch_id: Option<bool>,
+    visible: Option<bool>,
 }
 
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -159,6 +161,10 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
         }
         "activity" => {
             host.note_activity();
+            json!({})
+        }
+        "window_visibility" => {
+            host.set_owner_window_visible(required(request.visible)?);
             json!({})
         }
         #[cfg(test)]
