@@ -629,7 +629,7 @@ pub fn codex_append_is_valid(current: &str, expected: &str) -> Result<bool, Setu
     Ok(false)
 }
 
-#[cfg(all(test, feature = "desktop", feature = "vault"))]
+#[cfg(all(test, feature = "vault"))]
 pub(crate) fn apply_files_checked(
     files: &[(PathBuf, impl AsRef<[u8]>, u32)],
     before_apply: impl Fn(usize) -> std::io::Result<()>,
