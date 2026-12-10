@@ -223,8 +223,23 @@ impl Host {
             .map_err(registry_error)
     }
 
+    /// A lock click pushes the last change: an unlock waits for the lock. The vault of
+    /// a push that ended without its last step goes back first.
+    pub fn refuse_while_locking(&mut self) -> ModelResult<()> {
+        self.settle_lock_push();
+        self.locking_refusal()
+    }
+
+    fn locking_refusal(&self) -> ModelResult<()> {
+        if self.lock_is_pushing() {
+            return Err(error("busy", "Apassy is locking. Try again in a moment."));
+        }
+        Ok(())
+    }
+
     /// Unlock the selected vault with a passphrase.
     pub fn unlock_vault(&mut self, passphrase: &str) -> ModelResult<()> {
+        self.refuse_while_locking()?;
         let was_locked = self.session.is_locked();
         let result = self.session.unlock(passphrase);
         if result.is_ok() {
@@ -325,6 +340,7 @@ impl Host {
 
     /// Take the data for a Touch ID prompt. An unlocked vault needs no prompt.
     pub fn begin_touch_id_unlock(&self) -> ModelResult<Option<TouchIdUnlock>> {
+        self.locking_refusal()?;
         let path = self
             .session
             .vault_path()
@@ -354,6 +370,7 @@ impl Host {
         ticket: &TouchIdUnlock,
         keys: Result<UnlockKeys, TouchIdUnlockError>,
     ) -> ModelResult<()> {
+        self.refuse_while_locking()?;
         if self.session.owner_window.generation() != ticket.generation {
             return Err(error(
                 "owner_check_changed",

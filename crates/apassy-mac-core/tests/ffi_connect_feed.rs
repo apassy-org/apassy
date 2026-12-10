@@ -179,7 +179,7 @@ use apassy::{
     broker::approvals::{OwnerCheck, OwnerGate},
     connect::{ConnectAccount, ConnectClient, JoinPoll, JoinRequest, MemoryKeyStore, account_file},
     contracts::CredentialKind,
-    host::{ConnectAccess, Host, HostOptions},
+    host::{ConnectAccess, Host, HostOptions, sync::LockPush},
     sync::{self as relay_api, RelayConfig, RelaySync},
     vault::{Field, ItemDraft, SecretValue, Vault},
     vaults::{Registry, RelayLink, SyncLink, now},
@@ -659,6 +659,208 @@ fn a_lock_during_the_push_of_a_lock_click_ends_it() {
     host.unlock_vault(PASS).unwrap();
     assert!(has_item(&host, "Saved on this Mac"));
     poll_until(&mut host, |_| cloud.version() > version);
+}
+
+/// A lock click whose step 2 runs on another thread, held here so a test can look at it.
+struct HeldPush {
+    push: Arc<LockPush>,
+    thread: std::thread::JoinHandle<(PushResult, Instant)>,
+}
+
+type PushResult = Option<Result<relay_api::SyncOutcome, relay_api::SyncError>>;
+
+fn start_push(host: &Arc<std::sync::Mutex<Host>>) -> HeldPush {
+    let push = Arc::new(
+        host.lock()
+            .unwrap()
+            .begin_lock_push()
+            .expect("a relay vault pushes at a lock click"),
+    );
+    let thread = {
+        let push = Arc::clone(&push);
+        std::thread::spawn(move || (push.push(), Instant::now()))
+    };
+    HeldPush { push, thread }
+}
+
+/// The timer, the sleep of the Mac or the CLI locks (`Host::lock`, as the auto-lock of
+/// `Host::poll` does) while the relay holds a request of the push: the vault is locked
+/// and back in the shared slot when the lock returns, the relay session of the push is
+/// gone, and the push ends at once.
+fn a_lock_ends_the_held_push(host: &Arc<std::sync::Mutex<Host>>, relay: &FakeRelay) {
+    let heads = relay.count("GET /v1/sync/head");
+    let gate = relay.hold("GET /v1/sync/head", Duration::from_secs(15));
+    let held = start_push(host);
+    wait_until(|| relay.count("GET /v1/sync/head") > heads);
+    assert!(held.push.holds_unlocked_vault());
+    assert!(held.push.relay_has_session());
+
+    let started = Instant::now();
+    host.lock().unwrap().lock().unwrap();
+    let waited = started.elapsed();
+    eprintln!("A lock during the push of a lock click: {waited:?}");
+    assert!(waited < Duration::from_millis(200));
+    assert!(!held.push.holds_unlocked_vault());
+    assert!(!held.push.relay_has_session());
+    {
+        let host = host.lock().unwrap();
+        assert!(!host.lock_is_pushing());
+        assert!(host.session().is_locked());
+        assert!(host.session().has_file());
+    }
+
+    let (result, ended) = held.thread.join().unwrap();
+    gate.release();
+    let after = ended.duration_since(started);
+    eprintln!("The push ended {after:?} after the lock.");
+    assert!(after < Duration::from_secs(2));
+    assert!(!matches!(result, Some(Ok(_))));
+    let push = Arc::into_inner(held.push).unwrap();
+    host.lock().unwrap().finish_lock_push(push, result).unwrap();
+    assert!(host.lock().unwrap().session().is_locked());
+}
+
+#[test]
+fn a_lock_ends_the_push_of_a_lock_click_for_a_connect_store() {
+    let cloud = Cloud::new();
+    let version = cloud.version();
+    let host = changed_shared_host(&cloud);
+    a_lock_ends_the_held_push(&host, &cloud.relay);
+    let mut host = into_host(host);
+    host.unlock_vault(PASS).unwrap();
+    assert!(has_item(&host, "Saved on this Mac"));
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+/// A vault store with its own device key, not a Connect account key.
+struct OwnKey {
+    dir: tempfile::TempDir,
+    relay: Arc<FakeRelay>,
+    connect: FakeConnect,
+    path: std::path::PathBuf,
+    team: String,
+}
+
+impl OwnKey {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = Arc::new(FakeRelay::start());
+        // A Connect service of its own: this store never asks it.
+        let connect = FakeConnect::start();
+        let path = dir.path().join("Own.db");
+        let mut vault = Vault::create(&path, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        let mut registry = Registry::new();
+        let id = registry.add("Own", &path, now()).unwrap();
+        let sync = RelaySync::new(RelayConfig::in_data_dir(dir.path(), &path, &relay.url, &id));
+        let report = sync
+            .create_team(&mut vault, "Own", &relay.team_code(), "Test Mac")
+            .unwrap();
+        let team = report.link.team_id.clone();
+        assert!(!report.link.connect);
+        registry.entry_mut(&id).unwrap().sync = Some(SyncLink::relay(&id, report.link));
+        registry.save(dir.path()).unwrap();
+        drop(vault);
+        Self {
+            dir,
+            relay,
+            connect,
+            path,
+            team,
+        }
+    }
+
+    fn changed_host(&self) -> Arc<std::sync::Mutex<Host>> {
+        let mut host = open_host(
+            self.dir.path(),
+            &self.path,
+            true,
+            Arc::new(MemoryKeyStore::new()),
+            &self.connect.url,
+        );
+        poll_until(&mut host, |host| status(host) == "up_to_date");
+        wait_until(|| !host.sync_is_running());
+        add(&host, "Saved on this Mac");
+        Arc::new(std::sync::Mutex::new(host))
+    }
+}
+
+#[test]
+fn a_lock_ends_the_push_of_a_lock_click_for_an_own_key_store() {
+    let own = OwnKey::new();
+    let version = own.relay.version_of(&own.team);
+    let host = own.changed_host();
+    assert!(!host.lock().unwrap().connect_session().is_open());
+    a_lock_ends_the_held_push(&host, &own.relay);
+    host.lock().unwrap().unlock_vault(PASS).unwrap();
+    assert!(has_item(&host.lock().unwrap(), "Saved on this Mac"));
+    // The next lock click pushes the change.
+    lock_click(&host).join().unwrap();
+    assert!(own.relay.version_of(&own.team) > version);
+}
+
+#[test]
+fn an_unlock_during_the_push_of_a_lock_click_answers_busy() {
+    let cloud = Cloud::new();
+    let host = changed_shared_host(&cloud);
+    let heads = cloud.relay.count("GET /v1/sync/head");
+    let gate = cloud
+        .relay
+        .hold("GET /v1/sync/head", Duration::from_secs(15));
+    let held = start_push(&host);
+    wait_until(|| cloud.relay.count("GET /v1/sync/head") > heads);
+    let refused = host.lock().unwrap().unlock_vault(PASS).unwrap_err();
+    assert_eq!(refused.code, "busy");
+    assert_eq!(refused.message, "Apassy is locking. Try again in a moment.");
+    assert!(host.lock().unwrap().begin_touch_id_unlock().is_err());
+    host.lock().unwrap().lock().unwrap();
+    let (result, _) = held.thread.join().unwrap();
+    gate.release();
+    let push = Arc::into_inner(held.push).unwrap();
+    host.lock().unwrap().finish_lock_push(push, result).unwrap();
+    host.lock().unwrap().unlock_vault(PASS).unwrap();
+}
+
+#[test]
+fn a_push_dropped_without_its_last_step_locks_and_returns_the_vault() {
+    let cloud = Cloud::new();
+    let host = changed_shared_host(&cloud);
+    let push = host.lock().unwrap().begin_lock_push().unwrap();
+    // A panic in step 2 drops the push without step 3.
+    let dropped = std::thread::spawn(move || {
+        let _push = push;
+        panic!("synthetic panic during the push");
+    })
+    .join();
+    assert!(dropped.is_err());
+    let mut host = into_host(host);
+    assert!(!host.lock_is_pushing());
+    assert!(host.session().is_locked());
+    host.poll();
+    assert!(host.session().has_file());
+    host.unlock_vault(PASS).unwrap();
+    assert!(has_item(&host, "Saved on this Mac"));
+}
+
+#[test]
+fn a_plain_read_of_the_shares_does_not_start_the_sync_schedule_again() {
+    fn read_shares(host: &mut Host) {
+        let reads = host.account_feed().unwrap().share_reads();
+        host.account_feed().unwrap().wake();
+        wait_until(|| {
+            host.poll();
+            host.account_feed().unwrap().share_reads() > reads
+        });
+    }
+    let cloud = Cloud::new();
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+    // The first read can bring new shares, which starts the schedule again.
+    read_shares(&mut host);
+    let generation = host.sync_generation();
+    read_shares(&mut host);
+    read_shares(&mut host);
+    assert_eq!(host.sync_generation(), generation);
 }
 
 #[test]

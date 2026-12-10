@@ -324,6 +324,9 @@ struct Plan {
     names: BTreeMap<String, String>,
     /// The vault slot of the session.
     vault: Option<SharedVault>,
+    /// Grows twice at each [`SyncWorker::move_vault`]: it is odd while the vault is out of
+    /// both slots.
+    vault_moves: u64,
     /// The Connect account of this Mac while the app has an account session
     /// ([`SyncWorker::set_account`]).
     account: Option<AccountSlot>,
@@ -557,16 +560,28 @@ impl Shared {
     /// One step: see [`SyncWorker::tick`].
     fn tick(&self, now: Instant) -> Option<Instant> {
         let mut schedule = lock(&self.schedule);
-        let (generation, open, vault) = {
+        let (generation, open, vault, moves) = {
             let plan = lock(&self.plan);
-            (plan.generation, plan.open.clone(), plan.vault.clone())
+            (
+                plan.generation,
+                plan.open.clone(),
+                plan.vault.clone(),
+                plan.vault_moves,
+            )
         };
         self.catch_up(&mut schedule, generation);
         lock(&self.health).retain(open.as_ref().map(|(id, _)| id.as_str()));
         let unlocked = vault.as_ref().is_some_and(is_unlocked);
         let relay = open.as_ref().and_then(|(_, sync)| sync.as_relay());
+        // A vault that moved to the slot of a lock click meanwhile is not locked: the next
+        // step sees its new slot.
+        let moved = || {
+            let now_moves = lock(&self.plan).vault_moves;
+            now_moves != moves || !moves.is_multiple_of(2)
+        };
         if let Some(relay) = relay
             && !unlocked
+            && !moved()
         {
             // A lock ends the waiter and drops the token (contract section 5).
             relay.forget();
@@ -1428,6 +1443,24 @@ impl SyncWorker {
     /// and the worker must not take the empty shared slot for a lock.
     pub(crate) fn follow_vault(&self, vault: SharedVault) {
         lock(&self.shared.plan).vault = Some(vault);
+    }
+
+    /// Grows at each start of the schedule ([`Self::reset`]).
+    pub(crate) fn generation(&self) -> u64 {
+        lock(&self.shared.plan).generation
+    }
+
+    /// Move the vault out of `from` into a slot of its own, and follow that slot
+    /// ([`Self::follow_vault`]). A step that finds `from` empty meanwhile sees the move
+    /// and does not take it for a lock. `None` when `from` has no vault.
+    pub(crate) fn move_vault(&self, from: &SharedVault) -> Option<SharedVault> {
+        lock(&self.shared.plan).vault_moves += 1;
+        let vault = lock(from).take();
+        let mut plan = lock(&self.shared.plan);
+        plan.vault_moves += 1;
+        let vault = Arc::new(Mutex::new(Some(vault?)));
+        plan.vault = Some(Arc::clone(&vault));
+        Some(vault)
     }
 
     /// The synced vaults of the list, through a folder or through the relay. Wakes the

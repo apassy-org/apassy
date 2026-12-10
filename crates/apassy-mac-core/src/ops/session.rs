@@ -128,6 +128,7 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
         }
         "unlock" => {
             let passphrase = required(request.passphrase)?.0;
+            host.refuse_while_locking()?;
             if !host.session().has_file() {
                 return Err(Error::no_vault());
             }
@@ -136,6 +137,7 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
             status(&host)
         }
         "unlock_touch_id" => {
+            host.refuse_while_locking()?;
             if let Some(ticket) = host.begin_touch_id_unlock()? {
                 drop(host);
                 let unlock = state.unlock()?;

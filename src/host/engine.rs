@@ -472,6 +472,7 @@ impl Host {
     /// Advance the services that follow the owner session. Schedule another poll at
     /// the returned interval if present, or when the waker reports a change.
     pub fn poll(&mut self) -> Option<Duration> {
+        self.settle_lock_push();
         let lock = self.auto_lock_due();
         if lock.due {
             let _ = self.lock();
@@ -554,7 +555,7 @@ impl Host {
     }
 
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
-        self.end_lock_push();
+        self.end_lock_push(reason);
         self.cards.set_epoch(None);
         let approvals = self.approvals();
         let result = self.session.lock_ending_runs(approvals.as_deref(), reason);
