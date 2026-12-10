@@ -3,9 +3,9 @@ import Testing
 
 @Test func scaffoldSettingsHideUnimplementedSections() {
     #expect(SettingsSection.allCases.filter(\.isAvailable) == [
-        .general, .security, .approvals, .devices, .vault, .updates,
+        .general, .security, .approvals, .devices, .vault, .updates, .tools,
     ])
-    for section: SettingsSection in [.tools, .connect] {
+    for section: SettingsSection in [.connect] {
         let target = SettingsSection(routerValue: section.rawValue)
         #expect(target == section)
         #expect(target.availableOrSecurity == .security)

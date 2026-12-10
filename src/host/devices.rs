@@ -368,7 +368,7 @@ impl Devices {
                     id,
                     name: name.to_owned(),
                     kind: "linux",
-                    answers: "Syncs a vault. Disconnect it in the existing Vault Sync settings.",
+                    answers: "This node syncs a vault. Disconnect it from the Mac that linked it.",
                     state: DeviceState::Offline,
                     last_seen: None,
                     removable: false,
@@ -417,7 +417,7 @@ impl Devices {
         if id.starts_with("linux:") {
             return Err(Error::new(
                 "unavailable",
-                "Disconnect this node in the existing Vault Sync settings.",
+                "Disconnect this node from the Mac that linked it.",
             ));
         }
         if id.starts_with("account:") {

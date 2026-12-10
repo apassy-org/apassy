@@ -50,7 +50,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         let terms = switch self {
         case .general: "notifications"
         case .security: "unlock lock Touch ID passphrase"
-        case .approvals: "decisions requests history learning"
+        case .approvals: "decisions requests history learning local model install"
         case .devices: "pair iPhone Watch"
         case .vault: "backup restore sync passphrase"
         case .updates: "version download install"
@@ -127,9 +127,10 @@ public struct SettingsSnapshot: Codable, Equatable, Sendable {
         public var reasons: [Reason]?
         public var learning: Learning?
         public let alwaysAsks: String
+        public var install: ModelInstallProgress? = nil
 
         enum CodingKeys: String, CodingKey {
-            case state, text, today, reasons, learning
+            case state, text, today, reasons, learning, install
             case canStop = "can_stop"
             case canStart = "can_start"
             case alwaysAsks = "always_asks"
@@ -245,3 +246,55 @@ extension MacCore {
         throw SettingsFailure(code: "internal", message: "Invalid Settings response.")
     }
 }
+
+/// Sizes as the Rust sentences write them: "800 MB", "4 GB", "1.2 GB", with a dot in
+/// every locale. `roundDown` is for free space, so it never reads as more than it is.
+public enum ModelInstallSize {
+    public static func text(_ bytes: Int64, roundDown: Bool = false) -> String {
+        // The same text as the host's space message (model_server::space_text).
+        let bytes = max(bytes, 0)
+        let tenths = roundDown ? bytes / 100_000_000 : (bytes + 99_999_999) / 100_000_000
+        return tenths % 10 == 0 ? "\(tenths / 10) GB" : "\(tenths / 10).\(tenths % 10) GB"
+    }
+}
+
+public struct ModelInstallProgress: Codable, Equatable, Sendable {
+    public enum State: String, Codable, Sendable { case idle, installing, cancelling, done, failed }
+
+    public let state: State
+    public var step: Int? = nil
+    public var total: Int? = nil
+    public var label: String? = nil
+    public var reason: String? = nil
+}
+
+public struct ModelInstallInfo: Codable, Equatable, Sendable {
+    public struct Installed: Codable, Equatable, Sendable {
+        public let name: String
+        public let bytes: Int64?
+    }
+
+    public let canInstall: Bool
+    public let downloadBytes: Int64
+    public var neededBytes: Int64? = nil
+    /// The environment is ready: an install or retry downloads only the weights.
+    public var weightsOnly: Bool? = nil
+    public let availableBytes: Int64?
+    /// "Apassy needs X GB of free space. This Mac has Y GB." Install is off while set.
+    public var spaceProblem: String? = nil
+    public let log: String?
+    public let detail: String?
+    public var installed: Installed? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case log, detail, installed
+        case canInstall = "can_install"
+        case downloadBytes = "download_bytes"
+        case neededBytes = "needed_bytes"
+        case weightsOnly = "weights_only"
+        case availableBytes = "available_bytes"
+        case spaceProblem = "space_problem"
+    }
+}
+
+struct SettingsRestorePath: Codable, Sendable { let path: String? }

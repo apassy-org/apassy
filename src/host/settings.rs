@@ -40,7 +40,7 @@ pub(crate) fn remove_touch_id_key(helper: &NativeHelper, path: &Path) -> Result<
 mod mac;
 
 #[cfg(target_os = "macos")]
-pub use mac::SettingsDesk;
+pub use mac::{RestoreInbox, SettingsDesk};
 
 /// UTC bounds of the owner's calendar day. Resolve both boundaries in the system
 /// timezone: subtracting today's offset or adding 24 hours fails on DST days.
