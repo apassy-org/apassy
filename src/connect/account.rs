@@ -1089,6 +1089,7 @@ impl ConnectAccount {
     /// request once `stop` is true (`None`: no such check). Only for a flag that is set
     /// when the account session ends (a lock, another session), never for an owner's
     /// cancel.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
         self.stop = stop;
     }
