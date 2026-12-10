@@ -35,12 +35,22 @@ struct WindowBands<Bands: View>: NSViewRepresentable {
             super.viewDidMoveToWindow()
             coordinator?.attach(to: window)
         }
+
+        /// The anchor lies behind the columns and takes no clicks.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    /// The window builds its key-view loop from AppKit views. The titlebar holds this host apart from the
+    /// columns, so it joins the loop itself when Full Keyboard Access makes its buttons focusable.
+    final class BandsHost: NSHostingView<AnyView> {
+        override var canBecomeKeyView: Bool { NSApp.isFullKeyboardAccessEnabled && !isHiddenOrHasHiddenAncestor }
+        override var acceptsFirstResponder: Bool { canBecomeKeyView || super.acceptsFirstResponder }
     }
 
     @MainActor
     final class Coordinator {
         private let accessory = NSTitlebarAccessoryViewController()
-        private let host = NSHostingView(rootView: AnyView(EmptyView()))
+        private let host = BandsHost(rootView: AnyView(EmptyView()))
         private weak var window: NSWindow?
         private var height: CGFloat = 0
 
@@ -68,6 +78,7 @@ struct WindowBands<Bands: View>: NSViewRepresentable {
             detach()
             window.addTitlebarAccessoryViewController(accessory)
             self.window = window
+            window.recalculateKeyViewLoop()
         }
 
         func detach() {
@@ -83,6 +94,7 @@ struct WindowBands<Bands: View>: NSViewRepresentable {
             guard value != height else { return }
             height = value
             accessory.isHidden = value < 1
+            window?.recalculateKeyViewLoop()
             var frame = host.frame
             frame.size.height = max(value, 0)
             host.frame = frame
