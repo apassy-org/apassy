@@ -20,7 +20,7 @@ use view::{FileState, View};
 
 const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CHECKOUT_LIMIT: Duration = Duration::from_secs(30 * 60);
-// A quit waits this long for a running account request, such as a join poll.
+// A quit waits at most this long for a running poll of a pending join.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 type Result<T> = std::result::Result<T, DeskError>;
@@ -338,6 +338,8 @@ struct Shared {
     vault: crate::broker::SharedVault,
     origin: Option<String>,
     host: Mutex<std::sync::Weak<Mutex<Host>>>,
+    // The worker polls a pending join. A quit does not wait for its answer.
+    polling_join: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -403,6 +405,7 @@ impl AccountDesk {
             vault: host.session.shared_vault(),
             origin: host.connect_origin.clone(),
             host: Mutex::new(std::sync::Weak::new()),
+            polling_join: std::sync::atomic::AtomicBool::new(false),
         });
         let (sender, receiver) = mpsc::channel();
         let worker_state = Arc::clone(&shared);
@@ -640,16 +643,23 @@ impl AccountDesk {
         let _ = self.sender.send(Message::Stop);
     }
 
-    /// Stop and wait at most `SHUTDOWN_LIMIT` for a running request. A request
-    /// that ends later changes nothing: the stopped desk refuses its result. A
-    /// pending join stays on disk and resumes at the next start.
+    /// Stop, then wait for the worker without the Host lock. A poll of a pending
+    /// join gets at most `SHUTDOWN_LIMIT`: the join stays on disk and resumes at the
+    /// next start, and the stopped desk refuses the poll's late answer.
     pub fn shutdown(&self) {
         self.stop();
-        if let Some((worker, end)) = lock(&self.worker).take()
-            && !matches!(
-                end.recv_timeout(SHUTDOWN_LIMIT),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            )
+        let Some((worker, end)) = lock(&self.worker).take() else {
+            return;
+        };
+        let ended = !matches!(
+            end.recv_timeout(SHUTDOWN_LIMIT),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        if ended
+            || !self
+                .shared
+                .polling_join
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             let _ = worker.join();
         }

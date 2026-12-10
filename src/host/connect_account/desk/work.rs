@@ -864,7 +864,14 @@ impl Worker {
         if !scope.live(&self.shared) {
             return;
         }
-        match pending.value.poll() {
+        self.shared
+            .polling_join
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let polled = pending.value.poll();
+        self.shared
+            .polling_join
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        match polled {
             Ok(JoinPoll::Confirmed(account)) => {
                 // The other device confirmed first. Install the verified account, even
                 // if the local UI cancelled while this poll was in progress.
