@@ -544,13 +544,18 @@ fn a_slow_before_lock_push_is_bounded_and_retries_after_unlock() {
     let started = Instant::now();
     let result = host.lock();
     let elapsed = started.elapsed();
+    eprintln!("Lock with a held relay request: {elapsed:?}");
+    // Either the lock pushes the change itself and waits up to the limit, or the worker had
+    // already started a sync of it, which the lock does not wait for and which the lock
+    // stops. In both cases nothing reaches the relay while the request is held.
+    if elapsed >= Duration::from_secs(5) {
+        assert!(cloud.relay.count("GET /v1/sync/head") > heads);
+    }
+    assert_eq!(cloud.version(), version);
     gate.release();
     result.unwrap();
-    eprintln!("Lock with a held relay request: {elapsed:?}");
     assert!(elapsed <= Duration::from_secs(11));
-    assert!(cloud.relay.count("GET /v1/sync/head") > heads);
     assert!(host.session().is_locked());
-    assert_eq!(cloud.version(), version);
     host.unlock_vault(PASS).unwrap();
     poll_until(&mut host, |_| cloud.version() > version);
 }
