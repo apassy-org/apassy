@@ -22,8 +22,8 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 | `pair_refuse` | `pairing` | `{}`. Refuse the device that shows the words. |
 | `pair_cancel` | `pairing` | `{}`. Close the session and erase the code. |
 | `pair_new_code` | `pairing` | The same result as `pair_start`, with a new session ID. |
-| `sync` | None | `{vaults}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, and `can_sync_now`. |
-| `sync_now` | `vault` | `{}`. Sync the unlocked vault through its current place. |
+| `sync` | None | `{vaults}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, `since`, and `can_sync_now`. |
+| `sync_now` | `vault` | `{}`. Sync the unlocked open vault through its current place. A folder sync runs in the call. A relay or Connect sync starts the next round of the sync worker at once, also after a failure, and returns without waiting for the network; the row shows the result. A round of an earlier vault session never sets the row. Errors: `locked`, `changed`, and `unavailable` for `store_deleted`. |
 | `sync_passphrase` | `vault`, `passphrase` | `{}`. Use the new passphrase when the unlocked vault reports `needs_passphrase`. |
 
 Pairing steps are `code`, `words`, `confirming`, `sending`, `done`, `expired`,
@@ -38,7 +38,23 @@ one.
 Sync kinds are `off`, `folder`, `relay`, and `connect`. Sync statuses are `off`,
 `up_to_date`, `syncing`, `waiting`, `needs_passphrase`, `folder_unavailable`,
 `damaged`, `problem`, `past_due`, `read_only`, `suspended`, `signed_out`,
-`hosted_ended`, and `store_deleted`. Date fields are Unix seconds. The core sends
+`hosted_ended`, `store_deleted`, `offline`, `removed`, `checking_devices`,
+`waiting_for_device`, `refused`, and `unfinished_move`. Date fields are Unix seconds.
+
+The last six come from the engine of a relay or Connect copy, except
+`unfinished_move`, which any row can have:
+
+| Status | Engine fact | One action in Swift |
+|---|---|---|
+| `offline` | The relay or Apassy Connect does not answer. | Sync Now |
+| `removed` | The relay refuses this Mac: another device removed it. `can_sync_now` is false. | Turn Off Sync |
+| `checking_devices` | A head is signed by a key that this Mac has not learned yet; Apassy asks for the device list. `since` is when the core first saw it, in Unix seconds. | Try Again (`sync_retry`) after 10 minutes |
+| `waiting_for_device` | A device that left the account pushed the head; this Mac waits for a device of the account to sync. `sync_choice` gives `departed`. | none, or Review… from the choice |
+| `refused` | The copy is older than, or forked from, what this Mac knows, or its signer stays unknown. `sync_choice` gives `refused`. | Review… |
+| `unfinished_move` | A move to Apassy Connect left its record. `sync_choice` gives `move`. `can_sync_now` is false. | Try Again (menu: Undo the Move…) |
+
+`since` is `null` for every other status. Swift shows an unknown status with its
+`text`. The core sends
 `devices` and `sync` topics to request new reads. Events contain no link or passphrase.
 
 Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
