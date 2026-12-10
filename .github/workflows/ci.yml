@@ -265,20 +265,22 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
 
+      # A ready pull request checks the SwiftUI Release build that release-binaries
+      # builds for each push to main.
       - name: Install Python 3.12 for the Release artifact check
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
       - name: Set the Mac Release build identity
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
         run: |
           {
             echo "APASSY_BUILD_COMMIT=$(git rev-parse HEAD)"
             echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >>"$GITHUB_ENV"
       - name: Build once and check SwiftUI Release commands, assembly, and artifact
-        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
         env:
           APASSY_MAC_UI: swiftui
           APASSY_SIGN_IDENTITY: '-'
@@ -910,40 +912,68 @@ jobs:
   release-binaries:
     # No signing credentials enter this job. Its artifact is eligible for Release
     # only after all CI jobs pass for a push to main in this repository, so a pull
-    # request does not build it; the macos job compiles the same features.
+    # request does not build it; mac-app builds the same bundle on a ready pull request.
+    # Release publishes the SwiftUI app (ADR 0050, slice S10). The artifact holds the
+    # files of an ad hoc signed SwiftUI Release assembly: the Swift executable apassy,
+    # the Rust tools, and the Swift resource bundle. Release signs them again.
+    # Keep the job, step, and artifact names: scripts/ci-release-run.py selects them.
     if: github.event_name != 'pull_request'
-    runs-on: macos-15
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      APASSY_MAC_UI: swiftui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Xcode 26
+        env:
+          XCODE_APP: /Applications/Xcode_26.3.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            2[6-9].*|[3-9][0-9].*) ;;
+            *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
+          esac
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal
       - name: Cache release dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: release-desktop-vault
+          key: release-swiftui
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Set the build identity
-        run: |
-          echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
-          echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      - name: Build the release binaries
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '15.0'
-        run: cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
       - name: Install Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
+      - name: Set the build identity
+        run: |
+          echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
+          echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      # The same Release build, command checks, and assembly checks as mac-app.
+      # No base model: Release adds it when it builds the signed app.
+      - name: Build the SwiftUI release bundle
+        env:
+          APASSY_SIGN_IDENTITY: '-'
+          APASSY_BASE_MODEL: ''
+        run: scripts/build-app.sh --check-commands
 
       - name: Record the artifact identity and hashes
         run: |
-          python3 scripts/ci-release-artifact.py create \
-            --directory "$RUNNER_TEMP/apassy-release" \
-            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE" \
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
+          args=(--directory "$RUNNER_TEMP/apassy-release"
+            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE"
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
+          python3 scripts/ci-release-artifact.py create "${args[@]}"
+          python3 scripts/ci-release-artifact.py verify "${args[@]}"
       - name: Save the unsigned release binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
