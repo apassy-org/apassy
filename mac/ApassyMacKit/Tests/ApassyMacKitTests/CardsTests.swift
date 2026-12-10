@@ -316,6 +316,173 @@ import Synchronization
         try await waitFor { model.ownerCheck?.question == next.id }
     }
 
+    @MainActor private func cardsReply(
+        _ cards: [CardRequest], run: UInt64?, generation: UInt64?
+    ) throws -> String {
+        var snapshot = CardSnapshot(questions: cards, attempt: nil, interruptedRun: run)
+        snapshot.interruption = generation
+        return #"{"ok":true,"result":"# + String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self) + "}"
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor func hiddenTargetsHoldAllowAndTheAutomaticCheck(seenLater: Bool) async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .zero)
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        await fake.showCards([card])
+        let answers = Mutex<[CardAnswerRequest]>([])
+        await fake.register(op: "card_answer") { _, data in
+            let request = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
+            answers.withLock { $0.append(request) }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.load()
+        #expect(model.question?.id == card.id)
+        model.setTargetsSeen(false, for: card.id)
+        #expect(model.unseenTargets == [card.id])
+        await model.panelDidShow()
+        await model.answer(.once)
+        #expect(answers.withLock { $0.isEmpty })
+
+        if seenLater {
+            model.setTargetsSeen(true, for: card.id)
+            #expect(model.unseenTargets.isEmpty)
+            try await waitFor { answers.withLock { $0.count } == 1 }
+            #expect(answers.withLock { $0[0].auto })
+        } else {
+            // Deny is never gated.
+            await model.answer(.deny)
+            try await waitFor { answers.withLock { $0.count } == 1 }
+            #expect(answers.withLock { $0[0].auto } == false)
+        }
+    }
+
+    @Test @MainActor func aCardThatFitsStartsItsCheckAtOnce() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .zero)
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        await fake.showCards([card])
+        let answers = Mutex(0)
+        await fake.register(op: "card_answer") { _, _ in
+            answers.withLock { $0 += 1 }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.load()
+        model.setTargetsSeen(true, for: card.id)
+        #expect(model.unseenTargets.isEmpty)
+        await model.panelDidShow()
+        #expect(answers.withLock { $0 } == 1)
+    }
+
+    @Test func targetRowsFormCountedGroups() {
+        let rows = [
+            CardRow(label: "Action", value: "Delete", kind: .delete),
+            CardRow(label: "Destinations", value: "a.test", kind: .destinations),
+            CardRow(label: "", value: "b.test", kind: .destinations),
+            CardRow(label: "", value: "c.test", kind: .destinations),
+            CardRow(label: "Credential", value: "Key", kind: .target),
+            CardRow(label: "Folder", value: "/tmp", kind: .value),
+            CardRow(label: "To", value: "a@example.test", kind: .recipient),
+        ]
+        #expect(CardRow.targetGroups(rows) == [
+            .init(start: 1, count: 3, noun: "destinations"),
+            .init(start: 4, count: 1, noun: "credentials"),
+            .init(start: 6, count: 1, noun: "recipients"),
+        ])
+    }
+
+    @Test @MainActor func aSecondInterruptionOfTheSameRunMovesToTheNewCard() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        model.start()
+        defer { model.stop() }
+        await model.load()
+        let run = try #require(model.question)
+        await model.answer(.once)
+        try await waitFor { model.ownerCheck != nil }
+        let check = try #require(model.ownerCheck)
+
+        var first = CardRequest.fixture(.browser)
+        first.priority = true
+        let firstReply = try cardsReply([first], run: run.id, generation: 1)
+        await fake.register(op: "cards") { _, _ in firstReply }
+        await model.load()
+        // A clicked check keeps the run; this interruption is used up.
+        #expect(model.question?.id == run.id)
+        await model.finishTouch(check.checkID, outcome: .cancelled)
+        try await waitFor { model.tray.state == .answers }
+
+        var second = CardRequest(
+            id: first.id + 1, title: "Use a passkey", source: .autofill, facts: [],
+            secondsLeft: 120, readOnly: false, canAllow: true, device: nil, notificationKey: nil
+        )
+        second.priority = true
+        let secondReply = try cardsReply([second], run: run.id, generation: 2)
+        await fake.register(op: "cards") { _, _ in secondReply }
+        await model.load()
+        #expect(model.question?.id == second.id)
+    }
+
+    @Test @MainActor func aRunThatTheOwnerOpensStaysOpen() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .zero)
+        await model.load()
+        let run = try #require(model.question)
+        var card = CardRequest.fixture(.browser)
+        card.priority = true
+        let reply = try cardsReply([card], run: run.id, generation: 1)
+        await fake.register(op: "cards") { _, _ in reply }
+        await model.load()
+        #expect(model.question?.id == card.id)
+
+        let bumped = try cardsReply([card], run: run.id, generation: 2)
+        await fake.register(op: "question_answer") { transport, _ in
+            transport.register(op: "cards") { _, _ in bumped }
+            return #"{"ok":false,"error":{"code":"not_offered","message":"The service card goes first."}}"#
+        }
+        await model.summon(id: run.id)
+        #expect(model.question?.id == run.id)
+        await model.panelDidShow(for: run)
+        await model.load()
+        #expect(model.question?.id == run.id)
+    }
+
+    @Test @MainActor func thePauseEndsWhenNoCheckFollowedIt() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(
+            core: MacCore(transport: fake), resultHold: .milliseconds(5), automaticDelay: .milliseconds(400)
+        )
+        model.start()
+        defer { model.stop() }
+        await model.load()
+        await model.panelDidShow()
+        try await waitFor { model.ownerCheck != nil }
+        let first = try #require(model.ownerCheck)
+        await model.finishTouch(first.checkID, outcome: .passed)
+        try await waitFor { model.question?.id != first.question }
+        let second = try #require(model.question)
+
+        let starts = Mutex(0)
+        await fake.register(op: "question_answer") { _, _ in
+            starts.withLock { $0 += 1 }
+            return #"{"ok":false,"error":{"code":"not_offered","message":"Not offered."}}"#
+        }
+        await model.panelDidShow(for: second)
+        #expect(starts.withLock { $0 } == 1)
+        await fake.simulateClose(second.id)
+        await model.load()
+        // The panel shows the closed request briefly, then the next one.
+        try await waitFor { model.question != nil && model.question?.id != second.id }
+        let third = try #require(model.question)
+        let clock = ContinuousClock()
+        let begin = clock.now
+        await model.panelDidShow(for: third)
+        #expect(starts.withLock { $0 } == 2)
+        #expect(clock.now - begin < .milliseconds(300))
+    }
+
     @MainActor private func waitFor(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !condition(), ContinuousClock.now < deadline {

@@ -96,13 +96,58 @@ extension CardRequest {
     }
 }
 
+extension CardRow.Kind {
+    /// Values that name where a secret or proof goes: the owner must be able to see each one.
+    public var isTarget: Bool {
+        switch self {
+        case .destinations, .origin, .recipient, .target: true
+        default: false
+        }
+    }
+}
+
+extension CardRow {
+    /// Consecutive target rows of one kind. Rust labels only the first row of a group.
+    public struct TargetGroup: Equatable, Sendable {
+        public let start: Int
+        public let count: Int
+        public let noun: String
+    }
+
+    public static func targetGroups(_ rows: [CardRow]) -> [TargetGroup] {
+        var groups: [TargetGroup] = []
+        var index = rows.startIndex
+        while index < rows.endIndex {
+            let row = rows[index]
+            var end = index + 1
+            if row.kind.isTarget {
+                while end < rows.endIndex, rows[end].kind == row.kind, rows[end].label.isEmpty { end += 1 }
+                groups.append(TargetGroup(start: index, count: end - index, noun: row.pluralNoun))
+            }
+            index = end
+        }
+        return groups
+    }
+
+    private var pluralNoun: String {
+        switch kind {
+        case .destinations: "destinations"
+        case .recipient: "recipients"
+        case .origin: "origins"
+        default: label.isEmpty ? "values" : label.lowercased() + "s"
+        }
+    }
+}
+
 struct CardSnapshot: Codable, Sendable {
     let questions: [CardRequest]
     let attempt: QuestionAttempt?
     var interruptedRun: UInt64? = nil
+    /// Grows each time Rust records an interruption, so two interruptions of one run differ.
+    var interruption: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
-        case questions, attempt
+        case questions, attempt, interruption
         case interruptedRun = "interrupted_run"
     }
 }
