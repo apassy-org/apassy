@@ -9,17 +9,17 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use super::manifest::{BuildIdentity, IMAGE_FILE, Manifest, image_file, is_newer};
+use super::manifest::{BuildIdentity, IMAGE_FILE, Manifest, ManifestError, image_file, is_newer};
 use super::store::{Staged, StagedKind, private_dir};
 use super::system::{BUNDLE_ID, Location, ToolError, UpdateSystem};
 
 /// The site of Apassy.
 pub(crate) const SITE: &str = "https://apassy.wyderka.cc";
 /// The changes of each version.
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "macos"))]
 pub(crate) const CHANGELOG_URL: &str = "https://apassy.wyderka.cc/changelog";
 /// The download buttons of the site.
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "macos"))]
 pub(crate) const DOWNLOAD_PAGE_URL: &str = "https://apassy.wyderka.cc/#download";
 
 /// The staged app in the update folder.
@@ -170,14 +170,28 @@ pub(crate) struct Check<'a> {
 
 /// Run one check. `report` gets each phase. It returns false to stop a download:
 /// the app quits.
+#[cfg(test)]
 pub(crate) fn run(
     check: &Check<'_>,
     report: &mut dyn FnMut(Phase) -> bool,
 ) -> Result<Outcome, String> {
+    run_reporting_compatibility(check, report, &mut None)
+}
+
+pub(super) fn run_reporting_compatibility(
+    check: &Check<'_>,
+    report: &mut dyn FnMut(Phase) -> bool,
+    minimum_macos: &mut Option<String>,
+) -> Result<Outcome, String> {
     let _ = report(Phase::Checking);
     let bytes = check.sys.fetch(&check.urls.manifest)?;
     let macos = check.sys.macos_version()?;
-    let manifest = Manifest::parse(&bytes, &macos).map_err(|err| err.to_string())?;
+    let manifest = Manifest::parse(&bytes, &macos).map_err(|err| {
+        if let ManifestError::NeedsMacos(needed) = &err {
+            *minimum_macos = Some(needed.clone());
+        }
+        err.to_string()
+    })?;
     if !is_newer(&manifest, check.build) {
         return Ok(Outcome::UpToDate);
     }

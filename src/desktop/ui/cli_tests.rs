@@ -22,6 +22,31 @@ use crate::owner::wire::{
 const SECRET: &str = "sk_test_cli-canary-0123456789abcdef";
 const HIDDEN: &str = "hidden-detail-canary";
 
+#[test]
+fn an_unrelated_cli_refusal_keeps_the_window_token() {
+    use crate::desktop::owner_cli::CliTicket;
+    use crate::owner::owner_store::FreshToken;
+
+    let dir = TempDir::new().unwrap();
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let (agent, token) = app.host.session.register_agent("Window agent").unwrap();
+    app.owner_ui.fresh_token = Some(FreshToken {
+        agent_name: agent.name,
+        token,
+        rotated: false,
+    });
+    let (reply, result) = mpsc::channel();
+    let before = app.status_seq;
+    app.set_err("The unrelated command failed.");
+    app.answer_cli_ticket(CliTicket::new(reply), before);
+
+    assert_eq!(result.try_recv().unwrap().code, "refused");
+    assert_eq!(
+        app.owner_ui.fresh_token.as_ref().unwrap().agent_name,
+        "Window agent"
+    );
+}
+
 fn next_steps_text(app: &mut DesktopApp, ctx: &egui::Context) -> String {
     let output = ctx.run_ui(
         egui::RawInput {
