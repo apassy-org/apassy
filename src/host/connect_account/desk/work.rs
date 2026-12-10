@@ -233,7 +233,21 @@ impl Attempt {
             || Ok(()),
         );
         self.check()?;
-        let proof = result?;
+        let proof = result.map_err(|error| {
+            // The prompt ends a check at its deadline as a cancel. Tell the two apart.
+            let timed_out = crate::broker::approvals::owner_window::sleep_inclusive_now()
+                .is_some_and(|now| now >= deadline);
+            if timed_out
+                && matches!(
+                    error,
+                    OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled
+                )
+            {
+                DeskError::expired()
+            } else {
+                error.into()
+            }
+        })?;
         proof
             .check(action, &epoch)
             .map_err(ConnectError::OwnerCheck)?;
@@ -855,13 +869,17 @@ impl Worker {
             self.retire_join(scope);
             return;
         }
+        // Keep the request for the next round when the session is not ready now.
         let Ok(local) = Local::of(&self.shared.session) else {
+            self.join = Some(pending);
             return;
         };
         let Some(epoch) = self.shared.session.epoch() else {
+            self.join = Some(pending);
             return;
         };
         if !scope.live(&self.shared) {
+            self.join = Some(pending);
             return;
         }
         self.shared
@@ -1032,6 +1050,13 @@ impl Worker {
     }
 }
 
+fn sign_out_offline() -> DeskError {
+    DeskError::new(
+        "network",
+        "Apassy Connect cannot be reached. This Mac is still signed in. Try again when you are online.",
+    )
+}
+
 fn words(words: &str) -> Vec<String> {
     words.split_whitespace().map(str::to_owned).collect()
 }
@@ -1141,7 +1166,28 @@ impl Worker {
         if target.is_some() && device_id == current.device_id {
             return Err(ConnectError::Invalid.into());
         }
-        let device = self.verified_device(current, device_id)?;
+        let device = match self.verified_device(current, device_id) {
+            Ok(device) => device,
+            Err(error) => {
+                // No verified device list yet, for example offline since the start:
+                // read it once now.
+                self.refresh(attempt.scope);
+                match self.verified_device(current, device_id) {
+                    Ok(device) => device,
+                    Err(_) if self.shared.state().unreachable => {
+                        return Err(if target.is_none() {
+                            sign_out_offline()
+                        } else {
+                            DeskError::new(
+                                "network",
+                                "Apassy Connect cannot be reached. Try again when you are online.",
+                            )
+                        });
+                    }
+                    Err(_) => return Err(error),
+                }
+            }
+        };
         if target.is_none() != (device.public_key == current.public_key) {
             return Err(DeskError::changed());
         }
@@ -1190,10 +1236,7 @@ impl Worker {
         });
         let this = match result {
             Err(error) if target.is_none() && error.code == "network" => {
-                return Err(DeskError::new(
-                    "network",
-                    "Apassy Connect cannot be reached. This Mac is still signed in. Try again when you are online.",
-                ));
+                return Err(sign_out_offline());
             }
             result => result?,
         };
@@ -1324,7 +1367,15 @@ impl Worker {
             return Err(DeskError::changed());
         }
         let seed = proof.take_window_seed();
-        let forgotten = delete_account(account, local.store.as_ref(), proof, &epoch)?;
+        let forgotten = match delete_account(account, local.store.as_ref(), proof, &epoch) {
+            Ok(forgotten) => forgotten,
+            Err(error) => {
+                // The engine used up the account. While the account file and key stay
+                // (Connect did not take the delete), open them again for this session.
+                self.reopen(attempt.scope, local);
+                return Err(error.into());
+            }
+        };
         self.forgot(attempt, local, &forgotten)?;
         if attempt.check().is_ok()
             && let Some(seed) = seed
@@ -1333,6 +1384,19 @@ impl Worker {
         }
         attempt.complete(Ok(()));
         Ok(())
+    }
+
+    /// Open the account again after a step took it from the session and failed.
+    fn reopen(&mut self, scope: Generation, local: &Local) {
+        if scope.live(&self.shared)
+            && matches!(FileState::read(&local.path), FileState::Current(_))
+            && let Some(ticket) = self.shared.session.retry()
+        {
+            self.shared.session.open_now(ticket);
+        }
+        self.read_file(scope, &local.path);
+        self.next_refresh = Instant::now();
+        self.shared.changed();
     }
 
     fn forget(&mut self, host: &Mutex<Host>, attempt: &Attempt, local: &Local) -> Result<()> {

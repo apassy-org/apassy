@@ -93,10 +93,12 @@ impl From<ConnectError> for DeskError {
             _ => "unavailable",
         };
         // Refusal codes come from the server. They can contain arbitrary input.
-        let text = if matches!(error, ConnectError::Refused { .. }) {
-            "Apassy Connect refused this operation.".to_owned()
-        } else {
-            error.to_string()
+        let text = match &error {
+            ConnectError::Refused { status, .. } if *status >= 500 => {
+                "Apassy Connect cannot be reached. Try again later.".to_owned()
+            }
+            ConnectError::Refused { .. } => "Apassy Connect refused this operation.".to_owned(),
+            _ => error.to_string(),
         };
         Self::new(code, text)
     }
