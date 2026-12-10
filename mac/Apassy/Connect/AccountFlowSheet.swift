@@ -128,10 +128,13 @@ struct AccountFlowSheet: View {
             Text("A payment page is open. Apassy stops waiting for it before this action.")
             Text("If you still pay on that page, your plan appears later.")
                 .font(.callout).foregroundStyle(.secondary)
-        } else if let code = model.errorCode {
+        } else if let code = model.errorCode, !model.keepsFormAfterError {
             failure(code)
         } else if let check = model.ownerCheck {
             Text(AccountText.plain(check.title))
+        } else if model.isFinishing {
+            // The cancel came too late: the core sends the change and shows its result here.
+            progress("Finishing…")
         } else if pending {
             progress(progressText)
         } else if paymentPage {
@@ -144,6 +147,7 @@ struct AccountFlowSheet: View {
             case .join:
                 joinContent
             case .recover:
+                formError
                 Text("Use this only if no device of the account is left.")
                 field("Account ID", text: $accountID, focus: .accountID)
                 codeField("Recovery code")
@@ -209,6 +213,7 @@ struct AccountFlowSheet: View {
                 Icon(name: "circle-check").foregroundStyle(Color.successText)
             }
         default:
+            formError
             Text("On your other device, open Settings › Devices › Add Device. Paste the code here.")
             codeField("Code from your other device")
             deviceField
@@ -327,6 +332,12 @@ struct AccountFlowSheet: View {
         }
     }
 
+    /// A refused code or account ID above the form, which stays editable.
+    @ViewBuilder
+    private var formError: some View {
+        if model.keepsFormAfterError, let code = model.errorCode { failure(code) }
+    }
+
     private func failure(_ code: String) -> some View {
         DeviceFeedback(text: AccountFailure.text(sheet: sheet, code: code, text: model.errorText))
     }
@@ -369,7 +380,7 @@ struct AccountFlowSheet: View {
         } else if model.paymentBlocksSheet {
             closeButton("Cancel")
             PrimaryButton(title: "Stop Waiting for the Payment") { Task { await model.endPayment() } }
-        } else if model.errorCode != nil {
+        } else if model.errorCode != nil, !model.keepsFormAfterError {
             if model.errorCode == "invalid_url", checkout {
                 closeButton("Close")
             } else if AccountFailure.isFinal(sheet: sheet, code: model.errorCode ?? "") {
@@ -384,11 +395,15 @@ struct AccountFlowSheet: View {
                     }
                 }
             }
+        } else if model.isFinishing {
+            EmptyView()
         } else if pending {
             closeButton("Cancel")
         } else if paymentPage {
             closeButton("Close", cancel: false)
-            Button("Open the Page Again") { Task { await model.reopenPayment() } }
+            if model.canReopenPayment {
+                Button("Open the Page Again") { Task { await model.reopenPayment() } }
+            }
         } else {
             switch sheet {
             case .create:

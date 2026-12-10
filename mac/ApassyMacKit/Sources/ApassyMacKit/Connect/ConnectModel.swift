@@ -42,7 +42,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private var attempt: UInt64?
     @ObservationIgnored private var attemptKind: String?
     @ObservationIgnored private var retired: Set<UInt64> = []
-    @ObservationIgnored private var opened: Set<UInt64> = []
+    /// Attempts whose `account_cancel` has not answered yet. Their flows are not shown or taken over meanwhile.
+    @ObservationIgnored private var cancelling: Set<UInt64> = []
+    /// The sheet of an attempt that this model follows without having started it from that sheet:
+    /// a recovery that the core resumed, a code nobody asked for here, or a change that was too late to cancel.
+    @ObservationIgnored private var attemptSheet: AccountSheet?
+    private var opened: Set<UInt64> = []
     @ObservationIgnored private var secretReads: Set<UInt64> = []
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var read = 0
@@ -58,6 +63,28 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private var unlockID: String?
     @ObservationIgnored private var isEndingPayment = false
     public private(set) var isForgettingOldAccount = false
+    /// An attempt whose cancel came too late: the core answered `busy` and sends the approved change to
+    /// Apassy Connect. The model follows it to its end, so a new recovery code is still shown.
+    public private(set) var finishingAttempt: UInt64?
+
+    /// The sheet waits for the core to finish a change that could no longer be cancelled. It has no Cancel.
+    public var isFinishing: Bool {
+        guard let finishingAttempt, flow?.attempt ?? finishingAttempt == finishingAttempt else { return false }
+        return flow == nil || flow?.step == "working"
+    }
+
+    /// The core refused the code or the account ID: the form stays open with the sentence,
+    /// so the owner corrects the entry. The code field is empty, because a code leaves the field when it is sent.
+    public var keepsFormAfterError: Bool {
+        (sheet == .recover || sheet == .join) && errorCode == "invalid_input" && !isStarting
+    }
+
+    /// The payment page can be opened by hand only while the core is at `open_url` and the page was not opened
+    /// yet for this attempt (contract: open a URL only at `open_url`, once for each attempt).
+    public var canReopenPayment: Bool {
+        guard let flow = paymentFlow ?? (self.flow?.kind == "checkout" ? self.flow : nil) else { return false }
+        return flow.step == "open_url" && !opened.contains(flow.attempt) && usableURL(flow) != nil
+    }
 
     /// The open sheet must first ask to close the waiting payment, because the core runs one account flow at a time.
     public var paymentBlocksSheet: Bool {
@@ -195,12 +222,12 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     public func dismissSheet(cancel: Bool = true) {
-        guard !isDeviceFlowActive else { return }
+        guard !isDeviceFlowActive, !isFinishing else { return }
         closeSheet(cancel: cancel, preserveCheckout: !cancel && flow?.kind == "checkout")
     }
 
     public func dismissSheetFromWindow() {
-        guard !isDeviceFlowActive else { return }
+        guard !isDeviceFlowActive, !isFinishing else { return }
         closeSheet(cancel: true, preserveJoin: true, preserveCheckout: true)
     }
 
@@ -260,19 +287,20 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         await run(.init(op: "account_checkout", plan: offer.id, interval: offer.interval), sheet: .plans)
     }
 
-    /// Open the waiting payment page again. A new checkout starts only after the
-    /// page expired or the attempt failed: two open pages can mean two payments.
-    /// Without a known page nothing starts here; the Plan row offers Check Again.
+    /// Open the payment page of the waiting checkout. The page opens only at `open_url` and once for each
+    /// attempt; after that the owner pays in the open page, and the Plan row offers Check Again.
+    /// A new checkout starts only after the page expired or the attempt failed: two open pages can mean two payments.
     public func reopenPayment() async {
         guard isVisible, !locking else { return }
         guard let flow = paymentFlow ?? (self.flow?.kind == "checkout" ? self.flow : nil) else { return }
         if ["waiting", "open_url"].contains(flow.step) {
-            if let url = usableURL(flow) {
-                openURL(url)
-                return
-            }
             guard isExpired(flow) else {
-                errorCode = "invalid_url"
+                guard flow.step == "open_url" else { return }
+                if let url = usableURL(flow) {
+                    if opened.insert(flow.attempt).inserted { openURL(url) }
+                } else {
+                    errorCode = "invalid_url"
+                }
                 return
             }
             if paymentFlow?.attempt == flow.attempt {
@@ -323,10 +351,10 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         }
     }
 
-    /// The Plan row action. "Open the Page Again" only when the waiting page is known.
+    /// The Plan row action. "Open the Page Again" only while the known page was not opened yet; else Check Again.
     public func notice(for plan: AccountPlan) -> AccountNotice? {
-        if paymentFlow?.url != nil, ["none", "pending", "read_only"].contains(plan.status) {
-            return .init(text: "Waiting for the payment.", action: .reopenPayment)
+        if paymentFlow != nil, ["none", "pending", "read_only"].contains(plan.status) {
+            return .init(text: "Waiting for the payment.", action: canReopenPayment ? .reopenPayment : .checkAgain)
         }
         return plan.notice
     }
@@ -554,7 +582,7 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
             if flow != nil { closeSheet(cancel: false) }
             return
         }
-        guard !retired.contains(next.attempt) else { return }
+        guard !retired.contains(next.attempt), !cancelling.contains(next.attempt) else { return }
         if next.kind == "checkout", attempt != next.attempt {
             // A payment that no sheet shows (closed sheet, restart). It does not take the attempt.
             paymentFlow = ["waiting", "open_url"].contains(next.step) ? next : nil
@@ -566,7 +594,14 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         } else {
             let resumable = next.kind == "join"
             let checksMatch = next.step == "owner_check" && pendingCheck?.attempt == next.attempt && !paneWasClosed
-            guard resumable || checksMatch else { return }
+            let adopted = resumable || checksMatch ? nil : Self.codeSheet(for: next)
+            guard resumable || checksMatch || adopted != nil else { return }
+            if let adopted {
+                // A recovery that the core resumed, or a code that no sheet here asked for. A form without an
+                // attempt gives way: the code is shown once and only here.
+                if let sheet, sheet != adopted { closeSheet(cancel: false) }
+                attemptSheet = adopted
+            }
             attempt = next.attempt
             attemptKind = next.kind
         }
@@ -610,7 +645,22 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         case "join": sheet = .join
         default:
             if pendingCheck?.attempt == flow.attempt { sheet = AccountSheet(rawValue: flow.kind) }
+            else if let attemptSheet, flow.attempt == attempt { sheet = attemptSheet }
         }
+    }
+
+    /// The sheet for a flow that this model does not follow and must show: a recovery code of any kind
+    /// except a link code (the device sheet shows that), or a recovery that the core resumed.
+    private static func codeSheet(for flow: AccountFlow) -> AccountSheet? {
+        let sheet: AccountSheet? = switch flow.kind {
+        case "create": .create
+        case "recover": .recover
+        case "new_code": .newCode
+        default: nil
+        }
+        guard let sheet else { return nil }
+        if flow.step == "show_code" { return sheet }
+        return flow.kind == "recover" && flow.step == "working" ? sheet : nil
     }
 
     private func isExpired(_ flow: AccountFlow) -> Bool {
@@ -626,6 +676,8 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func closeSheet(cancel: Bool, preserveJoin: Bool = false, preserveCheckout: Bool = false) {
+        let closedSheet = isDeviceFlowActive ? nil : attemptSheet ?? sheet
+        let closedKind = attemptKind
         sheet = nil
         isForgettingOldAccount = false
         clearFeedback()
@@ -645,18 +697,54 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         let check = ownerCheck ?? pendingCheck
         attempt = nil
         attemptKind = nil
+        attemptSheet = nil
+        finishingAttempt = nil
         flow = nil
         joinWords = []
         pendingCheck = nil
         setCheck(nil)
         if keepPayment { return }
-        if let current { retired.insert(current) }
+        if let current {
+            // A cancel can come too late: then the core finishes the change, and the attempt is followed again.
+            if cancel { cancelling.insert(current) } else { retired.insert(current) }
+        }
         if cancel {
             Task { [weak self, core] in
                 if let check { try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled) }
-                if let current { await self?.cancelAttempt(current) }
+                if let current {
+                    await self?.cancelFollowed(current, kind: closedKind, sheet: closedSheet)
+                }
             }
         }
+    }
+
+    /// Cancel an attempt of a closed sheet. The attempt retires only after the core took the cancel.
+    /// `busy` means that the core already sends an approved change to Apassy Connect and ends the attempt
+    /// by itself: the sheet follows it again, so a new recovery code is shown and the result is not lost.
+    private func cancelFollowed(_ id: UInt64, kind: String?, sheet closed: AccountSheet?) async {
+        var tooLate = false
+        do {
+            let _: EmptyResult = try await core.account(.init(op: "account_cancel", attempt: id))
+        } catch let error as AccountSyncError where error.code == "busy" {
+            tooLate = true
+        } catch {}
+        cancelling.remove(id)
+        if !tooLate || !followFinishing(id, kind: kind, sheet: closed) { retired.insert(id) }
+        await reload()
+    }
+
+    private func followFinishing(_ id: UInt64, kind: String?, sheet closed: AccountSheet?) -> Bool {
+        // A lock ends the flow in the core. Another running attempt or start keeps its place.
+        guard let closed, let kind, !locking, attempt == nil, !isStarting else { return false }
+        if let sheet, sheet != closed { closeSheet(cancel: false) }
+        attempt = id
+        attemptKind = kind
+        attemptSheet = closed
+        finishingAttempt = id
+        flow = nil
+        clearFeedback()
+        if isVisible { sheet = closed }
+        return true
     }
 
     private func cancelAttempt(_ id: UInt64) async {
@@ -669,7 +757,8 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         case .check(let check):
             guard check.subject == "account" else { return }
             let isOrphan = paneWasClosed && !isDeviceFlowActive
-            let isStale = retired.contains(check.attempt) || (attempt != nil && check.attempt != attempt)
+            let isStale = retired.contains(check.attempt) || cancelling.contains(check.attempt) ||
+                (attempt != nil && check.attempt != attempt)
             guard !isOrphan, !isStale else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
                 return

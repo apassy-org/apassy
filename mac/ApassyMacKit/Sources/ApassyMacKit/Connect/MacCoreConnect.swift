@@ -58,8 +58,9 @@ extension MacCore {
         }
         let envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(json.utf8))
         guard envelope.ok, let result = envelope.result else {
-            // Keep the wire code for the account screen. Do not pass diagnostics to the view.
-            throw AccountSyncError(code: envelope.error?.code ?? "internal", text: "")
+            // Swift decides by the code. The core's text is kept for a code that Swift does not know:
+            // the sheets show only that one, as one line of plain text (`AccountFailure`).
+            throw AccountSyncError(code: envelope.error?.code ?? "internal", text: envelope.error?.message ?? "")
         }
         return result
     }
