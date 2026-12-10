@@ -1329,7 +1329,7 @@ fn a_backup_records_the_end_of_a_live_remote_session() {
 #[test]
 fn a_vault_switch_records_the_end_of_a_live_remote_session() {
     let (fx, mut host, path) = native_host_with_live_session();
-    let other = path.with_file_name("other.apassy");
+    let other = path.with_file_name("other.vault");
     drop(Vault::create(&other, "synthetic second passphrase").unwrap());
     host.open_vault(&other).unwrap();
     until("the node stops", || (!fx.node.is_running()).then_some(()));

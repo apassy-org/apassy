@@ -456,7 +456,7 @@ fn removes_saved_answers_and_asks_only_when_a_rule_gives_access_back() {
     }
     .save(&data.join(SETTINGS_FILE))
     .unwrap();
-    let path = data.join("test.apassy");
+    let path = data.join("test.vault");
     let mut vault = Vault::create(&path, PASS).unwrap();
     vault.unlock(PASS).unwrap();
     let add = |vault: &mut Vault, title: &str| {

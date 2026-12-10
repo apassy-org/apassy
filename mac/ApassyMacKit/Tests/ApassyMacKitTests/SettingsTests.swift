@@ -308,6 +308,38 @@ private func awaitSettingsCheck(_ model: SettingsModel, method: OwnerCheck.Metho
 }
 
 @MainActor
+@Test func aLockClickPutsTheShownRestoreRequestBackUntilTheLockEnds() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let requests = SettingsRestoreModel(core: core) {}
+    await fake.queueRestorePreview(path: "/fake/backups/Personal.apassy-backup")
+    await requests.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(requests.presentPending())
+    let shown = try #require(requests.presented)
+
+    // The sheet holds the backup passphrase: the Lock click closes it, and the request waits again.
+    requests.withdraw(started: false)
+    #expect(requests.presented == nil)
+    #expect(requests.pending == shown)
+    #expect(requests.presentPending())
+    #expect(requests.presented == shown)
+
+    // A newer request that already waits wins over the withdrawn one.
+    await fake.queueRestorePreview(path: "/fake/backups/Work.apassy-backup")
+    await requests.receive(CoreEvent(topics: ["tools"]))?.value
+    let newer = try #require(requests.pending)
+    requests.withdraw(started: false)
+    #expect(requests.pending == newer)
+    #expect(requests.presentPending())
+
+    // A Restore that already started is not asked again.
+    requests.withdraw(started: true)
+    #expect(requests.presented == nil)
+    #expect(requests.pending == nil)
+    requests.stop()
+}
+
+@MainActor
 @Test func fakeSettingsModelInstallNeedsFreeSpace() async {
     let fake = FakeTransport(state: .unlocked)
     await fake.configureModelInstallPreview(.idle, lowDisk: true)

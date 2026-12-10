@@ -514,7 +514,7 @@ fn failed_check_or_download_reports_an_error_and_can_retry() {
 #[test]
 fn manual_restart_stops_then_locks_the_unlocked_vault_then_starts_the_installer() {
     let dir = temp_dir();
-    let path = dir.path().join("wait.apassy");
+    let path = dir.path().join("wait.vault");
     let pass = "synthetic passphrase";
     let mut vault = Vault::create(&path, pass).unwrap();
     vault.unlock(pass).unwrap();
@@ -988,7 +988,7 @@ mod remote_node {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
-        let path = dir.path().join("test.apassy");
+        let path = dir.path().join("test.vault");
         let mut vault = Vault::create(&path, PASS).unwrap();
         vault.unlock(PASS).unwrap();
         vault.set_cloud_route_on(true).unwrap();

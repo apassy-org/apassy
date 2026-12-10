@@ -3,6 +3,7 @@ import SwiftUI
 
 struct UnlockView: View {
     let model: SessionModel
+    var offersSyncedVaults = false
     @State private var passphrase = ""
     @State private var showPassphrase = false
     @State private var offersRecovery = false
@@ -45,6 +46,10 @@ struct UnlockView: View {
                     .buttonStyle(.link)
                     .disabled(model.isWorking)
             }
+            if offersSyncedVaults {
+                OpenVaultEntry(disabled: model.isWorking)
+                    .buttonStyle(.link)
+            }
             if let error = model.error {
                 Text(model.touchIDUnlockUnavailable ? "Touch ID is not available. Enter your passphrase." : error.userMessage)
                     .font(.callout)
@@ -52,6 +57,7 @@ struct UnlockView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .onDisappear { passphrase = "" }
         .onChange(of: showsField, initial: true) { passphraseFocused = showsField }
         .onChange(of: model.error, initial: true) {
             if model.error == .wrongPassphrase { offersRecovery = true }

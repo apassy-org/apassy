@@ -11,6 +11,8 @@ struct VaultSwitcher: View {
     let waiting: Int
     let open: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(DevicesModel.self) private var devices: DevicesModel?
+    @Environment(\.openVaultFile) private var openVaultFile
 
     init(
         vaults: [VaultRef], session: Session,
@@ -38,6 +40,12 @@ struct VaultSwitcher: View {
                 if let openFile {
                     actionRow("Open Vault File…", icon: "folder-open") {
                         Task { await pickVaultFile(openFile) }
+                    }
+                }
+                if let opener = devices?.openVault, opener.isAvailable {
+                    actionRow("\(openVaultTitle)…", icon: "download") {
+                        dismiss()
+                        opener.presentOpenVault(file: nil)
                     }
                 }
                 if let name = session.vault?.name,
@@ -99,13 +107,18 @@ struct VaultSwitcher: View {
     }
 
     private func pickVaultFile(_ open: (String) async -> Void) async {
-        guard let vaultType = UTType(filenameExtension: "apassy") else { return }
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [vaultType]
+        panel.allowedContentTypes = VaultFileTypes.all
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         guard await panel.begin() == .OK, let url = panel.url else { return }
+        if let openVaultFile {
+            // The session model opens the file; a synced copy goes to the sheet.
+            dismiss()
+            await openVaultFile(url)
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await open(url.path)

@@ -157,7 +157,7 @@ fn vault_session_and_read_only_items() {
     assert_eq!(
         client.ok(json!({"op":"session"})),
         json!({
-            "state":"no_vault", "vault":null, "touch_id_unlock":false,
+            "state":"no_vault", "vault":null, "touch_id_unlock":false, "unlock_id":null,
         })
     );
     assert_eq!(

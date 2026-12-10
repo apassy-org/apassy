@@ -17,6 +17,10 @@ public final class SessionModel {
     public private(set) var error: CoreError?
     public private(set) var touchIDUnlockUnavailable = false
     public private(set) var isWorking = false
+    /// True from the owner's lock click until the core's lock reply or its error. Any view can read it:
+    /// a view that shows secrets (sheets, Quick Access) closes them while it is true. Locks that the core
+    /// starts itself (timer, sleep, CLI) do not set it; they arrive as a `session` event.
+    public private(set) var isLocking = false
     public private(set) var isLoadingItems = false
     public var query = ""
     public var kind: CredentialKind?
@@ -75,7 +79,7 @@ public final class SessionModel {
     }
 
     public func lock() async {
-        await changeSession { try await core.lock() }
+        await changeSession(locking: true) { try await core.lock() }
     }
 
     public func noteActivity() {
@@ -189,6 +193,8 @@ public final class SessionModel {
     public func stopEventReader() {
         eventReader?.cancel()
         eventReader = nil
+        sessionRead += 1
+        pendingSessionEvent = false
         eventReload.cancel()
         cancelQuery()
     }
@@ -231,21 +237,53 @@ public final class SessionModel {
         touchIDUnlockUnavailable = false
     }
 
-    private func changeSession(touchIDUnlock: Bool = false, _ operation: () async throws -> Session) async {
+    private func changeSession(
+        touchIDUnlock: Bool = false,
+        locking: Bool = false,
+        _ operation: () async throws -> Session
+    ) async {
         guard !isWorking else { return }
         isWorking = true
+        isLocking = locking
         clearError()
         sessionRead += 1
         let read = sessionRead
-        invalidateCredentialReads()
-        clearDetail()
+        if locking, let current = session, current.state == .unlocked {
+            query = ""
+            kind = nil
+            folder = nil
+            apply(Session(state: .locked, vault: current.vault, touchIDUnlock: current.touchIDUnlock))
+        } else {
+            invalidateCredentialReads()
+            clearDetail()
+        }
+        let result: Result<Session, any Error>
         do {
-            apply(try await operation())
+            result = .success(try await operation())
         } catch {
-            touchIDUnlockUnavailable = touchIDUnlock && (error as? CoreError) == .unavailable
-            record(error)
+            result = .failure(error)
+        }
+        if read == sessionRead {
+            switch result {
+            case .success(let value):
+                apply(value)
+            case .failure(let error):
+                if locking {
+                    // Read the state again if the lock failed after it started.
+                    let real = await Task { [core] in try? await core.session() }.value
+                    if read == sessionRead {
+                        apply(real ?? Session(state: .unknown, vault: nil, touchIDUnlock: false))
+                    }
+                }
+                if read == sessionRead {
+                    touchIDUnlockUnavailable = touchIDUnlock && (error as? CoreError) == .unavailable
+                    record(error)
+                }
+            }
         }
         isWorking = false
+        isLocking = false
+        guard read == sessionRead else { return }
 
         // Complete the refresh after a mutation even if its caller was cancelled.
         if Task.isCancelled {

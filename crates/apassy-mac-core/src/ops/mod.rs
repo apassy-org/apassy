@@ -14,23 +14,6 @@ macro_rules! stateless_domain {
     };
 }
 
-macro_rules! empty_domain {
-    () => {
-        stateless_domain!();
-
-        pub(super) const OPS: &[&str] = &[];
-
-        pub(super) fn call(
-            _state: &State,
-            _host: &std::sync::Mutex<apassy::host::Host>,
-            _op: &str,
-            _input: &str,
-        ) -> super::Result<super::Reply> {
-            Err(super::Error::invalid_input())
-        }
-    };
-}
-
 mod agents;
 mod cards;
 mod connect;
@@ -99,7 +82,7 @@ impl From<ModelError> for Error {
     fn from(err: ModelError) -> Self {
         let code = match err.code {
             "invalid_input" | "not_found" | "no_vault" | "unavailable" | "needs_passphrase"
-            | "cancelled" => err.code,
+            | "cancelled" | "synced_copy" => err.code,
             "vault_locked" => "locked",
             "wrong_key" => "wrong_passphrase",
             "already_exists" => "exists",
@@ -166,10 +149,14 @@ macro_rules! domains {
                 $(self.$name.shutdown();)+
             }
 
+            // Cancel sets flags without I/O or joins so the FFI queues can drain.
+            // Shutdown then joins the workers without the Host lock.
             pub(super) fn prepare_shutdown(&self) {
                 self.cards.cancel();
                 self.notices.shutdown();
                 self.session.shutdown();
+                self.connect.cancel();
+                self.devices.cancel();
             }
         }
 

@@ -546,9 +546,10 @@ impl Restart {
             };
             (hook, sync, host.session.shared_vault())
         };
+        // The hook keeps the vault id with its sync since S10-12.
         let synced = sync
             .as_ref()
-            .map(|sync| sync.sync_shared(&slot, |vault| Some(vault.epoch()) == self.epoch));
+            .map(|(_, sync)| sync.sync_shared(&slot, |vault| Some(vault.epoch()) == self.epoch));
         let node = {
             let mut host = lock_host()?;
             self.validate(&host, prompt, busy())?;

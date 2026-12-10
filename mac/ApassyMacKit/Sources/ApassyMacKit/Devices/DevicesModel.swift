@@ -3,6 +3,9 @@ import Observation
 
 @MainActor @Observable
 public final class DevicesModel: OwnerCheckHandling {
+    public let syncControls: SyncModel
+    public let openVault: OpenVaultModel
+
     public private(set) var devices: DevicesSnapshot?
     public private(set) var sync: VaultSyncSnapshot?
     public private(set) var devicesFailure: DevicesFailure?
@@ -27,15 +30,22 @@ public final class DevicesModel: OwnerCheckHandling {
     @ObservationIgnored private var deviceRead = 0
     @ObservationIgnored private var syncRead = 0
     @ObservationIgnored private var pairRead = 0
-    @ObservationIgnored private var closeRequested = false
+    private var closeRequested = false
     @ObservationIgnored private var expectsOwnerCheck = false
 
     public init(core: MacCore) {
         self.core = core
+        syncControls = SyncModel(core: core)
+        openVault = OpenVaultModel(core: core)
     }
 
     public func start() {
         guard checkReader == nil else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.openVault.probe()
+            await self.syncControls.reload()
+        }
         checkReader = Task { [weak self, checks = core.ownerChecks] in
             for await json in checks {
                 guard let self, !Task.isCancelled else { return }
@@ -52,9 +62,22 @@ public final class DevicesModel: OwnerCheckHandling {
         checkReader?.cancel()
         checkReader = nil
         clearCheck()
+        syncControls.hideControls()
+        openVault.close()
+    }
+
+    public func prepareToLock() {
+        openVault.close()
+        syncControls.prepareToLock()
+        if pairing != nil {
+            closeRequested = true
+            Task { await closePairing() }
+        }
     }
 
     public func receive(_ event: CoreEvent) {
+        syncControls.receive(event)
+        openVault.receive(event)
         let sessionChanged = event.topics.contains("session")
         if sessionChanged || event.topics.contains("devices") {
             if closeRequested, !pairBusy {
@@ -118,10 +141,12 @@ public final class DevicesModel: OwnerCheckHandling {
     public func showSync() async {
         syncVisible = true
         await loadSync()
+        await syncControls.showControls()
     }
 
     public func hideSync() {
         syncVisible = false
+        syncControls.hideControls()
         syncReload?.cancel()
         syncRead += 1
     }
@@ -174,15 +199,17 @@ public final class DevicesModel: OwnerCheckHandling {
     @discardableResult
     private func runSync(_ request: DevicesRequest, passphrase: VaultPassphrase? = nil) async -> Bool {
         guard syncAction == nil else { return false }
+        let revision = syncControls.sessionRevision
         syncAction = request.vault
         syncFailure = nil
         defer { syncAction = nil }
         do {
             let _: EmptyResult = try await core.devicesReply(request, passphrase: passphrase)
+            guard revision == syncControls.sessionRevision else { return false }
             await loadSync()
-            return true
+            return revision == syncControls.sessionRevision
         } catch {
-            syncFailure = Self.failure(error)
+            if revision == syncControls.sessionRevision { syncFailure = Self.failure(error) }
             return false
         }
     }
@@ -327,6 +354,14 @@ public final class DevicesModel: OwnerCheckHandling {
 
     private func handle(_ event: OwnerCheckEvent) async {
         switch event {
+        case .check(let check) where check.subject == "sync":
+            await syncControls.receiveCheck(event)
+        case .check(let check) where check.subject == "open":
+            await openVault.receiveCheck(event)
+        case .cancel:
+            await syncControls.receiveCheck(event)
+            await openVault.receiveCheck(event)
+            if case .cancel(let id) = event, ownerCheck?.checkID == id { clearCheck() }
         case .check(let check) where check.subject == "devices":
             guard expectsOwnerCheck, !closeRequested else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
@@ -334,8 +369,6 @@ public final class DevicesModel: OwnerCheckHandling {
             }
             clearCheck()
             ownerCheck = check
-        case .cancel(let id) where ownerCheck?.checkID == id:
-            clearCheck()
         default:
             break
         }

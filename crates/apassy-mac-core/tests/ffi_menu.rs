@@ -183,7 +183,7 @@ impl Fixture {
         }
         .save(&dir.path().join(SETTINGS_FILE))
         .unwrap();
-        let original = dir.path().join("Personal.apassy");
+        let original = dir.path().join("Personal.vault");
         let project = dir.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&project).unwrap();
         let mut vault = Vault::create(&original, PASS).unwrap();
@@ -251,7 +251,7 @@ impl Fixture {
     }
 
     fn switch(&self) {
-        let other = self.dir.path().join("Other.apassy");
+        let other = self.dir.path().join("Other.vault");
         drop(Vault::create(&other, PASS).unwrap());
         self.client.events.try_iter().for_each(drop);
         let result = self.client.ok(json!({"op":"vault_open","path":other}));
@@ -274,7 +274,7 @@ fn fixtures() -> Value {
 #[test]
 fn menu_counts_only_active_credentials_when_unlocked() {
     let dir = test_directory();
-    let path = dir.path().join("Personal.apassy");
+    let path = dir.path().join("Personal.vault");
     let mut vault = Vault::create(&path, PASS).unwrap();
     vault.unlock(PASS).unwrap();
     add_key(&mut vault, "Active key");
@@ -302,7 +302,7 @@ fn menu_counts_only_active_credentials_when_unlocked() {
 #[test]
 fn today_uses_the_timestamp_and_returns_at_most_five_decisions() {
     let dir = test_directory();
-    let path = dir.path().join("Personal.apassy");
+    let path = dir.path().join("Personal.vault");
     let mut vault = Vault::create(&path, PASS).unwrap();
     vault.unlock(PASS).unwrap();
     let active = add_key(&mut vault, "Active key");
@@ -370,7 +370,7 @@ fn today_uses_the_timestamp_and_returns_at_most_five_decisions() {
 #[test]
 fn quick_search_returns_only_active_metadata() {
     let dir = test_directory();
-    let path = dir.path().join("Personal.apassy");
+    let path = dir.path().join("Personal.vault");
     let mut vault = Vault::create(&path, PASS).unwrap();
     vault.unlock(PASS).unwrap();
     let key = add_key(&mut vault, "Production key");

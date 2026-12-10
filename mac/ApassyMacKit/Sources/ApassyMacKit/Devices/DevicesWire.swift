@@ -76,7 +76,13 @@ public struct PairStatus: Codable, Equatable, Sendable {
 }
 
 public enum VaultSyncKind: String, Codable, Sendable {
-    case off, folder, relay, connect
+    case off, folder, relay, connect, unknown
+
+    // A new Rust kind keeps the row and its text instead of failing the snapshot.
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 public enum VaultSyncStatus: String, Codable, Sendable {
@@ -89,6 +95,17 @@ public enum VaultSyncStatus: String, Codable, Sendable {
     case signedOut = "signed_out"
     case hostedEnded = "hosted_ended"
     case storeDeleted = "store_deleted"
+    // The core never sends `departed` or `plan_needed` as a row status (a departed copy is a
+    // `sync_choice`, a missing plan an error of `sync_on`); both decode as `unknown`.
+    case offline, refused, removed, unknown
+    case checkingDevices = "checking_devices"
+    case waitingForDevice = "waiting_for_device"
+    case unfinishedMove = "unfinished_move"
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
 }
 
 public struct VaultSyncRow: Codable, Equatable, Identifiable, Sendable {
@@ -101,15 +118,23 @@ public struct VaultSyncRow: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let at: UInt64?
     public let canSyncNow: Bool
+    /// Unix seconds since the core checks the device list (`checking_devices` only).
+    public let since: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, place, status, tag, text, at
+        case id, name, kind, place, status, tag, text, at, since
         case canSyncNow = "can_sync_now"
     }
 }
 
 public struct VaultSyncSnapshot: Codable, Equatable, Sendable {
     public let vaults: [VaultSyncRow]
+    public let current: String?
+
+    init(vaults: [VaultSyncRow], current: String? = nil) {
+        self.vaults = vaults
+        self.current = current
+    }
 }
 
 public struct PairCodeRequest: Encodable, Sendable {
@@ -169,6 +194,15 @@ struct DevicesRequest: Codable, Sendable {
     var id: String? = nil
     var watches: [String]? = nil
     var vault: String? = nil
+    var place: String? = nil
+    var folder: String? = nil
+    var attempt: UInt64? = nil
+    var delete_copy: Bool? = nil
+    var token: String? = nil
+    var option: String? = nil
+    var file: String? = nil
+    var path: String? = nil
+
 
     func bytes(passphrase: VaultPassphrase? = nil) throws -> CoreRequestBytes {
         let data = try JSONEncoder().encode(self)
@@ -180,9 +214,18 @@ extension MacCore {
     func devicesReply<Result: Decodable & Sendable>(
         _ request: DevicesRequest, passphrase: VaultPassphrase? = nil
     ) async throws -> Result {
+        guard let result: Result = try await devicesSnapshot(request, passphrase: passphrase) else {
+            throw DevicesFailure(code: "internal", message: "Invalid Devices response.")
+        }
+        return result
+    }
+
+    func devicesSnapshot<Result: Decodable & Sendable>(
+        _ request: DevicesRequest, passphrase: VaultPassphrase? = nil
+    ) async throws -> Result? {
         let json = try await call(raw: request.bytes(passphrase: passphrase))
         let envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(json.utf8))
-        if envelope.ok, let result = envelope.result { return result }
+        if envelope.ok { return envelope.result }
         if !envelope.ok, let error = envelope.error {
             throw DevicesFailure(code: error.code, message: error.message)
         }

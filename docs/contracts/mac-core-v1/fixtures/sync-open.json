@@ -1,0 +1,195 @@
+{
+  "sync_on": {
+    "request": {"op": "sync_on", "vault": "work", "place": "icloud"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_on_alternate": {
+    "request": {"op": "sync_on", "vault": "work", "folder": "/tmp/synthetic-sync"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_off_check": {
+    "request": {"op": "sync_off_check", "vault": "work"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_off": {
+    "request": {"op": "sync_off", "vault": "work", "delete_copy": false, "attempt": 1},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_resolve": {
+    "request": {"op": "sync_resolve", "vault": "work", "token": "example-token", "option": "merge"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "sync_cancel": {
+    "request": {"op": "sync_cancel", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "sync_retry": {
+    "request": {"op": "sync_retry", "vault": "work"},
+    "response": {"ok": true, "result": {}}
+  },
+  "sync_conflicts": {
+    "request": {"op": "sync_conflicts"},
+    "response": {"ok": true, "result": {"copies": [{"id": 2, "name": "Other version", "original": {"id": 1, "name": "Example"}}, {"id": 3, "name": "Copy", "original": null}]}}
+  },
+  "open_begin": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "open_begin_alternate": {
+    "request": {"op": "open_begin", "file": "/tmp/synthetic-sync/Work.apassy"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "open_account": {
+    "request": {"op": "open_account", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_choose": {
+    "request": {"op": "open_choose", "attempt": 1, "id": "example-copy"},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_confirm": {
+    "request": {"op": "open_confirm", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_passphrase": {
+    "request": {"op": "open_passphrase", "attempt": 1, "passphrase": "synthetic fixture only"},
+    "response": {"ok": true, "result": {}}
+  },
+  "open_cancel": {
+    "request": {"op": "open_cancel", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
+  "sync_options_available": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": true, "reason": null}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_account": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "account"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_plan": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "plan"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_helper": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "helper"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_relay": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "relay"}], "current": "relay", "can_change": true, "shared": false}}
+  },
+  "sync_flow_idle": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": null}
+  },
+  "sync_flow_working": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "working", "text": null, "error": null, "last_device": null, "waiting_change": null, "can_delete": null}}
+  },
+  "sync_flow_owner_check": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "owner_check", "text": null, "error": null, "last_device": null, "waiting_change": null, "can_delete": null}}
+  },
+  "sync_flow_done": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "done", "text": null, "error": null, "last_device": true, "waiting_change": true, "can_delete": true}}
+  },
+  "sync_flow_failed": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "failed", "text": null, "error": {"code": "unavailable", "text": "Try again."}, "last_device": null, "waiting_change": null, "can_delete": null}}
+  },
+  "sync_choice_none": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": null}
+  },
+  "sync_choice_departed": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "departed", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge"]}}
+  },
+  "sync_choice_refused": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "refused", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge"]}}
+  },
+  "sync_choice_damaged": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "damaged", "device": null, "at": null, "token": "example-token", "options": ["replace"]}}
+  },
+  "sync_choice_deleted": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "deleted", "device": null, "at": null, "token": "example-token", "options": ["again"]}}
+  },
+  "sync_choice_move": {
+    "request": {"op": "sync_choice", "vault": "work"},
+    "response": {"ok": true, "result": {"kind": "move", "device": null, "at": null, "token": "example-token", "options": ["finish", "undo"]}}
+  },
+  "open_status_idle": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": null}
+  },
+  "open_status_listing": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "listing", "places": [], "account": "none", "text": null, "error": null}}
+  },
+  "open_status_choose": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "choose", "places": [{"id": "ready", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "ready"}, {"id": "here", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "here"}, {"id": "waiting", "name": "Example", "place": "Test Folder", "at": 1764875000, "state": "waiting"}], "account": "needs_key", "text": null, "error": null}}
+  },
+  "open_status_downloading": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "downloading", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_waiting": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "waiting", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_confirm": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "confirm", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_passphrase": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "passphrase", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_opening": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "opening", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_done": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "done", "places": [], "account": "open", "text": null, "error": null}}
+  },
+  "open_status_failed": {
+    "request": {"op": "open_status"},
+    "response": {"ok": true, "result": {"attempt": 1, "step": "failed", "places": [], "account": "open", "text": null, "error": {"code": "unavailable", "text": "Try again."}}}
+  },
+  "error_synced_copy": {
+    "request": {"op": "vault_open"},
+    "response": {"ok": false, "error": {"code": "synced_copy", "message": "Example error."}}
+  },
+  "error_synced_folder": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": false, "error": {"code": "synced_folder", "message": "Example error."}}
+  },
+  "error_plan_needed": {
+    "request": {"op": "sync_on"},
+    "response": {"ok": false, "error": {"code": "plan_needed", "message": "Example error."}}
+  },
+  "error_signed_out": {
+    "request": {"op": "open_account"},
+    "response": {"ok": false, "error": {"code": "signed_out", "message": "Example error."}}
+  },
+  "error_removed": {
+    "request": {"op": "open_account"},
+    "response": {"ok": false, "error": {"code": "removed", "message": "Example error."}}
+  },
+  "error_limit": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": false, "error": {"code": "limit", "message": "Example error."}}
+  },
+  "error_not_ready": {
+    "request": {"op": "open_choose"},
+    "response": {"ok": false, "error": {"code": "not_ready", "message": "Example error."}}
+  },
+  "sync_states": {"request": {"op": "sync"}, "response": {"ok": true, "result": {"vaults": [{"id": "v-offline", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "offline", "tag": "Connect not reachable", "text": "Apassy Connect cannot be reached. Apassy syncs when it is back.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-removed", "name": "Work", "kind": "relay", "place": "https://relay.example", "status": "removed", "tag": "Removed from the relay", "text": "Removed from the relay. This Mac keeps its vault. Turn relay sync off, then join again with a link from another Mac.", "at": null, "since": null, "can_sync_now": false}, {"id": "v-checking", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "checking_devices", "tag": "Checking the device list", "text": "Checking the device list of this account. The relay copy has a change by a device that this Mac does not know yet; nothing was changed.", "at": null, "since": 1764875000, "can_sync_now": true}, {"id": "v-waiting", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "waiting_for_device", "tag": "Waiting for another device", "text": "Waiting for another device of this account to sync. The last copy was saved by a device that left the account; nothing was changed.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-refused", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "refused", "tag": "Copy at Connect refused", "text": "The relay has an older copy than this Mac saw. To go on, select “Use the relay copy…” in Settings > Vault > Sync.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-move", "name": "Work", "kind": "off", "place": null, "status": "unfinished_move", "tag": "Off", "text": "The move to Apassy Connect did not finish.", "at": null, "since": null, "can_sync_now": false}], "current": "v-offline"}}}
+}

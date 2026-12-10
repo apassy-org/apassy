@@ -71,6 +71,17 @@
 //! all of them; the window never takes it. The plan, output, and wake mutexes are taken
 //! last, one at a time, and only for a copy.
 //!
+//! The native Mac app (`crate::host::sync::controls`) takes them in the other order:
+//! the op lock first, then the relay run guard of the old link
+//! ([`crate::sync::RelaySync::stop_runs`]) for a change of place or Turn Off, then the
+//! Host mutex and the vault mutex, each only for a short local step. This cannot
+//! deadlock with the worker: a relay round of the worker takes only that run guard and
+//! never the op lock, and no native code takes the op lock while it holds a run guard.
+//! A folder round of the worker takes the op lock, so it never runs during such a
+//! change. The egui window, whose "Turn off" takes the run guard before the op lock,
+//! does not run in the native app, so the two orders never meet in one process. The
+//! native op lock waits at most 15 seconds and then answers `busy`.
+//!
 //! The health mutex (the sync log and the stuck notice, [`SyncHealth`]) and the hook
 //! mutex are taken last, alone; the notice hook runs with no lock held.
 //!
@@ -324,9 +335,15 @@ struct Plan {
     names: BTreeMap<String, String>,
     /// The vault slot of the session.
     vault: Option<SharedVault>,
+    /// Grows twice at each [`SyncWorker::move_vault`]: it is odd while the vault is out of
+    /// both slots.
+    vault_moves: u64,
     /// The Connect account of this Mac while the app has an account session
     /// ([`SyncWorker::set_account`]).
     account: Option<AccountSlot>,
+    /// Set when `account` goes (a lock, another session): a step that holds the account
+    /// sends no further Connect request ([`crate::connect::ConnectAccount::set_stop`]).
+    account_stop: Arc<AtomicBool>,
 }
 
 /// The schedule. Only a step holds it.
@@ -557,16 +574,28 @@ impl Shared {
     /// One step: see [`SyncWorker::tick`].
     fn tick(&self, now: Instant) -> Option<Instant> {
         let mut schedule = lock(&self.schedule);
-        let (generation, open, vault) = {
+        let (generation, open, vault, moves) = {
             let plan = lock(&self.plan);
-            (plan.generation, plan.open.clone(), plan.vault.clone())
+            (
+                plan.generation,
+                plan.open.clone(),
+                plan.vault.clone(),
+                plan.vault_moves,
+            )
         };
         self.catch_up(&mut schedule, generation);
         lock(&self.health).retain(open.as_ref().map(|(id, _)| id.as_str()));
         let unlocked = vault.as_ref().is_some_and(is_unlocked);
         let relay = open.as_ref().and_then(|(_, sync)| sync.as_relay());
+        // A vault that moved to the slot of a lock click meanwhile is not locked: the next
+        // step sees its new slot.
+        let moved = || {
+            let now_moves = lock(&self.plan).vault_moves;
+            now_moves != moves || !moves.is_multiple_of(2)
+        };
         if let Some(relay) = relay
             && !unlocked
+            && !moved()
         {
             // A lock ends the waiter and drops the token (contract section 5).
             relay.forget();
@@ -955,7 +984,7 @@ impl Shared {
     /// opening Settings. No owner check, as at the start of a store. An account that a
     /// call of the window holds waits for the next round. Returns the next time.
     fn register_step(&self, now: Instant, schedule: &mut Schedule) -> Option<Instant> {
-        let (account, stores) = {
+        let (account, stores, stop) = {
             let plan = lock(&self.plan);
             let stores: Vec<RelaySync> = plan
                 .synced
@@ -964,7 +993,7 @@ impl Shared {
                 .filter(|relay| relay.uses_account_key())
                 .cloned()
                 .collect();
-            (plan.account.clone(), stores)
+            (plan.account.clone(), stores, Arc::clone(&plan.account_stop))
         };
         let account = account?;
         if stores.is_empty() {
@@ -976,11 +1005,17 @@ impl Shared {
         schedule.next_register = Some(now + REGISTER_EVERY);
         let added = match account.try_lock() {
             Ok(mut guard) => match guard.as_mut() {
-                Some(account) => stores
-                    .iter()
-                    .filter_map(|relay| relay.register_account_devices(account).ok())
-                    .map(|names| names.len())
-                    .sum(),
+                Some(account) => {
+                    // A lock during this step ends it between two requests.
+                    account.set_stop(Some(stop));
+                    let added = stores
+                        .iter()
+                        .filter_map(|relay| relay.register_account_devices(account).ok())
+                        .map(|names| names.len())
+                        .sum();
+                    account.set_stop(None);
+                    added
+                }
                 None => 0,
             },
             Err(_) => {
@@ -1423,6 +1458,31 @@ impl SyncWorker {
         self.shared.wake_waiter();
     }
 
+    /// Follow `vault` for the same open vault, without a new schedule: the push of a lock
+    /// click holds the vault outside the shared slot ([`crate::host::sync::LockPush`]),
+    /// and the worker must not take the empty shared slot for a lock.
+    pub(crate) fn follow_vault(&self, vault: SharedVault) {
+        lock(&self.shared.plan).vault = Some(vault);
+    }
+
+    /// Grows at each start of the schedule ([`Self::reset`]).
+    pub(crate) fn generation(&self) -> u64 {
+        lock(&self.shared.plan).generation
+    }
+
+    /// Move the vault out of `from` into a slot of its own, and follow that slot
+    /// ([`Self::follow_vault`]). A step that finds `from` empty meanwhile sees the move
+    /// and does not take it for a lock. `None` when `from` has no vault.
+    pub(crate) fn move_vault(&self, from: &SharedVault) -> Option<SharedVault> {
+        lock(&self.shared.plan).vault_moves += 1;
+        let vault = lock(from).take();
+        let mut plan = lock(&self.shared.plan);
+        plan.vault_moves += 1;
+        let vault = Arc::new(Mutex::new(Some(vault?)));
+        plan.vault = Some(Arc::clone(&vault));
+        Some(vault)
+    }
+
     /// The synced vaults of the list, through a folder or through the relay. Wakes the
     /// thread when they changed.
     pub(crate) fn set_synced_all(&self, synced: Vec<(String, VaultSync)>) {
@@ -1458,6 +1518,8 @@ impl SyncWorker {
         };
         if !same {
             plan.account = account;
+            plan.account_stop.store(true, Ordering::SeqCst);
+            plan.account_stop = Arc::new(AtomicBool::new(false));
         }
     }
 
@@ -1554,6 +1616,11 @@ impl SyncWorker {
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub(crate) fn remove_status(&self, id: &str) {
         lock(&self.shared.out).statuses.remove(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_event_for_test(&self, event: SyncEvent) {
+        lock(&self.shared.out).push(event);
     }
 
     /// Take the events since the last call.

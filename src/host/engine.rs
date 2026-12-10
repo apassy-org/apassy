@@ -11,6 +11,7 @@ use super::{
     browser::{self, BrowserHost},
     cards::CardDesk,
     companion::Listener,
+    connect_account::{ConnectAccess, feed::Feed},
     node::NodeFlows,
     notices::NoticeDesk,
     notify::NotificationCenter,
@@ -60,6 +61,8 @@ pub struct HostOptions {
     pub question_feed: bool,
     /// Assign socket inboxes to the host. The egui window reads them by default.
     pub services: bool,
+    /// Account key storage and the origin of new accounts.
+    pub connect: ConnectAccess,
     /// A test can supply a card desk with a fake panel.
     pub card_desk: Option<CardDesk>,
 }
@@ -77,6 +80,7 @@ impl Default for HostOptions {
             authenticator: None,
             question_feed: true,
             services: false,
+            connect: ConnectAccess::Platform,
             card_desk: None,
         }
     }
@@ -116,6 +120,7 @@ pub struct Host {
     pub(crate) bouncer_host: BouncerHostFlows,
     pub(crate) node: NodeFlows,
     connect: Arc<AccountSession>,
+    pub(super) connect_origin: Option<String>,
     #[cfg(target_os = "linux")]
     _instance: Option<crate::owner::serve::instance::OwnerInstance>,
 }
@@ -317,6 +322,7 @@ impl Host {
             bouncer_host: BouncerHostFlows::default(),
             node: NodeFlows::default(),
             connect: Arc::new(AccountSession::new()),
+            connect_origin: None,
             #[cfg(target_os = "linux")]
             _instance: None,
         }
@@ -363,8 +369,9 @@ impl Host {
         self.cards = options.card_desk.clone().unwrap_or_default();
         self.updates_enabled = options.updates;
         self.set_waker(waker);
+        self.connect_origin = options.connect.origin_override().map(str::to_owned);
         self.configure_connect(
-            crate::connect::platform_store(&options.data_dir),
+            options.connect.store(&options.data_dir),
             Some(options.data_dir.clone()),
         );
         self.node = NodeFlows::platform(
@@ -372,6 +379,10 @@ impl Host {
             self.connect_session(),
             &options.data_dir,
         );
+        self.sync.services = options.services;
+        if options.services {
+            self.sync.feed = Some(Feed::spawn(self.connect_session(), self.waker.clone()));
+        }
         self.model_server = Some(ModelServer::start(
             Some(
                 options
@@ -471,6 +482,7 @@ impl Host {
     /// Advance the services that follow the owner session. Schedule another poll at
     /// the returned interval if present, or when the waker reports a change.
     pub fn poll(&mut self) -> Option<Duration> {
+        self.settle_lock_push();
         let lock = self.auto_lock_due();
         if lock.due {
             let _ = self.lock();
@@ -496,12 +508,22 @@ impl Host {
             }
         }
         self.connect.tidy();
-        if let Follow::Read(ticket) = self.connect.follow(self.session.epoch()) {
+        if let Follow::Read(ticket) = self
+            .connect
+            .follow(self.sync_epoch().or_else(|| self.connect.start_epoch()))
+        {
             let connect = self.connect_session();
             // The account session applies the result itself, including its epoch check.
             Task::spawn_waking(&self.waker, Topic::Session, move || {
                 connect.open_now(ticket)
             });
+        }
+        if self.sync.services {
+            self.read_sync_events();
+            if let Some(mut feed) = self.sync.feed.take() {
+                feed.poll(self);
+                self.sync.feed = Some(feed);
+            }
         }
         let mut next = self.auto_lock_poll_interval();
         self.sync_node(&mut |delay| next = Some(next.map_or(delay, |current| current.min(delay))));
@@ -546,6 +568,7 @@ impl Host {
     }
 
     pub(crate) fn lock_ending_runs(&mut self, reason: &str) -> ModelResult<()> {
+        self.end_lock_push(reason);
         self.cards.set_epoch(None);
         self.notices.set_epoch(None);
         let approvals = self.approvals();
@@ -557,6 +580,10 @@ impl Host {
             questions.forget();
         }
         self.connect.close();
+        if let Some(mut feed) = self.sync.feed.take() {
+            feed.clear(self);
+            self.sync.feed = Some(feed);
+        }
         (self.waker)(Topic::Session);
         result
     }
@@ -586,6 +613,24 @@ impl Host {
         }
     }
 
+    /// Change the schedule of the native account feed.
+    pub fn account_feed(&mut self) -> Option<&mut Feed> {
+        self.sync.feed.as_mut()
+    }
+
+    /// Use the short share refresh interval while a native owner window is visible. No
+    /// snapshot changes, so no topic is sent; the next poll reads the new schedule.
+    pub fn set_owner_window_visible(&mut self, visible: bool) {
+        if let Some(feed) = &mut self.sync.feed {
+            feed.set_visible(visible);
+        }
+    }
+
+    /// Stop new feed work. Join the returned thread after releasing the Host lock.
+    pub fn stop_account_feed(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.sync.feed.take().map(Feed::stop)
+    }
+
     /// Stop the services and lock the vault before the owner process exits.
     pub fn shutdown(&mut self) {
         self.cards.shutdown();
@@ -595,6 +640,9 @@ impl Host {
         let _ = self.lock_ending_runs(ENDED_BY_QUIT);
         self.stop_native();
         self.finish_shutdown();
+        if let Some(feed) = self.stop_account_feed() {
+            let _ = feed.join();
+        }
         // Background workers can retain the vault slot beyond shutdown. Close
         // the locked file here so those references cannot keep its file lock.
         self.session
@@ -651,6 +699,9 @@ impl Drop for Host {
             self.stop_request_services();
             let _ = self.lock_ending_runs(ENDED_BY_QUIT);
             self.stop_native();
+            if let Some(feed) = self.stop_account_feed() {
+                let _ = feed.join();
+            }
             server.shutdown();
             self.updates.stop();
         }

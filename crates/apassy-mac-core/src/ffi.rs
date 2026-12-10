@@ -95,6 +95,19 @@ pub struct ApassyMac(MacCore);
 
 #[cfg(debug_assertions)]
 impl ApassyMac {
+    /// Start a temporary core with a fake account store and Connect origin.
+    pub fn with_test_connect(
+        config: &str,
+        store: std::sync::Arc<dyn apassy::connect::DeviceKeyStore>,
+        origin: String,
+        emit: impl FnMut(&[&str]) + Send + 'static,
+        owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+    ) -> Option<Box<Self>> {
+        let access = apassy::host::ConnectAccess::Test { store, origin };
+        MacCore::new_with_connect(config, emit, owner_check, None, Some(access))
+            .map(|core| Box::new(Self(core)))
+    }
+
     /// Start a temporary host for a Rust socket integration test. The handle can
     /// go through the normal C calls. The gate can issue proof for this host only.
     pub fn with_test_cards(

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use apassy::host::cards::CardDesk;
 use apassy::host::owner_prompt::{OwnerPrompt, OwnerPromptEvent};
-use apassy::host::{Host, HostOptions, Topic};
+use apassy::host::{ConnectAccess, Host, HostOptions, Topic};
 use serde::Deserialize;
 
 mod command;
@@ -62,6 +62,7 @@ impl Config {
             options.owner_socket = dir.join("owner.sock");
             options.browser_socket = dir.join("browser.sock");
             options.data_dir = dir;
+            options.connect = ConnectAccess::Off;
         }
         Some(options)
     }
@@ -87,12 +88,27 @@ impl MacCore {
         owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
         card_desk: Option<CardDesk>,
     ) -> Option<Self> {
+        Self::new_with_connect(config, emit, owner_check, card_desk, None)
+    }
+
+    fn new_with_connect(
+        config: &str,
+        emit: impl FnMut(&[&str]) + Send + 'static,
+        owner_check: Option<impl Fn(OwnerPromptEvent<'_>) + Send + Sync + 'static>,
+        card_desk: Option<CardDesk>,
+        test_connect: Option<ConnectAccess>,
+    ) -> Option<Self> {
         let config = serde_json::from_str::<Config>(config).ok()?;
         let mut options = config.options()?;
-        if card_desk.is_some() && (config.data_dir.is_none() || config.updates || config.node) {
+        if (card_desk.is_some() || test_connect.is_some())
+            && (config.data_dir.is_none() || config.updates || config.node)
+        {
             return None;
         }
         options.card_desk = card_desk;
+        if let Some(connect) = test_connect {
+            options.connect = connect;
+        }
         if config.host_home.as_ref().is_some_and(|path| {
             !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0)
         }) {
@@ -158,15 +174,24 @@ impl Drop for MacCore {
         }
         // The FFI calls and the poller have stopped. A worker can still own a
         // reference, so take the mutex if exclusive access is unavailable.
-        if let Some(host) = Arc::get_mut(&mut self.host) {
-            host.get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown();
+        let feed = if let Some(host) = Arc::get_mut(&mut self.host) {
+            let host = host
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let feed = host.stop_account_feed();
+            host.shutdown();
+            feed
         } else {
-            self.host
+            let mut host = self
+                .host
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .shutdown();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let feed = host.stop_account_feed();
+            host.shutdown();
+            feed
+        };
+        if let Some(feed) = feed {
+            let _ = feed.join();
         }
     }
 }

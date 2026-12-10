@@ -297,7 +297,7 @@ public actor FakeTransport: CoreTransport {
                 return reply
             }
             return try finishCheck(request)
-        case "activity":
+        case "activity", "window_visibility":
             return try success(EmptyResult())
         case "items", "item":
             guard let active else { return try failure("no_vault", "Open a vault first.") }

@@ -66,6 +66,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     let questions: QuestionsModel
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
+    private let windowVisibility: OwnerWindowVisibility
     private var hotKey: GlobalHotKey?
     private var monitor: Any?
 
@@ -81,6 +82,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         self.questions = questions
         usesTemporaryData = temporary
         panel = RequestPanelController(model: questions, session: model, simulatedTouchID: isFake, presence: presence)
+        windowVisibility = OwnerWindowVisibility(core: core)
         super.init()
     }
 
@@ -98,6 +100,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for domain in Self.domains { domain.start(domainContext) }
         panel.start()
+        windowVisibility.start()
         questions.start()
         Task { [questions] in await questions.load() }
         hotKey = GlobalHotKey(keyCode: UInt32(kVK_ANSI_A), modifiers: UInt32(cmdKey | shiftKey), id: 1) { [weak self] in self?.summon(nil) }
@@ -132,6 +135,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKey = nil
         questions.stop()
         panel.stop()
+        windowVisibility.stop()
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
     }

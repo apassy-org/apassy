@@ -1,3 +1,6 @@
+mod open;
+mod sync;
+
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -9,7 +12,7 @@ use apassy::host::pairing::{Kind, Pairing, Start};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Context, Error, Passphrase, Reply, Result, SecretReply, parse};
+use super::{Context, Error, Reply, Result, SecretReply, parse};
 
 pub(super) const OPS: &[&str] = &[
     "devices",
@@ -24,10 +27,29 @@ pub(super) const OPS: &[&str] = &[
     "sync",
     "sync_now",
     "sync_passphrase",
+    "sync_options",
+    "sync_flow",
+    "sync_on",
+    "sync_off_check",
+    "sync_off",
+    "sync_choice",
+    "sync_resolve",
+    "sync_retry",
+    "sync_cancel",
+    "sync_conflicts",
+    "open_begin",
+    "open_status",
+    "open_account",
+    "open_choose",
+    "open_confirm",
+    "open_passphrase",
+    "open_cancel",
 ];
 
 pub(super) struct State {
     devices: Devices,
+    sync: sync::State,
+    open: open::State,
     prompt: Arc<OwnerPrompt>,
     sequence: AtomicU64,
     change: Mutex<()>,
@@ -44,6 +66,8 @@ impl State {
     pub(super) fn new(context: &Context<'_>) -> Self {
         Self {
             devices: Devices::default(),
+            sync: sync::State::new(context),
+            open: open::State::new(context),
             prompt: context.owner_prompt.clone(),
             sequence: AtomicU64::new(1),
             change: Mutex::new(()),
@@ -53,13 +77,22 @@ impl State {
 
     pub(super) fn tick(&self, host: &Host) {
         self.devices.tick(host);
+        self.sync.tick(host);
+        self.open.tick(host);
         let mut pair = lock(&self.pair);
         if pair.as_ref().is_some_and(|pair| !pair.is_current()) {
             pair.take();
         }
     }
 
+    pub(super) fn cancel(&self) {
+        self.sync.cancel();
+        self.open.cancel();
+    }
+
     pub(super) fn shutdown(&self) {
+        self.sync.shutdown();
+        self.open.shutdown();
         let pair = lock(&self.pair).take();
         if let Some(pair) = pair {
             pair.shutdown();
@@ -122,17 +155,6 @@ struct Remove {
     watches: Vec<String>,
 }
 
-#[derive(Deserialize)]
-struct SyncNow {
-    vault: String,
-}
-
-#[derive(Deserialize)]
-struct SyncPassphrase {
-    vault: String,
-    passphrase: Passphrase,
-}
-
 fn wire(value: impl Serialize) -> Result<Reply> {
     serde_json::to_value(value)
         .map(Reply::Json)
@@ -143,7 +165,7 @@ fn empty() -> Reply {
     Reply::Json(json!({}))
 }
 
-pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
+pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str) -> Result<Reply> {
     match op {
         "devices" => wire(state.devices.snapshot(&*crate::lock_host(host)?)?),
         "device_remove" => {
@@ -201,21 +223,11 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                 _ => Err(Error::invalid_input()),
             }
         }
-        "sync" => wire(devices::sync(&*crate::lock_host(host)?)),
-        "sync_now" => {
-            let request: SyncNow = parse(input)?;
-            devices::sync_now(|| crate::lock_host(host), &request.vault)?;
-            Ok(empty())
-        }
-        "sync_passphrase" => {
-            let request: SyncPassphrase = parse(input)?;
-            devices::sync_passphrase(
-                || crate::lock_host(host),
-                &request.vault,
-                &request.passphrase.0,
-            )?;
-            Ok(empty())
-        }
+        "sync" | "sync_now" | "sync_passphrase" | "sync_options" | "sync_flow" | "sync_on"
+        | "sync_off_check" | "sync_off" | "sync_choice" | "sync_resolve" | "sync_retry"
+        | "sync_conflicts" | "sync_cancel" => sync::call(&state.sync, host, op, input),
+        "open_begin" | "open_status" | "open_account" | "open_choose" | "open_confirm"
+        | "open_passphrase" | "open_cancel" => open::call(&state.open, host, op, input),
         _ => Err(Error::invalid_input()),
     }
 }

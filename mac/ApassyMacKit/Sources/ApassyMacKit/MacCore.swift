@@ -37,7 +37,7 @@ public extension CoreTransport {
 public struct CoreError: Error, Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
-        case notWaiting, changed, busy, notOffered
+        case notWaiting, changed, busy, notOffered, syncedCopy
         case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
     }
 
@@ -59,6 +59,8 @@ public struct CoreError: Error, Equatable, Sendable {
     public static let changed = Self(.changed)
     public static let busy = Self(.busy)
     public static let notOffered = Self(.notOffered)
+    /// `vault_open` refused the file: it is a synced copy, which opens through Use a Vault from Another Mac.
+    public static let syncedCopy = Self(.syncedCopy)
     public static let cancelled = Self(.cancelled)
     public static let unavailable = Self(.unavailable)
     public static let needsPassphrase = Self(.needsPassphrase)
@@ -95,6 +97,7 @@ public struct CoreError: Error, Equatable, Sendable {
         case .changed: "The request changed."
         case .busy: "An owner check is active."
         case .notOffered: "This answer is not available."
+        case .syncedCopy: "Use a Vault from Another Mac to open this synced copy."
         case .internal: "Apassy could not complete the operation."
         }
     }
@@ -195,6 +198,7 @@ struct CoreFailure: Codable {
         case "changed": .changed
         case "busy": .busy
         case "not_offered": .notOffered
+        case "synced_copy": .syncedCopy
         default: .internal(message)
         }
         return mapped.reported(message)
@@ -288,6 +292,13 @@ public actor MacCore {
         let _: EmptyResult = try await call(CoreRequest(op: "activity"))
     }
 
+    /// Tells the core whether the main window or Settings is on screen. The core works without it.
+    public func setWindowVisible(_ visible: Bool) async throws {
+        let _: EmptyResult = try await send(
+            WindowVisibilityRequest(visible: visible), passphrase: nil, changesSession: false, ownerCheck: false
+        )
+    }
+
     public func items(query: String = "", kind: CredentialKind? = nil) async throws -> [ItemSummary] {
         let result: ItemList = try await call(CoreRequest(op: "items", query: query, kind: kind))
         return result.items
@@ -376,4 +387,9 @@ public actor MacCore {
         }
         return reply
     }
+}
+
+private struct WindowVisibilityRequest: Encodable {
+    let op = "window_visibility"
+    let visible: Bool
 }

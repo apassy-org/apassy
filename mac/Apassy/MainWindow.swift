@@ -76,6 +76,7 @@ struct MainWindow: View {
             CreateVaultSheet(model: model)
                 .interactiveDismissDisabled()
         }
+        .modifier(OpenVaultPresentation(session: model))
         .modifier(SharingSheets(session: model))
         .modifier(AgentSetupPresentation())
         .alert("Apassy", isPresented: showError) {

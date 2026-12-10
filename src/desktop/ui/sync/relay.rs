@@ -980,17 +980,7 @@ pub(crate) fn refused_copy(status: &UiStatus) -> bool {
     ))
 }
 
-/// Whether `status` is a refusal of a head whose signer the policy does not hold: the
-/// device list is checked ([`SyncError::ChecksDeviceList`]), or a fresh list still refused
-/// it ([`SyncError::UnknownSigner`], or a damaged copy for the current head itself).
-/// Shared Vaults keys its quiet time on it, with the head of `RelaySync::unlisted_head`.
-pub(crate) fn is_unlisted_signer(status: &UiStatus) -> bool {
-    matches!(status, UiStatus::Damaged)
-        || matches!(status, UiStatus::Problem(text) if matches!(
-            problem(text),
-            Some(SyncError::ChecksDeviceList | SyncError::UnknownSigner)
-        ))
-}
+pub(crate) use crate::host::connect_account::shared::is_unlisted_signer;
 
 #[cfg(test)]
 fn connect_tag(state: ConnectState) -> (&'static str, Tone) {
@@ -2483,21 +2473,19 @@ impl DesktopApp {
         let job = relay.clone();
         self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
             let mut guard = lock(&account.account);
-            let (result, refused) = match guard.as_mut() {
-                None => (
+            let (result, refused) = match crate::host::sync::controls::enable_connect_copy(
+                &relay,
+                &slot,
+                same_file(&relay),
+                guard.as_mut(),
+                &name,
+            ) {
+                Ok(report) => (Ok(report.enable), None),
+                Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
+                Err(other) => (
                     Err(SyncError::Relay(RelayRefusal::Error)),
-                    Some(crate::connect::ConnectError::SignedOut.to_string()),
+                    Some(other.to_string()),
                 ),
-                Some(account) => {
-                    match relay.enable_on_connect_shared(&slot, same_file(&relay), account, &name) {
-                        Ok(report) => (Ok(report.enable), None),
-                        Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
-                        Err(other) => (
-                            Err(SyncError::Relay(RelayRefusal::Error)),
-                            Some(other.to_string()),
-                        ),
-                    }
-                }
             };
             drop(guard);
             Reply::TurnedOn(Box::new(TurnedOn {

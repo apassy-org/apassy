@@ -49,6 +49,8 @@ pub(crate) mod date;
 pub mod devices;
 #[cfg(feature = "vault")]
 mod engine;
+#[cfg(any(feature = "desktop", feature = "vault"))]
+pub(crate) mod money;
 #[cfg(all(test, feature = "vault"))]
 use crate::sync as relay_api;
 #[cfg(all(test, feature = "vault"))]
@@ -95,7 +97,7 @@ pub mod settings;
 #[cfg(feature = "vault")]
 pub mod sharing;
 #[cfg(feature = "vault")]
-mod sync;
+pub mod sync;
 #[cfg(feature = "vault")]
 pub(crate) mod sync_health;
 #[cfg(feature = "vault")]
@@ -111,6 +113,8 @@ pub mod update;
 #[cfg(feature = "vault")]
 mod vault_list;
 
+#[cfg(feature = "vault")]
+pub use connect_account::ConnectAccess;
 #[cfg(feature = "vault")]
 pub(crate) use engine::BrokerState;
 #[cfg(feature = "vault")]

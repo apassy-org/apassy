@@ -14,6 +14,56 @@ use crate::owner::model::{ModelError, ModelResult};
 use crate::owner::owner_store::{ENDED_BY_SWITCH, require_new_passphrase};
 use crate::vaults::{self, Registry, RegistryError};
 
+/// Folder sync opens a local copy. Resolve aliases before testing the file
+/// suffix and any linked folder, including those on removable drives. A registered
+/// vault in a cloud folder (egui could add one) opens as before: the start opens it too.
+fn is_synced_copy(
+    registry: &Registry,
+    path: &Path,
+    real: &Path,
+    registered: bool,
+    home: Option<&Path>,
+) -> bool {
+    let suffix = crate::sync::SYNC_FILE_EXTENSION.trim_start_matches('.');
+    let copy_extension = |path: &Path| {
+        path.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(suffix))
+    };
+    if !registered && (copy_extension(path) || copy_extension(real)) {
+        return true;
+    }
+    let in_folder = |folder: &Path| {
+        path.starts_with(folder)
+            || real.starts_with(folder)
+            || folder
+                .canonicalize()
+                .is_ok_and(|folder| real.starts_with(folder))
+    };
+    if registry
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.sync.as_ref())
+        .any(|link| !link.is_relay() && link.folder.is_absolute() && in_folder(&link.folder))
+    {
+        return true;
+    }
+    // These are the roots inspected by sync's folder detection. A path
+    // comparison is enough even when the provider is offline.
+    !registered
+        && home.is_some_and(|home| {
+            [
+                "Library/Mobile Documents",
+                "Library/CloudStorage",
+                "Dropbox",
+            ]
+            .iter()
+            .any(|folder| {
+                path.starts_with(home.join(folder)) || real.starts_with(home.join(folder))
+            })
+        })
+}
+
 #[derive(Default)]
 pub(super) struct TouchIdState {
     keychain_ready: bool,
@@ -61,7 +111,22 @@ impl Host {
             ));
         }
         let mut registry = self.registry().clone();
-        let id = match registry.find_path(path) {
+        let real_path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        let registered = registry.find_path(&real_path);
+        let home = std::env::home_dir();
+        if is_synced_copy(
+            &registry,
+            path,
+            &real_path,
+            registered.is_some(),
+            home.as_deref(),
+        ) {
+            return Err(error(
+                "synced_copy",
+                "Use a Vault from Another Mac to open this synced copy.",
+            ));
+        }
+        let id = match registered {
             Some(entry) => entry.id.clone(),
             None => {
                 let name = registry.free_name(&vaults::name_from_path(path));
@@ -75,7 +140,7 @@ impl Host {
             self.lock()?;
         } else {
             self.leave_vault()?;
-            self.session.open_file(path)?;
+            self.session.open_file(&real_path)?;
         }
         self.refresh_touch_id_setting();
         self.finish_vault_selection(registry, &id)
@@ -160,8 +225,23 @@ impl Host {
             .map_err(registry_error)
     }
 
+    /// A lock click pushes the last change: an unlock waits for the lock. The vault of
+    /// a push that ended without its last step goes back first.
+    pub fn refuse_while_locking(&mut self) -> ModelResult<()> {
+        self.settle_lock_push();
+        self.locking_refusal()
+    }
+
+    fn locking_refusal(&self) -> ModelResult<()> {
+        if self.lock_is_pushing() {
+            return Err(error("busy", "Apassy is locking. Try again in a moment."));
+        }
+        Ok(())
+    }
+
     /// Unlock the selected vault with a passphrase.
     pub fn unlock_vault(&mut self, passphrase: &str) -> ModelResult<()> {
+        self.refuse_while_locking()?;
         let was_locked = self.session.is_locked();
         self.notices().set_epoch(None);
         let result = self.session.unlock(passphrase);
@@ -264,6 +344,7 @@ impl Host {
 
     /// Take the data for a Touch ID prompt. An unlocked vault needs no prompt.
     pub fn begin_touch_id_unlock(&self) -> ModelResult<Option<TouchIdUnlock>> {
+        self.locking_refusal()?;
         let path = self
             .session
             .vault_path()
@@ -293,6 +374,7 @@ impl Host {
         ticket: &TouchIdUnlock,
         keys: Result<UnlockKeys, TouchIdUnlockError>,
     ) -> ModelResult<()> {
+        self.refuse_while_locking()?;
         if self.session.owner_window.generation() != ticket.generation {
             return Err(error(
                 "owner_check_changed",
@@ -451,5 +533,43 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "owner_check_changed");
         assert!(host.session.is_locked());
+    }
+}
+
+#[cfg(test)]
+mod synced_copy_tests {
+    use super::*;
+
+    #[test]
+    fn a_registered_vault_in_a_cloud_folder_is_not_a_synced_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("Dropbox/Work.db");
+        let mut registry = Registry::default();
+        assert!(is_synced_copy(
+            &registry,
+            &path,
+            &path,
+            false,
+            Some(home.path())
+        ));
+        registry.add("Work", &path, vaults::now()).unwrap();
+        assert!(!is_synced_copy(
+            &registry,
+            &path,
+            &path,
+            true,
+            Some(home.path())
+        ));
+        // An unregistered file in another cloud folder stays refused.
+        let icloud = home
+            .path()
+            .join("Library/Mobile Documents/com~apple~CloudDocs/Other.db");
+        assert!(is_synced_copy(
+            &registry,
+            &icloud,
+            &icloud,
+            false,
+            Some(home.path())
+        ));
     }
 }

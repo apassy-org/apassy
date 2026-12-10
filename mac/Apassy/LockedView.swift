@@ -7,14 +7,20 @@ struct LockedView: View {
     var body: some View {
         ContentUnavailableView {
             Label {
-                Text("\(model.session?.vault?.name ?? "Vault") is locked")
+                if model.isLocking {
+                    Text("Locking… Sending the last changes.")
+                } else {
+                    Text("\(model.session?.vault?.name ?? "Vault") is locked")
+                }
             } icon: {
                 Icon(name: "lock", size: 28)
             }
         } description: {
-            Text("Agents’ requests wait until you unlock.")
+            if !model.isLocking {
+                Text("Agents’ requests wait until you unlock.")
+            }
         } actions: {
-            UnlockView(model: model)
+            if !model.isLocking { UnlockView(model: model, offersSyncedVaults: true) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("All credentials")

@@ -197,7 +197,7 @@ impl Fixture {
         }
         .save(&dir.path().join(SETTINGS_FILE))
         .unwrap();
-        let path = dir.path().join("test.apassy");
+        let path = dir.path().join("test.vault");
         let project = dir.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&project).unwrap();
         let mut vault = Vault::create(&path, PASS).unwrap();
@@ -643,7 +643,7 @@ fn closed_history_ends_at_lock_and_vault_switch() {
     assert_eq!(client.questions()["closed"], json!([]));
 
     close_question();
-    let other = fixture.dir.path().join("other.apassy");
+    let other = fixture.dir.path().join("other.vault");
     drop(Vault::create(&other, PASS).unwrap());
     client.ok(json!({"op":"vault_open","path":other}));
     assert_eq!(client.questions()["closed"], json!([]));
@@ -655,7 +655,7 @@ fn closed_history_ends_at_lock_and_vault_switch() {
 fn switch_from_a_locked_vault_ends_the_unlock_wait() {
     let fixture = Fixture::new();
     let client = &fixture.client;
-    let other = fixture.dir.path().join("locked-switch.apassy");
+    let other = fixture.dir.path().join("locked-switch.vault");
     drop(Vault::create(&other, PASS).unwrap());
     client.ok(json!({"op":"lock"}));
     let run = fixture.run();
@@ -837,7 +837,7 @@ fn in_project_answer_is_remembered_for_the_next_run() {
         ..
     } = fixture;
     drop(client);
-    let mut vault = Vault::open(&dir.path().join("test.apassy")).unwrap();
+    let mut vault = Vault::open(&dir.path().join("test.vault")).unwrap();
     vault.unlock(PASS).unwrap();
     let answers = vault.answers_for_item(item).unwrap();
     assert_eq!(answers.len(), 1);
@@ -891,7 +891,7 @@ fn in_project_24h_stores_an_expiry() {
         client, dir, item, ..
     } = fixture;
     drop(client);
-    let mut vault = Vault::open(&dir.path().join("test.apassy")).unwrap();
+    let mut vault = Vault::open(&dir.path().join("test.vault")).unwrap();
     vault.unlock(PASS).unwrap();
     let answers = vault.answers_for_item(item).unwrap();
     let [answer] = answers.as_slice() else {
@@ -1108,7 +1108,7 @@ fn credential_use_existing_checks_the_owner_and_adds_the_item_to_the_agents_list
         client, dir, token, ..
     } = fixture;
     drop(client);
-    let mut vault = Vault::open(&dir.path().join("test.apassy")).unwrap();
+    let mut vault = Vault::open(&dir.path().join("test.vault")).unwrap();
     vault.unlock(PASS).unwrap();
     let agent = vault.authenticate_agent(token.expose()).unwrap();
     let agent_view = vault.agent_view(agent.id).unwrap();
@@ -1191,7 +1191,7 @@ fn free_stops_the_sockets_and_records_the_waiting_run_as_ended_by_quit() {
     }
 
     let mut session = OwnerSession::new();
-    session.open_file(&dir.path().join("test.apassy")).unwrap();
+    session.open_file(&dir.path().join("test.vault")).unwrap();
     assert!(session.is_locked());
     session.unlock(PASS).unwrap();
     let events = inbox::collect(&session, &[]).unwrap();

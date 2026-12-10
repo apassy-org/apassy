@@ -81,6 +81,7 @@ pub(super) const OPS: &[&str] = &[
     "unlock_touch_id",
     "lock",
     "activity",
+    "window_visibility",
     #[cfg(test)]
     "panic",
 ];
@@ -92,6 +93,7 @@ struct Request {
     name: Option<String>,
     passphrase: Option<Passphrase>,
     touch_id: Option<bool>,
+    visible: Option<bool>,
 }
 
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -126,6 +128,7 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
         }
         "unlock" => {
             let passphrase = required(request.passphrase)?.0;
+            host.refuse_while_locking()?;
             if !host.session().has_file() {
                 return Err(Error::no_vault());
             }
@@ -134,6 +137,7 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
             status(&host)
         }
         "unlock_touch_id" => {
+            host.refuse_while_locking()?;
             if let Some(ticket) = host.begin_touch_id_unlock()? {
                 drop(host);
                 let unlock = state.unlock()?;
@@ -154,11 +158,29 @@ fn dispatch(state: &State, host_lock: &Mutex<Host>, op: &str, input: &str) -> Re
             status(&host)
         }
         "lock" => {
-            host.lock()?;
+            // A second click while the first one pushes: the vault reads as locked already.
+            if host.lock_is_pushing() {
+                return Ok(status(&host));
+            }
+            match host.begin_lock_push() {
+                Some(push) => {
+                    // The push runs without the Host lock; `session` and reads answer
+                    // `locked` meanwhile.
+                    drop(host);
+                    let result = push.push();
+                    host = lock_host(host_lock)?;
+                    host.finish_lock_push(push, result)?;
+                }
+                None => host.lock()?,
+            }
             status(&host)
         }
         "activity" => {
             host.note_activity();
+            json!({})
+        }
+        "window_visibility" => {
+            host.set_owner_window_visible(required(request.visible)?);
             json!({})
         }
         #[cfg(test)]
@@ -179,11 +201,24 @@ fn vaults(host: &Host) -> Value {
     json!({"vaults": rows, "touch_id": host.touch_id_available()})
 }
 
+/// The per-process key of `unlock_id`, so the raw vault epoch never leaves the core.
+static UNLOCK_KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+
 fn status(host: &Host) -> Value {
     let session = host.session();
     let Some(path) = session.location() else {
-        return json!({"state": "no_vault", "vault": null, "touch_id_unlock": false});
+        return json!({
+            "state": "no_vault", "vault": null, "touch_id_unlock": false, "unlock_id": null,
+        });
     };
+    // Changes at each unlock and lock; `null` while locked, also while a lock click pushes.
+    let unlock_id = session.epoch().map(|epoch| {
+        use std::hash::BuildHasher;
+        format!(
+            "{:016x}",
+            UNLOCK_KEY.get_or_init(Default::default).hash_one(epoch)
+        )
+    });
     let name = host
         .registry()
         .find_path(path)
@@ -197,5 +232,6 @@ fn status(host: &Host) -> Value {
         "state": state,
         "vault": {"name": name, "path": path},
         "touch_id_unlock": host.touch_id_unlock_enabled(),
+        "unlock_id": unlock_id,
     })
 }

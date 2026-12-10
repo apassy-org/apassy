@@ -389,7 +389,7 @@ impl Fixture {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
-        let mut vault = Vault::create(&dir.path().join("test.apassy"), PASS).unwrap();
+        let mut vault = Vault::create(&dir.path().join("test.vault"), PASS).unwrap();
         vault.unlock(PASS).unwrap();
         vault.set_cloud_route_on(on).unwrap();
         vault.set_cloud_node_team(Some("synthetic-team")).unwrap();
@@ -431,7 +431,7 @@ impl Fixture {
         let client = Client::new(self.dir.path());
         client
             .handle
-            .ok(json!({"op":"vault_open","path":self.dir.path().join("test.apassy")}));
+            .ok(json!({"op":"vault_open","path":self.dir.path().join("test.vault")}));
         client
             .handle
             .ok(json!({"op":"remote_visibility","visible":visible}));
@@ -439,7 +439,7 @@ impl Fixture {
     }
 
     fn update_vault(&self, update: impl FnOnce(&mut Vault)) {
-        let mut vault = Vault::open(&self.dir.path().join("test.apassy")).unwrap();
+        let mut vault = Vault::open(&self.dir.path().join("test.vault")).unwrap();
         vault.unlock(PASS).unwrap();
         update(&mut vault);
         vault.lock().unwrap();
