@@ -1066,8 +1066,24 @@ impl FolderSync {
         };
         let work = TempFile::new(self.work_path(file_name, "adopt")?)?;
         let (_held, hash) = read(&path, &work.path)?;
-        let (vault, adopted) =
-            Vault::adopt_sync_copy(&work.path, &self.config.vault_path, passphrase)?;
+        self.adopt_snapshot(file_name, &work.path, hash, passphrase)
+    }
+
+    /// Adopt a local snapshot that the caller already read from the sync folder.
+    pub(crate) fn adopt_snapshot(
+        &self,
+        file_name: &str,
+        path: &Path,
+        hash: String,
+        passphrase: &str,
+    ) -> Result<(Vault, AdoptReport), SyncError> {
+        if !folder::valid_file_name(file_name) {
+            return Err(SyncError::InvalidName);
+        }
+        if self.state()?.is_some() {
+            return Err(SyncError::AlreadyEnabled);
+        }
+        let (vault, adopted) = Vault::adopt_sync_copy(path, &self.config.vault_path, passphrase)?;
         let mut state = SyncState::new(file_name, &adopted.identity.vault_id);
         state.last_file_sha256 = Some(hash);
         // Persist the pending format upgrade, also across a failed first push.
@@ -1250,7 +1266,7 @@ fn create_new_private(path: &Path) -> std::io::Result<File> {
 /// Read cloud bytes without giving the worker a named destination or a vault.
 /// A timed-out worker can only write its anonymous local file. The channel drops
 /// a late result, which closes that file. Only this caller publishes a work file.
-fn copy_cloud_to_new(source: &Path, dest: &Path) -> Result<(File, String), SyncError> {
+pub(crate) fn copy_cloud_to_new(source: &Path, dest: &Path) -> Result<(File, String), SyncError> {
     let source = source.to_owned();
     copy_cloud_to_new_with(dest, move |snapshot| {
         directory::read_until(move |deadline| {

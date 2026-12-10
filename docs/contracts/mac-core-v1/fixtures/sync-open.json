@@ -167,6 +167,10 @@
     "request": {"op": "vault_open"},
     "response": {"ok": false, "error": {"code": "synced_copy", "message": "Example error."}}
   },
+  "error_synced_folder": {
+    "request": {"op": "open_begin"},
+    "response": {"ok": false, "error": {"code": "synced_folder", "message": "Example error."}}
+  },
   "error_plan_needed": {
     "request": {"op": "sync_on"},
     "response": {"ok": false, "error": {"code": "plan_needed", "message": "Example error."}}

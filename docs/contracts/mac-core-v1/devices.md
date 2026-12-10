@@ -132,8 +132,14 @@ Dates are Unix seconds. Show the snapshot's `text` if the app receives a state
 it does not know. A completed `sync_off_check` puts its three result fields in
 `sync_flow`. The app uses that attempt when it calls `sync_off`.
 
-Additional error codes are `synced_copy`, `plan_needed`, `signed_out`,
-`removed`, `limit`, and `not_ready`. If `vault_open` returns `synced_copy`,
-use `open_begin` with that file. Passphrases use the secret input buffer.
+Additional error codes are `synced_copy`, `synced_folder`, `plan_needed`,
+`signed_out`, `removed`, `limit`, and `not_ready`. If `vault_open` returns
+`synced_copy`, use `open_begin` with that file. `open_begin` takes a synced copy
+that ends in `.apassy`. Another case of that extension is `invalid_input` with a
+request to rename the file. Any other file in a synced folder (for
+example a plain vault file, `.db`) is `synced_folder`: the owner moves it to a
+folder on this Mac first, or chooses the synced copy.
+Passphrases use the secret input buffer.
+If a locked local vault has no saved sync record, a new copy with the same vault ID can appear beside it.
 
 [Sync and open fixtures](fixtures/sync-open.json)
