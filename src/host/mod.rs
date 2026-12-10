@@ -49,6 +49,8 @@ pub(crate) mod date;
 pub mod devices;
 #[cfg(feature = "vault")]
 mod engine;
+#[cfg(any(feature = "desktop", feature = "vault"))]
+pub(crate) mod money;
 #[cfg(all(test, feature = "vault"))]
 use crate::sync as relay_api;
 #[cfg(all(test, feature = "vault"))]

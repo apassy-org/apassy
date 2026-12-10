@@ -442,8 +442,8 @@ fn per(interval: &str) -> &'static str {
     }
 }
 
-pub(crate) use crate::host::connect_account::desk::money;
 pub(crate) use crate::host::date::day;
+pub(crate) use crate::host::money::money;
 
 // ---- The view. ----
 

@@ -750,6 +750,5 @@ fn check_deadline(prompt: &OwnerPrompt) -> Duration {
     deadline
 }
 
-pub use view::money;
 #[cfg(feature = "desktop")]
 pub(crate) use work::{confirm_join, create, delete_account, revoke_device, start_join};

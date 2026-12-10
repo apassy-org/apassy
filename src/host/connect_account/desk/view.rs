@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::connect::{AccountState, AccountView, ConnectError, PlanView, PlansView};
 use crate::host::date::day;
+use crate::host::money::money;
 
 use super::super::{AccountDevice, AccountPlan, AccountPlanOffer};
 use super::*;
@@ -243,21 +244,6 @@ pub(super) fn offers(view: &PlansView) -> Vec<AccountPlanOffer> {
                 })
         })
         .collect()
-}
-
-/// Format an amount in cents as the existing account screen does.
-pub fn money(currency: &str, cents: u64) -> String {
-    let sign = match currency.to_ascii_lowercase().as_str() {
-        "eur" => "€".to_owned(),
-        "usd" => "$".to_owned(),
-        "gbp" => "£".to_owned(),
-        other => format!("{} ", other.to_ascii_uppercase()),
-    };
-    if cents.is_multiple_of(100) {
-        format!("{sign}{}", cents / 100)
-    } else {
-        format!("{sign}{}.{:02}", cents / 100, cents % 100)
-    }
 }
 
 #[cfg(test)]
