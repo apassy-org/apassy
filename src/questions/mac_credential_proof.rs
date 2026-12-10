@@ -320,3 +320,290 @@ impl VerifiedMacCredential {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relay::DeviceKey;
+    use crate::sync::standalone_authority::{
+        Action, Record, RootPin, Scope, SigningKey, Writer, root_fingerprint,
+    };
+    const TEAM: &str = "t_abcdefgh23";
+    const NOW: u64 = 1_790_000_030;
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        vault: Vault,
+        root: SigningKey,
+        signer: SigningKey,
+        identity: DeviceKey,
+        authority: Authority,
+        sender: TrustedDevice,
+        target: TrustedDevice,
+        card: VerifiedCard,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vault = Vault::create(
+                &dir.path().join("vault.db"),
+                "synthetic-mac-credential-pass",
+            )
+            .unwrap();
+            vault.unlock("synthetic-mac-credential-pass").unwrap();
+            let root = SigningKey::generate().unwrap();
+            let signer = SigningKey::generate().unwrap();
+            let receiver_signer = SigningKey::generate().unwrap();
+            let identity = DeviceKey::generate().unwrap();
+            let receiver_identity = DeviceKey::generate().unwrap();
+            let pin = RootPin::new(
+                Scope::new("https://standalone.example", TEAM).unwrap(),
+                1,
+                &root_fingerprint(&root.public_key()).unwrap(),
+            )
+            .unwrap();
+            let first = root
+                .sign_record(
+                    Record::bootstrap(
+                        &pin,
+                        Writer {
+                            device_id: 7,
+                            identity: encode_b64u(identity.public_key()),
+                            public_key: signer.public_key(),
+                        },
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut authority = Authority::bootstrap(pin, &root.public_key(), &[first]).unwrap();
+            let add = root
+                .sign_record(
+                    authority
+                        .next_record(Action::Add {
+                            writer: Writer {
+                                device_id: 8,
+                                identity: encode_b64u(receiver_identity.public_key()),
+                                public_key: receiver_signer.public_key(),
+                            },
+                        })
+                        .unwrap(),
+                )
+                .unwrap();
+            authority.apply(&[add]).unwrap();
+            let sender_id = "00000000-0000-4000-8000-000000000001";
+            let target_id = "00000000-0000-4000-8000-000000000002";
+            vault
+                .register_trusted_device(
+                    sender_id,
+                    "Sender",
+                    TrustedDeviceKind::Mac,
+                    identity.public_key(),
+                    None,
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(sender_id, TEAM, 7)
+                .unwrap();
+            vault
+                .register_trusted_device(
+                    target_id,
+                    "Receiver",
+                    TrustedDeviceKind::Mac,
+                    receiver_identity.public_key(),
+                    None,
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(target_id, TEAM, 8)
+                .unwrap();
+            let sender = vault.trusted_device(sender_id).unwrap().unwrap();
+            let target = vault.trusted_device(target_id).unwrap().unwrap();
+            let mut card: super::super::credential_request::Card = serde_json::from_slice(
+                include_bytes!("../../tests/fixtures/credential-request-v1/card-body.json"),
+            )
+            .unwrap();
+            card.vault_id = vault.sync_identity().unwrap().vault_id;
+            card.team_id = TEAM.into();
+            card.asker.device = target.uuid.clone();
+            card.asker.relay_device_id = 8;
+            card.asker.name = target.name.clone();
+            let body = serde_json::to_vec(&card).unwrap();
+            let signature = receiver_identity
+                .sign(
+                    &super::super::credential_request::body_signature_message("card", &body)
+                        .unwrap(),
+                )
+                .unwrap();
+            let wrapped =
+                super::super::credential_request::SignedBody::new("card", &body, &signature)
+                    .unwrap();
+            let card = VerifiedCard {
+                card,
+                body,
+                digest: wrapped.digest,
+            };
+            Self {
+                _dir: dir,
+                vault,
+                root,
+                signer,
+                identity,
+                authority,
+                sender,
+                target,
+                card,
+            }
+        }
+
+        fn answer(&self) -> Answer {
+            let values: Answer = serde_json::from_slice(include_bytes!(
+                "../../tests/fixtures/credential-request-v1/save.json"
+            ))
+            .unwrap();
+            let mut answer = Answer::prepare(
+                &self.card,
+                &self.sender.uuid,
+                Choice::Save,
+                values.values,
+                NOW,
+            )
+            .unwrap();
+            answer.v = 3;
+            let (message, _) = transcript(
+                &self.authority,
+                &self.vault,
+                &self.sender,
+                &self.target,
+                &self.card,
+                &answer,
+            )
+            .unwrap();
+            answer.signature = encode_b64u(
+                &combine(
+                    &self
+                        .identity
+                        .sign(&answer.message(&self.card).unwrap())
+                        .unwrap(),
+                    &self.signer.sign_mac_credential(&message).unwrap(),
+                )
+                .unwrap(),
+            );
+            answer
+        }
+        fn verify(&self, answer: &Answer) -> Result<(), Error> {
+            verify_with(
+                &self.authority,
+                &self.vault,
+                &self.sender,
+                &self.target,
+                &self.card,
+                answer,
+                NOW,
+            )
+        }
+    }
+
+    #[test]
+    fn credential_writer_proof_binds_exact_values_target_scope_and_role() {
+        use crate::questions::credential_request::SecretText;
+        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let mut f = Fixture::new();
+        let answer = f.answer();
+        f.verify(&answer).unwrap();
+        // Both existing phone and historical classical APIs reject this Mac proof.
+        assert!(answer.verify(&f.card, &f.sender.sign_key, NOW).is_err());
+        assert!(
+            answer
+                .verify_owner_save(&f.card, &f.sender, None, NOW)
+                .is_err()
+        );
+        let mut changed = answer.clone();
+        changed.values[0].value = SecretText::new("different synthetic value".into());
+        let mut changed =
+            Answer::prepare(&f.card, &f.sender.uuid, Choice::Save, changed.values, NOW).unwrap();
+        changed.v = 3;
+        changed.signature = answer.signature.clone();
+        assert!(f.verify(&changed).is_err());
+        assert_ne!(
+            owner_action(&f.vault, &f.card, &answer).unwrap(),
+            owner_action(&f.vault, &f.card, &changed).unwrap()
+        );
+        let mut wrong_role = answer.clone();
+        let legacy = f.identity.sign(&answer.message(&f.card).unwrap()).unwrap();
+        let (message, _) = transcript(
+            &f.authority,
+            &f.vault,
+            &f.sender,
+            &f.target,
+            &f.card,
+            &answer,
+        )
+        .unwrap();
+        // Genuine signature by the same enrolled key under the other typed domain,
+        // rewrapped as AMC2, still cannot grant a credential save.
+        let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &f.signer.pkcs8().unwrap()).unwrap();
+        for domain in [
+            b"apassy.owner.mac-run.v2.mldsa65\0".as_slice(),
+            b"apassy.owner.phone.v2.mldsa65\0".as_slice(),
+        ] {
+            let mut foreign = domain.to_vec();
+            foreign.extend_from_slice(message.as_bytes().strip_prefix(DOMAIN).unwrap());
+            let mut signature = vec![0; SIGNATURE_BYTES];
+            key.sign(&foreign, &mut signature).unwrap();
+            wrong_role.signature = encode_b64u(&combine(&legacy, &signature).unwrap());
+            assert_eq!(f.verify(&wrong_role), Err(Error::Signature));
+        }
+        for magic in [b"AMR2", b"APQ2"] {
+            let mut bytes = decode_b64u(&answer.signature).unwrap();
+            bytes[..4].copy_from_slice(magic);
+            wrong_role.signature = encode_b64u(&bytes);
+            assert_eq!(f.verify(&wrong_role), Err(Error::Signature));
+        }
+        assert!(
+            verify_with(
+                &f.authority,
+                &f.vault,
+                &f.sender,
+                &f.target,
+                &f.card,
+                &answer,
+                f.card.card.expires_at
+            )
+            .is_err()
+        );
+        // A newly mapped recipient with the same displayed name is not the consented target.
+        f.vault
+            .set_trusted_device_relay_id(&f.target.uuid, TEAM, 9)
+            .unwrap();
+        assert!(f.verify(&answer).is_err());
+    }
+
+    #[test]
+    fn revoked_writer_and_generic_membership_cannot_save_credentials() {
+        let mut f = Fixture::new();
+        let answer = f.answer();
+        f.verify(&answer).unwrap();
+        // Historical trusted rows are not an independently protected enrollment.
+        assert_eq!(
+            can_save(
+                &f.vault,
+                &f.card,
+                &f.sender.uuid,
+                answer.values.clone(),
+                NOW
+            ),
+            Err(AnswerError::PostQuantumEnrollmentRequired)
+        );
+        let revoke = f
+            .root
+            .sign_record(
+                f.authority
+                    .next_record(Action::Revoke { device_id: 7 })
+                    .unwrap(),
+            )
+            .unwrap();
+        f.authority.apply(&[revoke]).unwrap();
+        assert_eq!(f.verify(&answer), Err(Error::Enrollment));
+    }
+}

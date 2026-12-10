@@ -851,6 +851,46 @@ mod tests {
                 b"synthetic registry",
             )
             .unwrap();
+        let published = channel
+            .standalone_published(
+                recipient.public_key(),
+                "Second Mac",
+                &writer.public_key(),
+                0,
+            )
+            .unwrap();
+        let retried = channel
+            .standalone_published(
+                recipient.public_key(),
+                "Second Mac",
+                &writer.public_key(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(published.nonce, retried.nonce);
+        assert_eq!(published.ciphertext, retried.ciphertext);
+        assert!(
+            joined
+                .standalone_open(
+                    &recipient,
+                    "Second Mac",
+                    &writer.public_key(),
+                    0,
+                    &published
+                )
+                .is_none(),
+            "publication metadata cannot be substituted for an authorized handoff"
+        );
+        let another_part = channel
+            .standalone_published(
+                recipient.public_key(),
+                "Second Mac",
+                &writer.public_key(),
+                1,
+            )
+            .unwrap();
+        assert_ne!(published.ciphertext, another_part.ciphertext);
+
         assert!(
             joined
                 .standalone_open(&attacker, "Second Mac", &writer.public_key(), 0, &sealed)

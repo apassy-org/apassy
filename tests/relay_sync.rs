@@ -1421,6 +1421,106 @@ fn a_pending_join_can_be_cancelled() {
     assert_eq!(relay.devices().len(), 1);
 }
 
+/// A lost publication response and a restarted recipient retain the original
+/// admission. Its settled transport record is not an open user question.
+#[test]
+fn standalone_settled_handoff_survives_lost_response_and_recipient_restart() {
+    let root = TempDir::new().unwrap();
+    let relay = FakeRelay::start();
+    let a = mac(&root, "a", &relay.url);
+    let mut vault = a.create();
+    a.sync
+        .create_fixture_team(&mut vault, "Personal", &relay.team_code(), "Mac")
+        .unwrap();
+    let code = a.sync.create_link(&vault).unwrap();
+    let channel = PairingChannel::generate(&code.link).unwrap();
+    let qr = channel.link(&code.link);
+    let key = DeviceKey::generate().unwrap();
+    let saved_key = key.pkcs8().unwrap().clone();
+    let writer = Arc::new(SigningKey::generate().unwrap());
+    let pending = PendingJoin::request_standalone_with_key(
+        &qr,
+        "",
+        "Synthetic Mac mini",
+        key,
+        Arc::clone(&writer),
+    )
+    .unwrap();
+    let links = a.sync.pending_links(&vault, Some(&code)).unwrap();
+    let link = &links[0];
+    let action = OwnerAction::ConfirmSyncDevice {
+        link_id: link.id,
+        device_name: link.device_name.clone(),
+        public_key: link.public_key.clone(),
+        approval_enrollment_digest: link.enrollment_digest(),
+    };
+    // The relay applies settlement, but the owner does not see its response.
+    relay.lose_next_answers("POST /v1/questions/", 1);
+    let result = standalone_sync::with_owner(&mut vault, PASS, action, |shared, proof| {
+        let held = shared.lock().unwrap();
+        let vault = held.as_ref().unwrap();
+        a.sync
+            .confirm_standalone_link(vault.into(), link, &channel, proof, &vault.epoch())
+    });
+    assert!(result.is_err());
+    let qids: Vec<String> = relay
+        .request_bodies()
+        .iter()
+        .filter_map(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .filter(|body| body["key_id"] == apassy::relay::pairing::STANDALONE_HANDOFF_KEY_ID)
+        .filter_map(|body| body["qid"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(qids.len(), 1);
+    assert_eq!(relay.question_state(&qids[0]).as_deref(), Some("settled"));
+    assert_eq!(
+        relay.answer_count(&qids[0]),
+        0,
+        "publication is not consent"
+    );
+    confirm(&a.sync, &mut vault, PASS, link, &channel);
+    assert_eq!(relay.questions_posted(), 1, "same QID and settlement retry");
+    assert_eq!(relay.devices().len(), 2);
+    drop(pending);
+    // Reconstruct from the retained protected draft before the first receipt.
+    assert!(
+        PendingJoin::request_standalone_with_key(
+            &qr,
+            "",
+            "Substituted name",
+            DeviceKey::from_pkcs8(saved_key.clone()).unwrap(),
+            Arc::clone(&writer),
+        )
+        .is_err()
+    );
+    let resumed = PendingJoin::request_standalone_with_key(
+        &qr,
+        "",
+        "Synthetic Mac mini",
+        DeviceKey::from_pkcs8(saved_key.clone()).unwrap(),
+        Arc::clone(&writer),
+    )
+    .expect("same confirmed enrollment resumes");
+    let joined = resumed
+        .poll()
+        .unwrap()
+        .expect("settled authenticated payload");
+    joined
+        .download(root.path())
+        .expect("scoped writer can read the original vault");
+    revoke(&a.sync, &mut vault, joined.device_id());
+    assert!(
+        PendingJoin::request_standalone_with_key(
+            &qr,
+            "",
+            "Synthetic Mac mini",
+            DeviceKey::from_pkcs8(saved_key).unwrap(),
+            writer,
+        )
+        .is_err(),
+        "revocation cannot be resumed through the original link"
+    );
+}
+
 /// A damaged relay copy is not downloaded again for each sync, and "Replace with this
 /// Mac's vault" pushes over it; the other Mac then syncs, and nothing is lost.
 #[test]

@@ -748,6 +748,7 @@ pub struct CredentialAnswering {
     /// The trusted device UUID of this Mac.
     by: String,
     keys: Vec<QuestionKey>,
+    epoch: [u8; 32],
     shared: Weak<Shared>,
 }
 
@@ -765,15 +766,24 @@ impl CredentialAnswering {
         &self.remote
     }
 
-    /// The owner check that a save needs on this Mac: the card exactly as shown.
-    pub fn owner_action(&self) -> OwnerAction {
-        let card = &self.remote.card;
-        OwnerAction::SaveRemoteCredential {
-            qid: card.card.qid.clone(),
-            digest: card.digest.clone(),
-            asker: card.card.asker.name.clone(),
-            name: card.card.name.clone(),
-        }
+    /// Consent binds the exact credential values, destination and current vault session.
+    pub fn owner_action(
+        &self,
+        values: &[super::credential_request::AnswerValue],
+    ) -> Result<OwnerAction, AnswerError> {
+        let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+        let guard = lock(&shared.vault);
+        let vault = guard
+            .as_ref()
+            .filter(|vault| !vault.is_locked() && vault.epoch() == self.epoch)
+            .ok_or(AnswerError::Gone)?;
+        super::mac_credential_proof::can_save(
+            vault,
+            &self.remote.card,
+            &self.by,
+            values.to_vec(),
+            unix_now(),
+        )
     }
 
     /// Sign, seal, and post the answer. A save carries `values` (one for each field of the
@@ -784,25 +794,34 @@ impl CredentialAnswering {
         &self,
         choice: super::credential_request::Choice,
         values: Vec<super::credential_request::AnswerValue>,
-        _proof: Option<OwnerProof>,
+        proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
         use super::credential_request::{Answer, Choice, Error};
-        if choice == Choice::Save {
-            // The relay bearer and a local UI check do not supply an independently
-            // enrolled remote owner proof. Direct fills on the asking Mac still work.
-            return Err(AnswerError::Unbuildable);
-        }
         let card = &self.remote.card;
-        let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
-            |error| match error {
-                Error::Expired => AnswerError::Expired,
-                Error::Bounds | Error::Short => AnswerError::Unbuildable,
-                _ => AnswerError::NotOffered,
-            },
-        )?;
-        let message = answer.message(card).map_err(|_| AnswerError::Unbuildable)?;
-        let signature = self.client.sign(&message).map_err(|_| AnswerError::Sign)?;
-        answer.signature = crate::sync::encode_b64u(&signature);
+        let answer =
+            if choice == Choice::Save {
+                let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+                super::mac_credential_proof::prepare_live(
+                    &shared.vault,
+                    &self.epoch,
+                    &self.client,
+                    card,
+                    &self.by,
+                    values,
+                    proof,
+                )?
+            } else {
+                let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now())
+                    .map_err(|error| match error {
+                        Error::Expired => AnswerError::Expired,
+                        Error::Bounds | Error::Short => AnswerError::Unbuildable,
+                        _ => AnswerError::NotOffered,
+                    })?;
+                let message = answer.message(card).map_err(|_| AnswerError::Unbuildable)?;
+                let signature = self.client.sign(&message).map_err(|_| AnswerError::Sign)?;
+                answer.signature = crate::sync::encode_b64u(&signature);
+                answer
+            };
         let key = super::answer::key_named(&self.keys, &card.card.key_id)
             .ok_or(AnswerError::Unbuildable)?;
         let device_id = self.client.device_id().ok_or(AnswerError::Unbuildable)?;
@@ -2593,6 +2612,7 @@ impl Shared {
             vault.question_key().ok().flatten()
         };
         Ok(CredentialAnswering {
+            epoch: active.epoch,
             client: active.client.clone(),
             remote,
             by: active.me.uuid.clone(),

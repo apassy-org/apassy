@@ -1287,6 +1287,58 @@ fn standalone_link_binds_writer_key_and_retries_confirm_without_allocating_again
         relay.ok("POST", &path, &relay.owner_token, Some(&correct))["id"],
         added["id"]
     );
+    // A receiver restart can replay its original POST after owner confirmation.
+    // It receives the original pending metadata, including expiry; no new token,
+    // device, capsule or authority is minted.
+    assert_eq!(
+        relay.ok("POST", "/v1/devices/link", "", Some(&retry)),
+        pending
+    );
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&substituted),
+        409,
+        codes::CONFLICT,
+    );
+    let mut renamed = request.clone();
+    renamed["device_name"] = json!("Different device");
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&renamed),
+        409,
+        codes::CONFLICT,
+    );
+    let mut stripped = request.clone();
+    stripped
+        .as_object_mut()
+        .unwrap()
+        .remove("standalone_enrollment");
+    relay.fails(
+        "POST",
+        "/v1/devices/link",
+        None,
+        Some(&stripped),
+        409,
+        codes::CONFLICT,
+    );
+    relay.edit_vault_live(&format!(
+        "UPDATE device_link SET expires_at = 1 WHERE id = {}",
+        pending["id"]
+    ));
+    assert_ne!(
+        relay
+            .call("POST", "/v1/devices/link", None, Some(&request))
+            .0,
+        200
+    );
+    relay.edit_vault_live(&format!(
+        "UPDATE device_link SET expires_at = {} WHERE id = {}",
+        pending["expires_at"], pending["id"]
+    ));
     relay.ok(
         "DELETE",
         &format!("/v1/devices/{}", added["id"]),
@@ -1300,5 +1352,12 @@ fn standalone_link_binds_writer_key_and_retries_confirm_without_allocating_again
         Some(&correct),
         409,
         codes::CONFLICT,
+    );
+    assert_ne!(
+        relay
+            .call("POST", "/v1/devices/link", None, Some(&request))
+            .0,
+        200,
+        "a revoked device cannot resume its old confirmed link"
     );
 }

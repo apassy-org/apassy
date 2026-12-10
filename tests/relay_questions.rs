@@ -4089,13 +4089,254 @@ mod credential_requests {
         assert_eq!(world.request_state(request), CredentialRequestState::Open);
     }
 
+    #[test]
+    fn an_enrolled_mac_saves_exact_owner_confirmed_values_on_the_asking_mac() {
+        let world = world(true);
+        let worker_b = QuestionsWorker::start(
+            Arc::new(ApprovalQueue::new()),
+            Arc::clone(&world.shared_b),
+            OwnerGate::new(Arc::clone(&world.shared_b), None),
+            QuestionsConfig {
+                question_wait: Duration::from_secs(300),
+                tick: Duration::from_millis(50),
+                device_name: "Synthetic Mac mini".into(),
+                ..fast_polls()
+            },
+        );
+        let request = world.credential_request("Synthetic Mac supplied client");
+        let start = Instant::now();
+        let answering = loop {
+            let view = worker_b.view();
+            if let Some(shown) = view
+                .remote_credentials
+                .iter()
+                .find(|r| r.card.card.request_id == request.to_string())
+            {
+                break worker_b.credential_answering(shown.id).unwrap();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "B did not receive credential card"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let exact = values(CLIENT_SECRET);
+        assert_eq!(
+            answering
+                .send(credential::Choice::Save, exact.clone(), None)
+                .unwrap_err(),
+            AnswerError::NeedsOwnerCheck
+        );
+        let gate = OwnerGate::new(Arc::clone(&world.shared_b), None);
+        let proof = gate
+            .authorize(
+                answering.owner_action(&exact).unwrap(),
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap();
+        assert_eq!(
+            answering
+                .send(
+                    credential::Choice::Save,
+                    values("FAKE-changed-after-owner-check"),
+                    Some(proof)
+                )
+                .unwrap_err(),
+            AnswerError::NeedsOwnerCheck
+        );
+        assert_eq!(world.request_state(request), CredentialRequestState::Open);
+        let proof = gate
+            .authorize(
+                answering.owner_action(&exact).unwrap(),
+                OwnerCheck::passphrase(PASS),
+            )
+            .unwrap();
+        answering
+            .send(credential::Choice::Save, exact, Some(proof))
+            .expect("normal enrolled Mac sender");
+        let start = Instant::now();
+        while world.request_state(request) == CredentialRequestState::Open {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the asking Mac did not save"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        world.with_a(|vault| {
+            let saved = vault.credential_request(request).unwrap();
+            assert_eq!(saved.state, CredentialRequestState::Saved);
+            let item = saved.item_id.unwrap();
+            let binding = vault.process_binding(item).unwrap().unwrap();
+            assert_eq!(
+                vault.reveal(item, &binding.field).unwrap().expose(),
+                CLIENT_SECRET
+            );
+            assert!(!format!("{:?}", vault.recent_activity(100).unwrap()).contains(CLIENT_SECRET));
+        });
+        let b = world.mac_b();
+        let qid = &answering.request().card.card.qid;
+        let client_a = world.with_a(|vault| {
+            QuestionsClient::from_membership(&questions_membership(vault).unwrap().unwrap())
+                .unwrap()
+        });
+        let posted = client_a.answers(qid, 0, Duration::ZERO).unwrap();
+        assert_eq!(
+            posted.answers.len(),
+            1,
+            "changed or unchecked values were never posted"
+        );
+        let record = &posted.answers[0];
+        let plain = record
+            .sealed()
+            .open(
+                &b.keys[0],
+                &answer_aad(&world.team, qid, &record.key_id, record.device_id),
+            )
+            .unwrap();
+        let answer = credential::Answer::parse(&plain).unwrap();
+        assert_eq!(answer.v, 3);
+        assert!(decode_b64u(&answer.signature).unwrap().starts_with(b"AMC2"));
+        assert_eq!(answer.values[0].value.expose(), CLIENT_ID);
+        assert_eq!(answer.values[1].value.expose(), CLIENT_SECRET);
+        drop(worker_b);
+    }
+
+    #[test]
+    fn a_prepared_mac_credential_save_is_refused_after_origin_root_revocation() {
+        use apassy::sync::standalone_authority::{Action, Authority, RootPin, SignedRecord};
+        use apassy::sync::{RelayUrl, post_json};
+        use serde_json::{Value, json};
+        let world = world(true);
+        let b = world.mac_b();
+        let request = world.credential_request("Synthetic revoked Mac client");
+        let card = b.next_credential(&world.vault_id(), &[]);
+        let exact = values(CLIENT_SECRET);
+        let (action, epoch) = world.with_b(|vault| {
+            (
+                apassy::questions::mac_credential_proof::can_save(
+                    vault,
+                    &card,
+                    &b.uuid,
+                    exact.clone(),
+                    now(),
+                )
+                .unwrap(),
+                vault.epoch(),
+            )
+        });
+        let proof = OwnerGate::new(Arc::clone(&world.shared_b), None)
+            .authorize(action, OwnerCheck::passphrase(PASS))
+            .unwrap();
+        let prepared = apassy::questions::mac_credential_proof::prepare_live(
+            &world.shared_b,
+            &epoch,
+            &b.client,
+            &card,
+            &b.uuid,
+            exact,
+            Some(proof),
+        )
+        .unwrap();
+        let sender = world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap());
+        let sender_id = b.client.device_id().unwrap();
+        let owner = world.with_a(standalone_sync::owner);
+        let root_membership = world.with_a(|vault| questions_membership(vault).unwrap().unwrap());
+        let origin = RelayUrl::parse(&world.relay.url).unwrap();
+        let post = |path: &str, body: Value| {
+            let (status, bytes) = post_json(
+                &origin,
+                path,
+                &serde_json::to_vec(&body).unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(status, 200);
+            let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope["ok"], true);
+            envelope["result"].clone()
+        };
+        let challenge = post(
+            "/v1/auth/challenge",
+            json!({
+                "team_id": world.team, "public_key": encode_b64u(&root_membership.public_key), "standalone_sync": true,
+            }),
+        );
+        let known = &challenge["standalone_authority"];
+        let pin: RootPin = serde_json::from_value(known["pin"].clone()).unwrap();
+        let records: Vec<SignedRecord> = serde_json::from_value(known["records"].clone()).unwrap();
+        assert_eq!(
+            known["root_public_key"].as_str(),
+            Some(owner.public_key().as_str())
+        );
+        let mut authority = Authority::bootstrap(pin, &owner.public_key(), &records).unwrap();
+        assert!(authority.live_writer(sender_id).is_some());
+        let revoke = owner
+            .sign_record(
+                authority
+                    .next_record(Action::Revoke {
+                        device_id: sender_id,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        authority.apply(std::slice::from_ref(&revoke)).unwrap();
+        let published = post(
+            "/v1/standalone/authority",
+            json!({"team_id": world.team, "records": [revoke]}),
+        );
+        assert_eq!(
+            published["records"].as_array().unwrap().len(),
+            authority.records().len()
+        );
+        assert!(authority.live_writer(sender_id).is_none());
+        // No generic relay-row or local trusted-row cleanup hides the live root check.
+        assert_eq!(
+            world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap()),
+            sender
+        );
+        assert!(world.relay.devices().contains(&sender_id));
+        b.post_credential(&card, &prepared)
+            .expect("generic carrier still accepts the bytes");
+        let lines = world.wait_credential_lines(1);
+        assert!(lines[0].contains("did not count"), "{lines:?}");
+        assert_eq!(world.request_state(request), CredentialRequestState::Open);
+        assert_eq!(
+            world.with_a(|vault| vault.trusted_device(&b.uuid).unwrap().unwrap()),
+            sender
+        );
+        assert!(world.relay.devices().contains(&sender_id));
+    }
+
     /// Another Mac can read the card and dismiss it. A local owner check does not
     /// enroll that Mac for remote Save, so neither checked nor unchecked Save is sent.
     #[test]
-    fn another_mac_refuses_remote_save_even_after_its_owner_check() {
+    fn a_generic_questions_mac_cannot_offer_remote_save_but_can_dismiss() {
         let world = world(true);
         let vault_id = world.vault_id();
         let b = world.mac_b();
+        // This is a genuine Questions-only join, with no protected standalone writer.
+        let code = b.client.create_link().unwrap();
+        let pending = PendingJoin::request(&code.link, "", "Generic Questions Mac").unwrap();
+        let links = b.client.pending_links(Some(&code)).unwrap();
+        b.client.confirm_link(&links[0]).unwrap();
+        let joined = pending.poll().unwrap().unwrap();
+        let member = joined.member();
+        let membership = RelayMembership {
+            team_id: world.team.clone(),
+            relay_url: member.relay_url().into(),
+            device_id: member.device_id().unwrap(),
+            public_key: member.public_key().to_vec(),
+            key_pkcs8: joined.key_pkcs8().unwrap(),
+            purposes: BTreeSet::from([MembershipPurpose::Questions]),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        };
+        world.with_a(|vault| {
+            vault.remove_relay_membership(&world.team).unwrap();
+            join_questions_team(vault, &membership, "Generic Questions Mac").unwrap();
+        });
+        world.worker.forget();
         let key = &b.keys[0];
         let created_at = now();
         let qid = apassy::questions::envelope::new_qid().unwrap();
@@ -4153,16 +4394,11 @@ mod credential_requests {
             answering
                 .send(credential::Choice::Save, values(CLIENT_SECRET), None)
                 .unwrap_err(),
-            AnswerError::Unbuildable
+            AnswerError::NeedsOwnerCheck
         );
-        let proof = OwnerGate::new(Arc::clone(&world.shared_a), None)
-            .authorize(answering.owner_action(), OwnerCheck::passphrase(PASS))
-            .expect("owner check on A");
         assert_eq!(
-            answering
-                .send(credential::Choice::Save, values(CLIENT_SECRET), Some(proof))
-                .unwrap_err(),
-            AnswerError::Unbuildable
+            answering.owner_action(&values(CLIENT_SECRET)).unwrap_err(),
+            AnswerError::PostQuantumEnrollmentRequired
         );
         let refused = b
             .client
@@ -4189,11 +4425,12 @@ mod credential_requests {
             )
             .expect("opens");
         let answer = credential::Answer::parse(&plain).expect("parses");
-        let mac_a = b
-            .devices
-            .iter()
-            .find(|device| device.relay_devices.get(&world.team) == Some(&record.device_id))
-            .expect("A's row");
+        let mac_a = world.with_a(|vault| {
+            vault
+                .trusted_device_by_relay_id(&world.team, record.device_id)
+                .unwrap()
+                .unwrap()
+        });
         let verified = VerifiedCard {
             card: card.clone(),
             body,

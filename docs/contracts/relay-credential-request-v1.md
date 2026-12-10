@@ -32,7 +32,7 @@ a feed part. MUST and MUST NOT are implementation requirements.
   answer with the stamped relay device number of the answering device, settle as in questions.
 - `to` is `member` only.
 - Every plaintext names `protocol: "apassy-credential-request"`, `v: 1` (or `v: 2` for an
-  enrolled iPhone save answer), and `part`
+  enrolled iPhone save answer or `v: 3` for an eligible Mac save), and `part`
   (`card`, `answer`, `settle`). A reader checks these three before any other parser. A run or
   access parser never takes such a plaintext, and this parser takes no other: a card without this
   protocol goes to the run parser, and an unknown protocol, version, or part is refused.
@@ -133,8 +133,9 @@ The sealed plaintext is exactly (the vector `save.json`, values synthetic):
   characters."
 - `item_name` equals the card's `name` in v1.
 - The original data/metadata budget is unchanged: re-encoding the answer with a 96-character
-  signature must fit 8192 bytes. The actual signature is at most 4418 b64u characters (3313
-  bytes: `APQ2` plus a 3309-byte ML-DSA-65 signature). The padded plaintext ceiling is 16384
+  signature must fit 8192 bytes. The actual signature is at most 4515 b64u characters for a Mac (3386
+  bytes maximum: `AMC2`, one DER-length byte, up to 72 DER bytes and a 3309-byte
+  ML-DSA-65 signature); a phone proof is at most 4418 characters (3313 bytes). The padded plaintext ceiling is 16384
   bytes, and the relay ciphertext ceiling is 16400. The extra space cannot hold more values.
   A device checks the data budget before it asks for Face ID or Touch ID; too long: "paste it
   on the Mac".
@@ -153,7 +154,7 @@ digest of every value. Signing keys:
 | Device | `save` | `dismiss` |
 | --- | --- | --- |
 | iPhone | active enrolled device only: hardware ML-DSA-65 owner proof after Face ID, as below; missing enrollment requires reconnecting | its relay `sign_key` |
-| Another Mac | unsupported until a separately scoped Mac credential owner-proof adapter is enrolled; the relay bearer and a local check are insufficient | its relay `sign_key` |
+| Another Mac | current independently owner-pinned standalone writer: fresh local consent and separate typed `AMC2` co-signature, as below; generic memberships fail closed | its relay `sign_key` |
 | Apple Watch | never: the watch shows no credential request, and the Mac refuses a `watch` row | never |
 
 For an explicitly enrolled iPhone, the answer has `v: 2`, and `signature` is canonical b64u
@@ -169,9 +170,29 @@ projection before invoking the hardware provider. Missing hardware never falls b
 Unenrolled remote saves are refused before signing/sending with `owner_approval_required` and
 an instruction to reconnect with owner approval. Classical historical save data remains
 readable and independently verifiable but cannot grant live authority. All dismissals use v1;
-v2 is invalid for a dismissal or a Mac save. Available save routes are an enrolled iPhone or
-a direct local fill on the asking Mac. A remote Mac save is blocked at both sender and receiver;
-the local direct-fill route is unchanged.
+v2 is invalid for a dismissal or a Mac save; v3 is invalid for a dismissal or an iPhone save.
+Available save routes are an enrolled iPhone, an eligible independently enrolled Mac, or a
+direct local fill on the asking Mac. Generic remote Mac memberships remain unsupported.
+
+An eligible Mac answer has `v: 3` and canonical b64u `signature` containing `AMC2`, a
+one-byte P-256 DER length, that DER signature over `answer_message`, and a 3309-byte
+ML-DSA-65 signature by its existing protected standalone writer co-key. It introduces no
+new root or arbitrary-byte signing API. Its typed transcript starts with
+`apassy.owner.mac-credential-save.v2.mldsa65\0`, then u32be-length-prefixed origin, team,
+authority root fingerprint, vault ID, sender UUID, sender P-256 key, sender ML-DSA key,
+recipient UUID, recipient P-256 key, and the complete canonical `answer_message`; it ends
+with u64be authority epoch, sender relay ID and recipient relay ID. Thus every value digest,
+field/card binding, expiry and preparation time is covered. `AMR2` run and `APQ2` phone
+proofs are refused, including signatures rewrapped under the credential marker.
+
+The sender requires a fresh local Touch ID, passphrase or polkit `OwnerProof` naming the
+card digest, exact value digests, expiry and target key in the current vault session. Both
+sender and receiver obtain fresh authenticated standalone authority readback outside the
+vault mutex, then recheck the session, exact origin/team/membership and device mappings
+under the mutex. The protected authority must authorize both current writer identities;
+restore barriers, revocation, key replacement or missing protected enrollment fail closed.
+The receiver carries a private verified result into the final under-lock check before saving.
+Local direct fill and non-authority dismissals do not need this remote proof.
 
 `time` is set just before the signature. Freshness at the asking Mac:
 `now-55 <= time <= now+5`, `created_at <= time < expires_at`, `now < expires_at`. The same signed

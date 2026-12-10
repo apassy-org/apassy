@@ -118,9 +118,10 @@ including denials, before selecting any signing algorithm.
 Run/Connect denial and other non-authority actions continue to use the relay key;
 they do not invoke the biometric signer. Feed removal of `never` or `always_ask`
 rows requires an enrolled phone proof with purpose `feed-remove`; removing an
-`only` row remains a relay-key operation. Credential Save requires an enrolled
-phone proof with purpose `credential-save`. Neither surface admits remote Mac or
-Watch grants. External website passkeys are unchanged.
+`only` row remains a relay-key operation. An iPhone Credential Save requires an enrolled
+phone proof with purpose `credential-save`. Feed grants never admit remote Mac or Watch.
+Credential Save also has the separately scoped Mac route below; Watch never grants it.
+External website passkeys are unchanged.
 
 The remote Mac run path uses a separate typed `AMR2` proof containing P-256 and
 ML-DSA signatures. Both live owner-gate entry points invoke
@@ -134,6 +135,15 @@ vault, team, sender and recipient identities, canonical run choice, question ID,
 digest and timestamp. Unsupported or unenrolled Mac memberships fail closed.
 The phone proof verifier never accepts a Mac proof. This route does not widen
 Watch permissions or authorize Mac Connect, credential Save or feed actions.
+
+The distinct Mac credential route uses `AMC2` and inner answer v3, never the `AMR2`
+run proof. It reuses the same protected standalone authority and fresh-readback/session
+checks, but its private typed transcript has domain
+`apassy.owner.mac-credential-save.v2.mldsa65\0` and binds the exact credential answer,
+including values, expiry and current sender/recipient mapping. Fresh local consent also
+names the value digests and destination key. Its receiver revalidates the private fresh
+result under the vault lock immediately before saving. Generic memberships fail closed;
+see [credential request](relay-credential-request-v1.md#4-answer) for its wire contract.
 
 Run/Connect keep the existing versioned answer plaintext and place the typed APQ2
 proof in its signature field. A remote phone grant always requires the enrolled

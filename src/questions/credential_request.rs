@@ -635,7 +635,8 @@ impl Answer {
             .saturating_sub(self.signature.len())
             .saturating_add(96)
             > MAX_LEGACY_ANSWER_BYTES
-            || self.signature.len() > (super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3)
+            || self.signature.len()
+                > (crate::questions::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3)
         {
             return Err(Error::Bounds);
         }
@@ -927,7 +928,7 @@ mod tests {
         answer.values_digest = hex(&values_digest(&answer.values).unwrap());
         assert_eq!(answer.check(&card, answer.time), Ok(()));
         answer.signature =
-            "A".repeat((super::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3));
+            "A".repeat((crate::questions::mac_credential_proof::MAX_PROOF_BYTES * 4).div_ceil(3));
         assert_eq!(answer.check(&card, answer.time), Ok(()));
         assert!(padded(&serde_json::to_vec(&answer).unwrap()).is_ok());
         answer.signature.push('A');

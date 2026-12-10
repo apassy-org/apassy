@@ -398,11 +398,32 @@ fn read_answers(shared: &Shared, active: &Active, qid: &str, entry: &mut Publish
             continue;
         };
         drop(plaintext);
+        // Fresh authenticated readback must happen outside the vault mutex. The
+        // private receipt is rebound and checked under the mutex before saving.
+        let mac_proof = if answer.kind == Choice::Save && answer.v == 3 {
+            super::mac_credential_proof::verify_live(
+                &shared.vault,
+                &active.epoch,
+                &entry.card,
+                &answer,
+                record.device_id,
+            )
+            .ok()
+        } else {
+            None
+        };
         let mut guard = lock(&shared.vault);
         let Some(vault) = Shared::vault_of(&mut guard, active) else {
             return;
         };
-        let result = apply(vault, active, &entry.card, answer, record.device_id);
+        let result = apply(
+            vault,
+            active,
+            &entry.card,
+            answer,
+            record.device_id,
+            mac_proof,
+        );
         drop(guard);
         match result {
             Ok(device) => {
@@ -477,6 +498,7 @@ fn apply(
     card: &VerifiedCard,
     answer: Answer,
     device_id: u64,
+    mac_proof: Option<super::mac_credential_proof::VerifiedMacCredential>,
 ) -> Result<(String, String, DeviceKind), &'static str> {
     let c = &card.card;
     let devices = vault.trusted_devices().unwrap_or_default();
@@ -507,13 +529,6 @@ fn apply(
         );
     };
     let name = super::worker::answered_on_label(&sender);
-    if answer.kind == Choice::Save && sender.kind != TrustedDeviceKind::Iphone {
-        return refuse(
-            vault,
-            &name,
-            "remote saves require an enrolled iPhone; paste on the asking Mac",
-        );
-    }
     let (kind, key) = match (sender.kind, answer.kind) {
         (TrustedDeviceKind::Watch, _) => {
             return refuse(vault, &name, "an Apple Watch cannot answer it");
@@ -533,7 +548,18 @@ fn apply(
     let Some(key) = key else {
         return refuse(vault, &name, "the device has no key for this answer");
     };
-    let verified = if answer.kind == Choice::Save {
+    let verified = if answer.kind == Choice::Save && sender.kind == TrustedDeviceKind::Mac {
+        let Some(proof) = mac_proof else {
+            return refuse(
+                vault,
+                &name,
+                "this Mac has no current enrolled credential proof; use the asking Mac or an enrolled iPhone",
+            );
+        };
+        proof
+            .check(vault, card, &answer, &sender)
+            .map_err(|_| protocol::Error::Signature)
+    } else if answer.kind == Choice::Save {
         let Ok(Some(enrollment)) = vault.owner_approval_enrollment(&sender.uuid) else {
             return refuse(
                 vault,

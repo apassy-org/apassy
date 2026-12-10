@@ -7,8 +7,8 @@
 //! - **A request of this Mac**: Save adds one item with the origin of the request and
 //!   needs no owner check (a new item moves no authority), as a paste always did.
 //! - **A request of another Mac of the vault** (contract relay-credential-request-v1):
-//!   Save is unavailable until a scoped Mac owner-proof adapter is enrolled. Paste on
-//!   the asking Mac or use an enrolled iPhone. Not Now still dismisses it there.
+//!   Save requires the current standalone writer enrollment and fresh local owner
+//!   consent to these values. Not Now still dismisses it there.
 //!
 //! The typed values are secret: Debug shows none, and another selection, an answer, a
 //! lock, and a drop erase them. No value goes to a log, a notification, or a status line.
@@ -22,8 +22,9 @@ use super::folders::FolderTree;
 use super::kit::{self, Font, Tone};
 use crate::broker::approvals::PendingRun;
 use crate::desktop::DesktopApp;
+use crate::desktop::owner_check::OwnerRequest;
 use crate::questions::RemoteCredential;
-use crate::questions::credential_request::{CardField, Choice};
+use crate::questions::credential_request::{AnswerValue, CardField, Choice, SecretText};
 use crate::vault::SecretValue;
 use crate::vault::agent_items::CredentialRequest;
 use crate::vault::request_fields::RequestField;
@@ -83,6 +84,22 @@ impl Form {
             && self.values.iter().zip(fields).any(|(value, field)| {
                 field.secret && value.trim().len() < crate::vault::request_fields::MIN_SECRET_BYTES
             })
+    }
+
+    fn answer_values(&self, owner: Owner, fields: &[CardField]) -> Option<Vec<AnswerValue>> {
+        if !self.filled(owner, fields.len()) || self.short_secret(owner, fields) {
+            return None;
+        }
+        Some(
+            fields
+                .iter()
+                .zip(&self.values)
+                .map(|(field, value)| AnswerValue {
+                    name: field.name.clone(),
+                    value: SecretText::new(value.trim().to_owned()),
+                })
+                .collect(),
+        )
     }
 
     /// Every field of `owner` has a value.
@@ -394,7 +411,7 @@ pub(super) fn remote_detail(
     answer
 }
 
-/// A remote Mac Save has no enrolled credential owner adapter. Not Now still goes at once.
+/// Save asks for consent to the exact form; Not Now still goes at once.
 pub(super) fn apply_remote(
     app: &mut DesktopApp,
     ctx: &egui::Context,
@@ -408,27 +425,48 @@ pub(super) fn apply_remote(
             app.send_remote_credential(remote.id, Choice::Dismiss, None);
         }
         RequestAnswer::Save => {
-            app.ui.decisions.fields.erase();
-            forget_fields(ctx);
-            app.set_err("Saving credentials from another Mac is not supported without an enrolled owner key. Paste on the asking Mac or use an enrolled iPhone. Nothing was sent.");
+            let Some(values) = app
+                .ui
+                .decisions
+                .fields
+                .answer_values(Owner::Remote(remote.id), &remote.card.card.fields)
+            else {
+                app.set_err(
+                    "Fill every field; a secret needs at least 4 characters. Nothing was sent.",
+                );
+                return;
+            };
+            let Some(questions) = &app.owner.questions else {
+                app.set_err("Questions through the relay are not running. Nothing was sent.");
+                return;
+            };
+            let action = questions
+                .credential_answering(remote.id)
+                .and_then(|answering| answering.owner_action(&values));
+            drop(values);
+            match action {
+                Ok(action) => app.ask_owner(
+                    OwnerRequest::SaveRemoteCredential {
+                        remote_id: remote.id,
+                        action,
+                    },
+                    Some(ctx),
+                ),
+                Err(error) => app.set_err(error.message()),
+            }
         }
     }
 }
 
 impl DesktopApp {
     /// Send the answer to the credential request `remote_id` of another Mac on a thread of
-    /// its own. Remote Mac saves fail before signing; a dismissal needs no owner proof.
+    /// its own. The proof must name these exact values; a dismissal needs none.
     pub(crate) fn send_remote_credential(
         &mut self,
         remote_id: u64,
         choice: Choice,
         proof: Option<crate::broker::approvals::OwnerProof>,
     ) {
-        if choice == Choice::Save {
-            self.ui.decisions.fields.erase();
-            self.set_err("Saving credentials from another Mac is not supported without an enrolled owner key. Paste on the asking Mac or use an enrolled iPhone. Nothing was sent.");
-            return;
-        }
         let Some(questions) = &self.owner.questions else {
             self.set_err("Questions through the relay are not running. Nothing was sent.");
             return;
@@ -440,7 +478,21 @@ impl DesktopApp {
                 return;
             }
         };
-        self.spawn_credential_answer(move || answering.send(choice, Vec::new(), proof));
+        let values = if choice == Choice::Save {
+            let values = self.ui.decisions.fields.answer_values(
+                Owner::Remote(remote_id),
+                &answering.request().card.card.fields,
+            );
+            self.ui.decisions.fields.erase();
+            let Some(values) = values else {
+                self.set_err("The credential form changed. Nothing was sent.");
+                return;
+            };
+            values
+        } else {
+            Vec::new()
+        };
+        self.spawn_credential_answer(move || answering.send(choice, values, proof));
     }
 }
 
