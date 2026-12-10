@@ -227,7 +227,7 @@ struct OpenVaultSheet: View {
                         Button { Task { await model.choose(place) } } label: {
                             placeRow(place)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .disabled(model.busy || !["here", "ready"].contains(place.state))
                     }
                 }
