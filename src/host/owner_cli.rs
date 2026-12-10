@@ -257,6 +257,7 @@ impl CliHost {
     }
 
     /// A command line request is in progress: an open connection, a card, or native work.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn update_busy(&self) -> bool {
         self.socket.as_ref().is_some_and(OwnerSocket::update_busy)
             || self.native.card.is_some()
@@ -379,6 +380,7 @@ const CANCELLED: &str = "The owner check closed before it passed. Apassy did not
 pub(crate) const BUSY: &str = "Another owner check is open in Apassy. Finish it, then try again.";
 pub(crate) const SESSION_OPEN: &str = "A command-line session is open. It ends after 30 idle minutes, after 12 hours, or when the vault locks.";
 pub(crate) const LOCKED: &str = "The vault is locked. Every command-line session ended.";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const PASSPHRASE_CHANGED: &str = "The passphrase is changed. Old backups still need the old passphrase. Start a new session with apassy login.";
 
 #[derive(Clone, Copy)]
@@ -2684,6 +2686,7 @@ fn complete_card(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const BACKUP_WRITTEN: &str =
     "The backup is written. The vault is locked, and the command-line session ended.";
 
