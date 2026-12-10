@@ -82,6 +82,7 @@ pub struct Feed {
     plan: Option<StorePlan>,
     next: Option<Instant>,
     next_shares: Option<Instant>,
+    shares_at: Option<Instant>,
     watched_until: Option<Instant>,
     visible: bool,
     needs_refresh: bool,
@@ -125,6 +126,7 @@ impl Feed {
             plan: None,
             next: None,
             next_shares: None,
+            shares_at: None,
             watched_until: None,
             visible: false,
             needs_refresh: false,
@@ -146,13 +148,20 @@ impl Feed {
         self.wake();
     }
 
-    /// Select how often the feed reads shares.
+    /// Select how often the feed reads shares: every minute while an owner window is visible,
+    /// every 30 minutes otherwise. A window that appears brings the next read forward, but
+    /// never to less than a minute after the last one, so windows that flicker send no requests.
     pub(crate) fn set_visible(&mut self, visible: bool) -> bool {
         if self.visible == visible {
             return false;
         }
         self.visible = visible;
-        self.next_shares = None;
+        if visible {
+            self.next_shares = self
+                .next_shares
+                .zip(self.shares_at)
+                .map(|(next, at)| next.min(at + RETRY));
+        }
         true
     }
 
@@ -401,6 +410,7 @@ impl Feed {
             self.next = Some(now + every);
         }
         if refresh_shares {
+            self.shares_at = Some(now);
             self.next_shares = Some(now + if self.visible { RETRY } else { REFRESH });
         }
         self.relays = links;
@@ -535,6 +545,39 @@ mod tests {
                 .checks
                 .quiet("shared", "head", first + Duration::from_secs(600))
         );
+        feed.stop().join().unwrap();
+    }
+
+    #[test]
+    fn a_visible_window_reads_shares_sooner_but_at_most_once_a_minute() {
+        let host = Host::idle();
+        let mut feed = Feed::spawn(host.connect_session(), Arc::new(|_| {}));
+        // Without a signal the feed uses the hidden rate.
+        assert!(!feed.visible);
+        assert!(!feed.set_visible(false));
+
+        // No read yet: the next poll reads at once in both states.
+        assert!(feed.set_visible(true));
+        assert_eq!(feed.next_shares, None);
+        assert!(feed.set_visible(false));
+
+        let read = Instant::now();
+        feed.shares_at = Some(read);
+        feed.next_shares = Some(read + REFRESH);
+        assert!(feed.set_visible(true));
+        assert_eq!(feed.next_shares, Some(read + RETRY));
+        // Hiding keeps the time; showing again does not bring it forward.
+        assert!(feed.set_visible(false));
+        assert_eq!(feed.next_shares, Some(read + RETRY));
+        assert!(feed.set_visible(true));
+        assert_eq!(feed.next_shares, Some(read + RETRY));
+        assert!(!feed.set_visible(true));
+
+        // An earlier time, for example a retry after an error, stays.
+        feed.set_visible(false);
+        feed.next_shares = Some(read + Duration::from_secs(5));
+        feed.set_visible(true);
+        assert_eq!(feed.next_shares, Some(read + Duration::from_secs(5)));
         feed.stop().join().unwrap();
     }
 

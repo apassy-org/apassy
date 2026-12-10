@@ -11,6 +11,7 @@
 | `unlock_touch_id` | None | Session, or `cancelled`, `unavailable`, or `needs_passphrase` |
 | `lock` | None | Session |
 | `activity` | None | `{}`. Resets the auto-lock idle timer. |
+| `window_visibility` | `{"visible":true}` | `{}`. The app sends it when the main window or Settings appears or disappears. While one is visible, the account feed reads shares every minute (at most once a minute); otherwise, and when the app never sends it, every 30 minutes. |
 
 `vault_create` requires at least 12 UTF-8 bytes in the passphrase
 (`MIN_PASSPHRASE_BYTES`). A passphrase below the minimum returns `invalid_input`.
