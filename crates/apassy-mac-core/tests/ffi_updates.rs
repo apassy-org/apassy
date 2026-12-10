@@ -237,6 +237,15 @@ impl Client {
         }
     }
 
+    /// The worker is busy until it rechecks a restored stage after start.
+    fn download(&self) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while self.call(json!({"op":"updates_download"}))["ok"] != true {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn ready(&self) {
         self.check();
         self.restartable_stage();
@@ -656,7 +665,7 @@ fn session_responds_while_the_download_is_blocked() {
     let (enter, entered) = mpsc::channel();
     let (release, released) = mpsc::channel();
     *fake.download_gate.lock().unwrap() = Some((enter, released));
-    client.ok(json!({"op":"updates_download"}));
+    client.download();
     entered.recv_timeout(Duration::from_secs(8)).unwrap();
     client.wait_for("downloading");
     let started = Instant::now();
@@ -673,7 +682,7 @@ fn an_incompatible_update_has_a_minimum_version_and_no_retry_error() {
     std::fs::write(dir.path().join("update.json"), r#"{"auto_check":false}"#).unwrap();
     let (client, fake) = clients(dir.path());
     fake.old_macos.store(true, Ordering::SeqCst);
-    client.ok(json!({"op":"updates_download"}));
+    client.download();
     let status = client.wait_for("requires_macos");
     assert_eq!(status["minimum_macos"], "26");
     assert_eq!(status["retry_download"], false);

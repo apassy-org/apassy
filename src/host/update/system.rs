@@ -1080,7 +1080,7 @@ pub(super) fn native_bundle_can_update(data_dir: &Path) -> bool {
         return false;
     };
     let info = bundle.info_dictionary();
-    let string = |key| info.find(&CFString::new(key))?.downcast::<CFString>();
+    let string = |key| info.find(CFString::new(key))?.downcast::<CFString>();
     let matches = |key, expected| string(key).is_some_and(|value| value == CFString::new(expected));
     matches("CFBundleIdentifier", BUNDLE_ID)
         && matches("ApassyMacUI", "swiftui")
