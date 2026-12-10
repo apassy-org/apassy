@@ -113,10 +113,13 @@ impl State {
         }
     }
 
+    /// The cancel ends the relay calls of a running upload first. Then the join runs
+    /// without the mutex of the handle.
     pub(super) fn shutdown(&self) {
         self.cancel();
         lock(&self.send).take();
-        if let Some(worker) = lock(&self.worker).take() {
+        let worker = lock(&self.worker).take();
+        if let Some(worker) = worker {
             let _ = worker.join();
         }
     }

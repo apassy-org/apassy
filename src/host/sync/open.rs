@@ -16,7 +16,9 @@ use zeroize::Zeroizing;
 
 use crate::broker::approvals::{CheckMethod, OwnerAction, OwnerAuthError};
 use crate::connect::{AccountSession, ConnectError, Follow, SessionState, VaultStoreView};
-use crate::host::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
+use crate::host::owner_prompt::{
+    OwnerPrompt, PromptContext, authorize_prompted, authorize_touch_id_prompted,
+};
 use crate::host::{Host, Topic, Waker};
 use crate::native::AuthCancel;
 use crate::questions::access_request::display_text;
@@ -189,6 +191,9 @@ struct Fence {
     path: Option<PathBuf>,
     epoch: Option<[u8; 32]>,
     generation: u64,
+    /// A lock click pushes the last change: the vault is out of the slot, so it looks
+    /// absent, but it is locking ([`Host::lock_is_pushing`]).
+    locking: bool,
 }
 
 impl Fence {
@@ -197,8 +202,13 @@ impl Fence {
             path: host.session.vault_path(),
             epoch: host.session.epoch(),
             generation: host.session.owner_window.generation(),
+            locking: host.lock_is_pushing(),
         }
     }
+}
+
+fn locking() -> Error {
+    Error::new("busy", "Apassy is locking. Try again in a moment.")
 }
 
 struct Attempt {
@@ -353,6 +363,10 @@ impl OpenDesk {
             .as_ref()
             .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()));
         let host_guard = lock(host);
+        // The push of a lock click needs the account session that a start step closes.
+        if host_guard.lock_is_pushing() {
+            return Err(locking());
+        }
         if let Some((path, real)) = file.as_ref().zip(real.as_ref()) {
             let homes: Vec<PathBuf> = self
                 .home
@@ -463,6 +477,9 @@ impl OpenDesk {
         action: Action,
     ) -> Result<()> {
         let host_guard = lock(host);
+        if host_guard.lock_is_pushing() {
+            return Err(locking());
+        }
         let mut state = lock(&self.shared.state);
         if state.stopped {
             return Err(Error::cancelled());
@@ -559,7 +576,9 @@ impl OpenDesk {
         self.cancel();
         self.clear(|_| true);
         let _ = self.sender.send(Message::Stop);
-        if let Some(thread) = lock(&self.thread).take() {
+        // Take the handle out first: the join runs without the mutex.
+        let thread = lock(&self.thread).take();
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
     }
@@ -1041,7 +1060,13 @@ impl Worker {
         attempt: &Arc<Attempt>,
         local: &mut Local,
     ) -> Result<()> {
-        attempt.check(&lock(host))?;
+        {
+            let host = lock(host);
+            if host.lock_is_pushing() {
+                return Err(locking());
+            }
+            attempt.check(&host)?;
+        }
         let account = &attempt.account;
         if !account.has_account() {
             return Err(ConnectError::NoAccount.into());
@@ -1057,6 +1082,8 @@ impl Worker {
                 let host = lock(host);
                 let mut start = lock(&attempt.start);
                 *start = account.start_epoch();
+                // A vault unlocked (or a lock click begun) meanwhile changes the fence:
+                // the start step ends and the next poll follows that vault again.
                 if attempt.check_cancel().is_err() || attempt.fence != Fence::of(&host) {
                     drop(start);
                     attempt.end_start();
@@ -1431,32 +1458,29 @@ impl Worker {
         }
         let visible = attempt.clone();
         let prompt = &self.shared.prompt;
-        // After #246 and s10-12-4-owner-prompt.patch: when `has_vault` is false, call
-        // `authorize_touch_id_prompted(prompt, &gate, &action, context, &AuthCancel::new())`
-        // instead (no passphrase field, no fallback). Until then the gate refuses a
-        // passphrase without a vault, and the closure below refuses Use Passphrase.
-        let proof = authorize_prompted(
-            prompt,
-            &gate,
-            &action,
-            Arc::new(PromptContext {
-                attempt: id,
-                subject: "open",
-                item: None,
-                question: None,
-                deadline: prompt.deadline(),
-                still_shown: Box::new(move || visible.check_cancel().is_ok()),
-            }),
-            false,
-            &AuthCancel::new(),
-            || {
-                if has_vault {
-                    Ok(())
-                } else {
-                    Err(OwnerAuthError::Cancelled)
-                }
-            },
-        )
+        let context = Arc::new(PromptContext {
+            attempt: id,
+            subject: "open",
+            item: None,
+            question: None,
+            deadline: prompt.deadline(),
+            still_shown: Box::new(move || visible.check_cancel().is_ok()),
+        });
+        // Without a vault there is no passphrase to check: the prompt shows no
+        // passphrase field and has no passphrase fallback (fail closed).
+        let proof = if has_vault {
+            authorize_prompted(
+                prompt,
+                &gate,
+                &action,
+                context,
+                false,
+                &AuthCancel::new(),
+                || Ok(()),
+            )
+        } else {
+            authorize_touch_id_prompted(prompt, &gate, &action, context, &AuthCancel::new())
+        }
         .map_err(|error| {
             let code = match error {
                 OwnerAuthError::Cancelled => "cancelled",
@@ -2010,6 +2034,116 @@ fn file_time(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::host::owner_prompt::OwnerPromptEvent;
+
+    /// Each `open_status` fixture has the keys and the JSON types of a real snapshot of
+    /// its step, and each `sync_flow` fixture those of a real flow.
+    #[test]
+    fn the_open_and_flow_fixtures_have_the_shape_of_real_snapshots() {
+        fn same_shape(actual: &serde_json::Value, expected: &serde_json::Value, key: &str) {
+            use serde_json::Value;
+            match (actual, expected) {
+                (Value::Object(actual), Value::Object(expected)) => {
+                    let mut have: Vec<_> = actual.keys().collect();
+                    let mut want: Vec<_> = expected.keys().collect();
+                    have.sort();
+                    want.sort();
+                    assert_eq!(have, want, "{key}");
+                    for (field, shape) in expected {
+                        same_shape(&actual[field.as_str()], shape, &format!("{key}.{field}"));
+                    }
+                }
+                (Value::Array(actual), Value::Array(expected)) => {
+                    assert_eq!(actual.len(), expected.len(), "{key}");
+                    for (value, shape) in actual.iter().zip(expected) {
+                        same_shape(value, shape, key);
+                    }
+                }
+                _ => assert_eq!(
+                    std::mem::discriminant(actual),
+                    std::mem::discriminant(expected),
+                    "{key}: the fixture has {expected}, Rust sends {actual}"
+                ),
+            }
+        }
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/mac-core-v1/fixtures/sync-open.json"
+        ))
+        .unwrap();
+        let steps = [
+            ("listing", Step::Listing),
+            ("choose", Step::Choose),
+            ("downloading", Step::Downloading),
+            ("waiting", Step::Waiting),
+            ("confirm", Step::Confirm),
+            ("passphrase", Step::Passphrase),
+            ("opening", Step::Opening),
+            ("done", Step::Done),
+            ("failed", Step::Failed),
+        ];
+        for (name, step) in steps {
+            let key = format!("open_status_{name}");
+            let expected = &fixtures[key.as_str()]["response"]["result"];
+            let places = if step == Step::Choose {
+                [PlaceState::Ready, PlaceState::Here, PlaceState::Waiting]
+                    .into_iter()
+                    .map(|state| Place {
+                        id: "ready".to_owned(),
+                        name: "Example".to_owned(),
+                        place: "Test Folder".to_owned(),
+                        at: Some(1_764_875_000),
+                        state,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let snapshot = Snapshot {
+                attempt: 1,
+                step,
+                places,
+                account: match expected["account"].as_str() {
+                    Some("none") => Account::None,
+                    Some("needs_key") => Account::NeedsKey,
+                    _ => Account::Open,
+                },
+                text: None,
+                error: (step == Step::Failed).then(|| Error::new("unavailable", "Try again.")),
+            };
+            let actual = serde_json::to_value(&snapshot).unwrap();
+            same_shape(&actual, expected, &key);
+            assert_eq!(actual["step"], expected["step"], "{key}");
+            assert_eq!(actual["account"], expected["account"], "{key}");
+        }
+
+        for step in ["working", "owner_check", "done", "failed"] {
+            let key = format!("sync_flow_{step}");
+            let expected = &fixtures[key.as_str()]["response"]["result"];
+            // As the sync desk of the Mac core makes it, then ends it.
+            let mut flow = crate::host::sync::SyncFlow {
+                attempt: 1,
+                vault: "work".to_owned(),
+                kind: "off_check".to_owned(),
+                step: step.to_owned(),
+                text: None,
+                error: None,
+                last_device: None,
+                waiting_change: None,
+                can_delete: None,
+            };
+            if step == "done" {
+                flow.last_device = Some(true);
+                flow.waiting_change = Some(true);
+                flow.can_delete = Some(true);
+            }
+            if step == "failed" {
+                flow.error = Some(crate::host::connect_account::AccountSyncError {
+                    code: "unavailable".to_owned(),
+                    text: "Try again.".to_owned(),
+                });
+            }
+            same_shape(&serde_json::to_value(&flow).unwrap(), expected, &key);
+        }
+    }
 
     fn finished(host: &Host, committed: Option<[u8; 32]>) -> Arc<Attempt> {
         Arc::new(Attempt {

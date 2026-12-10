@@ -85,11 +85,11 @@
   },
   "sync_flow_working": {
     "request": {"op": "sync_flow"},
-    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "working", "text": null, "error": null}}
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "working", "text": null, "error": null, "last_device": null, "waiting_change": null, "can_delete": null}}
   },
   "sync_flow_owner_check": {
     "request": {"op": "sync_flow"},
-    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "owner_check", "text": null, "error": null}}
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "owner_check", "text": null, "error": null, "last_device": null, "waiting_change": null, "can_delete": null}}
   },
   "sync_flow_done": {
     "request": {"op": "sync_flow"},
@@ -97,7 +97,7 @@
   },
   "sync_flow_failed": {
     "request": {"op": "sync_flow"},
-    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "failed", "text": null, "error": {"code": "unavailable", "text": "Try again."}}}
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "failed", "text": null, "error": {"code": "unavailable", "text": "Try again."}, "last_device": null, "waiting_change": null, "can_delete": null}}
   },
   "sync_choice_none": {
     "request": {"op": "sync_choice", "vault": "work"},
@@ -105,23 +105,23 @@
   },
   "sync_choice_departed": {
     "request": {"op": "sync_choice", "vault": "work"},
-    "response": {"ok": true, "result": {"kind": "departed", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge", "replace"]}}
+    "response": {"ok": true, "result": {"kind": "departed", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge"]}}
   },
   "sync_choice_refused": {
     "request": {"op": "sync_choice", "vault": "work"},
-    "response": {"ok": true, "result": {"kind": "refused", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge", "replace"]}}
+    "response": {"ok": true, "result": {"kind": "refused", "device": null, "at": 1764875000, "token": "example-token", "options": ["merge"]}}
   },
   "sync_choice_damaged": {
     "request": {"op": "sync_choice", "vault": "work"},
-    "response": {"ok": true, "result": {"kind": "damaged", "device": null, "at": 1764875000, "token": "example-token", "options": ["replace"]}}
+    "response": {"ok": true, "result": {"kind": "damaged", "device": null, "at": null, "token": "example-token", "options": ["replace"]}}
   },
   "sync_choice_deleted": {
     "request": {"op": "sync_choice", "vault": "work"},
-    "response": {"ok": true, "result": {"kind": "deleted", "device": null, "at": 1764875000, "token": "example-token", "options": ["again"]}}
+    "response": {"ok": true, "result": {"kind": "deleted", "device": null, "at": null, "token": "example-token", "options": ["again"]}}
   },
   "sync_choice_move": {
     "request": {"op": "sync_choice", "vault": "work"},
-    "response": {"ok": true, "result": {"kind": "move", "device": null, "at": 1764875000, "token": "example-token", "options": ["finish", "undo"]}}
+    "response": {"ok": true, "result": {"kind": "move", "device": null, "at": null, "token": "example-token", "options": ["finish", "undo"]}}
   },
   "open_status_idle": {
     "request": {"op": "open_status"},

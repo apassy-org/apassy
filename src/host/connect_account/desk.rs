@@ -42,6 +42,10 @@ impl DeskError {
         Self::new("busy", "An account operation is in progress.")
     }
 
+    fn locking() -> Self {
+        Self::new("busy", "Apassy is locking. Try again in a moment.")
+    }
+
     fn changed() -> Self {
         Self::new("changed", "The account or vault changed. Try again.")
     }
@@ -187,7 +191,9 @@ impl Scope {
     fn of(host: &Host) -> Self {
         match host.session.epoch() {
             Some(epoch) => Self::Vault(epoch),
-            None if host.session.has_file() => Self::Locked,
+            // A lock click that pushes the last change has the vault out of the slot:
+            // the vault is locking, not absent. First-run steps must not start then.
+            None if host.session.has_file() || host.lock_is_pushing() => Self::Locked,
             None => Self::FirstRun,
         }
     }
@@ -342,6 +348,8 @@ struct Shared {
     host: Mutex<std::sync::Weak<Mutex<Host>>>,
     // The worker polls a pending join. A quit does not wait for its answer.
     polling_join: std::sync::atomic::AtomicBool,
+    // The relay of the push before a sign-out. A quit ends its calls before the join.
+    running: crate::host::sync::controls::RelayWatch,
 }
 
 impl Shared {
@@ -408,6 +416,7 @@ impl AccountDesk {
             origin: host.connect_origin.clone(),
             host: Mutex::new(std::sync::Weak::new()),
             polling_join: std::sync::atomic::AtomicBool::new(false),
+            running: Default::default(),
         });
         let (sender, receiver) = mpsc::channel();
         let worker_state = Arc::clone(&shared);
@@ -466,9 +475,18 @@ impl AccountDesk {
     }
 
     pub fn begin(&self, host: &Arc<Mutex<Host>>, action: Action) -> Result<u64> {
-        self.tick(&lock(host));
+        let pushing = {
+            let host = lock(host);
+            self.tick(&host);
+            host.lock_is_pushing()
+        };
         let mut state = self.shared.state();
         self.check_ready(&state)?;
+        // The push of a lock click needs the account session: no account work starts
+        // before the vault is locked.
+        if pushing {
+            return Err(DeskError::locking());
+        }
         if state.scope == Scope::Locked
             || (state.scope == Scope::FirstRun && !action.permits_first_run())
         {
@@ -637,11 +655,14 @@ impl AccountDesk {
         Ok(())
     }
 
+    /// Set flags and end the relay calls of a running push; no join, no I/O.
     pub fn stop(&self) {
         let mut state = self.shared.state();
         state.stopped = true;
         state.clear_flow();
         drop(state);
+        // After the cancel: a push that starts later sees it and does not run.
+        self.shared.running.forget();
         let _ = self.sender.send(Message::Stop);
     }
 

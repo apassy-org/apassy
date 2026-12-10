@@ -41,6 +41,11 @@ Account {
     has_remote_vaults: bool|null, waiting_change_vault: string|null, waiting_change_count: n|null, error: { code, text }|null } }
 ```
 
+`plan.status` is the status string of Apassy Connect, cleaned of hidden
+characters. The values above are the known ones; show `plan.text` for any other.
+`flow.expires_at` is `null` unless the step has a time limit (a shown code, a
+link code, a join, a checkout).
+
 For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
 that is not on this Mac. In the `owner_check` step of `sign_out`,
 `waiting_change_vault` names the first vault whose latest changes are not
@@ -65,6 +70,10 @@ Errors of the call itself (`{"ok": false}`):
 | `invalid_input` | Bad input, an unknown plan or interval, or this Mac for `account_device_remove`. |
 | `unavailable` | This app has no account key store (`state` is `unsupported`), or the account worker stopped. |
 | `cancelled` | The core is shutting down. |
+| `internal` | The core failed (for example a poisoned lock, or a secret it cannot send). |
+
+`busy` also comes while a lock click sends the last change of the vault
+("Apassy is locking. Try again in a moment."): no account step starts then.
 
 Errors of a flow (`flow.step` is `failed`, `flow.error`):
 
@@ -84,7 +93,8 @@ Errors of a flow (`flow.step` is `failed`, `flow.error`):
 | `not_ready` | The verified device list is not available yet. Refresh and try again. |
 | `not_found` | Apassy Connect does not know the account or the item. |
 | `exists` | An account file exists on this Mac already. |
-| `invalid_input` | The code, the account ID, or the words are not valid. |
+| `invalid_input` | The code, the account ID, or the words are not valid. For `recover` also: Apassy Connect refused the account ID and recovery code (`403`), which it also does while a device of the account is still live. |
+| `group_not_empty` | `delete` only: other people block the deletion. A vault of the account is shared, or a vault of another account is shared with it (on any device of the account), or the group has other people. Nothing was sent. The snapshot's `shared_vaults` counts only the vaults on this Mac, so this refusal is the answer when the shared vault is on another device. |
 | `io` | The account file cannot be read or written. |
 | `unavailable` | Any other Apassy Connect answer. The text never contains the server's text. |
 

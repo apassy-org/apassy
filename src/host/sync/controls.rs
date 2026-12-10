@@ -11,7 +11,7 @@ use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerProof};
 use crate::connect::{AccountSession, ConnectError};
 use crate::host::devices::{self, Error, Result, lock};
 use crate::host::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
-use crate::host::sync_worker::UiStatus;
+use crate::host::sync_worker::{BEFORE_LOCK_LIMIT, UiStatus};
 use crate::host::{Host, Topic, Waker};
 use crate::native::AuthCancel;
 use crate::sync::{
@@ -304,12 +304,49 @@ fn shared_link(host: &Host, entry: &VaultEntry) -> bool {
     })
 }
 
+/// The relay sessions that a cancel, a lock or a quit ends at once. The relay is put
+/// here before its network work and taken out after it. A cancel takes the relays out
+/// of the mutex first and forgets them without it.
+#[derive(Clone, Default)]
+pub struct RelayWatch(Arc<Mutex<Vec<RelaySync>>>);
+
+impl RelayWatch {
+    /// End the session of each watched relay.
+    pub fn forget(&self) {
+        let relays = std::mem::take(&mut *lock(&self.0));
+        for relay in relays {
+            relay.forget();
+        }
+    }
+
+    /// Run `work` with `relay` watched. `None` when `cancelled` is already true once the
+    /// relay is watched: a cancel that came before saw no relay to end.
+    pub fn watching<T>(
+        &self,
+        relay: &RelaySync,
+        cancelled: impl Fn() -> bool,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        lock(&self.0).push(relay.clone());
+        if cancelled() {
+            self.forget();
+            return None;
+        }
+        let result = work();
+        lock(&self.0).clear();
+        Some(result)
+    }
+}
+
 /// Cancellation ends at the first irreversible step. A lock invalidates the
 /// owner proof separately, including after this point.
 #[derive(Clone, Default)]
 pub struct ActionCancel {
     phase: Arc<AtomicU8>,
     auth: AuthCancel,
+    /// The relay of an upload that runs now: a cancel, a lock or a quit ends its
+    /// session, so its relay calls end at once and a quit does not wait for them.
+    relays: RelayWatch,
 }
 
 impl ActionCancel {
@@ -320,11 +357,24 @@ impl ActionCancel {
             .is_ok()
         {
             self.auth.cancel();
+            self.relays.forget();
         }
     }
 
     pub fn invalidate(&self) {
         self.auth.cancel();
+        self.relays.forget();
+    }
+
+    /// Run `work` with `relay` watched: a cancel during the work ends its relay calls.
+    pub(super) fn watching<T>(
+        &self,
+        relay: &RelaySync,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.relays
+            .watching(relay, || self.is_cancelled(), work)
+            .unwrap_or_else(|| Err(Error::new("cancelled", "Sync setup was cancelled.")))
     }
 
     pub fn cancelled(&self) -> bool {
@@ -955,22 +1005,28 @@ pub(super) fn enable_connect(
                     return Err(changed());
                 }
                 let relay = stage.relay(target, &origin);
-                let report = enable_connect_copy(
-                    &relay,
-                    &target.slot,
-                    |vault| target.accept(vault) && !cancel.is_cancelled(),
-                    Some(account),
-                    &target.entry.name,
-                )
-                .map_err(|error| {
-                    if matches!(
-                        error,
-                        StoreError::Sync(SyncError::Vault(VaultErrorKind::Locked))
-                    ) {
-                        changed()
-                    } else {
-                        store_error(error)
-                    }
+                // A cancel, a lock or a quit ends the upload at once.
+                let report = cancel.watching(&relay, || {
+                    enable_connect_copy(
+                        &relay,
+                        &target.slot,
+                        |vault| target.accept(vault) && !cancel.is_cancelled(),
+                        Some(account),
+                        &target.entry.name,
+                    )
+                    .map_err(|error| {
+                        if cancel.cancelled() {
+                            Error::new("cancelled", "Sync setup was cancelled.")
+                        } else if matches!(
+                            error,
+                            StoreError::Sync(SyncError::Vault(VaultErrorKind::Locked))
+                        ) || cancel.is_cancelled()
+                        {
+                            changed()
+                        } else {
+                            store_error(error)
+                        }
+                    })
                 })?;
                 relay.forget();
                 Ok((report.enable.link, report.enable.outcome))
@@ -1177,12 +1233,18 @@ pub fn conflicts(host: &Mutex<Host>) -> Result<SyncConflicts> {
 
 /// Try one last sync before a sign-out. Locked vaults remain locked. List the
 /// vaults whose last status cannot confirm that their changes reached Connect.
+/// Push the waiting change of the open Connect vault before a sign-out, and name each
+/// Connect vault whose change still waits. The push ends within [`BEFORE_LOCK_LIMIT`],
+/// is skipped for a relay that failed a moment ago or that removed this Mac, and a quit
+/// ends it at once through `running` ([`RelayWatch::forget`]).
 pub fn sync_before_sign_out(
     host: &Mutex<Host>,
     account_id: &str,
     cancel: &AuthCancel,
+    running: &RelayWatch,
 ) -> Result<Vec<String>> {
     let h = lock_host(host)?;
+    let backoff = h.sync.worker.relay_backoff_flag();
     let account = h.connect_session();
     let open = h
         .vault_list
@@ -1226,9 +1288,23 @@ pub fn sync_before_sign_out(
             if !target.matches(&*lock_host(host)?) {
                 return Err(changed());
             }
-            let _ = relay.sync_shared(&target.slot, |vault| {
-                target.accept(vault) && !cancel.is_cancelled()
-            });
+            if !backoff.load(Ordering::SeqCst)
+                && !relay.is_removed()
+                && relay.store_deleted().is_none()
+            {
+                // A failed or refused push leaves the change waiting: it is named below.
+                let _ = running.watching(
+                    relay,
+                    || cancel.is_cancelled(),
+                    || {
+                        relay.sync_shared_within(
+                            &target.slot,
+                            |vault| target.accept(vault) && !cancel.is_cancelled(),
+                            BEFORE_LOCK_LIMIT,
+                        )
+                    },
+                );
+            }
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
@@ -1316,10 +1392,13 @@ mod tests {
     fn sign_out_sync_is_an_error_without_the_same_account_or_after_a_cancel() {
         let host = Mutex::new(Host::idle());
         let cancel = AuthCancel::new();
-        let other = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        let other = sync_before_sign_out(&host, "acct_synthetic", &cancel, &RelayWatch::default())
+            .unwrap_err();
         assert_eq!(other.code, "changed");
         cancel.cancel();
-        let cancelled = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        let cancelled =
+            sync_before_sign_out(&host, "acct_synthetic", &cancel, &RelayWatch::default())
+                .unwrap_err();
         assert_eq!(cancelled.code, "cancelled");
     }
 

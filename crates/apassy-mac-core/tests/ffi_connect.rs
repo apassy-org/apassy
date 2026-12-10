@@ -848,6 +848,30 @@ fn an_unanswered_recovery_resumes_after_restart() {
     core.no_leak(&words);
 }
 
+#[test]
+fn a_wrong_recovery_code_is_invalid_input() {
+    let service = FakeConnect::start();
+    let former = Home::new();
+    let (account, _) = former.create(&service);
+    let id = account.state().account_id.clone();
+    service.revoke(&account.state().device_id);
+    let wrong = apassy::connect::RecoveryCode::generate().unwrap().words();
+
+    let home = Home::new();
+    let core = home.open(&service);
+    core.vault();
+    core.state("none");
+    let attempt = core.start(
+        json!({"op":"account_recover","account_id":id,"code":&*wrong,"device":"Recovered Mac"}),
+    );
+    core.pass(attempt);
+    let flow = core.flow(attempt, "failed");
+    assert_eq!(flow["error"]["code"], "invalid_input", "{flow}");
+    assert!(!has_pending_recovery(&home.file()));
+    core.state("none");
+    core.no_leak(&wrong);
+}
+
 #[derive(Clone, Copy)]
 enum JoinCancel {
     Waiting,
@@ -1155,6 +1179,33 @@ fn a_delete_that_connect_did_not_take_keeps_the_account_open() {
     core.flow(attempt, "done");
     core.state("none");
     assert!(!home.store.memory.has_key() && !home.file().exists());
+}
+
+#[test]
+fn other_people_in_the_group_refuse_the_delete_with_their_code() {
+    let service = FakeConnect::start();
+    let home = Home::new();
+    let (account, _) = home.create(&service);
+    let account_id = account.state().account_id.clone();
+    let group = service.make_group(&account_id, "family");
+    service.answer_group(Some(json!({
+        "group_id": group, "kind": "family", "role": "owner", "owner_account": account_id,
+        "included": 4, "quantity": 4, "members": [
+            {"account_id": account_id, "name": "Synthetic", "role": "owner", "state": "active",
+             "joined_at": 1_790_000_000},
+            {"account_id": "acct_synthetic_other", "name": "Synthetic", "role": "member",
+             "state": "active", "joined_at": 1_790_000_000},
+        ],
+    })));
+    let core = home.open(&service);
+    core.vault();
+    core.until(|snapshot| snapshot["state"] == "open" && snapshot["group"] == "Family");
+
+    let attempt = core.start(json!({"op":"account_delete"}));
+    let failed = core.flow(attempt, "failed");
+    assert_eq!(failed["error"]["code"], "group_not_empty", "{failed}");
+    assert_eq!(core.state("open")["account_id"], account_id);
+    assert!(home.store.memory.has_key() && home.file().exists());
 }
 
 #[test]

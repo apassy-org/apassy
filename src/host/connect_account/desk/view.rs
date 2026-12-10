@@ -259,3 +259,331 @@ pub fn money(currency: &str, cents: u64) -> String {
         format!("{sign}{}.{:02}", cents / 100, cents % 100)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
+    use crate::connect::{AccountSigner, Follow, MemoryKeyStore, RecoveryChange, account_file};
+    use crate::host::connect_account::{AccountJoin, AccountPlanOffer};
+
+    use super::*;
+
+    const AT: u64 = 1_764_875_000;
+    const EPOCH: [u8; 32] = [7; 32];
+
+    /// The fixture's keys and JSON types against the real output. A fixture may show
+    /// `plan: null` for an open account where the Swift tests need no plan notice; Rust
+    /// always sends the plan of a loaded account.
+    fn assert_shape(actual: &Value, expected: &Value, key: &str) {
+        match (actual, expected) {
+            (Value::Object(actual), Value::Object(expected)) => {
+                let mut have: Vec<_> = actual.keys().collect();
+                let mut want: Vec<_> = expected.keys().collect();
+                have.sort();
+                want.sort();
+                assert_eq!(have, want, "{key}");
+                for (field, shape) in expected {
+                    let key = format!("{key}.{field}");
+                    if field == "plan" && shape.is_null() && !key.contains(".plan_") {
+                        continue;
+                    }
+                    assert_shape(&actual[field.as_str()], shape, &key);
+                }
+            }
+            (Value::Array(actual), Value::Array(expected)) => {
+                assert_eq!(actual.len(), expected.len(), "{key}: {actual:?}");
+                for (index, (value, shape)) in actual.iter().zip(expected).enumerate() {
+                    assert_shape(value, shape, &format!("{key}[{index}]"));
+                }
+            }
+            (Value::String(_), Value::String(_))
+            | (Value::Number(_), Value::Number(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Null, Value::Null) => {}
+            _ => panic!("{key}: the fixture has {expected}, Rust sends {actual}"),
+        }
+    }
+
+    struct Account {
+        _dir: tempfile::TempDir,
+        local: AccountState,
+        session: AccountSession,
+    }
+
+    /// An account file and its key, without Connect. `open` opens the session for a
+    /// vault epoch as an unlock does.
+    fn account(open: bool, unseen: bool) -> Account {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryKeyStore::new());
+        let signer = AccountSigner::open_or_create(store.as_ref()).unwrap();
+        let local = AccountState {
+            name: Some("Test Account".to_owned()),
+            recovery_unseen: unseen,
+            ..AccountState::for_root(
+                "http://127.0.0.1:9",
+                "acc_k7m2q4x3ca",
+                "dev_k7m2q4x3ca",
+                "Test Mac",
+                &signer.public_key_b64u(),
+                AT,
+            )
+        };
+        // As `AccountState::save` writes it.
+        let path = account_file(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec_pretty(&local).unwrap()).unwrap();
+        std::fs::set_permissions(
+            &path,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .unwrap();
+        let session = AccountSession::with(store, dir.path());
+        if open && let Follow::Read(ticket) = session.follow(Some(EPOCH)) {
+            session.open_now(ticket);
+        }
+        Account {
+            _dir: dir,
+            local,
+            session,
+        }
+    }
+
+    fn plan_view(status: &str) -> Value {
+        match status {
+            "none" => json!({"status": "none", "entitled": false}),
+            "pending" => json!({"plan": "personal", "status": "pending", "entitled": false}),
+            "past_due" => json!({"plan": "personal", "status": "past_due", "entitled": true,
+                                 "grace_until": 1_765_497_600}),
+            "read_only" => json!({"plan": "personal", "status": "read_only", "entitled": false,
+                                  "read_only_until": 1_765_497_600}),
+            "suspended" => json!({"plan": "personal", "status": "suspended", "entitled": false,
+                                  "delete_at": 1_768_176_000}),
+            status => json!({"plan": "personal", "status": status, "entitled": true,
+                             "renews_at": 1_767_467_000}),
+        }
+    }
+
+    fn view(local: &AccountState, status: &str, devices: bool) -> View {
+        let devices = if devices {
+            json!([{"device_id": local.device_id, "name": "Test Mac", "platform": "macos",
+                    "public_key": local.public_key, "created_at": AT}])
+        } else {
+            json!([])
+        };
+        let mut account: AccountView = serde_json::from_value(json!({
+            "account_id": local.account_id, "name": "Test Account", "created_at": AT,
+            "plan": plan_view(status), "devices": devices,
+        }))
+        .unwrap();
+        for device in &mut account.devices {
+            device.verified = true;
+        }
+        View {
+            account,
+            checked_at: AT,
+        }
+    }
+
+    fn state(scope: Scope, file: FileState) -> State {
+        State {
+            scope,
+            generation: 0,
+            sequence: 1,
+            stopped: false,
+            auxiliary_pending: false,
+            file,
+            view: None,
+            unreachable: false,
+            flow: None,
+        }
+    }
+
+    /// The flow of a fixture, made by the steps of the worker (`work.rs`).
+    fn flow(name: &str) -> Flow {
+        let (kind, step) = name
+            .strip_prefix("flow_")
+            .and_then(|rest| {
+                rest.split_once('_')
+                    .filter(|(kind, _)| *kind != "new" && *kind != "sign")
+            })
+            .or_else(|| {
+                let rest = name.strip_prefix("flow_")?;
+                ["new_code", "sign_out"]
+                    .into_iter()
+                    .find_map(|kind| Some((kind, rest.strip_prefix(kind)?.strip_prefix('_')?)))
+            })
+            .unwrap();
+        let mut flow = Flow::new(1, kind);
+        match step {
+            "working" => {}
+            // `Attempt::show_code`.
+            "show_code" => {
+                flow.step("show_code");
+                flow.wire.expires_at = Some(AT);
+                flow.wire.deleted_copies = (kind == "recover").then_some(2);
+            }
+            // `Worker::watch_join` and the poll of a link.
+            "compare" | "waiting" => {
+                flow.wire.expires_at = Some(AT);
+                if step == "compare" {
+                    flow.wire.words = Some(
+                        ["one", "two", "three", "four", "five", "six"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                    );
+                }
+                if kind == "link" {
+                    flow.wire.join = Some(AccountJoin {
+                        id: "42".to_owned(),
+                        device: "Other Mac".to_owned(),
+                    });
+                }
+                flow.step(step);
+            }
+            // `Attempt::authorize`.
+            "owner_check" => {
+                flow.step("owner_check");
+                if kind == "sign_out" {
+                    flow.wire.waiting_change_vault = Some("Work".to_owned());
+                    flow.wire.waiting_change_count = Some(2);
+                }
+            }
+            "choose" => {
+                flow.step("choose");
+                flow.wire.plans = Some(vec![AccountPlanOffer {
+                    id: "personal".to_owned(),
+                    name: "Personal".to_owned(),
+                    interval: "month".to_owned(),
+                    price: money("eur", 300),
+                }]);
+            }
+            "open_url" => {
+                flow.step("open_url");
+                flow.wire.url = Some(format!("https://example.test/{kind}"));
+                if kind == "checkout" {
+                    flow.wire.expires_at = Some(AT);
+                }
+            }
+            "done" => {
+                if kind == "join" {
+                    flow.wire.has_remote_vaults = Some(true);
+                }
+                flow.finish(Ok(()));
+            }
+            "failed" => flow.finish(Err(DeskError::new("unavailable", "Try again."))),
+            other => panic!("no worker step {other}"),
+        }
+        flow
+    }
+
+    /// The real snapshot for the state that a fixture names.
+    fn real(name: &str) -> Value {
+        let host = Host::idle();
+        let open = !matches!(
+            name,
+            "account_none" | "account_locked" | "account_signed_out" | "account_old"
+        );
+        let unseen = name == "recovery_unseen";
+        let account = account(open, unseen);
+        let file = FileState::Current(Box::new(account.local.clone()));
+        let vault = Scope::Vault(EPOCH);
+        let mut state = match name {
+            "account_none" => state(vault, FileState::Empty),
+            "account_loading" => state(vault, FileState::Unknown),
+            "account_locked" => state(Scope::Locked, file),
+            "account_signed_out" => state(vault, file),
+            "account_old" => state(vault, FileState::Old(None)),
+            _ => state(vault, file),
+        };
+        let unsupported = AccountSession::new();
+        let session = if name == "account_unsupported" {
+            &unsupported
+        } else {
+            &account.session
+        };
+        match name {
+            "account_none"
+            | "account_loading"
+            | "account_locked"
+            | "account_signed_out"
+            | "account_old"
+            | "account_unsupported" => {}
+            "account_removed" => {
+                state.view = Some(view(&account.local, "active", false));
+                account.session.note(&ConnectError::Revoked);
+            }
+            "account_unreachable" => {
+                state.view = Some(view(&account.local, "active", false));
+                state.unreachable = true;
+            }
+            "account_open" => state.view = Some(view(&account.local, "active", true)),
+            name if name.starts_with("plan_") => {
+                state.view = Some(view(&account.local, &name["plan_".len()..], false));
+            }
+            "recovery_unseen" => state.view = Some(view(&account.local, "active", false)),
+            "recovery_changed" => {
+                let mut changed = view(&account.local, "active", false);
+                changed.account.recovery_changed = Some(RecoveryChange {
+                    recovery_key: "synthetic".to_owned(),
+                    at: Some(AT),
+                    device_id: None,
+                    device_name: None,
+                });
+                state.view = Some(changed);
+            }
+            name if name.starts_with("flow_") => {
+                state.view = Some(view(&account.local, "active", false));
+                state.flow = Some(flow(name));
+            }
+            other => panic!("no real state for {other}"),
+        }
+        serde_json::to_value(state.snapshot(&host, session)).unwrap()
+    }
+
+    #[test]
+    fn the_account_fixtures_have_the_shape_of_real_snapshots() {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../docs/contracts/mac-core-v1/fixtures/connect.json"
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for (name, fixture) in fixtures.as_object().unwrap() {
+            // A state that a later core may send: Rust has none of that name.
+            if fixture["request"]["op"] != "account" || name == "account_future_state" {
+                continue;
+            }
+            let expected = &fixture["response"]["result"];
+            let actual = real(name);
+            assert_shape(&actual, expected, name);
+            assert_eq!(actual["state"], expected["state"], "{name}");
+            assert_eq!(actual["text"], expected["text"], "{name}");
+            if let Some(plan) = expected["plan"].as_object() {
+                for field in ["id", "status", "text", "can_buy", "can_manage"] {
+                    assert_eq!(actual["plan"][field], plan[field], "{name}.plan.{field}");
+                }
+            }
+            if let Some(flow) = expected["flow"].as_object() {
+                for field in [
+                    "kind",
+                    "step",
+                    "expires_at",
+                    "deleted_copies",
+                    "has_remote_vaults",
+                ] {
+                    assert_eq!(
+                        actual["flow"][field].is_null(),
+                        flow[field].is_null(),
+                        "{name}.flow.{field}"
+                    );
+                }
+                assert_eq!(actual["flow"]["kind"], flow["kind"], "{name}");
+                assert_eq!(actual["flow"]["step"], flow["step"], "{name}");
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 34);
+    }
+}

@@ -594,6 +594,12 @@ impl Worker {
                 Some(epoch)
             }
             Scope::FirstRun => {
+                // The empty vault slot of a lock click that pushes looks like a first
+                // run. The start step would close the account session of that push.
+                let host = lock(&self.shared.host).upgrade();
+                if host.is_some_and(|host| Scope::of(&lock(&host)) != Scope::FirstRun) {
+                    return Err(DeskError::changed());
+                }
                 if let Follow::Read(ticket) = self.shared.session.open_for_start() {
                     self.shared.session.open_now(ticket);
                 }
@@ -737,7 +743,8 @@ impl Worker {
                     &device,
                     proof,
                     &epoch,
-                )?;
+                )
+                .map_err(recover_error)?;
                 self.install(attempt.scope, local, account, epoch);
                 attempt.show_code(
                     SecretKind::Recovery,
@@ -1199,7 +1206,7 @@ impl Worker {
                 }
                 state.flow.as_ref().expect("active sign out").cancel.clone()
             };
-            sync_before_sign_out(host, &current.account_id, &cancel)
+            sync_before_sign_out(host, &current.account_id, &cancel, &self.shared.running)
                 .map_err(|error| DeskError::new(error.code, error.message))?
         } else {
             Vec::new()
@@ -1325,13 +1332,15 @@ impl Worker {
             Ok(account.delete_action())
         })?;
         let current = file.local().ok_or(ConnectError::NoAccount)?;
+        // Other people block the deletion: a vault of the account that is shared, or a
+        // vault of another account shared with it (on any device of the account).
         if current
             .stores
             .iter()
             .any(|store| !store.is_own() || !store.members.is_empty())
         {
             return Err(DeskError::new(
-                "unavailable",
+                "group_not_empty",
                 "This vault is shared. You cannot change this here yet.",
             ));
         }
@@ -1349,7 +1358,7 @@ impl Worker {
                 })
         {
             return Err(DeskError::new(
-                "unavailable",
+                "group_not_empty",
                 "Remove the other people first.",
             ));
         }
@@ -1512,4 +1521,17 @@ pub fn delete_account(
     account
         .delete(store, proof, epoch)
         .map(|(_, forgotten)| forgotten)
+}
+
+/// Connect answers `403` to a recovery with a wrong account ID or recovery code, and
+/// while a device of the account is still live. The owner corrects the input: it is
+/// `invalid_input`, not `unavailable`.
+fn recover_error(error: ConnectError) -> DeskError {
+    match error {
+        ConnectError::Forbidden => DeskError::new(
+            "invalid_input",
+            "Apassy Connect refused the recovery. Check the account ID and the recovery code. A recovery works only when no device of the account is left.",
+        ),
+        other => other.into(),
+    }
 }

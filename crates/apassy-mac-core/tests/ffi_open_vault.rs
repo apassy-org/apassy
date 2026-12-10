@@ -822,14 +822,18 @@ fn a_departed_copy_needs_a_fresh_check_and_the_start_check_refuses_a_passphrase(
     assert_eq!(cloud.relay.count("GET /v1/sync/snapshot"), 0);
 
     let check = owner_check(&core, attempt, &checks);
+    // No vault: the panel has no passphrase field and no passphrase fallback.
+    assert_eq!(check["allow_passphrase"], false);
     let reply = core.call(
         json!({"op":"owner_check_finish","check_id":check["check_id"],
         "outcome":"passphrase", "passphrase":PASS}),
     );
     assert_eq!(reply["error"]["code"], "not_found");
-    core.ok(
+    let reply = core.call(
         json!({"op":"owner_check_finish","check_id":check["check_id"], "outcome":"use_passphrase"}),
     );
+    assert_eq!(reply["error"]["code"], "not_found");
+    core.ok(json!({"op":"owner_check_finish","check_id":check["check_id"], "outcome":"cancelled"}));
     until(|| (core.status()["error"]["code"] == "cancelled").then_some(()));
     assert_eq!(cloud.relay.count("GET /v1/sync/snapshot"), 0);
     assert_eq!(core.count(), 0);

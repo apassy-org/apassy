@@ -707,6 +707,36 @@ fn a_head_that_changes_during_the_owner_check_is_not_taken() {
 }
 
 #[test]
+fn a_quit_during_a_connect_upload_returns_at_once_and_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, path) = vault_at(root.path(), "local");
+    drop(home);
+    let id = list_vault(root.path(), &path, None);
+    let cloud = cloud(root.path(), true);
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    assert_eq!(
+        client.folder(&id, &root.path().join("folder"))["step"],
+        "done"
+    );
+    client.wait_account(&id, None);
+    let saved = link(root.path(), &id);
+    // The relay holds the upload longer than a quit may take.
+    let hold = cloud
+        .relay
+        .hold("PUT /v1/sync/snapshot", Duration::from_secs(20));
+    client.start(json!({"op":"sync_on", "vault":id, "place":"connect"}));
+    hold.wait_entered();
+    let before = Instant::now();
+    drop(client);
+    let quit = before.elapsed();
+    hold.release();
+    eprintln!("A quit during a Connect upload: {quit:?}");
+    assert!(quit < Duration::from_secs(5), "the quit took {quit:?}");
+    assert_eq!(link(root.path(), &id), saved);
+}
+
+#[test]
 fn a_vault_switch_during_setup_keeps_the_first_link() {
     let root = tempfile::tempdir().unwrap();
     let (first, original) = vault_at(root.path(), "local");

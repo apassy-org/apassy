@@ -634,6 +634,96 @@ fn reads_answer_locked_at_once_while_a_lock_click_pushes() {
 }
 
 #[test]
+fn account_and_open_steps_wait_while_a_lock_click_pushes() {
+    use apassy::host::{
+        connect_account::desk::{AccountDesk, Action},
+        owner_prompt::{OwnerPrompt, OwnerPromptEvent},
+        sync::open::OpenDesk,
+    };
+    let cloud = Cloud::new();
+    let version = cloud.version();
+    let host = changed_shared_host(&cloud);
+    let prompt = Arc::new(OwnerPrompt::new(None::<fn(OwnerPromptEvent<'_>)>));
+    let (account, open) = {
+        let host = host.lock().unwrap();
+        (
+            AccountDesk::new(&host, Arc::clone(&prompt)),
+            OpenDesk::new(&host, prompt, None),
+        )
+    };
+    let heads = cloud.relay.count("GET /v1/sync/head");
+    let gate = cloud
+        .relay
+        .hold("GET /v1/sync/head", Duration::from_secs(15));
+    let locker = lock_click(&host);
+    wait_until(|| {
+        host.lock().unwrap().lock_is_pushing() && cloud.relay.count("GET /v1/sync/head") > heads
+    });
+
+    // The empty vault slot is a vault that locks, not a first run.
+    let snapshot = account.snapshot(&host);
+    assert_eq!(snapshot.state, "locked");
+    assert!(snapshot.devices.is_empty());
+    let create = Action::Create {
+        name: "Synthetic name".to_owned(),
+        device: "Synthetic Mac".to_owned(),
+    };
+    let Err(refused) = account.begin(&host, create) else {
+        panic!("an account step started while a lock click pushes");
+    };
+    assert_eq!(refused.code, "busy");
+    let Err(refused) = open.begin(&host, None) else {
+        panic!("an open attempt started while a lock click pushes");
+    };
+    assert_eq!(refused.code, "busy");
+    // The push keeps the account session that it needs.
+    assert!(host.lock().unwrap().connect_session().is_open());
+
+    gate.release();
+    let took = locker.join().unwrap();
+    eprintln!("Lock click with account and open steps refused: {took:?}");
+    // The push finished and uploaded the change; the vault is locked in its slot.
+    assert!(cloud.version() > version);
+    {
+        let host = host.lock().unwrap();
+        assert!(host.session().is_locked());
+        assert!(!host.lock_is_pushing());
+    }
+    assert_eq!(account.snapshot(&host).state, "locked");
+    account.shutdown();
+    open.shutdown();
+}
+
+#[test]
+fn a_quit_ends_the_push_before_a_sign_out_at_once() {
+    use apassy::host::{
+        connect_account::desk::{AccountDesk, Action},
+        owner_prompt::{OwnerPrompt, OwnerPromptEvent},
+    };
+    let cloud = Cloud::new();
+    let host = changed_shared_host(&cloud);
+    let prompt = Arc::new(OwnerPrompt::new(None::<fn(OwnerPromptEvent<'_>)>));
+    let account = AccountDesk::new(&host.lock().unwrap(), prompt);
+    // Sign Out needs the verified device list of the account.
+    wait_until(|| account.snapshot(&host).state == "open");
+    // The relay holds the push longer than a quit may take.
+    let gate = cloud
+        .relay
+        .hold("GET /v1/sync/head", Duration::from_secs(20));
+    assert!(account.begin(&host, Action::SignOut).is_ok());
+    gate.wait_entered();
+
+    let started = Instant::now();
+    account.shutdown();
+    let quit = started.elapsed();
+    gate.release();
+    eprintln!("A quit during the push before a sign-out: {quit:?}");
+    assert!(quit < Duration::from_secs(5), "the quit took {quit:?}");
+    // Nothing was signed out.
+    assert!(host.lock().unwrap().connect_session().has_account());
+}
+
+#[test]
 fn a_lock_during_the_push_of_a_lock_click_ends_it() {
     let cloud = Cloud::new();
     let version = cloud.version();

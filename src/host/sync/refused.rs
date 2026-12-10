@@ -504,3 +504,81 @@ pub fn check_owner(
 ) -> Result<OwnerProof> {
     target.owner_proof(host, prompt, attempt, action, cancel)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: u64 = 1_764_875_000;
+
+    fn head() -> DepartedHead {
+        DepartedHead {
+            key: vec![4; 65],
+            device_id: 2,
+            version: 3,
+            head_hash: "synthetic-head".to_owned(),
+            time: AT,
+        }
+    }
+
+    fn choice(kind: &str) -> Choice {
+        let team = "synthetic-team".to_owned();
+        let copy = match kind {
+            "departed" => Copy::Departed { team, head: head() },
+            "refused" => Copy::Refused { team, head: head() },
+            "damaged" => Copy::Damaged {
+                hash: "synthetic-hash".to_owned(),
+                version: 3,
+            },
+            "deleted" => Copy::Deleted(StoreDeleted::Recovered),
+            "move" => Copy::Move(MoveRecord {
+                step: MoveStep::Pushed,
+                vault_id: "synthetic-vault".to_owned(),
+                connect_url: "https://connect.invalid".to_owned(),
+                team_id: team,
+                old_url: "https://relay.invalid".to_owned(),
+                old_team_id: "synthetic-old-team".to_owned(),
+            }),
+            other => panic!("no choice {other}"),
+        };
+        Choice {
+            copy,
+            device: None,
+            token: "example-token".to_owned(),
+        }
+    }
+
+    /// Each `sync_choice` fixture has the keys, the JSON types and the options of the
+    /// real choice: a departed or refused copy offers only Merge (the engine has no
+    /// owner action that replaces it).
+    #[test]
+    fn the_choice_fixtures_have_the_shape_of_real_choices() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/mac-core-v1/fixtures/sync-open.json"
+        ))
+        .unwrap();
+        let mut seen = 0;
+        for kind in ["departed", "refused", "damaged", "deleted", "move"] {
+            let expected = &fixtures[format!("sync_choice_{kind}")]["response"]["result"];
+            let actual = serde_json::to_value(choice(kind).snapshot()).unwrap();
+            let keys = |value: &serde_json::Value| {
+                let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+                keys.sort();
+                keys
+            };
+            assert_eq!(keys(&actual), keys(expected), "{kind}");
+            for (field, value) in expected.as_object().unwrap() {
+                assert_eq!(
+                    std::mem::discriminant(&actual[field.as_str()]),
+                    std::mem::discriminant(value),
+                    "{kind}.{field}: Rust sends {}",
+                    actual[field.as_str()]
+                );
+            }
+            assert_eq!(actual["kind"], expected["kind"], "{kind}");
+            assert_eq!(actual["options"], expected["options"], "{kind}");
+            seen += 1;
+        }
+        assert_eq!(seen, 5);
+    }
+}

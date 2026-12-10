@@ -546,7 +546,14 @@ impl Host {
         if !current {
             return Ok(());
         }
-        if let Some(result) = result {
+        // A turn-off with deletion can commit during the push (after the copy is
+        // deleted, even after a lock): its vault then has no relay sync, and the result
+        // of the push is not noted for it.
+        let still_syncs = self
+            .registry()
+            .get(&push.id)
+            .is_some_and(|entry| entry.sync_relay().is_some());
+        if let Some(result) = result.filter(|_| still_syncs) {
             self.sync
                 .hook
                 .lock()
