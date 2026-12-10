@@ -116,6 +116,8 @@ pub struct AccountFlow {
     pub deleted_copies: Option<u64>,
     pub has_remote_vaults: Option<bool>,
     pub waiting_change_vault: Option<String>,
+    #[serde(default)]
+    pub waiting_change_count: Option<u64>,
     pub error: Option<AccountSyncError>,
 }
 
