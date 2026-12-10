@@ -132,6 +132,8 @@ pub(crate) struct FakeState {
     pub(crate) start_error: Option<NodeError>,
     /// `create_agent` locks this vault before it answers: the save after it fails.
     pub(crate) lock_on_create: Option<SharedVault>,
+    /// Simulate a change between remote creation and the vault save.
+    cli_after_create: Option<Box<dyn FnOnce() + Send>>,
     pub(crate) pending: Vec<PendingRun>,
     pub(crate) runs: BTreeMap<u64, RunState>,
     /// The values of each release, in the order given. Synthetic only.
@@ -328,11 +330,15 @@ impl RunningNode for FakeNode {
         };
         // Lock the vault without the state held: the host locks the vault, then the node.
         let lock_vault = state.lock_on_create.take();
+        let cli_after_create = state.cli_after_create.take();
         drop(state);
         if let Some(vault) = lock_vault
             && let Some(vault) = vault.lock().unwrap().as_mut()
         {
             vault.lock().unwrap();
+        }
+        if let Some(after_create) = cli_after_create {
+            after_create();
         }
         Ok(created)
     }
@@ -849,6 +855,184 @@ fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn cli_remote_registration_revokes_after_vault_lock() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    fx.state().lock_on_create = Some(fx.vault.clone());
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    fx.with_vault(|vault| vault.unlock(PASS).unwrap());
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_revokes_after_new_unlock() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let vault = fx.vault.clone();
+    let node = fx.node.clone();
+    fx.state().cli_after_create = Some(Box::new(move || {
+        let mut slot = vault.lock().unwrap();
+        let vault = slot.as_mut().unwrap();
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert!(node.adopt(vault));
+    }));
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_revokes_after_peer_disconnect() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let peer = crate::owner::socket::PeerGone::default();
+    let disconnected = peer.clone();
+    fx.state().cli_after_create = Some(Box::new(move || disconnected.set()));
+
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || !peer.is_set(),
+            )
+            .is_err()
+    );
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_remote_registration_does_not_start_the_node_for_a_new_epoch() {
+    let fx = fixture();
+    let epoch = fx.with_vault(|vault| {
+        let epoch = vault.epoch();
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        epoch
+    });
+    assert!(
+        fx.node
+            .add_remote_agent_fenced(
+                &fx.vault,
+                fx.broker.clone(),
+                "CLI test",
+                30,
+                Some(epoch),
+                || true,
+            )
+            .is_err()
+    );
+    assert_eq!(fx.state().starts, 0);
+    assert!(!fx.node.is_running());
+}
+
+#[test]
+fn cli_saved_remote_registration_revokes_when_the_connection_is_closed() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    let (reply, connection) = std::sync::mpsc::channel();
+    drop(connection);
+    assert!(!pending.hand_over(|| reply.send(()).is_ok()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        if fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_cli_remote_revoked(&fx);
+}
+
+#[test]
+fn cli_node_stop_revokes_a_saved_remote_registration_before_handover() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, mut pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    fx.node.stop();
+    assert!(!pending.hand_over(|| panic!("a revoked token cannot be handed over")));
+    assert_cli_remote_revoked(&fx);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn cli_undelivered_remote_registration_is_revoked_after_the_auto_lock_time() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let (_added, pending) = fx
+        .node
+        .add_remote_agent_for_cli(&fx.vault, fx.broker.clone(), "CLI test", 30, epoch, || true)
+        .unwrap();
+    // The auto-lock time is over, but the app did not close the file yet.
+    fx.with_vault(|vault| vault.set_access_expiry(Some(std::sync::Arc::new(|| true))));
+    assert!(fx.with_vault(|vault| vault.is_locked()));
+    drop(pending);
+    let until = Instant::now() + Duration::from_secs(8);
+    while !fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()) {
+        assert!(
+            Instant::now() < until,
+            "the CLI remote agent was not revoked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fx.with_vault(|vault| vault.set_access_expiry(None));
+    assert_cli_remote_revoked(&fx);
+}
+
+fn assert_cli_remote_revoked(fx: &Fixture) {
+    assert!(fx.with_vault(|vault| vault.cloud_agents().unwrap().is_empty()));
+    let state = fx.state();
+    assert_eq!(state.agents.len(), 1);
+    assert!(state.agents.values().all(|(_, _, revoked)| *revoked));
+    drop(state);
+    fx.node.stop();
 }
 
 #[test]
