@@ -1,8 +1,9 @@
 //! Sync configuration and the step before a vault locks (ADR 0014 and ADR 0022).
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::{
     Host,
@@ -27,6 +28,16 @@ pub(crate) struct SyncFlows {
     pub(crate) worker: SyncWorker,
     /// One relay session per vault, shared by the shell, worker and before-lock step.
     pub(crate) relay_cache: Mutex<BTreeMap<String, RelaySync>>,
+    /// The lock click whose push runs now ([`Host::begin_lock_push`]).
+    locking: Option<Locking>,
+    lock_pushes: u64,
+}
+
+/// A lock click whose push runs without the Host lock. The vault is out of the shared
+/// slot meanwhile, so every reader finds it locked.
+struct Locking {
+    ticket: u64,
+    epoch: [u8; 32],
 }
 
 /// What the step before a lock shares with the window.
@@ -39,6 +50,99 @@ pub(crate) struct HookShared {
     pub(crate) failure: Option<String>,
     /// What the sync did.
     pub(crate) outcome: Option<SyncOutcome>,
+    /// A host with services (the SwiftUI app) pushes to a relay only at a lock click,
+    /// without the Host lock ([`Host::begin_lock_push`]); egui pushes in the step.
+    pub(crate) skip_relay: bool,
+}
+
+impl HookShared {
+    fn note(&mut self, id: String, result: Result<SyncOutcome, SyncError>) {
+        if self.result_id.as_ref() != Some(&id) {
+            self.failure = None;
+            self.outcome = None;
+        }
+        self.result_id = Some(id);
+        match result {
+            Ok(outcome) => {
+                self.failure = None;
+                self.outcome = Some(outcome);
+            }
+            Err(err) => self.failure = Some(lock_failure(err)),
+        }
+    }
+}
+
+/// The push of a lock click (S10-12 risk 3). Step 1 ([`Host::begin_lock_push`]) takes the
+/// unlocked vault out of the shared slot under the Host lock, so the broker, the app and
+/// every other reader find the vault locked at once. Step 2 ([`Self::push`]) runs without
+/// the Host lock: each relay call ends within [`BEFORE_LOCK_LIMIT`]. Step 3
+/// ([`Host::finish_lock_push`]) locks the vault under the Host lock. A vault that is
+/// still here when the push is dropped is locked.
+pub struct LockPush {
+    ticket: u64,
+    id: String,
+    path: PathBuf,
+    epoch: [u8; 32],
+    relay: RelaySync,
+    backoff: Arc<AtomicBool>,
+    /// The vault during the push. The sync worker follows this slot meanwhile, so it does
+    /// not take the empty shared slot for a lock and end the relay session.
+    vault: crate::broker::SharedVault,
+}
+
+impl LockPush {
+    /// Step 2: push a change that waits. `None` when nothing was sent: no change, a relay
+    /// that failed a moment ago, a removed Mac, or a sync that runs already (the worker;
+    /// the change then goes up after the next unlock).
+    pub fn push(&self) -> Option<Result<SyncOutcome, SyncError>> {
+        if self.backoff.load(Ordering::SeqCst)
+            || self.relay.is_removed()
+            || self.relay.store_deleted().is_some()
+        {
+            return None;
+        }
+        let changed = self
+            .vault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|vault| self.relay.local_changed(vault).unwrap_or(false));
+        if !changed {
+            return None;
+        }
+        let epoch = self.epoch;
+        match self.relay.sync_shared_within(
+            &self.vault,
+            |vault| vault.epoch() == epoch,
+            BEFORE_LOCK_LIMIT,
+        ) {
+            Err(SyncError::Running) => None,
+            other => Some(other),
+        }
+    }
+
+    fn take_vault(&self) -> Option<Vault> {
+        self.vault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl Drop for LockPush {
+    fn drop(&mut self) {
+        if let Some(mut vault) = self.take_vault() {
+            let _ = vault.lock();
+        }
+    }
+}
+
+impl std::fmt::Debug for LockPush {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockPush")
+            .field("ticket", &self.ticket)
+            .finish()
+    }
 }
 
 /// The words of a status ([`UiStatus`] lives with the worker).
@@ -283,9 +387,11 @@ impl Host {
                         // not fail a moment ago, so a lock does not wait for a relay that
                         // is away. A relay sync that runs (the worker) is not waited for:
                         // the change goes up after the next unlock. A removed Mac does
-                        // not ask the relay at all.
+                        // not ask the relay at all. A host with services never sends here:
+                        // the step runs under the Host lock.
                         VaultSync::Relay(relay) => {
-                            if backoff.load(Ordering::SeqCst)
+                            if shared.skip_relay
+                                || backoff.load(Ordering::SeqCst)
                                 || relay.is_removed()
                                 || relay.store_deleted().is_some()
                                 || !relay.local_changed(vault).unwrap_or(false)
@@ -299,18 +405,7 @@ impl Host {
                         }
                         VaultSync::Folder(_) => sync.sync(vault),
                     };
-                    if shared.result_id.as_ref() != Some(&id) {
-                        shared.failure = None;
-                        shared.outcome = None;
-                    }
-                    shared.result_id = Some(id);
-                    match result {
-                        Ok(outcome) => {
-                            shared.failure = None;
-                            shared.outcome = Some(outcome);
-                        }
-                        Err(err) => shared.failure = Some(lock_failure(err)),
-                    }
+                    shared.note(id, result);
                 })));
             self.sync.hook_installed = true;
         }
@@ -319,15 +414,128 @@ impl Host {
             // The end of a pause of "Turn off".
             relay.resume();
         }
-        self.sync
-            .hook
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .sync = current.clone();
+        {
+            let mut hook = self
+                .sync
+                .hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            hook.sync = current.clone();
+            hook.skip_relay = self.sync.services;
+        }
         self.sync_send_list();
         self.sync
             .worker
             .track_sync(current, self.session.shared_vault());
+    }
+
+    /// A relay sync of the open vault runs now (a lock click does not wait for it).
+    pub fn sync_is_running(&self) -> bool {
+        matches!(self.sync_current(), Some((_, VaultSync::Relay(relay))) if relay.is_running())
+    }
+
+    /// A lock click whose push runs now: the vault is out of the shared slot.
+    pub fn lock_is_pushing(&self) -> bool {
+        self.sync.locking.is_some()
+    }
+
+    /// The epoch of the unlocked vault, also while a lock click pushes the last change.
+    /// The account session and the feed keep the signers for that push.
+    pub(crate) fn sync_epoch(&self) -> Option<[u8; 32]> {
+        self.session
+            .epoch()
+            .or_else(|| self.sync.locking.as_ref().map(|locking| locking.epoch))
+    }
+
+    /// Step 1 of a lock click, under the Host lock ([`LockPush`]). `None` when the open
+    /// vault does not sync with a relay, the host has no services (egui pushes in its
+    /// step before the lock), or another lock click pushes already: then lock at once.
+    pub fn begin_lock_push(&mut self) -> Option<LockPush> {
+        if !self.sync.services || self.sync.locking.is_some() {
+            return None;
+        }
+        let epoch = self.session.epoch()?;
+        let path = self.session.location()?.to_path_buf();
+        let Some((id, VaultSync::Relay(relay))) = self.sync_current() else {
+            return None;
+        };
+        // The node records the end of its sessions while the vault is still open.
+        self.stop_node();
+        self.session.owner_window.invalidate();
+        // A value shown in the window goes now, not after the push.
+        self.session
+            .expire_reveals_at(Instant::now() + Duration::from_secs(24 * 60 * 60));
+        let vault = self
+            .session
+            .shared_vault()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        self.sync.lock_pushes += 1;
+        let ticket = self.sync.lock_pushes;
+        self.sync.locking = Some(Locking { ticket, epoch });
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        self.sync.worker.follow_vault(Arc::clone(&vault));
+        (self.waker)(super::Topic::Session);
+        Some(LockPush {
+            ticket,
+            id,
+            path,
+            epoch,
+            relay,
+            backoff: self.sync.worker.relay_backoff_flag(),
+            vault,
+        })
+    }
+
+    /// Step 3 of a lock click, under the Host lock: note the result and lock the vault.
+    /// When a lock, a quit or another vault came during the push, the vault of the push is
+    /// only locked and the session stays as that change left it.
+    pub fn finish_lock_push(
+        &mut self,
+        push: LockPush,
+        result: Option<Result<SyncOutcome, SyncError>>,
+    ) -> crate::owner::model::ModelResult<()> {
+        let current = self
+            .sync
+            .locking
+            .as_ref()
+            .is_some_and(|locking| locking.ticket == push.ticket);
+        let Some(mut vault) = push.take_vault() else {
+            return Ok(());
+        };
+        // The waits end and the vault locks before it goes back, so no reader of the slot
+        // sees it unlocked again. It goes back locked also after a lock during the push;
+        // after a quit or another vault it is only dropped.
+        let _ = vault.end_waits(crate::owner::owner_store::ENDED_BY_LOCK);
+        let _ = vault.lock();
+        {
+            let shared = self.session.shared_vault();
+            let mut slot = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() && self.session.location() == Some(push.path.as_path()) {
+                *slot = Some(vault);
+            }
+        }
+        // The worker follows the shared slot again.
+        self.sync.worker.follow_vault(self.session.shared_vault());
+        if !current {
+            (self.waker)(super::Topic::Session);
+            return Ok(());
+        }
+        self.sync.locking = None;
+        if let Some(result) = result {
+            self.sync
+                .hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note(push.id.clone(), result);
+        }
+        self.lock_ending_runs(crate::owner::owner_store::ENDED_BY_LOCK)
+    }
+
+    /// A lock, a quit or a switch ends the push of a lock click: its result does not apply.
+    pub(crate) fn end_lock_push(&mut self) {
+        self.sync.locking = None;
     }
 }
 
