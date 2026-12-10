@@ -82,7 +82,7 @@ final class UpdateActivity {
               let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
               !(editor.delegate is NSSecureTextField) else { return }
         // Keep a conservative flag after focus moves. No text leaves the field.
-        // The passphrase field is not an edit. It blocks only while it has text.
+        // The passphrase field is not an edit. It blocks only while it has focus and text.
         editedWindows.insert(window.windowNumber)
     }
 
@@ -110,8 +110,13 @@ final class UpdateActivity {
             editedWindows.removeAll()
         }
         lastSession = current
-        // A hidden window (Hide Apassy) keeps its typed text, so only a removed window clears its flag.
-        editedWindows.formIntersection(NSApp.windows.map(\.windowNumber))
+        // A closed sheet can stay in the window list. A hidden or minimized window keeps its typed text.
+        editedWindows = EditedWindow.kept(editedWindows, windows: NSApp.windows.map { window in
+            EditedWindow(
+                number: window.windowNumber, visible: window.isVisible,
+                minimized: window.isMiniaturized || window.sheetParent?.isMiniaturized == true
+            )
+        }, appHidden: NSApp.isHidden)
     }
 
     func restartBlock() -> String? {

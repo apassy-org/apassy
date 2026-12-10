@@ -152,6 +152,28 @@ public struct RestartBlockers: Equatable, Sendable {
     }
 }
 
+/// A window that has a typed edit, as the restart check sees it.
+public struct EditedWindow: Equatable, Sendable {
+    public var number: Int
+    public var visible: Bool
+    /// The window or the window of its sheet parent is in the Dock.
+    public var minimized: Bool
+
+    public init(number: Int, visible: Bool, minimized: Bool = false) {
+        self.number = number
+        self.visible = visible
+        self.minimized = minimized
+    }
+
+    /// The edit flags that still count. A window that can still show its text keeps its flag: a visible or
+    /// minimized window, or every window while Apassy is hidden. A closed sheet can stay in the window list
+    /// but is no longer visible, so its flag goes.
+    public static func kept(_ edited: Set<Int>, windows: [EditedWindow], appHidden: Bool) -> Set<Int> {
+        let open = windows.filter { appHidden || $0.visible || $0.minimized }.map(\.number)
+        return edited.intersection(open)
+    }
+}
+
 @MainActor @Observable
 public final class UpdatesModel {
     public private(set) var status: UpdateStatus?

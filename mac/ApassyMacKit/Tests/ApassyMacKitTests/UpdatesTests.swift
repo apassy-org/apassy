@@ -112,6 +112,18 @@ struct UpdatesTests {
         #expect(RestartBlockers(request: true, edit: true).reason == "Close the open request first. Then restart.")
     }
 
+    @Test func aClosedSheetNoLongerKeepsItsEditFlag() {
+        let main = EditedWindow(number: 1, visible: true)
+        let closedSheet = EditedWindow(number: 2, visible: false)
+        #expect(EditedWindow.kept([1, 2], windows: [main, closedSheet], appHidden: false) == [1])
+        #expect(EditedWindow.kept([2], windows: [main, closedSheet], appHidden: false).isEmpty)
+        #expect(EditedWindow.kept([2], windows: [main], appHidden: false).isEmpty, "A removed window has no flag.")
+        // Hide Apassy and the Dock keep the typed text, so the flag stays.
+        #expect(EditedWindow.kept([1, 2], windows: [main, closedSheet], appHidden: true) == [1, 2])
+        let minimized = EditedWindow(number: 3, visible: false, minimized: true)
+        #expect(EditedWindow.kept([3], windows: [minimized], appHidden: false) == [3])
+    }
+
     @Test func aRestartRefusalClearsWhenItsBlockIsGone() async {
         let fake = FakeTransport(state: .locked)
         await fake.useUpdatesFixture(.ready)
