@@ -48,6 +48,10 @@ const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 1000;
 /// At most this many variables in one batch binding (ADR 0017, D1).
 const MAX_BIND_VARIABLES: usize = 200;
+/// The card desk refuses a card with more facts than this, so a batch card never shows
+/// a shortened list. A batch card has one fact for each variable and at most three more.
+const CARD_FACT_LIMIT: usize = 256;
+const _: () = assert!(MAX_BIND_VARIABLES + 3 <= CARD_FACT_LIMIT);
 /// The text for a variable name that the vault does not take.
 const INVALID_VARIABLE: &str = "The name is not valid: use A-Z, 0-9, and _, start with a letter or _, and no system name such as PATH.";
 const EXPLICIT_SETUP_KEY: &str = "Bind this setup key separately with apassy item env. Select the setup-key field explicitly. Programs can make one-time codes for this account.";
@@ -1369,9 +1373,7 @@ impl CliService {
             return Err(invalid("Name at least one variable."));
         }
         if variables.len() > MAX_BIND_VARIABLES {
-            return Err(invalid(format!(
-                "Split the batch into groups of at most {MAX_BIND_VARIABLES} variables."
-            )));
+            return Err(split_batch());
         }
         let session = &self.session;
         let names: BTreeMap<u64, String> = session
@@ -2453,6 +2455,19 @@ fn apply_step(host: &mut Host, ticket: NativeTicket, step: Step, effects: CliEff
     finish_native(host, ticket, response);
 }
 
+/// The refusal of a batch that is too large for one owner check.
+fn split_batch() -> Refusal {
+    invalid(format!(
+        "Split the batch into groups of at most {MAX_BIND_VARIABLES} variables."
+    ))
+}
+
+/// The card title names the command line as the source, as the titles of agent cards
+/// name the agent. The purpose text has no secret value and no command.
+fn cli_card_title(action: &OwnerAction) -> String {
+    format!("The command line asks to {}", action.reason())
+}
+
 fn post_card(
     host: &mut Host,
     mut ticket: NativeTicket,
@@ -2482,10 +2497,14 @@ fn post_card(
                 .map(|binding| format!("{} → {}", binding.item_name, binding.env_name)),
         );
     }
+    if facts.len() > CARD_FACT_LIMIT {
+        // The desk would refuse the card. Never show a shortened list.
+        return finish_native(host, ticket, split_batch().into());
+    }
     let can_reuse = !action.needs_fresh_local_check();
     let card = Card {
         source: "cli",
-        title: action.touch_id_title().to_owned(),
+        title: cli_card_title(&action),
         facts,
         // The socket tries reuse before it posts. A visible card asks again.
         fresh: true,
@@ -3711,10 +3730,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Requires the S10-02 increase to 256 card facts and manual start for large cards"]
     fn cli_batch_card_displays_all_200_pairs_and_waits_for_a_click() {
         let card = batch_card(MAX_BIND_VARIABLES);
+        assert_eq!(card["source"], "cli");
+        assert_eq!(
+            card["title"],
+            format!("The command line asks to bind {MAX_BIND_VARIABLES} environment variables")
+        );
         let facts = card["facts"].as_array().unwrap();
+        assert_eq!(facts.len(), MAX_BIND_VARIABLES + 2);
         for id in 0..MAX_BIND_VARIABLES {
             let name = if id == 0 {
                 "Credential\\u{a}0".into()
@@ -3928,7 +3952,10 @@ mod tests {
 
         let login = send(None, Command::Login);
         let shown = visible_card(&mut host);
-        assert_eq!(shown["title"], OwnerAction::OpenCliSession.touch_id_title());
+        assert_eq!(
+            shown["title"],
+            "The command line asks to start a command-line session"
+        );
         let id = shown["id"].as_u64().unwrap();
         desk.answer(host.owner_gate(), id, CardAnswer::Deny)
             .unwrap();

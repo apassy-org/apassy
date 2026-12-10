@@ -46,7 +46,7 @@ impl Fixture {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
-        let path = dir.path().join("cli.apassy");
+        let path = dir.path().join("cli.vault");
         make_vault(&path, ITEM);
         let config = json!({
             "data_dir": dir.path(),
@@ -73,10 +73,12 @@ impl Fixture {
         // SAFETY: self owns the live handle and request is valid through the call.
         let reply = unsafe { apassy_mac_call(self.mac, request.as_ptr()) };
         assert!(!reply.is_null());
-        // SAFETY: the call returned an owned C string. Parse it before free.
-        let result: Value =
-            unsafe { serde_json::from_slice(CStr::from_ptr(reply).to_bytes()) }.unwrap();
+        // SAFETY: the call returned an owned, non-null C string that stays live until the
+        // free below. The bytes are copied out before it.
+        let bytes = unsafe { CStr::from_ptr(reply) }.to_bytes().to_vec();
+        // SAFETY: the string came from apassy_mac_call and is freed once, after its last use.
         unsafe { apassy_mac_free_string(reply) };
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["ok"], true, "{result}");
         result["result"].clone()
     }
@@ -433,7 +435,7 @@ fn session_answers_while_cli_verifies_the_passphrase_and_switch_prevents_commit(
     // the reduced count in their default tempfile directories.
     let fixture = Fixture::with_prefix("apassy-cli-kdf-");
     let session = fixture.login();
-    let second = fixture.dir.path().join("second-vault.apassy");
+    let second = fixture.dir.path().join("second.vault");
     make_vault(&second, "Other vault credential");
 
     let change = || {
