@@ -2438,16 +2438,7 @@ fn apply_step(host: &mut Host, ticket: NativeTicket, step: Step, effects: CliEff
                 Err(err) => Refusal::from(err).into(),
             }
         }
-        Step::Restore(path) => {
-            (host.waker)(Topic::ShowMain);
-            Response::ok(
-                format!(
-                    "Open Settings, then Restore…, and select the backup at {}. A restore revokes every agent.",
-                    path.display()
-                ),
-                Data::None,
-            )
-        }
+        Step::Restore(path) => restore_sheet(host, path),
         Step::Check(request) => {
             return post_card(host, ticket, request, Vec::new(), effects.account);
         }
@@ -2457,6 +2448,35 @@ fn apply_step(host: &mut Host, ticket: NativeTicket, step: Step, effects: CliEff
         }
     };
     finish_native(host, ticket, response);
+}
+
+/// The native app shows the Restore sheet with the backup path. The vault does not
+/// change until the owner submits the sheet with the passphrase of the backup.
+#[cfg(target_os = "macos")]
+fn restore_sheet(host: &Host, path: PathBuf) -> Response {
+    match host.request_restore_sheet(path) {
+        Ok(()) => {
+            (host.waker)(Topic::ShowMain);
+            Response::ok(
+                "The Restore sheet is open in Apassy. Type the passphrase of the backup there. A restore revokes every agent.",
+                Data::None,
+            )
+        }
+        Err(err) => Refusal::from(err).into(),
+    }
+}
+
+/// Without a native window the owner restores in Settings.
+#[cfg(not(target_os = "macos"))]
+fn restore_sheet(host: &Host, path: PathBuf) -> Response {
+    (host.waker)(Topic::ShowMain);
+    Response::ok(
+        format!(
+            "Open Settings, then Restore…, and select the backup at {}. A restore revokes every agent.",
+            path.display()
+        ),
+        Data::None,
+    )
 }
 
 /// The refusal of a batch that is too large for one owner check.
@@ -3587,6 +3607,90 @@ mod tests {
             notices[0].text,
             "Command line: Saved CLI credential is added."
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn restore_host() -> (
+        tempfile::TempDir,
+        Host,
+        crate::host::settings::RestoreInbox,
+        std::sync::mpsc::Receiver<Topic>,
+    ) {
+        let (dir, mut host) = test_host();
+        let (send, topics) = std::sync::mpsc::channel();
+        host.set_waker(Arc::new(move |topic| {
+            let _ = send.send(topic);
+        }));
+        let inbox = crate::host::settings::RestoreInbox::register(&host);
+        (dir, host, inbox, topics)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_restore_opens_the_restore_sheet_with_the_backup_path() {
+        let (dir, mut host, inbox, topics) = restore_host();
+        let backup = dir.path().join("synthetic.apassy-backup");
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        apply_step(
+            &mut host,
+            ticket,
+            Step::Restore(backup.clone()),
+            CliEffects::default(),
+        );
+        let response = result.try_recv().unwrap();
+        assert!(response.ok);
+        assert_eq!(
+            response.message,
+            "The Restore sheet is open in Apassy. Type the passphrase of the backup there. A restore revokes every agent."
+        );
+        assert_eq!(inbox.take(), Some(backup));
+        let topics: Vec<Topic> = topics.try_iter().collect();
+        assert!(topics.contains(&Topic::Tools));
+        assert!(topics.contains(&Topic::ShowMain));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_restore_refusal_shows_no_window() {
+        let (_dir, mut host, inbox, topics) = restore_host();
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        let relative = PathBuf::from("synthetic.apassy-backup");
+        apply_step(
+            &mut host,
+            ticket,
+            Step::Restore(relative),
+            CliEffects::default(),
+        );
+        let response = result.try_recv().unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.code, "invalid_input");
+        assert_eq!(inbox.take(), None);
+        assert!(!topics.try_iter().any(|topic| topic == Topic::ShowMain));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_restore_without_the_native_app_is_refused() {
+        let (dir, mut host) = test_host();
+        let (send, topics) = std::sync::mpsc::channel();
+        host.set_waker(Arc::new(move |topic| {
+            let _ = send.send(topic);
+        }));
+        let (reply, result) = std::sync::mpsc::channel();
+        let ticket = ticket(&host, reply);
+        let backup = dir.path().join("synthetic.apassy-backup");
+        apply_step(
+            &mut host,
+            ticket,
+            Step::Restore(backup),
+            CliEffects::default(),
+        );
+        let response = result.try_recv().unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.code, "unavailable");
+        assert!(!topics.try_iter().any(|topic| topic == Topic::ShowMain));
     }
 
     #[test]
