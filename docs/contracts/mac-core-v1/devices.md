@@ -74,6 +74,10 @@ call returns or its time limit ends. A cancel after the commit or after the dele
 request was sent is too late: the attempt ends with its actual result, never
 `cancelled`.
 
+`current` is the `id` of the place of the vault, or `null` when sync is off. It is
+`relay` for a vault that syncs through its own server; no place has that `id`, and the
+picker shows it as the current value only.
+
 The `connect` place has `available: false` and `reason: relay` for a vault that syncs
 through its own server. `sync_on` with `place: connect` then fails with `unavailable`
 and the text "This vault syncs through your own server. Turn sync off first, then turn
@@ -84,6 +88,9 @@ change between that check and the write. A departed or refused copy permits only
 merge. The owner check covers the exact departed or refused head. If that departed
 head changes to a head from a live signer, normal sync can take it and end the
 attempt with `done`. Another departed or refused head gives `changed`.
+A shared vault (`shared: true`) refuses a change of place, Turn On through Apassy
+Connect, and the deletion of the copy, with `unavailable` and the text "This vault is
+shared. You cannot change this here yet." Turn Off without deletion stays possible.
 Copy deletion checks the device list just before the request. The relay can admit a new device before it applies the request.
 
 ## Use a vault from another Mac

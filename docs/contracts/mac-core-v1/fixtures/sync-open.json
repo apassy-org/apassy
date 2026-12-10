@@ -75,6 +75,10 @@
     "request": {"op": "sync_options", "vault": "work"},
     "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "helper"}], "current": "icloud", "can_change": true, "shared": false}}
   },
+  "sync_options_relay": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "relay"}], "current": "relay", "can_change": true, "shared": false}}
+  },
   "sync_flow_idle": {
     "request": {"op": "sync_flow"},
     "response": {"ok": true, "result": null}
