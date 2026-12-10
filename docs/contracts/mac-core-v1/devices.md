@@ -22,7 +22,7 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 | `pair_refuse` | `pairing` | `{}`. Refuse the device that shows the words. |
 | `pair_cancel` | `pairing` | `{}`. Close the session and erase the code. |
 | `pair_new_code` | `pairing` | The same result as `pair_start`, with a new session ID. |
-| `sync` | None | `{vaults}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, `since`, and `can_sync_now`. |
+| `sync` | None | `{vaults, current}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, `since`, and `can_sync_now`. `current` is the ID of the vault that is open in the app, also while it is locked, or `null`. Find the open vault's row by this ID, never by its name. |
 | `sync_now` | `vault` | `{}`. Sync the unlocked open vault through its current place. A folder sync runs in the call. A relay or Connect sync starts the next round of the sync worker at once, also after a failure, and returns without waiting for the network; the row shows the result. A round of an earlier vault session never sets the row. Errors: `locked`, `changed`, and `unavailable` for `store_deleted`. |
 | `sync_passphrase` | `vault`, `passphrase` | `{}`. Use the new passphrase when the unlocked vault reports `needs_passphrase`. |
 
