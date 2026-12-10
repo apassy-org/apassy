@@ -16,6 +16,16 @@
 
 mod install;
 mod manifest;
+#[cfg(target_os = "macos")]
+mod native;
+#[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+pub use install::Job as TestInstallJob;
+#[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+pub use native::with_test_system;
+#[cfg(target_os = "macos")]
+pub use native::{BusyReport, Restart, RestartMode, UpdateAction, UpdateStatus};
+#[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+pub use system::{BundleInfo, Location, ToolError, UpdateSystem};
 mod pipeline;
 mod store;
 mod system;
@@ -27,7 +37,9 @@ use std::time::{Duration, Instant};
 
 use self::pipeline::{Check, Outcome, Urls};
 use self::store::UpdateFile;
-use self::system::{Commands, Location, UpdateSystem};
+use self::system::Commands;
+#[cfg(not(all(target_os = "macos", feature = "insecure-test-kdf")))]
+use self::system::{Location, UpdateSystem};
 
 pub(crate) use self::manifest::BuildIdentity;
 #[cfg(feature = "desktop")]
@@ -79,6 +91,29 @@ pub(crate) fn should_restart(
 ) -> bool {
     staged && auto_install && locked && !agent_busy && !owner_busy && !request_busy
 }
+#[cfg(any(feature = "desktop", target_os = "macos"))]
+impl super::Host {
+    /// Apply the same automatic restart policy in both Mac shells.
+    pub(crate) fn update_session_allows_restart(
+        &self,
+        staged: bool,
+        auto_install: bool,
+        owner_busy: bool,
+    ) -> bool {
+        let agent_busy = match &self.broker {
+            super::BrokerState::Running(handle) => handle.update_busy(),
+            _ => false,
+        };
+        should_restart(
+            staged,
+            auto_install,
+            self.session.is_locked(),
+            agent_busy,
+            owner_busy,
+            self.cli.update_busy() || self.browser.update_busy() || self.platform.update_busy(),
+        )
+    }
+}
 /// The first check waits for the start of the window.
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(15);
 /// The time between two automatic checks.
@@ -122,6 +157,13 @@ struct State {
     /// and the install at quit wait for it. A later check of the stage that cannot
     /// run now, or that fails, drops it.
     checked: Option<Staged>,
+    working: bool,
+    retry_download: bool,
+    last_check_failed: bool,
+    #[cfg(target_os = "macos")]
+    minimum_macos: Option<String>,
+    #[cfg(target_os = "macos")]
+    native: native::Handoff,
 }
 
 struct Shared {
@@ -158,6 +200,7 @@ impl Paths {
 type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 /// The updater of the desktop app.
+#[derive(Clone)]
 pub(crate) struct Updater {
     #[cfg(feature = "desktop")]
     pub(crate) attempted_while_locked: bool,
@@ -188,7 +231,7 @@ fn unix_now() -> u64 {
 }
 
 /// Open a URL or a file with `/usr/bin/open` (`xdg-open` on Linux).
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", target_os = "macos"))]
 pub(crate) fn open(target: &std::ffi::OsStr) -> Result<(), String> {
     let program = if cfg!(target_os = "macos") {
         "/usr/bin/open"
@@ -277,6 +320,13 @@ impl Updater {
                     stop: false,
                     running_team: None,
                     checked: None,
+                    working: false,
+                    retry_download: false,
+                    last_check_failed: false,
+                    #[cfg(target_os = "macos")]
+                    minimum_macos: None,
+                    #[cfg(target_os = "macos")]
+                    native: native::Handoff::default(),
                 }),
                 wake: Condvar::new(),
             }),
@@ -299,9 +349,26 @@ impl Updater {
         repaint: impl Fn() + Send + Sync + 'static,
     ) -> (Self, Option<Result<String, String>>) {
         let mut updater = Self::idle();
+        #[cfg(all(target_os = "macos", feature = "insecure-test-kdf"))]
+        let injected = native::test_system(data_dir)
+            .map(|sys| updater.sys = sys)
+            .is_some();
+        #[cfg(not(all(target_os = "macos", feature = "insecure-test-kdf")))]
+        let injected = false;
+        // The egui development updater keeps its existing behavior. The native
+        // app also checks the actual bundle here, independent of the Swift flag.
+        #[cfg(all(target_os = "macos", not(feature = "desktop")))]
+        if !injected && !system::native_bundle_can_update(data_dir) {
+            return (updater, None);
+        }
         let note = updater.load(data_dir);
         if SUPPORTED {
-            updater.spawn_worker(Arc::new(repaint), Urls::current());
+            let urls = if injected {
+                Urls::for_base("https://updates.invalid")
+            } else {
+                Urls::current()
+            };
+            updater.spawn_worker(Arc::new(repaint), urls);
         }
         (updater, note)
     }
@@ -313,7 +380,10 @@ impl Updater {
         let mut file = UpdateFile::load(&paths.file);
         let before = file.clone();
         let log = install::log_path(&paths.dir);
-        let mut note = install::read_result(&log).map(|result| {
+        let report = install::read_result(&log);
+        #[cfg(target_os = "macos")]
+        let has_new_report = report.is_some();
+        let mut note = report.map(|result| {
             let (ok, message) = match result {
                 Ok(()) => (
                     true,
@@ -374,6 +444,10 @@ impl Updater {
             let mut state = self.shared.lock();
             state.file = file;
             state.phase = phase;
+            #[cfg(target_os = "macos")]
+            {
+                state.native.show_install_report = has_new_report;
+            }
         }
         self.paths = Some(paths);
         note
@@ -386,14 +460,21 @@ impl Updater {
         let shared = Arc::clone(&self.shared);
         let sys = Arc::clone(&self.sys);
         let build = self.build.clone();
+        shared.lock().working = true;
+        let worker_shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("apassy-update".to_owned())
             .spawn(move || {
+                let shared = worker_shared;
                 recheck_restored(&shared, &paths, sys.as_ref());
+                shared.lock().working = false;
                 repaint();
                 worker(&shared, &paths, &build, sys.as_ref(), &urls, &repaint);
             });
         self.running = spawned.is_ok();
+        if !self.running {
+            shared.lock().working = false;
+        }
     }
 
     pub(crate) fn view(&self) -> UpdateView {
@@ -498,7 +579,7 @@ impl Updater {
     }
 
     /// Open the checked disk image in Finder, when Apassy cannot replace itself.
-    #[cfg(feature = "desktop")]
+    #[cfg(any(feature = "desktop", target_os = "macos"))]
     pub(crate) fn open_image(&self) -> Result<(), String> {
         let paths = self.paths.as_ref().ok_or("Updates are not running.")?;
         let staged = self
@@ -623,7 +704,7 @@ impl Updater {
             return Ok(());
         }
         self.stop();
-        install::spawn(job)?;
+        self.sys.start_installer(job, None)?;
         self.installer_started = true;
         Ok(())
     }
@@ -643,7 +724,21 @@ impl Updater {
         let staged = staged.filter(|staged| {
             staged.kind == StagedKind::App && pipeline::staged_present(&paths.dir, staged)
         })?;
-        if self.installer_started || !auto_install {
+        #[cfg(target_os = "macos")]
+        let manual_at_quit = {
+            let state = self.shared.lock();
+            if state.native.started {
+                return None;
+            }
+            #[cfg(not(feature = "desktop"))]
+            if state.minimum_macos.is_some() {
+                return None;
+            }
+            state.native.manual_at_quit.as_ref() == Some(&staged)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let manual_at_quit = false;
+        if self.installer_started || (!auto_install && !manual_at_quit) {
             return None;
         }
         // Without the running app's team, or a passed check of the stage in this
@@ -651,7 +746,7 @@ impl Updater {
         // later one could not run), the install does not start, and nothing is proven
         // wrong: no failure is written, so the next start checks the stage again and
         // offers it.
-        let result = if self.automatic_install_ready(&staged) {
+        let result = if manual_at_quit || self.automatic_install_ready(&staged) {
             self.prepare_install(false)
                 .and_then(|job| self.start_install(&job).map_err(NoJob::Refused))
         } else {
@@ -838,11 +933,21 @@ fn worker(
                 if state.stop {
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                if state.native.reserved {
+                    state = shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
                 if let Some(request) = state.request.take() {
+                    state.working = true;
                     break request;
                 }
                 let now = Instant::now();
                 if state.file.auto_check && now >= next {
+                    state.working = true;
                     break Request::Check;
                 }
                 let wait = if state.file.auto_check {
@@ -857,6 +962,8 @@ fn worker(
             }
         };
         run_once(shared, paths, build, sys, urls, request, repaint.as_ref());
+        shared.lock().working = false;
+        repaint();
         next = Instant::now() + CHECK_INTERVAL;
     }
 }
@@ -900,20 +1007,36 @@ fn run_once(
         forget_staged: &forget,
         unchecked_staged: &uncheck,
     };
-    let result = pipeline::run(&check, &mut |phase| {
-        let mut state = shared.lock();
-        state.phase = phase;
-        let go_on = !state.stop;
-        drop(state);
-        repaint();
-        go_on
-    });
+    let mut minimum_macos = None;
+    let result = pipeline::run_reporting_compatibility(
+        &check,
+        &mut |phase| {
+            let mut state = shared.lock();
+            #[cfg(target_os = "macos")]
+            if matches!(&phase, Phase::Checking) {
+                state.native.problem = None;
+                state.native.hide_problem = false;
+            }
+            state.phase = phase;
+            let go_on = !state.stop;
+            drop(state);
+            repaint();
+            go_on
+        },
+        &mut minimum_macos,
+    );
     let mut state = shared.lock();
     if state.stop && result.is_err() {
         // The app quits during the check. The next check starts again.
         return;
     }
     state.file.last_check = Some(unix_now());
+    state.last_check_failed = result.is_err();
+    #[cfg(target_os = "macos")]
+    {
+        state.minimum_macos = minimum_macos;
+    }
+    state.retry_download = download;
     match result {
         Ok(Outcome::UpToDate) => {
             // The server no longer offers a staged version: do not install it.

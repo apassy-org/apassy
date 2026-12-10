@@ -97,7 +97,7 @@ pub(crate) fn log_path(dir: &Path) -> PathBuf {
 
 /// One install.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Job {
+pub struct Job {
     /// The process of the running app.
     pub(crate) pid: u32,
     pub(crate) staged: PathBuf,
@@ -111,7 +111,7 @@ pub(crate) struct Job {
     pub(crate) log: PathBuf,
     /// Open the new app after the install ("Restart now"). An install at quit does
     /// not open it.
-    pub(crate) relaunch: bool,
+    pub relaunch: bool,
 }
 
 impl Job {
@@ -167,6 +167,14 @@ impl Job {
 /// Start the installer in its own process group, so it outlives the app. A new
 /// log replaces the old one.
 pub(crate) fn spawn(job: &Job) -> Result<(), String> {
+    spawn_waking(job, || {})
+}
+
+/// Return control to the native updater if the installer ends before Apassy exits.
+pub(crate) fn spawn_waking(
+    job: &Job,
+    exited: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
 
     job.check()?;
@@ -179,6 +187,7 @@ pub(crate) fn spawn(job: &Job) -> Result<(), String> {
     // Reap the installer if it ends while the app still runs.
     std::thread::spawn(move || {
         let _ = child.wait();
+        exited();
     });
     Ok(())
 }
