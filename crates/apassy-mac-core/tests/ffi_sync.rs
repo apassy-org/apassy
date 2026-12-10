@@ -1120,6 +1120,8 @@ fn another_departed_head_at_the_transport_call_is_changed_and_nothing_merges() {
     let client = left.client();
     let choice = left.choice(&client);
     assert_eq!(choice["options"], json!(["merge"]));
+    let row = client.row(&left.id);
+    assert_eq!(row["status"], "waiting_for_device", "{row}");
     let version = left.last().version;
     let attempt = client.start(
         json!({"op":"sync_resolve", "vault":left.id, "token":choice["token"], "option":"merge"}),
@@ -1461,4 +1463,128 @@ fn the_last_device_is_known_right_after_turn_on_and_after_an_unlock() {
         assert_eq!(check["last_device"], true, "{check}");
         assert_eq!(check["can_delete"], true, "{check}");
     }
+}
+
+// ---- The row states of a relay copy and Sync Now through the relay. ----
+
+/// The head requests of sync rounds, without the long polls of the waiter.
+fn head_rounds(relay: &FakeRelay) -> usize {
+    relay
+        .log()
+        .iter()
+        .filter(|line| line.starts_with("GET /v1/sync/head") && !line.contains("wait="))
+        .count()
+}
+
+fn status_becomes(client: &Client, id: &str, status: &str) -> Value {
+    wait_for(|| {
+        let row = client.row(id);
+        (row["status"] == status).then_some(row)
+    })
+}
+
+#[test]
+fn sync_now_on_connect_starts_a_relay_round_and_returns_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _) = connected(root.path(), &cloud);
+    status_becomes(&client, &id, "up_to_date");
+    assert_eq!(client.row(&id)["can_sync_now"], true);
+    std::thread::sleep(Duration::from_millis(500));
+    let rounds = head_rounds(&cloud.relay);
+    let before = Instant::now();
+    client.ok(json!({"op":"sync_now", "vault":id}));
+    assert!(before.elapsed() < Duration::from_millis(200));
+    wait_for(|| (head_rounds(&cloud.relay) > rounds).then_some(()));
+    status_becomes(&client, &id, "up_to_date");
+
+    client.ok(json!({"op":"lock"}));
+    let locked = client.call(json!({"op":"sync_now", "vault":id}));
+    assert_eq!(locked["error"]["code"], "locked", "{locked}");
+}
+
+#[test]
+fn a_relay_that_cannot_be_reached_is_offline_and_sync_now_tries_again() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let (_vault_a, _sync_a, id) = joined_plain_relay(root.path(), other.path(), &relay);
+    let client = Client::new(root.path());
+    client.unlock();
+    status_becomes(&client, &id, "up_to_date");
+    // The waiter's long polls take some of the failures too.
+    relay.fail_next("GET /v1/sync/head", 4, 502);
+    client.ok(json!({"op":"sync_now", "vault":id}));
+    let row = status_becomes(&client, &id, "offline");
+    assert_eq!(row["can_sync_now"], true, "{row}");
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../docs/contracts/mac-core-v1/fixtures/sync-open.json"
+    ))
+    .unwrap();
+    let keys = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    for fixture in fixtures["sync_states"]["response"]["result"]["vaults"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(keys(fixture), keys(&row));
+    }
+    // Sync Now starts again at once, without the wait after a failure.
+    wait_for(|| {
+        client.ok(json!({"op":"sync_now", "vault":id}));
+        std::thread::sleep(Duration::from_millis(200));
+        (client.row(&id)["status"] == "up_to_date").then_some(())
+    });
+}
+
+#[test]
+fn a_mac_removed_from_the_copy_says_so_and_offers_no_sync_now() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let (vault_a, sync_a, id) = joined_plain_relay(root.path(), other.path(), &relay);
+    let client = Client::new(root.path());
+    client.unlock();
+    status_becomes(&client, &id, "up_to_date");
+    let devices = sync_a.devices(&vault_a).unwrap();
+    let this_mac = devices.iter().find(|device| !device.current).unwrap();
+    sync_a.remove_device(&vault_a, this_mac.id).unwrap();
+    client.ok(json!({"op":"sync_now", "vault":id}));
+    let row = status_becomes(&client, &id, "removed");
+    assert_eq!(row["can_sync_now"], false, "{row}");
+}
+
+#[test]
+fn a_move_that_did_not_finish_is_the_state_of_its_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, path) = vault_at(root.path(), "local");
+    drop(home);
+    let id = list_vault(root.path(), &path, None);
+    let record = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        relay_api::DEFAULT_RELAY_URL,
+        &id,
+    ))
+    .move_record_path();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        json!({
+            "step":"pushed", "vault_id":"synthetic-vault", "connect_url":"https://connect.invalid",
+            "team_id":"team-new", "old_url":"https://relay.invalid", "old_team_id":"team-old"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let client = Client::new(root.path());
+    client.unlock();
+    let row = status_becomes(&client, &id, "unfinished_move");
+    assert_eq!(row["text"], "The move to Apassy Connect did not finish.");
+    // The same record gives the choice of the row's action.
+    wait_for(|| {
+        (client.ok(json!({"op":"sync_choice", "vault":id}))["kind"] == "move").then_some(())
+    });
+    std::fs::remove_file(&record).unwrap();
+    // The desk reads the records again on its worker.
+    wait_for(|| (client.row(&id)["status"] == "off").then_some(()));
 }
