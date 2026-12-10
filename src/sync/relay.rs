@@ -2836,6 +2836,30 @@ impl RelaySync {
         )
     }
 
+    /// [`Self::sync_shared`] for the push of a lock click, which runs without the app's
+    /// lock: a sync that runs already is not waited for (`Running`), and every relay call
+    /// ends within `limit`.
+    pub fn sync_shared_within(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        limit: Duration,
+    ) -> Result<SyncOutcome, SyncError> {
+        let _run = self.try_run()?;
+        self.not_deleted()?;
+        self.clear_work();
+        let mut state = self.require_state()?;
+        let mut access = SharedSlot { slot, accept };
+        let session = access.with(|vault| self.checked_session(vault, &state))?;
+        let transport = self
+            .transport(Arc::clone(&session), &state)
+            .with_deadline(Some(Instant::now() + limit));
+        ended_by_lock(
+            &session,
+            self.rounds(&mut access, &mut state, &transport, true, None),
+        )
+    }
+
     /// The rounds of a sync. `fetched` is a copy that this sync downloaded already, with
     /// its head hash: the first round merges it instead of a new download when the head
     /// is still that one.

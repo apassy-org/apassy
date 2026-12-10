@@ -92,6 +92,47 @@ fn a_host_with_its_own_data_dir_has_no_keychain_store() {
 }
 
 #[test]
+fn the_window_visibility_signal_is_optional_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(dir.path());
+    assert_eq!(core.ok(json!({"op":"session"}))["state"], "no_vault");
+    for visible in [true, true, false] {
+        assert_eq!(
+            core.ok(json!({"op":"window_visibility","visible":visible})),
+            json!({})
+        );
+    }
+    for request in [
+        json!({"op":"window_visibility"}),
+        json!({"op":"window_visibility","visible":"yes"}),
+    ] {
+        assert_eq!(core.call(&request)["error"]["code"], "invalid_input");
+    }
+}
+
+#[test]
+fn the_unlock_id_changes_at_each_unlock_and_is_null_while_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Work.db");
+    drop(Vault::create(&path, PASS).unwrap());
+    let core = Core::new(dir.path());
+    assert_eq!(core.ok(json!({"op":"session"}))["unlock_id"], Value::Null);
+    assert_eq!(
+        core.ok(json!({"op":"vault_open","path":path}))["unlock_id"],
+        Value::Null
+    );
+    let unlocked = core.ok(json!({"op":"unlock","passphrase":PASS}))["unlock_id"].clone();
+    assert!(unlocked.as_str().is_some_and(|id| id.len() == 16));
+    assert_eq!(core.ok(json!({"op":"session"}))["unlock_id"], unlocked);
+    assert_eq!(core.ok(json!({"op":"session"}))["unlock_id"], unlocked);
+    assert_eq!(core.ok(json!({"op":"lock"}))["unlock_id"], Value::Null);
+    assert_eq!(core.ok(json!({"op":"session"}))["unlock_id"], Value::Null);
+    let again = core.ok(json!({"op":"unlock","passphrase":PASS}))["unlock_id"].clone();
+    assert!(again.is_string());
+    assert_ne!(again, unlocked);
+}
+
+#[test]
 fn poll_keeps_a_start_session() {
     let dir = tempfile::tempdir().unwrap();
     let mut host = host(dir.path(), true);
@@ -511,29 +552,152 @@ fn a_waiting_change_pushes_after_the_plan_returns() {
     poll_until(&mut host, |_| cloud.version() > version);
 }
 
-#[test]
-fn a_slow_before_lock_push_is_bounded_and_retries_after_unlock() {
-    let cloud = Cloud::new();
+/// A vault that synced, with a change that waits and no worker sync yet (a change syncs
+/// 5 to 8 s after the worker sees it).
+fn changed_shared_host(cloud: &Cloud) -> Arc<std::sync::Mutex<Host>> {
     let mut host = cloud.unlocked_host(true);
     poll_until(&mut host, sync_ready);
+    wait_until(|| !host.sync_is_running());
+    add(&host, "Saved on this Mac");
+    Arc::new(std::sync::Mutex::new(host))
+}
+
+/// The three steps of the `lock` op on another thread. Returns how long they took.
+fn lock_click(host: &Arc<std::sync::Mutex<Host>>) -> std::thread::JoinHandle<Duration> {
+    let host = Arc::clone(host);
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let push = host
+            .lock()
+            .unwrap()
+            .begin_lock_push()
+            .expect("a relay vault pushes at a lock click");
+        let result = push.push();
+        host.lock().unwrap().finish_lock_push(push, result).unwrap();
+        started.elapsed()
+    })
+}
+
+fn into_host(host: Arc<std::sync::Mutex<Host>>) -> Host {
+    Arc::into_inner(host).unwrap().into_inner().unwrap()
+}
+
+#[test]
+fn a_lock_click_pushes_the_waiting_change_before_the_vault_locks() {
+    let cloud = Cloud::new();
     let version = cloud.version();
+    let host = changed_shared_host(&cloud);
+    lock_click(&host).join().unwrap();
+    let host = into_host(host);
+    assert!(host.session().is_locked());
+    assert!(!host.lock_is_pushing());
+    assert!(cloud.version() > version);
+}
+
+#[test]
+fn reads_answer_locked_at_once_while_a_lock_click_pushes() {
+    let cloud = Cloud::new();
+    let version = cloud.version();
+    let host = changed_shared_host(&cloud);
     let heads = cloud.relay.count("GET /v1/sync/head");
     let gate = cloud
         .relay
         .hold("GET /v1/sync/head", Duration::from_secs(15));
-    add(&host, "Saved on this Mac");
+    let locker = lock_click(&host);
+    wait_until(|| {
+        host.lock().unwrap().lock_is_pushing() && cloud.relay.count("GET /v1/sync/head") > heads
+    });
+
     let started = Instant::now();
-    let result = host.lock();
-    let elapsed = started.elapsed();
+    {
+        let host = host.lock().unwrap();
+        assert!(host.session().is_locked());
+        assert_eq!(host.session().epoch(), None);
+        assert!(host.session().with_vault(|_| ()).is_none());
+    }
+    let waited = started.elapsed();
+    eprintln!("A read while the lock click pushes: {waited:?}");
+    assert!(waited < Duration::from_millis(200));
+    // A second click finds the push and returns at once.
+    assert!(host.lock().unwrap().begin_lock_push().is_none());
+
+    let took = locker.join().unwrap();
     gate.release();
-    result.unwrap();
-    eprintln!("Lock with a held relay request: {elapsed:?}");
-    assert!(elapsed <= Duration::from_secs(11));
-    assert!(cloud.relay.count("GET /v1/sync/head") > heads);
+    eprintln!("Lock click with a held relay request: {took:?}");
+    assert!(took >= Duration::from_secs(9) && took <= Duration::from_secs(11));
+    let mut host = into_host(host);
     assert!(host.session().is_locked());
-    assert_eq!(cloud.version(), version);
+    assert!(!host.lock_is_pushing());
+    host.unlock_vault(PASS).unwrap();
+    assert!(has_item(&host, "Saved on this Mac"));
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn a_lock_during_the_push_of_a_lock_click_ends_it() {
+    let cloud = Cloud::new();
+    let version = cloud.version();
+    let host = changed_shared_host(&cloud);
+    let puts = cloud.relay.count("PUT /v1/sync/snapshot");
+    let gate = cloud
+        .relay
+        .hold("PUT /v1/sync/snapshot", Duration::from_secs(15));
+    let locker = lock_click(&host);
+    wait_until(|| cloud.relay.count("PUT /v1/sync/snapshot") > puts);
+    assert!(host.lock().unwrap().lock_is_pushing());
+    // The timer, the sleep of the Mac, the CLI or a quit locks meanwhile.
+    let started = Instant::now();
+    host.lock().unwrap().lock().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(200));
+    assert!(!host.lock().unwrap().lock_is_pushing());
+    let took = locker.join().unwrap();
+    gate.release();
+    eprintln!("Lock click ended by a second lock: {took:?}");
+    assert!(took < Duration::from_secs(9));
+    let mut host = into_host(host);
+    assert!(host.session().is_locked());
+    host.unlock_vault(PASS).unwrap();
+    assert!(has_item(&host, "Saved on this Mac"));
+    poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn an_auto_lock_sends_nothing_to_the_relay_under_the_host_lock() {
+    let cloud = Cloud::new();
+    let version = cloud.version();
+    let host = changed_shared_host(&cloud);
+    let mut host = into_host(host);
+    let puts = cloud.relay.count("PUT /v1/sync/snapshot");
+    let started = Instant::now();
+    host.lock().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(cloud.relay.count("PUT /v1/sync/snapshot"), puts);
     host.unlock_vault(PASS).unwrap();
     poll_until(&mut host, |_| cloud.version() > version);
+}
+
+#[test]
+fn a_lock_stops_the_feed_before_its_next_request() {
+    let cloud = Cloud::new();
+    let mut host = cloud.unlocked_host(true);
+    poll_until(&mut host, sync_ready);
+    let reads = cloud.connect.count("GET /v1/account");
+    cloud
+        .connect
+        .slow_next_answers("GET /v1/account", 1, Duration::from_secs(2));
+    host.account_feed().unwrap().wake();
+    poll_until(&mut host, |_| {
+        cloud.connect.count("GET /v1/account") > reads
+    });
+    host.lock().unwrap();
+    assert!(host.connect_session().signer().is_none());
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(3500) {
+        host.poll();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(cloud.connect.count("GET /v1/account"), reads + 1);
+    assert!(host.connect_session().with_account(|_| Ok(())).is_err());
 }
 
 #[test]

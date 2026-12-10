@@ -288,6 +288,13 @@ public actor MacCore {
         let _: EmptyResult = try await call(CoreRequest(op: "activity"))
     }
 
+    /// Tells the core whether the main window or Settings is on screen. The core works without it.
+    public func setWindowVisible(_ visible: Bool) async throws {
+        let _: EmptyResult = try await send(
+            WindowVisibilityRequest(visible: visible), passphrase: nil, changesSession: false, ownerCheck: false
+        )
+    }
+
     public func items(query: String = "", kind: CredentialKind? = nil) async throws -> [ItemSummary] {
         let result: ItemList = try await call(CoreRequest(op: "items", query: query, kind: kind))
         return result.items
@@ -376,4 +383,9 @@ public actor MacCore {
         }
         return reply
     }
+}
+
+private struct WindowVisibilityRequest: Encodable {
+    let op = "window_visibility"
+    let visible: Bool
 }
