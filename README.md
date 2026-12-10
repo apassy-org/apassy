@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/apassy-org/apassy/actions/workflows/ci.yml"><img src="https://github.com/apassy-org/apassy/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
   <a href="https://github.com/apassy-org/apassy/releases"><img src="https://img.shields.io/github/v/release/apassy-org/apassy?label=release&color=0a77fe" alt="Latest release" /></a>
-  <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20silicon-0e1820" alt="macOS 15 or later on Apple silicon" />
+  <img src="https://img.shields.io/badge/macOS-26%2B%20%C2%B7%20Apple%20silicon-0e1820" alt="macOS 26 or later on Apple silicon" />
   <img src="https://img.shields.io/badge/Rust-1.97-0e1820" alt="Rust 1.97" />
 </p>
 
@@ -101,7 +101,7 @@ Apassy took real credentials only after this test passed.
 
 When it is published, download the signed and notarized `Apassy-<version>.dmg` from **[apassy.wyderka.cc](https://apassy.wyderka.cc)**, open it, and drag Apassy to Applications; until then, use [the command below](#install-from-source-with-one-command). Each push to `main` that passes CI publishes a new build ([release](docs/operations/release.md)). From 0.3.0, Apassy updates itself when the version number goes up: it installs only a build that is signed by the same developer and notarized by Apple, and asks you to restart ([updates](docs/operations/updates.md)).
 
-Requirements: macOS 15 or later on Apple silicon. Linux is not supported yet: the isolation of agents uses macOS Seatbelt, and Linux needs its own version first. Apassy already builds and passes its tests on Linux, and CI checks it there.
+Requirements: macOS 26 or later on Apple silicon. On macOS 15, 0.5.23 is the last release. Linux is not supported yet: the isolation of agents uses macOS Seatbelt, and Linux needs its own version first. Apassy already builds and passes its tests on Linux, and CI checks it there.
 
 On Linux, `apassy` is the node without a window: `apassy up` runs it as a systemd user service on your tailnet, and `apassy pair` pairs your Mac with it ([Linux node](docs/operations/linux-node.md)). The app with the vault is still macOS only.
 
