@@ -167,7 +167,8 @@ struct SyncSection: View {
             .menuStyle(.borderedButton)
             .accessibilityLabel("Sync place")
             .accessibilityValue(currentPlaceName(row, options: options))
-            .disabled(!options.canChange || controls.busy || (options.shared && row.kind == .off))
+            // A shared vault offers only Off (see `SyncModel.canTurnOff`).
+            .disabled(!controls.canTurnOff || controls.busy || (options.shared && row.kind == .off))
         } label: {
             Text("Sync place")
             ForEach(options.shared ? [] : options.places) { place in
@@ -213,6 +214,7 @@ struct SyncSection: View {
         guard row.kind != .off else { return }
         placeProblem = nil
         attemptedPlace = nil
+        controls.prepareTurnOff()
         // The sheet starts the check when it appears.
         entry = .off(row)
     }
@@ -384,7 +386,8 @@ struct SyncDecisionSheet: View {
     var body: some View {
         DeviceFlowSheet(title: title, icon: "refresh-cw") {
             content
-            if let failure = controls.failure {
+            // A changed copy has its own sentence in the review content.
+            if let failure = controls.failure, failure.code != "changed" {
                 DeviceFeedback(text: deviceDisplayText(failure.message))
             }
             if controls.busy, controls.owner.ownerCheck == nil {
@@ -457,6 +460,8 @@ struct SyncDecisionSheet: View {
         if let at = choice.at { Text(syncDate(at)).font(.callout).foregroundStyle(.secondary) }
         if case .changed = review {
             Text("The copy changed. Review it again.").foregroundStyle(Color.warningText)
+        } else if controls.failure?.code == "changed" {
+            Text("The copy changed. Review it again.").foregroundStyle(Color.warningText)
         } else if choice.kind == "move" {
             Text("Apassy will use the earlier sync place again.")
         } else {
@@ -477,6 +482,12 @@ struct SyncDecisionSheet: View {
         }
     }
 
+    private var currentPlace: String? {
+        guard let options = controls.options,
+              let place = options.places.first(where: { $0.id == options.current }) else { return nil }
+        return place.kind == "relay" ? "your server" : deviceDisplayText(place.name)
+    }
+
     private func reviewSentence(_ choice: SyncChoice) -> String {
         switch choice.kind {
         case "departed":
@@ -486,7 +497,8 @@ struct SyncDecisionSheet: View {
                 "A removed device left changes that this Mac has not taken."
             }
         case "refused": "The copy at Apassy Connect is older than, or different from, what this Mac knows."
-        case "damaged": "The copy cannot be read."
+        case "damaged":
+            if let place = currentPlace { "The copy in \(place) cannot be read." } else { "The copy cannot be read." }
         case "move": "The move to Apassy Connect did not finish."
         default: "The sync copy needs a decision."
         }
@@ -512,6 +524,7 @@ struct SyncDecisionSheet: View {
             if case .changed(let live) = review {
                 Button("Review Again") {
                     controls.clearFailure()
+                    submitted = false
                     reviewed = live
                 }
             } else if let reviewed, reviewed.kind == "move", reviewed.options.contains("undo") {

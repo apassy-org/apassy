@@ -169,9 +169,22 @@ public final class SyncModel {
         }
     }
 
-    /// A shared vault can turn sync off without deleting the copy (contract of `sync_off`).
+    /// Rust sends `can_change: false` for a shared vault, but it allows `sync_off_check` and
+    /// `sync_off` without deletion for it. Other places stay closed for a shared vault.
+    public var canTurnOff: Bool {
+        guard let options else { return false }
+        return options.canChange || options.shared
+    }
+
+    /// The owner chose Off: an old failure (for example of a turn-on) must not stand in for the check.
+    public func prepareTurnOff() {
+        guard !busy else { return }
+        failure = nil
+        offCheck = nil
+    }
+
     public func checkTurnOff() async {
-        guard let vault, let options, options.canChange else { return }
+        guard let vault, canTurnOff else { return }
         offCheck = nil
         await start(.init(op: "sync_off_check", vault: vault))
     }
