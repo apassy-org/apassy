@@ -71,6 +71,17 @@
 //! all of them; the window never takes it. The plan, output, and wake mutexes are taken
 //! last, one at a time, and only for a copy.
 //!
+//! The native Mac app (`crate::host::sync::controls`) takes them in the other order:
+//! the op lock first, then the relay run guard of the old link
+//! ([`crate::sync::RelaySync::stop_runs`]) for a change of place or Turn Off, then the
+//! Host mutex and the vault mutex, each only for a short local step. This cannot
+//! deadlock with the worker: a relay round of the worker takes only that run guard and
+//! never the op lock, and no native code takes the op lock while it holds a run guard.
+//! A folder round of the worker takes the op lock, so it never runs during such a
+//! change. The egui window, whose "Turn off" takes the run guard before the op lock,
+//! does not run in the native app, so the two orders never meet in one process. The
+//! native op lock waits at most 15 seconds and then answers `busy`.
+//!
 //! The health mutex (the sync log and the stuck notice, [`SyncHealth`]) and the hook
 //! mutex are taken last, alone; the notice hook runs with no lock held.
 //!

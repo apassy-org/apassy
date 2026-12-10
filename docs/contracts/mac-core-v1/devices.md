@@ -22,8 +22,8 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 | `pair_refuse` | `pairing` | `{}`. Refuse the device that shows the words. |
 | `pair_cancel` | `pairing` | `{}`. Close the session and erase the code. |
 | `pair_new_code` | `pairing` | The same result as `pair_start`, with a new session ID. |
-| `sync` | None | `{vaults}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, and `can_sync_now`. |
-| `sync_now` | `vault` | `{}`. Sync the unlocked vault through its folder. |
+| `sync` | None | `{vaults, current}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, `since`, and `can_sync_now`. `current` is the ID of the vault that is open in the app, also while it is locked, or `null`. Find the open vault's row by this ID, never by its name. |
+| `sync_now` | `vault` | `{}`. Sync the unlocked open vault through its current place. A folder sync runs in the call. A relay or Connect sync starts the next round of the sync worker at once, also after a failure, and returns without waiting for the network; the row shows the result. A round of an earlier vault session never sets the row. Errors: `locked`, `changed`, and `unavailable` for `store_deleted`. |
 | `sync_passphrase` | `vault`, `passphrase` | `{}`. Use the new passphrase when the unlocked vault reports `needs_passphrase`. |
 
 Pairing steps are `code`, `words`, `confirming`, `sending`, `done`, `expired`,
@@ -38,7 +38,23 @@ one.
 Sync kinds are `off`, `folder`, `relay`, and `connect`. Sync statuses are `off`,
 `up_to_date`, `syncing`, `waiting`, `needs_passphrase`, `folder_unavailable`,
 `damaged`, `problem`, `past_due`, `read_only`, `suspended`, `signed_out`,
-`hosted_ended`, and `store_deleted`. Date fields are Unix seconds. The core sends
+`hosted_ended`, `store_deleted`, `offline`, `removed`, `checking_devices`,
+`waiting_for_device`, `refused`, and `unfinished_move`. Date fields are Unix seconds.
+
+The last six come from the engine of a relay or Connect copy, except
+`unfinished_move`, which any row can have:
+
+| Status | Engine fact | One action in Swift |
+|---|---|---|
+| `offline` | The relay or Apassy Connect does not answer. | Sync Now |
+| `removed` | The relay refuses this Mac: another device removed it. `can_sync_now` is false. | Turn Off Sync |
+| `checking_devices` | A head is signed by a key that this Mac has not learned yet; Apassy asks for the device list. `since` is when the core first saw it, in Unix seconds. | Try Again (`sync_retry`) after 10 minutes |
+| `waiting_for_device` | A device that left the account pushed the head; this Mac waits for a device of the account to sync. `sync_choice` gives `departed`. | none, or Review… from the choice |
+| `refused` | The copy is older than, or forked from, what this Mac knows, or its signer stays unknown. `sync_choice` gives `refused`. | Review… |
+| `unfinished_move` | A move to Apassy Connect left its record. `sync_choice` gives `move`. `can_sync_now` is false. | Try Again (menu: Undo the Move…) |
+
+`since` is `null` for every other status. Swift shows an unknown status with its
+`text`. The core sends
 `devices` and `sync` topics to request new reads. Events contain no link or passphrase.
 
 Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
@@ -49,22 +65,54 @@ Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
 
 ## Sync options and actions
 
-The additional operations return `unavailable` until their services are installed
-in the core. They use the `sync` event topic and the `sync` owner-check subject.
+The operations use the `sync` event topic and the `sync` owner-check subject.
 Read operations use the interactive queue. Other calls start work and return
 unless specified below.
 
 | Op | Input | Result |
 |---|---|---|
-| `sync_options` (read) | `vault` | `{places:[{id,kind:icloud\|folder\|connect,name,available,reason:null\|account\|plan\|helper}], current, can_change, shared}`; folder detection is cached by the desk and refreshed on its worker |
+| `sync_options` (read) | `vault` | `{places:[{id,kind:icloud\|folder\|connect,name,available,reason:null\|account\|plan\|helper\|relay}], current, can_change, shared}`; folder detection is cached by the desk and refreshed on its worker |
 | `sync_flow` (read) | none | `{attempt, vault, kind, step: working\|owner_check\|done\|failed, text, error}` or `null` |
 | `sync_on` | `vault, place` or `vault, folder` | `{attempt}`; also changes the place |
 | `sync_off_check` | `vault` | `{attempt}`; result `{last_device, waiting_change, can_delete}` in the flow |
 | `sync_off` | `vault, delete_copy, attempt` of the check | `{attempt}` |
 | `sync_choice` (read) | `vault` | `{kind: departed\|refused\|damaged\|deleted\|move, device, at, token, options:[merge\|replace\|again\|finish\|undo]}` or `null` |
 | `sync_resolve` | `vault, token, option` | `{attempt}`; `token` = opaque ID of store, version and head that Rust keeps; a different head → `changed` |
+| `sync_cancel` (read) | `attempt` | `{}`; sets the cancel flag of the attempt and ends its waiting owner check. It does not wait for the work. An unknown, old or finished attempt has no effect. |
 | `sync_retry` | `vault` | `{}`; wakes feed and worker |
 | `sync_conflicts` (read) | none | `{copies:[{id,name,original:{id,name}\|null}]}` of the open vault; from `OwnerSession::conflict_copies()` |
+
+A cancel before the registry commit (or, at Turn Off, before the delete request is
+sent) ends the attempt with `failed` and error code `cancelled`. The list entry, the
+old place and its state file stay as they were, and staged files are removed. A
+provider call that runs cannot be interrupted: the attempt stays `working` until the
+call returns or its time limit ends. A cancel after the commit or after the delete
+request was sent is too late: the attempt ends with its actual result, never
+`cancelled`.
+
+`current` is the `id` of the place of the vault, or `null` when sync is off. It is
+`relay` for a vault that syncs through its own server; no place has that `id`, and the
+picker shows it as the current value only.
+
+The `connect` place has `available: false` and `reason: relay` for a vault that syncs
+through its own server. `sync_on` with `place: connect` then fails with `unavailable`
+and the text "This vault syncs through your own server. Turn sync off first, then turn
+on Apassy Connect." Turn Off and then Apassy Connect merge by vault ID.
+
+A damaged-copy replacement checks the copy again before it writes. The copy can
+change between that check and the write. A departed or refused copy permits only
+merge. The owner check covers the exact departed or refused head. If that departed
+head changes to a head from a live signer, normal sync can take it and end the
+attempt with `done`. Another departed or refused head gives `changed`.
+A shared vault (`shared: true` in `sync_options`) has `can_change: false`: its place
+cannot change. `sync_on` (a new place or Apassy Connect) fails with `unavailable` and
+the text "This vault is shared. You cannot change this here yet." Turning sync off
+without deletion stays possible: `sync_off_check`, then `sync_off` with
+`delete_copy: false` and the attempt of that check. Deletion is refused: the check
+gives `can_delete: false`, so `sync_off` with `delete_copy: true` fails with `changed`;
+a vault that becomes shared after the check fails with `unavailable` before any
+request to delete the copy.
+Copy deletion checks the device list just before the request. The relay can admit a new device before it applies the request.
 
 ## Use a vault from another Mac
 

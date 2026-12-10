@@ -19,6 +19,10 @@
     "request": {"op": "sync_resolve", "vault": "work", "token": "example-token", "option": "merge"},
     "response": {"ok": true, "result": {"attempt": 1}}
   },
+  "sync_cancel": {
+    "request": {"op": "sync_cancel", "attempt": 1},
+    "response": {"ok": true, "result": {}}
+  },
   "sync_retry": {
     "request": {"op": "sync_retry", "vault": "work"},
     "response": {"ok": true, "result": {}}
@@ -70,6 +74,10 @@
   "sync_options_helper": {
     "request": {"op": "sync_options", "vault": "work"},
     "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "helper"}], "current": "icloud", "can_change": true, "shared": false}}
+  },
+  "sync_options_relay": {
+    "request": {"op": "sync_options", "vault": "work"},
+    "response": {"ok": true, "result": {"places": [{"id": "icloud", "kind": "icloud", "name": "iCloud Drive", "available": true, "reason": null}, {"id": "folder", "kind": "folder", "name": "Test Folder", "available": true, "reason": null}, {"id": "connect", "kind": "connect", "name": "Apassy Connect", "available": false, "reason": "relay"}], "current": "relay", "can_change": true, "shared": false}}
   },
   "sync_flow_idle": {
     "request": {"op": "sync_flow"},
@@ -178,5 +186,6 @@
   "error_not_ready": {
     "request": {"op": "open_choose"},
     "response": {"ok": false, "error": {"code": "not_ready", "message": "Example error."}}
-  }
+  },
+  "sync_states": {"request": {"op": "sync"}, "response": {"ok": true, "result": {"vaults": [{"id": "v-offline", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "offline", "tag": "Connect not reachable", "text": "Apassy Connect cannot be reached. Apassy syncs when it is back.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-removed", "name": "Work", "kind": "relay", "place": "https://relay.example", "status": "removed", "tag": "Removed from the relay", "text": "Removed from the relay. This Mac keeps its vault. Turn relay sync off, then join again with a link from another Mac.", "at": null, "since": null, "can_sync_now": false}, {"id": "v-checking", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "checking_devices", "tag": "Checking the device list", "text": "Checking the device list of this account. The relay copy has a change by a device that this Mac does not know yet; nothing was changed.", "at": null, "since": 1764875000, "can_sync_now": true}, {"id": "v-waiting", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "waiting_for_device", "tag": "Waiting for another device", "text": "Waiting for another device of this account to sync. The last copy was saved by a device that left the account; nothing was changed.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-refused", "name": "Work", "kind": "connect", "place": "Apassy Connect", "status": "refused", "tag": "Copy at Connect refused", "text": "The relay has an older copy than this Mac saw. To go on, select “Use the relay copy…” in Settings > Vault > Sync.", "at": null, "since": null, "can_sync_now": true}, {"id": "v-move", "name": "Work", "kind": "off", "place": null, "status": "unfinished_move", "tag": "Off", "text": "The move to Apassy Connect did not finish.", "at": null, "since": null, "can_sync_now": false}], "current": "v-offline"}}}
 }

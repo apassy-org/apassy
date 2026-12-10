@@ -841,10 +841,6 @@ impl FolderSync {
     /// Write the stripped copy in the work folder and put it through the transport: it
     /// copies it to `<name>.apassy.push.nosync` in the synced folder, syncs it, renames
     /// it to the file name, and syncs the folder.
-    fn push(&self, vault: &mut Vault, state: &mut SyncState) -> Result<(), SyncError> {
-        self.push_with_directory_sync(vault, state, directory::sync)
-    }
-
     fn push_with_directory_sync(
         &self,
         vault: &mut impl VaultAccess,
@@ -866,13 +862,32 @@ impl FolderSync {
     /// Last resort for a damaged synced file: replace it with the vault of this Mac,
     /// without a merge. The vault must be unlocked.
     pub fn replace_synced_file(&self, vault: &mut Vault) -> Result<SyncOutcome, SyncError> {
+        self.replace_synced_file_access(vault, directory::sync)
+    }
+
+    /// [`Self::replace_synced_file`] with the shared vault slot of the app: the slot is
+    /// free while the folder answers.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn replace_synced_file_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+    ) -> Result<SyncOutcome, SyncError> {
+        self.replace_synced_file_access(&mut SharedSlot { slot, accept }, directory::sync)
+    }
+
+    fn replace_synced_file_access(
+        &self,
+        vault: &mut impl VaultAccess,
+        flush_directory: impl FnOnce(&Path) -> Result<(), SyncError>,
+    ) -> Result<SyncOutcome, SyncError> {
         let mut state = self.require_state()?;
-        self.require_unlocked_vault(vault, &state)?;
+        vault.with(|vault| self.require_unlocked_vault(vault, &state))?;
         let name = state.file_name.clone();
         if let Probe::NoFolder = folder::probe(&self.config.folder, &name)? {
             self.ensure_folder()?;
         }
-        self.push(vault, &mut state)?;
+        self.push_with_directory_sync(vault, &mut state, flush_directory)?;
         self.write_state(&state)?;
         Ok(SyncOutcome {
             file_name: name,
@@ -911,14 +926,40 @@ impl FolderSync {
     /// vault (the same vault ID) links: the vault merges with it and pushes. Else enable
     /// writes a new file. No passphrase: the open connection has the key.
     pub fn enable(&self, vault: &mut Vault, vault_name: &str) -> Result<EnableReport, SyncError> {
+        self.enable_access(vault, vault_name, directory::sync)
+    }
+
+    /// Keep the vault slot free while the folder answers.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn enable_shared(
+        &self,
+        slot: &Mutex<Option<Vault>>,
+        accept: impl Fn(&Vault) -> bool,
+        vault_name: &str,
+    ) -> Result<EnableReport, SyncError> {
+        self.enable_access(
+            &mut SharedSlot { slot, accept },
+            vault_name,
+            directory::sync,
+        )
+    }
+
+    fn enable_access(
+        &self,
+        vault: &mut impl VaultAccess,
+        vault_name: &str,
+        flush_directory: impl FnOnce(&Path) -> Result<(), SyncError>,
+    ) -> Result<EnableReport, SyncError> {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
         }
-        self.require_config_path(vault)?;
-        if vault.is_locked() {
-            return Err(SyncError::Vault(VaultErrorKind::Locked));
-        }
-        let local = vault.sync_identity()?;
+        let local = vault.with(|vault| {
+            self.require_config_path(vault)?;
+            if vault.is_locked() {
+                return Err(SyncError::Vault(VaultErrorKind::Locked));
+            }
+            Ok(vault.sync_identity()?)
+        })?;
         self.ensure_folder()?;
         let first = file_name_for(vault_name);
         for n in 1..=MAX_NAME_TRIES {
@@ -926,8 +967,13 @@ impl FolderSync {
             match folder::probe(&self.config.folder, &name)? {
                 Probe::Missing => {
                     let mut state = SyncState::new(&name, &local.vault_id);
-                    self.push(vault, &mut state)?;
+                    self.push_with_directory_sync(vault, &mut state, flush_directory)?;
+                    vault.with(|_| Ok(()))?;
                     self.write_state(&state)?;
+                    if let Err(error) = vault.with(|_| Ok(())) {
+                        let _ = self.disable();
+                        return Err(error);
+                    }
                     return Ok(EnableReport {
                         file_name: name.clone(),
                         linked: false,
@@ -945,11 +991,18 @@ impl FolderSync {
                 Probe::Present(path) => {
                     let work = TempFile::new(self.work_path(&name, "check")?)?;
                     copy_cloud_to_new(&path, &work.path)?;
-                    match vault.check_sync_copy(&work.path, &self.scope) {
+                    let identity =
+                        vault.with(|vault| Ok(vault.check_sync_copy(&work.path, &self.scope)))?;
+                    match identity {
                         Ok(theirs) if theirs.vault_id == local.vault_id => {
                             drop(work);
                             let mut state = SyncState::new(&name, &local.vault_id);
-                            let outcome = self.sync_with(vault, &mut state)?;
+                            let outcome =
+                                self.sync_with_directory_sync(vault, &mut state, flush_directory)?;
+                            if let Err(error) = vault.with(|_| Ok(())) {
+                                let _ = self.disable();
+                                return Err(error);
+                            }
                             return Ok(EnableReport {
                                 file_name: name,
                                 linked: true,
@@ -1321,6 +1374,73 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn lock_after_folder_enable_push_leaves_one_copy_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault.db");
+        let folder = root.path().join("cloud");
+        let phrase = "synthetic folder stage phrase";
+        let mut vault = Vault::create(&path, phrase).unwrap();
+        vault.unlock(phrase).unwrap();
+        let slot = Mutex::new(Some(vault));
+        let sync = FolderSync::new(SyncConfig::in_data_dir(root.path(), &path, &folder, "test"));
+
+        let mut access = SharedSlot {
+            slot: &slot,
+            accept: |_: &Vault| true,
+        };
+        let result = sync.enable_access(&mut access, "Example", |path| {
+            directory::sync(path)?;
+            slot.lock().unwrap().as_mut().unwrap().lock().unwrap();
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(SyncError::Vault(VaultErrorKind::Locked))
+        ));
+        assert!(sync.state().unwrap().is_none());
+        assert!(folder.join("Example.apassy").is_file());
+
+        slot.lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unlock(phrase)
+            .unwrap();
+        let result = sync.enable_shared(&slot, |_| true, "Example").unwrap();
+        assert!(result.linked);
+        assert_eq!(result.file_name, "Example.apassy");
+        assert_eq!(list_folder_vaults(&folder).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_shared_replace_releases_the_vault_while_the_folder_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("vault.db");
+        let folder = root.path().join("cloud");
+        let phrase = "synthetic replace phrase";
+        let mut vault = Vault::create(&path, phrase).unwrap();
+        vault.unlock(phrase).unwrap();
+        let sync = FolderSync::new(SyncConfig::in_data_dir(root.path(), &path, &folder, "test"));
+        sync.enable(&mut vault, "Example").unwrap();
+        let slot = Mutex::new(Some(vault));
+        let mut access = SharedSlot {
+            slot: &slot,
+            accept: |_: &Vault| true,
+        };
+        let mut free_during_write = false;
+        let outcome = sync
+            .replace_synced_file_access(&mut access, |path| {
+                // The folder write: another caller (the session op) gets the slot now.
+                free_during_write = slot.try_lock().is_ok();
+                directory::sync(path)
+            })
+            .unwrap();
+        assert!(free_during_write);
+        assert!(outcome.pushed);
+        assert!(sync.state().unwrap().is_some());
+    }
 
     #[test]
     fn shared_folder_sync_releases_vault_during_cloud_io() {

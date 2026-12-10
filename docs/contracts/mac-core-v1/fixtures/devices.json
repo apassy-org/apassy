@@ -211,6 +211,7 @@
             "tag": "Saved to sync folder",
             "text": "This Mac matches the local file in the sync folder.",
             "at": 1764875000,
+            "since": null,
             "can_sync_now": true
           },
           {
@@ -222,9 +223,11 @@
             "tag": "Off",
             "text": "Sync is off.",
             "at": null,
+            "since": null,
             "can_sync_now": false
           }
-        ]
+        ],
+        "current": "vault-a"
       }
     }
   },
