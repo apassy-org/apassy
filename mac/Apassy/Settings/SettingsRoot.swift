@@ -76,8 +76,12 @@ struct SettingsRoot: View, AppDomain {
             .onChange(of: session.isLocking) { _, locking in
                 guard locking else { return }
                 // A running backup keeps its progress sheet; every sheet that can hold a passphrase closes.
-                if case .backup = sheet, settings.ownerCheck == nil {} else { sheet = nil }
+                if case .backup = sheet, settings.action == .backup, settings.ownerCheck == nil {} else { sheet = nil }
                 Self.devicesModel?.prepareToLock()
+            }
+            .onChange(of: settings.ownerCheck?.checkID) { _, check in
+                // An owner check that arrives after the Lock click must not show a passphrase field.
+                if check != nil, session.isLocking, case .backup = sheet { sheet = nil }
             }
             .sheet(item: $sheet) { sheet in
                 switch sheet {
