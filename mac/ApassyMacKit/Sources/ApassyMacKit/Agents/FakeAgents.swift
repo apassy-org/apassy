@@ -4,6 +4,10 @@ import Synchronization
 public enum FakeAgents {
     public enum Scenario: Sendable {
         case empty, list, waiting, ready, untrusted, other, conflict, writing
+        /// The first setup finds the connection of another vault. Replace succeeds.
+        case otherVault
+        /// The wrapper belongs to an active agent of this vault.
+        case alreadyConnected
     }
 
     /// The synthetic cases match the published contract and need no native core.
@@ -18,7 +22,7 @@ public enum FakeAgents {
       "agent_setup_done_codex": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "done", "agent_id": 8, "error": null, "token": null, "mcp_command": null}}},
       "agent_setup_done_other_token": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "done", "agent_id": 9, "error": null, "token": "apassy_agt_synthetic", "mcp_command": "/tmp/apassy/apassy-mcp"}}},
       "agent_setup_done_other_again": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "done", "agent_id": 9, "error": null, "token": null, "mcp_command": "/tmp/apassy/apassy-mcp"}}},
-      "agent_setup_failed_conflict": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "failed", "agent_id": null, "error": {"code": "setup_failed", "message": "The host has different Apassy settings. Check the existing server in Advanced setup before you try again.", "reason": "config_conflict"}, "token": null, "mcp_command": null}}},
+      "agent_setup_failed_conflict": {"request": {"op": "agent_setup", "setup": "0123456789abcdef0123456789abcdef"}, "response": {"ok": true, "result": {"state": "failed", "agent_id": null, "error": {"code": "setup_failed", "message": "~/.claude.json has another server with the name apassy. Remove it there, then try again.", "reason": "config_conflict"}, "token": null, "mcp_command": null}}},
       "agent_remove": {"request": {"op": "agent_remove", "id": 7}, "response": {"ok": true, "result": {"removed": 7, "denied": 2}}},
       "agent_add_busy": {"request": {"op": "agent_add", "host": "codex", "name": null}, "response": {"ok": false, "error": {"code": "busy", "message": "An owner check or agent setup is active."}}}
     }
@@ -63,6 +67,7 @@ private final class FakeAgentState: Sendable {
         var check: String?
         var showToken = false
         var addedID: UInt64?
+        var failure: SetupStatus.Failure?
     }
 
     private let state: Mutex<State>
@@ -139,10 +144,18 @@ private final class FakeAgentState: Sendable {
                 let setup = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
                 state.setup = setup
                 state.pending = host
-                state.phase = .checking
                 state.addedID = nil
                 state.showToken = false
-                prompt(transport, state: &state, method: .touchID)
+                state.failure = nil
+                if let refusal = refusal(replace: request.replace == true) {
+                    // The core refuses before the owner check.
+                    state.phase = .failed
+                    state.failure = refusal
+                    transport.emit(topics: ["agents"])
+                } else {
+                    state.phase = .checking
+                    prompt(transport, state: &state, method: .touchID)
+                }
                 return try transport.success(AgentSetupStarted(setup: setup, state: .checking))
             case "agent_setup":
                 guard request.setup == state.setup else {
@@ -191,11 +204,30 @@ private final class FakeAgentState: Sendable {
             state.showToken = false
             return try transport.success(added)
         case .failed:
-            reply = FakeAgents.result("agent_setup_failed_conflict", as: SetupReply.self)
+            reply = state.failure.map { SetupReply(state: .failed, error: $0) }
+                ?? FakeAgents.result("agent_setup_failed_conflict", as: SetupReply.self)
         default:
             reply = SetupReply(state: state.phase)
         }
         return try transport.success(reply)
+    }
+
+    private func refusal(replace: Bool) -> SetupStatus.Failure? {
+        switch scenario {
+        case .otherVault where !replace:
+            SetupStatus.Failure(
+                code: "setup_failed",
+                message: "Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault.",
+                reason: "other_vault"
+            )
+        case .alreadyConnected:
+            SetupStatus.Failure(
+                code: "setup_failed",
+                message: "Claude Code is already connected as \u{201C}Claude Code\u{201D}. Remove that agent first.",
+                reason: "already_connected"
+            )
+        default: nil
+        }
     }
 
     private func prompt(

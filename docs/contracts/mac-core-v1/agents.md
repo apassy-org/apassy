@@ -39,6 +39,8 @@ Before the owner check, setup decides who owns the installed wrapper scripts fro
 | A token that the open vault does not know, or a script that cannot be read | `failed` with reason `other_vault`, before any owner check. |
 | A file that setup did not write, a link or a folder | `failed` with reason `wrapper_foreign`. Setup never replaces it, also not with `replace`. |
 
+For example, a refusal reads `{"state":"failed","agent_id":null,"error":{"code":"setup_failed","message":"Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault.","reason":"other_vault"},"token":null,"mcp_command":null}`, and the request after Replace is `{"op":"agent_add","host":"claude_code","name":null,"replace":true}`.
+
 After `other_vault`, the app asks the owner. If the owner chooses Replace, call `agent_add` again with `"replace": true` and the same host. The setup continues with the normal owner check. It replaces only the exact scripts of the refusal: if they changed in the meantime, the setup fails with `config_changed`, and the next `agent_add` asks again. Without a preceding `other_vault` refusal of the same host and vault session, `replace` gives `invalid_input`. A refusal of a token of a removed agent that the open vault did not write (a connection of 0.5.23 or earlier) also gives `other_vault`, because the vault cannot find revoked agents by token.
 
 The command line and egui do not use these rules. A CLI setup replaces the scripts as before. With the same agent ID and token, it keeps the vault binding of the connection. With another token, it writes a connection without a vault ID.

@@ -325,40 +325,5 @@
         "message": "An owner check or agent setup is active."
       }
     }
-  },
-  "agent_setup_failed_other_vault": {
-    "request": {
-      "op": "agent_setup",
-      "setup": "0123456789abcdef0123456789abcdef"
-    },
-    "response": {
-      "ok": true,
-      "result": {
-        "state": "failed",
-        "agent_id": null,
-        "error": {
-          "code": "setup_failed",
-          "message": "Claude Code is connected to another vault. If you replace the connection, Claude Code stops using that vault.",
-          "reason": "other_vault"
-        },
-        "token": null,
-        "mcp_command": null
-      }
-    }
-  },
-  "agent_add_replace": {
-    "request": {
-      "op": "agent_add",
-      "host": "claude_code",
-      "name": null,
-      "replace": true
-    },
-    "response": {
-      "ok": true,
-      "result": {
-        "setup": "0123456789abcdef0123456789abcdef",
-        "state": "checking"
-      }
-    }
   }
 }

@@ -5,6 +5,7 @@ import SwiftUI
 private enum AgentsPreviewState: String, CaseIterable, Identifiable {
     case empty, list, waiting, ready, untrusted, choosing
     case checking, passphrase, writing, done, token, failed, cancelled, remove
+    case otherVault, alreadyConnected
 
     var id: String { rawValue }
 
@@ -17,13 +18,16 @@ private enum AgentsPreviewState: String, CaseIterable, Identifiable {
         case .writing: .writing
         case .token: .other
         case .failed: .conflict
+        case .otherVault: .otherVault
+        case .alreadyConnected: .alreadyConnected
         default: .empty
         }
     }
 
     var sheet: Bool {
         switch self {
-        case .choosing, .checking, .passphrase, .writing, .done, .token, .failed, .cancelled: true
+        case .choosing, .checking, .passphrase, .writing, .done, .token, .failed, .cancelled,
+             .otherVault, .alreadyConnected: true
         default: false
         }
     }
@@ -80,7 +84,12 @@ private struct AgentPreviewScene: View {
             await model.reload()
             if state.sheet {
                 model.showAdd()
-                model.choose(state == .token ? .other : .codex)
+                let host: AgentHost = switch state {
+                case .token: .other
+                case .otherVault, .alreadyConnected: .claudeCode
+                default: .codex
+                }
+                model.choose(host)
                 if state != .choosing { await model.startSetup() }
             } else {
                 await model.select(model.agents.first?.id)

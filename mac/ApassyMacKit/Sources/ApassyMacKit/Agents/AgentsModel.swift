@@ -161,6 +161,27 @@ public final class AgentsModel: OwnerCheckHandling {
         }
     }
 
+    /// Replace the connection of another vault that the failed setup showed.
+    public func replaceConnection() async {
+        guard isAdding, add.beginReplace() else { return }
+        let host = add.host
+        let run = UUID()
+        addRun = run
+        do {
+            let reply = try await core.addAgent(host, replace: true)
+            guard addRun == run else {
+                try? await core.finishAgentSetup(reply.setup)
+                return
+            }
+            setupID = reply.setup
+            await pollSetup()
+        } catch {
+            guard addRun == run else { return }
+            add.fail(code: "setup_failed", message: messageFor(error))
+            clearCheck()
+        }
+    }
+
     public func dismissAdd() async {
         guard isAdding || setupID != nil else { return }
         let setup = setupID

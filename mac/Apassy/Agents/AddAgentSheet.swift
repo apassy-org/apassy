@@ -67,6 +67,13 @@ struct AddAgentSheet: View {
             }
             .foregroundStyle(Color.productionText)
             .fixedSize(horizontal: false, vertical: true)
+        case .otherVault(let message):
+            Label {
+                Text(message)
+            } icon: {
+                Icon(name: "circle-alert")
+            }
+            .fixedSize(horizontal: false, vertical: true)
         case .cancelled:
             Text("Agent setup was cancelled.")
         case .choosing, .checking, .writing:
@@ -129,6 +136,12 @@ struct AddAgentSheet: View {
                     PrimaryButton(title: action, enabled: model.hosts.contains { $0.available && $0.host == model.add.host }) {
                         Task { await model.startSetup() }
                     }
+                case .otherVault:
+                    Spacer()
+                    Button("Cancel") { Task { await model.dismissAdd() } }
+                        .keyboardShortcut(.cancelAction)
+                    // Not the default action: the other vault loses this connection.
+                    Button("Replace", role: .destructive) { Task { await model.replaceConnection() } }
                 case .done, .failed, .cancelled:
                     Spacer()
                     PrimaryButton(title: "Done") { Task { await model.dismissAdd() } }

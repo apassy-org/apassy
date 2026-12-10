@@ -7,8 +7,9 @@ struct AgentRequest: Codable, Sendable {
     var host: AgentHost?
     var name: String?
     var setup: String?
+    var replace: Bool?
 
-    enum CodingKeys: String, CodingKey { case op, id, since, host, name, setup }
+    enum CodingKeys: String, CodingKey { case op, id, since, host, name, setup, replace }
 
     func encode(to encoder: any Encoder) throws {
         var fields = encoder.container(keyedBy: CodingKeys.self)
@@ -18,6 +19,7 @@ struct AgentRequest: Codable, Sendable {
         try fields.encodeIfPresent(host, forKey: .host)
         if op == "agent_add" { try fields.encode(name, forKey: .name) }
         try fields.encodeIfPresent(setup, forKey: .setup)
+        try fields.encodeIfPresent(replace, forKey: .replace)
     }
 }
 
@@ -30,8 +32,10 @@ public extension MacCore {
         try await send(AgentRequest(op: "agent", id: id, since: since))
     }
 
-    func addAgent(_ host: AgentHost, name: String? = nil) async throws -> AgentSetupStarted {
-        try await send(AgentRequest(op: "agent_add", host: host, name: name))
+    /// With `replace`, the setup replaces the connection of another vault that the
+    /// last failed setup showed. The core accepts only those exact files.
+    func addAgent(_ host: AgentHost, name: String? = nil, replace: Bool = false) async throws -> AgentSetupStarted {
+        try await send(AgentRequest(op: "agent_add", host: host, name: name, replace: replace ? true : nil))
     }
 
     func agentSetup(_ setup: String) async throws -> SetupStatus {

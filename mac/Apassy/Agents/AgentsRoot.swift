@@ -122,7 +122,6 @@ struct AgentsContent: View {
     }
 }
 
-
 struct AgentSetupPresentation: ViewModifier {
     @Environment(AgentsModel.self) private var model: AgentsModel?
 
