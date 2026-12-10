@@ -107,11 +107,14 @@ struct SyncSection: View {
                 VStack(alignment: .trailing, spacing: DS.s2) {
                     if entry == nil, placeProblem == nil,
                        controls.failure == nil || controls.failure?.code == "cancelled" {
-                        if current, let action = controls.action(for: row) {
-                            stateAction(action, row: row, model: model)
-                                .disabled(controls.busy || model.syncAction != nil)
-                        } else if controls.options == nil {
-                            legacyAction(row, model: model)
+                        // The time matters for `checking_devices`: Try Again comes after ten minutes.
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            if current, let action = controls.action(for: row, now: context.date) {
+                                stateAction(action, row: row, model: model)
+                                    .disabled(controls.busy || model.syncAction != nil)
+                            } else if controls.options == nil {
+                                legacyAction(row, model: model)
+                            }
                         }
                     }
                 }
@@ -119,7 +122,9 @@ struct SyncSection: View {
                 // The state is a badge next to the name, never in the column of the action button.
                 HStack(spacing: DS.s2) {
                     Text(deviceDisplayText(row.name))
-                    Tag(text: deviceDisplayText(row.tag), tone: syncTone(row.status))
+                    // A copy that waits for a decision is a warning whatever status the row has.
+                    Tag(text: deviceDisplayText(row.tag),
+                        tone: current && controls.choice != nil ? .warning : syncTone(row.status))
                 }
                 if let place = row.place { Text(deviceDisplayText(row.kind == .relay ? "Your server" : place)) }
                 Text(deviceDisplayText(row.text))
@@ -310,7 +315,8 @@ struct SyncSection: View {
 
     @ViewBuilder
     private func legacyAction(_ row: VaultSyncRow, model: DevicesModel) -> some View {
-        if row.status == .needsPassphrase, settings?.snapshot?.vault?.name == row.name {
+        // The core's ID marks the open vault; names can repeat.
+        if row.status == .needsPassphrase, model.sync?.current == row.id {
             Button("Enter Passphrase…") { showPassphrase(row, model: model) }
                 .disabled(model.syncAction != nil)
         } else if row.canSyncNow {

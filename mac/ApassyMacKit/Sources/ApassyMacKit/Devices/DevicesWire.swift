@@ -95,11 +95,12 @@ public enum VaultSyncStatus: String, Codable, Sendable {
     case signedOut = "signed_out"
     case hostedEnded = "hosted_ended"
     case storeDeleted = "store_deleted"
-    case offline, departed, refused, removed, unknown
+    // The core never sends `departed` or `plan_needed` as a row status (a departed copy is a
+    // `sync_choice`, a missing plan an error of `sync_on`); both decode as `unknown`.
+    case offline, refused, removed, unknown
     case checkingDevices = "checking_devices"
     case waitingForDevice = "waiting_for_device"
     case unfinishedMove = "unfinished_move"
-    case planNeeded = "plan_needed"
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
@@ -117,9 +118,11 @@ public struct VaultSyncRow: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let at: UInt64?
     public let canSyncNow: Bool
+    /// Unix seconds since the core checks the device list (`checking_devices` only).
+    public let since: UInt64?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, place, status, tag, text, at
+        case id, name, kind, place, status, tag, text, at, since
         case canSyncNow = "can_sync_now"
     }
 }

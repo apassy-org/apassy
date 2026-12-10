@@ -132,7 +132,10 @@ public final class SyncModel {
 
     public func clearFailure() { failure = nil }
 
-    public func action(for row: VaultSyncRow) -> Action? {
+    /// The device list check offers Try Again only after this time (spec 2b: "> 10 min").
+    public static let deviceCheckPatience: UInt64 = 600
+
+    public func action(for row: VaultSyncRow, now: Date = .now) -> Action? {
         guard row.id == vault else { return nil }
         switch choice?.kind {
         case "departed", "refused": return safeReviewOptions.isEmpty ? nil : .review
@@ -143,11 +146,14 @@ public final class SyncModel {
         }
         return switch row.status {
         case .upToDate: row.canSyncNow ? .now : nil
-        case .offline: .now
+        case .offline: row.canSyncNow ? .now : nil
         case .problem: row.canSyncNow ? .now : nil
-        case .folderUnavailable, .checkingDevices: .retry
+        case .folderUnavailable: .retry
+        case .checkingDevices:
+            row.since.map { UInt64(max(0, now.timeIntervalSince1970)) >= $0 + Self.deviceCheckPatience } ?? true
+                ? .retry : nil
         case .needsPassphrase: .passphrase
-        case .signedOut, .planNeeded, .pastDue, .readOnly, .suspended: .account
+        case .signedOut, .pastDue, .readOnly, .suspended: .account
         case .hostedEnded: .choosePlace
         case .removed: .off
         default: nil
@@ -249,8 +255,8 @@ public final class SyncModel {
         let snapshot: VaultSyncSnapshot? = try? await core.devicesReply(.init(op: "sync"))
         let session = try? await core.session()
         guard controlsVisible, generation == revision, snapshotRead == read, !Task.isCancelled else { return }
-        // Older cores expose a unique registry name but no current ID.
-        let currentID = snapshot?.current ?? snapshot?.vaults.first(where: { $0.name == session?.vault?.name })?.id
+        // Only the core's ID marks the open vault: names can repeat. Without it no row is current.
+        let currentID = snapshot?.current
         guard session?.state == .unlocked, let currentID else {
             options = nil
             vault = nil
