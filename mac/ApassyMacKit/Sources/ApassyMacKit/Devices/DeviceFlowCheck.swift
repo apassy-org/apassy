@@ -95,6 +95,9 @@ public func deviceDisplayText(_ value: String) -> String {
 extension DevicesFailure {
     static func from(_ error: any Error) -> Self {
         if let failure = error as? Self { return failure }
+        if let account = error as? AccountSyncError, account.code == "payment_open" {
+            return .init(code: account.code, message: "A payment page is open. Close it first.")
+        }
         if let core = error as? CoreError {
             return .init(code: core == .cancelled ? "cancelled" : "internal", message: core.userMessage)
         }

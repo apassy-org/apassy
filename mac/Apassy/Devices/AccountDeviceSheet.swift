@@ -24,6 +24,7 @@ struct AccountDeviceSheet: View {
     @State private var qr: CGImage?
     @State private var codeError = false
     @State private var approvedName: String?
+    @State private var clipboard = ConcealedClipboard()
 
     private var flow: AccountFlow? { model.flow(account) }
 
@@ -32,13 +33,13 @@ struct AccountDeviceSheet: View {
             let expired = flow?.expiresAt.map { Double($0) <= context.date.timeIntervalSince1970 } == true
             DeviceFlowSheet(title: title, icon: "laptop") {
                 content(expired: expired)
-                if let error = model.error ?? flow?.error?.text ?? account.message ?? account.deviceErrorCode.map(deviceError) {
+                if let error = model.error ?? flow?.error?.text ?? attemptError {
                     DeviceFeedback(text: deviceDisplayText(error))
                 } else if codeError {
                     DeviceFeedback(text: "Apassy could not show the code. Get a new code.")
                 }
             } tray: {
-                if let check = account.ownerCheck, model.attempt != nil || model.busy {
+                if let check = account.ownerCheck, model.attempt.map({ check.attempt == $0 }) ?? model.busy {
                     DeviceFlowOwnerCheck(check: check, owner: account)
                 } else {
                     HStack(spacing: DS.s2) { actions(expired: expired) }
@@ -73,6 +74,26 @@ struct AccountDeviceSheet: View {
             model.close()
         }
         .onAppear { if case .add = kind { model.startLink(using: account) } }
+        .alert("A payment page is open. Close it first?", isPresented: Binding(
+            get: { model.paymentWait != nil },
+            // Each button ends the question itself; the dismissal order must not drop the confirmation.
+            set: { _ in }
+        )) {
+            Button("Cancel", role: .cancel) {
+                model.keepPayment()
+                if case .add = kind { dismiss() }
+            }
+            Button("Close the Payment Page") {
+                Task { await model.closePaymentAndContinue(using: account) }
+            }
+        }
+    }
+
+    /// Account errors and check messages belong to this sheet only while its own attempt
+    /// is the device flow; an older or other flow never shows here.
+    private var attemptError: String? {
+        guard flow != nil else { return nil }
+        return account.message ?? account.deviceErrorCode.map(deviceError)
     }
 
     private var title: String {
@@ -206,6 +227,7 @@ struct AccountDeviceSheet: View {
         code = ""
         qr = nil
         codeError = false
+        clipboard.clear()
     }
 
     private func deviceError(_ code: String) -> String {
@@ -219,18 +241,7 @@ struct AccountDeviceSheet: View {
     }
 
     private func copyCode() {
-        guard !code.isEmpty else { return }
-        let board = NSPasteboard.general
-        let item = NSPasteboardItem()
-        item.setString(code, forType: .string)
-        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        board.clearContents()
-        board.writeObjects([item])
-        let change = board.changeCount
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(30))
-            if board.changeCount == change { board.clearContents() }
-        }
+        clipboard.copy(code)
     }
 
     private struct LinkEnvelope: Decodable {

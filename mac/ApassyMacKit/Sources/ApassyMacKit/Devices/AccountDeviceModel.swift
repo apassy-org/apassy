@@ -9,6 +9,7 @@ public final class AccountDeviceModel {
 
     @ObservationIgnored private var startTask: Task<Void, Never>?
     @ObservationIgnored private var account: (any AccountDevices)?
+    @ObservationIgnored private var closings = 0
 
     public init() {}
 
@@ -17,14 +18,49 @@ public final class AccountDeviceModel {
         return account.deviceFlow
     }
 
+    /// An account action that waits until the owner closes the open payment page.
+    public enum PaymentWait: Equatable {
+        case link
+        case removal(AccountDevice)
+    }
+
+    /// Set while "A payment page is open. Close it first?" waits for an answer.
+    public private(set) var paymentWait: PaymentWait?
+
     public func startLink(using account: any AccountDevices) {
+        guard account.paymentFlow == nil else { return wait(.link) }
         start(using: account) { try await account.link() }
     }
 
     public func startRemoval(_ device: AccountDevice, using account: any AccountDevices) {
         guard !device.this, device.removable, account.snapshot?.state == "open",
               account.devices.contains(where: { $0 == device }) else { return }
+        guard account.paymentFlow == nil else { return wait(.removal(device)) }
         start(using: account) { try await account.remove(device: device.id) }
+    }
+
+    /// The owner chose "Close the Payment Page": end the payment, then start the action that waited.
+    public func closePaymentAndContinue(using account: any AccountDevices) async {
+        guard let waiting = paymentWait, !busy, attempt == nil else { return }
+        paymentWait = nil
+        busy = true
+        let generation = closings
+        await account.endPayment()
+        // The sheet can close while the payment ends: then nothing starts.
+        guard generation == closings else { return }
+        busy = false
+        switch waiting {
+        case .link: startLink(using: account)
+        case .removal(let device): startRemoval(device, using: account)
+        }
+    }
+
+    public func keepPayment() { paymentWait = nil }
+
+    private func wait(_ action: PaymentWait) {
+        guard !busy, attempt == nil else { return }
+        error = nil
+        paymentWait = action
     }
 
     private func start(using account: any AccountDevices, _ operation: @escaping @MainActor () async throws -> UInt64) {
@@ -48,12 +84,14 @@ public final class AccountDeviceModel {
     }
 
     public func close() {
+        closings += 1
         startTask?.cancel()
         startTask = nil
         if let attempt { account?.endDeviceFlow(attempt: attempt) }
         account = nil
         attempt = nil
         error = nil
+        paymentWait = nil
         busy = false
     }
 
