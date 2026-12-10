@@ -97,13 +97,17 @@ fn unavailable_services_refuse_all_three_socket_requests_promptly() {
             &path.join("owner.sock"),
             json!({"v":1,"session":SECRET,"command":{"cmd":"add","secret":SECRET}}),
         );
-        let browser = request(&path.join("browser.sock"), json!({"v":1,"cmd":"status"}));
+        // The browser service runs (S10-05): an unverified save is refused at once.
+        let browser = request(
+            &path.join("browser.sock"),
+            json!({"v":1,"cmd":"save","url":"https://example.test","title":"Test","username":"user","password":SECRET}),
+        );
         let platform = request(&platform, json!({"op":"fill_login","synthetic":SECRET}));
         for response in [&owner, &browser, &platform["result"]] {
             assert_eq!(response["ok"], false, "{response}");
         }
         assert_eq!(owner["code"], "stopped");
-        assert_eq!(browser["code"], "stopped");
+        assert_eq!(browser["code"], "unsupported");
         assert_eq!(platform["result"]["error"]["code"], "stopped");
         return;
     }
