@@ -15,7 +15,9 @@ use apassy::connect::{
 };
 use apassy::host::owner_prompt::OwnerPromptEvent;
 use apassy::sync as relay_api;
-use apassy_mac_core::{ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string};
+use apassy_mac_core::{
+    ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
+};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -943,17 +945,17 @@ fn a_core_without_an_account_store_says_accounts_are_unsupported() {
         .to_string(),
     )
     .unwrap();
+    let config_ptr = config.as_ptr();
     // SAFETY: The configuration lives through the call. No callbacks are given.
-    let handle =
-        unsafe { apassy_mac_core::apassy_mac_new(config.as_ptr(), None, None, ptr::null_mut()) };
+    let handle = unsafe { apassy_mac_new(config_ptr, None, None, ptr::null_mut()) };
     assert!(!handle.is_null());
     let call = |request: Value| -> Value {
         let request = CString::new(request.to_string()).unwrap();
         // SAFETY: The handle and the input live through the call.
         let reply = unsafe { apassy_mac_call(handle, request.as_ptr()) };
         // SAFETY: The reply lives until it is freed here.
-        let parsed =
-            serde_json::from_str(unsafe { CStr::from_ptr(reply) }.to_str().unwrap()).unwrap();
+        let text = unsafe { CStr::from_ptr(reply) };
+        let parsed = serde_json::from_str(text.to_str().unwrap()).unwrap();
         // SAFETY: This is the last read of the reply.
         unsafe { apassy_mac_free_string(reply) };
         parsed
