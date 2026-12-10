@@ -274,9 +274,34 @@ mod tests {
     const AT: u64 = 1_764_875_000;
     const EPOCH: [u8; 32] = [7; 32];
 
-    /// The fixture's keys and JSON types against the real output. A fixture may show
-    /// `plan: null` for an open account where the Swift tests need no plan notice; Rust
-    /// always sends the plan of a loaded account.
+    /// The fixtures that show `plan: null` at the top while Rust sends the plan of the
+    /// loaded account: the Swift tests of these need no plan notice. Only their top-level
+    /// `plan` may differ, and Rust must send one there (so the list stays exact).
+    const PLAN_LEFT_OUT: &[&str] = &[
+        "account_open",
+        "account_removed",
+        "account_unreachable",
+        "flow_checkout_open_url",
+        "flow_create_show_code",
+        "flow_create_working",
+        "flow_delete_failed",
+        "flow_forget_done",
+        "flow_join_compare",
+        "flow_join_done",
+        "flow_join_waiting",
+        "flow_link_compare",
+        "flow_new_code_show_code",
+        "flow_plans_choose",
+        "flow_portal_open_url",
+        "flow_recover_owner_check",
+        "flow_recover_show_code",
+        "flow_remove_done",
+        "flow_sign_out_owner_check",
+        "recovery_changed",
+        "recovery_unseen",
+    ];
+
+    /// The fixture's keys and JSON types against the real output.
     fn assert_shape(actual: &Value, expected: &Value, key: &str) {
         match (actual, expected) {
             (Value::Object(actual), Value::Object(expected)) => {
@@ -287,7 +312,16 @@ mod tests {
                 assert_eq!(have, want, "{key}");
                 for (field, shape) in expected {
                     let key = format!("{key}.{field}");
-                    if field == "plan" && shape.is_null() && !key.contains(".plan_") {
+                    if field == "plan"
+                        && shape.is_null()
+                        && PLAN_LEFT_OUT
+                            .iter()
+                            .any(|name| key == format!("{name}.plan"))
+                    {
+                        assert!(
+                            actual[field.as_str()].is_object(),
+                            "{key}: Rust sends no plan"
+                        );
                         continue;
                     }
                     assert_shape(&actual[field.as_str()], shape, &key);

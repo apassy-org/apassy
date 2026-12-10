@@ -170,6 +170,13 @@ impl Feed {
         self.share_reads
     }
 
+    /// No job of the feed runs or waits: the last poll took its answer and started none.
+    /// For tests.
+    #[doc(hidden)]
+    pub fn is_idle(&self) -> bool {
+        !self.active
+    }
+
     /// Ask the feed to refresh on its next poll.
     pub fn wake(&mut self) {
         self.next = None;

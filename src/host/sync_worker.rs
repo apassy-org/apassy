@@ -341,6 +341,9 @@ struct Plan {
     /// The Connect account of this Mac while the app has an account session
     /// ([`SyncWorker::set_account`]).
     account: Option<AccountSlot>,
+    /// Set when `account` goes (a lock, another session): a step that holds the account
+    /// sends no further Connect request ([`crate::connect::ConnectAccount::set_stop`]).
+    account_stop: Arc<AtomicBool>,
 }
 
 /// The schedule. Only a step holds it.
@@ -981,7 +984,7 @@ impl Shared {
     /// opening Settings. No owner check, as at the start of a store. An account that a
     /// call of the window holds waits for the next round. Returns the next time.
     fn register_step(&self, now: Instant, schedule: &mut Schedule) -> Option<Instant> {
-        let (account, stores) = {
+        let (account, stores, stop) = {
             let plan = lock(&self.plan);
             let stores: Vec<RelaySync> = plan
                 .synced
@@ -990,7 +993,7 @@ impl Shared {
                 .filter(|relay| relay.uses_account_key())
                 .cloned()
                 .collect();
-            (plan.account.clone(), stores)
+            (plan.account.clone(), stores, Arc::clone(&plan.account_stop))
         };
         let account = account?;
         if stores.is_empty() {
@@ -1002,11 +1005,17 @@ impl Shared {
         schedule.next_register = Some(now + REGISTER_EVERY);
         let added = match account.try_lock() {
             Ok(mut guard) => match guard.as_mut() {
-                Some(account) => stores
-                    .iter()
-                    .filter_map(|relay| relay.register_account_devices(account).ok())
-                    .map(|names| names.len())
-                    .sum(),
+                Some(account) => {
+                    // A lock during this step ends it between two requests.
+                    account.set_stop(Some(stop));
+                    let added = stores
+                        .iter()
+                        .filter_map(|relay| relay.register_account_devices(account).ok())
+                        .map(|names| names.len())
+                        .sum();
+                    account.set_stop(None);
+                    added
+                }
                 None => 0,
             },
             Err(_) => {
@@ -1509,6 +1518,8 @@ impl SyncWorker {
         };
         if !same {
             plan.account = account;
+            plan.account_stop.store(true, Ordering::SeqCst);
+            plan.account_stop = Arc::new(AtomicBool::new(false));
         }
     }
 

@@ -993,12 +993,14 @@ fn a_lock_stops_the_feed_before_its_next_request() {
     assert!(host.connect_session().with_account(|_| Ok(())).is_err());
 }
 
-/// Wait until the feed took the share read of the unlock, so that no request of it
-/// comes after the count of a test.
+/// Wait until the feed took the share read of the unlock and runs no job (also none
+/// that this read started again), so that no request of an earlier job comes after the
+/// count of a test.
 fn first_share_read_done(host: &mut Host) {
     wait_until(|| {
         host.poll();
-        host.account_feed().unwrap().share_reads() > 0
+        let feed = host.account_feed().unwrap();
+        feed.share_reads() > 0 && feed.is_idle()
     });
 }
 
@@ -1009,9 +1011,11 @@ fn a_lock_ends_a_share_read_between_its_requests() {
     poll_until(&mut host, sync_ready);
     first_share_read_done(&mut host);
     let stores = cloud.connect.count("GET /v1/account/vaults");
+    // The feed's read and the worker's device step both read the stores: whichever
+    // comes first waits while the lock comes.
     cloud
         .connect
-        .slow_next_answers("GET /v1/account/vaults", 1, Duration::from_secs(2));
+        .slow_next_answers("GET /v1/account/vaults", 2, Duration::from_secs(2));
     host.account_feed().unwrap().wake();
     poll_until(&mut host, |_| {
         cloud.connect.count("GET /v1/account/vaults") > stores
@@ -1019,16 +1023,19 @@ fn a_lock_ends_a_share_read_between_its_requests() {
     let sent = cloud.connect.log().len();
     host.lock().unwrap();
     let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(3500) {
+    while started.elapsed() < Duration::from_millis(4500) {
         host.poll();
         std::thread::sleep(Duration::from_millis(100));
     }
+    // Also the device step of the sync worker (it reads the stores and the account)
+    // sends nothing after the lock.
     let log = cloud.connect.log();
     assert_eq!(
         log.len(),
         sent,
-        "requests after the lock: {:?}",
-        &log[sent..]
+        "requests after the lock: {:?}, before it: {:?}",
+        &log[sent..],
+        &log[sent.saturating_sub(8)..sent]
     );
 }
 

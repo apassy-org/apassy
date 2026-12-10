@@ -306,15 +306,22 @@ fn shared_link(host: &Host, entry: &VaultEntry) -> bool {
 
 /// The relay sessions that a cancel, a lock or a quit ends at once. The relay is put
 /// here before its network work and taken out after it. A cancel takes the relays out
-/// of the mutex first and forgets them without it.
+/// of the mutex first and forgets them without it. Several works may watch at the same
+/// time: each takes out only its own entry.
 #[derive(Clone, Default)]
-pub struct RelayWatch(Arc<Mutex<Vec<RelaySync>>>);
+pub struct RelayWatch(Arc<Mutex<Watched>>);
+
+#[derive(Default)]
+struct Watched {
+    next: u64,
+    relays: Vec<(u64, RelaySync)>,
+}
 
 impl RelayWatch {
     /// End the session of each watched relay.
     pub fn forget(&self) {
-        let relays = std::mem::take(&mut *lock(&self.0));
-        for relay in relays {
+        let relays = std::mem::take(&mut lock(&self.0).relays);
+        for (_, relay) in relays {
             relay.forget();
         }
     }
@@ -327,14 +334,29 @@ impl RelayWatch {
         cancelled: impl Fn() -> bool,
         work: impl FnOnce() -> T,
     ) -> Option<T> {
-        lock(&self.0).push(relay.clone());
+        let id = {
+            let mut watched = lock(&self.0);
+            let id = watched.next;
+            watched.next = watched.next.wrapping_add(1);
+            watched.relays.push((id, relay.clone()));
+            id
+        };
         if cancelled() {
-            self.forget();
+            if let Some(own) = self.take(id) {
+                own.forget();
+            }
             return None;
         }
         let result = work();
-        lock(&self.0).clear();
+        self.take(id);
         Some(result)
+    }
+
+    /// Take the entry `id` out (`None`: a cancel took it already).
+    fn take(&self, id: u64) -> Option<RelaySync> {
+        let mut watched = lock(&self.0);
+        let at = watched.relays.iter().position(|(own, _)| *own == id)?;
+        Some(watched.relays.swap_remove(at).1)
     }
 }
 
@@ -1328,6 +1350,40 @@ pub fn sync_before_sign_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_watch_that_ends_keeps_the_relay_of_another_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = |name: &str| {
+            RelaySync::new(RelayConfig::in_data_dir(
+                dir.path(),
+                &dir.path().join(format!("{name}.vault")),
+                "https://relay.invalid",
+                name,
+            ))
+        };
+        let (first, second) = (relay("first"), relay("second"));
+        let watch = RelayWatch::default();
+        let outer = watch.watching(
+            &first,
+            || false,
+            || watch.watching(&second, || false, || lock(&watch.0).relays.len()),
+        );
+        assert_eq!(outer, Some(Some(2)));
+        assert!(lock(&watch.0).relays.is_empty());
+
+        let inner_left = watch.watching(
+            &first,
+            || false,
+            || {
+                watch.watching(&second, || false, || ());
+                lock(&watch.0).relays.len()
+            },
+        );
+        assert_eq!(inner_left, Some(1));
+        assert_eq!(watch.watching(&second, || true, || ()), None);
+        assert!(lock(&watch.0).relays.is_empty());
+    }
 
     #[test]
     fn each_relay_error_with_a_state_of_its_own_has_that_state() {

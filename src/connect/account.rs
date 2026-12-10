@@ -1086,7 +1086,9 @@ impl ConnectAccount {
     }
 
     /// From now on [`Self::with_token`] answers [`ConnectError::SignedOut`] without a
-    /// request once `stop` is true (`None`: no such check).
+    /// request once `stop` is true (`None`: no such check). Only for a flag that is set
+    /// when the account session ends (a lock, another session), never for an owner's
+    /// cancel.
     pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
         self.stop = stop;
     }
@@ -1734,6 +1736,12 @@ impl ConnectAccount {
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst))
         {
+            // Only the end of the account session sets the flag (a lock or another
+            // session: `Feed::clear` and `SyncWorker::set_account`), so the session of
+            // this call is over, as for `SignedOut` after a sign-out. No owner sees this
+            // error: the feed drops the result of a job whose flag is set, and the
+            // worker's step counts nothing. A cancel by the owner is `Cancelled` (Touch
+            // ID) and never goes through here.
             return Err(ConnectError::SignedOut);
         }
         let token = self.fresh_token()?;
