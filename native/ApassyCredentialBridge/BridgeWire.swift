@@ -135,8 +135,11 @@ func checkRequest(_ body: Data) throws -> CheckedRequest {
         try reader.only(["op", "domains"])
         payload["domains"] = try reader.domains("domains")
     case .autofillCredential, .autofillCode:
-        try reader.only(["op", "id"])
+        try reader.only(["op", "id", "selection"])
         payload["id"] = try reader.integer("id")
+        if let selection = try reader.fillSelection() {
+            payload["selection"] = selection
+        }
     case .credentialIdentities:
         try reader.only(["op"])
     }
@@ -146,6 +149,25 @@ func checkRequest(_ body: Data) throws -> CheckedRequest {
 /// Typed access to the fields of one request. Each check names the field, never its value.
 struct FieldReader {
     let fields: JSONObject
+
+    func fillSelection() throws -> JSONObject? {
+        guard let value = fields["selection"] else { return nil }
+        let error = RequestError("The AutoFill selection is not valid.")
+        guard let object = value as? JSONObject else { throw error }
+        let reader = FieldReader(object)
+        try reader.only(["vault", "service"])
+        let vault = try reader.string("vault")
+        guard vault.utf8.count == 64, vault.utf8.allSatisfy({
+            (0x30...0x39).contains($0) || (0x61...0x66).contains($0)
+        }) else { throw error }
+        if object["service"] != nil {
+            let service = try reader.text("service", maxBytes: WireLimits.maxDomainBytes)
+            guard !service.isEmpty, !service.unicodeScalars.contains(where: {
+                $0.properties.isWhitespace
+            }) else { throw error }
+        }
+        return object
+    }
 
     init(_ fields: JSONObject) {
         self.fields = fields

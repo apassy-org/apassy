@@ -1,7 +1,6 @@
 //! Window controls for automatic updates (ADR 0015).
 use super::owner_store::ENDED_BY_QUIT;
 use super::{BrokerState, DesktopApp};
-use crate::host::update::should_restart;
 pub(crate) use crate::host::update::*;
 use eframe::egui;
 use std::sync::Arc;
@@ -28,10 +27,6 @@ impl DesktopApp {
         if !locked {
             self.host.updates.attempted_while_locked = false;
         }
-        let agent_busy = match &self.host.broker {
-            BrokerState::Running(handle) => handle.update_busy(),
-            _ => false,
-        };
         let owner_busy = self.owner.check.is_some()
             || self.owner_ui.fresh_token.is_some()
             || self.learning.inspected.is_some()
@@ -46,16 +41,9 @@ impl DesktopApp {
         let checked =
             staged.is_some_and(|staged| self.host.updates.automatic_install_ready(staged));
         if !self.host.updates.attempted_while_locked
-            && should_restart(
-                checked,
-                view.auto_install,
-                locked,
-                agent_busy,
-                owner_busy,
-                self.host.cli.update_busy()
-                    || self.host.browser.update_busy()
-                    || self.host.platform.update_busy(),
-            )
+            && self
+                .host
+                .update_session_allows_restart(checked, view.auto_install, owner_busy)
         {
             self.host.updates.attempted_while_locked = true;
             if let Some(staged) = staged {
