@@ -18,7 +18,9 @@ attestations, SBOM, `latest.json`, and image names.
 - CI job `release-binaries` (`macos-26`, Xcode 26.3, pinned XcodeGen) runs on every push to `main`
   and on a manual CI run, independent of the Mac path filter and of PR reuse. It runs
   `APASSY_MAC_UI=swiftui scripts/build-app.sh --check-commands` with an ad hoc signature, then
-  `scripts/ci-release-artifact.py create` and `verify`, and uploads `apassy-release-COMMIT-ATTEMPT`.
+  `scripts/ci-release-artifact.py create` and `verify`. It then builds the app again from the
+  artifact with `APASSY_PREBUILT_DIR`, the release path with an ad hoc signature, and only then
+  uploads `apassy-release-COMMIT-ATTEMPT`.
   The job, step, and artifact names stay, because `scripts/ci-release-run.py` selects them.
 - CI job `mac-app` runs the same Release build only on a ready pull request.
 - Release job `macos` runs on `macos-26` with `APASSY_MAC_UI=swiftui`. It refuses an egui artifact,
