@@ -1764,6 +1764,35 @@ fn handle(hub: &Hub, proxy: Option<&Proxy>, listener: &Listener, mut request: Re
             respond_error(request, &RelayError::new(codes::NOT_FOUND, "No such path."));
             return;
         }
+        // Preserve the edge's declared-body bound before authentication can answer
+        // early. This narrow profile uses explicit lengths, never chunked bodies.
+        let max_body = if method == "POST" && path == "/v1/account/list-authority" {
+            super::list_authority::MAX_CHECKPOINT_BODY
+        } else if method == "POST" {
+            api::MAX_JSON_BODY
+        } else {
+            0
+        };
+        let invalid_framing = header_value(&request, "Transfer-Encoding").is_some()
+            || (method == "POST" && request.body_length().is_none());
+        let oversized = request
+            .body_length()
+            .is_some_and(|length| length > max_body);
+        if invalid_framing || oversized {
+            request.abort_input();
+            respond_error(
+                request,
+                &RelayError::new(
+                    if oversized {
+                        codes::PAYLOAD_TOO_LARGE
+                    } else {
+                        codes::INVALID_REQUEST
+                    },
+                    "The carrier route requires a bounded body with Content-Length.",
+                ),
+            );
+            return;
+        }
         if !context.route_allowed(&method, &url) {
             request.abort_input();
             respond_error(

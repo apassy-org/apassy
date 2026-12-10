@@ -187,8 +187,10 @@ Only list-authority reads allow a query: `?after=<canonical unsigned integer>`.
 All other query strings, methods and routes are refused. This includes recovery,
 sharing, tunnels, vault sync, management, OAuth, MCP, internal/push and Stripe routes.
 The authority routes are necessary for the client's existing protected account
-creation and verified-view flow. Existing body limits, signatures, bearer checks
-and authority validation remain in their normal handlers. Account admission also
+creation and verified-view flow. Declared body limits are checked before authentication; this narrow profile requires
+Content-Length on POST, rejects chunked input and permits no body on GET. Existing
+byte limits, signatures, bearer checks and authority validation remain in their
+normal handlers. Account admission also
 receives the authenticated IPv4 /24 or IPv6 /48 for its existing coarse-prefix
 accounting. No entitlements are issued or changed by the carrier.
 

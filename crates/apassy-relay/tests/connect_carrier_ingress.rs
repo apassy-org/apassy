@@ -197,6 +197,17 @@ fn raw(
     path: &str,
     extra: &str,
 ) -> u16 {
+    raw_sized(service, carrier, address, method, path, extra, None)
+}
+fn raw_sized(
+    service: &Service,
+    carrier: &str,
+    address: &str,
+    method: &str,
+    path: &str,
+    extra: &str,
+    declared: Option<usize>,
+) -> u16 {
     let pin = apassy::net::pin::parse(&service.identity.leaf_sha256).unwrap();
     let client = TlsClient::pinned(&pin).unwrap();
     let connection = rustls::ClientConnection::new(
@@ -206,7 +217,8 @@ fn raw(
     .unwrap();
     let mut stream =
         rustls::StreamOwned::new(connection, Pipe::new(carrier.into(), headers(address)));
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: carrier-inner.example.test\r\nConnection: close\r\nContent-Length: 2\r\n{extra}\r\n{{}}").unwrap();
+    let body = if method == "POST" { "{}" } else { "" };
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: carrier-inner.example.test\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n{body}", declared.unwrap_or(body.len())).unwrap();
     stream.flush().unwrap();
     assert_eq!(
         stream.conn.negotiated_key_exchange_group().unwrap().name(),
@@ -284,6 +296,30 @@ fn guarded_carrier_runs_account_flow_and_enforces_inner_policy_and_outer_attribu
     assert_eq!(
         raw(&service, &carrier, "192.0.2.10", "GET", "/healthz", ""),
         200
+    );
+    assert_eq!(
+        raw_sized(
+            &service,
+            &carrier,
+            "192.0.2.10",
+            "POST",
+            "/v1/account/token",
+            "",
+            Some(65_537)
+        ),
+        413
+    );
+    assert_eq!(
+        raw_sized(
+            &service,
+            &carrier,
+            "192.0.2.10",
+            "GET",
+            "/v1/account",
+            "",
+            Some(1)
+        ),
+        413
     );
     for path in [
         "/internal/push",
