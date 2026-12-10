@@ -56,6 +56,19 @@ import Testing
         }
     }
 
+    @Test(arguments: [
+        ("", "The latest changes of “Work” are only on this Mac."),
+        (#","waiting_change_count":2"#, "The latest changes of “Work” and 1 other vault are only on this Mac."),
+        (#","waiting_change_count":3"#, "The latest changes of “Work” and 2 other vaults are only on this Mac.")
+    ])
+    func signOutListsVaultsWithWaitingChanges(_ count: String, _ expected: String) throws {
+        let json = """
+            {"attempt":1,"kind":"sign_out","step":"working","waiting_change_vault":"Work"\(count)}
+            """
+        let flow = try JSONDecoder().decode(AccountFlow.self, from: Data(json.utf8))
+        #expect(flow.waitingChangeWarning == expected)
+    }
+
     @Test func codeInputUsesAnErasableRequestAndKeepsAllLines() throws {
         let fixture = "first line\nsecond \"line\" \\ test\u{0000} Ł"
         let request = try AccountRequest(op: "account_recover", account_id: "example-account")
@@ -70,7 +83,7 @@ import Testing
         #expect(throws: CoreError.self) { try request.consume { _ in true } }
     }
 
-    @Test(arguments: ["close", "lock", "saved"])
+    @Test(arguments: ["close", "lock", "lock click", "saved"])
     func recoveryCodeEndsWithItsSheet(_ end: String) async throws {
         let fake = try await testCore("flow_create_show_code")
         let model = ConnectModel(core: MacCore(transport: fake.transport))
@@ -92,6 +105,8 @@ import Testing
         case "lock":
             await fake.transport.simulateAutoLock()
             await model.receive(CoreEvent(topics: ["session"]))?.value
+        case "lock click":
+            model.setLocking(true)
         default:
             await model.acknowledgeCode(attempt: attempt)
         }
@@ -122,6 +137,61 @@ import Testing
         await load(current, fixture: "flow_join_waiting", from: fake)
         let allowed = url == "https://example.test/checkout"
         #expect(urls.map(\.absoluteString) == (allowed ? [url] : []))
+    }
+
+    @Test func paymentRetryReusesTheWaitingPage() async throws {
+        let fake = try await testCore("account_open")
+        var urls: [URL] = []
+        let model = ConnectModel(
+            core: MacCore(transport: fake.transport), openURL: { urls.append($0) },
+            now: { Date(timeIntervalSince1970: 1) }
+        )
+        await model.showPane()
+        model.show(.plans)
+        await fake.select("flow_checkout_open_url")
+        await model.checkout(.init(id: "personal", name: "Personal", interval: "month", price: "€3.00"))
+        await fake.transport.register(op: "account") { _, _ in
+            """
+            {"ok":true,"result":{"state":"open","name":"Test Account","account_id":"example-account",
+            "devices":[],"recovery":"ok","shared_vaults":0,"synced_vaults":0,"only_device":false,
+            "can_recover":false,"flow":{"attempt":1,"kind":"checkout","step":"waiting",
+            "url":"https://example.test/checkout","expires_at":1764875000}}}
+            """
+        }
+        await model.reload()
+        #expect(urls.count == 1)
+        await model.reopenPayment()
+        #expect(urls.count == 2)
+        #expect(urls.first == urls.last)
+        #expect(fake.calls.filter { $0 == "account_checkout" }.count == 1)
+    }
+
+    @Test func paymentRowWithoutAWaitingPageOnlyOffersThePlans() async throws {
+        let fake = try await testCore("plan_pending")
+        var urls: [URL] = []
+        let model = ConnectModel(core: MacCore(transport: fake.transport), openURL: { urls.append($0) })
+        await model.showPane()
+        await model.reopenPayment()
+        #expect(model.sheet == .plans)
+        #expect(urls.isEmpty)
+        #expect(fake.calls.contains("account_plans"))
+        #expect(!fake.calls.contains("account_checkout"))
+    }
+
+    @Test func lockClickBlocksNewAccountActionsUntilTheReply() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.newCode)
+        model.setLocking(true)
+        #expect(model.sheet == nil)
+        model.show(.signOut)
+        #expect(model.sheet == nil)
+        await #expect(throws: CoreError.busy) { try await model.link() }
+        model.setLocking(false)
+        model.show(.signOut)
+        #expect(model.sheet == .signOut)
+        #expect(!fake.calls.contains("account_link"))
     }
 
     @Test func checkArrivesBeforeSettingsOpens() async throws {
@@ -215,12 +285,38 @@ import Testing
         #expect(fake.calls.contains("account_cancel"))
     }
 
-    @Test func sessionChangeEndsADeviceFlow() async throws {
+    @Test func endingADeviceFlowBeforeItsReplyCancelsIt() async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        model.start()
+        defer { model.stop() }
+        let request = check()
+        await fake.transport.registerCallGate(op: "account_link") { [request] fake, _ in
+            fake.emitOwnerCheck(.check(request))
+            try await Task.sleep(for: .milliseconds(80))
+            return nil
+        }
+        let linking = Task { try await model.link() }
+        try await eventually { model.isStarting && model.pendingCheck == request }
+        model.endDeviceFlow(attempt: request.attempt)
+        #expect(!model.isDeviceFlowActive)
+        await #expect(throws: CoreError.cancelled) { try await linking.value }
+        try await eventually { fake.calls.contains("account_cancel") && fake.calls.contains("owner_check_finish") }
+        #expect(model.deviceFlow == nil)
+        #expect(model.ownerCheck == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func lockEndsADeviceFlow(_ lockClick: Bool) async throws {
         let fake = try await testCore("flow_link_compare")
         let model = ConnectModel(core: MacCore(transport: fake.transport))
         _ = try await model.link()
         #expect(model.deviceFlow?.kind == "link")
-        await model.receive(CoreEvent(topics: ["session"]))?.value
+        if lockClick {
+            model.setLocking(true)
+        } else {
+            await model.receive(CoreEvent(topics: ["session"]))?.value
+        }
         #expect(model.deviceFlow == nil)
         #expect(!model.isDeviceFlowActive)
     }

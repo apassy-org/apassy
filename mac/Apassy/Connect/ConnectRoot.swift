@@ -48,7 +48,7 @@ struct ConnectRoot: View, AppDomain {
 
     static func inject(_ context: DomainContext) -> some ViewModifier {
         start(context)
-        return ConnectEnvironment(model: model)
+        return ConnectEnvironment(model: model, session: context.session)
     }
 
     static var simulated: Bool {
@@ -64,11 +64,17 @@ struct ConnectRoot: View, AppDomain {
 
 private struct ConnectEnvironment: ViewModifier {
     let model: ConnectModel?
+    let session: SessionModel
 
     func body(content: Content) -> some View {
         content
             .environment(model)
             .environment(\.devicesAccount, model)
+            // A click on Lock closes the account and device sheets at once and erases their codes,
+            // in every window and also when the Account pane was never shown.
+            .onChange(of: session.isLocking, initial: true) { _, locking in
+                model?.setLocking(locking)
+            }
     }
 }
 
