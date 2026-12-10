@@ -15,7 +15,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Fixed
 
-- A Mac without a Touch ID keyboard can join Apassy Connect: the login password unlocks its new device key.
+- A Mac without Touch ID can join Apassy Connect: the Mac login password or Touch ID unlocks its new device key. Existing Touch ID-only keys keep their protection.
 - An Apple Watch creates its questions-only vault after the safety words again.
 - A timed answer ends when the system clock moves back.
 

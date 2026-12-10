@@ -1101,8 +1101,8 @@ impl NativeHelper {
         .map(drop)
     }
 
-    /// Store `secret` under `account`. The item needs the current
-    /// fingerprints. A stored item with the same account is replaced.
+    /// Create a Connect device key protected by macOS user presence, or replace a
+    /// biometric unlock item. Connect key creation refuses an existing item.
     pub fn keychain_store(
         &self,
         account: &str,
@@ -1119,7 +1119,7 @@ impl NativeHelper {
             .map(drop)
     }
 
-    /// Show the Touch ID prompt with `reason` and read the secret.
+    /// Read the secret with the authentication required by its stored Keychain policy.
     pub fn keychain_read(
         &self,
         account: &str,
@@ -1150,8 +1150,7 @@ impl NativeHelper {
 
     /// [`Self::keychain_read_titled`] that reads the item `also` too, under the same
     /// Touch ID: the helper reads it with the context that the first read authenticated
-    /// and never shows a second prompt (both items have the access control of
-    /// [`Self::keychain_store`]). The vault unlock reads the Apassy Connect key of this
+    /// and never shows a second prompt. The vault unlock reads the Apassy Connect key of this
     /// Mac with it. The second item never fails the first: [`AlsoItem`] says what it gave.
     pub fn keychain_read_with_also(
         &self,
