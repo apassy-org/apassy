@@ -29,7 +29,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .vault: "Vault"
         case .updates: "Updates"
         case .tools: "Tools"
-        case .connect: "Connect"
+        case .connect: "Account"
         }
     }
 
@@ -42,7 +42,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .vault: "hard-drive"
         case .updates: "badge-check"
         case .tools: "square-terminal"
-        case .connect: "link"
+        case .connect: "user-round"
         }
     }
 
@@ -55,7 +55,7 @@ public enum SettingsSection: String, CaseIterable, Identifiable, Sendable {
         case .vault: "backup restore sync passphrase"
         case .updates: "version download install"
         case .tools: "command line browser AutoFill"
-        case .connect: "account plan sync"
+        case .connect: "Connect account plan sync"
         }
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty || ("\(title) \(terms)").localizedCaseInsensitiveContains(text)

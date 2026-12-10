@@ -6,7 +6,7 @@ public enum ConnectDomain {
         "sync_options", "sync_flow", "sync_choice", "sync_conflicts", "sync_cancel",
         "open_status", "open_cancel"
     ]
-    public static let isAvailable = false
+    public static let isAvailable = true
 }
 
 public enum AccountSecretKind: String, Sendable {

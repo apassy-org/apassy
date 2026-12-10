@@ -16,7 +16,10 @@ public enum CoreConfiguration: Encodable {
         environment: [String: String],
         temporaryRoot: URL = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
     ) throws -> Self {
-        if !debug && release == "swiftui" { return .standard }
+        // Only the installed app uses the owner's data, host home and the Apassy node.
+        if !debug && release == "swiftui" {
+            return .installed(node: RemoteDomain.startForInstalledApp, realHostHome: true)
+        }
         if debug, let path = environment["APASSY_DEBUG_DATA_DIR"] {
             guard path.hasPrefix("/") else {
                 throw CoreError.transportFailed("APASSY_DEBUG_DATA_DIR must be an absolute path.")
