@@ -384,6 +384,22 @@ struct SyncTests {
         model.close()
     }
 
+    @Test func aPaymentThatDoesNotStopKeepsTheQuestion() async throws {
+        let account = FakeDevicesAccount(devices: [])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.paymentFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(
+            #"{"attempt":4,"kind":"checkout","step":"waiting"}"#.utf8
+        ))
+        account.paymentStopFails = true
+        let model = AccountDeviceModel()
+        model.startLink(using: account)
+        await model.closePaymentAndContinue(using: account)
+        #expect(account.calls == ["endPayment"])
+        #expect(model.paymentWait == .link)
+        #expect(model.error == "Apassy could not stop waiting for the payment. Try again.")
+        #expect(!model.busy)
+    }
+
     @Test func aPaymentOpenErrorHasItsOwnText() {
         let failure = DevicesFailure.from(AccountSyncError(code: "payment_open", text: ""))
         #expect(failure.code == "payment_open")
@@ -492,9 +508,11 @@ private final class FakeDevicesAccount: AccountDevices {
         }
         guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
     }
+    var paymentStopFails = false
+
     func endPayment() async {
         calls.append("endPayment")
-        paymentFlow = nil
+        if !paymentStopFails { paymentFlow = nil }
     }
     func confirmLink(attempt: UInt64, join: String) async {}
     func refuseLink(attempt: UInt64, join: String) async {}

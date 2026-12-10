@@ -49,6 +49,12 @@ public final class AccountDeviceModel {
         // The sheet can close while the payment ends: then nothing starts.
         guard generation == closings else { return }
         busy = false
+        guard account.paymentFlow == nil else {
+            // The core still waits for the payment: keep the question and say why.
+            paymentWait = waiting
+            error = "Apassy could not stop waiting for the payment. Try again."
+            return
+        }
         switch waiting {
         case .link: startLink(using: account)
         case .removal(let device): startRemoval(device, using: account)
