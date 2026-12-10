@@ -1483,6 +1483,16 @@ fn status_becomes(client: &Client, id: &str, status: &str) -> Value {
     })
 }
 
+/// The head rounds once no round started for a while: the worker pulls again only after
+/// `RELAY_PULL_EVERY` (5 minutes) or a new version, which nothing pushes here.
+fn quiet_rounds(relay: &FakeRelay) -> usize {
+    wait_for(|| {
+        let rounds = head_rounds(relay);
+        std::thread::sleep(Duration::from_millis(1_500));
+        (head_rounds(relay) == rounds).then_some(rounds)
+    })
+}
+
 #[test]
 fn sync_now_on_connect_starts_a_relay_round_and_returns_at_once() {
     let root = tempfile::tempdir().unwrap();
@@ -1490,17 +1500,62 @@ fn sync_now_on_connect_starts_a_relay_round_and_returns_at_once() {
     let (client, id, _) = connected(root.path(), &cloud);
     status_becomes(&client, &id, "up_to_date");
     assert_eq!(client.row(&id)["can_sync_now"], true);
-    std::thread::sleep(Duration::from_millis(500));
-    let rounds = head_rounds(&cloud.relay);
-    let before = Instant::now();
-    client.ok(json!({"op":"sync_now", "vault":id}));
-    assert!(before.elapsed() < Duration::from_millis(200));
-    wait_for(|| (head_rounds(&cloud.relay) > rounds).then_some(()));
-    status_becomes(&client, &id, "up_to_date");
+    for _ in 0..2 {
+        let rounds = quiet_rounds(&cloud.relay);
+        let before = Instant::now();
+        client.ok(json!({"op":"sync_now", "vault":id}));
+        assert!(before.elapsed() < Duration::from_millis(200));
+        // Only Sync Now starts a round within this window.
+        let until = Instant::now() + Duration::from_secs(1);
+        while head_rounds(&cloud.relay) == rounds {
+            assert!(Instant::now() < until, "Sync Now started no relay round.");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        status_becomes(&client, &id, "up_to_date");
+    }
 
     client.ok(json!({"op":"lock"}));
     let locked = client.call(json!({"op":"sync_now", "vault":id}));
     assert_eq!(locked["error"]["code"], "locked", "{locked}");
+}
+
+#[test]
+fn the_snapshot_names_the_open_vault_by_its_id() {
+    // The list refuses a repeated name (`Registry::parse`), so the vaults differ in name;
+    // Swift joins the open vault's row by `current`, never by name.
+    let root = tempfile::tempdir().unwrap();
+    let mut registry = Registry::default();
+    let mut ids = Vec::new();
+    for name in ["Work", "Home"] {
+        let (mut vault, path) = vault_at(root.path(), name);
+        let folder = root.path().join(format!("folder-{name}"));
+        let sync = FolderSync::new(SyncConfig::in_data_dir(root.path(), &path, &folder, name));
+        let report = sync.enable(&mut vault, name).unwrap();
+        drop(vault);
+        let id = registry.add(name, &path, now()).unwrap();
+        registry.mark_opened(&id, now()).unwrap();
+        registry.entry_mut(&id).unwrap().sync =
+            Some(SyncLink::new(name, &folder, &report.file_name));
+        ids.push(id);
+    }
+    registry.save(root.path()).unwrap();
+    let client = Client::new(root.path());
+    let locked = client.ok(json!({"op":"sync"}));
+    let current = locked["current"].as_str().unwrap().to_owned();
+    assert!(ids.contains(&current), "{locked}");
+    client.unlock();
+    let snapshot = client.ok(json!({"op":"sync"}));
+    assert_eq!(snapshot["current"], current.as_str(), "{snapshot}");
+    let rows = snapshot["vaults"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    // Only the open, unlocked vault can sync now.
+    for row in rows {
+        assert_eq!(
+            row["can_sync_now"],
+            row["id"] == current.as_str(),
+            "{snapshot}"
+        );
+    }
 }
 
 #[test]

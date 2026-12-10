@@ -627,6 +627,8 @@ fn snapshot(host: &Host, state: &State) -> Result<Reply> {
         }
     }
     states(&mut value, host, state);
+    // The open vault by ID: names can repeat.
+    value["current"] = controls::current_vault_id(host).into();
     Ok(Reply::Json(value))
 }
 

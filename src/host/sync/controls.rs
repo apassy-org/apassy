@@ -1055,6 +1055,11 @@ pub fn delete_action(target: &Target) -> Result<OwnerAction> {
     })
 }
 
+/// The vault that is open in the app, also while it is locked.
+pub fn current_vault_id(host: &Host) -> Option<&str> {
+    host.vault_list.current.as_deref()
+}
+
 pub fn open_vault_id(host: &Host) -> Option<&str> {
     host.vault_list
         .current
@@ -1268,6 +1273,43 @@ mod tests {
         assert_eq!(state(SyncError::RelayBusy), None);
         assert_eq!(relay_state(&UiStatus::Damaged), None);
         assert_eq!(relay_state(&UiStatus::Problem("other".to_owned())), None);
+    }
+
+    #[test]
+    fn the_state_fixture_uses_the_tags_and_words_of_each_state() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/contracts/mac-core-v1/fixtures/sync-open.json"
+        ))
+        .unwrap();
+        let rows = fixtures["sync_states"]["response"]["result"]["vaults"]
+            .as_array()
+            .unwrap();
+        let mut seen = 0;
+        for row in rows {
+            let error = match row["status"].as_str().unwrap() {
+                "offline" => SyncError::RelayUnreachable,
+                "removed" => SyncError::RemovedFromRelay,
+                "checking_devices" => SyncError::ChecksDeviceList,
+                "waiting_for_device" => SyncError::WaitsForAccountDevice,
+                "refused" => SyncError::StaleCopy,
+                _ => continue,
+            };
+            let status = UiStatus::Problem(error.to_string());
+            let connect = row["kind"] == "connect";
+            assert_eq!(relay_state(&status), row["status"].as_str(), "{row}");
+            assert_eq!(
+                devices::sync_words::tag_of(&status, connect).0,
+                row["tag"],
+                "{row}"
+            );
+            assert_eq!(
+                devices::sync_words::words_of(&status, None, connect),
+                row["text"],
+                "{row}"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 5);
     }
 
     #[test]
