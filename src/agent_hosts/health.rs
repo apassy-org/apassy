@@ -118,10 +118,8 @@ pub fn host_health(dirs: &HostDirs, host: Host) -> HostHealth {
                         entry["hooks"].as_array().is_some_and(|hooks| {
                             hooks.iter().any(|h| {
                                 h["command"].as_str().is_some_and(|s| {
-                                    s == format!(
-                                        "'{}'",
-                                        dir.join(format!("apassy-hook-{}.sh", host.id())).display()
-                                    )
+                                    let path = dir.join(format!("apassy-hook-{}.sh", host.id()));
+                                    s == super::write::quote(&path.to_string_lossy())
                                 })
                             })
                         })

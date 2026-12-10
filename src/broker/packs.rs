@@ -1583,8 +1583,18 @@ impl RuleSet {
 
     /// Add every `*.json` file in `dir`, in name order. A missing directory adds nothing.
     /// One pack that does not load is an error for the whole directory.
-    pub fn with_local_dir(mut self, dir: &Path) -> Result<Self, PackError> {
+    pub fn with_local_dir(self, dir: &Path) -> Result<Self, PackError> {
+        self.with_local_dir_policy(dir, false)
+    }
+
+    fn with_local_dir_policy(mut self, dir: &Path, scoped: bool) -> Result<Self, PackError> {
         let source = dir.display().to_string();
+        if scoped && dir.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
+            return Err(PackError::new(
+                &source,
+                "Choose a packs folder inside the data directory.",
+            ));
+        }
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(self),
@@ -1605,9 +1615,19 @@ impl RuleSet {
         files.sort();
         for path in files {
             let name = path.display().to_string();
-            let size = std::fs::metadata(&path)
-                .map_err(|error| PackError::new(&name, error.to_string()))?
-                .len();
+            let metadata = if scoped {
+                path.symlink_metadata()
+            } else {
+                path.metadata()
+            }
+            .map_err(|error| PackError::new(&name, error.to_string()))?;
+            if scoped && !metadata.is_file() {
+                return Err(PackError::new(
+                    &name,
+                    "Choose a regular pack file inside the data directory.",
+                ));
+            }
+            let size = metadata.len();
             if size > MAX_LOCAL_PACK_BYTES {
                 return Err(PackError::new(&name, "the file is larger than 1 MiB"));
             }
@@ -1766,8 +1786,14 @@ pub fn activate(set: RuleSet) {
 /// local pack does not load, the active set has the built-in packs and adds
 /// [`LOAD_ERROR_FLAG`] to every analysis, so every run waits for the owner.
 pub fn activate_local_dir(dir: &Path) -> Result<Vec<PackInfo>, PackError> {
+    let data_dir = crate::paths::data_dir();
+    let scoped = dir == data_dir.join("packs") && super::model_server::isolated_data_dir(&data_dir);
+    activate_local_dir_with(dir, scoped)
+}
+
+fn activate_local_dir_with(dir: &Path, scoped: bool) -> Result<Vec<PackInfo>, PackError> {
     let builtin = builtin_or_failed();
-    match builtin.clone().with_local_dir(dir) {
+    match builtin.clone().with_local_dir_policy(dir, scoped) {
         Ok(set) => {
             let packs = set.packs().to_vec();
             activate(set);
@@ -1780,12 +1806,25 @@ pub fn activate_local_dir(dir: &Path) -> Result<Vec<PackInfo>, PackError> {
     }
 }
 
-/// `APASSY_PACKS_DIR`, or `packs` in the data directory ([`crate::paths::data_dir`]).
-pub fn default_local_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(PACKS_DIR_ENV).filter(|value| !value.is_empty()) {
+/// Load packs for a host. Explicit data directories take precedence over the
+/// installed app's environment override.
+pub fn activate_for_data_dir(data_dir: &Path) -> Result<Vec<PackInfo>, PackError> {
+    let scoped = super::model_server::isolated_data_dir(data_dir);
+    activate_local_dir_with(&local_dir_for(data_dir, scoped), scoped)
+}
+
+fn local_dir_for(data_dir: &Path, scoped: bool) -> PathBuf {
+    if !scoped && let Some(dir) = std::env::var_os(PACKS_DIR_ENV).filter(|value| !value.is_empty())
+    {
         return PathBuf::from(dir);
     }
-    crate::paths::data_dir().join("packs")
+    data_dir.join("packs")
+}
+
+/// `APASSY_PACKS_DIR`, or `packs` in the data directory ([`crate::paths::data_dir`]).
+pub fn default_local_dir() -> PathBuf {
+    let dir = crate::paths::data_dir();
+    local_dir_for(&dir, super::model_server::isolated_data_dir(&dir))
 }
 
 // ---- Validation of one file, for `apassy-packs validate` ----
@@ -1927,6 +1966,43 @@ mod tests {
             r#"{{"schema_version": 1, "pack_version": 1, "tool": "t", "description": "Test.",
                 "programs": ["tool"], {body}}}"#
         )
+    }
+
+    #[test]
+    fn isolated_packs_do_not_follow_links_outside_the_data_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("owner");
+        let debug = temp.path().join("debug");
+        let owner_packs = owner.join("packs");
+        let debug_packs = local_dir_for(&debug, true);
+        std::fs::create_dir_all(&owner_packs).unwrap();
+        std::fs::create_dir(&debug).unwrap();
+        std::fs::write(owner_packs.join("owner.json"), "invalid owner fixture").unwrap();
+        assert_eq!(debug_packs, debug.join("packs"));
+        assert!(
+            RuleSet::builtin()
+                .unwrap()
+                .with_local_dir_policy(&debug_packs, true)
+                .is_ok()
+        );
+        std::os::unix::fs::symlink(&owner_packs, &debug_packs).unwrap();
+        let error = RuleSet::builtin()
+            .unwrap()
+            .with_local_dir_policy(&debug_packs, true)
+            .unwrap_err();
+        assert!(error.message.contains("packs folder"));
+        std::fs::remove_file(&debug_packs).unwrap();
+        std::fs::create_dir(&debug_packs).unwrap();
+        std::os::unix::fs::symlink(
+            owner_packs.join("owner.json"),
+            debug_packs.join("pack.json"),
+        )
+        .unwrap();
+        let error = RuleSet::builtin()
+            .unwrap()
+            .with_local_dir_policy(&debug_packs, true)
+            .unwrap_err();
+        assert!(error.message.contains("regular pack file"));
     }
 
     #[test]

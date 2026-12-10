@@ -82,6 +82,17 @@ fn every_secret_handling_binary_hardens_the_process_first() {
     }
 }
 
+#[test]
+fn swift_main_hardens_the_process_first() {
+    let source = std::fs::read_to_string(root().join("mac/Apassy/main.swift"))
+        .expect("read the Swift entry point");
+    let first = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("//") && !line.starts_with("import "));
+    assert_eq!(first, Some("apassy_mac_harden()"));
+}
+
 /// Every `[[bin]]` of the root package and of the workspace crates is either hardened
 /// or listed with the reason it holds no secret.
 #[test]

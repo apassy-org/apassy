@@ -13,6 +13,10 @@ impl Host {
         path: &Path,
         proof: OwnerProof,
     ) -> ModelResult<()> {
+        // The backup closes the vault, and the node records the end of its sessions while
+        // the vault is still open. After a refused backup the node starts again.
+        self.record_remote_sessions_before_lock();
+        self.stop_node();
         let result = self.session.backup_checked(path, proof);
         self.end_waiting_runs();
         self.cli.sessions.clear();
@@ -36,7 +40,7 @@ pub(crate) fn remove_touch_id_key(helper: &NativeHelper, path: &Path) -> Result<
 mod mac;
 
 #[cfg(target_os = "macos")]
-pub use mac::SettingsDesk;
+pub use mac::{RestoreInbox, SettingsDesk};
 
 /// UTC bounds of the owner's calendar day. Resolve both boundaries in the system
 /// timezone: subtracting today's offset or adding 24 hours fails on DST days.

@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "apassy": {
+      "args": [],
+      "command": "$FIXTURE_HOME/.config/apassy/apassy-mcp-claude.sh",
+      "env": {},
+      "type": "stdio"
+    }
+  },
+  "projects": {
+    "/fixture": {
+      "customInstructions": "keep"
+    }
+  },
+  "theme": "dark"
+}

@@ -10,6 +10,9 @@ struct ApprovalCardView: View {
     @State private var detailsOpen = false
     @State private var factsHeight: CGFloat = 0
     @State private var selectedChoice: Int?
+    @State private var anchorBottom: CGFloat?
+    @State private var visibleBottom: CGFloat = 0
+    @State private var targetsSeen = false
 
     private var needsChoice: Bool { card.choices.count > 1 }
     private var maxFactsHeight: CGFloat { needsChoice ? 88 : 236 }
@@ -59,16 +62,22 @@ struct ApprovalCardView: View {
     private var factsPane: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DS.s2) {
-                rows(card.rows.filter { $0.kind != .detail })
+                rows(card.rows.filter { $0.kind != .detail }, anchored: anchor == .row)
                 if card.choices.count == 1, let choice = card.choices.first {
-                    accountText(choice)
+                    HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
+                        rowLabel("Account")
+                        accountText(choice)
+                    }
+                    .modifier(TargetAnchor(active: anchor == .account, bottom: $anchorBottom))
                 }
-                ForEach(Array(card.facts.enumerated()), id: \.offset) { _, fact in
+                ForEach(Array(card.facts.enumerated()), id: \.offset) { index, fact in
                     Text(verbatim: fact)
                         .font(.callout)
-                        .lineLimit(8)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                        .modifier(TargetAnchor(
+                            active: anchor == .fact && index == card.facts.count - 1, bottom: $anchorBottom
+                        ))
                 }
                 let details = card.rows.filter { $0.kind == .detail }
                 if !details.isEmpty {
@@ -93,10 +102,13 @@ struct ApprovalCardView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, DS.s2)
+            .coordinateSpace(.named(TargetAnchor.space))
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { factsHeight = $0 }
         }
         .defaultScrollAnchor(.top)
         .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, geometry in
+            visibleBottom = geometry.visibleRect.maxY
+            updateTargetsSeen()
             if card.mailBody != nil {
                 mailReview.observe(
                     visibleBottom: Double(geometry.visibleRect.maxY),
@@ -109,14 +121,46 @@ struct ApprovalCardView: View {
         .padding(.trailing, DS.s3)
         .padding(.bottom, needsChoice ? DS.s1 : DS.s3)
         .onChange(of: card.mailBody) { _, _ in mailReview = MailReviewProgress() }
+        .onChange(of: anchorBottom) { _, _ in updateTargetsSeen() }
+        .onChange(of: factsHeight) { _, _ in updateTargetsSeen() }
     }
 
-    private func rows(_ values: [CardRow]) -> some View {
-        VStack(alignment: .leading, spacing: DS.s1) {
-            ForEach(Array(values.enumerated()), id: \.offset) { _, row in
+    private enum Anchor { case none, row, account, fact }
+
+    /// The last value in the scroll area that names a target. Untyped service facts count,
+    /// because a service can put a target in one.
+    private var anchor: Anchor {
+        if !card.facts.isEmpty { return .fact }
+        if card.choices.count == 1 { return .account }
+        return card.rows.contains { $0.kind != .detail && $0.kind.isTarget } ? .row : .none
+    }
+
+    /// Allow and the automatic Touch ID wait until the last target was visible once.
+    private func updateTargetsSeen() {
+        guard !targetsSeen, !card.readOnly, factsHeight > 0 else { return }
+        let fits = factsHeight <= maxFactsHeight + 0.5
+        let seen = anchor == .none || fits || anchorBottom.map { visibleBottom >= $0 - 1 } ?? false
+        if seen { targetsSeen = true }
+        model.setTargetsSeen(seen, for: question.id)
+    }
+
+    private var scrollHint: String {
+        var best: (count: Int, noun: String)?
+        for group in targetGroups(card.rows.filter { $0.kind != .detail }) where group.count > 1 {
+            if group.count > best?.count ?? 1 { best = (group.count, group.noun) }
+        }
+        if card.facts.count > best?.count ?? 1 { best = (card.facts.count, "items") }
+        guard let best else { return "Scroll to see the whole request." }
+        return "Scroll to see all \(best.count) \(best.noun)."
+    }
+
+    private func rows(_ values: [CardRow], anchored: Bool = false) -> some View {
+        let counts = groupCounts(values)
+        let last = anchored ? values.lastIndex { $0.kind.isTarget } : nil
+        return VStack(alignment: .leading, spacing: DS.s1) {
+            ForEach(Array(values.enumerated()), id: \.offset) { index, row in
                 HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-                    Text(verbatim: row.label).font(.callout).foregroundStyle(.secondary)
-                        .frame(width: 105, alignment: .leading)
+                    rowLabel(counts[index].map { "\(row.label) (\($0))" } ?? row.label)
                     switch row.kind {
                     case .production:
                         Tag(text: row.value, tone: .production)
@@ -125,25 +169,31 @@ struct ApprovalCardView: View {
                             Icon(name: "circle-alert").foregroundStyle(Color.productionText)
                         }
                     default:
-                        Text(verbatim: row.value)
-                            .lineLimit(lineLimit(for: row))
-                            .truncationMode(row.kind == .origin ? .head : .tail)
-                            .textSelection(.enabled)
+                        CardRowValue(row: row, showFullValue: card.source == .mail)
                     }
                 }
                 .font(.callout)
                 .accessibilityElement(children: .combine)
+                .modifier(TargetAnchor(active: index == last, bottom: $anchorBottom))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func lineLimit(for row: CardRow) -> Int? {
-        switch row.kind {
-        case .origin: 1
-        case .recipient, .destinations: nil
-        default: card.source == .mail ? nil : 2
-        }
+    /// The count for the first row of each target group with more than one value.
+    private func groupCounts(_ values: [CardRow]) -> [Int?] {
+        var counts = [Int?](repeating: nil, count: values.count)
+        for group in targetGroups(values) where group.count > 1 { counts[group.start] = group.count }
+        return counts
+    }
+
+    private func targetGroups(_ values: [CardRow]) -> [CardRow.TargetGroup] {
+        CardRow.targetGroups(values)
+    }
+
+    private func rowLabel(_ label: String) -> some View {
+        Text(verbatim: label).font(.callout).foregroundStyle(.secondary)
+            .frame(width: 105, alignment: .leading)
     }
 
     private var warnings: some View {
@@ -186,9 +236,9 @@ struct ApprovalCardView: View {
 
     private func accountText(_ choice: CardChoice) -> some View {
         VStack(alignment: .leading, spacing: DS.s0_5) {
-            Text(verbatim: choice.label).font(.callout.weight(.medium)).lineLimit(1)
+            Text(verbatim: choice.label).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             if !choice.detail.isEmpty {
-                Text(verbatim: choice.detail).font(.caption).lineLimit(1).truncationMode(.head)
+                Text(verbatim: choice.detail).font(.caption).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -206,6 +256,8 @@ struct ApprovalCardView: View {
             VStack(alignment: .trailing, spacing: DS.s0_5) {
                 if let message = model.message {
                     Text(message).font(.caption).foregroundStyle(Color.warningText).lineLimit(1)
+                } else if !card.readOnly, model.unseenTargets.contains(question.id) {
+                    Text(scrollHint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 HStack(spacing: DS.s2) {
                     if let queue = question.queueLabel {
@@ -216,6 +268,10 @@ struct ApprovalCardView: View {
                     }
                     Spacer()
                     if card.readOnly {
+                        if let device = card.device {
+                            Text(verbatim: "Answer on \(device).")
+                                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                        }
                         Button("Close") { Task { await model.later(for: question) } }
                     } else {
                         Button("Deny") { Task { await model.answer(.deny, for: question) } }
@@ -227,6 +283,7 @@ struct ApprovalCardView: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(
                             model.isSending || !card.canAllow || (needsChoice && selectedChoice == nil) ||
+                            model.unseenTargets.contains(question.id) ||
                             (card.source == .mail && !mailReview.endWasVisible)
                         )
                         .help(card.source == .mail ? "Read the full task before you allow it." : "")
@@ -239,7 +296,10 @@ struct ApprovalCardView: View {
                 OwnerCheckStrip(check: check, model: model, title: check.title)
             }
         case .passphrase(let check):
-            PassphraseRow(action: "Allow", check: check, model: model).id(check.checkID)
+            PassphraseRow(action: "Allow", check: check, model: model) {
+                model.engagePassphrase(checkID: check.checkID)
+            }
+            .id(check.checkID)
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small)
@@ -266,5 +326,67 @@ struct ApprovalCardView: View {
             Spacer()
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+
+private struct CardRowValue: View {
+    let row: CardRow
+    let showFullValue: Bool
+    @State private var expanded = false
+    @State private var fullHeight: CGFloat = 0
+    @State private var shownHeight: CGFloat = 0
+
+    private var lineLimit: Int? {
+        switch row.kind {
+        case .target, .recipient, .destinations: nil
+        case .origin: 1
+        default:
+            if row.label == "Project identity" { 2 } else { showFullValue ? nil : 2 }
+        }
+    }
+
+    private var text: some View {
+        Text(verbatim: row.value)
+            .truncationMode(row.kind == .origin ? .head : .tail)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.s0_5) {
+            text.lineLimit(expanded ? nil : lineLimit)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shownHeight = $0 }
+                .background(alignment: .topLeading) {
+                    if lineLimit != nil && !expanded {
+                        text.lineLimit(nil).hidden()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                            .accessibilityHidden(true)
+                    }
+                }
+            if expanded || fullHeight > shownHeight + 1 {
+                Button(expanded ? "Show less" : "Show more") { expanded.toggle() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+        }
+    }
+}
+
+/// Reports the bottom of the last target value in the card body's coordinate space.
+private struct TargetAnchor: ViewModifier {
+    static let space = "card-body"
+    let active: Bool
+    @Binding var bottom: CGFloat?
+
+    func body(content: Content) -> some View {
+        if active {
+            content.onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .named(Self.space)).maxY
+            } action: { bottom = $0 }
+        } else {
+            content
+        }
     }
 }

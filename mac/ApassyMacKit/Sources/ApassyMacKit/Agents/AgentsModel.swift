@@ -14,6 +14,7 @@ public final class AgentsModel: OwnerCheckHandling {
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
     public let simulated: Bool
+    public let exceptionEditor: ItemEditModel
 
     private let core: MacCore
     @ObservationIgnored private var ownerReader: Task<Void, Never>?
@@ -29,6 +30,8 @@ public final class AgentsModel: OwnerCheckHandling {
     public init(core: MacCore, simulated: Bool = false) {
         self.core = core
         self.simulated = simulated
+        self.exceptionEditor = ItemEditModel(core: core)
+        exceptionEditor.start()
         let events = core.ownerChecks
         ownerReader = Task { [weak self] in
             for await event in events {
@@ -51,11 +54,13 @@ public final class AgentsModel: OwnerCheckHandling {
         ownerReader?.cancel()
         ownerReader = nil
         clearCheck()
+        exceptionEditor.stop()
     }
 
     @discardableResult
     public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
-        guard event.topics.contains("session") || event.topics.contains("agents") else { return nil }
+        let editorReload = await exceptionEditor.receive(event)
+        guard event.topics.contains("session") || event.topics.contains("agents") else { return editorReload }
         return eventReload.schedule(event) { [weak self] in await self?.reloadForEvent($0) }
     }
 
@@ -143,6 +148,27 @@ public final class AgentsModel: OwnerCheckHandling {
         add.begin()
         do {
             let reply = try await core.addAgent(host)
+            guard addRun == run else {
+                try? await core.finishAgentSetup(reply.setup)
+                return
+            }
+            setupID = reply.setup
+            await pollSetup()
+        } catch {
+            guard addRun == run else { return }
+            add.fail(code: "setup_failed", message: messageFor(error))
+            clearCheck()
+        }
+    }
+
+    /// Replace the connection of another vault that the failed setup showed.
+    public func replaceConnection() async {
+        guard isAdding, add.beginReplace() else { return }
+        let host = add.host
+        let run = UUID()
+        addRun = run
+        do {
+            let reply = try await core.addAgent(host, replace: true)
             guard addRun == run else {
                 try? await core.finishAgentSetup(reply.setup)
                 return

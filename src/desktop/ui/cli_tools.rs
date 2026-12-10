@@ -1,7 +1,10 @@
 //! Install user-owned links without overwriting another program.
+#[cfg(test)]
+use crate::host::tools::TOOLS;
+use crate::host::tools::install_in;
+#[cfg(any(not(target_os = "linux"), test))]
+use crate::host::tools::links_installed;
 use std::path::Path;
-const TOOLS: [&str; 4] = ["apassy", "apassy-mcp", "apassy-hook", "apassy-sandbox"];
-
 /// The command that the Linux vault package installs. The package ships only this
 /// command, so the links of the macOS app (`TOOLS`) do not apply on Linux.
 #[cfg(any(target_os = "linux", test))]
@@ -107,18 +110,6 @@ fn links_present() -> bool {
     links_installed(source, &Path::new(&home).join(".local/bin"))
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
-fn links_installed(source: &Path, destination: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    TOOLS.iter().all(|name| {
-        let target = source.join(name);
-        std::fs::read_link(destination.join(name)).ok().as_deref() == Some(target.as_path())
-            && std::fs::metadata(&target).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-    })
-}
-
 pub(super) fn install() -> Result<(), String> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -126,69 +117,6 @@ pub(super) fn install() -> Result<(), String> {
     let source = exe.parent().ok_or("Cannot locate the app tools.")?;
     let home = std::env::var_os("HOME").ok_or("Cannot locate your home folder.")?;
     install_in(source, &Path::new(&home).join(".local/bin"))
-}
-
-fn install_in(source: &Path, destination: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    // Validate the entire set before making any links.
-    for name in TOOLS {
-        let target = source.join(name);
-        if !target.is_file() {
-            return Err(format!(
-                concat!(
-                    "The app package is missing {}. Reinstall the complete ",
-                    crate::app_package!(),
-                    " package."
-                ),
-                name
-            ));
-        }
-        let metadata = std::fs::metadata(&target)
-            .map_err(|e| format!("Cannot check {}: {e}", target.display()))?;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(format!(
-                concat!(
-                    "The app tool {} is not executable. Reinstall the complete ",
-                    crate::app_package!(),
-                    " package."
-                ),
-                name
-            ));
-        }
-        let link = destination.join(name);
-        match std::fs::symlink_metadata(&link) {
-            Ok(_) if std::fs::read_link(&link).ok().as_deref() == Some(target.as_path()) => {}
-            Ok(_) => {
-                return Err(format!(
-                    "{} already exists. No commands were replaced. Move that file or choose another installation folder.",
-                    link.display()
-                ));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Cannot check {}: {e}", link.display())),
-        }
-    }
-    std::fs::create_dir_all(destination)
-        .map_err(|e| format!("Cannot create {}: {e}", destination.display()))?;
-    let mut created = Vec::new();
-    for name in TOOLS {
-        let target = source.join(name);
-        let link = destination.join(name);
-        if std::fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
-            continue;
-        }
-        if let Err(e) = std::os::unix::fs::symlink(&target, &link) {
-            for path in created {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(format!(
-                "Cannot install {}: {e}. No existing commands were replaced.",
-                link.display()
-            ));
-        }
-        created.push(link);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

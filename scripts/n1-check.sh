@@ -24,7 +24,7 @@
 #      usernoted "Delivering" event in the unified log.
 #
 # Usage: scripts/n1-check.sh [APP]
-#   APP  the signed app bundle. Default: target/Apassy.app.
+#   APP  the signed egui bundle. Default: target/Apassy.app.
 #
 # Run it from a terminal outside the agent profile. The agent profile denies
 # the start of the programs in Apassy.app. See docs/operations/notifications.md.
@@ -59,6 +59,11 @@ log_ms() {
 
 [ "$(uname -s)" = "Darwin" ] || fail "this check runs on macOS only"
 [ -x "$EXE" ] || fail "no app at $APP. Run scripts/build-app.sh first."
+INFO="$APP/Contents/Info.plist"
+plutil -lint "$INFO" >/dev/null || fail "cannot read $INFO"
+if plutil -extract ApassyMacUI xml1 -o /dev/null "$INFO" 2>/dev/null; then
+  fail "use a signed egui bundle without the ApassyMacUI key"
+fi
 codesign --verify --deep --strict "$APP" 2>/dev/null || fail "the signature of $APP is not valid"
 [ -x "$APP/Contents/Helpers/ApassyNotify.app/Contents/MacOS/ApassyNotify" ] \
   || fail "$APP has no notifier. Run scripts/build-app.sh again."

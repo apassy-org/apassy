@@ -31,7 +31,7 @@ extension CardRequest {
         case .browser: (accounts ? "Sign in with a passkey" : "Fill a login", ["Account: Test account", longText])
         case .autofill, .platform: ("Use a passkey", ["Account: Test account", longText])
         case .access: ("Test agent asks for Test credential", ["The process gets the real value."])
-        case .mail: ("Test agent asks to send mail", ["Allow lets Bouncer decide each send. This action does not send mail."])
+        case .mail: ("Test agent asks to send mail", ["Allow lets Apassy decide each send. This action does not send mail."])
         case .connect: ("Connect a remote agent", ["Check that the code matches the code on the browser page."])
         case .remote: ("Test agent requests access", [longText])
         case .other: ("Review a request", [longText])

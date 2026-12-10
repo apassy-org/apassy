@@ -5,6 +5,8 @@ public struct AddAgentMachine {
         case writing
         case done(AgentSetupToken?, mcpCommand: String?)
         case failed(code: String, message: String)
+        /// The host is connected to another vault. The owner can replace that connection.
+        case otherVault(message: String)
         case cancelled
     }
 
@@ -34,6 +36,13 @@ public struct AddAgentMachine {
         phase = .checking
     }
 
+    /// Start the setup again after the owner chose Replace.
+    public mutating func beginReplace() -> Bool {
+        guard case .otherVault = phase else { return false }
+        phase = .checking
+        return true
+    }
+
     public mutating func apply(_ status: SetupStatus) {
         guard inProgress else {
             status.token?.clear()
@@ -43,6 +52,8 @@ public struct AddAgentMachine {
         case .checking: break
         case .writing: phase = .writing
         case .done: phase = .done(status.token, mcpCommand: status.mcpCommand)
+        case .failed where status.error?.reason == "other_vault":
+            phase = .otherVault(message: status.error?.message ?? "")
         case .failed, .unknown:
             fail(code: status.error?.code ?? "setup_failed",
                  message: status.error?.message ?? "Apassy cannot set up this agent.")
