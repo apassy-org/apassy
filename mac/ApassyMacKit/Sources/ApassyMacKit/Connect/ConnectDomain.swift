@@ -30,7 +30,7 @@ public protocol AccountDevices: OwnerCheckHandling {
     /// Clear the flow for this attempt. Cancel its work if it has not finished.
     func endDeviceFlow(attempt: UInt64)
     /// A checkout that waits for the payment. While it is set, `link()` and `remove(device:)` throw
-    /// `AccountSyncError` with code `payment_open`: ask "A payment page is open. Close it first?" and
+    /// `AccountSyncError` with code `payment_open`: ask "Stop Waiting for the Payment?" and
     /// call `endPayment()` only after the owner confirms.
     var paymentFlow: AccountFlow? { get }
     func endPayment() async

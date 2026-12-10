@@ -46,6 +46,7 @@ struct AccountFlowSheet: View {
 
     private var title: String {
         if showCode { return "Save Your Recovery Code" }
+        if model.paymentBlocksSheet { return "Stop Waiting for the Payment?" }
         switch sheet {
         case .create: return "Create Account"
         case .join: return "Add This Mac"
@@ -124,7 +125,7 @@ struct AccountFlowSheet: View {
         if showCode {
             recoveryCodeContent
         } else if model.paymentBlocksSheet {
-            Text("A payment page is open. Close it first?")
+            Text("A payment page is open. Apassy stops waiting for it before this action.")
             Text("If you still pay on that page, your plan appears later.")
                 .font(.callout).foregroundStyle(.secondary)
         } else if let code = model.errorCode {
@@ -338,7 +339,7 @@ struct AccountFlowSheet: View {
         case (_, "busy"):
             text = "Another account action is running. Wait until it ends, then try again."
         case (_, "payment_open"):
-            text = "A payment page is open. Close it first, then try again."
+            text = "A payment page is open. Stop waiting for the payment, then try again."
         case (_, "locked"):
             text = "The vault is locked. Unlock it, then try again."
         case (_, "changed"):
@@ -393,7 +394,7 @@ struct AccountFlowSheet: View {
             }
         } else if model.paymentBlocksSheet {
             closeButton("Cancel")
-            PrimaryButton(title: "Close the Payment Page") { Task { await model.endPayment() } }
+            PrimaryButton(title: "Stop Waiting for the Payment") { Task { await model.endPayment() } }
         } else if model.errorCode != nil {
             if model.errorCode == "invalid_url", checkout {
                 closeButton("Close")

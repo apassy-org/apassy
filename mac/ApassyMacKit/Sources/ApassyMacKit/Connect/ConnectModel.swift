@@ -53,6 +53,8 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     @ObservationIgnored private var sessionRead = 0
     @ObservationIgnored private var sessionKnown = false
     @ObservationIgnored private var vaultPath: String?
+    @ObservationIgnored private var unlockID: String?
+    @ObservationIgnored private var isEndingPayment = false
     public private(set) var isForgettingOldAccount = false
 
     /// The open sheet must first ask to close the waiting payment, because the core runs one account flow at a time.
@@ -121,20 +123,35 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     /// The core sends `session` also for settings that do not lock (Touch ID, passphrase, show the window).
-    /// Only a lock, a closed vault or another vault ends the account sheets. A lock and unlock in one batch
-    /// ends them through the next snapshot: the core ends the flow, and `apply(nil)` closes the sheet.
+    /// Only a lock, a closed vault or another vault ends the account sheets. Events that arrive during a
+    /// reload are merged, so a lock and an unlock can look like no change: the session's `unlock_id`
+    /// changes at each unlock and shows it. A core without `unlock_id` cannot show it; then the sheets
+    /// that hold a typed code and have no flow yet (Recover, Add This Mac) close at every session event.
+    /// Sheets with a flow end through the next snapshot: the core ends the flow, and `apply(nil)` closes them.
     private func checkSession() async {
         sessionRead += 1
         let request = sessionRead
-        guard let current = try? await core.session() else {
+        guard let current = try? await core.sessionMark() else {
             if request == sessionRead { retireForLock() }
             return
         }
         guard request == sessionRead else { return }
-        let path = current.state == .unlocked ? current.vault?.path : nil
-        if current.state != .unlocked || (sessionKnown && path != vaultPath) { retireForLock() }
+        let unlocked = current.state == "unlocked"
+        let path = unlocked ? current.vault?.path : nil
+        let unlock = unlocked ? current.unlockID : nil
+        if !unlocked || (sessionKnown && (path != vaultPath || unlock != unlockID)) {
+            retireForLock()
+        } else if sessionKnown, unlock == nil {
+            closeTypedCodeForms()
+        }
         sessionKnown = true
         vaultPath = path
+        unlockID = unlock
+    }
+
+    private func closeTypedCodeForms() {
+        guard attempt == nil, !isStarting, sheet == .recover || sheet == .join else { return }
+        closeSheet(cancel: false)
     }
 
     public func setLocking(_ locking: Bool) {
@@ -279,11 +296,29 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
 
     /// End the waiting payment after the owner confirmed it. The payment page in the browser is not changed;
     /// the plan still appears if the owner pays there.
+    /// Choose a Plan and Manage Billing continue after it: they did not start while the payment waited.
     public func endPayment() async {
-        guard let payment = paymentFlow, !locking else { return }
-        paymentFlow = nil
+        guard let payment = paymentFlow, !locking, !isEndingPayment else { return }
+        isEndingPayment = true
+        defer { isEndingPayment = false }
+        message = nil
+        do {
+            let _: EmptyResult = try await core.account(.init(op: "account_cancel", attempt: payment.attempt))
+        } catch {
+            // Keep the payment, so the owner can try again instead of meeting `busy` until a restart.
+            message = "Apassy could not stop waiting for the payment. Try again."
+            return
+        }
         retired.insert(payment.attempt)
-        await cancelAttempt(payment.attempt)
+        if paymentFlow?.attempt == payment.attempt { paymentFlow = nil }
+        if errorCode == "payment_open" { errorCode = nil }
+        await reload()
+        guard paymentFlow == nil, attempt == nil, !isStarting else { return }
+        switch sheet {
+        case .plans: await choosePlan()
+        case .portal: await manageBilling()
+        default: break
+        }
     }
 
     /// The Plan row action. "Open the Page Again" only when the waiting page is known.
@@ -385,7 +420,8 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func run(_ request: AccountRequest, sheet: AccountSheet, code: AccountCodeInput? = nil) async {
-        guard self.sheet == sheet, !isStarting else { return }
+        // While a payment waits, the sheet asks to stop waiting first; nothing starts here.
+        guard self.sheet == sheet, !isStarting, paymentFlow == nil else { return }
         do { _ = try await begin(request, expectedSheet: sheet, code: code) }
         catch CoreError.cancelled {}
         catch { errorCode = Self.code(for: error) }
