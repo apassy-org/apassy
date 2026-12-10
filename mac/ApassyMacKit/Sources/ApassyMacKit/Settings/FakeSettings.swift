@@ -2,27 +2,35 @@ import Foundation
 import Synchronization
 
 extension FakeTransport {
-    static func settingsDomain() -> (handlers: [String: Handler], gates: [String: CallGate]) {
-        let state = Mutex(FakeSettings())
+    static func settingsDomain(
+        installPreview: ModelInstallProgress.State? = nil, lowDisk: Bool = false
+    ) -> (handlers: [String: Handler], gates: [String: CallGate]) {
+        var fixture = FakeSettings()
+        fixture.lowDisk = lowDisk
+        if let installPreview { fixture.setInstall(installPreview) }
+        let state = Mutex(fixture)
         let ownerGate: CallGate = { fake, data in
             let request = try JSONDecoder().decode(SettingsRequest.self, from: data)
             if let error = state.withLock({ $0.validateProtected(request, session: fake.session) }) {
                 return try fake.failure(error.code, error.message)
             }
             let revision = fake.syntheticSessionRevision
-            if state.withLock({ $0.canReuseCheck(revision: revision) }) { return nil }
+            if request.op != "tools_trust", state.withLock({ $0.canReuseCheck(revision: revision) }) { return nil }
             guard state.withLock({ $0.beginCheck() }) else {
                 return try fake.failure("busy", "An owner check is active.")
             }
             defer { state.withLock { $0.checkActive = false } }
-            let verifiedAt = try await settingsCheck(
-                fake, title: request.op == "backup" ? "Back up the vault" : "Change owner checks"
-            )
+            let title = switch request.op {
+            case "backup": "Back up the vault"
+            case "tools_trust": "Trust a browser profile"
+            default: "Change owner checks"
+            }
+            let verifiedAt = try await settingsCheck(fake, title: title)
             guard let verifiedAt else { return try fake.failure("cancelled", "The owner check stopped.") }
             guard revision == fake.syntheticSessionRevision else {
                 return try fake.failure("changed", "The vault changed. Try again.")
             }
-            state.withLock { $0.lastCheck = (revision, verifiedAt) }
+            if request.op != "tools_trust" { state.withLock { $0.lastCheck = (revision, verifiedAt) } }
             return nil
         }
         let handlers: [String: Handler] = [
@@ -88,6 +96,23 @@ extension FakeTransport {
                 fake.emit(topics: ["settings"])
                 return try fake.success(EmptyResult())
             },
+            "bouncer_install_info": { fake, _ in
+                try fake.success(state.withLock { $0.installInfo() })
+            },
+            "bouncer_install": { fake, _ in
+                if let space = state.withLock({ $0.installInfo().spaceProblem }) {
+                    return try fake.failure("unavailable", space)
+                }
+                state.withLock { $0.setInstall(.installing) }
+                fake.emit(topics: ["settings"])
+                return try fake.success(EmptyResult())
+            },
+            "bouncer_cancel_install": { fake, _ in
+                state.withLock { $0.setInstall(.idle) }
+                fake.emit(topics: ["settings"])
+                return try fake.success(EmptyResult())
+            },
+            "settings_take_restore": { fake, _ in try fake.success(SettingsRestorePath(path: nil)) },
             "backup": { fake, data in
                 let request = try JSONDecoder().decode(SettingsRequest.self, from: data)
                 guard let path = request.path, path.hasPrefix("/") else {
@@ -127,7 +152,28 @@ extension FakeTransport {
                 return try fake.success(EmptyResult())
             },
         ]
-        return (handlers, ["set_ask_touch_id": ownerGate, "backup": ownerGate])
+        return (handlers.merging(makeToolsHandlers()) { settings, _ in settings }, [
+            "set_ask_touch_id": ownerGate, "backup": ownerGate, "tools_trust": ownerGate,
+        ])
+    }
+
+    public func configureModelInstallPreview(_ progress: ModelInstallProgress.State, lowDisk: Bool = false) {
+        let domain = Self.settingsDomain(installPreview: progress, lowDisk: lowDisk)
+        for op in ["settings", "bouncer_install_info", "bouncer_install", "bouncer_cancel_install"] {
+            if let handler = domain.handlers[op] { register(op: op, handler: handler) }
+        }
+    }
+
+    public func queueRestorePreview(path: String) {
+        let pending = Mutex<String?>(path)
+        register(op: "settings_take_restore") { fake, _ in
+            let path = pending.withLock { path in
+                defer { path = nil }
+                return path
+            }
+            return try fake.success(SettingsRestorePath(path: path))
+        }
+        emit(topics: ["tools"])
     }
 
     private static func lockedSettings(_ fake: isolated FakeTransport) throws -> String {
@@ -135,7 +181,7 @@ extension FakeTransport {
         return try fake.failure("locked", "Unlock the vault first.")
     }
 
-    private static func settingsCheck(_ fake: isolated FakeTransport, title: String) async throws -> ContinuousClock.Instant? {
+    static func settingsCheck(_ fake: isolated FakeTransport, title: String) async throws -> ContinuousClock.Instant? {
         var method = OwnerCheck.Method.touchID
         var failure: OwnerCheck.Failure?
         var retries = 0
@@ -194,7 +240,8 @@ private struct FakeSettingsSecrets: Decodable {
     }
 }
 
-private struct FakeSettings {
+private struct FakeSettings: Sendable {
+    var lowDisk = false
     var security = SettingsSnapshot.Security(
         touchIDUnlock: .init(available: true, on: false),
         lockAfter: .init(value: "never", storable: true, options: [
@@ -213,7 +260,8 @@ private struct FakeSettings {
         today: .init(byApassy: 14, asked: 3, failed: 0),
         reasons: [.init(text: "First time in this project.", count: 2)],
         learning: .init(active: 4, learning: 2),
-        alwaysAsks: "Production asks the first time in each project, then Apassy checks each run. Deleting asks every time."
+        alwaysAsks: "Production asks the first time in each project, then Apassy checks each run. Deleting asks every time.",
+        install: .init(state: .idle)
     )
     var notifications = SettingsSnapshot.Notifications(
         text: "Permission required", detail: "Allow notifications for requests that need an answer.",
@@ -272,6 +320,38 @@ private struct FakeSettings {
         guard let value, security.lockAfter.options.contains(where: { $0.code == value }) else { return false }
         security.lockAfter.value = value
         return true
+    }
+
+    mutating func setInstall(_ progress: ModelInstallProgress.State) {
+        switch progress {
+        case .idle, .installing, .cancelling, .failed:
+            approvals.state = .notInstalled
+            approvals.text = "Cannot start"
+            approvals.canStop = false
+            approvals.canStart = false
+        case .done:
+            setBouncer(false)
+        }
+        approvals.install = switch progress {
+        case .installing: .init(state: progress, step: 4, total: 4, label: "Downloading the model weights")
+        case .failed: .init(state: progress, reason: "Apassy could not download the model weights.")
+        default: .init(state: progress)
+        }
+    }
+
+    func installInfo() -> ModelInstallInfo {
+        let state = approvals.install?.state
+        let available: Int64 = lowDisk ? 1_200_000_000 : 32_000_000_000
+        let space = lowDisk ? "Apassy needs 4 GB of free space. This Mac has 1.2 GB." : nil
+        return ModelInstallInfo(
+            canInstall: space == nil && (state == .failed || (state == .idle && approvals.state == .notInstalled)),
+            downloadBytes: 800_000_000,
+            neededBytes: state == .failed || state == .done ? 1_000_000_000 : 4_000_000_000,
+            weightsOnly: state == .failed || state == .done, availableBytes: available,
+            spaceProblem: space,
+            log: state == .idle ? nil : "/fake/logs/bouncer-install.log", detail: nil,
+            installed: state == .done ? .init(name: "Laya base model", bytes: 798_000_000) : nil
+        )
     }
 
     mutating func setBouncer(_ on: Bool) {
