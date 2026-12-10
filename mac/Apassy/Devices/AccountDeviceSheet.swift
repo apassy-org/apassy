@@ -33,7 +33,7 @@ struct AccountDeviceSheet: View {
             let expired = flow?.expiresAt.map { Double($0) <= context.date.timeIntervalSince1970 } == true
             DeviceFlowSheet(title: title, icon: "laptop") {
                 content(expired: expired)
-                if let error = model.error ?? flow?.error?.text ?? attemptError {
+                if let error = model.failureText(account, action: action) {
                     DeviceFeedback(text: deviceDisplayText(error))
                 } else if codeError {
                     DeviceFeedback(text: "Apassy could not show the code. Get a new code.")
@@ -76,11 +76,11 @@ struct AccountDeviceSheet: View {
         .onAppear { if case .add = kind { model.startLink(using: account) } }
     }
 
-    /// Account errors and check messages belong to this sheet only while its own attempt
-    /// is the device flow; an older or other flow never shows here.
-    private var attemptError: String? {
-        guard flow != nil else { return nil }
-        return account.message ?? account.deviceErrorCode.map(deviceError)
+    /// Errors are chosen by their code (`AccountFailure`). Account errors and check messages belong to this
+    /// sheet only while its own attempt is the device flow; an older or other flow never shows here.
+    private var action: AccountDeviceAction {
+        if case .add = kind { return .link }
+        return .remove
     }
 
     private var title: String {
@@ -237,16 +237,6 @@ struct AccountDeviceSheet: View {
         qr = nil
         codeError = false
         clipboard.clear()
-    }
-
-    private func deviceError(_ code: String) -> String {
-        switch code {
-        case "expired": "The code expired."
-        case "changed": "The device request changed. Try again."
-        case "network", "unreachable": "Apassy Connect cannot be reached."
-        case "cancelled": "The operation stopped."
-        default: "Apassy could not complete the request."
-        }
     }
 
     private func copyCode() {

@@ -494,12 +494,82 @@ struct SyncTests {
         model.close()
     }
 
+    @Test(arguments: [
+        ("busy", "Another account action is running. Wait until it ends, then try again."),
+        ("locked", "The vault is locked. Unlock it, then try again."),
+        ("unavailable", "Account actions are not available now. Try again later."),
+        ("network", "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."),
+    ])
+    func aRefusedDeviceStartSaysWhyByItsCode(_ code: String, _ text: String) async throws {
+        let account = FakeDevicesAccount(devices: [])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.linkError = AccountSyncError(code: code, text: "Server <b>text</b>.")
+        let model = AccountDeviceModel()
+        model.startLink(using: account)
+        try await eventually { !model.busy }
+        #expect(model.errorCode == code)
+        #expect(model.error == text)
+        #expect(model.failureText(account, action: .link) == text)
+        model.close()
+        #expect(model.errorCode == nil)
+    }
+
+    @Test(arguments: [(CoreError.busy, "busy"), (.locked, "locked"), (.unavailable, "unavailable")])
+    func aLocalRefusalOfTheAccountSaysWhyByItsCode(_ error: CoreError, _ code: String) async throws {
+        let account = FakeDevicesAccount(devices: [])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.linkError = error
+        let model = AccountDeviceModel()
+        model.startLink(using: account)
+        try await eventually { !model.busy }
+        #expect(model.errorCode == code)
+        #expect(model.error == AccountFailure.text(code: code, text: nil))
+    }
+
+    @Test(arguments: [
+        ("link", "network", "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."),
+        ("link", "busy", "Another account action is running. Wait until it ends, then try again."),
+        ("link", "locked", "The vault is locked. Unlock it, then try again."),
+        ("link", "unavailable", "Account actions are not available now. Try again later."),
+        ("link", "expired", "The code expired. Get a new code."),
+        ("remove", "network", "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."),
+        ("remove", "invalid_input", "Apassy cannot remove this device here."),
+    ])
+    func aFailedDeviceFlowSaysWhyByItsCode(_ kind: String, _ code: String, _ text: String) async throws {
+        let device = try JSONDecoder().decode(AccountDevice.self, from: Data(
+            #"{"id":"second","name":"Mac mini","this":false,"removable":true}"#.utf8
+        ))
+        let account = FakeDevicesAccount(devices: [device])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.linkDelay = .milliseconds(1)
+        let model = AccountDeviceModel()
+        let attempt: UInt64
+        if kind == "link" {
+            model.startLink(using: account)
+            attempt = 9
+        } else {
+            model.startRemoval(device, using: account)
+            attempt = 7
+        }
+        try await eventually { model.attempt == attempt }
+        #expect(model.failureText(account, action: kind == "link" ? .link : .remove) == nil)
+        account.deviceFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(
+            #"{"attempt":\#(attempt),"kind":"\#(kind)","step":"failed","error":{"code":"\#(code)","text":"Server said no."}}"#.utf8
+        ))
+        #expect(model.failureText(account, action: kind == "link" ? .link : .remove) == text)
+        model.close()
+    }
+
     @Test func aPaymentOpenErrorHasItsOwnText() {
         let failure = DevicesFailure.from(AccountSyncError(code: "payment_open", text: ""))
         #expect(failure.code == "payment_open")
         #expect(failure.message == "A payment page is open. Stop waiting for the payment, then try again.")
         #expect(DevicesFailure.from(AccountSyncError(code: "other", text: "")).message
-                == "Apassy could not complete the request.")
+                == "Apassy could not finish this action. Try again.")
+        // The account code stays: the device sheets decide by it, not by the text.
+        let busy = DevicesFailure.from(AccountSyncError(code: "busy", text: "Core text."))
+        #expect(busy.code == "busy")
+        #expect(busy.message == "Another account action is running. Wait until it ends, then try again.")
     }
 
     // MARK: Clipboard
@@ -593,10 +663,12 @@ private final class FakeDevicesAccount: AccountDevices {
     var paymentOpensBeforeNextCall = false
 
     var linkDelay: Duration?
+    var linkError: (any Error)?
 
     func link() async throws -> UInt64 {
         calls.append("link")
         try refuseWhilePaying()
+        if let linkError { throw linkError }
         if let linkDelay {
             try await Task.sleep(for: linkDelay)
             return 9

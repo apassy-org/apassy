@@ -115,69 +115,77 @@ public extension AccountFlow {
     }
 }
 
+/// The account action of a device sheet (Add a Mac, Remove a device). They are not account sheets.
+public enum AccountDeviceAction: Sendable {
+    case link, remove
+}
+
 /// One sentence for each error code of the account contract (`connect.md`, Errors) in the account sheets.
-/// Only a code Apassy does not know shows the core's text.
+/// Swift decides by the code, never by the text. Only a code Apassy does not know shows the core's text.
 public enum AccountFailure {
     public static func text(sheet: AccountSheet, code: String, text: String?) -> String {
         switch (sheet, code) {
         case (.signOut, "unavailable"), (.signOut, "network"):
             return "Apassy Connect cannot be reached. This Mac is still signed in. Try again when you are online."
         case (.delete, "conflict"), (.delete, "group_not_empty"):
-            return "Other people use this account. Remove the other people first."
+            return "Other people use this account or its shared vaults. Remove the other people first."
         case (.join, "cancelled"):
             return "Your other device did not add this Mac. Try again."
-        case (_, "cancelled"):
-            return "The action stopped. Try again."
         case (.join, "expired"):
             return "The code from your other device expired. Make a new code there and try again."
         case (.plans, "expired"):
             return "The payment page expired. Try again."
-        case (_, "expired"):
-            return "The time to confirm ran out. Try again."
-        case (_, "wrong_passphrase"):
-            return "The passphrase was not correct. Try again."
-        case (_, "owner_check_failed"):
-            return "Apassy could not confirm that it is you. Try again."
-        case (_, "busy"):
-            return "Another account action is running. Wait until it ends, then try again."
-        case (_, "payment_open"):
-            return "A payment page is open. Stop waiting for the payment, then try again."
-        case (_, "locked"):
-            return "The vault is locked. Unlock it, then try again."
-        case (_, "changed"):
-            return "The account changed during the check. Nothing was sent. Try again."
-        case (_, "network"):
-            return "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."
-        case (_, "limit"):
-            return "The account reached a limit. Try again later."
-        case (_, "removed"):
-            return "This Mac was removed from the account."
-        case (_, "signed_out"):
-            return "macOS did not open your account. Close this and sign in again."
-        case (_, "plan_needed"):
-            return "This needs a plan. Close this and choose a plan first."
-        case (_, "not_ready"):
-            return "The list of devices is not ready yet. Try again in a moment."
         case (.recover, "not_found"):
             return "Apassy Connect does not know this account. Check the account ID and try again."
-        case (_, "not_found"):
-            return "This action is no longer available. Try again."
-        case (_, "exists"):
-            return "This Mac already has an account."
         case (.recover, "invalid_input"), (.join, "invalid_input"):
             return "The code or the account ID is not valid. Check it and try again."
-        case (_, "invalid_input"):
-            return "Apassy could not use the information you entered. Check it and try again."
-        case (_, "io"):
-            return "Apassy could not read or write the account file on this Mac. Try again."
-        case (_, "unavailable"):
-            return "Account actions are not available now. Try again later."
         case (.plans, "invalid_url"):
             return "Apassy could not open the payment page. Close this and choose the plan again."
-        case (_, "invalid_url"):
-            return "Apassy could not open the page. Try again."
         default:
-            return unknownText(text) ?? "Apassy could not finish this action. Try again."
+            return Self.text(code: code, text: text)
+        }
+    }
+
+    /// The sentence of the Add a Mac and Remove sheets: the same codes, with the device's own words where they differ.
+    public static func text(device action: AccountDeviceAction, code: String, text: String?) -> String {
+        switch (action, code) {
+        case (.link, "expired"):
+            return "The code expired. Get a new code."
+        case (.link, "cancelled"):
+            return "The Mac was not added. Get a new code to try again."
+        case (.remove, "invalid_input"):
+            return "Apassy cannot remove this device here."
+        case (.remove, "not_found"):
+            return "Apassy Connect does not know this device. Refresh the list and try again."
+        default:
+            return Self.text(code: code, text: text)
+        }
+    }
+
+    /// The sentence of a code for every account action.
+    public static func text(code: String, text: String?) -> String {
+        switch code {
+        case "cancelled": "The action stopped. Try again."
+        case "expired": "The time to confirm ran out. Try again."
+        case "wrong_passphrase": "The passphrase was not correct. Try again."
+        case "owner_check_failed": "Apassy could not confirm that it is you. Try again."
+        case "busy": "Another account action is running. Wait until it ends, then try again."
+        case "payment_open": "A payment page is open. Stop waiting for the payment, then try again."
+        case "locked": "The vault is locked. Unlock it, then try again."
+        case "changed": "The account changed during the check. Nothing was sent. Try again."
+        case "network": "Apassy Connect cannot be reached. Nothing changed on this Mac. Try again when you are online."
+        case "limit": "The account reached a limit. Try again later."
+        case "removed": "This Mac was removed from the account."
+        case "signed_out": "macOS did not open your account. Close this and sign in again."
+        case "plan_needed": "This needs a plan. Close this and choose a plan first."
+        case "not_ready": "The list of devices is not ready yet. Try again in a moment."
+        case "not_found": "This action is no longer available. Try again."
+        case "exists": "This Mac already has an account."
+        case "invalid_input": "Apassy could not use the information you entered. Check it and try again."
+        case "io": "Apassy could not read or write the account file on this Mac. Try again."
+        case "unavailable": "Account actions are not available now. Try again later."
+        case "invalid_url": "Apassy could not open the page. Try again."
+        default: unknownText(text) ?? "Apassy could not finish this action. Try again."
         }
     }
 
