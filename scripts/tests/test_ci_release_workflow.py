@@ -53,6 +53,13 @@ class CiReleaseArtifactTests(unittest.TestCase):
         self.assertIn('ci-release-artifact.py verify', record)
         self.assertIn('--directory "$RUNNER_TEMP/apassy-release"', record)
 
+    def test_the_release_path_assembles_the_artifact_before_upload(self):
+        assemble = step(self.job, 'Assemble the app again from the artifact')
+        self.assertIn('APASSY_PREBUILT_DIR: ${{ runner.temp }}/apassy-release', assemble)
+        self.assertIn('run: scripts/build-app.sh', assemble)
+        self.assertLess(self.job.index('Assemble the app again from the artifact'),
+                        self.job.index('Save the unsigned release binaries'))
+
     def test_the_names_match_the_release_run_selector(self):
         selector = (ROOT / 'scripts/ci-release-run.py').read_text()
         self.assertIn('job["name"] == "release-binaries"', selector)

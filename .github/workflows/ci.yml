@@ -974,6 +974,16 @@ jobs:
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
           python3 scripts/ci-release-artifact.py create "${args[@]}"
           python3 scripts/ci-release-artifact.py verify "${args[@]}"
+      # The release path without the Developer ID: Release builds the app from these
+      # files (APASSY_PREBUILT_DIR). A failure here stops the artifact before Release.
+      - name: Assemble the app again from the artifact
+        env:
+          APASSY_SIGN_IDENTITY: '-'
+          APASSY_BASE_MODEL: ''
+          APASSY_PREBUILT_DIR: ${{ runner.temp }}/apassy-release
+          APASSY_PREBUILT_RUN_ID: ${{ github.run_id }}
+          APASSY_PREBUILT_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: scripts/build-app.sh
       - name: Save the unsigned release binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
