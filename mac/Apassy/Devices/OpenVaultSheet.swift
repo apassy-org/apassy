@@ -33,6 +33,11 @@ struct OpenVaultPresentation: ViewModifier {
                 if let presentation { display(presentation, model: model) }
                 else { displayed = nil }
             }
+            .onChange(of: session.isLocking) { _, locking in
+                // The main window hides its content at the lock click. Close the
+                // sheet then too, so a typed passphrase does not wait for Rust.
+                if locking { model?.close() }
+            }
             .onChange(of: hostWindow) {
                 guard let model, let presentation = model.presentation, displayed == nil else { return }
                 display(presentation, model: model)
@@ -54,6 +59,10 @@ struct OpenVaultPresentation: ViewModifier {
 
     private func display(_ request: OpenVaultModel.Presentation, model: OpenVaultModel) {
         guard insideCreateSheet == (session.session?.state == .noVault) else { return }
+        guard !session.isLocking else {
+            model.close()
+            return
+        }
         guard let hostWindow else { return }
         if OpenVaultModel.canPresent(
             otherSheet: hostWindow.attachedSheet != nil, unsavedEdits: hasEdits || hostWindow.isDocumentEdited,
@@ -249,7 +258,6 @@ struct OpenVaultSheet: View {
             }
             Spacer(minLength: DS.s1)
             if place.state == "here" { Tag(text: "On this Mac") }
-            if place.state == "ready" { Icon(name: "chevron-right").accessibilityHidden(true) }
         }
         .padding(.vertical, DS.s1)
         .contentShape(Rectangle())

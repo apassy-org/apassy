@@ -73,6 +73,12 @@ struct SettingsRoot: View, AppDomain {
             .onDisappear { Task { await settings.hide() } }
             .onChange(of: router.route, initial: true) { _, _ in applyRoute(settings) }
             .onChange(of: settings.action) { _, _ in applyRoute(settings) }
+            .onChange(of: session.isLocking) { _, locking in
+                guard locking else { return }
+                // A running backup keeps its progress sheet; every sheet that can hold a passphrase closes.
+                if case .backup = sheet, settings.ownerCheck == nil {} else { sheet = nil }
+                Self.devicesModel?.prepareToLock()
+            }
             .sheet(item: $sheet) { sheet in
                 switch sheet {
                 case .enableTouchID:
