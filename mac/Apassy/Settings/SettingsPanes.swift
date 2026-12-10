@@ -187,10 +187,6 @@ struct VaultPane: View {
     let model: SettingsModel
     let present: (SettingsSheet) -> Void
 
-    @Environment(SettingsRestoreModel.self) private var restoreRequests: SettingsRestoreModel?
-    @Environment(SessionModel.self) private var session: SessionModel?
-    @State private var restoreRequest: SettingsRestoreModel.Request?
-
     var body: some View {
         Form {
             Section {
@@ -215,24 +211,6 @@ struct VaultPane: View {
             SyncSection()
         }
         .formStyle(.grouped)
-        .onChange(of: restoreRequests?.pending, initial: true) { _, _ in presentRestoreRequest() }
-        .onChange(of: model.action) { _, _ in presentRestoreRequest() }
-        .sheet(item: $restoreRequest, onDismiss: { presentRestoreRequest() }) { request in
-            if let session {
-                RestoreSheet(
-                    model: model, session: session, vaultName: session.session?.vault?.name,
-                    initialPath: request.path
-                )
-            }
-        }
-
-    }
-
-    private func presentRestoreRequest() {
-        guard session != nil, restoreRequest == nil, model.action == nil,
-              let request = restoreRequests?.take() else { return }
-        model.clearFeedback()
-        restoreRequest = request
     }
 
     private func selectBackupDestination() {

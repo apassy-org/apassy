@@ -278,3 +278,69 @@ private func awaitSettingsCheck(_ model: SettingsModel, method: OwnerCheck.Metho
     #expect(session.session?.state == .locked)
     model.stop()
 }
+
+@MainActor
+@Test func settingsRestoreRequestStaysOpenAcrossSessionEventsUntilTheOwnerClosesIt() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let core = MacCore(transport: fake)
+    let settings = SettingsModel(core: core)
+    await settings.show()
+    let requests = SettingsRestoreModel(core: core) {}
+    let path = "/fake/backups/Personal.apassy-backup"
+    await fake.queueRestorePreview(path: path)
+    await requests.receive(CoreEvent(topics: ["tools"]))?.value
+    #expect(requests.presentPending())
+    let shown = try #require(requests.presented)
+    #expect(shown.path == path)
+
+    // The vault locks while the owner types the backup passphrase.
+    await settings.receive(CoreEvent(topics: ["session"]))?.value
+    #expect(requests.receive(CoreEvent(topics: ["session"])) == nil)
+    #expect(requests.presented == shown)
+    #expect(!requests.presentPending(), "one sheet at a time")
+
+    requests.dismiss(shown)
+    #expect(requests.presented == nil)
+    #expect(!requests.presentPending())
+    requests.stop()
+    await settings.hide()
+    settings.stop()
+}
+
+@MainActor
+@Test func fakeSettingsModelInstallNeedsFreeSpace() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.idle, lowDisk: true)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    let info = await model.modelInstallInfo()
+    #expect(info?.canInstall == false)
+    #expect(info?.spaceProblem == "Apassy needs 4 GB of free space. This Mac has 1.2 GB.")
+    #expect(info?.neededBytes == 4_000_000_000)
+    await model.setModelInstall()
+    #expect(model.failure?.message == "Apassy needs 4 GB of free space. This Mac has 1.2 GB.")
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    await model.hide()
+    model.stop()
+}
+
+@MainActor
+@Test func fakeSettingsCancelOfTheModelInstallDoesNotWaitForAnotherAction() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureModelInstallPreview(.installing)
+    let model = SettingsModel(core: MacCore(transport: fake))
+    await model.show()
+    #expect(model.snapshot?.approvals.install?.label == "Downloading the model weights")
+    await model.cancelModelInstall()
+    #expect(model.snapshot?.approvals.install?.state == .idle)
+    #expect(SettingsDomain.readOperations.contains("bouncer_cancel_install"))
+    let done = FakeTransport(state: .unlocked)
+    await done.configureModelInstallPreview(.done)
+    let installed = SettingsModel(core: MacCore(transport: done))
+    await installed.show()
+    #expect(await installed.modelInstallInfo()?.installed?.name == "Laya base model")
+    await model.hide()
+    model.stop()
+    await installed.hide()
+    installed.stop()
+}

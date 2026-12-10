@@ -58,6 +58,12 @@ extension FakeTransport {
                 guard state.withLock({ $0.connect(true) }) else {
                     return try fake.failure("conflict", "A file already exists at /fake/Browser/NativeMessagingHosts/com.wydrox.apassy.json.")
                 }
+                return try fake.success(ToolsConnected(storeOpened: state.withLock { $0.preview == .connected }))
+            },
+            "tools_browser_open_store": { fake, _ in
+                guard state.withLock({ $0.preview == .connected }) else {
+                    return try fake.failure("unavailable", "Open https://chromewebstore.google.com/ in Helium and click Add to Chrome.")
+                }
                 return try fake.success(EmptyResult())
             },
             "tools_browser_disconnect": { fake, _ in
@@ -148,6 +154,11 @@ private struct FakeTools {
                 .init(id: "brave", name: "Brave", state: .missing, path: nil),
             ],
             storeURL: URL(string: "https://chromewebstore.google.com/")!,
+            canOpenStore: preview == .connected,
+            oldChromium: conflict ? .init(
+                text: "Chromium isn't supported on macOS; use Chrome, Brave, Edge, Arc, Vivaldi or Helium.",
+                path: "/fake/Chromium/NativeMessagingHosts/com.wydrox.apassy.json", error: nil
+            ) : nil,
             profiles: trusted ? [Self.candidate] : [],
             profilesUnavailable: preview == .unknown
         )
@@ -157,7 +168,8 @@ private struct FakeTools {
         ToolsActivity(
             cliSessions: unlocked && preview != .unavailable ? sessions : 0,
             cliProblem: nil, lastRequestSeconds: connected ? 90 : nil,
-            untrusted: preview == .unavailable ? nil : Self.candidate, canTrust: unlocked
+            browserProblem: preview == .unknown ? "The browser service cannot use its socket. Restart Apassy." : nil,
+            untrusted: preview == .unavailable || trusted ? nil : Self.candidate, canTrust: unlocked
         )
     }
 }

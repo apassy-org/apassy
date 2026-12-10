@@ -3,9 +3,10 @@ import Synchronization
 
 extension FakeTransport {
     static func settingsDomain(
-        installPreview: ModelInstallProgress.State? = nil
+        installPreview: ModelInstallProgress.State? = nil, lowDisk: Bool = false
     ) -> (handlers: [String: Handler], gates: [String: CallGate]) {
         var fixture = FakeSettings()
+        fixture.lowDisk = lowDisk
         if let installPreview { fixture.setInstall(installPreview) }
         let state = Mutex(fixture)
         let ownerGate: CallGate = { fake, data in
@@ -99,6 +100,9 @@ extension FakeTransport {
                 try fake.success(state.withLock { $0.installInfo() })
             },
             "bouncer_install": { fake, _ in
+                if let space = state.withLock({ $0.installInfo().spaceProblem }) {
+                    return try fake.failure("unavailable", space)
+                }
                 state.withLock { $0.setInstall(.installing) }
                 fake.emit(topics: ["settings"])
                 return try fake.success(EmptyResult())
@@ -153,8 +157,8 @@ extension FakeTransport {
         ])
     }
 
-    public func configureModelInstallPreview(_ progress: ModelInstallProgress.State) {
-        let domain = Self.settingsDomain(installPreview: progress)
+    public func configureModelInstallPreview(_ progress: ModelInstallProgress.State, lowDisk: Bool = false) {
+        let domain = Self.settingsDomain(installPreview: progress, lowDisk: lowDisk)
         for op in ["settings", "bouncer_install_info", "bouncer_install", "bouncer_cancel_install"] {
             if let handler = domain.handlers[op] { register(op: op, handler: handler) }
         }
@@ -237,6 +241,7 @@ private struct FakeSettingsSecrets: Decodable {
 }
 
 private struct FakeSettings: Sendable {
+    var lowDisk = false
     var security = SettingsSnapshot.Security(
         touchIDUnlock: .init(available: true, on: false),
         lockAfter: .init(value: "never", storable: true, options: [
@@ -328,7 +333,7 @@ private struct FakeSettings: Sendable {
             setBouncer(false)
         }
         approvals.install = switch progress {
-        case .installing: .init(state: progress, step: 4, total: 4, label: "Download the model weights")
+        case .installing: .init(state: progress, step: 4, total: 4, label: "Downloading the model weights")
         case .failed: .init(state: progress, reason: "Apassy could not download the model weights.")
         default: .init(state: progress)
         }
@@ -336,10 +341,14 @@ private struct FakeSettings: Sendable {
 
     func installInfo() -> ModelInstallInfo {
         let state = approvals.install?.state
+        let available: Int64 = lowDisk ? 1_200_000_000 : 32_000_000_000
+        let space = lowDisk ? "Apassy needs 4 GB of free space. This Mac has 1.2 GB." : nil
         return ModelInstallInfo(
-            canInstall: state == .failed || (state == .idle && approvals.state == .notInstalled),
-            downloadBytes: 800_000_000, availableBytes: 32_000_000_000,
-            log: state == .idle ? nil : "/fake/logs/bouncer-install.log", detail: nil
+            canInstall: space == nil && (state == .failed || (state == .idle && approvals.state == .notInstalled)),
+            downloadBytes: 800_000_000, neededBytes: 4_000_000_000, availableBytes: available,
+            spaceProblem: space,
+            log: state == .idle ? nil : "/fake/logs/bouncer-install.log", detail: nil,
+            installed: state == .done ? .init(name: "Laya base model", bytes: 798_000_000) : nil
         )
     }
 

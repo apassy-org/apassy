@@ -70,3 +70,51 @@ import Testing
     await settings.hide()
     settings.stop()
 }
+
+@MainActor
+@Test func fakeToolsConnectSaysWhatIsMissingAndHidesAbsentBrowsers() async throws {
+    let fake = FakeTransport(state: .unlocked)
+    let model = ToolsModel(core: MacCore(transport: fake))
+    await model.show()
+    let snapshot = try #require(model.snapshot)
+    #expect(snapshot.browsers.contains { $0.id == "brave" })
+    #expect(!snapshot.presentBrowsers.contains { $0.id == "brave" }, "not on this Mac")
+    #expect(snapshot.canOpenStore == false)
+    await model.setConnected(true, browser: "helium")
+    #expect(model.message == "Open https://chromewebstore.google.com/ in Helium and click Add to Chrome.")
+    await model.openStore(browser: "helium")
+    #expect(model.failure?.code == "unavailable")
+    #expect(model.message == nil)
+    model.hide()
+
+    let installed = FakeTransport(state: .unlocked)
+    await installed.configureToolsPreview(.connected)
+    let opened = ToolsModel(core: MacCore(transport: installed))
+    await opened.show()
+    await opened.setConnected(false, browser: "helium")
+    await opened.setConnected(true, browser: "helium")
+    #expect(opened.message == "Click Add to Chrome on the page that opened in Helium.")
+    #expect(opened.activity?.untrusted == nil, "a trusted instance does not wait for trust")
+    opened.hide()
+}
+
+@MainActor
+@Test func fakeToolsClearsTheFailureAfterASuccessfulReload() async {
+    let fake = FakeTransport(state: .unlocked)
+    await fake.configureToolsPreview(.conflict)
+    let model = ToolsModel(core: MacCore(transport: fake))
+    await model.show()
+    #expect(model.snapshot?.oldChromium?.path == "/fake/Chromium/NativeMessagingHosts/com.wydrox.apassy.json")
+    await model.installLinks()
+    #expect(model.failure?.code == "conflict")
+    await model.load()
+    #expect(model.failure == nil)
+    model.hide()
+
+    let unknown = FakeTransport(state: .unlocked)
+    await unknown.configureToolsPreview(.unknown)
+    let problem = ToolsModel(core: MacCore(transport: unknown))
+    await problem.show()
+    #expect(problem.activity?.browserProblem != nil)
+    problem.hide()
+}

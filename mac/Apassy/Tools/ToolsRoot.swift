@@ -42,6 +42,7 @@ struct ToolsRoot: View, AppDomain {
                 if let snapshot = tools.snapshot {
                     commandLine(snapshot.cli, tools: tools)
                     browsers(snapshot, tools: tools)
+                    waitingForTrust(snapshot, tools: tools)
                     profiles(snapshot, tools: tools)
                     autofill(tools.autofill)
                 } else if tools.failure == nil {
@@ -53,6 +54,10 @@ struct ToolsRoot: View, AppDomain {
                     Text(verbatim: failure.message)
                         .foregroundStyle(Color.productionText)
                         .onAppear { AccessibilityNotification.Announcement(failure.message).post() }
+                } else if let message = tools.message {
+                    Text(verbatim: message)
+                        .foregroundStyle(.secondary)
+                        .onAppear { AccessibilityNotification.Announcement(message).post() }
                 }
             }
             .formStyle(.grouped)
@@ -65,14 +70,18 @@ struct ToolsRoot: View, AppDomain {
             }
             .task { await tools.loadAutoFill() }
             .onDisappear { tools.hide() }
+            // The owner may have moved a file, installed a browser, or changed AutoFill.
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                Task { await tools.loadAutoFill() }
+                Task {
+                    await tools.load()
+                    await tools.loadAutoFill()
+                }
             }
-            .confirmationDialog("Install command-line links?", isPresented: $installLinks, titleVisibility: .visible) {
-                Button("Install Links") { Task { await tools.installLinks() } }
+            .confirmationDialog("Install the Terminal commands?", isPresented: $installLinks, titleVisibility: .visible) {
+                Button("Install Commands") { Task { await tools.installLinks() } }
             } message: {
                 if let path = tools.snapshot?.cli.path {
-                    Text(verbatim: path)
+                    Text("Apassy adds links to its commands in \(path). It replaces no file.")
                 }
             }
             .disabled(tools.busy)
@@ -80,19 +89,23 @@ struct ToolsRoot: View, AppDomain {
     }
 
     private func commandLine(_ cli: ToolsSnapshot.CLI, tools: ToolsModel) -> some View {
-        Section("Command line") {
-            LabeledContent("CLI links") {
+        Section("Terminal commands") {
+            LabeledContent("apassy, apassy-mcp, apassy-hook, apassy-sandbox") {
                 if cli.canInstall {
-                    Button("Install Links…") { installLinks = true }
+                    Button("Install…") { installLinks = true }
+                        .accessibilityLabel("Install Terminal Commands")
                 } else {
-                    Text(cli.installed ? "Installed" : cli.conflict == nil ? "Unavailable" : "File conflict")
+                    Text(cli.installed ? "Installed" : cli.conflict == nil ? "Not available in this session" : "Not installed")
+                        .foregroundStyle(.secondary)
                 }
             }
             if let conflict = cli.conflict {
-                LabeledContent("Existing file") { path(conflict) }
+                LabeledContent("Another file has this name") { path(conflict) }
+                Text("Apassy does not replace it. Move or rename this file, then come back to this window.")
+                    .foregroundStyle(.secondary)
             } else if cli.installed, let location = cli.path {
                 LabeledContent("Folder") { path(location) }
-                Text("Add ~/.local/bin to PATH. Then run in Terminal.")
+                Text("Add ~/.local/bin to PATH. Then run in Terminal:")
                     .foregroundStyle(.secondary)
                 Text(verbatim: #"eval "$(apassy login)""#)
                     .monospaced().textSelection(.enabled)
@@ -101,6 +114,7 @@ struct ToolsRoot: View, AppDomain {
                 LabeledContent("Open sessions") {
                     Text(activity.cliSessions.formatted()).monospacedDigit()
                     Button("End All") { Task { await tools.endSessions() } }
+                        .accessibilityLabel("End All Terminal Sessions")
                 }
             }
             if let problem = tools.activity?.cliProblem {
@@ -114,58 +128,99 @@ struct ToolsRoot: View, AppDomain {
             if let note = snapshot.browserSetup {
                 Text(verbatim: note).foregroundStyle(.secondary)
             }
-            ForEach(snapshot.browsers.filter { $0.state != .unavailable }) { browser in
+            if snapshot.presentBrowsers.isEmpty {
+                Text("No supported browser is on this Mac. Use Chrome, Brave, Edge, Arc, Vivaldi, or Helium.")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(snapshot.presentBrowsers) { browser in
                 LabeledContent {
-                    Text(browserLabel(browser.state)).foregroundStyle(.secondary)
+                    Text(browserLabel(browser.state, tools: tools)).foregroundStyle(.secondary)
                     if snapshot.browserSetup == nil {
                         switch browser.state {
                         case .connected:
+                            if snapshot.canOpenStore == true {
+                                Button("Open Store") { Task { await tools.openStore(browser: browser.id) } }
+                                    .accessibilityLabel("Open Store in \(browser.name)")
+                            }
                             Button("Disconnect") { Task { await tools.setConnected(false, browser: browser.id) } }
+                                .accessibilityLabel("Disconnect \(browser.name)")
                         case .notConnected:
                             Button("Connect") { Task { await tools.setConnected(true, browser: browser.id) } }
+                                .accessibilityLabel("Connect \(browser.name)")
                         case .missing, .unavailable, .conflict:
                             EmptyView()
                         }
                     }
                 } label: {
                     Text(verbatim: browser.name)
-                    if let location = browser.path { path(location) }
+                    if browser.state == .conflict, let location = browser.path {
+                        path(location)
+                        Text("Another program uses this file. Apassy does not replace it. Remove it, then come back to this window.")
+                    } else if browser.state == .connected, tools.activity?.lastRequestSeconds == nil {
+                        Text("Add the Apassy extension in this browser: click Add to Chrome on its store page.")
+                    }
+                }
+            }
+            if let old = snapshot.oldChromium {
+                Text(verbatim: old.text).foregroundStyle(Color.warningText)
+                if let error = old.error {
+                    LabeledContent("Apassy could not remove") { path(old.path) }
+                    Text(verbatim: error).foregroundStyle(.secondary)
                 }
             }
             LabeledContent("Last request", value: lastRequest(tools.activity?.lastRequestSeconds))
-            Link("Open Extension Store", destination: snapshot.storeURL)
+            if let problem = tools.activity?.browserProblem {
+                Text(verbatim: problem).foregroundStyle(Color.productionText)
+            }
+            Link("Open Extension Page", destination: snapshot.storeURL)
+        }
+    }
+
+    /// A browser instance that asks for trust. It is not trusted yet, so it has its
+    /// own section.
+    @ViewBuilder
+    private func waitingForTrust(_ snapshot: ToolsSnapshot, tools: ToolsModel) -> some View {
+        let candidate = tools.activity?.untrusted
+        if let untrusted = candidate.flatMap({ snapshot.profiles.contains($0) ? nil : $0 }), let settings {
+            Section {
+                LabeledContent {
+                    Button("Trust…") {
+                        Task {
+                            await settings.trustBrowser(untrusted)
+                            await tools.load()
+                        }
+                    }
+                    .accessibilityLabel("Trust \(untrusted.description)")
+                    .disabled(tools.activity?.canTrust != true || settings.action != nil || snapshot.profilesUnavailable)
+                } label: {
+                    Text(verbatim: untrusted.description)
+                    if tools.activity?.canTrust != true {
+                        Text("Unlock the vault to trust it.")
+                    }
+                }
+                if settings.action == .trustBrowser, let check = settings.ownerCheck {
+                    SettingsOwnerCheck(check: check, model: settings)
+                }
+            } header: {
+                Text("Browser with remote debugging")
+            } footer: {
+                Text("Trust it only if you started this browser for agents. Agents can then fill in all its profiles.")
+            }
         }
     }
 
     @ViewBuilder
     private func profiles(_ snapshot: ToolsSnapshot, tools: ToolsModel) -> some View {
-        let candidate = tools.activity?.untrusted
-        let untrusted = candidate.flatMap { profile in snapshot.profiles.contains(profile) ? nil : profile }
-        if snapshot.profilesUnavailable || !snapshot.profiles.isEmpty || untrusted != nil {
+        if snapshot.profilesUnavailable || !snapshot.profiles.isEmpty {
             Section {
                 if snapshot.profilesUnavailable {
                     Text("Apassy cannot read the protected browser settings.")
                         .foregroundStyle(.secondary)
                 }
-                if let untrusted, let settings {
-                    LabeledContent {
-                        Button("Trust…") {
-                            Task {
-                                await settings.trustBrowser(untrusted)
-                                await tools.load()
-                            }
-                        }
-                        .disabled(tools.activity?.canTrust != true || settings.action != nil || snapshot.profilesUnavailable)
-                    } label: {
-                        Text(verbatim: untrusted.description)
-                    }
-                    if settings.action == .trustBrowser, let check = settings.ownerCheck {
-                        SettingsOwnerCheck(check: check, model: settings)
-                    }
-                }
                 ForEach(snapshot.profiles) { profile in
                     LabeledContent {
                         Button("Remove") { Task { await tools.remove(profile) } }
+                            .accessibilityLabel("Remove \(profile.description)")
                             .disabled(settings?.action == .trustBrowser)
                     } label: {
                         Text(verbatim: profile.description)
@@ -196,6 +251,13 @@ struct ToolsRoot: View, AppDomain {
                     ProgressView().controlSize(.small)
                 }
             }
+            if status?.state == .off {
+                Text("Turn on Apassy in AutoFill & Passwords to use its passkeys.")
+                    .foregroundStyle(.secondary)
+            } else if status?.state == .absent {
+                Text("Install Apassy in the Applications folder to use its passkeys in other apps.")
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -203,12 +265,12 @@ struct ToolsRoot: View, AppDomain {
         Text(verbatim: value).foregroundStyle(.secondary).textSelection(.enabled)
     }
 
-    private func browserLabel(_ state: ToolsSnapshot.Browser.State) -> String {
+    private func browserLabel(_ state: ToolsSnapshot.Browser.State, tools: ToolsModel) -> String {
         switch state {
-        case .missing: "Browser folder missing"
+        case .missing: "Not on this Mac"
         case .notConnected: "Not connected"
-        case .connected: "Connected"
-        case .conflict: "Manifest conflict"
+        case .connected: tools.activity?.lastRequestSeconds == nil ? "Waiting for the extension" : "Connected"
+        case .conflict: "Blocked by another file"
         case .unavailable: "Unavailable"
         }
     }
@@ -218,7 +280,7 @@ struct ToolsRoot: View, AppDomain {
         case .on: "On"
         case .off: "Off"
         case .unknown: "Unknown"
-        case .absent: "Provider unavailable"
+        case .absent: "Not in this copy of Apassy"
         }
     }
 

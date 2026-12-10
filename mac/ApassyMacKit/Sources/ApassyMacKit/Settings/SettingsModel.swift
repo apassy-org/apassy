@@ -165,10 +165,21 @@ public final class SettingsModel: OwnerCheckHandling {
     }
 
     public func setModelInstall(cancel: Bool = false) async {
+        if cancel { return await cancelModelInstall() }
         _ = await run(.modelInstall) {
-            let op = cancel ? "bouncer_cancel_install" : "bouncer_install"
-            let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: op))
+            let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: "bouncer_install"))
         }
+    }
+
+    /// Cancel only asks the install to stop. It does not wait for another action, such
+    /// as a backup or a restore.
+    public func cancelModelInstall() async {
+        do {
+            let _: EmptyResult = try await core.settingsReply(SettingsRequest(op: "bouncer_cancel_install"))
+        } catch {
+            record(error)
+        }
+        if visible, action == nil { await load() }
     }
 
     public func trustBrowser(_ profile: ToolsSnapshot.Profile) async {

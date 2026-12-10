@@ -258,17 +258,28 @@ public struct ModelInstallProgress: Codable, Equatable, Sendable {
 }
 
 public struct ModelInstallInfo: Codable, Equatable, Sendable {
+    public struct Installed: Codable, Equatable, Sendable {
+        public let name: String
+        public let bytes: Int64?
+    }
+
     public let canInstall: Bool
     public let downloadBytes: Int64
+    public var neededBytes: Int64? = nil
     public let availableBytes: Int64?
+    /// "Apassy needs X GB of free space. This Mac has Y GB." Install is off while set.
+    public var spaceProblem: String? = nil
     public let log: String?
     public let detail: String?
+    public var installed: Installed? = nil
 
     enum CodingKeys: String, CodingKey {
-        case log, detail
+        case log, detail, installed
         case canInstall = "can_install"
         case downloadBytes = "download_bytes"
+        case neededBytes = "needed_bytes"
         case availableBytes = "available_bytes"
+        case spaceProblem = "space_problem"
     }
 }
 

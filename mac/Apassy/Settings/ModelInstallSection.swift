@@ -10,61 +10,112 @@ struct ModelInstallSection: View {
     @State private var confirmInstall = false
 
     var body: some View {
-        Section("Local model") {
-            switch progress?.state {
-            case .installing:
-                LabeledContent(progress?.label ?? "Prepare") {
-                    if let step = progress?.step, let total = progress?.total, total > 0 {
-                        ProgressView(value: Double(step - 1), total: Double(total))
-                            .accessibilityLabel("Installation progress")
-                            .accessibilityValue("Step \(step) of \(total)")
-                        Text("Step \(step) of \(total)")
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    } else {
-                        ProgressView().controlSize(.small)
-                    }
-                    Button("Cancel") { change(cancel: true) }
-                        .disabled(model.action != nil)
-                }
-            case .cancelling:
-                LabeledContent("Cancel installation") { ProgressView().controlSize(.small) }
-            case .done:
-                Text("The model is installed.")
-            case .failed:
-                Text(progress?.reason ?? "Apassy could not install the model.")
-                    .foregroundStyle(Color.productionText)
-            case .idle, nil:
-                EmptyView()
-            }
-            if let info {
-                if info.canInstall && (progress?.state == .idle || progress?.state == .failed) {
-                    LabeledContent("Download") {
-                        Text("About \(size(info.downloadBytes)) for weights, plus Python packages")
-                            .foregroundStyle(.secondary)
-                    }
-                    LabeledContent("Free disk space", value: info.availableBytes.map { size($0) } ?? "Unknown")
-                    Button(progress?.state == .failed ? "Retry…" : "Install…") { confirmInstall = true }
-                        .disabled(model.action != nil)
-                } else if let detail = info.detail {
-                    Text(verbatim: detail).foregroundStyle(.secondary)
-                }
-                if let log = info.log {
-                    Button("Show Log") { openURL(URL(fileURLWithPath: log)) }
-                }
+        Group {
+            if hasContent {
+                Section("Local model") { content }
             }
         }
         .task(id: progress) { info = await model.modelInstallInfo() }
         .confirmationDialog("Install the local model?", isPresented: $confirmInstall, titleVisibility: .visible) {
-            Button("Install") { change() }
+            Button("Install") { Task { await model.setModelInstall() } }
         } message: {
             if let info {
-                Text("The model weights use about \(size(info.downloadBytes)) of data. Apassy also downloads Python packages.")
+                Text("Apassy downloads Python packages and about \(size(info.downloadBytes)) of model weights.")
             }
         }
     }
 
-    private func change(cancel: Bool = false) {
-        Task { await model.setModelInstall(cancel: cancel) }
+    /// No empty section: a model managed outside Apassy has nothing to install here.
+    private var hasContent: Bool {
+        switch progress?.state {
+        case .installing, .cancelling, .done, .failed: return true
+        case .idle, nil:
+            guard let info else { return false }
+            return info.canInstall || info.spaceProblem != nil || info.detail != nil
+                || info.installed != nil || info.log != nil
+        }
+    }
+
+    private var offersInstall: Bool {
+        progress?.state == .idle || progress?.state == .failed || progress == nil
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch progress?.state {
+        case .installing:
+            installing
+        case .cancelling:
+            LabeledContent("Stopping the installation") { ProgressView().controlSize(.small) }
+        case .done:
+            Text("The local model is installed.")
+        case .failed:
+            Text(progress?.reason ?? "Apassy could not install the local model.")
+                .foregroundStyle(Color.productionText)
+        case .idle, nil:
+            EmptyView()
+        }
+        if let info {
+            if let installed = info.installed, progress?.state != .installing {
+                LabeledContent("Model") { Text(verbatim: installed.name) }
+                if let bytes = installed.bytes {
+                    LabeledContent("Size", value: size(bytes))
+                }
+            }
+            if offersInstall, info.canInstall || info.spaceProblem != nil {
+                LabeledContent("Download") {
+                    Text("Python packages and about \(size(info.downloadBytes)) of model weights")
+                        .foregroundStyle(.secondary)
+                }
+                if let needed = info.neededBytes {
+                    LabeledContent("Space needed", value: size(needed))
+                }
+                LabeledContent("Free space", value: info.availableBytes.map { size($0) } ?? "Unknown")
+                if let space = info.spaceProblem {
+                    Text(verbatim: space).foregroundStyle(Color.productionText)
+                }
+                Button(progress?.state == .failed ? "Try Again…" : "Install…") { confirmInstall = true }
+                    .disabled(!info.canInstall || model.action != nil)
+            } else if let detail = info.detail, progress?.state != .installing {
+                Text(verbatim: detail).foregroundStyle(.secondary)
+            }
+            if let log = info.log {
+                Button("Show Log") { openURL(URL(fileURLWithPath: log)) }
+            }
+        }
+    }
+
+    /// The step on one line with Cancel, the bar on its own row, so Cancel keeps its
+    /// size at every window width.
+    private var installing: some View {
+        VStack(alignment: .leading, spacing: DS.s2) {
+            HStack(alignment: .firstTextBaseline, spacing: DS.s3) {
+                Text(verbatim: progress?.label ?? "Preparing")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: DS.s2)
+                if let step = progress?.step, let total = progress?.total, total > 0 {
+                    Text("Step \(step) of \(total)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                Button("Cancel") { Task { await model.cancelModelInstall() } }
+                    .fixedSize()
+                    .accessibilityLabel("Cancel Model Installation")
+            }
+            if let step = progress?.step, let total = progress?.total, total > 0 {
+                ProgressView(value: Double(max(step - 1, 0)), total: Double(total))
+                    .progressViewStyle(.linear)
+                    .accessibilityLabel("Installation progress")
+                    .accessibilityValue("Step \(step) of \(total)")
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .accessibilityLabel("Installation progress")
+            }
+        }
+        .padding(.vertical, DS.s1)
     }
 
     private func size(_ bytes: Int64) -> String {
