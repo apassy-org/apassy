@@ -1527,11 +1527,16 @@ impl Node {
         self.stops_waiting.fetch_add(1, Ordering::SeqCst);
         let _one = lock(&self.start_lock);
         self.stops_waiting.fetch_sub(1, Ordering::SeqCst);
-        self.stop_running_locked(only);
+        self.stop_running_locked(only, epoch, live);
     }
 
     /// The caller holds start_lock across stop and any following identity mutation.
-    fn stop_running_locked(&self, only: Option<u64>) {
+    fn stop_running_locked(
+        &self,
+        only: Option<u64>,
+        epoch: Option<[u8; 32]>,
+        live: impl Fn() -> bool,
+    ) {
         let running = {
             let mut running = lock(&self.running);
             if !live()
@@ -1630,7 +1635,10 @@ impl Node {
             master_key::open_existing(self.keys.as_ref(), &self.data_dir)?
         };
         self.check_not_stopping()?;
-        self.stop_running_locked(None);
+        // This replaces the identity of the node itself, including a running node
+        // from an earlier vault epoch. The owner proof is checked on both sides of
+        // teardown; a remote-registration epoch must not narrow this global stop.
+        self.stop_running_locked(None, None, || true);
         let lease = NodeIdentityLease::acquire(&self.data_dir).map_err(storage)?;
         // Hold the vault session through the atomic commit. Teardown happened before
         // this lock, since its workers may need the vault to finish.

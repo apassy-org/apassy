@@ -111,11 +111,6 @@ pub fn roots(json: &str) -> Result<Vec<Root>, String> {
 }
 
 pub fn provisioned_roots() -> Result<Vec<Root>, String> {
-    #[cfg(test)]
-    {
-        return Ok(test_support::roots());
-    }
-    #[cfg(not(test))]
     roots(option_env!("APASSY_RELEASE_ROOTS_JSON").ok_or(UNPROVISIONED)?)
 }
 

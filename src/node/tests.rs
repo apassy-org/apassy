@@ -1002,6 +1002,70 @@ fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn cli_remote_restart_does_not_stop_the_node_after_cancel_while_waiting() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let serial = super::lock(&fx.node.running).as_ref().unwrap().serial;
+    let peer = crate::owner::socket::PeerGone::default();
+    let disconnected = peer.clone();
+    let guard = super::lock(&fx.node.start_lock);
+    let node = Arc::clone(&fx.node);
+    let pending = std::thread::spawn(move || {
+        node.stop_running_for_epoch(Some(serial), Some(epoch), || !peer.is_set());
+    });
+    until("the remote restart waits behind a start", || {
+        (fx.node
+            .stops_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0)
+            .then_some(())
+    });
+    disconnected.set();
+    drop(guard);
+    pending.join().unwrap();
+    assert!(fx.node.is_running());
+    assert!(!fx.state().stopped);
+    // The matching live fence still tears down the checked node.
+    fx.node
+        .stop_running_for_epoch(Some(serial), Some(epoch), || true);
+    assert!(!fx.node.is_running());
+    assert!(fx.state().stopped);
+}
+
+#[test]
+fn cli_remote_restart_does_not_stop_an_adopted_epoch_while_waiting() {
+    let fx = fixture();
+    fx.running();
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let serial = super::lock(&fx.node.running).as_ref().unwrap().serial;
+    let guard = super::lock(&fx.node.start_lock);
+    let node = Arc::clone(&fx.node);
+    let pending = std::thread::spawn(move || {
+        node.stop_running_for_epoch(Some(serial), Some(epoch), || true);
+    });
+    until("the remote restart waits behind a start", || {
+        (fx.node
+            .stops_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0)
+            .then_some(())
+    });
+    fx.with_vault(|vault| {
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert!(fx.node.adopt(vault));
+        assert_ne!(vault.epoch(), epoch);
+    });
+    drop(guard);
+    pending.join().unwrap();
+    assert!(fx.node.is_running());
+    assert!(!fx.state().stopped);
+    fx.node.stop();
+    assert!(fx.state().stopped);
+}
+
+#[test]
 fn cli_remote_registration_revokes_after_vault_lock() {
     let fx = fixture();
     fx.running();

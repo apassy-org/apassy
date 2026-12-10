@@ -2,13 +2,7 @@
 //! Synthetic loopback Connect responses set the flag before returning, without sleeps.
 
 use super::*;
-use crate::connect as connect_api;
-use crate::sync as relay_api;
-
-#[path = "../../../tests/common/fake_connect.rs"]
-mod fake_connect;
-
-use fake_connect::FakeConnect;
+use crate::connect::test_support::fake_connect::FakeConnect;
 
 struct Session {
     _dir: tempfile::TempDir,

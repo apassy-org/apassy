@@ -3479,7 +3479,7 @@ fn add_device_refuses_legacy_phone_and_watch_in_fresh_and_reopened_vaults() {
         let mut a = folders.mac("mac-a");
         create(&mut a, "Personal", PASS, Some(&folders.icloud));
         let id = current_id(&a);
-        let entry = a.vault_list.registry.get(&id).cloned().unwrap();
+        let entry = a.host.vault_list.registry.get(&id).cloned().unwrap();
         a.questions_ask_new_team(
             &entry,
             &relay.url,

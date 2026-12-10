@@ -49,6 +49,9 @@ pub mod share;
 pub mod trust;
 pub mod words;
 
+#[cfg(test)]
+pub(crate) mod test_support;
+
 use std::fmt;
 
 pub use account::{

@@ -32,10 +32,7 @@ use crate::connect::{
 use crate::desktop::DesktopApp;
 use crate::node::tunnel::{AccountAuth, Failure, TunnelAuth};
 
-use crate::connect as connect_api;
-use crate::sync as relay_api;
-#[path = "../../../tests/common/fake_connect.rs"]
-pub(super) mod fake_connect;
+pub(super) use crate::connect::test_support::fake_connect;
 
 use fake_connect::FakeConnect;
 

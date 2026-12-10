@@ -324,7 +324,7 @@ impl VerifiedMacCredential {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::DeviceKey;
+    use crate::sync::DeviceKey;
     use crate::sync::standalone_authority::{
         Action, Record, RootPin, Scope, SigningKey, Writer, root_fingerprint,
     };

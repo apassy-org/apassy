@@ -541,9 +541,9 @@ mod tests {
             label: "Project".into(),
             root: std::path::PathBuf::from("/synthetic/native-project"),
         });
-        run.question.action = ActionKind::Write;
+        run.question.action = ActionKind::Change;
         run.question.valid_answers =
-            vec![AnswerKind::Once, AnswerKind::InProject(ActionKind::Write)];
+            vec![AnswerKind::Once, AnswerKind::InProject(ActionKind::Change)];
         assert!(run_choice(&run, QuestionAnswer::InProject, Some("always")).is_ok());
         for scope in ["until_lock", "24h"] {
             assert_eq!(

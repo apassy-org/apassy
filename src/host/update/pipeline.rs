@@ -855,6 +855,10 @@ pub(crate) mod tests {
     }
 
     impl UpdateSystem for Fake {
+        fn release_roots(&self) -> Result<Vec<super::super::release_signature::Root>, String> {
+            Ok(super::super::release_signature::test_support::roots())
+        }
+
         fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
             self.call("fetch");
             assert!(url.starts_with("https://"));
