@@ -344,14 +344,19 @@ fn a_failed_new_place_keeps_the_old_sync_and_cleans_the_stage() {
 #[test]
 fn turning_off_with_a_waiting_change_says_so_and_keeps_both_files() {
     let root = tempfile::tempdir().unwrap();
-    let folder = root.path().join("folder");
+    // A folder on a volume: with the volume gone the engine cannot make the folder
+    // again, so the change stays only on this Mac.
+    let volume = root.path().join("volume");
+    std::fs::create_dir(&volume).unwrap();
+    let folder = volume.join("folder");
     let (mut vault, path) = vault_at(root.path(), "local");
     let sync = FolderSync::new(SyncConfig::in_data_dir(root.path(), &path, &folder, "test"));
     let report = sync.enable(&mut vault, "Work").unwrap();
     vault.add(draft("Pending entry")).unwrap();
     drop(vault);
     let disconnected = root.path().join("disconnected");
-    std::fs::rename(&folder, &disconnected).unwrap();
+    std::fs::rename(&volume, &disconnected).unwrap();
+    let disconnected = disconnected.join("folder");
     let id = list_vault(
         root.path(),
         &path,
@@ -1334,4 +1339,126 @@ fn turning_off_during_a_relay_round_keeps_sync_off() {
     assert!(link(root.path(), &id).is_none());
     assert!(!state.exists(), "a round wrote the old state file again");
     assert_eq!(client.row(&id)["kind"], "off");
+}
+
+// ---- The caches of the sync desk and the device list after an unlock. ----
+
+/// A plain relay copy that another Mac made, joined by this host in `root`.
+fn joined_plain_relay(root: &Path, other: &Path, relay: &FakeRelay) -> (Vault, RelaySync, String) {
+    let (mut vault_a, path_a) = vault_at(other, "a");
+    vault_a.add(draft("Alpha")).unwrap();
+    let sync_a = RelaySync::new(RelayConfig::in_data_dir(other, &path_a, &relay.url, "a"));
+    sync_a
+        .create_team(
+            &mut vault_a,
+            "Work",
+            &relay.team_code(),
+            "Synthetic MacBook",
+        )
+        .unwrap();
+    let code = sync_a.create_link(&vault_a).unwrap();
+    let pending = PendingJoin::request(&code.link, "", "Synthetic Mac mini").unwrap();
+    let links = sync_a.pending_links(&vault_a, Some(&code)).unwrap();
+    sync_a.confirm_link(&vault_a, &links[0]).unwrap();
+    let joined = pending.poll().unwrap().unwrap();
+    let path = root.join("local.db");
+    let sync_b = RelaySync::new(RelayConfig::in_data_dir(root, &path, &relay.url, "plain"));
+    let download = joined.download(&root.join("sync")).unwrap();
+    let (vault_b, report) = sync_b.adopt(&joined, &download, PASS).unwrap();
+    drop(vault_b);
+    drop(sync_b);
+    let id = list_vault(root, &path, Some(SyncLink::relay("plain", report.link)));
+    (vault_a, sync_a, id)
+}
+
+#[test]
+fn the_choice_for_one_damaged_head_downloads_the_copy_once() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let (mut vault_a, sync_a, id) = joined_plain_relay(root.path(), other.path(), &relay);
+    vault_a.add(draft("Beta")).unwrap();
+    assert!(sync_a.sync(&mut vault_a).unwrap().pushed);
+    relay.corrupt_snapshot(2);
+
+    let client = Client::new(root.path());
+    client.unlock();
+    wait_for(|| {
+        let _ = client.call(json!({"op":"sync_now", "vault":id}));
+        let choice = client.ok(json!({"op":"sync_choice", "vault":id}));
+        (choice["kind"] == "damaged").then_some(())
+    });
+    // A flow on the desk worker runs after the refresh that a read queued, and it makes
+    // the next read refresh again.
+    client.off_check(&id);
+    let downloads = relay.count("GET /v1/sync/snapshot");
+    for _ in 0..2 {
+        let choice = client.ok(json!({"op":"sync_choice", "vault":id}));
+        assert_eq!(choice["kind"], "damaged");
+        client.off_check(&id);
+    }
+    assert_eq!(relay.count("GET /v1/sync/snapshot"), downloads);
+    assert_eq!(
+        client.ok(json!({"op":"sync_choice", "vault":id}))["kind"],
+        "damaged"
+    );
+}
+
+#[test]
+fn the_plan_is_read_once_a_minute_and_again_for_a_new_session() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _) = connected(root.path(), &cloud);
+    let plans = || cloud.connect.count("GET /v1/account/plan");
+    // The desk refreshes the places at most every 5 seconds; a flow after the read runs
+    // after the refresh that the read queued.
+    let refresh = || {
+        std::thread::sleep(Duration::from_millis(5_200));
+        let options = client.ok(json!({"op":"sync_options", "vault":id}));
+        client.off_check(&id);
+        options
+    };
+    client.off_check(&id);
+    let first = plans();
+    assert!(first > 0);
+    let options = refresh();
+    let connect = options["places"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|place| place["id"] == "connect")
+        .unwrap();
+    assert_eq!(connect["available"], true, "{options}");
+    assert_eq!(plans(), first, "the same session within a minute");
+
+    client.ok(json!({"op":"lock"}));
+    client.unlock();
+    // The account opens for the new session shortly after the unlock.
+    let mut asked = false;
+    for _ in 0..3 {
+        refresh();
+        if plans() > first {
+            asked = true;
+            break;
+        }
+    }
+    assert!(asked, "a new session reads the plan again");
+}
+
+#[test]
+fn the_last_device_is_known_right_after_turn_on_and_after_an_unlock() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _) = connected(root.path(), &cloud);
+    let check = client.off_check(&id);
+    assert_eq!(check["last_device"], true, "{check}");
+    // Without the key of the session the check would race the worker and the feed
+    // after each unlock, and could answer that another device is left.
+    for _ in 0..5 {
+        client.ok(json!({"op":"lock"}));
+        client.unlock();
+        let check = client.off_check(&id);
+        assert_eq!(check["last_device"], true, "{check}");
+        assert_eq!(check["can_delete"], true, "{check}");
+    }
 }
