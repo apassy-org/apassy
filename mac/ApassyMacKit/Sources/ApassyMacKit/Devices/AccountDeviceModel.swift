@@ -29,17 +29,17 @@ public final class AccountDeviceModel {
 
     public func startLink(using account: any AccountDevices) {
         guard account.paymentFlow == nil else { return wait(.link) }
-        start(using: account) { try await account.link() }
+        start(.link, using: account) { try await account.link() }
     }
 
     public func startRemoval(_ device: AccountDevice, using account: any AccountDevices) {
         guard !device.this, device.removable, account.snapshot?.state == "open",
               account.devices.contains(where: { $0 == device }) else { return }
         guard account.paymentFlow == nil else { return wait(.removal(device)) }
-        start(using: account) { try await account.remove(device: device.id) }
+        start(.removal(device), using: account) { try await account.remove(device: device.id) }
     }
 
-    /// The owner chose "Close the Payment Page": end the payment, then start the action that waited.
+    /// The owner chose "Stop Waiting for the Payment": end the payment, then start the action that waited.
     public func closePaymentAndContinue(using account: any AccountDevices) async {
         guard let waiting = paymentWait, !busy, attempt == nil else { return }
         paymentWait = nil
@@ -63,7 +63,7 @@ public final class AccountDeviceModel {
         paymentWait = action
     }
 
-    private func start(using account: any AccountDevices, _ operation: @escaping @MainActor () async throws -> UInt64) {
+    private func start(_ action: PaymentWait, using account: any AccountDevices, _ operation: @escaping @MainActor () async throws -> UInt64) {
         guard !busy, attempt == nil else { return }
         self.account = account
         busy = true
@@ -76,6 +76,9 @@ public final class AccountDeviceModel {
                     return
                 }
                 self.attempt = id
+            } catch let error as AccountSyncError where error.code == "payment_open" {
+                // A payment page opened after the check: ask the same question as before the start.
+                if !Task.isCancelled { self?.paymentWait = action }
             } catch {
                 if !Task.isCancelled { self?.error = DevicesFailure.from(error).displayMessage }
             }

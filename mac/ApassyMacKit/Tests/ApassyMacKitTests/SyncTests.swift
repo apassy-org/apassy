@@ -362,10 +362,32 @@ struct SyncTests {
         #expect(model.paymentWait == nil)
     }
 
+    @Test func aPaymentThatOpensDuringTheStartAsksTheSameQuestion() async throws {
+        let device = try JSONDecoder().decode(AccountDevice.self, from: Data(
+            #"{"id":"second","name":"Mac mini","this":false,"removable":true}"#.utf8
+        ))
+        let account = FakeDevicesAccount(devices: [device])
+        account.snapshot = try JSONDecoder().decode(AccountSnapshot.self, from: Data(syncOpenAccountSnapshot.utf8))
+        account.paymentOpensBeforeNextCall = true
+        let model = AccountDeviceModel()
+
+        model.startRemoval(device, using: account)
+        try await eventually { !model.busy }
+        #expect(model.paymentWait == .removal(device))
+        #expect(model.error == nil)
+        #expect(account.calls == ["remove:second"])
+
+        await model.closePaymentAndContinue(using: account)
+        try await eventually { model.attempt == 7 }
+        #expect(account.calls == ["remove:second", "endPayment", "remove:second"])
+        #expect(model.paymentWait == nil)
+        model.close()
+    }
+
     @Test func aPaymentOpenErrorHasItsOwnText() {
         let failure = DevicesFailure.from(AccountSyncError(code: "payment_open", text: ""))
         #expect(failure.code == "payment_open")
-        #expect(failure.message == "A payment page is open. Close it first.")
+        #expect(failure.message == "A payment page is open. Stop waiting for the payment, then try again.")
         #expect(DevicesFailure.from(AccountSyncError(code: "other", text: "")).message
                 == "Apassy could not complete the request.")
     }
@@ -448,15 +470,27 @@ private final class FakeDevicesAccount: AccountDevices {
     var paymentFlow: AccountFlow?
     private(set) var calls: [String] = []
 
+    /// The core opened a payment page after the model looked: the next call refuses.
+    var paymentOpensBeforeNextCall = false
+
     func link() async throws -> UInt64 {
         calls.append("link")
-        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
+        try refuseWhilePaying()
         throw CoreError.unavailable
     }
     func remove(device: String) async throws -> UInt64 {
         calls.append("remove:\(device)")
-        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
+        try refuseWhilePaying()
         return 7
+    }
+    private func refuseWhilePaying() throws {
+        if paymentOpensBeforeNextCall {
+            paymentOpensBeforeNextCall = false
+            paymentFlow = try JSONDecoder().decode(AccountFlow.self, from: Data(
+                #"{"attempt":6,"kind":"checkout","step":"waiting"}"#.utf8
+            ))
+        }
+        guard paymentFlow == nil else { throw AccountSyncError(code: "payment_open", text: "") }
     }
     func endPayment() async {
         calls.append("endPayment")

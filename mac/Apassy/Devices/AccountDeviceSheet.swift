@@ -74,19 +74,6 @@ struct AccountDeviceSheet: View {
             model.close()
         }
         .onAppear { if case .add = kind { model.startLink(using: account) } }
-        .alert("A payment page is open. Close it first?", isPresented: Binding(
-            get: { model.paymentWait != nil },
-            // Each button ends the question itself; the dismissal order must not drop the confirmation.
-            set: { _ in }
-        )) {
-            Button("Cancel", role: .cancel) {
-                model.keepPayment()
-                if case .add = kind { dismiss() }
-            }
-            Button("Close the Payment Page") {
-                Task { await model.closePaymentAndContinue(using: account) }
-            }
-        }
     }
 
     /// Account errors and check messages belong to this sheet only while its own attempt
@@ -97,7 +84,9 @@ struct AccountDeviceSheet: View {
     }
 
     private var title: String {
-        switch kind {
+        // Same question as the account sheet of PR 5.
+        if model.paymentWait != nil { return "Stop Waiting for the Payment?" }
+        return switch kind {
         case .add: "Add a Mac"
         case .remove(let device): "Remove “\(deviceDisplayText(device.name))”?"
         }
@@ -110,6 +99,16 @@ struct AccountDeviceSheet: View {
     }
 
     @ViewBuilder private func content(expired: Bool) -> some View {
+        if model.paymentWait != nil {
+            Text("A payment page is open. Apassy stops waiting for it before this action.")
+            Text("If you still pay on that page, your plan appears later.")
+                .font(.callout).foregroundStyle(.secondary)
+        } else {
+            actionContent(expired: expired)
+        }
+    }
+
+    @ViewBuilder private func actionContent(expired: Bool) -> some View {
         switch kind {
         case .add:
             if expired {
@@ -180,7 +179,16 @@ struct AccountDeviceSheet: View {
     }
 
     @ViewBuilder private func actions(expired: Bool) -> some View {
-        if flow?.step == "done" {
+        if model.paymentWait != nil {
+            Button("Cancel", role: .cancel) {
+                model.keepPayment()
+                if case .add = kind { dismiss() }
+            }
+            .keyboardShortcut(.cancelAction)
+            PrimaryButton(title: "Stop Waiting for the Payment") {
+                Task { await model.closePaymentAndContinue(using: account) }
+            }
+        } else if flow?.step == "done" {
             PrimaryButton(title: "Done") { dismiss() }
         } else {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
