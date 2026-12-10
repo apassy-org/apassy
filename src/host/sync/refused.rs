@@ -109,9 +109,14 @@ fn old_relay(target: &Target) -> RelaySync {
         })
 }
 
+/// The last checked damaged copy: a copy is downloaded and checked once for each
+/// head, not at every refresh of the choice.
+#[derive(Default)]
+pub struct CopyCache(Option<(String, u64, String, bool)>);
+
 /// Read data for the choice on the sync desk worker. The read op uses its cache.
-pub fn discover(target: &Target) -> Result<Option<Choice>> {
-    let copy = describe(target)?;
+pub fn discover(target: &Target, cache: &mut CopyCache) -> Result<Option<Choice>> {
+    let copy = describe(target, Some(cache))?;
     let Some(copy) = copy else { return Ok(None) };
     let device = match &copy {
         Copy::Departed { head, .. } | Copy::Refused { head, .. } => target
@@ -140,7 +145,7 @@ pub fn discover(target: &Target) -> Result<Option<Choice>> {
     }))
 }
 
-fn describe(target: &Target) -> Result<Option<Copy>> {
+fn describe(target: &Target, cache: Option<&mut CopyCache>) -> Result<Option<Copy>> {
     if let Some(record) = old_relay(target).pending_move() {
         return Ok(Some(Copy::Move(record)));
     }
@@ -167,14 +172,32 @@ fn describe(target: &Target) -> Result<Option<Copy>> {
         }
     }
     if matches!(target.status, Some(UiStatus::Damaged)) {
-        return damaged_copy(target, sync);
+        return damaged_copy(target, sync, cache);
     }
     Ok(None)
 }
 
 /// Read a candidate without invoking a sync, which could push or merge when the
 /// copy becomes readable. Keep the download in a private local directory.
-fn damaged_copy(target: &Target, sync: &VaultSync) -> Result<Option<Copy>> {
+fn damaged_copy(
+    target: &Target,
+    sync: &VaultSync,
+    mut cache: Option<&mut CopyCache>,
+) -> Result<Option<Copy>> {
+    let cached = |version: u64, hash: &str, cache: &Option<&mut CopyCache>| {
+        cache.as_ref().and_then(|cache| {
+            cache
+                .0
+                .as_ref()
+                .filter(|(id, v, h, _)| id == target.id() && *v == version && h == hash)
+                .map(|(_, _, _, damaged)| {
+                    damaged.then(|| Copy::Damaged {
+                        version,
+                        hash: hash.to_owned(),
+                    })
+                })
+        })
+    };
     let temp = tempfile::tempdir_in(&target.data).map_err(|_| SyncError::Io)?;
     let path = temp.path().join("copy");
     let (version, hash) = match sync {
@@ -184,6 +207,10 @@ fn damaged_copy(target: &Target, sync: &VaultSync) -> Result<Option<Copy>> {
             let Remote::Head(head) = transport.head()? else {
                 return Ok(None);
             };
+            let expected = crate::vault::to_hex(&head.sha256);
+            if let Some(copy) = cached(0, &expected, &cache) {
+                return Ok(copy);
+            }
             let (_, hash) = transport.fetch(&head, &path)?;
             if hash != crate::vault::to_hex(&head.sha256) {
                 return Err(changed());
@@ -197,9 +224,15 @@ fn damaged_copy(target: &Target, sync: &VaultSync) -> Result<Option<Copy>> {
                 return Ok(None);
             };
             let hash = head.signed.as_ref().ok_or(SyncError::Damaged)?.hash();
+            if let Some(copy) = cached(head.version, &hash, &cache) {
+                return Ok(copy);
+            }
             match transport.fetch(&head, &path) {
                 Ok(_) => {}
                 Err(SyncError::Damaged) => {
+                    if let Some(cache) = cache.as_mut() {
+                        cache.0 = Some((target.id().to_owned(), head.version, hash.clone(), true));
+                    }
                     return Ok(Some(Copy::Damaged {
                         version: head.version,
                         hash,
@@ -210,12 +243,17 @@ fn damaged_copy(target: &Target, sync: &VaultSync) -> Result<Option<Copy>> {
             (head.version, hash)
         }
     };
-    target.with_vault(|vault| {
-        let damaged = vault
+    // The check reads the copy through the vault's own connection and key, so it needs
+    // the vault slot; it runs once for each head.
+    let damaged = target.with_vault(|vault| {
+        Ok(vault
             .check_sync_copy(&path, &SyncScope::vault())
-            .is_err_and(|error| error.kind() == VaultErrorKind::Damaged);
-        Ok(damaged.then_some(Copy::Damaged { version, hash }))
-    })
+            .is_err_and(|error| error.kind() == VaultErrorKind::Damaged))
+    })?;
+    if let Some(cache) = cache {
+        cache.0 = Some((target.id().to_owned(), version, hash.clone(), damaged));
+    }
+    Ok(damaged.then_some(Copy::Damaged { version, hash }))
 }
 
 pub fn resolve(
@@ -248,7 +286,7 @@ pub fn resolve(
     // A verified live signer can supersede an approved departed head. The
     // transport checks the new head as it would during a normal sync.
     if !matches!(choice.copy, Copy::Departed { .. })
-        && describe(&current)? != Some(choice.copy.clone())
+        && describe(&current, None)? != Some(choice.copy.clone())
     {
         return Err(changed());
     }
@@ -304,9 +342,10 @@ pub fn resolve(
         Copy::Damaged { .. } => {
             let sync = target.require_sync()?;
             let result = match sync {
-                VaultSync::Folder(folder) => {
-                    target.with_vault(|vault| Ok(folder.replace_synced_file(vault)))?
-                }
+                VaultSync::Folder(folder) => folder
+                    .replace_synced_file_shared(&target.slot, |vault| {
+                        target.accept(vault) && !cancel.is_cancelled()
+                    }),
                 VaultSync::Relay(relay) => relay.replace_relay_copy_shared(&target.slot, |vault| {
                     target.accept(vault) && !cancel.is_cancelled()
                 }),

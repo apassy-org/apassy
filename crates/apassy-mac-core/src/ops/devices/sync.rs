@@ -36,6 +36,8 @@ struct Desk {
     choice_at: Option<Instant>,
     choice_pending: bool,
     cleaned: bool,
+    plan: controls::PlanCache,
+    copy: refused::CopyCache,
 }
 
 struct Flow {
@@ -141,8 +143,10 @@ impl State {
             if clean {
                 let _ = controls::clean_staged(&host);
             }
-            let places = Places::read(&host);
+            let mut plan = std::mem::take(&mut lock(&shared).plan);
+            let places = Places::read(&host, &mut plan);
             let mut desk = lock(&shared);
+            desk.plan = plan;
             desk.cleaned |= clean;
             desk.places_pending = false;
             desk.places_at = Some(Instant::now());
@@ -175,7 +179,9 @@ impl State {
             if lock(&shared).stopped {
                 return;
             }
-            let choice = refused::discover(&target).ok().flatten();
+            let mut copy = std::mem::take(&mut lock(&shared).copy);
+            let choice = refused::discover(&target, &mut copy).ok().flatten();
+            lock(&shared).copy = copy;
             let current = crate::lock_host(&host).is_ok_and(|host| target.matches(&host));
             let mut desk = lock(&shared);
             desk.choice_pending = false;
@@ -524,12 +530,12 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
         }
         "sync_retry" => {
             let request: Vault = parse(input)?;
-            let host = crate::lock_host(host)?;
+            let mut host = crate::lock_host(host)?;
             let target = Target::read(&host, &request.vault)?;
-            controls::retry(&host, &target)?;
+            controls::retry(&mut host, &target)?;
             Ok(empty())
         }
-        "sync_conflicts" => wire(controls::conflicts(&*crate::lock_host(host)?)?),
+        "sync_conflicts" => wire(controls::conflicts(host)?),
         _ => Err(Error::invalid_input()),
     }
 }

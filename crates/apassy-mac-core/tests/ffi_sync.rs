@@ -1209,3 +1209,129 @@ fn a_restored_vault_stays_off_until_connect_is_turned_on_and_then_merges() {
     );
     assert!(titles.iter().any(|title| title == "Before backup"));
 }
+
+#[test]
+fn sync_cancel_during_the_owner_check_ends_the_check_and_deletes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, path) = connected(root.path(), &cloud);
+    let check = client.off_check(&id);
+    assert_eq!(check["can_delete"], true);
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
+    );
+    let until = Instant::now() + WAIT;
+    let check_id = loop {
+        let event = client
+            .checks
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if event["type"] == "check" {
+            assert_eq!(event["attempt"], off);
+            break event["check_id"].clone();
+        }
+    };
+    assert_eq!(client.ok(json!({"op":"sync_flow"}))["step"], "owner_check");
+    client.ok(json!({"op":"sync_cancel", "attempt":off}));
+    let ended = loop {
+        let event = client
+            .checks
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if event["type"] == "cancel" {
+            break event;
+        }
+    };
+    assert_eq!(ended["check_id"], check_id);
+    let flow = client.finish(off);
+    assert_eq!(flow["step"], "failed");
+    assert_eq!(flow["error"]["code"], "cancelled");
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(client.row(&id)["kind"], "connect");
+    assert!(link(root.path(), &id).is_some());
+    assert!(path.is_file());
+}
+
+#[test]
+fn a_vault_whose_copy_is_shared_with_another_account_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let mut account = ConnectAccount::open(cloud.keys.as_ref(), &account_file(root.path()))
+        .unwrap()
+        .unwrap();
+    let (mut vault, path) = vault_at(root.path(), "local");
+    let sync = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        &cloud.connect.url,
+        "old",
+    ));
+    let team = sync
+        .enable_on_connect(&mut vault, &mut account, "Work")
+        .unwrap()
+        .team_id;
+    drop(vault);
+    drop(sync);
+    drop(account);
+    // A device of another account is in the copy at Connect: the copy is shared.
+    let other_keys = MemoryKeyStore::new();
+    let (person, _) = ConnectAccount::create(
+        ConnectClient::new(&cloud.connect.url).unwrap(),
+        &other_keys,
+        &account_file(other.path()),
+        "Other Person",
+        "Other Mac",
+    )
+    .unwrap();
+    cloud
+        .connect
+        .list_in_store(&team, &person.state().device_id);
+    std::fs::remove_file(root.path().join("sync").join("old.json")).unwrap();
+
+    let id = list_vault(root.path(), &path, None);
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    client.wait_account(&id, None);
+    let requests = cloud.relay.count("PUT /v1/sync");
+    let flow = client.finish(client.start(json!({"op":"sync_on", "vault":id, "place":"connect"})));
+    assert_eq!(flow["error"]["code"], "unavailable", "{flow}");
+    assert_eq!(
+        flow["error"]["text"],
+        "This vault is shared. You cannot change this here yet."
+    );
+    assert!(link(root.path(), &id).is_none());
+    assert_eq!(cloud.relay.count("PUT /v1/sync"), requests);
+}
+
+#[test]
+fn turning_off_during_a_relay_round_keeps_sync_off() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    wait_for(|| {
+        let reply = client.call(json!({"op":"sync_now", "vault":id}));
+        (reply["ok"] == true && client.row(&id)["status"] == "up_to_date").then_some(())
+    });
+    let state = root
+        .path()
+        .join("sync")
+        .join(format!("{}.json", link(root.path(), &id).unwrap().state));
+    assert!(state.is_file());
+    let hold = cloud
+        .relay
+        .hold("GET /v1/sync/head", Duration::from_secs(3));
+    client.ok(json!({"op":"sync_retry", "vault":id}));
+    hold.wait_entered();
+    let check = client.off_check(&id);
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":false, "attempt":check["attempt"]}),
+    );
+    let flow = client.finish(off);
+    assert_eq!(flow["step"], "done", "{flow}");
+    hold.release();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(link(root.path(), &id).is_none());
+    assert!(!state.exists(), "a round wrote the old state file again");
+    assert_eq!(client.row(&id)["kind"], "off");
+}
