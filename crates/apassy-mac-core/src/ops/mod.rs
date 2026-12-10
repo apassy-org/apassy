@@ -14,23 +14,6 @@ macro_rules! stateless_domain {
     };
 }
 
-macro_rules! empty_domain {
-    () => {
-        stateless_domain!();
-
-        pub(super) const OPS: &[&str] = &[];
-
-        pub(super) fn call(
-            _state: &State,
-            _host: &std::sync::Mutex<apassy::host::Host>,
-            _op: &str,
-            _input: &str,
-        ) -> super::Result<super::Reply> {
-            Err(super::Error::invalid_input())
-        }
-    };
-}
-
 mod agents;
 mod cards;
 mod connect;
