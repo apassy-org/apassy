@@ -378,6 +378,8 @@ pub(crate) fn authorize_prompted(
         match gate.authorize_deferred(action.clone(), OwnerCheck::Passphrase(passphrase), cancel) {
             Err(OwnerAuthError::WrongPassphrase | OwnerAuthError::EmptyPassphrase) => {
                 error = Some("wrong_passphrase");
+                // A submitted passphrase is an owner action: the next prompt is the owner's.
+                automatic = false;
             }
             result => return result,
         }

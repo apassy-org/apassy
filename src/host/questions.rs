@@ -201,6 +201,7 @@ impl RunChecks {
     pub(super) fn post_priority_card(
         &self,
         card: &Arc<super::cards::Pending>,
+        owner_acted: bool,
     ) -> Option<(u64, AuthCancel)> {
         let state = self.0.upgrade()?;
         let mut state = lock(&state);
@@ -208,6 +209,10 @@ impl RunChecks {
             .priority_cards
             .retain(|card| card.upgrade().is_some_and(|card| card.showing()));
         state.priority_cards.push(Arc::downgrade(card));
+        // A check that the owner acted on (for example a submitted passphrase) stays theirs.
+        if owner_acted {
+            return None;
+        }
         let attempt = state
             .attempt
             .take_if(|attempt| attempt.checking() && attempt.automatic && !attempt.committing)?;
@@ -1462,6 +1467,41 @@ mod tests {
             fixture.queue.invalidate_all();
             assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
         }
+    }
+
+    #[test]
+    fn a_wrong_passphrase_keeps_the_next_prompt_the_owners() {
+        use super::super::owner_prompt::PromptOutcome;
+        let fixture = ServicePriorityFixture::new();
+        let (run, waiter) = wait(&fixture.queue, "Test agent", Duration::from_secs(30));
+        fixture.start_run(&run, true).unwrap();
+        let touch = fixture.event("check");
+        assert!(fixture.prompt.finish(
+            touch["check_id"].as_str().unwrap(),
+            PromptOutcome::Unavailable
+        ));
+        let field = fixture.event("check");
+        assert_eq!(field["method"], "passphrase");
+        assert!(!fixture.prompt.busy_after_click());
+        assert!(fixture.prompt.finish(
+            field["check_id"].as_str().unwrap(),
+            PromptOutcome::Passphrase("synthetic wrong passphrase".to_owned().into())
+        ));
+        let retry = fixture.event("check");
+        assert_eq!(retry["error"], "wrong_passphrase");
+        // The owner submitted a passphrase, so the retry is theirs and a card does not take it.
+        assert!(fixture.prompt.busy_after_click());
+        assert!(fixture.cards.is_busy());
+        let _ticket = fixture.post(false);
+        let snapshot = serde_json::to_value(fixture.cards.snapshot()).unwrap();
+        assert!(snapshot["interrupted_run"].is_null());
+        assert!(fixture.prompt.finish(
+            retry["check_id"].as_str().unwrap(),
+            PromptOutcome::Cancelled
+        ));
+        fixture.desk.shutdown();
+        fixture.queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
     }
 
     #[test]

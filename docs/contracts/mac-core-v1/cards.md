@@ -25,6 +25,18 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 - `interrupted_run`. The run ID whose automatic check ended or was blocked
   before it started for a service card, or null. Cards with `priority: true` go in front of this run. The run stays
   in the queue.
+- `interruption`. A number that grows each time Rust records an interruption, or
+  null when `interrupted_run` is null. Two interruptions of the same run have
+  different numbers, so the panel acts on each one once. The panel does not
+  leave a run that the owner opened from the menu or a notification. See
+  [fixtures/cards.json](fixtures/cards.json).
+
+The first row of a group of target rows (`destinations`, `origin`, `recipient`,
+or `target`) has the label; the next rows of the group have an empty label. The
+panel shows the count in the label, for example "Destinations (10)". If the card
+body does not fit, Allow and the automatic check wait until the last target
+value, including the last untyped fact, was visible. Deny, Later, and Close do
+not wait.
 
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
 The reply contains `state: "checking"` and the numeric `attempt` ID. The
@@ -47,7 +59,8 @@ its commit. Selecting Use Passphrase, first entering text, or submitting the
 passphrase makes an automatic check the owner's. An untouched automatic check
 and a local list entry that only waits do not make the desk busy.
 
-Posting more than 256 facts returns `Denied`. The core keeps all facts for a
+Posting more than 256 facts returns `Denied`, which the service sees like an
+owner refusal. The core keeps all facts for a
 card that fits this count. If a target value exceeds the display limit of 2,000
 characters, `can_allow` is false and Rust refuses Allow. An untyped service
 fact can contain a target, so the same limit applies to every service fact.

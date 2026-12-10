@@ -261,6 +261,8 @@ struct State {
     local_read_pending: bool,
     run_checks: Option<RunChecks>,
     interrupted_run: Option<u64>,
+    /// Grows with each recorded interruption, so the panel can tell two apart.
+    interruption: u64,
 }
 
 #[derive(Clone)]
@@ -289,6 +291,7 @@ pub struct CardSnapshot {
     questions: Vec<CardView>,
     attempt: Option<AttemptView>,
     interrupted_run: Option<u64>,
+    interruption: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -383,6 +386,11 @@ impl State {
         let count = self.waiting.len();
         self.waiting.retain(|_, pending| pending.waiting());
         self.waiting.len() != count
+    }
+
+    fn interrupt(&mut self, run: u64) {
+        self.interrupted_run = Some(run);
+        self.interruption += 1;
     }
 
     fn end(&mut self) {
@@ -494,12 +502,20 @@ impl CardDesk {
             epoch,
             status: Mutex::new(Status::Waiting),
         });
+        let owner_acted = panel
+            .as_ref()
+            .is_some_and(|panel| panel.prompt.busy_after_click());
         let interruption = pending
             .can_interrupt_run()
-            .then(|| state.run_checks.as_ref()?.post_priority_card(&pending))
+            .then(|| {
+                state
+                    .run_checks
+                    .as_ref()?
+                    .post_priority_card(&pending, owner_acted)
+            })
             .flatten();
         if let Some((id, _)) = &interruption {
-            state.interrupted_run = Some(*id);
+            state.interrupt(*id);
         }
         drop(state);
         if let Some((_, cancel)) = interruption {
@@ -521,7 +537,7 @@ impl CardDesk {
         {
             return;
         }
-        state.interrupted_run = Some(id);
+        state.interrupt(id);
         let panel = state.panel.clone();
         drop(state);
         if let Some(panel) = panel {
@@ -658,7 +674,7 @@ impl CardDesk {
     }
 
     pub fn snapshot(&self) -> CardSnapshot {
-        let (waiting, attempt, interrupted_run, prompt_busy) = {
+        let (waiting, attempt, interrupted_run, interruption, prompt_busy) = {
             let state = self.state();
             let waiting: Vec<_> = state
                 .waiting
@@ -669,6 +685,7 @@ impl CardDesk {
                 waiting,
                 state.attempt.as_ref().map(|active| active.view.clone()),
                 state.interrupted_run,
+                state.interruption,
                 state
                     .panel
                     .as_ref()
@@ -751,6 +768,7 @@ impl CardDesk {
             questions,
             attempt,
             interrupted_run,
+            interruption: interrupted_run.map(|_| interruption),
         }
     }
 
@@ -1241,6 +1259,45 @@ mod tests {
         assert_eq!(card["title"], literal);
         assert_eq!(card["facts"].as_array().unwrap().len(), 1);
         assert_eq!(card["warnings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn each_interruption_of_one_run_has_its_own_generation() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../docs/contracts/mac-core-v1/fixtures/cards.json"
+        ))
+        .unwrap();
+        let expected = &fixture["interrupted"]["reply"]["result"];
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        let _ticket = desk.post(Card {
+            source: "browser",
+            title: "Fill a login".into(),
+            facts: vec!["Account: owner@example.test".into()],
+            action: OwnerAction::FillLogin {
+                item_id: 1,
+                login: "Login".into(),
+                origin: "https://example.test".into(),
+            },
+            ..card()
+        });
+        let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+        assert!(snapshot["interrupted_run"].is_null());
+        assert!(snapshot["interruption"].is_null());
+
+        // Card C1 ends and C2 arrives between two reads: the run is the same, the generation is not.
+        desk.state().interrupt(7);
+        let first = serde_json::to_value(desk.snapshot()).unwrap();
+        desk.state().interrupt(7);
+        let mut second = serde_json::to_value(desk.snapshot()).unwrap();
+        assert_eq!(first["interrupted_run"], 7);
+        assert_eq!(second["interrupted_run"], 7);
+        assert_ne!(first["interruption"], second["interruption"]);
+
+        // The shape matches the shared contract fixture.
+        second["questions"][0]["id"] = expected["questions"][0]["id"].clone();
+        second["questions"][0]["seconds_left"] = expected["questions"][0]["seconds_left"].clone();
+        assert_eq!(&second, expected);
     }
 
     #[test]
