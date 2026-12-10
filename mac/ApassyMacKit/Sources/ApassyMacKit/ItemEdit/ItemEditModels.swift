@@ -137,8 +137,16 @@ public struct ItemAnswer: Codable, Equatable, Identifiable, Sendable {
 public struct ItemReviewSettings: Codable, Equatable, Sendable {
     public let digest: String
     public let declaration: String?
+    /// The name of the environment variable.
     public let variable: String?
+    /// What the variable gets, for example "Gets the field Token".
+    public let variableField: String?
     public let connector: String?
+
+    enum CodingKeys: String, CodingKey {
+        case digest, declaration, variable, connector
+        case variableField = "variable_field"
+    }
 }
 
 public struct ItemActions: Codable, Equatable, Sendable {

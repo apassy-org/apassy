@@ -184,9 +184,10 @@ fn restored_credential_requires_review_before_the_broker_offers_a_run() {
     assert_eq!(review()["items"][0]["id"], item);
 
     let actions = || mac.ok(json!({"op":"item_actions","id":item}));
+    assert_eq!(actions()["review"]["variable"], "REVIEW_TEST_KEY");
     assert_eq!(
-        actions()["review"]["variable"],
-        "Variable REVIEW_TEST_KEY gets the field Token"
+        actions()["review"]["variable_field"],
+        "Gets the field Token"
     );
     let shown = actions();
     let confirm_request = |shown: &Value| {

@@ -329,7 +329,8 @@ final class FakeItemEdit: Sendable {
     private static let sampleReview = ItemReviewSettings(
         digest: "synthetic-review-settings",
         declaration: "Production · Read only · Payments",
-        variable: "Variable STRIPE_SECRET_KEY gets the field Token",
+        variable: "STRIPE_SECRET_KEY",
+        variableField: "Gets the field Token",
         connector: "https://api.stripe.com"
     )
 

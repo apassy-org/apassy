@@ -30,7 +30,6 @@ struct EmptyVaultView: View {
         .task(id: filtered) {
             if !filtered, let agents, !agents.loaded { await agents.reload() }
         }
-
     }
 }
 

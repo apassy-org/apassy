@@ -66,7 +66,14 @@ struct ItemReviewSection: View {
                     .foregroundStyle(.secondary)
             }
             LabeledContent("Declaration", value: settings.declaration ?? "None")
-            LabeledContent("Environment variable", value: settings.variable ?? "None")
+            LabeledContent("Environment variable") {
+                VStack(alignment: .trailing, spacing: DS.s0_5) {
+                    Text(settings.variable ?? "None")
+                    if let field = settings.variableField {
+                        Text(field).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
             LabeledContent("Connector", value: settings.connector ?? "None")
             if let message = model.reviewMessage {
                 Text(message).foregroundStyle(Color.warningText)

@@ -12,7 +12,10 @@ use crate::vault::{EnvDelivery, Vault, VaultResult, providers};
 pub struct ReviewSettings {
     pub(crate) digest: String,
     declaration: Option<String>,
+    /// The name of the environment variable.
     variable: Option<String>,
+    /// What the variable gets, for a second line under the name.
+    variable_field: Option<String>,
     connector: Option<String>,
 }
 
@@ -108,22 +111,25 @@ fn settings(vault: &Vault, id: u64) -> VaultResult<Option<ReviewSettings>> {
             declaration.project
         )
     });
-    let variable = binding.map(|binding| {
-        let delivery = binding
-            .delivery
-            .history_text()
-            .map_or_else(String::new, |text| format!(" · {text}"));
-        let field = field_label(&binding.field);
-        format!(
-            "Variable {} gets the field {field}{delivery}",
-            binding.env_name
-        )
-    });
+    let (variable, variable_field) = binding
+        .map(|binding| {
+            let delivery = binding
+                .delivery
+                .history_text()
+                .map_or_else(String::new, |text| format!(" · {text}"));
+            let field = field_label(&binding.field);
+            (
+                binding.env_name,
+                format!("Gets the field {field}{delivery}"),
+            )
+        })
+        .unzip();
     let connector = destination.map(|connector| connector.base_url);
     Ok(Some(ReviewSettings {
         digest,
         declaration,
         variable,
+        variable_field,
         connector,
     }))
 }

@@ -8,7 +8,7 @@
 | --- | --- |
 | `answers` | Active answers with `id`, `project`, `duration`, `scope`, and `action`. Duration is `until_lock`, `for_24_hours`, or `always`. |
 | `always_ask` | Boolean state of the credential rule. |
-| `review` | Null, or the `declaration`, `variable`, and `connector` to review, with an opaque `digest` for the settings shown. A setting that has no value is null. |
+| `review` | Null, or the `declaration`, `variable`, `variable_field`, and `connector` to review, with an opaque `digest` for the settings shown. `variable` is the name of the environment variable, for example `STRIPE_SECRET_KEY`. `variable_field` says what it gets, for example `Gets the field Token`. A setting that has no value is null. |
 
 These operations take the credential `id` and `revision`. They use `item_attempt`, `item_cancel`, and owner checks with subject `item`.
 
