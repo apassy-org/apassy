@@ -66,6 +66,22 @@ struct Target {
     foreign_store: bool,
 }
 
+impl Prepared {
+    /// What [`Feed::poll`] hands to the relays is the same as in `other`. Each job sends
+    /// one, also a plain read of the shares, and the same again changes nothing.
+    fn same_as(&self, other: &Self) -> bool {
+        self.listed == other.listed
+            && self.signed_endings == other.signed_endings
+            && self.targets.len() == other.targets.len()
+            && self.targets.iter().zip(&other.targets).all(|(a, b)| {
+                a.linked.id == b.linked.id
+                    && a.linked.link == b.linked.link
+                    && a.deleted == b.deleted
+                    && a.foreign_store == b.foreign_store
+            })
+    }
+}
+
 enum Reply {
     Prepared(Session, Prepared),
     Done {
@@ -97,6 +113,8 @@ pub struct Feed {
     relays: BTreeMap<String, RelayLink>,
     checks: HeadChecks,
     shares: Option<Box<ShareStatus>>,
+    /// How many share reads [`Self::poll`] took. For tests.
+    share_reads: u64,
 }
 
 impl Feed {
@@ -142,10 +160,17 @@ impl Feed {
             relays: BTreeMap::new(),
             checks: HeadChecks::default(),
             shares: None,
+            share_reads: 0,
         }
     }
 
     /// Ask the feed to refresh on its next poll.
+    /// How many share reads the feed took. For tests.
+    #[doc(hidden)]
+    pub fn share_reads(&self) -> u64 {
+        self.share_reads
+    }
+
     pub fn wake(&mut self) {
         self.next = None;
         self.next_shares = None;
@@ -207,9 +232,10 @@ impl Feed {
         self.wake();
     }
 
-    fn take_replies(&mut self) -> (bool, bool) {
-        let mut changed = false;
-        let mut shares_read = false;
+    /// The replies of the jobs: whether the relays need the account again, whether that
+    /// starts the sync schedule again, and whether the shares were read.
+    fn take_replies(&mut self) -> Taken {
+        let mut taken = Taken::default();
         while let Ok(reply) = self.replies.try_recv() {
             match reply {
                 Reply::Prepared(session, prepared) if Some(&session) == self.session.as_ref() => {
@@ -219,8 +245,14 @@ impl Feed {
                         self.seen = prepared.seen;
                         self.listed = Some(prepared.listed.clone());
                     }
+                    // Each job sends one: the relays get it again, but the same one does
+                    // not start the schedule again.
+                    taken.changed = true;
+                    taken.restart |= !self
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|before| before.same_as(&prepared));
                     self.prepared = Some(prepared);
-                    changed = true;
                 }
                 Reply::Done {
                     session,
@@ -233,7 +265,9 @@ impl Feed {
                     }
                     match plan {
                         Ok(Some(plan)) => {
-                            changed |= self.plan != Some(plan);
+                            let new = self.plan != Some(plan);
+                            taken.changed |= new;
+                            taken.restart |= new;
                             self.plan = Some(plan);
                         }
                         Err(_) => {
@@ -244,15 +278,20 @@ impl Feed {
                         Ok(None) => {}
                     }
                     if let Some(shares) = shares {
-                        shares_read = true;
-                        changed |= self.shares.as_ref() != Some(&shares);
+                        taken.shares_read = true;
+                        taken.changed |= self.shares.as_ref() != Some(&shares);
+                        // Each read has new read times; only other news restarts.
+                        taken.restart |= !self
+                            .shares
+                            .as_ref()
+                            .is_some_and(|before| same_shares(before, &shares));
                         self.shares = Some(shares);
                     }
                 }
                 Reply::Prepared(..) => {}
             }
         }
-        (changed, shares_read)
+        taken
     }
 
     pub(crate) fn poll(&mut self, host: &mut Host) {
@@ -267,21 +306,32 @@ impl Feed {
             self.clear(host);
         }
         self.session = session;
-        let (mut changed, shares_read) = self.take_replies();
+        let Taken {
+            mut changed,
+            mut restart,
+            shares_read,
+        } = self.take_replies();
+        self.share_reads += u64::from(shares_read);
         let Some(session) = self.session.clone() else {
             return;
         };
         let Some(signer) = signer else {
             return;
         };
+        let mut newer_list = false;
         if self.prepared.is_some()
             && let Some(listed) = account.signers_after(&mut self.seen)
         {
             changed |= self.listed.as_ref() != Some(&listed);
+            restart |= self.listed.as_ref().map(|before| &before.policy) != Some(&listed.policy);
+            newer_list =
+                self.listed.as_ref().map(|before| before.verified_at) != Some(listed.verified_at);
             self.listed = Some(listed);
         }
 
         let statuses = host.sync.worker.statuses();
+        // A newer list matters to a store that waits for a signer the list lacks.
+        restart |= newer_list && statuses.values().any(is_unlisted_signer);
         let now = Instant::now();
         let mut check_due = false;
         let mut asked_list = false;
@@ -376,7 +426,7 @@ impl Feed {
             // A new policy or plan, or the list that a shared store waited for, starts the
             // schedule again. A plain read of the shares does not: it would end the
             // worker's backoff and waits each time.
-            if restarts_sync(changed, asked_list) {
+            if restarts_sync(restart, asked_list) {
                 host.sync.worker.reset();
             }
         }
@@ -513,15 +563,34 @@ fn prepare(
     )
 }
 
-/// Whether a round of the feed starts the sync schedule again: a new policy or plan, or
-/// the list that a shared store waited for. Not a plain read of the shares, which comes
-/// every 5 minutes while a window shows and would end the worker's backoff and waits.
-fn restarts_sync(changed: bool, asked_list: bool) -> bool {
-    changed || asked_list
+/// Whether a round of the feed starts the sync schedule again: news (a new policy, plan,
+/// store or share), or the list that a store waited for. Not a plain read of the shares,
+/// which comes every 5 minutes while a window shows and would end the worker's backoff
+/// and waits.
+fn restarts_sync(news: bool, asked_list: bool) -> bool {
+    news || asked_list
 }
 
 fn list_time(shared: bool, plain: Option<Instant>, share: Option<Instant>) -> Option<Instant> {
     if shared { share } else { plain }
+}
+
+/// What [`Feed::take_replies`] found.
+#[derive(Default)]
+struct Taken {
+    changed: bool,
+    restart: bool,
+    shares_read: bool,
+}
+
+/// The shares are the same but for when the lists were asked: a plain read again.
+fn same_shares(before: &ShareStatus, after: &ShareStatus) -> bool {
+    let unread = |status: &ShareStatus| ShareStatus {
+        read: BTreeMap::new(),
+        own_read: None,
+        ..status.clone()
+    };
+    unread(before) == unread(after)
 }
 
 fn note_list(relay: &RelaySync, shared: bool, plain: Option<Instant>, share: Option<Instant>) {
