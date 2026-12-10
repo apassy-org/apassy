@@ -744,16 +744,26 @@ import Testing
         await reply(fake, flowReply(1, kind: "create", step: "working"))
         await model.create(name: "Test Account", device: "Test Mac")
         // The core clears the flow (an unlock or a vault switch) before any snapshot shows it again.
-        await reply(fake, next == "none"
-                    ? #"{"ok":true,"result":{"state":"open","devices":[],"recovery":"unseen","shared_vaults":0,"synced_vaults":0,"only_device":false,"can_recover":false,"flow":null}}"#
-                    : flowReply(2, kind: "plans", step: "choose"))
+        let snapshot = next == "none"
+            ? #"{"ok":true,"result":{"state":"open","devices":[],"recovery":"unseen","shared_vaults":0,"synced_vaults":0,"only_device":false,"can_recover":false,"flow":null}}"#
+            : flowReply(2, kind: "plans", step: "choose")
+        let reads = CancelCount()
+        await fake.transport.register(op: "account") { _, _ in
+            reads.value += 1
+            return snapshot
+        }
         let cancels = CancelCount()
+        let readsAtCancel = CancelCount()
         await fake.transport.register(op: "account_cancel") { fake, _ in
             cancels.value += 1
+            readsAtCancel.value = reads.value
             return try fake.failure("busy", "An approved change is being sent.")
         }
         model.dismissSheet()
         try await eventually { cancels.value == 1 }
+        // The sheet is closed before the core answers `busy`: wait for the model to follow the attempt
+        // and to read the snapshot after it, or the check below passes before the model reopened the sheet.
+        try await eventually { reads.value > readsAtCancel.value }
         try await eventually { !model.isFinishing && model.sheet == nil }
         await model.reload()
         #expect(model.sheet == nil)
