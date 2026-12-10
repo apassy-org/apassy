@@ -57,4 +57,3 @@ The `id` of an account device is the part of its Devices row ID after
 `account:`. Read `removable` from the account snapshot.
 
 [Fixtures](fixtures/connect.json)
-

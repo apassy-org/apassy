@@ -20,6 +20,8 @@ use view::{FileState, View};
 
 const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const CHECKOUT_LIMIT: Duration = Duration::from_secs(30 * 60);
+// A quit waits this long for a running account request, such as a join poll.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 type Result<T> = std::result::Result<T, DeskError>;
 
@@ -378,7 +380,7 @@ enum Message {
 pub struct AccountDesk {
     shared: Arc<Shared>,
     sender: mpsc::Sender<Message>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<(JoinHandle<()>, mpsc::Receiver<()>)>>,
 }
 
 impl AccountDesk {
@@ -404,10 +406,16 @@ impl AccountDesk {
         });
         let (sender, receiver) = mpsc::channel();
         let worker_state = Arc::clone(&shared);
+        // The worker drops `ended` when it returns.
+        let (ended, end) = mpsc::channel::<()>();
         let worker = thread::Builder::new()
             .name("apassy-account".to_owned())
-            .spawn(move || work::run(worker_state, receiver))
-            .ok();
+            .spawn(move || {
+                let _ended = ended;
+                work::run(worker_state, receiver);
+            })
+            .ok()
+            .map(|worker| (worker, end));
         Self {
             shared,
             sender,
@@ -632,9 +640,17 @@ impl AccountDesk {
         let _ = self.sender.send(Message::Stop);
     }
 
+    /// Stop and wait at most `SHUTDOWN_LIMIT` for a running request. A request
+    /// that ends later changes nothing: the stopped desk refuses its result. A
+    /// pending join stays on disk and resumes at the next start.
     pub fn shutdown(&self) {
         self.stop();
-        if let Some(worker) = lock(&self.worker).take() {
+        if let Some((worker, end)) = lock(&self.worker).take()
+            && !matches!(
+                end.recv_timeout(SHUTDOWN_LIMIT),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            )
+        {
             let _ = worker.join();
         }
     }
@@ -677,6 +693,28 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Shorten the owner checks of account flows in a debug build. Tests use it to
+/// reach the time limit of a check. Each test runs in its own process.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn limit_owner_checks_for_tests(limit: Option<Duration>) {
+    *lock(&CHECK_LIMIT_FOR_TESTS) = limit;
+}
+
+#[cfg(debug_assertions)]
+static CHECK_LIMIT_FOR_TESTS: Mutex<Option<Duration>> = Mutex::new(None);
+
+fn check_deadline(prompt: &OwnerPrompt) -> Duration {
+    let deadline = prompt.deadline();
+    #[cfg(debug_assertions)]
+    if let Some(limit) = *lock(&CHECK_LIMIT_FOR_TESTS)
+        && let Some(now) = crate::broker::approvals::owner_window::sleep_inclusive_now()
+    {
+        return deadline.min(now + limit);
+    }
+    deadline
 }
 
 pub use view::money;

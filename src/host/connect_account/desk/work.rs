@@ -17,6 +17,8 @@ const CHECKOUT_POLL: Duration = Duration::from_secs(3);
 const JOIN_POLL: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(60);
+// The feed refreshes often while another device can join or confirm.
+const WATCH_OTHER_DEVICE: Duration = Duration::from_secs(30 * 60);
 
 pub(super) fn run(shared: Arc<Shared>, receiver: mpsc::Receiver<Message>) {
     let mut worker = Worker {
@@ -198,16 +200,7 @@ impl Attempt {
         action: &OwnerAction,
         waiting: &[String],
     ) -> Result<OwnerProof> {
-        self.authorize_before(gate, action, waiting, self.shared.prompt.deadline())
-    }
-
-    fn authorize_before(
-        &self,
-        gate: &OwnerGate,
-        action: &OwnerAction,
-        waiting: &[String],
-        deadline: Duration,
-    ) -> Result<OwnerProof> {
+        let deadline = check_deadline(&self.shared.prompt);
         let epoch = self.scope.scope.epoch()?;
         self.check()?;
         let cancel = {
@@ -333,11 +326,17 @@ impl Worker {
         match job.command {
             Command::Begin(id, action) => {
                 let attempt = self.attempt(scope, id);
-                if let Err(error) = attempt
+                let changes_account = !matches!(
+                    action,
+                    Action::Plans | Action::Checkout { .. } | Action::Portal | Action::Join { .. }
+                );
+                match attempt
                     .check()
                     .and_then(|()| self.begin(&job.host, &attempt, action))
                 {
-                    attempt.complete(Err(error));
+                    Ok(()) if changes_account => self.feed(|feed| feed.wake()),
+                    Ok(()) => {}
+                    Err(error) => attempt.complete(Err(error)),
                 }
             }
             Command::Decide {
@@ -348,8 +347,12 @@ impl Worker {
                 let attempt = self.attempt(scope, attempt);
                 let result = self.decide(&job.host, &attempt, &join, confirm);
                 self.link = None;
+                let woke = result.is_ok();
                 attempt.complete(result);
                 self.next_refresh = Instant::now();
+                if woke {
+                    self.feed(|feed| feed.wake());
+                }
             }
             Command::Seen(id) => {
                 let attempt = id.map(|id| self.attempt(scope, id));
@@ -373,6 +376,18 @@ impl Worker {
                 self.shared.changed();
             }
         }
+    }
+
+    /// Change the schedule of the account feed. Only the Host lock is taken.
+    fn feed(&self, change: impl FnOnce(&mut super::super::feed::Feed)) {
+        let Some(host) = lock(&self.shared.host).upgrade() else {
+            return;
+        };
+        let mut host = lock(&host);
+        if let Some(feed) = host.account_feed() {
+            change(feed);
+        }
+        drop(host);
     }
 
     fn clear_auxiliary(&self, command: &Command) {
@@ -757,6 +772,7 @@ impl Worker {
                 attempt.show_code(SecretKind::Link, code, expires_at, None);
                 if attempt.active(&self.shared.state()) {
                     self.link = Some(Watching::new(attempt, link));
+                    self.feed(|feed| feed.watch_for(WATCH_OTHER_DEVICE));
                 }
             }
             Action::Remove { device } => self.revoke(host, attempt, local, Some(&device))?,
@@ -816,6 +832,7 @@ impl Worker {
         // Keep the worker's request until it observes any cancel that arrived
         // during start. It can then send a best-effort cancellation.
         self.join = Some(Watching::new(attempt, request));
+        self.feed(|feed| feed.watch_for(WATCH_OTHER_DEVICE));
     }
 
     fn poll_join(&mut self, scope: Generation) {
@@ -853,6 +870,7 @@ impl Worker {
                 // if the local UI cancelled while this poll was in progress.
                 self.install(scope, &local, *account, epoch);
                 self.refresh(scope);
+                self.feed(|feed| feed.wake());
                 if attempt.check().is_ok() {
                     let has_remote = self.remote_vaults(&attempt);
                     attempt.change(|flow| {
