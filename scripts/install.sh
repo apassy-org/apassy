@@ -300,7 +300,7 @@ build_app() {
   esac
 
   step "Build, sign, and check Apassy $TAG (this takes a few minutes)"
-  (cd "$SRC" && APASSY_SIGN_IDENTITY="$IDENTITY" scripts/build-app.sh) ||
+  (cd "$SRC" && APASSY_MAC_UI=egui APASSY_SIGN_IDENTITY="$IDENTITY" scripts/build-app.sh) ||
     fail "the build failed. The lines above say why. The clone stays in $SRC."
   [ -d "$SRC/target/Apassy.app" ] || fail "the build made no target/Apassy.app."
 }

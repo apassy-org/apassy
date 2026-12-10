@@ -20,6 +20,7 @@ public actor FakeTransport: CoreTransport {
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
         FakeTransport.cardsHandlers, FakeTransport.updatesHandlers, FakeTransport.toolsHandlers,
         FakeTransport.reviewHandlers, FakeTransport.remoteHandlers, FakeTransport.connectHandlers,
+        FakeTransport.noticesHandlers,
     ].reduce(into: [:]) { handlers, domain in
         for (op, handler) in domain {
             precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
@@ -53,6 +54,7 @@ public actor FakeTransport: CoreTransport {
     private var attempt: QuestionAttempt?
     private var check: OwnerCheck?
     private var preparingShutdown = false
+    var syntheticNotices: [Notice] = []
     private var nextAttempt: UInt64 = 0
     private var automatic = false
     private var touchFailures = 0
@@ -127,6 +129,7 @@ public actor FakeTransport: CoreTransport {
 
     public func prepareToClose() async {
         preparingShutdown = true
+        setNotices([])
         if let check {
             self.check = nil
             if let attempt { resolve(attempt, state: .failed) }
@@ -378,6 +381,7 @@ public actor FakeTransport: CoreTransport {
     }
 
     private func setState(_ state: Session.State) {
+        setNotices([])
         syntheticSessionRevision += 1
         if state == .locked, self.state == .unlocked {
             for question in waiting { end(question, kind: .vaultLocked) }

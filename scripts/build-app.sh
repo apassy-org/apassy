@@ -2,7 +2,7 @@
 # Build, sign, and verify target/Apassy.app.
 #
 # Layout:
-#   Apassy.app/Contents/MacOS/apassy          Rust desktop app (main executable)
+#   Apassy.app/Contents/MacOS/apassy          egui or SwiftUI main executable
 #   Apassy.app/Contents/MacOS/apassy-mcp      Rust MCP adapter for agents
 #   Apassy.app/Contents/MacOS/apassy-hook     Rust prompt hook for agents
 #   Apassy.app/Contents/MacOS/apassy-sandbox  Rust agent sandbox launcher
@@ -44,6 +44,9 @@
 # The helpers and the notifier answer only the signed Apassy app that contains
 # them (native/ApassyHelper/Caller.swift). The checks at the end start them through
 # a signed probe parent, and check the agent profile with the signed bundle.
+# Both variants run the smoke test and the main executable's profile refusal
+# check. The three --notify-check commands require an Apple team identity.
+# The manual notification check (n1-check.sh) and the installer use egui only.
 #
 # The AutoFill extension is a restricted entitlement. It needs a profile for
 # com.wydrox.apassy.autofill AND a profile for the main app com.wydrox.apassy
@@ -54,14 +57,19 @@
 # entitlement without its profile, and a bridge without the extension does
 # nothing. The profile checks are in scripts/build-credential-provider.sh, not here.
 #
-# Usage: scripts/build-app.sh [--provision]
+# Usage: scripts/build-app.sh [--provision] [--check-commands]
 #   --provision   Before the build, run Xcode automatic signing
 #                 (xcodebuild -allowProvisioningUpdates) to register the App ID
 #                 and download a development profile. This needs an Apple ID
 #                 in Xcode > Settings > Accounts.
+#   --check-commands
+#                 Run the CI command and window checks on the unmarked Xcode
+#                 Release bundle before SwiftUI assembly. Requires a source build.
 #
 # Environment:
-#   APASSY_SIGN_IDENTITY     codesign identity (SHA-1 or name). Default: the
+#   APASSY_MAC_UI            egui (default) or swiftui (requires macOS 26).
+#   APASSY_SIGN_IDENTITY     codesign identity (SHA-1 or name). Use - for an
+#                            ad hoc assembly check. Default: the
 #                            only valid "Apple Development" identity. A
 #                            "Developer ID Application" identity signs with a
 #                            secure timestamp, as notarization needs
@@ -96,8 +104,11 @@
 #                            (com.wydrox.apassy) with the AutoFill capability.
 #   APASSY_REQUIRE_PROVIDER  set to 1 to fail unless the build includes the
 #                            extension, signed with both valid profiles.
-#   APASSY_PREBUILT_DIR      directory of the verified CI release artifact.
-#                            Skips only the Rust build. Requires Python 3.11+,
+#   APASSY_PREBUILT_DIR      directory of a verified artifact for APASSY_MAC_UI.
+#                            Schema 1 is accepted for egui.
+#                            Skips the Rust and Xcode builds. Native helper builds,
+#                            assembly, signing, and checks still run.
+#                            Requires Python 3.11+,
 #                            APASSY_BUILD_DATE, APASSY_BUILD_COMMIT, and
 #                            APASSY_PREBUILT_RUN_ID / APASSY_PREBUILT_RUN_ATTEMPT.
 #
@@ -124,9 +135,11 @@ NATIVE_OUT="$ROOT/target/native"
 DEPLOYMENT_TARGET="15.0"
 
 PROVISION=0
+CHECK_COMMANDS=0
 for arg in "$@"; do
   case "$arg" in
     --provision) PROVISION=1 ;;
+    --check-commands) CHECK_COMMANDS=1 ;;
     -h|--help) awk 'NR > 1 && /^#/ {print; next} NR > 1 {exit}' "$0"; exit 0 ;;
     *) echo "build-app: unknown option: $arg" >&2; exit 2 ;;
   esac
@@ -137,10 +150,20 @@ case "${APASSY_REQUIRE_PROVIDER:-0}" in
   0|1) ;;
   *) echo "build-app: APASSY_REQUIRE_PROVIDER must be 0 or 1" >&2; exit 2 ;;
 esac
+MAC_UI="${APASSY_MAC_UI-egui}"
+case "$MAC_UI" in
+  egui|swiftui) ;;
+  *) echo "build-app: APASSY_MAC_UI must be egui or swiftui" >&2; exit 2 ;;
+esac
 
 step() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nbuild-app: FAILED: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'build-app: WARNING: %s\n' "$*" >&2; }
+
+if [ "$CHECK_COMMANDS" = "1" ]; then
+  [ "$MAC_UI" = "swiftui" ] && [ -z "${APASSY_PREBUILT_DIR:-}" ] \
+    || fail "--check-commands requires a SwiftUI source build"
+fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/apassy-build.XXXXXX")"
 # Each other scratch folder goes into CLEANUP right after its mktemp, so a failure
@@ -153,7 +176,7 @@ trap cleanup EXIT
 step "Check the host and tools"
 [ "$(uname -s)" = "Darwin" ] || fail "this script runs on macOS only"
 [ "$(uname -m)" = "arm64" ] || fail "this script builds for arm64 only"
-for tool in xcrun codesign security plutil openssl file python3 /usr/libexec/PlistBuddy; do
+for tool in xcrun vtool codesign security plutil openssl file python3 /usr/libexec/PlistBuddy; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool: $tool"
 done
 if [ -n "${APASSY_PREBUILT_DIR:-}" ]; then
@@ -168,9 +191,19 @@ echo "SDK: $SDK"
 
 # ---------------------------------------------------------------- identity
 step "Select the signing identity"
+if [ "${APASSY_SIGN_IDENTITY:-}" = "-" ]; then
+  [ "$PROVISION" = "0" ] || fail "ad hoc signing does not support --provision"
+  [ -z "${APASSY_KEYCHAIN_PROFILE:-}${APASSY_AUTOFILL_PROFILE:-}${APASSY_PROVIDER_APP_PROFILE:-}" ] \
+    || fail "ad hoc signing does not support provisioning profiles"
+  SIGN_SHA1="-"
+  SIGN_NAME="ad hoc"
+  CERT_TEAM=""
+  SIGN_TEAM="not set"
+  SIGN_TIMESTAMP="--timestamp=none"
+  echo "Identity: $SIGN_NAME"
+else
 IDENTITIES="$(security find-identity -v -p codesigning)"
 if [ -n "${APASSY_SIGN_IDENTITY:-}" ]; then
-  [ "$APASSY_SIGN_IDENTITY" != "-" ] || fail "ad hoc signing is not supported. Use an Apple Development identity."
   SIGN_ID="$APASSY_SIGN_IDENTITY"
 else
   MATCHES="$(printf '%s\n' "$IDENTITIES" | grep '"Apple Development: ' || true)"
@@ -200,9 +233,13 @@ case "$SIGN_NAME" in
   "Developer ID Application: "*) SIGN_TIMESTAMP="--timestamp" ;;
   *) SIGN_TIMESTAMP="--timestamp=none" ;;
 esac
+SIGN_TEAM="$CERT_TEAM"
+fi
 
 # ---------------------------------------------------------------- profile
-MAC_UDID="$(system_profiler SPHardwareDataType | awk -F': ' '/Provisioning UDID/ {print $2}')"
+if [ "$SIGN_SHA1" != "-" ]; then
+  MAC_UDID="$(system_profiler SPHardwareDataType | awk -F': ' '/Provisioning UDID/ {print $2}')"
+fi
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null; }
@@ -265,7 +302,7 @@ if [ -n "${APASSY_KEYCHAIN_PROFILE:-}" ]; then
   RESULT="$(check_profile "$APASSY_KEYCHAIN_PROFILE")" || fail "APASSY_KEYCHAIN_PROFILE is not usable: $RESULT"
   PROFILE="$APASSY_KEYCHAIN_PROFILE"
   TEAM_ID="$RESULT"
-else
+elif [ "$SIGN_SHA1" != "-" ]; then
   BEST_EXPIRY=""
   for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles"; do
     [ -d "$dir" ] || continue
@@ -376,17 +413,17 @@ else
   BUILD_DATE=""
   warn "git cannot name the commit. The app has no build identity and updates only to a higher version."
 fi
-RUST_BIN_DIR="$ROOT/target/release"
-# The file in RUST_BIN_DIR that becomes Contents/MacOS/apassy. The CI artifact names it
-# `apassy` already (scripts/ci-release-artifact.py); a local build names it `apassy-app`.
-MAIN_EXE_SOURCE="apassy"
+CARGO_OUT="${CARGO_TARGET_DIR:-"$ROOT/target"}"
+RUST_BIN_DIR="$CARGO_OUT/release"
+SWIFT_RESOURCE_DIR=""
+SWIFT_RESOURCE_BUNDLE="ApassyMacKit_ApassyMacKit.bundle"
 verify_prebuilt() {
   [ -n "$BUILD_COMMIT" ] || fail "the prebuilt artifact requires a git commit"
   [ "${APASSY_BUILD_COMMIT:-}" = "$BUILD_COMMIT" ] || fail "APASSY_BUILD_COMMIT does not match git HEAD"
   [ -n "${APASSY_BUILD_DATE:-}" ] || fail "the prebuilt artifact requires APASSY_BUILD_DATE"
   [ -n "${APASSY_PREBUILT_RUN_ID:-}" ] || fail "the prebuilt artifact requires APASSY_PREBUILT_RUN_ID"
   [ -n "${APASSY_PREBUILT_RUN_ATTEMPT:-}" ] || fail "the prebuilt artifact requires APASSY_PREBUILT_RUN_ATTEMPT"
-  python3 "$ROOT/scripts/ci-release-artifact.py" verify \
+  APASSY_MAC_UI="$MAC_UI" python3 "$ROOT/scripts/ci-release-artifact.py" verify \
     --directory "$APASSY_PREBUILT_DIR" --commit "$BUILD_COMMIT" --date "$BUILD_DATE" \
     --run-id "$APASSY_PREBUILT_RUN_ID" --run-attempt "$APASSY_PREBUILT_RUN_ATTEMPT" \
     || fail "the prebuilt release artifact did not pass verification"
@@ -394,13 +431,34 @@ verify_prebuilt() {
 if [ -n "${APASSY_PREBUILT_DIR:-}" ]; then
   verify_prebuilt
   RUST_BIN_DIR="$APASSY_PREBUILT_DIR"
+  MAIN_EXE_SOURCE="$RUST_BIN_DIR/apassy"
+  SWIFT_RESOURCE_DIR="$RUST_BIN_DIR"
+elif [ "$MAC_UI" = "swiftui" ]; then
+  [ -n "$BUILD_COMMIT" ] || fail "the SwiftUI build requires a git commit"
+  step "Build the SwiftUI executable and Rust tools (Release)"
+  scripts/mac-project.sh
+  RUST_BIN_DIR="$TMP/mac-core"
+  xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Release \
+    -destination 'platform=macOS' -derivedDataPath "$TMP/derived-data" \
+    "APASSY_MAC_CORE_BUILD_DIR=$RUST_BIN_DIR" "CARGO_TARGET_DIR=$CARGO_OUT" \
+    "APASSY_BUILD_COMMIT=$BUILD_COMMIT" "APASSY_BUILD_DATE=$BUILD_DATE" \
+    "APASSY_KEYCHAIN_BUNDLE_ID=$KEYCHAIN_APP_ID" \
+    CODE_SIGNING_ALLOWED=NO ENABLE_DEBUG_DYLIB=NO build
+  SWIFT_CONTENTS="$TMP/derived-data/Build/Products/Release/Apassy Next.app/Contents"
+  MAIN_EXE_SOURCE="$SWIFT_CONTENTS/MacOS/apassy"
+  SWIFT_RESOURCE_DIR="$SWIFT_CONTENTS/Resources"
+  [ -z "$(find "$SWIFT_CONTENTS" -name '*.dylib' -print -quit)" ] \
+    || fail "the SwiftUI build contains a dylib"
+  if [ "$CHECK_COMMANDS" = "1" ]; then
+    scripts/check-mac-app-commands.sh "$MAIN_EXE_SOURCE"
+  fi
 else
   step "Build the Rust binaries (release)"
-  APASSY_BUILD_COMMIT="$BUILD_COMMIT" APASSY_BUILD_DATE="$BUILD_DATE" \
+  MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" APASSY_BUILD_COMMIT="$BUILD_COMMIT" APASSY_BUILD_DATE="$BUILD_DATE" \
     cargo build --release --locked -p apassy -p apassy-app --features apassy/desktop,apassy/vault --bin apassy-app --bin apassy-mcp --bin apassy-hook --bin apassy-sandbox --bin apassy-browser-host
   # The window with the Mac's own node (crates/apassy-app) is the main executable
   # `apassy`. The root `apassy` target has no node and is not shipped.
-  MAIN_EXE_SOURCE="apassy-app"
+  MAIN_EXE_SOURCE="$RUST_BIN_DIR/apassy-app"
 fi
 
 step "Build the Swift helper"
@@ -465,6 +523,10 @@ fill_plist() { # template, output
   if grep -q '\$(' "$2"; then fail "unfilled variable in $2"; fi
 }
 fill_plist packaging/Info.plist "$APP/Contents/Info.plist"
+if [ "$MAC_UI" = "swiftui" ]; then
+  /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 26.0" \
+    -c "Add :ApassyMacUI string swiftui" "$APP/Contents/Info.plist" >/dev/null
+fi
 # The build identity in the signed Info.plist. An update of the same version
 # must be a later build (docs/operations/updates.md).
 if [ -n "$BUILD_COMMIT" ]; then
@@ -484,12 +546,18 @@ printf 'APPL????' >"$NT_APP/Contents/PkgInfo"
 if [ -n "${APASSY_PREBUILT_DIR:-}" ]; then
   verify_prebuilt
 fi
-cp "$RUST_BIN_DIR/$MAIN_EXE_SOURCE" "$APP/Contents/MacOS/apassy"
+cp "$MAIN_EXE_SOURCE" "$APP/Contents/MacOS/apassy"
 cp "$RUST_BIN_DIR/apassy-mcp" "$RUST_BIN_DIR/apassy-hook" \
   "$RUST_BIN_DIR/apassy-sandbox" "$RUST_BIN_DIR/apassy-browser-host" "$APP/Contents/MacOS/"
 # The launcher reads the profile from Resources without the repository or a
 # profile flag. The app signature seals this resource.
 mkdir -p "$APP/Contents/Resources"
+if [ "$MAC_UI" = "swiftui" ]; then
+  SWIFT_BUNDLE="$SWIFT_RESOURCE_DIR/$SWIFT_RESOURCE_BUNDLE"
+  [ -s "$SWIFT_BUNDLE/Contents/Resources/Assets.car" ] \
+    || fail "the Swift resource bundle has no Assets.car"
+  cp -R "$SWIFT_BUNDLE" "$APP/Contents/Resources/"
+fi
 cp sandbox/apassy-agent-host.sb "$APP/Contents/Resources/"
 # The browser extension (ADR 0021). The owner loads this folder with "Load
 # unpacked", so an update of the app updates the extension. The app signature
@@ -643,6 +711,10 @@ sign --entitlements "$APP_ENTITLEMENTS" "$APP"
 # ---------------------------------------------------------------- verify
 step "Verify the signatures"
 codesign --verify --deep --strict --verbose=2 "$APP"
+check_runtime_flag() {
+  grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\(([^,()]+,)*runtime([,)]|$)' "$TMP/info.txt" \
+    || fail "hardened runtime is off for $1"
+}
 SIGNED_CODE=("$APP" "$APP/Contents/MacOS/apassy-mcp" "$APP/Contents/MacOS/apassy-hook" "$APP/Contents/MacOS/apassy-sandbox" "$APP/Contents/MacOS/apassy-browser-host" "$APP/Contents/MacOS/apassy-browser-guard" "$APP/Contents/MacOS/apassy-helper" "$KC_APP" "$NT_APP")
 BRIDGE="$APP/Contents/MacOS/$BRIDGE_EXE"
 APPEX="$APP/Contents/PlugIns/$APPEX_NAME"
@@ -650,15 +722,15 @@ APPEX="$APP/Contents/PlugIns/$APPEX_NAME"
 for code in "${SIGNED_CODE[@]}"; do
   codesign --verify --strict "$code" 2>"$TMP/verify.txt" || { cat "$TMP/verify.txt" >&2; fail "$code does not verify (strict)"; }
   codesign -d --verbose=2 "$code" >"$TMP/info.txt" 2>&1
-  grep -q "flags=.*(runtime)" "$TMP/info.txt" || fail "hardened runtime is off for $code"
-  grep -q "TeamIdentifier=${CERT_TEAM:-}" "$TMP/info.txt" || fail "unexpected team for $code"
+  check_runtime_flag "$code"
+  grep -qx "TeamIdentifier=$SIGN_TEAM" "$TMP/info.txt" || fail "unexpected team for $code"
   echo "$(grep '^Identifier=' "$TMP/info.txt") $(grep '^CodeDirectory' "$TMP/info.txt" | grep -o 'flags=[^ ]*')"
 done
 # check_identifier CODE IDENTIFIER: the signing identifier and the exact team.
 check_identifier() {
   codesign -d --verbose=2 "$1" >"$TMP/info.txt" 2>&1
   grep -qx "Identifier=$2" "$TMP/info.txt" || fail "the signing identifier of $1 is not $2"
-  grep -qx "TeamIdentifier=${CERT_TEAM:-}" "$TMP/info.txt" || fail "the team of $1 is not ${CERT_TEAM:-unknown}"
+  grep -qx "TeamIdentifier=$SIGN_TEAM" "$TMP/info.txt" || fail "the team of $1 is not $SIGN_TEAM"
 }
 check_identifier "$APP" "$APP_ID"
 check_identifier "$NT_APP" "$NOTIFY_APP_ID"
@@ -776,7 +848,7 @@ while IFS= read -r -d '' code; do
   file -b "$code" | grep -q '^Mach-O' || continue
   PROGRAMS=$((PROGRAMS + 1))
   codesign -d --verbose=2 "$code" >"$TMP/info.txt" 2>&1 || fail "$code is not signed"
-  grep -q "flags=.*(runtime)" "$TMP/info.txt" || fail "hardened runtime is off for $code"
+  check_runtime_flag "$code"
   FOUND="$(forbidden_entitlements "$code" | tr '\n' ' ')"
   [ -z "$FOUND" ] || fail "$code has forbidden entitlements: $FOUND"
 done < <(find "$APP" -type f -print0)
@@ -789,18 +861,70 @@ esac
 echo "Hardened runtime on all $PROGRAMS programs. None has get-task-allow, disable-library-validation, allow-dyld-environment-variables, allow-unsigned-executable-memory, or allow-jit."
 
 # ---------------------------------------------------------------- self-check
-step "Run the signed programs"
+MAIN_EXE="$APP/Contents/MacOS/apassy"
+APP_PLIST="$APP/Contents/Info.plist"
+if [ "$MAC_UI" = "swiftui" ]; then
+  [ "$(plutil -extract ApassyMacUI raw -expect string -o - "$APP_PLIST")" = "swiftui" ] \
+    || fail "the SwiftUI app must have ApassyMacUI=swiftui"
+elif plutil -extract ApassyMacUI xml1 -o /dev/null "$APP_PLIST" 2>/dev/null; then
+  fail "the egui app must not have an ApassyMacUI key"
+fi
+MIN_OS="$(vtool -show-build "$MAIN_EXE" | awk '$1 == "minos" {print $2}')"
+PLIST_MIN_OS="$(plutil -extract LSMinimumSystemVersion raw -expect string -o - "$APP_PLIST")"
+[ "$MIN_OS" = "$PLIST_MIN_OS" ] \
+  || fail "the executable minos ($MIN_OS) does not match LSMinimumSystemVersion ($PLIST_MIN_OS)"
+echo "ok: $MAC_UI marker and minimum macOS $MIN_OS"
+
+if [ -n "$BUILD_COMMIT" ]; then
+  LC_ALL=C grep -aqF "$BUILD_COMMIT" "$MAIN_EXE" \
+    || fail "the app does not contain its build identity ($BUILD_COMMIT)"
+  echo "ok: the app names build $BUILD_COMMIT"
+fi
+if [ "$MAC_UI" = "swiftui" ]; then
+  [ -n "$BUILD_COMMIT" ] && LC_ALL=C grep -aqF "$BUILD_DATE" "$MAIN_EXE" \
+    || fail "the SwiftUI executable does not contain its build date"
+  [ -z "$(find "$APP" -name '*.dylib' -print -quit)" ] || fail "the SwiftUI app contains a dylib"
+fi
 check_output() { # label, output, pattern
   printf '%s\n' "$2" | grep -Eq "$3" || fail "$1: unexpected output: $2"
   echo "ok: $1"
 }
-"$APP/Contents/MacOS/apassy" --smoke-test >"$TMP/smoke.txt" 2>&1 || { cat "$TMP/smoke.txt" >&2; fail "apassy --smoke-test failed"; }
-echo "ok: apassy --smoke-test"
-if [ -n "$BUILD_COMMIT" ]; then
-  LC_ALL=C grep -aqF "$BUILD_COMMIT" "$APP/Contents/MacOS/apassy" \
-    || fail "the app does not contain its build identity ($BUILD_COMMIT)"
-  echo "ok: the app names build $BUILD_COMMIT"
+COMMAND_HOME="$TMP/command-home"
+COMMAND_DATA="$COMMAND_HOME/Library/Application Support/Apassy"
+mkdir -p "$COMMAND_DATA"
+app_command() {
+  HOME="$COMMAND_HOME" TMPDIR="$COMMAND_HOME" APASSY_DEBUG_DATA_DIR="$COMMAND_DATA" \
+    python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=30).returncode)' "$@"
+}
+SMOKE_EXE="$MAIN_EXE"
+if [ "$MAC_UI" = "swiftui" ] && [ "$SIGN_SHA1" = "-" ]; then
+  # Test the same executable without the bundle marker on the developer's Mac.
+  SMOKE_EXE="$TMP/apassy"
+  cp "$MAIN_EXE" "$SMOKE_EXE"
+  sign "$SMOKE_EXE"
 fi
+app_command "$SMOKE_EXE" --smoke-test >"$TMP/smoke.txt" 2>&1 || { cat "$TMP/smoke.txt" >&2; fail "apassy --smoke-test failed"; }
+echo "ok: apassy --smoke-test"
+
+step "Check the agent profile with the signed bundle"
+SANDBOX_BIN="$APP/Contents/MacOS/apassy-sandbox"
+PROFILE_DIR="$TMP/agent-profile"
+mkdir -p "$PROFILE_DIR/d"
+chmod 700 "$PROFILE_DIR/d"
+in_profile() {
+  HOME="$PROFILE_DIR" TMPDIR="$PROFILE_DIR" APASSY_DEBUG_DATA_DIR="$PROFILE_DIR/d" \
+    "$SANDBOX_BIN" --data-dir "$PROFILE_DIR/d" -- "$@"
+}
+if PROFILE_OUT="$(in_profile "$MAIN_EXE" --help 2>&1)"; then
+  fail "Contents/MacOS/apassy started in the agent profile: $PROFILE_OUT"
+fi
+check_output "the agent profile denies the start of Contents/MacOS/apassy" "$PROFILE_OUT" "Operation not permitted"
+
+if [ "$SIGN_SHA1" = "-" ]; then
+  echo "Skip --notify-check status, helper, and keychain. The native caller check requires an Apple team identity."
+  echo "Skip the other runtime checks of the team-signed bundle."
+else
+step "Run the team-signed programs"
 for tool in mcp hook; do
   check_output "apassy-$tool --version" "$("$APP/Contents/MacOS/apassy-$tool" --version)" "^apassy-$tool $VERSION$"
 done
@@ -980,6 +1104,10 @@ probe_app() {
     || fail "cannot copy the bundle to $1"
   cp "$APP/Contents/Info.plist" "$APP/Contents/PkgInfo" "$copy/Contents/" || fail "cannot copy the bundle to $1"
   cp "$TMP/caller-probe" "$copy/Contents/MacOS/apassy" || fail "cannot copy the probe to $1"
+  if [ "$MAC_UI" = "swiftui" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :ApassyMacUI" "$copy/Contents/Info.plist" >/dev/null \
+      || fail "cannot remove the SwiftUI marker from the caller probe"
+  fi
   sign --identifier "$2" --entitlements packaging/Apassy.entitlements "$copy" 2>/dev/null \
     || fail "cannot sign the scratch copy in $1"
   codesign --verify --deep --strict "$copy" 2>/dev/null || fail "the scratch copy in $1 is not valid"
@@ -1044,16 +1172,16 @@ check_output "notifier refuses a parent with another identifier" \
 # (crates/apassy-spawn) and resumes it only when the running code is the helper that this
 # signed bundle sealed (cdhash in CodeResources, checked against the kernel's signature of
 # the running app). The real app must accept its own notifier through that whole path.
-APP_NOTIFY="$("$APP/Contents/MacOS/apassy" --notify-check status 2>&1)" \
+APP_NOTIFY="$(app_command "$MAIN_EXE" --notify-check status 2>&1)" \
   || fail "the app refused its own notifier: $APP_NOTIFY"
 check_output "the app accepts the running notifier of its bundle" "$APP_NOTIFY" '^status authorization='
 # The same path for the Touch ID helper and the unlock helper. `ping` needs no owner and
-# reads no vault and no Keychain item. These runs need the signed build of this script
-# (it refuses ad hoc signing); an Apple Development identity is enough, and no window
+# reads no vault and no Keychain item. These runs need a team identity for signing
+# (an Apple Development identity is enough), and no window
 # opens. The app expects the keychain helper's identifier that its cargo build compiled
 # in (APASSY_KEYCHAIN_BUNDLE_ID, src/native/child_trust.rs), so an app from prebuilt
 # binaries with another ID fails here, not on the owner's Mac.
-APP_HELPER="$("$APP/Contents/MacOS/apassy" --notify-check helper 2>&1)" \
+APP_HELPER="$(app_command "$MAIN_EXE" --notify-check helper 2>&1)" \
   || fail "the app refused its own apassy-helper (Touch ID): $APP_HELPER"
 check_output "the app accepts the running apassy-helper of its bundle" "$APP_HELPER" \
   "^helper protocol=1 bundle_id=$APP_ID keychain_access_group=none$"
@@ -1062,7 +1190,7 @@ if [ "$KEYCHAIN_MODE" = "enabled" ]; then
 else
   KC_GROUP="none"
 fi
-APP_KEYCHAIN="$("$APP/Contents/MacOS/apassy" --notify-check keychain 2>&1)" \
+APP_KEYCHAIN="$(app_command "$MAIN_EXE" --notify-check keychain 2>&1)" \
   || fail "the app refused its own keychain helper (unlock): $APP_KEYCHAIN. This script signed it as $KEYCHAIN_APP_ID; the app expects the ID of APASSY_KEYCHAIN_BUNDLE_ID at its cargo build."
 check_output "the app accepts the running keychain helper of its bundle" "$APP_KEYCHAIN" \
   "^keychain protocol=1 bundle_id=$KEYCHAIN_APP_ID keychain_access_group=$KC_GROUP$"
@@ -1084,15 +1212,8 @@ if [ "$PROVIDER_MODE" = "included" ]; then
     "$(bridge_under "$PROBE" "$PROBE_APP/Contents/MacOS/$BRIDGE_EXE")" '"code":"no_extension"'
 fi
 
-step "Check the agent profile with the signed bundle"
-SANDBOX_BIN="$APP/Contents/MacOS/apassy-sandbox"
-PROFILE_DIR="$TMP/agent-profile"
-mkdir -p "$PROFILE_DIR/d"
-chmod 700 "$PROFILE_DIR/d"
-in_profile() {
-  "$SANDBOX_BIN" --data-dir "$PROFILE_DIR/d" -- "$@"
-}
-PROFILE_DENIED=("$KC_EXE" "$NT_EXE" "$H_EXE" "$APP/Contents/MacOS/apassy" "$APP/Contents/MacOS/apassy-browser-host" "$APP/Contents/MacOS/apassy-browser-guard")
+step "Check the agent profile with the helpers"
+PROFILE_DENIED=("$KC_EXE" "$NT_EXE" "$H_EXE" "$APP/Contents/MacOS/apassy-browser-host" "$APP/Contents/MacOS/apassy-browser-guard")
 [ "$PROVIDER_MODE" != "included" ] || PROFILE_DENIED+=("$BRIDGE" "$APPEX/Contents/MacOS/ApassyAutoFill")
 for program in "${PROFILE_DENIED[@]}"; do
   if PROFILE_OUT="$(printf '%s\n' '{"cmd":"ping"}' | in_profile "$program" 2>&1)"; then
@@ -1124,6 +1245,7 @@ KC_OUT="$(printf '%s\n' '{"cmd":"ping"}' '{"cmd":"keychain_exists","account":"bu
   | in_profile "$PROFILE_DIR/ApassyKeychain.app/Contents/MacOS/$KEYCHAIN_EXE")" \
   || fail "the keychain helper copy did not start in the agent profile"
 check_lines "keychain helper copy in the agent profile refuses the caller" "$KC_OUT" "$REFUSED" "$REFUSED"
+fi
 
 mv "$APP" "$OUT"
 rm -rf "$STAGE"

@@ -34,9 +34,10 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        // A band above the columns moves them down; an overlay or a safe-area inset would cover rows.
+        // Bands above the columns move them down; an overlay or a safe-area inset would cover rows.
         VStack(spacing: 0) {
             UpdatesBanner()
+            if model.session?.state == .unlocked { NoticesRoot() }
             columns
         }
         .defaultFocus($credentialListFocused, true)
