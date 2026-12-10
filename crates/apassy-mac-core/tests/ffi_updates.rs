@@ -165,7 +165,12 @@ impl UpdateSystem for FakeSystem {
         job: &TestInstallJob,
         exited: Option<ExitCallback>,
     ) -> Result<(), String> {
-        let node_stops = self.node_stops.lock().unwrap().as_ref().map(|stops| stops());
+        let node_stops = self
+            .node_stops
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|stops| stops());
         self.order.lock().unwrap().push(match node_stops {
             None => "installer",
             Some(0) => "installer while the node runs",
@@ -730,7 +735,7 @@ fn the_previous_installer_result_is_visible_until_dismissed() {
 /// A running remote node during a manual restart. The fakes are those of `ffi_remote.rs`.
 #[cfg(debug_assertions)]
 mod remote_node {
-    use super::{Client, FakeSystem, temp_dir};
+    use super::{Client, FakeSystem};
     use apassy::host::node::register_test_remote_node;
     use apassy::host::update::with_test_system;
     use apassy::node::NodeOptions;
@@ -743,7 +748,9 @@ mod remote_node {
     use apassy::node::master_key::NoKeychain;
     use apassy::vault::Vault;
     use serde_json::json;
+    use std::fs::Permissions;
     use std::net::SocketAddr;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -911,7 +918,11 @@ mod remote_node {
         fn sync_items(&self, _: &NodeTeamId, _: &[CatalogItem]) -> Result<SyncReport, NodeError> {
             Ok(SyncReport::default())
         }
-        fn create_agent(&self, _: &NodeTeamId, _: &NewCloudAgent) -> Result<CreatedAgent, NodeError> {
+        fn create_agent(
+            &self,
+            _: &NodeTeamId,
+            _: &NewCloudAgent,
+        ) -> Result<CreatedAgent, NodeError> {
             unreachable!("The fixture creates agents in the vault.")
         }
         fn set_agent_items(
@@ -971,7 +982,12 @@ mod remote_node {
 
     #[test]
     fn a_restart_stops_the_running_node_once_before_the_installer() {
-        let dir = temp_dir();
+        // The agent broker, which the node needs, starts only in a private directory.
+        let dir = tempfile::Builder::new()
+            .prefix("aup")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
         let path = dir.path().join("test.apassy");
         let mut vault = Vault::create(&path, PASS).unwrap();
         vault.unlock(PASS).unwrap();
@@ -991,9 +1007,7 @@ mod remote_node {
         let counts = backend.counts.clone();
         let fake = Arc::new(FakeSystem {
             installed: dir.path().join("Apassy.app"),
-            node_stops: Mutex::new(Some(Box::new(move || {
-                counts.stops.load(Ordering::SeqCst)
-            }))),
+            node_stops: Mutex::new(Some(Box::new(move || counts.stops.load(Ordering::SeqCst)))),
             ..FakeSystem::default()
         });
         let client = with_test_system(dir.path().to_owned(), fake.clone(), || {
@@ -1006,8 +1020,12 @@ mod remote_node {
             "unlocked"
         );
         let deadline = Instant::now() + WAIT;
-        while !client.ok(json!({"op":"remote"}))["address"].is_string() {
-            assert!(Instant::now() < deadline, "The fake node did not start.");
+        loop {
+            let remote = client.ok(json!({"op":"remote"}));
+            if remote["running"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Last remote snapshot: {remote}");
             thread::sleep(Duration::from_millis(15));
         }
         let stops = || backend.counts.stops.load(Ordering::SeqCst);
