@@ -45,7 +45,48 @@ For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
 that is not on this Mac. In the `owner_check` step of `sign_out`,
 `waiting_change_vault` names the first vault whose latest changes are not
 confirmed at Connect. `waiting_change_count` gives the number of these vaults.
-These fields are optional.
+The core always sends these fields; they are `null` when they do not apply.
+
+`join` in `account_link_confirm` and `account_link_refuse` is the decimal number
+of `flow.join.id`, sent as a string (for example `"42"`).
+
+## Errors
+
+Swift decides by `code`, never by text. Show an unknown code with its text.
+
+Errors of the call itself (`{"ok": false}`):
+
+| Code | Meaning |
+|---|---|
+| `busy` | Another account operation runs. `account_cancel` also returns it while an approved change is sent to Apassy Connect; the attempt then ends by itself. |
+| `locked` | No unlocked vault. `account_create` and `account_join` also work on the first run. |
+| `not_found` | The attempt is no longer available, or its code was already read. |
+| `changed` | The join row changed. Read `account` again. |
+| `invalid_input` | Bad input, an unknown plan or interval, or this Mac for `account_device_remove`. |
+| `unavailable` | This app has no account key store (`state` is `unsupported`), or the account worker stopped. |
+| `cancelled` | The core is shutting down. |
+
+Errors of a flow (`flow.step` is `failed`, `flow.error`):
+
+| Code | Meaning |
+|---|---|
+| `cancelled` | The owner cancelled the owner check, or the other device refused the join. |
+| `expired` | The owner check, the link code, the join, the shown code, or the checkout reached its time limit. |
+| `wrong_passphrase` | The owner check ended after a wrong passphrase. |
+| `owner_check_failed` | The owner check failed for another reason. |
+| `locked` | The vault locked during the step. |
+| `changed` | The account, its device list, or the vault changed during the step. Nothing was sent. |
+| `network` | Apassy Connect cannot be reached or answered with a server error. Nothing changed on this Mac. |
+| `limit` | An account, seat, or rate limit. |
+| `removed` | This Mac was removed from the account. |
+| `signed_out` | The account key is not open. |
+| `plan_needed` | The step needs a plan. |
+| `not_ready` | The verified device list is not available yet. Refresh and try again. |
+| `not_found` | Apassy Connect does not know the account or the item. |
+| `exists` | An account file exists on this Mac already. |
+| `invalid_input` | The code, the account ID, or the words are not valid. |
+| `io` | The account file cannot be read or written. |
+| `unavailable` | Any other Apassy Connect answer. The text never contains the server's text. |
 
 Use `callSecret` for `account_secret`. Its result contains one `code` field.
 The account snapshot and events contain no code.
