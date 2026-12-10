@@ -7,6 +7,46 @@ The site is a static Astro page in `site/`, served by a Cloudflare Worker on the
 
 After “Re-run failed jobs”, automatic releases and manual `ci_run_id` dispatches still require the latest CI attempt to be successful for this repository’s push to `main` at the exact release commit. Release resolves the highest available artifact-producing attempt from GitHub’s run artifacts and attempt jobs, requires a successful `release-binaries` job and upload step, downloads by artifact ID, and verifies the manifest against that producing attempt (which can be earlier than the latest attempt). API errors, ambiguous results, and mismatched identities stop the release.
 
+## The native Mac app is the release (from 0.5.24)
+
+Date: 2026-12-10. ADR 0050, slice S10.
+
+From 0.5.24, a release publishes the SwiftUI app of `mac/`, not the egui window. Nothing else in
+the release path changes: the same `release.yml` jobs, secrets, signing, notarization,
+attestations, SBOM, `latest.json`, and image names.
+
+- CI job `release-binaries` (`macos-26`, Xcode 26.3, pinned XcodeGen) runs on every push to `main`
+  and on a manual CI run, independent of the Mac path filter and of PR reuse. It runs
+  `APASSY_MAC_UI=swiftui scripts/build-app.sh --check-commands` with an ad hoc signature, then
+  `scripts/ci-release-artifact.py create` and `verify`, and uploads `apassy-release-COMMIT-ATTEMPT`.
+  The job, step, and artifact names stay, because `scripts/ci-release-run.py` selects them.
+- CI job `mac-app` runs the same Release build only on a ready pull request.
+- Release job `macos` runs on `macos-26` with `APASSY_MAC_UI=swiftui`. It refuses an egui artifact,
+  builds `Apassy.app` from the verified files, and checks `CFBundleIdentifier` `com.wydrox.apassy`,
+  `CFBundleExecutable` `apassy`, `CFBundleName` `Apassy`, `ApassyMacUI` `swiftui`, the build
+  commit, and the version. Xcode names its own product `Apassy Next.app`. The release copies only
+  its executable and resource bundle into `Apassy.app`, with `packaging/Info.plist`.
+- `latest.json` gets `minimum_macos` from `LSMinimumSystemVersion` of the app
+  (`scripts/build-dmg.sh`). For the SwiftUI app this is `26.0`. A step checks that both match.
+- The job `ready` refuses a manual run with `mac_ui=egui`. egui stays only as a
+  `provider-check` choice until slice S11 removes it.
+
+Upgrade from 0.5.23 (checked against the code of tag `v0.5.23`):
+
+- On macOS 26, the 0.5.23 updater installs the SwiftUI app. It checks the bundle ID, the version,
+  `ApassyBuildCommit`, the Developer ID team, the code requirement, and `spctl`. It reads no other
+  `Info.plist` key and has no list of files in the bundle.
+- On macOS 15, the 0.5.23 updater refuses the manifest before the version comparison and downloads
+  nothing. Settings › Updates shows "The last check failed." with "The new version of Apassy needs
+  macOS 26.0 or later." in red, at each check (15 s after start, then every 6 hours). These Macs stay
+  on 0.5.23. Their data does not change.
+- The SwiftUI app uses the same data folder, vault list, Keychain items, sockets, native
+  messaging manifest, AutoFill App Group, `~/.local/bin` links, and agent wrappers and configs as
+  the egui app. It keeps "Show agents on my other devices" off when `feed_off` is set in `ui.json`.
+  It does not read the other view settings of `ui.json` (sidebar, open folders, list order).
+- The core of 0.5.24 upgrades a vault from schema 36 (0.5.23) to schema 37 when it opens it, in
+  either UI. Going back to 0.5.23 is then not a plain reinstall.
+
 ## Coordinated six-component release policy
 
 From 0.5.5, every release uses one new version for all six components: iOS app,
@@ -294,16 +334,16 @@ A GitHub source release does not prove that an installer is available. For 0.3.2
 
 Before a source release, push the release commit to `main` and check CI on that exact commit. Then create both tags and the GitHub release. A tag push does not start app CI or publish a disk image. If release credentials are absent, the release notes must state that the release contains source code only. Do not attach an Apple Development build as a public installer.
 
-The release workflow first runs the job `ready` on `ubuntu-24.04`, then the job `macos` on `macos-15`. See [Release eligibility](#release-eligibility) for `ready`. The job `macos` does these steps:
+The release workflow first runs the job `ready` on `ubuntu-24.04`, then the job `macos` on `macos-26`. See [Release eligibility](#release-eligibility) for `ready`. The job `macos` does these steps:
 
 1. It checks that the commit is still the head of `main`. CI runs finish in any order, and an older commit must not replace a newer image.
-2. It verifies the successful CI run through the GitHub API. The run must be a push to `main` in this repository for the same commit. It downloads that run's unsigned binary artifact and checks its commit, build date, run ID, attempt, version, architecture, and file hashes. Only then can it import the Developer ID certificate into a temporary keychain. The signing job does not compile Rust.
+2. It verifies the successful CI run through the GitHub API. The run must be a push to `main` in this repository for the same commit. It downloads that run's SwiftUI release artifact and checks its UI, commit, build date, run ID, attempt, version, architecture, and file hashes. Only then can it import the Developer ID certificate into a temporary keychain. The signing job compiles neither Rust nor the Mac project.
 3. If the bucket has `models/apassy-base-v1.safetensors`, it downloads the bouncer brain checkpoint. `scripts/build-app.sh` checks it against `tools/basemodel/manifest.json`. Without it, the app ships without the bouncer brain checkpoint, and the run shows a warning.
 4. It selects Xcode 26.3 (`/Applications/Xcode_26.3.app`, macOS SDK 26.2). See [Xcode and SDK](#xcode-and-sdk).
 5. If the secret `MACOS_KEYCHAIN_PROFILE` is set, it embeds the keychain profile for Touch ID unlock. See [Touch ID unlock](#touch-id-unlock).
 6. It decodes the two provider profiles `MACOS_AUTOFILL_PROFILE` and `MACOS_PROVIDER_APP_PROFILE` into private files, and sets `APASSY_REQUIRE_PROVIDER=1`. See [AutoFill provider profiles](#autofill-provider-profiles).
-7. `scripts/build-app.sh` checks the binary artifact again, builds the native helpers and the AutoFill provider, and signs the app with the hardened runtime and a secure timestamp. It runs all existing bundle and signature checks. With `APASSY_REQUIRE_PROVIDER=1`, the build stops if the provider is not in the app. The program and the signed `Info.plist` use the commit and build date from CI ([updates](updates.md)).
-8. `scripts/build-dmg.sh --notarize` checks the provider in the app and in the mounted image, notarizes the app, staples it, makes the disk image `Apassy-<version>.dmg`, signs it, notarizes it, and staples it. `spctl` must accept both. The script stops when the version of the app is not the version of `Cargo.toml`, or has build metadata (`+...`), which the image name cannot carry.
+7. `scripts/build-app.sh` checks the binary artifact again, builds the native helpers and the AutoFill provider, and signs the app with the hardened runtime and a secure timestamp. It runs all existing bundle and signature checks. With `APASSY_REQUIRE_PROVIDER=1`, the build stops if the provider is not in the app. The program and the signed `Info.plist` use the commit and build date from CI ([updates](updates.md)). A step then checks the bundle ID, executable, name, `ApassyMacUI`, build commit, and version of the app.
+8. `scripts/build-dmg.sh --notarize` checks the provider in the app and in the mounted image, notarizes the app, staples it, makes the disk image `Apassy-<version>.dmg`, signs it, notarizes it, and staples it. `spctl` must accept both. The script stops when the version of the app is not the version of `Cargo.toml`, or has build metadata (`+...`), which the image name cannot carry, or when the app names another build commit than the checkout. A step checks that `minimum_macos` of `latest.json` is `LSMinimumSystemVersion` of the app.
 9. It checks the head of `main` again. If the commit still matches, it writes `macos-binaries.json` from the app in the disk image and attests the image, `latest.json`, and `macos-binaries.json`, and the SBOM of the image ([Attestations and SBOMs](#attestations-and-sboms)). A failed attestation uploads nothing. Then it reads the version of the `latest.json` in the bucket, uploads the image as `Apassy-<version>.dmg` and as `Apassy.dmg`, then uploads `latest.json`. Then it deletes the versioned image of the previous `latest.json`, unless that is the image it just uploaded. A failed delete is a warning, not a failure. The run summary names the versioned URL and shows `latest.json`.
 
 The bucket keeps only the latest build: `Apassy-<version>.dmg`, the same bytes as `Apassy.dmg`, and `latest.json`. The Worker serves only these keys. Other keys, such as `models/`, stay private. Both image keys download as `Apassy-<version>.dmg` (`Content-Disposition`). The upload sets `Cache-Control: no-cache` on each key, and the Worker passes it on, so the app and the site get a new `latest.json` at once. The redirect of `/download` has `Cache-Control: no-store`.
@@ -320,10 +360,12 @@ The bucket keeps only the latest build: `Apassy-<version>.dmg`, the same bytes a
   "size": 111033131,
   "sha256": "…",
   "notarized": true,
-  "minimum_macos": "15.0",
+  "minimum_macos": "26.0",
   "arch": "arm64"
 }
 ```
+
+`minimum_macos` is `LSMinimumSystemVersion` of the app: `26.0` for the SwiftUI app from 0.5.24, `15.0` for the egui releases before it.
 
 ### Image names
 
@@ -376,9 +418,9 @@ The release build has its own cache. Only pushes to `main` save these caches; pu
 The advisory job caches the pinned `cargo-audit` executable and refreshes the advisory database on each run.
 On a qualifying main push, test and advisory results are reused as described below.
 
-The production artifact contains the five egui executables and `manifest.json`.
-Schema 2 records the UI and the SHA-256 and size of each file. For a SwiftUI
-artifact, the file list also includes the files of the Swift resource bundle.
+The production artifact contains the five executables of the SwiftUI app (the Swift
+executable `apassy` and the Rust tools), the files of the Swift resource bundle, and `manifest.json`.
+Schema 2 records the UI and the SHA-256 and size of each file.
 The verifier requires the requested UI. It accepts schema 1 for egui.
 Its name is `apassy-release-COMMIT-ATTEMPT`, and GitHub retains it for seven days.
 Release selects it from a specific successful CI run; it never selects the newest artifact by name alone.
@@ -420,7 +462,7 @@ push run remains the Release gate. The lookup job alone adds `actions: read`.
 Its summary links the reuse decision to the source run ID and exact tree.
 
 The main push always runs `release-binaries`. Its binaries embed
-`APASSY_BUILD_COMMIT` (also consumed by `src/desktop/update/manifest.rs`), so adopting
+`APASSY_BUILD_COMMIT` (also consumed by `src/host/update/manifest.rs`), so adopting
 PR binaries would misidentify the published main commit. Release continues to
 verify the exact push run, attempt, commit, artifact digest, and binary manifest;
 no signing, notarization, or upload logic changes.
@@ -685,23 +727,22 @@ A profile expires. Make a new profile before the expiry date and replace the sec
 
 ## Xcode and SDK
 
-The provider uses macOS 26 APIs (`ASOneTimeCode…`) behind availability checks. The deployment target stays macOS 15, but the code needs the macOS 26 SDK to compile. The `macos-15` runner image has Xcode 16.4 (SDK 15.5) as default. Xcode 26.0.1, 26.1.1, 26.2, and 26.3 are installed too. SDK 26.2 is in Xcode 26.2 and 26.3 ([image list](https://github.com/actions/runner-images/blob/main/images/macos/macos-15-Readme.md), image `20260907.0337.1`).
+The SwiftUI app needs macOS 26 (`LSMinimumSystemVersion` 26.0). The provider uses macOS 26 APIs (`ASOneTimeCode…`) behind availability checks; its deployment target stays macOS 15, but the code needs the macOS 26 SDK to compile. The release job `macos`, the CI jobs `release-binaries` and `mac-app`, and a SwiftUI `provider-check` run on `macos-26` ([image list](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-Readme.md)). An egui `provider-check` runs on `macos-15`.
 
-The release workflow selects `/Applications/Xcode_26.3.app` with `DEVELOPER_DIR`, and checks that the SDK is 26 or later. If the runner image no longer has this Xcode, the workflow fails early with the list of installed Xcode versions. Change `XCODE_APP` in the step "Select Xcode 26" then. CI keeps the default Xcode. It does not run `scripts/build-app.sh`, so it does not compile the Swift provider.
+Each of these jobs selects `/Applications/Xcode_26.3.app` with `DEVELOPER_DIR`, and checks that the SDK is 26 or later. If the runner image no longer has this Xcode, the job fails early with the list of installed Xcode versions. Change `XCODE_APP` in the step "Select Xcode 26" then, in `ci.yml` and `release.yml` together: the CI artifact and the release must use the same Xcode.
 
 ## Test build of a branch
 
 To test the signed provider without a release, start the job `provider-check` of the release workflow by hand:
 
 ```sh
+gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check
 gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=egui
-gh workflow run release.yml --ref BRANCH -f ci_run_id=provider-check -f mac_ui=swiftui
 ```
 
-The job uses `egui` on macOS 15 by default. A `swiftui` test build uses
-macOS 26. The production Mac job uses egui. Manual runs that select
-`mac_ui=swiftui` require `ci_run_id=provider-check` on a branch other than
-`main`.
+The job uses `swiftui` on macOS 26 by default, the UI of a release. An `egui` test build uses
+macOS 15. A manual run that selects `mac_ui=egui` requires `ci_run_id=provider-check` on a branch
+other than `main`; the job `ready` refuses it for a release.
 
 The value `provider-check` of `ci_run_id` is a switch. It only works for a branch of this repository that is not `main`. The job builds the exact commit of the branch (Rust included), signs it with a private, temporary keychain, embeds the profiles, notarizes the app and the image, attests the image like a release (with the branch as the source ref), and keeps `Apassy-<version>.dmg`, `test-build.json` (image name, commit, SHA-256, SDK, run), `latest.json`, `macos-binaries.json`, and the SBOM as a GitHub Actions artifact for 3 days. It does not use R2, the site, or the CI artifact, and the job `macos` does not run. The artifact is test output. It is not a release, and it does not prove that macOS lists Apassy as a provider. That needs a manual check on a Mac.
 
@@ -757,6 +798,6 @@ For `npm run preview`, put test files in the local bucket with `npx wrangler r2 
 - Without `MACOS_AUTOFILL_PROFILE` and `MACOS_PROVIDER_APP_PROFILE`, the release workflow fails. A local build without the profiles has no AutoFill extension. See [AutoFill provider profiles](#autofill-provider-profiles).
 - The workflow checks files, signatures, and notarization. It cannot show that macOS registers the extension. A release needs a manual check on a Mac: System Settings > General > AutoFill & Passwords must list Apassy.
 - Without `MACOS_KEYCHAIN_PROFILE`, the published app cannot unlock with Touch ID. See [Touch ID unlock](#touch-id-unlock).
-- The app runs on Apple silicon with macOS 15 or later only. The Linux button of the site opens a note with the team CLI `apassy-team` for Linux (x86-64), which the relay serves at `/dl/` with `SHA256SUMS` (relay OPERATIONS section 18); the note says that the app needs macOS, because the isolation of agents uses macOS Seatbelt. From 0.5.17 `/dl/` also serves the Linux node packages for x86_64 and aarch64 ([Linux node packages](#linux-node-packages)); the note of the site is the website's to change.
+- The app runs on Apple silicon only: from 0.5.24 with macOS 26 or later, before with macOS 15 or later. The Linux button of the site opens a note with the team CLI `apassy-team` for Linux (x86-64), which the relay serves at `/dl/` with `SHA256SUMS` (relay OPERATIONS section 18); the note says that the app needs macOS, because the isolation of agents uses macOS Seatbelt. From 0.5.17 `/dl/` also serves the Linux node packages for x86_64 and aarch64 ([Linux node packages](#linux-node-packages)); the note of the site is the website's to change.
 - From 0.3.0, the app reads `latest.json`, downloads a newer build, and installs it at "Restart now" or at the next quit ([updates](updates.md), [ADR 0015](../adr/0015-automatic-updates.md)). An app before 0.3.0 does not update itself: install 0.3.0 from the site once. A copy without a Developer ID signature (an ad hoc build, or a build from source signed with Apple Development), or one outside an app bundle, only shows the new version and the download page. A build from source updates when its owner runs `scripts/install.sh` again.
 - The updater trusts the Developer ID team and Apple notarization, not the site. Each green CI run on `main` that names a released version strictly newer than public `latest.json` can publish a new image on the site. Installed apps install only a higher version: bump all six components and the files named in the coordinated release policy above to release. Each installed app with automatic install on then gets it within about 6 hours.

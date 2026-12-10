@@ -35,7 +35,7 @@ The protocol is one JSON line in and one JSON line out.
 
 | Path in `Apassy.app/Contents` | Program | Bundle ID or signing ID | Entitlements |
 | --- | --- | --- | --- |
-| `MacOS/apassy` | Main executable. egui by default. | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
+| `MacOS/apassy` | Main executable. egui by default for a local build; a release (from 0.5.24) is the SwiftUI executable. | `com.wydrox.apassy` | none. With the provider: AutoFill, and the profile in `embedded.provisionprofile` |
 | `MacOS/apassy-mcp` | Rust MCP adapter for agents | `com.wydrox.apassy.mcp` | none |
 | `MacOS/apassy-browser-guard` | Swift caller check of the browser host (`native/ApassyBrowserGuard`) | `com.wydrox.apassy.browser-guard` | none |
 | `MacOS/apassy-helper` | Swift helper: `authenticate`, clipboard, iCloud status | `com.wydrox.apassy.helper` | none |
@@ -80,6 +80,18 @@ The same build commands work for both variants. `scripts/n1-check.sh` and
 `scripts/install.sh` use egui only. The SwiftUI bundle opens the standard
 vault in window mode. CI runs its window check on the unmarked Xcode test
 bundle before assembly.
+
+From 0.5.24 the release is the SwiftUI variant. CI job `release-binaries` runs
+`APASSY_MAC_UI=swiftui scripts/build-app.sh --check-commands` with an ad hoc signature on
+each push to `main`, and the release job builds the signed app from its verified files
+([release](release.md#the-native-mac-app-is-the-release-from-0524)). The Xcode product is
+`Apassy Next.app`; the release bundle is `Apassy.app` with `packaging/Info.plist`, so its name,
+bundle ID, and executable are those of the egui releases.
+
+`apassy --smoke-test` prints two lines in both variants: "smoke-test: host engine check
+passed. This check does not open a window." and "smoke-test: owner vault round trip passed.
+No real credentials were used." It creates, locks, unlocks, and lists a synthetic vault in a
+temporary folder with the shared host engine. It starts no socket, helper, or update check.
 
 The script:
 
