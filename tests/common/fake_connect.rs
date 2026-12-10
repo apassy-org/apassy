@@ -316,6 +316,9 @@ struct Join {
     signature: Vec<u8>,
     state: JoinState,
     body: Value,
+    /// Stored when the join is made, as the relay does: a read never moves them.
+    created_at: u64,
+    expires_at: u64,
 }
 
 struct Store {
@@ -1781,6 +1784,8 @@ fn route(shared: &Arc<Mutex<State>>, request: &Incoming) -> Outgoing {
                 signature,
                 state: JoinState::Pending,
                 body: body.clone(),
+                created_at: now(),
+                expires_at: now() + 600,
             });
             let confirmer = state
                 .devices
@@ -2131,7 +2136,7 @@ fn authenticated(
                            "device_name": join.name, "platform": join.platform,
                            "public_key": encode_b64u(&join.public_key),
                            "signature": encode_b64u(&join.signature),
-                           "created_at": now(), "expires_at": now() + 600})
+                           "created_at": join.created_at, "expires_at": join.expires_at})
                 })
                 .map(|mut join| {
                     if state.pending_without_signature

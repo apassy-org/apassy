@@ -339,7 +339,7 @@ fn sign_out_offline_changes_nothing() {
     );
     let file = std::fs::read(home.file()).unwrap();
     let devices = service.live_devices(&account_id);
-    service.answer_route_error("GET /v1/account", 503, "offline");
+    service.answer_route_error("GET /v1/account", 502, "offline");
     let attempt = core.start(json!({"op":"account_sign_out"}));
     core.pass(attempt);
     assert_eq!(core.flow(attempt, "failed")["error"]["code"], "network");
