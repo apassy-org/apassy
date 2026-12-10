@@ -318,7 +318,9 @@ func standaloneAccount(_ request: Request) throws -> String {
 }
 
 func standaloneQuery(group: String, account: String) -> Fields {
-    [
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    return [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: standaloneKeychainService,
         kSecAttrAccount as String: account,
@@ -326,7 +328,7 @@ func standaloneQuery(group: String, account: String) -> Fields {
         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         kSecAttrSynchronizable as String: false,
         kSecUseDataProtectionKeychain as String: true,
-        kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail,
+        kSecUseAuthenticationContext as String: context,
     ]
 }
 
@@ -357,7 +359,6 @@ func handleStandaloneKeyStore(_ request: Request) throws -> Fields {
         throw standaloneKeychainError(updated, "update standalone key")
     }
     var add = query
-    add.removeValue(forKey: kSecUseAuthenticationUI as String)
     add[kSecValueData as String] = secret
     add[kSecAttrLabel as String] = "Apassy standalone sync device key"
     let status = SecItemAdd(add as CFDictionary, nil)

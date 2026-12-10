@@ -163,7 +163,17 @@ else:
         assert!(standalone.contains("com.wydrox.apassy.standalone-sync"));
         assert!(standalone.contains("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"));
         assert!(standalone.contains("kSecAttrSynchronizable as String: false"));
-        assert!(standalone.contains("kSecUseAuthenticationUIFail"));
+        let query = standalone
+            .split("func standaloneQuery(")
+            .nth(1)
+            .unwrap()
+            .split("func standaloneKeychainError(")
+            .next()
+            .unwrap();
+        assert!(query.contains("let context = LAContext()"));
+        assert!(query.contains("context.interactionNotAllowed = true"));
+        let fields = query.split("return [").nth(1).unwrap();
+        assert!(fields.contains("kSecUseAuthenticationContext as String: context"));
         assert!(!standalone.contains("biometricContext("));
         assert!(!standalone.contains(".biometryCurrentSet"));
         assert!(!standalone.contains("baseQuery("));
