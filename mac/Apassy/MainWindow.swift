@@ -25,6 +25,8 @@ struct MainWindow: View {
     @State private var route: SidebarRoute = .credentials
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var contentSize = CGSize(width: 960, height: MainWindow.minimumContentHeight)
+    @Environment(UpdatesModel.self) private var updates: UpdatesModel?
+    @Environment(NoticesModel.self) private var notices: NoticesModel?
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
 
@@ -34,10 +36,9 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if model.session?.state == .unlocked { NoticesRoot() }
-            columns
-        }
+        // The bands sit under the toolbar in the titlebar, so they move the columns down.
+        columns
+            .background(WindowBands(bands: bands))
         .defaultFocus($credentialListFocused, true)
         .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
@@ -112,6 +113,16 @@ struct MainWindow: View {
         case .sharing:
             domainColumns(SharingRoot(session: model))
         }
+    }
+
+    private var bands: some View {
+        VStack(spacing: 0) {
+            UpdatesBanner()
+            if model.session?.state == .unlocked { NoticesRoot() }
+        }
+        .environment(updates)
+        .environment(notices)
+        .environment(router)
     }
 
     private var temporaryDataSubtitle: String { usesTemporaryData ? "Temporary data" : "" }
