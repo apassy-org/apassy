@@ -403,8 +403,9 @@ impl DesktopApp {
     pub(crate) fn sync_detect_folders(&mut self) {
         self.sync.offered = true;
         self.sync.detected_folders = true;
-        self.sync.icloud = crate::sync::icloud_folder();
-        match crate::sync::try_detect_folders() {
+        let (icloud, folders) = crate::host::sync::controls::detect_folders();
+        self.sync.icloud = icloud;
+        match folders {
             Ok(folders) => {
                 self.sync.folders = folders;
                 self.sync.folder_error = None;

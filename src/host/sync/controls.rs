@@ -98,6 +98,12 @@ pub fn clean_label(value: &str) -> String {
         .collect()
 }
 
+/// How long a check waits for the account key of a Connect link.
+const DEVICES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a step waits for a running sync round of the worker.
+const OP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
 const RELAY_CHANGE_TEXT: &str =
     "This vault syncs through your own server. Turn sync off first, then turn on Apassy Connect.";
 
@@ -108,8 +114,15 @@ pub struct Places {
     pub connect_reason: Option<&'static str>,
 }
 
+/// How long a plan read from Apassy Connect is used for the sync places.
+const PLAN_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The plan of the open account, read at most once a minute for the same session.
+#[derive(Default)]
+pub struct PlanCache(Option<([u8; 32], String, std::time::Instant, Option<&'static str>)>);
+
 impl Places {
-    pub fn read(host: &Mutex<Host>) -> Result<Self> {
+    pub fn read(host: &Mutex<Host>, plan: &mut PlanCache) -> Result<Self> {
         let (account, installed, helper, epoch) = {
             let host = lock_host(host)?;
             (
@@ -131,10 +144,25 @@ impl Places {
         } else if epoch.is_none() || account.epoch() != epoch || !account.is_open() {
             Some("account")
         } else {
-            match account.with_account(|account| account.plan()) {
-                Ok(plan) if StorePlan::from_view(&plan).entitled() => None,
-                Ok(_) | Err(ConnectError::PlanRequired) => Some("plan"),
-                Err(_) => Some("account"),
+            let key = epoch.zip(account.account_state().map(|state| state.account_id));
+            match (&plan.0, &key) {
+                (Some((cached_epoch, cached_id, at, reason)), Some((epoch, id)))
+                    if cached_epoch == epoch && cached_id == id && at.elapsed() < PLAN_FRESH =>
+                {
+                    *reason
+                }
+                _ => {
+                    let reason = match account.with_account(|account| account.plan()) {
+                        Ok(plan) if StorePlan::from_view(&plan).entitled() => None,
+                        Ok(_) | Err(ConnectError::PlanRequired) => Some("plan"),
+                        Err(_) => Some("account"),
+                    };
+                    // A failed read is not kept: the next refresh asks again.
+                    plan.0 = key
+                        .filter(|_| reason != Some("account"))
+                        .map(|(epoch, id)| (epoch, id, std::time::Instant::now(), reason));
+                    reason
+                }
             }
         };
         Ok(Self {
@@ -262,10 +290,17 @@ fn is_plain_relay(host: &Host, entry: &VaultEntry) -> bool {
     })
 }
 
+/// The vault syncs with another account: its relay has the signers of a shared store,
+/// or the feed marked it as shared (also while it still checks who shares it).
 fn shared_link(host: &Host, entry: &VaultEntry) -> bool {
     entry.sync_relay().is_some_and(|link| {
         host.relay_of(&entry.id)
             .is_some_and(|relay| relay.shares_between_accounts(&link.team_id))
+            || host
+                .sync_notices()
+                .get(&entry.id)
+                .and_then(|notice| notice.share)
+                .is_some_and(|share| share != super::notices::ShareNotice::Ended)
     })
 }
 
@@ -353,10 +388,14 @@ impl Target {
     pub fn matches(&self, host: &Host) -> bool {
         host.vault_list.current.as_deref() == Some(&self.entry.id)
             && host.session.epoch() == Some(self.epoch)
-            && host
-                .registry()
-                .get(&self.entry.id)
-                .is_some_and(|entry| entry.path == self.entry.path && entry.sync == self.entry.sync)
+            && self.same_entry(host)
+    }
+
+    /// The list entry still has the path and sync setting that the caller saw.
+    fn same_entry(&self, host: &Host) -> bool {
+        host.registry()
+            .get(&self.entry.id)
+            .is_some_and(|entry| entry.path == self.entry.path && entry.sync == self.entry.sync)
     }
 
     pub fn id(&self) -> &str {
@@ -416,11 +455,21 @@ impl Target {
         (self.wake)(Topic::Sync);
     }
 
-    pub(super) fn op_lock(&self) -> Result<MutexGuard<'_, ()>> {
-        match self.op.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => Err(SyncError::Running.into()),
+    /// The sync op lock. A round of the worker can hold it for a while; wait for it
+    /// on the desk worker, but end at a cancel or after `OP_WAIT`.
+    pub(super) fn op_lock(&self, cancel: &ActionCancel) -> Result<MutexGuard<'_, ()>> {
+        let until = std::time::Instant::now() + OP_WAIT;
+        loop {
+            match self.op.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock)
+                    if !cancel.is_cancelled() && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => return Err(SyncError::Running.into()),
+            }
         }
     }
 
@@ -460,6 +509,33 @@ impl Target {
     pub(super) fn relay_devices(&self, relay: &RelaySync) -> Result<Vec<crate::sync::DeviceView>> {
         self.with_vault(|vault| relay.session(vault).map(|_| ()).map_err(Into::into))?;
         relay.devices(KeySource::Memory).map_err(Into::into)
+    }
+
+    /// The device list of the copy. A Connect link right after its set-up or an unlock
+    /// waits for the account key and the device list of the feed: give it the key of the
+    /// session as the worker does, and wait a short time instead of answering "not the
+    /// last device" while the key is missing.
+    pub(super) fn relay_devices_ready(
+        &self,
+        relay: &RelaySync,
+        cancel: &ActionCancel,
+    ) -> Result<Vec<crate::sync::DeviceView>> {
+        let until = std::time::Instant::now() + DEVICES_WAIT;
+        loop {
+            if relay.uses_account_key() && self.account.epoch() == Some(self.epoch) {
+                relay.set_account_signer(self.account.signer());
+            }
+            match self.relay_devices(relay) {
+                Err(error)
+                    if error.code == "locked"
+                        && !cancel.is_cancelled()
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
     }
 
     pub(super) fn owner_proof(
@@ -619,38 +695,110 @@ pub fn clean_staged(host: &Mutex<Host>) -> Result<()> {
     Ok(())
 }
 
+/// When the registry may change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Commit {
+    /// Only for the session that the caller saw, and only before a cancel.
+    Session,
+    /// After an irreversible request (the copy was deleted): the link goes even if
+    /// the vault locked or switched since, as long as the entry did not change.
+    AfterFinal,
+}
+
 pub(super) fn commit(
     host: &Mutex<Host>,
     target: &Target,
     cancel: &ActionCancel,
     next: Option<SyncLink>,
+    stage: Option<&mut Stage>,
+) -> Result<()> {
+    commit_with(host, target, cancel, next, stage, Commit::Session)
+}
+
+pub(super) fn commit_with(
+    host: &Mutex<Host>,
+    target: &Target,
+    cancel: &ActionCancel,
+    next: Option<SyncLink>,
     mut stage: Option<&mut Stage>,
+    mode: Commit,
 ) -> Result<()> {
     if let Some(stage) = &mut stage {
         stage.publish()?;
     }
     let old_relay = target.sync.as_ref().and_then(VaultSync::as_relay);
-    let next_is_relay = next.as_ref().is_some_and(SyncLink::is_relay);
-    let previous = target
-        .entry
-        .sync_state()
-        .map(|name| target.data.join("sync").join(format!("{name}.json")));
-    {
-        let mut host = lock_host(host)?;
-        if cancel.is_cancelled() || !target.matches(&host) {
-            return Err(changed());
+    // End a relay round of the old link and keep new ones out, so no round writes the
+    // old state file after it is removed. A folder round cannot run: the caller holds
+    // the sync op lock. Nothing in the native host takes the op lock while it holds a
+    // relay run guard, so taking the guard here, under the op lock, cannot deadlock.
+    let runs = old_relay.map(RelaySync::stop_runs);
+    let result = write_registry(host, target, cancel, next.clone(), stage, mode);
+    let Some(relay) = old_relay else {
+        return result.map(|()| finish_commit(target, None, next.as_ref()));
+    };
+    match result {
+        Ok(()) => {
+            finish_commit(target, Some(relay), next.as_ref());
+            drop(runs);
+            Ok(())
         }
-        let mut registry = host.registry().clone();
+        Err(error) => {
+            drop(runs);
+            relay.resume();
+            Err(error)
+        }
+    }
+}
+
+fn write_registry(
+    host: &Mutex<Host>,
+    target: &Target,
+    cancel: &ActionCancel,
+    next: Option<SyncLink>,
+    stage: Option<&mut Stage>,
+    mode: Commit,
+) -> Result<()> {
+    let removal = next.is_none() && stage.is_none();
+    let allowed = |host: &Host| match mode {
+        Commit::Session => !cancel.is_cancelled() && target.matches(host),
+        Commit::AfterFinal => removal && target.same_entry(host),
+    };
+    let save_error = |_| Error::new("io", "Apassy could not save the sync setting.");
+    // After the copy was deleted, a write of another entry in the meantime does not
+    // stop the removal of this link: read the list again and try once more.
+    let tries = if mode == Commit::AfterFinal { 5 } else { 1 };
+    for _ in 0..tries {
+        let before = {
+            let host = lock_host(host)?;
+            if !allowed(&host) {
+                return Err(changed());
+            }
+            host.registry().clone()
+        };
+        let mut registry = before.clone();
         registry
             .entry_mut(&target.entry.id)
             .ok_or_else(changed)?
-            .sync = next;
-        // The small registry rename is the commit point; keep the old state until
-        // this succeeds, so a failed save never drops either configured link.
-        cancel.enter_final_step()?;
+            .sync = next.clone();
+        let dir = tempfile::tempdir_in(&target.data).map_err(save_error)?;
         registry
-            .save(&target.data)
+            .save(dir.path())
             .map_err(|_| Error::new("io", "Apassy could not save the sync setting."))?;
+        let mut host = lock_host(host)?;
+        if !allowed(&host) {
+            return Err(changed());
+        }
+        if before.to_json() != host.registry().to_json() {
+            continue;
+        }
+        // Only the final registry rename needs to be ordered against a vault
+        // switch. Old state remains valid until after this commit point.
+        cancel.enter_final_step()?;
+        fs::rename(
+            crate::vaults::registry_path(dir.path()),
+            crate::vaults::registry_path(&target.data),
+        )
+        .map_err(save_error)?;
         if let Some(stage) = stage {
             stage.keep = true;
         }
@@ -658,10 +806,22 @@ pub(super) fn commit(
         lock(&host.sync.relay_cache).remove(&target.entry.id);
         host.sync.worker.remove_status(&target.entry.id);
         host.sync_track_open_vault();
+        // The feed reads the new link at its next poll; refresh the account now.
+        if let Some(feed) = host.account_feed() {
+            feed.wake();
+        }
+        return Ok(());
     }
+    Err(changed())
+}
+
+/// After the registry commit: the old relay stays paused, its vault row and the old
+/// state file go. The caller still holds the run guard of the old relay.
+fn finish_commit(target: &Target, old_relay: Option<&RelaySync>, next: Option<&SyncLink>) {
+    let _ = fs::File::open(&target.data).and_then(|dir| dir.sync_all());
     if let Some(relay) = old_relay {
         relay.pause();
-        if !next_is_relay {
+        if !next.is_some_and(SyncLink::is_relay) {
             // The registry is already Off or a folder. A lock may have ended the
             // session since the commit, in which case leave the unused row alone.
             let _ = target.with_vault(|vault| {
@@ -676,12 +836,11 @@ pub(super) fn commit(
             });
         }
     }
-    if let Some(path) = previous {
-        let _ = fs::remove_file(path);
+    if let Some(name) = target.entry.sync_state() {
+        let _ = fs::remove_file(target.data.join("sync").join(format!("{name}.json")));
     }
     (target.wake)(Topic::Settings);
     target.wake();
-    Ok(())
 }
 
 pub fn turn_on(
@@ -691,7 +850,7 @@ pub fn turn_on(
     destination: Destination,
 ) -> Result<()> {
     target.require(host, cancel)?;
-    let _op = target.op_lock()?;
+    let _op = target.op_lock(cancel)?;
     if target.entry.sync.is_some() {
         target.require_not_shared(host)?;
     }
@@ -747,6 +906,17 @@ pub fn turn_on(
     }
 }
 
+pub(crate) fn enable_connect_copy(
+    relay: &RelaySync,
+    slot: &SharedVault,
+    accept: impl Fn(&Vault) -> bool,
+    account: Option<&mut crate::connect::ConnectAccount>,
+    name: &str,
+) -> Result<crate::sync::ConnectEnableReport, StoreError> {
+    let account = account.ok_or(ConnectError::SignedOut)?;
+    relay.enable_on_connect_shared(slot, accept, account, name)
+}
+
 pub(super) fn enable_connect(
     host: &Mutex<Host>,
     target: &Target,
@@ -785,14 +955,23 @@ pub(super) fn enable_connect(
                     return Err(changed());
                 }
                 let relay = stage.relay(target, &origin);
-                let report = relay
-                    .enable_on_connect_shared(
-                        &target.slot,
-                        |vault| target.accept(vault) && !cancel.is_cancelled(),
-                        account,
-                        &target.entry.name,
-                    )
-                    .map_err(store_error)?;
+                let report = enable_connect_copy(
+                    &relay,
+                    &target.slot,
+                    |vault| target.accept(vault) && !cancel.is_cancelled(),
+                    Some(account),
+                    &target.entry.name,
+                )
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        StoreError::Sync(SyncError::Vault(VaultErrorKind::Locked))
+                    ) {
+                        changed()
+                    } else {
+                        store_error(error)
+                    }
+                })?;
                 relay.forget();
                 Ok((report.enable.link, report.enable.outcome))
             })())
@@ -826,7 +1005,7 @@ pub fn off_check(host: &Mutex<Host>, target: &Target, cancel: &ActionCancel) -> 
         if let (Some(link), Some(relay)) = (target.entry.sync_relay(), sync.as_relay()) {
             relay.store_deleted().is_none()
                 && target
-                    .relay_devices(relay)
+                    .relay_devices_ready(relay, cancel)
                     .is_ok_and(|devices| only_this_device(link, &devices))
         } else {
             false
@@ -846,14 +1025,14 @@ pub fn turn_off(
     proof: Option<(&OwnerAction, &OwnerProof)>,
 ) -> Result<()> {
     target.require(host, cancel)?;
-    let _op = target.op_lock()?;
+    let _op = target.op_lock(cancel)?;
     let sync = target.require_sync()?;
     if let Some((action, proof)) = proof {
         target.require_not_shared(host)?;
         let (Some(link), Some(relay)) = (target.entry.sync_relay(), sync.as_relay()) else {
             return Err(changed());
         };
-        let devices = target.relay_devices(relay)?;
+        let devices = target.relay_devices_ready(relay, cancel)?;
         if !only_this_device(link, &devices) {
             return Err(changed());
         }
@@ -861,6 +1040,8 @@ pub fn turn_off(
         target.with_vault(|vault| proof.check(action, &vault.epoch()).map_err(|_| changed()))?;
         cancel.enter_final_step()?;
         relay.delete_relay_copy(KeySource::Memory)?;
+        // The copy is gone: the link goes too, even after a lock in the meantime.
+        return commit_with(host, target, cancel, None, None, Commit::AfterFinal);
     }
     // Stop local sync first. An optional device removal never runs before the
     // registry commits, since losing its reply must not keep sync on locally.
@@ -891,9 +1072,12 @@ pub fn epoch(host: &Host) -> Option<[u8; 32]> {
     host.session.epoch()
 }
 
-pub fn retry(host: &Host, target: &Target) -> Result<()> {
+pub fn retry(host: &mut Host, target: &Target) -> Result<()> {
     target.require_sync()?;
     host.sync.worker.reset();
+    if let Some(feed) = host.account_feed() {
+        feed.wake();
+    }
     target.wake();
     Ok(())
 }
@@ -914,14 +1098,16 @@ pub fn sync_passphrase(host: &Mutex<Host>, id: &str, passphrase: &str) -> Result
     devices::sync_passphrase(|| lock_host(host), id, passphrase)
 }
 
-pub fn conflicts(host: &Host) -> Result<SyncConflicts> {
-    let Some(id) = host.vault_list.current.as_deref() else {
-        return Ok(SyncConflicts { copies: Vec::new() });
+/// The conflict copies of the open vault. The vault is read after the Host lock ends.
+pub fn conflicts(host: &Mutex<Host>) -> Result<SyncConflicts> {
+    let target = {
+        let host = lock_host(host)?;
+        let Some(id) = open_vault_id(&host) else {
+            return Ok(SyncConflicts { copies: Vec::new() });
+        };
+        Target::read(&host, id)?
     };
-    let Some(_) = host.session.epoch() else {
-        return Ok(SyncConflicts { copies: Vec::new() });
-    };
-    Target::read(host, id)?.with_vault(|vault| {
+    target.with_vault(|vault| {
         let copies = vault.conflict_copies()?;
         if copies.is_empty() {
             return Ok(SyncConflicts { copies: Vec::new() });
@@ -1018,4 +1204,68 @@ pub fn sync_before_sign_out(
         return Err(changed());
     }
     Ok(waiting)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_out_sync_is_an_error_without_the_same_account_or_after_a_cancel() {
+        let host = Mutex::new(Host::idle());
+        let cancel = AuthCancel::new();
+        let other = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        assert_eq!(other.code, "changed");
+        cancel.cancel();
+        let cancelled = sync_before_sign_out(&host, "acct_synthetic", &cancel).unwrap_err();
+        assert_eq!(cancelled.code, "cancelled");
+    }
+
+    #[test]
+    fn a_vault_that_the_feed_marks_as_shared_cannot_change_its_place() {
+        use super::super::notices::ShareNotice;
+        let mut host = Host::idle();
+        let dir = tempfile::tempdir().unwrap();
+        let id = host
+            .vault_list
+            .registry
+            .add("Work", &dir.path().join("work.db"), crate::vaults::now())
+            .unwrap();
+        let link: RelayLink = serde_json::from_value(serde_json::json!({
+            "url": "https://connect.example.invalid", "team_id": "t_synthetic",
+            "device_id": 1, "connect": true
+        }))
+        .unwrap();
+        host.vault_list.registry.entry_mut(&id).unwrap().sync =
+            Some(SyncLink::relay("synthetic", link));
+        let entry = host.registry().get(&id).unwrap().clone();
+        assert!(!shared_link(&host, &entry));
+        assert!(!Places::default().options(&host, &id).unwrap().shared);
+
+        for share in [
+            ShareNotice::Checking,
+            ShareNotice::Waiting,
+            ShareNotice::Shared,
+        ] {
+            host.sync.notices.set_share(&id, Some(share));
+            assert!(shared_link(&host, &entry));
+            let options = Places::default().options(&host, &id).unwrap();
+            assert!(options.shared);
+            assert!(!options.can_change);
+        }
+        host.sync.notices.set_share(&id, Some(ShareNotice::Ended));
+        assert!(!shared_link(&host, &entry));
+    }
+
+    #[test]
+    fn a_cancel_after_the_final_step_is_too_late() {
+        let cancel = ActionCancel::default();
+        cancel.enter_final_step().unwrap();
+        cancel.cancel();
+        assert!(!cancel.cancelled());
+        let early = ActionCancel::default();
+        early.cancel();
+        assert!(early.cancelled());
+        assert_eq!(early.enter_final_step().unwrap_err().code, "cancelled");
+    }
 }
