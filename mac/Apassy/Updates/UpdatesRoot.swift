@@ -141,7 +141,8 @@ struct UpdatesRoot: View, AppDomain {
                 }
                 if status.state == .requiresMacos {
                     Button("Check Now") { Task { await model.check() } }
-                } else if status.state == .error || status.error != nil {
+                } else if status.restartProblem == nil, status.state == .error || status.error != nil {
+                    // A restart problem asks for Restart Now; another check would not answer it.
                     Button("Try Again") { Task { await model.retry() } }
                 } else {
                     Button("Check Now") { Task { await model.check() } }
@@ -200,12 +201,16 @@ struct UpdatesBanner: View {
                 Button(status.showBanner ? "Later" : "Dismiss") { Task { await model.later() } }
                 action(status, model)
             }
-            if status.showInstallReport && (status.showBanner || status.showRestartProblem) {
-                Text(installTitle(status)).font(.callout).foregroundStyle(.secondary)
+            Group {
+                if status.showInstallReport && (status.showBanner || status.showRestartProblem) {
+                    Text(installTitle(status)).font(.callout).foregroundStyle(.secondary)
+                }
+                if let failure = visibleProblem(status, model) {
+                    Text(failure).font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                }
             }
-            if let failure = visibleProblem(status, model) {
-                Text(failure).font(.callout).foregroundStyle(.secondary).lineLimit(3)
-            }
+            // Later lines start under the title, not under the icon.
+            .padding(.leading, DS.icon + DS.s3)
         }
         .padding(.horizontal, DS.s4)
         .padding(.vertical, DS.s2)
@@ -217,7 +222,9 @@ struct UpdatesBanner: View {
         if status.showBanner, status.state == .image {
             Button("Open Disk Image") { Task { await model.open() } }
         } else if status.showBanner, status.state == .ready {
-            Button("Restart Now") { Task { await model.restart() } }.disabled(!status.canRestart)
+            Button("Restart Now") { Task { await model.restart() } }
+                .buttonStyle(.borderedProminent)
+                .disabled(!status.canRestart)
         } else if status.showRestartProblem || status.lastInstall?.ok != true {
             Button("Open Updates") { router?.openSettings(section: SettingsSection.updates.rawValue) }
         }

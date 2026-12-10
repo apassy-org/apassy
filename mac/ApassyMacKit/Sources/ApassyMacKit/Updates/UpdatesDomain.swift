@@ -128,6 +128,30 @@ extension MacCore {
     }
 }
 
+/// Native work that a manual restart would end. The first one present gives the sentence.
+public struct RestartBlockers: Equatable, Sendable {
+    public var sheet: Bool
+    public var request: Bool
+    public var edit: Bool
+    /// Typed text in the passphrase field of a locked vault. It is not an edit.
+    public var passphrase: Bool
+
+    public init(sheet: Bool = false, request: Bool = false, edit: Bool = false, passphrase: Bool = false) {
+        self.sheet = sheet
+        self.request = request
+        self.edit = edit
+        self.passphrase = passphrase
+    }
+
+    public var reason: String? {
+        if sheet { return "Close the open sheet first. Then restart." }
+        if request { return "Close the open request first. Then restart." }
+        if edit { return "Save or close the open edit first. Then restart." }
+        if passphrase { return "Clear the passphrase field first. Then restart." }
+        return nil
+    }
+}
+
 @MainActor @Observable
 public final class UpdatesModel {
     public private(set) var status: UpdateStatus?
@@ -141,6 +165,8 @@ public final class UpdatesModel {
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var read = 0
     @ObservationIgnored private var askedToQuit = false
+    /// The sentence of a refused manual restart, while it is the shown failure.
+    @ObservationIgnored private var blockedReason: String?
 
     public init(
         core: MacCore,
@@ -224,7 +250,7 @@ public final class UpdatesModel {
         failure = nil
         defer { working = false }
         if let reason = restartBlock() {
-            if !automatic { failure = reason }
+            if !automatic { refuse(reason) }
             return
         }
         do {
@@ -251,7 +277,7 @@ public final class UpdatesModel {
                 }
                 if let reason = restartBlock() {
                     try await core.finishUpdate(ticket, commit: false)
-                    if !automatic { failure = reason }
+                    if !automatic { refuse(reason) }
                     return
                 }
                 try await core.finishUpdate(ticket, commit: true)
@@ -266,6 +292,24 @@ public final class UpdatesModel {
                 failure = message(for: error)
             }
         }
+    }
+
+    /// A refused manual restart keeps its sentence only while its block remains.
+    public func refreshRestartBlock() {
+        guard let reason = blockedReason else { return }
+        guard failure == reason else {
+            blockedReason = nil
+            return
+        }
+        if restartBlock() == nil {
+            blockedReason = nil
+            failure = nil
+        }
+    }
+
+    private func refuse(_ reason: String) {
+        failure = reason
+        blockedReason = reason
     }
 
     private func change(_ request: UpdatesRequest) async {

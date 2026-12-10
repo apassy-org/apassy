@@ -103,6 +103,34 @@ struct UpdatesTests {
         #expect(try await core.session().state == .unlocked)
     }
 
+    @Test func aTypedPassphraseIsNotAnEditAndBlocksOnlyWithItsOwnSentence() {
+        #expect(RestartBlockers().reason == nil)
+        #expect(RestartBlockers(passphrase: true).reason == "Clear the passphrase field first. Then restart.")
+        #expect(RestartBlockers(edit: true, passphrase: true).reason == "Save or close the open edit first. Then restart.")
+        #expect(RestartBlockers(sheet: true, request: true, edit: true, passphrase: true).reason
+            == "Close the open sheet first. Then restart.")
+        #expect(RestartBlockers(request: true, edit: true).reason == "Close the open request first. Then restart.")
+    }
+
+    @Test func aRestartRefusalClearsWhenItsBlockIsGone() async {
+        let fake = FakeTransport(state: .locked)
+        await fake.useUpdatesFixture(.ready)
+        let block = RestartBlock("Close the open sheet first. Then restart.")
+        var quits = 0
+        let model = UpdatesModel(core: MacCore(transport: fake), quit: { quits += 1 }, restartBlock: { block.reason })
+        await model.load()
+        await model.restart()
+        #expect(model.failure == "Close the open sheet first. Then restart.")
+        model.refreshRestartBlock()
+        #expect(model.failure == "Close the open sheet first. Then restart.", "The sheet is still open.")
+        block.reason = nil
+        model.refreshRestartBlock()
+        #expect(model.failure == nil)
+        #expect(quits == 0, "Clearing the sentence does not restart.")
+        await model.restart()
+        #expect(quits == 1)
+    }
+
     @Test func aFailedCheckDoesNotHideTheReadyStageFromTheRestartPolicy() async {
         let fake = FakeTransport(state: .locked)
         await fake.useUpdatesFixture(.ready, failedCheck: true)

@@ -53,6 +53,7 @@ final class UpdateActivity {
             await updates?.load()
             while !Task.isCancelled {
                 if let self, let updates {
+                    updates.refreshRestartBlock()
                     await updates.considerAutomaticRestart(
                         sampleBusy: { self.sampleBusy() },
                         holdInput: { self.holdInput = $0 }
@@ -78,9 +79,20 @@ final class UpdateActivity {
         refreshEdits()
         guard session.session?.state == .locked,
               let window = NSApp.keyWindow,
-              let editor = window.firstResponder as? NSTextView, editor.isFieldEditor else { return }
+              let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
+              !(editor.delegate is NSSecureTextField) else { return }
         // Keep a conservative flag after focus moves. No text leaves the field.
+        // The passphrase field is not an edit. It blocks only while it has text.
         editedWindows.insert(window.windowNumber)
+    }
+
+    /// The focused passphrase field has text. Only the length is read, never the text.
+    private func passphraseTyped(in windows: [NSWindow]) -> Bool {
+        windows.contains { window in
+            guard window.isVisible, let editor = window.firstResponder as? NSTextView,
+                  editor.isFieldEditor, editor.delegate is NSSecureTextField else { return false }
+            return (editor.textStorage?.length ?? 0) > 0
+        }
     }
 
     private func watchSession() {
@@ -105,16 +117,12 @@ final class UpdateActivity {
     func restartBlock() -> String? {
         refreshEdits()
         let windows = NSApp.windows
-        if NSApp.modalWindow != nil || windows.contains(where: { $0.attachedSheet != nil }) {
-            return "Close the open sheet first. Then restart."
-        }
-        if panelOpen {
-            return "Close the open request first. Then restart."
-        }
-        if !editedWindows.isEmpty || windows.contains(where: { $0.isVisible && $0.isDocumentEdited }) {
-            return "Save or close the open edit first. Then restart."
-        }
-        return nil
+        return RestartBlockers(
+            sheet: NSApp.modalWindow != nil || windows.contains(where: { $0.attachedSheet != nil }),
+            request: panelOpen,
+            edit: !editedWindows.isEmpty || windows.contains(where: { $0.isVisible && $0.isDocumentEdited }),
+            passphrase: passphraseTyped(in: windows)
+        ).reason
     }
 
     private func sampleBusy() -> Bool? {
