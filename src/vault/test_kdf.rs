@@ -314,8 +314,15 @@ mod tests {
                 }
             }
         }
+        // The Mac release (the SwiftUI app) builds its Rust code in build-mac-core.sh, which
+        // adds `--release` to an argument list and refuses the test features itself.
+        let mac_core = read(Path::new("scripts/build-mac-core.sh"));
+        assert!(
+            mac_core.contains("args+=(--release)")
+                && mac_core.contains(r#"apassy feature "(test-clipboard|insecure-test-kdf)""#),
+            "scripts/build-mac-core.sh must refuse the test features in its release build"
+        );
         for name in [
-            ".github/workflows/ci.yml",
             ".github/workflows/relay-image.yml",
             "crates/apassy-relay/Dockerfile",
             "scripts/build-app.sh",

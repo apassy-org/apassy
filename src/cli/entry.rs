@@ -42,7 +42,7 @@ pub fn dispatch(
         [flag] if flag == "--smoke-test" => Some(match smoke_test() {
             Ok(()) => {
                 eprintln!(
-                    "smoke-test: desktop model check passed. This check does not open a window."
+                    "smoke-test: host engine check passed. This check does not open a window."
                 );
                 eprintln!(
                     "smoke-test: owner vault round trip passed. No real credentials were used."

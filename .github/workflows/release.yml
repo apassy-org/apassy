@@ -1,13 +1,15 @@
 name: Release
 
-# After each green CI run of a push to main: verify its unsigned binaries,
-# sign and notarize Apassy-<version>.dmg, then upload the image and
-# latest.json to the R2 bucket of apassy.wyderka.cc. The site serves them at
+# After each green CI run of a push to main: verify the files of its SwiftUI
+# Release build (ADR 0050, slice S10), sign and notarize Apassy-<version>.dmg,
+# then upload the image and latest.json to the R2 bucket of apassy.wyderka.cc.
+# The site serves them at
 # /download/Apassy-<version>.dmg, at /download/Apassy.dmg for apps before 0.5.0,
 # and at /latest.json. See docs/operations/release.md.
 # The job ready first decides whether the version in Cargo.toml is a released
 # version of CHANGELOG.md. An unreleased version signs and uploads nothing, even for
 # a manual run. The job provider-check is a manual test build of a branch. It never publishes.
+# Since 0.5.24 a release is always the SwiftUI app; egui is only a provider-check choice.
 
 on:
   workflow_run:
@@ -24,12 +26,14 @@ on:
         required: true
         type: string
       mac_ui:
-        description: Mac UI for the provider-check build.
+        description: >-
+          Mac UI of the provider-check build. A release always builds SwiftUI, and
+          refuses egui.
         type: choice
-        default: egui
+        default: swiftui
         options:
-          - egui
           - swiftui
+          - egui
 
 permissions:
   contents: read
@@ -40,11 +44,11 @@ jobs:
   # After source eligibility, public latest.json must prove a strictly lower
   # version. Equal skips; lower proposals or failed public reads fail closed.
   ready:
-    # Also fail an invalid manual SwiftUI request before any signing job.
+    # Also fail a manual egui request for a release before any signing job.
     if: >-
       (github.event_name == 'workflow_dispatch' &&
        (github.ref == 'refs/heads/main' ||
-        (inputs.mac_ui == 'swiftui' && inputs.ci_run_id != 'provider-check'))) ||
+        (inputs.mac_ui == 'egui' && inputs.ci_run_id != 'provider-check'))) ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -54,10 +58,10 @@ jobs:
       production: ${{ steps.newer.outputs.production }}
       version: ${{ steps.ready.outputs.version }}
     steps:
-      - name: Refuse SwiftUI for production
-        if: github.event_name == 'workflow_dispatch' && inputs.mac_ui == 'swiftui'
+      - name: Refuse egui for a release
+        if: github.event_name == 'workflow_dispatch' && inputs.mac_ui == 'egui'
         run: |
-          echo "::error::mac_ui=swiftui requires ci_run_id=provider-check on a branch other than main."
+          echo "::error::A release builds the SwiftUI app. mac_ui=egui requires ci_run_id=provider-check on a branch other than main."
           exit 1
 
       - name: Check out the version files of the commit that passed CI
@@ -106,7 +110,8 @@ jobs:
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
-    runs-on: macos-15
+    # The SwiftUI app needs macOS 26 to run its checks in build-app.sh.
+    runs-on: macos-26
     timeout-minutes: 120
     # id-token and attestations: the build provenance and SBOM attestations of the
     # published files (docs/operations/release.md, "Attestations and SBOMs").
@@ -118,6 +123,9 @@ jobs:
     env:
       COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
       BUCKET: apassy-downloads
+      # ci-release-artifact.py and build-app.sh read it: the CI artifact must be the
+      # SwiftUI build, and the app gets ApassyMacUI=swiftui and LSMinimumSystemVersion 26.0.
+      APASSY_MAC_UI: swiftui
     steps:
       - name: Check out the commit that passed CI
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -215,9 +223,10 @@ jobs:
           fi
 
       # The AutoFill extension uses macOS 26 APIs behind availability checks. They
-      # compile only with the macOS 26 SDK or later. The default Xcode of macos-15 is
-      # 16.4 (SDK 15.5), so select Xcode 26.3 (SDK 26.2) and stop early if it is gone.
-      # Image list: github.com/actions/runner-images, images/macos/macos-15-Readme.md.
+      # compile only with the macOS 26 SDK or later. Select Xcode 26.3 (SDK 26.2), the
+      # Xcode of the CI build, and stop early if it is gone. The CI artifact has the
+      # SwiftUI executable already, so this job runs neither XcodeGen nor the Mac project.
+      # Image list: github.com/actions/runner-images, images/macos/macos-26-Readme.md.
       - name: Select Xcode 26
         if: steps.head.outputs.publish == 'true'
         env:
@@ -378,6 +387,32 @@ jobs:
         if: steps.head.outputs.publish == 'true'
         run: scripts/build-app.sh
 
+      # The updater of an installed app checks the bundle ID, the version, the build
+      # commit, and the team (docs/operations/updates.md). The site and the updater
+      # expect Apassy.app with Contents/MacOS/apassy.
+      - name: Check the identity of the SwiftUI app
+        if: steps.head.outputs.publish == 'true'
+        env:
+          RELEASE_VERSION: ${{ needs.ready.outputs.version }}
+        run: |
+          plist=target/Apassy.app/Contents/Info.plist
+          check() { # key, expected value
+            local value
+            value="$(plutil -extract "$1" raw -expect string -o - "$plist")" || value=""
+            if [ "$value" != "$2" ]; then
+              echo "::error::$1 of target/Apassy.app is '$value', expected '$2'."
+              exit 1
+            fi
+          }
+          check CFBundleIdentifier com.wydrox.apassy
+          check CFBundleExecutable apassy
+          check CFBundleName Apassy
+          check ApassyMacUI swiftui
+          check ApassyBuildCommit "$COMMIT"
+          check CFBundleShortVersionString "$RELEASE_VERSION"
+          [ -f target/Apassy.app/Contents/MacOS/apassy ] || { echo "::error::Contents/MacOS/apassy is missing."; exit 1; }
+          echo "LSMinimumSystemVersion $(plutil -extract LSMinimumSystemVersion raw -o - "$plist")"
+
       - name: Notarize and package the disk image
         if: steps.head.outputs.publish == 'true'
         env:
@@ -389,6 +424,21 @@ jobs:
           export APASSY_NOTARY_KEY="$RUNNER_TEMP/AuthKey.p8"
           printf '%s\n' "$APPLE_API_KEY_P8" >"$APASSY_NOTARY_KEY"
           scripts/build-dmg.sh --notarize
+
+      # latest.json takes minimum_macos from the app (scripts/build-dmg.sh). An app on an
+      # older macOS reads it and does not download the image (docs/operations/updates.md).
+      - name: Check minimum_macos of latest.json
+        if: steps.head.outputs.publish == 'true'
+        run: |
+          python3 -I - target/dist/latest.json target/Apassy.app/Contents/Info.plist <<'PY'
+          import json, plistlib, sys
+          manifest = json.load(open(sys.argv[1]))
+          with open(sys.argv[2], "rb") as stream:
+              bundle = plistlib.load(stream)["LSMinimumSystemVersion"]
+          if manifest.get("minimum_macos") != bundle:
+              raise SystemExit(f"latest.json minimum_macos {manifest.get('minimum_macos')!r} is not the app's {bundle!r}")
+          print(f"latest.json minimum_macos {bundle}")
+          PY
 
       - name: Check main again before publication
         id: publish-head
@@ -525,13 +575,14 @@ jobs:
             "$RUNNER_TEMP/ApassyAutoFill.provisionprofile" "$RUNNER_TEMP/ApassyProviderApp.provisionprofile"
 
   # A TEST build of a branch, started by hand: gh workflow run release.yml --ref BRANCH
-  # -f ci_run_id=provider-check. It builds, signs, and notarizes Apassy-<version>.dmg with the
-  # AutoFill credential provider, and keeps it as a GitHub Actions artifact for 3 days.
+  # -f ci_run_id=provider-check, with SwiftUI by default or -f mac_ui=egui. It builds,
+  # signs, and notarizes Apassy-<version>.dmg with the AutoFill credential provider,
+  # and keeps it as a GitHub Actions artifact for 3 days.
   # It does not use the CI artifact, R2, the site, or the macos job. The artifact is
   # test output, not a release. See docs/operations/release.md.
   provider-check:
     concurrency:
-      group: provider-check-${{ github.ref }}-${{ inputs.mac_ui || 'egui' }}
+      group: provider-check-${{ github.ref }}-${{ inputs.mac_ui || 'swiftui' }}
       cancel-in-progress: true
     if: >-
       github.event_name == 'workflow_dispatch' &&
@@ -539,7 +590,7 @@ jobs:
       github.ref_type == 'branch' &&
       github.ref != 'refs/heads/main' &&
       github.event.repository.fork == false
-    runs-on: ${{ inputs.mac_ui == 'swiftui' && 'macos-26' || 'macos-15' }}
+    runs-on: ${{ inputs.mac_ui == 'egui' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 120
     # The test build gets the same attestations as a release, with its branch as the
     # source ref, so the attestation steps are tested before a release needs them.
@@ -548,7 +599,7 @@ jobs:
       id-token: write
       attestations: write
     env:
-      APASSY_MAC_UI: ${{ inputs.mac_ui || 'egui' }}
+      APASSY_MAC_UI: ${{ inputs.mac_ui || 'swiftui' }}
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_STRIP: "none"
     steps:
@@ -566,13 +617,13 @@ jobs:
           fi
 
       - name: Set up Xcode for SwiftUI
-        if: inputs.mac_ui == 'swiftui'
+        if: inputs.mac_ui != 'egui'
         run: |
           developer_dir=/Applications/Xcode_26.3.app/Contents/Developer
           DEVELOPER_DIR="$developer_dir" xcodebuild -version
           echo "DEVELOPER_DIR=$developer_dir" >>"$GITHUB_ENV"
       - name: Install pinned XcodeGen for SwiftUI
-        if: inputs.mac_ui == 'swiftui'
+        if: inputs.mac_ui != 'egui'
         uses: ./.github/actions/setup-xcodegen
 
       - name: Install Python 3.12
