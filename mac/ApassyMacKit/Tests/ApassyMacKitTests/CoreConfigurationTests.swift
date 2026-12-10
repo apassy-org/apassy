@@ -81,6 +81,7 @@ func releaseCoreConfigurationWithoutSwiftUIUsesTemporaryData(_ release: String?)
     (true, "swiftui" as String?, true),
     (true, nil as String?, false),
     (false, nil as String?, false),
+    (false, nil as String?, true),
     (false, "egui" as String?, false),
     (false, "SWIFTUI" as String?, false),
 ])
