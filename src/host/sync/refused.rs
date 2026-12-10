@@ -114,6 +114,44 @@ fn old_relay(target: &Target) -> RelaySync {
 #[derive(Default)]
 pub struct CopyCache(Option<(String, u64, String, bool)>);
 
+/// The vaults of the list with a move to Apassy Connect that did not finish. The list
+/// is read under the Host lock; the move records are read after it ends.
+pub fn pending_moves(host: &Mutex<Host>) -> Result<std::collections::BTreeSet<String>> {
+    let vaults: Vec<_> = {
+        let host = controls::lock_host(host)?;
+        host.registry()
+            .entries()
+            .iter()
+            .map(|entry| {
+                let relay = host
+                    .vault_sync_of(&entry.id)
+                    .as_ref()
+                    .and_then(VaultSync::as_relay)
+                    .cloned();
+                (
+                    entry.id.clone(),
+                    entry.path.clone(),
+                    relay,
+                    host.vault_list.data_dir.clone(),
+                )
+            })
+            .collect()
+    };
+    Ok(vaults
+        .into_iter()
+        .filter(|(id, path, relay, data)| {
+            relay
+                .clone()
+                .unwrap_or_else(|| {
+                    RelaySync::new(RelayConfig::in_data_dir(data, path, DEFAULT_RELAY_URL, id))
+                })
+                .pending_move()
+                .is_some()
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
 /// Read data for the choice on the sync desk worker. The read op uses its cache.
 pub fn discover(target: &Target, cache: &mut CopyCache) -> Result<Option<Choice>> {
     let copy = describe(target, Some(cache))?;

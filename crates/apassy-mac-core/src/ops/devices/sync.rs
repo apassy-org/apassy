@@ -1,6 +1,7 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apassy::host::connect_account::{AccountSyncAttempt, AccountSyncError};
 use apassy::host::owner_prompt::OwnerPrompt;
@@ -38,6 +39,12 @@ struct Desk {
     cleaned: bool,
     plan: controls::PlanCache,
     copy: refused::CopyCache,
+    /// The vaults with a move to Apassy Connect that did not finish.
+    moves: BTreeSet<String>,
+    moves_at: Option<Instant>,
+    moves_pending: bool,
+    /// When this desk first saw each vault check its device list (Unix seconds).
+    checking: BTreeMap<String, u64>,
 }
 
 struct Flow {
@@ -155,6 +162,38 @@ impl State {
                 && desk.places != places
             {
                 desk.places = places;
+                drop(desk);
+                controls::wake(&host);
+            }
+        });
+    }
+
+    fn refresh_moves(&self, host: &Arc<Mutex<Host>>) {
+        let mut desk = lock(&self.shared);
+        if desk.stopped
+            || desk.moves_pending
+            || desk.moves_at.is_some_and(|at| at.elapsed() < REFRESH)
+        {
+            return;
+        }
+        desk.moves_pending = true;
+        drop(desk);
+
+        let shared = self.shared.clone();
+        let host = host.clone();
+        let _ = self.send(move || {
+            if lock(&shared).stopped {
+                return;
+            }
+            let moves = refused::pending_moves(&host);
+            let mut desk = lock(&shared);
+            desk.moves_pending = false;
+            desk.moves_at = Some(Instant::now());
+            if !desk.stopped
+                && let Ok(moves) = moves
+                && desk.moves != moves
+            {
+                desk.moves = moves;
                 drop(desk);
                 controls::wake(&host);
             }
@@ -337,7 +376,9 @@ impl Running {
                 });
             }
         });
-        lock(&self.shared).choice_at = None;
+        let mut desk = lock(&self.shared);
+        desk.choice_at = None;
+        desk.moves_at = None;
     }
 }
 
@@ -384,7 +425,10 @@ fn target(host: &Mutex<Host>, vault: &str) -> Result<Target> {
 
 pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str) -> Result<Reply> {
     match op {
-        "sync" => snapshot(&*crate::lock_host(host)?),
+        "sync" => {
+            state.refresh_moves(host);
+            snapshot(&*crate::lock_host(host)?, state)
+        }
         "sync_now" => {
             let request: Vault = parse(input)?;
             controls::sync_now(host, &request.vault)?;
@@ -540,7 +584,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
     }
 }
 
-fn snapshot(host: &Host) -> Result<Reply> {
+fn snapshot(host: &Host, state: &State) -> Result<Reply> {
     let mut value = serde_json::to_value(devices::sync(host)).map_err(|_| Error::internal())?;
     if let Some(rows) = value["vaults"].as_array_mut() {
         for row in rows {
@@ -582,5 +626,76 @@ fn snapshot(host: &Host) -> Result<Reply> {
             }
         }
     }
+    states(&mut value, host, state);
     Ok(Reply::Json(value))
+}
+
+/// The states that the engine tells only through its error, an unfinished move, and
+/// since when a vault checks its device list (for "Try Again" after 10 minutes).
+fn states(value: &mut serde_json::Value, host: &Host, state: &State) {
+    let states = controls::relay_states(host);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let mut desk = lock(&state.shared);
+    track_checking(&mut desk.checking, &states, now);
+    let Some(rows) = value["vaults"].as_array_mut() else {
+        return;
+    };
+    for row in rows {
+        let Some(id) = row["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        row["since"] = serde_json::Value::Null;
+        if matches!(row["kind"].as_str(), Some("relay" | "connect"))
+            && let Some(status) = states.get(&id)
+        {
+            row["status"] = (*status).into();
+            if let Some(since) = desk.checking.get(&id) {
+                row["since"] = (*since).into();
+            }
+            if *status == "removed" {
+                row["can_sync_now"] = false.into();
+            }
+        }
+        if desk.moves.contains(&id) {
+            row["status"] = "unfinished_move".into();
+            row["text"] = "The move to Apassy Connect did not finish.".into();
+            row["can_sync_now"] = false.into();
+        }
+    }
+}
+
+/// Keep the first time each vault was seen checking its device list, until it stops.
+fn track_checking(
+    checking: &mut BTreeMap<String, u64>,
+    states: &BTreeMap<String, &'static str>,
+    now: u64,
+) {
+    checking.retain(|id, _| states.get(id) == Some(&"checking_devices"));
+    for (id, status) in states {
+        if *status == "checking_devices" {
+            checking.entry(id.clone()).or_insert(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_list_check_keeps_its_first_time_until_it_ends() {
+        let mut checking = BTreeMap::new();
+        let mut states = BTreeMap::from([("a".to_owned(), "checking_devices")]);
+        track_checking(&mut checking, &states, 100);
+        track_checking(&mut checking, &states, 700);
+        assert_eq!(checking.get("a"), Some(&100));
+        states.insert("a".to_owned(), "offline");
+        track_checking(&mut checking, &states, 800);
+        assert!(checking.is_empty());
+        states.insert("a".to_owned(), "checking_devices");
+        track_checking(&mut checking, &states, 900);
+        assert_eq!(checking.get("a"), Some(&900));
+    }
 }
