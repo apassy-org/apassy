@@ -735,6 +735,37 @@ import Testing
         #expect(!(try AccountSecretKind.recoveryCode.takeCode(from: secret)).isEmpty)
     }
 
+    @Test(arguments: ["none", "other"])
+    func aFinishingAttemptThatEndsUnseenClosesItsSheet(_ next: String) async throws {
+        let fake = try await testCore("account_open")
+        let model = ConnectModel(core: MacCore(transport: fake.transport))
+        await model.showPane()
+        model.show(.create)
+        await reply(fake, flowReply(1, kind: "create", step: "working"))
+        await model.create(name: "Test Account", device: "Test Mac")
+        // The core clears the flow (an unlock or a vault switch) before any snapshot shows it again.
+        await reply(fake, next == "none"
+                    ? #"{"ok":true,"result":{"state":"open","devices":[],"recovery":"unseen","shared_vaults":0,"synced_vaults":0,"only_device":false,"can_recover":false,"flow":null}}"#
+                    : flowReply(2, kind: "plans", step: "choose"))
+        let cancels = CancelCount()
+        await fake.transport.register(op: "account_cancel") { fake, _ in
+            cancels.value += 1
+            return try fake.failure("busy", "An approved change is being sent.")
+        }
+        model.dismissSheet()
+        try await eventually { cancels.value == 1 }
+        try await eventually { !model.isFinishing && model.sheet == nil }
+        await model.reload()
+        #expect(model.sheet == nil)
+        #expect(!model.isFinishing)
+        #expect(model.flow == nil)
+        // Nothing stays blocked: another sheet opens and closes.
+        model.show(.newCode)
+        #expect(model.sheet == .newCode)
+        model.dismissSheet()
+        #expect(model.sheet == nil)
+    }
+
     @Test func aCancelThatTheCoreTakesRetiresTheAttempt() async throws {
         let fake = try await testCore("account_open")
         let model = ConnectModel(core: MacCore(transport: fake.transport))
@@ -861,4 +892,8 @@ import Testing
         #expect(AccountFailure.text(sheet: .create, code: model.errorCode ?? "", text: model.errorText)
                 == "Another account action is running. Wait until it ends, then try again.")
     }
+}
+
+private final class CancelCount: @unchecked Sendable {
+    var value = 0
 }

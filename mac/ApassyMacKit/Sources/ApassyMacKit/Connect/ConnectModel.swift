@@ -579,7 +579,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         guard !isStarting else { return }
         guard let next else {
             paymentFlow = nil
-            if flow != nil { closeSheet(cancel: false) }
+            // A finishing attempt may end before any snapshot showed it (an unlock or a vault switch clears
+            // the flow in the core): its sheet has no Cancel, so it must close here.
+            if flow != nil || finishingAttempt != nil { closeSheet(cancel: false) }
             return
         }
         guard !retired.contains(next.attempt), !cancelling.contains(next.attempt) else { return }
@@ -590,7 +592,15 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
         }
         paymentFlow = nil
         if let attempt {
-            guard next.attempt == attempt, next.kind == attemptKind else { return }
+            guard next.attempt == attempt, next.kind == attemptKind else {
+                // The core ended the finishing attempt and runs another one: close the sheet without Cancel,
+                // then treat the new flow as one that this model does not follow.
+                if finishingAttempt == attempt {
+                    closeSheet(cancel: false)
+                    apply(next)
+                }
+                return
+            }
         } else {
             let resumable = next.kind == "join"
             let checksMatch = next.step == "owner_check" && pendingCheck?.attempt == next.attempt && !paneWasClosed
@@ -734,7 +744,9 @@ public final class ConnectModel: AccountDevices, OwnerCheckHandling {
     }
 
     private func followFinishing(_ id: UInt64, kind: String?, sheet closed: AccountSheet?) -> Bool {
-        // A lock ends the flow in the core. Another running attempt or start keeps its place.
+        // A lock ends the flow in the core. Another running attempt or start keeps its place: then the
+        // attempt retires and its code is not shown here. This is intended; the account then shows
+        // `recovery: unseen`, and Make a New Code… is the way back.
         guard let closed, let kind, !locking, attempt == nil, !isStarting else { return false }
         if let sheet, sheet != closed { closeSheet(cancel: false) }
         attempt = id
