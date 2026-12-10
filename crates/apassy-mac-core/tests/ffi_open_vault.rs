@@ -287,15 +287,20 @@ fn a_placeholder_can_be_cancelled_and_old_downloads_leave_at_start() {
     fs::rename(&copy, &placeholder).unwrap();
     let stale = make_dir(downloads(&data).join("attempt-crash"));
     fs::write(stale.join("partial"), b"synthetic partial").unwrap();
-    // A quit between the staging and the registry save left this vault directory.
+    // A quit between the staging and the registry save left this vault directory
+    // with its marker. A directory without the marker was committed and stays.
     let staged = make_dir(data.join("vaults/adopted-crash"));
     fs::write(staged.join("Work.db"), b"synthetic staged vault").unwrap();
+    fs::write(staged.join(".staging"), b"").unwrap();
+    let committed = make_dir(data.join("vaults/adopted-kept"));
+    fs::write(committed.join("Kept.db"), b"synthetic unlisted vault").unwrap();
 
     let core = Core::new(&data, &home);
     let attempt = core.attempt(Some(&copy));
     core.wait("waiting");
     assert!(!stale.exists());
     assert!(!staged.exists());
+    assert!(committed.join("Kept.db").exists());
     assert_eq!(
         core.call(json!({"op":"open_begin"}))["error"]["code"],
         "busy"
@@ -314,6 +319,85 @@ fn a_placeholder_can_be_cancelled_and_old_downloads_leave_at_start() {
     core.wait("passphrase");
     assert_eq!(core.passphrase(attempt, PASS)["error"]["code"], "changed");
     core.ok(json!({"op":"open_cancel", "attempt":next}));
+}
+
+#[test]
+fn a_vault_removed_from_the_list_keeps_its_file() {
+    let root = tempfile::tempdir().unwrap();
+    let data = make_dir(root.path().join("data"));
+    let home = make_dir(root.path().join("home"));
+    let copy = folder_copy(&home, root.path());
+    let adopted = {
+        let core = Core::new(&data, &home);
+        let id = core.attempt(Some(&copy));
+        core.wait("passphrase");
+        assert_eq!(core.passphrase(id, PASS)["ok"], true);
+        PathBuf::from(
+            core.ok(json!({"op":"session"}))["vault"]["path"]
+                .as_str()
+                .unwrap(),
+        )
+    };
+    let dir = adopted.parent().unwrap();
+    assert!(!dir.join(".staging").exists());
+    // "Remove from List" keeps the file on disk.
+    let mut registry = apassy::vaults::Registry::read(&data).unwrap().unwrap();
+    let id = registry.find_path(&adopted).unwrap().id.clone();
+    registry.remove(&id).unwrap();
+    registry.save(&data).unwrap();
+
+    let core = Core::new(&data, &home);
+    assert_eq!(core.count(), 0);
+    core.attempt(None);
+    core.wait("choose");
+    assert!(adopted.exists());
+}
+
+#[test]
+fn open_begin_checks_the_file_and_its_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let data = make_dir(root.path().join("data"));
+    let home = make_dir(root.path().join("home"));
+    let copy = folder_copy(&home, root.path());
+    let core = Core::new(&data, &home);
+
+    let plain = copy.with_file_name("Work.db");
+    let reply = core.call(json!({"op":"open_begin", "file":plain}));
+    assert_eq!(reply["error"]["code"], "synced_folder", "{reply}");
+
+    // A copy beside the data folder: its folder holds Apassy's own data.
+    let beside = root.path().join("Beside.apassy");
+    fs::copy(&copy, &beside).unwrap();
+    core.attempt(Some(&beside));
+    let failed = core.wait("failed");
+    assert_eq!(failed["error"]["code"], "invalid_input");
+    assert!(
+        failed["error"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("own data")
+    );
+    assert_eq!(core.count(), 0);
+
+    // The extension in another case: folder sync links the exact name.
+    let upper = copy.with_file_name("Work.APASSY");
+    let reply = core.call(json!({"op":"open_begin", "file":upper}));
+    assert_eq!(reply["error"]["code"], "invalid_input", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Rename")
+    );
+
+    // A name with a hidden character.
+    let hidden = copy.with_file_name("Wo\u{202e}rk.apassy");
+    fs::rename(&copy, &hidden).unwrap();
+    let id = core.attempt(Some(&hidden));
+    core.wait("passphrase");
+    assert_eq!(core.passphrase(id, PASS)["ok"], true);
+    let vaults = core.ok(json!({"op":"vaults"}));
+    assert_eq!(vaults["vaults"][0]["name"], "Work", "{vaults}");
 }
 
 impl fake_connect::StoreRelay for FakeRelay {

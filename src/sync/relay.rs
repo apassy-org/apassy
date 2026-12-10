@@ -3602,19 +3602,22 @@ impl RelaySync {
         download: &RelayDownload,
         passphrase: &str,
     ) -> Result<(Vault, RelayAdoptReport), SyncError> {
-        let result = self.stage_adoption(joined, download, passphrase)?;
+        let result = self.stage_adoption(joined, download, passphrase, false)?;
         RelayTransport::new(Arc::clone(&joined.session), None, 0, None, self.max_bytes)
             .send_receipt(download.version());
         *lock(&self.session) = Some(self.take_session(&joined.session));
         Ok(result)
     }
 
-    /// Prepare a local vault and sync state before the host commits the selection.
+    /// Prepare a local vault and sync state before the host commits the selection. The
+    /// vault is locked again at the end unless `keep_unlocked` (the host opens it at once
+    /// and needs no second KDF).
     pub(crate) fn stage_adoption(
         &self,
         joined: &JoinedDevice,
         download: &RelayDownload,
         passphrase: &str,
+        keep_unlocked: bool,
     ) -> Result<(Vault, RelayAdoptReport), SyncError> {
         if self.state()?.is_some() {
             return Err(SyncError::AlreadyEnabled);
@@ -3647,7 +3650,13 @@ impl RelaySync {
                     .map_err(SyncError::from),
                 None => Ok(()),
             })
-            .and_then(|()| vault.lock().map_err(SyncError::from));
+            .and_then(|()| {
+                if keep_unlocked {
+                    Ok(())
+                } else {
+                    vault.lock().map_err(SyncError::from)
+                }
+            });
         if let Err(error) = stored {
             return fail(vault, error);
         }

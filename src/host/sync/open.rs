@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -30,6 +30,8 @@ use crate::vaults::{self, Registry, RegistryError, SyncLink};
 
 const POLL: Duration = Duration::from_secs(2);
 const RECEIPT_LIMIT: Duration = Duration::from_secs(5);
+/// The marker of a staging directory that the open flow made and has not committed.
+const STAGING_MARKER: &str = ".staging";
 const EMPTY: &str = "No synced vaults found. Turn on sync on your other Mac first.";
 const WAIT_DEVICE: &str = "Open this vault on your other Mac once. Then it appears here.";
 
@@ -206,6 +208,9 @@ struct Attempt {
     watching: Mutex<bool>,
     changed: Condvar,
     cancelled: AtomicBool,
+    /// The epoch of the vault that this attempt opened. A later lock or switch ends the
+    /// work that still follows the commit (the relay receipt).
+    committed: Mutex<Option<[u8; 32]>>,
 }
 
 impl Attempt {
@@ -341,18 +346,8 @@ impl OpenDesk {
     }
 
     pub fn begin(&self, host: &Arc<Mutex<Host>>, file: Option<PathBuf>) -> Result<u64> {
-        if file.as_ref().is_some_and(|path| {
-            !path.is_absolute()
-                || path.as_os_str().as_encoded_bytes().contains(&0)
-                || !path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(SYNC_FILE_EXTENSION))
-        }) {
-            return Err(Error::new(
-                "invalid_input",
-                "Choose an absolute path to a synced vault.",
-            ));
+        if let Some(path) = &file {
+            check_file(path)?;
         }
         let host_guard = lock(host);
         let mut state = lock(&self.shared.state);
@@ -374,6 +369,7 @@ impl OpenDesk {
             watching: Mutex::new(false),
             changed: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            committed: Mutex::new(None),
         });
         state.sequence = state.sequence.checked_add(1).ok_or_else(Error::cancelled)?;
         let id = state.sequence;
@@ -475,7 +471,7 @@ impl OpenDesk {
                 .iter()
                 .find(|row| row.id == *id)
                 .ok_or_else(|| Error::new("not_found", "The copy is no longer in the list."))?;
-            if item.state == PlaceState::Waiting && item.place == "Apassy Connect" {
+            if item.state == PlaceState::Waiting && item.id.starts_with("connect-") {
                 return Err(Error::new("not_ready", WAIT_DEVICE));
             }
         }
@@ -503,6 +499,16 @@ impl OpenDesk {
 
     pub fn tick(&self, host: &Host) {
         self.clear(|flow| flow.active() && flow.attempt.check(host).is_err());
+        // A finished Connect adoption can still send its receipt with the account key.
+        // A lock or a switch ends it: set the flag and wake the watcher, no I/O here.
+        let state = lock(&self.shared.state);
+        if let Some(flow) = state.flow.as_ref()
+            && !flow.active()
+            && lock(&flow.attempt.committed)
+                .is_some_and(|epoch| host.session.epoch() != Some(epoch))
+        {
+            flow.attempt.cancel();
+        }
     }
 
     fn clear(&self, test: impl FnOnce(&Flow) -> bool) {
@@ -624,7 +630,10 @@ enum Source {
 }
 
 struct Ready {
+    /// The name as the owner reads it in the sheet.
     name: String,
+    /// The name for the vault list, without hidden characters.
+    plain: String,
     copy: Copy,
 }
 
@@ -650,6 +659,7 @@ enum Exception {
 struct Confirmation {
     joined: Arc<JoinedDevice>,
     name: String,
+    plain: String,
     origin: String,
     head: DepartedHead,
     exception: Exception,
@@ -737,9 +747,11 @@ impl Known {
     }
 
     /// A quit or crash between the staging of an adopted vault and the registry save
-    /// leaves an `adopted-` directory that no registry lists. Only the open worker makes
-    /// them. Keep every directory that the registry in memory or on disk lists, and keep
-    /// all of them when the registry on disk cannot be read.
+    /// leaves an `adopted-` directory with its staging marker. Only such a directory is
+    /// removed: a directory without the marker was committed, and a vault that the owner
+    /// removed from the list keeps its file. A marker that another instance holds, or a
+    /// directory that a registry lists, stays; so do all of them when the registry on
+    /// disk cannot be read.
     fn remove_stale_staging(&self) {
         let Ok(on_disk) = Registry::read(&self.data) else {
             return;
@@ -761,11 +773,23 @@ impl Known {
                 continue;
             }
             let dir = entry.path();
+            let marker = dir.join(STAGING_MARKER);
+            if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let Ok(held) = fs::File::open(&marker) else {
+                continue;
+            };
+            if held.try_lock().is_err() {
+                continue;
+            }
             let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
             if listed
                 .iter()
                 .any(|path| path.starts_with(&dir) || path.starts_with(&real))
             {
+                // A quit after the registry save: the vault is committed.
+                let _ = fs::remove_file(&marker);
                 continue;
             }
             let _ = fs::remove_dir_all(&dir);
@@ -1153,7 +1177,13 @@ impl Worker {
         // Do not create a work directory or a local vault alongside the source.
         let resolved = fs::canonicalize(folder).map_err(|_| Error::io())?;
         let data = fs::canonicalize(data).map_err(|_| Error::io())?;
-        if data.starts_with(&resolved) || resolved.starts_with(&data) {
+        if data.starts_with(&resolved) {
+            return Err(Error::new(
+                "invalid_input",
+                "This folder holds Apassy’s own data. Move the synced copy into a folder of its own, then choose it again.",
+            ));
+        }
+        if resolved.starts_with(&data) {
             return Err(Error::new(
                 "invalid_input",
                 "Choose a synced file outside Apassy’s local data folder.",
@@ -1193,6 +1223,7 @@ impl Worker {
         attempt.check(&lock(host))?;
         local.ready = Some(Ready {
             name,
+            plain: plain_name(&vaults::name_from_path(&path)),
             copy: Copy::Folder {
                 source: path,
                 snapshot,
@@ -1264,6 +1295,7 @@ impl Worker {
             Ok(download) if download.vault_id() == store.vault_id => {
                 local.ready = Some(Ready {
                     name,
+                    plain: plain_name(&store.name),
                     copy: Copy::Connect {
                         joined,
                         download,
@@ -1290,6 +1322,7 @@ impl Worker {
                 let confirmation = Confirmation {
                     joined,
                     name,
+                    plain: plain_name(&store.name),
                     origin,
                     head,
                     exception,
@@ -1355,6 +1388,7 @@ impl Worker {
         let Confirmation {
             joined,
             name,
+            plain,
             origin,
             head,
             exception,
@@ -1417,9 +1451,10 @@ impl Worker {
             Error::new(code, "The owner check did not pass.")
         })?;
 
-        let (joined, name, origin, head, exception) = (
+        let (joined, name, plain, origin, head, exception) = (
             joined.clone(),
             name.clone(),
+            plain.clone(),
             origin.clone(),
             head.clone(),
             *exception,
@@ -1432,21 +1467,31 @@ impl Worker {
         }
         // A signed device list or name can change during the prompt. Refuse the
         // proof if it no longer covers the facts shown in the sheet.
-        let (current_policy, current_device) = attempt.account.with_account(|account| {
-            if attempt.check_cancel().is_err() {
-                return Err(ConnectError::Cancelled);
-            }
-            if joined.follows_shared_signers() {
-                account.refresh_shares(&[])?;
-            }
-            let policy = account.signer_policy()?;
-            let device = account
-                .verified_list()
-                .and_then(|list| list.removed_name(&head.key))
-                .map(display_text);
-            Ok((policy, device))
-        })?;
-        if current_policy != policy || current_device != device {
+        let (current_policy, current_device, current_name) =
+            attempt.account.with_account(|account| {
+                if attempt.check_cancel().is_err() {
+                    return Err(ConnectError::Cancelled);
+                }
+                if joined.follows_shared_signers() {
+                    account.refresh_shares(&[])?;
+                }
+                let policy = account.signer_policy()?;
+                let device = account
+                    .verified_list()
+                    .and_then(|list| list.removed_name(&head.key))
+                    .map(display_text);
+                // The sheet named the store: the proof covers that name only.
+                let store = account
+                    .vault_stores()?
+                    .into_iter()
+                    .find(|store| store.team_id == joined.team_id())
+                    .map(|store| display_text(&store.name));
+                Ok((policy, device, store))
+            })?;
+        if current_policy != policy
+            || current_device != device
+            || current_name.as_ref() != Some(&name)
+        {
             return Err(Error::changed());
         }
         attempt.check(&lock(host))?;
@@ -1485,6 +1530,7 @@ impl Worker {
         local.confirmation = None;
         local.ready = Some(Ready {
             name,
+            plain,
             copy: Copy::Connect {
                 joined,
                 download,
@@ -1557,25 +1603,19 @@ impl Worker {
     ) -> Result<Option<(Arc<JoinedDevice>, u64)>> {
         let ready = local.ready.as_ref().ok_or_else(Error::not_ready)?;
         let known = Known::read(host, attempt)?;
-        let vault_id = match &ready.copy {
-            Copy::Folder { snapshot, .. } => {
-                Vault::inspect_sync_copy(snapshot, &passphrase)
-                    .map_err(SyncError::from)?
-                    .vault_id
+        // The vault ID of a Connect copy is in its checked head. A folder copy tells it
+        // only with the passphrase: the staging below reads it, without an extra KDF.
+        if let Copy::Connect { download, .. } = &ready.copy {
+            if !self.account_current(attempt) {
+                return Err(Error::changed());
             }
-            Copy::Connect { download, .. } => {
-                if !self.account_current(attempt) {
-                    return Err(Error::changed());
-                }
-                download.vault_id().to_owned()
+            if let Some(id) = known.identities.get(download.vault_id()).cloned() {
+                return self.open_here(host, attempt, known, id).map(|()| None);
             }
-        };
-        if let Some(id) = known.identities.get(&vault_id).cloned() {
-            return self.open_here(host, attempt, known, id).map(|()| None);
         }
 
         let mut registry = known.registry.clone();
-        let name = registry.free_name(&ready.name);
+        let name = registry.free_name(&ready.plain);
         let vaults = vaults::vaults_dir(&known.data);
         private_dir(&vaults)?;
         // Reserve a private directory by exclusive creation. Cleanup can remove
@@ -1584,6 +1624,16 @@ impl Worker {
             .prefix("adopted-")
             .tempdir_in(vaults)
             .map_err(|_| Error::io())?;
+        // The marker says "not committed" to a later start after a crash. It stays
+        // locked while this attempt stages, so another instance leaves it alone.
+        let marker = dir.path().join(STAGING_MARKER);
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&marker)
+            .map_err(|_| Error::io())?;
+        held.try_lock().map_err(|_| Error::io())?;
         let file_name = registry.new_vault_path(&known.data, &name);
         let path = dir
             .path()
@@ -1593,12 +1643,13 @@ impl Worker {
         let id = registry.add(&name, &path, vaults::now())?;
         let mut staged = Staged {
             dir: Some(dir),
+            marker: Some((marker, held)),
             state: known.data.join("sync").join(format!("{id}.json")),
             wrote_state: false,
         };
 
         attempt.check(&lock(host))?;
-        let (mut vault, link) = match &ready.copy {
+        let (mut vault, link, vault_id) = match &ready.copy {
             Copy::Folder {
                 source,
                 snapshot,
@@ -1613,8 +1664,11 @@ impl Worker {
                     FolderSync::new(SyncConfig::in_data_dir(&known.data, &path, folder, &id));
                 let (vault, report) =
                     sync.adopt_snapshot(file, snapshot, hash.clone(), &passphrase)?;
-                debug_assert_eq!(report.identity.vault_id, vault_id);
-                (vault, SyncLink::new(&id, folder, file))
+                (
+                    vault,
+                    SyncLink::new(&id, folder, file),
+                    report.identity.vault_id,
+                )
             }
             Copy::Connect {
                 joined,
@@ -1623,15 +1677,27 @@ impl Worker {
             } => {
                 let relay =
                     RelaySync::new(RelayConfig::in_data_dir(&known.data, &path, origin, &id));
-                let (vault, report) = relay.stage_adoption(joined, download, &passphrase)?;
+                // Unlocked by the staging itself: no further KDF.
+                let (vault, report) = relay.stage_adoption(joined, download, &passphrase, true)?;
                 let mut link = report.link;
                 link.connect = true;
-                (vault, SyncLink::relay(&id, link))
+                (vault, SyncLink::relay(&id, link), report.identity.vault_id)
             }
         };
         staged.wrote_state = true;
+        if let Some(existing) = known.identities.get(&vault_id).cloned() {
+            // The same vault is already on this Mac: drop the staged file, then open
+            // the local one. The database closes before its directory goes.
+            drop(vault);
+            drop(staged);
+            return self
+                .open_here(host, attempt, known, existing)
+                .map(|()| None);
+        }
         attempt.check(&lock(host))?;
-        vault.unlock(&passphrase).map_err(SyncError::from)?;
+        if vault.is_locked() {
+            vault.unlock(&passphrase).map_err(SyncError::from)?;
+        }
         drop(passphrase);
         let _ = vault.prune_previous_values();
         registry.entry_mut(&id).ok_or_else(Error::changed)?.sync = Some(link);
@@ -1663,18 +1729,33 @@ impl Worker {
         id: &str,
         selection: Option<Selection>,
     ) -> Result<()> {
+        if selection.is_some() {
+            // The node records the end of its sessions while the old vault is still
+            // selected, as `Host::open_vault`. Its stop joins threads, so it runs
+            // outside the Host lock. The switch below finds it stopped; if the commit
+            // fails, the host starts it again at its next poll.
+            let node = {
+                let host = lock(host);
+                attempt.check(&host)?;
+                host.node.node.clone().filter(|_| host.session.has_file())
+            };
+            if let Some(node) = node {
+                node.stop();
+            }
+        }
         let mut host = lock(host);
-        let mut state = lock(&self.shared.state);
         attempt.check(&host)?;
-        let flow = state
+        if !lock(&self.shared.state)
             .flow
-            .as_mut()
-            .filter(|flow| Arc::ptr_eq(attempt, &flow.attempt))
-            .ok_or_else(Error::changed)?;
+            .as_ref()
+            .is_some_and(|flow| Arc::ptr_eq(attempt, &flow.attempt))
+        {
+            return Err(Error::changed());
+        }
         if host.registry() != original {
             return Err(Error::changed());
         }
-        let seed = if let Some(Selection { vault, staged }) = selection {
+        let (seed, epoch) = if let Some(Selection { vault, staged }) = selection {
             registry.mark_opened(id, vaults::now())?;
             registry.save(&host.vault_list.data_dir)?;
             if let Some(mut staged) = staged {
@@ -1686,8 +1767,6 @@ impl Worker {
             host.session.set_before_lock(None);
             host.sync.hook_installed = false;
             if host.session.has_file() {
-                // As `Host::open_vault`: the node records the end of its sessions
-                // while the old vault is still selected.
                 host.stop_node();
             }
             let _ = host.lock_ending_runs(crate::owner::owner_store::ENDED_BY_SWITCH);
@@ -1699,21 +1778,23 @@ impl Worker {
             host.refresh_touch_id_setting();
             host.sync_track_open_vault();
             (self.shared.waker)(Topic::Session);
-            epoch.map(|epoch| {
+            let seed = epoch.map(|epoch| {
                 let window = host.session.owner_window.clone();
                 let generation = window.generation();
                 (window, epoch, generation)
-            })
+            });
+            (seed, epoch)
         } else {
-            None
+            (None, None)
         };
         attempt.end_start();
-        flow.busy = false;
-        flow.snapshot.step = Step::Done;
-        flow.snapshot.text = None;
-        flow.snapshot.error = None;
-        (self.shared.waker)(Topic::Sync);
-        drop(state);
+        *lock(&attempt.committed) = epoch;
+        self.shared.update(attempt, |flow| {
+            flow.busy = false;
+            flow.snapshot.step = Step::Done;
+            flow.snapshot.text = None;
+            flow.snapshot.error = None;
+        });
         drop(host);
         if let Some((window, epoch, generation)) = seed {
             window.seed(epoch, CheckMethod::Passphrase, generation);
@@ -1730,15 +1811,22 @@ struct Selection {
 
 struct Staged {
     dir: Option<TempDir>,
+    /// The staging marker and its open, locked file.
+    marker: Option<(PathBuf, fs::File)>,
     state: PathBuf,
     wrote_state: bool,
 }
 
 impl Staged {
+    /// The registry lists the vault now: keep its directory and remove the marker.
     fn keep(&mut self) {
         self.wrote_state = false;
         if let Some(dir) = self.dir.take() {
             let _ = dir.keep();
+        }
+        if let Some((marker, held)) = self.marker.take() {
+            let _ = fs::remove_file(&marker);
+            drop(held);
         }
     }
 }
@@ -1770,6 +1858,51 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check a file that the app passes to `open_begin`. A synced copy ends in exactly
+/// [`SYNC_FILE_EXTENSION`]: folder sync links that exact name, so a copy whose extension
+/// differs only in case gets a clear request to rename it, not a second copy beside it
+/// later. A plain vault file (`.db`) in a synced folder is not a synced copy:
+/// `vault_open` refuses it there, and this flow cannot adopt it.
+fn check_file(path: &Path) -> Result<()> {
+    if !path.is_absolute() || path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(Error::new(
+            "invalid_input",
+            "Choose an absolute path to a synced vault.",
+        ));
+    }
+    let suffix = SYNC_FILE_EXTENSION.trim_start_matches('.');
+    let extension = path.extension().and_then(|ext| ext.to_str());
+    if extension == Some(suffix) {
+        return Ok(());
+    }
+    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case(suffix)) {
+        return Err(Error::new(
+            "invalid_input",
+            "Rename the file so that it ends in “.apassy”, then choose it again.",
+        ));
+    }
+    if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("db")) {
+        return Err(Error::new(
+            "synced_folder",
+            "This vault file is in a synced folder. Move it to a folder on this Mac to open it, or choose its synced copy.",
+        ));
+    }
+    Err(Error::new("invalid_input", "Choose a synced vault file."))
+}
+
+/// A name for the vault list: without control, format and other hidden characters, at
+/// most the length that the registry accepts. An empty result gets the registry's
+/// default name.
+fn plain_name(text: &str) -> String {
+    crate::text::strip_hidden(text)
+        .trim()
+        .chars()
+        .take(vaults::MAX_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn folder_name(path: &Path) -> String {
     display_text(&vaults::name_from_path(path))
 }
@@ -1782,4 +1915,84 @@ fn file_time(path: &Path) -> Option<u64> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .map(|time| time.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::owner_prompt::OwnerPromptEvent;
+
+    fn finished(host: &Host, committed: Option<[u8; 32]>) -> Arc<Attempt> {
+        Arc::new(Attempt {
+            fence: Fence::of(host),
+            account: host.connect_session(),
+            start: Mutex::new(None),
+            watching: Mutex::new(false),
+            changed: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            committed: Mutex::new(committed),
+        })
+    }
+
+    #[test]
+    fn a_lock_after_the_commit_ends_the_receipt_of_the_attempt() {
+        let data = tempfile::tempdir().unwrap();
+        let mut host = Host::idle();
+        host.vault_list.data_dir = data.path().to_owned();
+        let desk = OpenDesk::new(
+            &host,
+            Arc::new(OwnerPrompt::new(None::<fn(OwnerPromptEvent<'_>)>)),
+            Some(data.path()),
+        );
+        // The host has no unlocked vault: its epoch differs from the committed one.
+        for (committed, ended) in [(Some([7; 32]), true), (None, false)] {
+            let attempt = finished(&host, committed);
+            lock(&desk.shared.state).flow = Some(Flow {
+                attempt: attempt.clone(),
+                snapshot: Snapshot {
+                    attempt: 1,
+                    step: Step::Done,
+                    places: Vec::new(),
+                    account: Account::None,
+                    text: None,
+                    error: None,
+                },
+                busy: false,
+            });
+            desk.tick(&host);
+            assert_eq!(attempt.cancelled.load(Ordering::Acquire), ended);
+            // A finished attempt keeps its snapshot.
+            assert!(desk.status().is_some());
+        }
+    }
+
+    #[test]
+    fn a_plain_name_has_no_hidden_characters() {
+        assert_eq!(plain_name(" Wo\u{202e}rk\u{200b}\n "), "Work");
+        assert_eq!(plain_name("\u{202e}"), "");
+        assert_eq!(
+            plain_name(&"a".repeat(60)).chars().count(),
+            vaults::MAX_NAME_CHARS
+        );
+    }
+
+    #[test]
+    fn open_begin_names_each_file_that_it_cannot_take() {
+        assert!(check_file(Path::new("/tmp/Work.apassy")).is_ok());
+        let upper = check_file(Path::new("/tmp/Work.APASSY")).unwrap_err();
+        assert_eq!(upper.code, "invalid_input");
+        assert!(upper.text.contains("Rename"));
+        assert_eq!(
+            check_file(Path::new("/tmp/Work.db")).unwrap_err().code,
+            "synced_folder"
+        );
+        assert_eq!(
+            check_file(Path::new("Work.apassy")).unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            check_file(Path::new("/tmp/Work.txt")).unwrap_err().code,
+            "invalid_input"
+        );
+    }
 }
