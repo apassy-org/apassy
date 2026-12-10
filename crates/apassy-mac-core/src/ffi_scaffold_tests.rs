@@ -104,7 +104,8 @@ fn unavailable_services_refuse_all_three_socket_requests_promptly() {
         }
         assert_eq!(owner["code"], "stopped");
         assert_eq!(browser["code"], "stopped");
-        assert_eq!(platform["result"]["error"]["code"], "stopped");
+        // S10-06 serves the platform socket: an unknown operation is refused at once.
+        assert_eq!(platform["result"]["error"]["code"], "unsupported");
         return;
     }
     let dir = private_dir();
