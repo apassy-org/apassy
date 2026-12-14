@@ -264,7 +264,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             extras,
-            ["synthetic_trusted_kind", "synthetic_trusted_touch"]
+            [
+                "access_scope_trusted_device_DELETE",
+                "access_scope_trusted_device_INSERT",
+                "access_scope_trusted_device_UPDATE",
+                "synthetic_trusted_kind",
+                "synthetic_trusted_touch",
+            ]
         );
         assert!(
             conn.prepare("SELECT 1 FROM trusted_device_v24").is_err(),

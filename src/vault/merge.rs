@@ -5376,7 +5376,8 @@ mod schema16_tests {
         let mut local = adopt(&source, &dir.path().join("local.db"));
         // A new record and an updated old record exercise both insert and replace.
         mutate(&source, &format!(
-            "UPDATE item SET updated_at = 2000, clock = '{OLD_DEVICE}=2';
+            "UPDATE item SET title = 'Updated legacy login', updated_at = 2000, clock = '{OLD_DEVICE}=2'
+               WHERE id = 1;
              INSERT INTO item (id, title, kind, notes, revision, uuid, updated_at, updated_by, clock)
                VALUES (2, 'New legacy', 'custom', '', 1, '44444444444444444444444444444444', 2000, '{OLD_DEVICE}', '{OLD_DEVICE}=1');
              INSERT INTO item_field VALUES (2, 0, 'passkey_rp_id', 'ordinary-value', 0);

@@ -14,6 +14,8 @@ use tempfile::TempDir;
 
 const PASS: &str = "synthetic-icloud-passphrase";
 const NEW_PASS: &str = "synthetic-new-icloud-passphrase";
+// Whole-vault sync copies use schema 37. Schema 38 adds local state.
+const EXPORT_SCHEMA: i64 = 37;
 
 fn core(path: &Path, role: &str) -> Core {
     Core::new(&json!({"data_dir": path, "role": role, "device_name": "Test iPhone"}).to_string())
@@ -901,8 +903,7 @@ ALTER TABLE agent DROP COLUMN note;
 /// also loses the parts of the later schemas ([`SCHEMA19_ONLY`], [`SCHEMA18_ONLY`]), so
 /// the snapshot is then the snapshot of the app of that schema.
 fn set_schema(path: &Path, version: i64) {
-    let current = apassy::vault::SCHEMA_VERSION;
-    assert_eq!(schema_marks(path), (current, current));
+    assert_eq!(schema_marks(path), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.pragma_update(None, "key", PASS).unwrap();
     let stored: Vec<u8> = conn
@@ -1036,7 +1037,7 @@ fn old_snapshot(f: &mut Fixture) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn a_schema17_snapshot_imports_and_the_next_sync_writes_schema22_with_no_edit() {
+fn a_schema17_snapshot_imports_and_the_next_sync_writes_the_current_export_schema_with_no_edit() {
     let mut f = Fixture::new();
     f.mac.add(draft("Mac credential")).unwrap();
 
@@ -1065,7 +1066,7 @@ fn a_schema17_snapshot_imports_and_the_next_sync_writes_schema22_with_no_edit() 
     assert_eq!(apassy::sync::file_sha256(&input).unwrap(), input_sha);
     assert_eq!(schema_marks(&input), (17, 17));
 
-    // The same file, no edit: the phone writes the current schema once.
+    // The same file, no edit: the phone writes the current export schema once.
     let (_, output) = f.paths();
     let prepared = f.prepare(&input, &output);
     assert_eq!(prepared["write_required"], true);
@@ -1076,10 +1077,7 @@ fn a_schema17_snapshot_imports_and_the_next_sync_writes_schema22_with_no_edit() 
     );
     assert_eq!(apassy::sync::file_sha256(&input).unwrap(), input_sha);
     assert_eq!(schema_marks(&input), (17, 17));
-    assert_eq!(
-        schema_marks(&output),
-        (apassy::vault::SCHEMA_VERSION, apassy::vault::SCHEMA_VERSION)
-    );
+    assert_eq!(schema_marks(&output), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let complete = f.complete(&prepared);
     assert_eq!(complete["state"], "ok");
     assert_eq!(complete["merged"]["inserted"], 0);
@@ -1088,7 +1086,7 @@ fn a_schema17_snapshot_imports_and_the_next_sync_writes_schema22_with_no_edit() 
 
     // The Mac and a new Mac take the output: no duplicate, no conflict.
     let report = f.mac.merge_from(&output, &SyncScope::vault()).unwrap();
-    assert_eq!(report.remote_schema, apassy::vault::SCHEMA_VERSION);
+    assert_eq!(report.remote_schema, EXPORT_SCHEMA);
     assert!(!report.remote_outdated());
     assert!(!report.changed_local());
     assert!(report.conflicts.is_empty());
@@ -1196,19 +1194,13 @@ fn already_connected_phone_accepts_a_released_schema16_conflict_snapshot() {
     let input_sha = apassy::sync::file_sha256(&input).unwrap();
     let prepared = f.prepare(&input, &output);
     assert_eq!(prepared["write_required"], true);
-    assert_eq!(
-        schema_marks(&output),
-        (apassy::vault::SCHEMA_VERSION, apassy::vault::SCHEMA_VERSION)
-    );
+    assert_eq!(schema_marks(&output), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     assert_eq!(f.titles().len(), 3);
     // Swift processes provider conflicts first, the current file last, and completes
     // only the final preparation. All recovered records must survive that chain.
     let final_prepared = f.prepare(&current_input, &final_output);
     assert_eq!(final_prepared["write_required"], true);
-    assert_eq!(
-        schema_marks(&final_output),
-        (apassy::vault::SCHEMA_VERSION, apassy::vault::SCHEMA_VERSION)
-    );
+    assert_eq!(schema_marks(&final_output), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let status = f.complete(&final_prepared);
     assert_eq!(status["state"], "ok");
     assert_eq!(status["merged"]["inserted"], 0);

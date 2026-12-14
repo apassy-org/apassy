@@ -4340,9 +4340,16 @@ mod touch_id_title_tests {
             asker: "Synthetic Mac".into(),
             answer: Box::new(approve.clone()),
         };
-        // The window is open: a click would reuse it.
+        // The open window covers a click on the local run.
         assert!(gate.window_covers(&approve, LocalWindowSource::AllowOnceClick));
-        assert!(gate.window_covers(&remote, LocalWindowSource::LocalOwner));
+        // A click answering a remote question still requires a fresh check.
+        for source in [
+            LocalWindowSource::LocalOwner,
+            LocalWindowSource::AllowOnceClick,
+        ] {
+            assert!(!gate.window_covers(&remote, source));
+            assert!(gate.reuse_local(remote.clone(), source).is_none());
+        }
         for action in [&approve, &remote] {
             assert!(!LocalWindowSource::QuestionShown.permits(action));
             assert!(!gate.window_covers(action, LocalWindowSource::QuestionShown));
