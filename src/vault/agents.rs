@@ -1039,14 +1039,21 @@ impl Vault {
         if taken.is_some() {
             return Err(err(VaultErrorKind::AlreadyExists));
         }
-        tx.execute(
-            "INSERT INTO env_binding (item_id, env_name, field, placeholder_hosts)
+        let changed = tx
+            .execute(
+                "INSERT INTO env_binding (item_id, env_name, field, placeholder_hosts)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(item_id) DO UPDATE SET env_name = excluded.env_name,
-                 field = excluded.field, placeholder_hosts = excluded.placeholder_hosts",
-            (item, env_name, field, hosts.as_deref()),
-        )
-        .map_err(|_| err(VaultErrorKind::Storage))?;
+                 field = excluded.field, placeholder_hosts = excluded.placeholder_hosts
+             WHERE env_binding.env_name IS NOT excluded.env_name
+                OR env_binding.field IS NOT excluded.field
+                OR env_binding.placeholder_hosts IS NOT excluded.placeholder_hosts",
+                (item, env_name, field, hosts.as_deref()),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        if changed == 0 {
+            return Ok(());
+        }
         let display_name = if env_name.is_empty() {
             "Automatic"
         } else {
@@ -1270,6 +1277,7 @@ impl Vault {
                 device_name: Some(c.asker.name.clone()),
                 device_kind: Some(DeviceKind::Mac),
                 kind: Some(ReceiptChoice::GrantOnMac),
+                grant_expires_at: None,
                 at: now_unix(),
                 expires_at: c.expires_at,
             };
@@ -1662,6 +1670,8 @@ pub(super) fn prepare_restored(conn: &mut Connection) -> VaultResult<()> {
     // ADR 0025: a restored answer or production allowance would let a run start
     // without the owner. The owner answers again.
     super::answers::forget_all(&tx)?;
+    tx.execute("DELETE FROM scoped_access_grant", [])
+        .map_err(|_| err(VaultErrorKind::Storage))?;
     tx.execute("DELETE FROM bouncer_scope", [])
         .map_err(|_| err(VaultErrorKind::Storage))?;
     // The programs that the owner allowed for a capture: the owner allows them again.

@@ -223,29 +223,42 @@ The `policy_digest` serializer and added agent input/status/error types must be 
 
 ## 9. Implementation encoding and agent operations
 
-The local policy serializer is `apassy-access-policy-v2\0`, then F(epoch), F(canonical cwd),
-F(project key), U64(global mutation generation), U64(agent mutation generation),
-U64(item mutation generation). Connection-local TEMP triggers increment these
-generations on authorization-table writes, including a change later reverted to
-its old value. They roll back with failed transactions; a new connection has a
-new epoch and no permits. These counters are not synced or exported. Each query below contributes F(its exact SQL text), then rows in the
-stated order: byte 1 per row, followed by typed columns, and byte 0 after the last
-row. NULL is byte 0; INTEGER is byte 1 plus signed i64 big endian; TEXT is byte 2
-plus F(exact UTF-8); BLOB is byte 3 plus F(bytes). REAL fails closed. SHA-256 covers
-the complete stream. This encoding is local to the asking Mac; no token or key
-material is exported. The executable, fixed query list is
-`Vault::access_policy_digest` in `src/vault/access_once.rs`.
+The local policy serializer starts with `apassy-access-policy-v3\0` and one
+byte that selects the scope encoding. Mode 0 writes F(vault session epoch).
+Mode 1, used for cards offering reusable choices, writes U64(device) and
+U64(inode) for the canonical working directory, then U64(device) and U64(inode)
+for the canonical project path. Both identities come from local filesystem
+metadata. A missing path or unavailable identity fails closed. Both modes then
+write F(canonical working directory), F(project key), U64(global mutation
+generation), U64(agent mutation generation) and U64(item mutation generation).
+F is a four-byte unsigned big-endian length followed by the bytes. U64 is
+unsigned big-endian.
 
-The fixed column groups, in order, are: actual vault id; authenticated agent token,
-issue generation, revocation and visibility; token lifetime; item UUID/revision;
-process variable, field and delivery host policy; declaration project/environment/
-risk/scope/reversibility/provider; all declaration sources; Always ask; plain host;
-archive and restore-review markers; all agent exceptions; process and connector
-grants contributing to the agent's visibility; all trusted device identities,
-kinds, team mappings, signing/answer keys and deletion markers; memberships and
-question key. Agent exception/grant rows sort by item and kind/operation; trusted
-rows sort by UUID, memberships by team. A change invalidates consent; labels never
-supply identity. No Debug formatting is part of this encoding.
+Schema 38 triggers persist the three mutation generations in the local vault.
+They track local authorization and credential changes, including changes later
+reverted to the previous value. Failed transactions roll back their increments.
+Updates that leave the tracked columns unchanged, including sync stamps,
+preserve the generations. The counters survive locking and reopening the vault
+and are stripped from schema 37 sync copies. Requests and one-time permits
+still require their original vault epoch. Each query contributes F(its exact SQL
+text), then each row in query order starts with byte 1 and contains its typed
+columns. Byte 0 ends the row sequence. A NULL column is byte 0. INTEGER is
+byte 1 plus a signed big-endian i64. TEXT is byte 2 plus F(exact UTF-8). BLOB
+is byte 3 plus F(bytes). REAL fails closed. The asking Mac computes SHA-256
+over the complete stream. The card's policy field carries the resulting digest
+with the protocol marker described below. The fixed query list is in
+`Vault::policy_digest` in `src/vault/access_once.rs`.
+
+The queries begin with the actual vault ID, the authenticated agent's token,
+issue time, revocation and visibility, then the vault's token lifetime. They
+continue with the item UUID and revision, the process variable, field and
+delivery host policy, the declaration and its sources, Always Ask, the plain
+host, and archive and restore-review markers. Agent exceptions, process grants
+and connector grants follow, ordered by item and kind or operation where
+applicable. The final groups cover trusted device identities, kinds, team
+mappings, signing and answer keys, and deletion markers ordered by device UUID,
+then relay memberships ordered by team and the question key. A change to the
+bound policy invalidates consent. The encoding uses the exact SQL values.
 
 Agent tools are `apassy_access_request_status` and `apassy_cancel_access_request`,
 both taking only a positive `request_id`. Their wire actions are
@@ -255,3 +268,65 @@ agent's id. `access_request_waiting`, `access_request_rate_limited` and
 `access_once_unavailable` distinguish active scope, creation budget and exhausted
 admission. Run `access_request_id` is optional; once admission burns it, an equal
 command cannot join a waiting operation. Status is the non-executing retry.
+
+## Scoped access durations
+
+A current origin marks the encrypted, signed card by reserving the first ten
+hex characters of `policy_digest` as `a55c0a55c1`. Its remaining 216 bits bind
+the current authorization policy. The v1 card and its `valid_answers` retain
+their form so older iPhone and Watch clients can still send their v1 answers.
+The relay sees a random question identifier. A current client offers additional
+choices only if the card carries the marker, offers `allow_once`, and uses
+placeholder delivery for every variable. The Watch continues to offer Deny
+and Allow Once.
+
+| Choice | End of authority on the requesting Mac |
+| --- | --- |
+| Allow Once (`allow_once`) | One matching run attempt within the original request deadline |
+| Until Apassy Locks (`until_lock`) | The requesting vault session ends |
+| Today (`today`) | The next midnight in the requesting Mac's local timezone |
+| For 24 Hours (`for_24_hours`) | 86,400 seconds after the requesting Mac commits the choice |
+| Always (`always`) | The owner revokes the grant or the approved scope changes |
+
+The four reusable choices use inner answer version 2 and the
+`apassy-access-request-answer-v2\0` signature domain. Each signature binds the
+chosen duration and the exact v1 card digest. The origin rejects legacy cards
+with a reusable choice. Deny and Allow Once retain inner version 1. An iPhone
+uses its registered Face ID answer key for every affirmative choice. A trusted
+Mac may answer marked cards with its mapped relay signing key. An affirmative
+Mac answer requires a fresh local owner check bound to the exact card,
+choice, and answering vault session. The origin rejects ambiguous mappings
+and verifies the exact stamped device before applying any answer.
+
+The answering Mac reserves each POST in its encrypted local vault before
+transmitting. The budget of three applies across choices. An interrupted
+submission survives restart as unconfirmed, with local review on the
+requesting Mac. Bounded in-session retries reuse the original signed bytes
+and a fresh nonce per envelope. The guard keeps the attempt count and
+delivery state. It is removed from schema 37 sync exports.
+
+A successful reusable grant has a signed `scoped_grant` receipt. The
+`kind` is the chosen duration and `grant_expires_at` is present for Today
+and For 24 Hours. The signed settle wrapper uses inner version 2 and the
+`apassy-access-request-settle-v2\0` and
+`apassy-access-request-settle-sign-v2\0` domains. The receipt's original
+`expires_at` still names the relay request deadline. A relay submission
+confirms delivery to the carrier. The signed receipt confirms the applied
+decision. The requesting Mac holds current availability and can revoke
+from the credential's Agent Access Grants section, including unused Allow Once
+permits and outstanding grants whose project is disconnected. A matching
+request reuses an existing grant. An open request or an unused Allow Once
+permit occupies the agent's active slot. New requests use the local rate budget.
+
+Status returns `scoped_grant` with an `available` permit while the grant is
+live. Each use supplies `access_request_id` for exactly one credential.
+The broker checks the authenticated agent, credential revision, canonical
+project and folder, classified action, and exact hosts and ports for every
+admission. It checks the grant again before delivery, and the proxy enforces
+the destination independently of the command's network behavior. The
+original request id can be reused for a matching run while the grant is
+live. A reusable grant carries no execution approval or project execution
+rule. Revocation, expiry, vault changes and cancellation fence future
+delivery. Whole-vault sync exports use the schema 37 format. Scoped grants
+and their supporting schema stay on the origin. Restoring a backup clears
+scoped grant authority.

@@ -102,6 +102,12 @@ struct AccessRequestDetailView: View {
               "Allowed for one attempt before \(Date(timeIntervalSince1970: TimeInterval(receipt.expires_at)).formatted(date: .omitted, time: .shortened)). It may be used already: check on \(escaped(c.asker.name))."
             )
           case "denied": Text("Denied")
+          case "scoped_grant":
+            Text(receipt.kind.flatMap(AccessChoice.init(rawValue:))?.title ?? "Scoped access")
+            if let end = receipt.grant_expires_at {
+              LabeledContent("Ends", value: Date(timeIntervalSince1970: TimeInterval(end)).formatted())
+            }
+            Text("Manage this grant on \(escaped(c.asker.name)).")
           case "granted_on_mac":
             Text("Durable access granted on the Mac")
             Text("Check on \(escaped(c.asker.name)) for current availability. The request deadline does not expire this grant.")
@@ -147,15 +153,28 @@ struct AccessRequestDetailView: View {
         .accessibilityIdentifier("access.deny")
         if c.valid_answers.contains(.allow_once), model.canAllow(r) {
           Button { Task { await model.answer(r, choice: .allow_once) } } label: {
-            Label("Allow once", systemImage: "faceid")
+            Label("Allow Once", systemImage: "faceid")
           }
           .decisionButton(.primary)
           .disabled(!model.actionable(r, at: date) || model.busy != nil)
           .accessibilityIdentifier("access.allow-once")
         }
       }
+      if let durations = r.duration_choices, !durations.isEmpty, model.canAllow(r) {
+        Menu {
+          ForEach(durations, id: \.rawValue) { duration in
+            Button(duration.title) { Task { await model.answer(r, choice: duration) } }
+          }
+        } label: {
+          Label("More durations", systemImage: "clock")
+        }
+        .disabled(!model.actionable(r, at: date) || model.busy != nil)
+        .accessibilityIdentifier("access.durations")
+      }
       if c.valid_answers.contains(.allow_once), model.canAllow(r) {
-        Text("One use, nothing remembered. The bouncer still checks the command.")
+        Text(r.duration_choices?.isEmpty == false
+          ? "Today ends at midnight on \(escaped(c.asker.name)). Apassy checks each command."
+          : "Allow Once covers one attempt. Apassy checks each command.")
           .font(.footnote)
           .foregroundStyle(.secondary)
           .frame(maxWidth: .infinity, alignment: .leading)

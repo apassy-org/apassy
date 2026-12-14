@@ -58,6 +58,11 @@ struct DetailView: View {
                 if item.archived { LabeledContent("Status", value: "Archived") }
             }
             if let actions, let edit { ItemAnswersSection(actions: actions, model: edit) }
+            if session.canInteractWithDetail, let vault = session.session?.vault {
+                let context = ScopedAgentAccessSection.Context(vault: vault.path, item: item.id)
+                ScopedAgentAccessSection(context: context, session: session)
+                    .id(context)
+            }
             AccessSection(item: item)
             ItemActions(session: session, item: item)
         }

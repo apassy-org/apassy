@@ -3870,6 +3870,7 @@ mod answered_tests {
             device_name: name.map(str::to_owned),
             device_kind: kind,
             kind: Some(ReceiptChoice::AllowOnce),
+            grant_expires_at: None,
             at: 1,
             expires_at: 2,
         };

@@ -2,14 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{Card, CardContent, CardRow, Host, OwnerAction, OwnerProof, RowKind};
+use super::{Card, CardChoice, CardContent, CardRow, Host, OwnerAction, OwnerProof, RowKind};
 use crate::broker::approvals::ApprovalQueue;
 use crate::broker::decide::record_mail_task_review;
 use crate::broker::mail_tasks::{MailTaskSnapshot, MailTaskState};
 use crate::broker::{SharedVault, access_once};
 use crate::node::{Node, backend::PendingConnect, connect_name};
 use crate::questions::access_request::{Choice, Delivery, HostSource};
-use crate::questions::{envelope::connect_returns_to, worker::QuestionsView};
+use crate::questions::{
+    Choice as RunChoice, CredentialAnswering, RemoteCredential, RemoteQuestion, remote_owner_action,
+};
+use crate::questions::{
+    envelope::connect_returns_to,
+    worker::{AnswerSource, QuestionsView, RemoteAccess, RemoteAccessAnswerState},
+};
+use crate::vault::SecretValue;
 use crate::vault::{Vault, access_once::AccessRecord};
 
 const CHANGED: &str = "The request changed or ended.";
@@ -21,7 +28,7 @@ pub(super) struct Inputs {
     vault: SharedVault,
     approvals: Option<Arc<ApprovalQueue>>,
     node: Option<Arc<Node>>,
-    remote: Option<QuestionsView>,
+    remote: Option<(QuestionsView, AnswerSource)>,
 }
 
 pub(super) enum Target {
@@ -29,7 +36,7 @@ pub(super) enum Target {
         vault: SharedVault,
         id: u64,
         digest: String,
-        can_allow: bool,
+        choices: Vec<Choice>,
     },
     Mail {
         vault: SharedVault,
@@ -42,9 +49,19 @@ pub(super) enum Target {
         request: Box<PendingConnect>,
     },
     Remote {
+        source: AnswerSource,
+        id: u64,
         qid: String,
+        digest: String,
         device: String,
+        kind: RemoteKind,
     },
+}
+
+pub(super) enum RemoteKind {
+    Run(Option<RunChoice>),
+    Credential(Vec<crate::questions::credential_request::CardField>),
+    Access(Vec<Choice>, RemoteAccessAnswerState),
 }
 
 impl Inputs {
@@ -53,7 +70,10 @@ impl Inputs {
             vault: host.session.shared_vault(),
             approvals: host.approvals(),
             node: host.node.node.clone(),
-            remote: host.questions.as_ref().map(|worker| worker.view()),
+            remote: host
+                .questions
+                .as_ref()
+                .map(|worker| (worker.view(), worker.answer_source())),
         }
     }
 
@@ -112,22 +132,31 @@ impl Inputs {
                 }
             }
         }
-        if let Some(remote) = self.remote {
+        if let Some((remote, source)) = self.remote {
             for question in remote.remote {
                 let left = question.expires_at().saturating_sub(now);
                 if left == 0 || question.sent.is_some() {
                     continue;
                 }
-                let device = question.asker().to_owned();
-                cards.push(remote_run_card(question.question.card, left, device));
+                cards.push(remote_run_card(source.clone(), question, left));
             }
             for question in remote.remote_credentials {
                 let left = question.expires_at().saturating_sub(now);
                 if left == 0 || question.sent.is_some() {
                     continue;
                 }
-                let device = question.asker().to_owned();
-                cards.push(remote_credential_card(question.card.card, left, device));
+                cards.push(remote_credential_card(source.clone(), question, left));
+            }
+            for request in remote.remote_access {
+                let left = request.card.card.expires_at.saturating_sub(now);
+                if left > 0 && request.card.card.supports_mac_answers() {
+                    cards.push(remote_access_card(
+                        &self.vault,
+                        source.clone(),
+                        request,
+                        left,
+                    ));
+                }
             }
         }
         cards
@@ -157,12 +186,29 @@ impl Target {
                 },
             ) => Arc::ptr_eq(node, other_node) && request == other,
             (
-                Self::Remote { qid, device },
                 Self::Remote {
-                    qid: other_qid,
-                    device: other_device,
+                    id,
+                    qid,
+                    digest,
+                    kind,
+                    ..
                 },
-            ) => qid == other_qid && device == other_device,
+                Self::Remote {
+                    id: other_id,
+                    qid: other_qid,
+                    digest: other_digest,
+                    kind: other_kind,
+                    ..
+                },
+            ) => {
+                id == other_id
+                    && qid == other_qid
+                    && digest == other_digest
+                    && match (kind, other_kind) {
+                        (RemoteKind::Access(_, a), RemoteKind::Access(_, b)) => a == b,
+                        _ => true,
+                    }
+            }
             _ => false,
         }
     }
@@ -187,22 +233,164 @@ impl Target {
 
     pub(super) fn can_allow(&self) -> bool {
         match self {
-            Self::Access { can_allow, .. } => *can_allow,
-            Self::Remote { .. } => false,
+            Self::Access { choices, .. }
+            | Self::Remote {
+                kind: RemoteKind::Access(choices, _),
+                ..
+            } => !choices.is_empty(),
+            Self::Remote {
+                kind: RemoteKind::Run(choice),
+                ..
+            } => choice.is_some(),
             _ => true,
         }
     }
 
+    pub(super) fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                kind: RemoteKind::Access(
+                    _,
+                    RemoteAccessAnswerState::Sent | RemoteAccessAnswerState::LocalReview
+                ),
+                ..
+            }
+        )
+    }
+
+    pub(super) fn choices(&self) -> Vec<CardChoice> {
+        match self {
+            Self::Access {
+                id,
+                digest,
+                choices,
+                ..
+            } => access_card_choices(choices, |choice| {
+                access_once::owner_action(*id, digest.clone(), choice)
+            }),
+            Self::Remote {
+                kind: RemoteKind::Access(choices, _),
+                qid,
+                digest,
+                device,
+                ..
+            } => access_card_choices(choices, |choice| OwnerAction::AnswerRemoteAccess {
+                qid: qid.clone(),
+                digest: digest.clone(),
+                asker: device.clone(),
+                choice,
+            }),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn accepts_values(&self, values: &[SecretValue], allow: bool) -> bool {
+        if let Self::Remote {
+            kind: RemoteKind::Credential(fields),
+            ..
+        } = self
+            && allow
+        {
+            return values.len() == fields.len()
+                && values.iter().zip(fields).all(|(value, field)| {
+                    let text = value.expose().trim();
+                    !text.is_empty()
+                        && (!field.secret
+                            || text.len() >= crate::vault::request_fields::MIN_SECRET_BYTES)
+                });
+        }
+        values.is_empty()
+    }
+
+    #[cfg(test)]
     pub(super) fn apply(
         &self,
         action: &OwnerAction,
         epoch: [u8; 32],
         proof: Option<OwnerProof>,
     ) -> Result<(), &'static str> {
+        self.apply_answer(action, epoch, proof, Vec::new())
+    }
+
+    pub(super) fn apply_answer(
+        &self,
+        action: &OwnerAction,
+        epoch: [u8; 32],
+        proof: Option<OwnerProof>,
+        values: Vec<SecretValue>,
+    ) -> Result<(), &'static str> {
         if let Some(proof) = &proof {
             proof
                 .check(action, &epoch)
                 .map_err(|error| error.message())?;
+        }
+        if let Self::Remote {
+            source,
+            id,
+            digest,
+            kind,
+            ..
+        } = self
+        {
+            let allowed = proof.is_some();
+            let result = match kind {
+                RemoteKind::Run(choice) => {
+                    let answer = source.run(*id).map_err(|_| CHANGED)?;
+                    if answer.question().card.digest != *digest {
+                        return Err(CHANGED);
+                    }
+                    let choice = if allowed {
+                        choice.clone().ok_or(CHANGED)?
+                    } else {
+                        RunChoice::Deny
+                    };
+                    answer.send(choice, proof)
+                }
+                RemoteKind::Credential(fields) => {
+                    use crate::questions::credential_request::{AnswerValue, Choice, SecretText};
+                    let answer: CredentialAnswering =
+                        source.credential(*id).map_err(|_| CHANGED)?;
+                    if answer.request().card.digest != *digest
+                        || !self.accepts_values(&values, allowed)
+                    {
+                        return Err(CHANGED);
+                    }
+                    let values = fields
+                        .iter()
+                        .zip(values)
+                        .map(|(field, value)| AnswerValue {
+                            name: field.name.clone(),
+                            value: SecretText::new(value.expose().trim().to_owned()),
+                        })
+                        .collect();
+                    answer.send(
+                        if allowed {
+                            Choice::Save
+                        } else {
+                            Choice::Dismiss
+                        },
+                        values,
+                        proof,
+                    )
+                }
+                RemoteKind::Access(..) => {
+                    source.access(*id, access_choice(action, allowed)?, proof, epoch)
+                }
+            };
+            return result.map(drop).map_err(|error| match error {
+                crate::questions::AnswerError::Expired => "The request expired.",
+                crate::questions::AnswerError::AlreadyAnswered => {
+                    "The request was already answered."
+                }
+                crate::questions::AnswerError::Gone | crate::questions::AnswerError::NotOffered => {
+                    CHANGED
+                }
+                crate::questions::AnswerError::AccessLocalReview => {
+                    "Not confirmed. Check on the requesting Mac."
+                }
+                _ => "Apassy could not confirm submission to the requesting Mac.",
+            });
         }
         let vault = match self {
             Self::Access { vault, .. } | Self::Mail { vault, .. } | Self::Connect { vault, .. } => {
@@ -226,12 +414,8 @@ impl Target {
                 {
                     return Err(CHANGED);
                 }
-                let choice = if proof.is_some() {
-                    Choice::AllowOnce
-                } else {
-                    Choice::Deny
-                };
-                if !record.card.card.valid_answers.contains(&choice) {
+                let choice = access_choice(action, proof.is_some())?;
+                if !record.card.card.offers(choice) {
                     return Err(CHANGED);
                 }
                 access_once::local_answer(live, *id, choice, proof).map_err(|_| CHANGED)
@@ -254,10 +438,52 @@ impl Target {
     }
 }
 
+fn access_card_choices(
+    choices: &[Choice],
+    action: impl Fn(Choice) -> OwnerAction,
+) -> Vec<CardChoice> {
+    // One offered duration continues to use the ordinary Allow Once button.
+    if choices.len() <= 1 {
+        return Vec::new();
+    }
+    choices
+        .iter()
+        .map(|&choice| CardChoice {
+            label: choice.label().into(),
+            detail: if choice == Choice::Today {
+                "Until midnight on the requesting Mac".into()
+            } else {
+                String::new()
+            },
+            action: action(choice),
+        })
+        .collect()
+}
+
+fn access_choice(action: &OwnerAction, allowed: bool) -> Result<Choice, &'static str> {
+    if !allowed {
+        return Ok(Choice::Deny);
+    }
+    match action {
+        OwnerAction::AllowAccessOnce { .. } => Ok(Choice::AllowOnce),
+        OwnerAction::GrantScopedAccess { choice, .. }
+        | OwnerAction::AnswerRemoteAccess { choice, .. } => Ok(*choice),
+        _ => Err(CHANGED),
+    }
+}
+
+fn access_choices(card: &crate::questions::access_request::Card) -> Vec<Choice> {
+    std::iter::once(Choice::AllowOnce)
+        .chain(Choice::DURATIONS)
+        .filter(|&choice| card.offers(choice))
+        .collect()
+}
+
 fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCard {
     use RowKind::{Delete, Detail, Production, Value};
 
     let c = record.card.card;
+    let choices = access_choices(&c);
     let title = format!("{} asks for {}", c.agent.name, c.item.name);
     let agent_host = match c.agent.host_source {
         HostSource::AgentClaimed => "Host reported by the agent",
@@ -309,9 +535,9 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         CardRow::new(
             "Project",
             project.map_or("Incomplete", |p| p.label.as_str()),
-            Value,
+            RowKind::Target,
         ),
-        CardRow::new("Folder", c.cwd, Value),
+        CardRow::new("Folder", c.cwd, RowKind::Target),
         CardRow::new("Reason from the agent", c.reason, Value),
         CardRow::new("Variable", c.item.binding_name, RowKind::Target),
         CardRow::new("Vault", c.vault_name, Detail),
@@ -327,16 +553,20 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         ),
     ]);
     if let Some(project) = project {
-        rows.push(CardRow::new("Project identity", &project.key, Detail));
+        rows.push(CardRow::new(
+            "Project identity",
+            &project.key,
+            RowKind::Target,
+        ));
     }
     let mut facts = vec![
         if c.item.delivery == Delivery::RealValue {
             "The process gets the real value. The listed destinations do not limit its network access.".into()
         } else {
-            "The placeholder works only for the listed hosts and ports before the request expires."
+            "Apassy supplies the credential only to the listed hosts and ports while access is active."
                 .into()
         },
-        "Allows one use attempt. Apassy checks the command and can ask you again.".into(),
+        "Apassy checks each command and can ask you again.".into(),
     ];
     facts.extend(c.local_review_reason);
     let digest = record.card.digest;
@@ -348,7 +578,7 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         vault: Arc::clone(vault),
         id: record.id,
         digest,
-        can_allow: c.valid_answers.contains(&Choice::AllowOnce),
+        choices,
     };
     (
         card("access", title, facts, action, left),
@@ -503,89 +733,152 @@ fn connect_card(
     )
 }
 
-fn remote_run_card(card: crate::questions::envelope::Card, left: u64, device: String) -> LocalCard {
-    use RowKind::{Detail, Production, Target, Value};
-    let mut rows = vec![CardRow::new("Action", &card.question.action, Value)];
-    if card.question.production {
-        rows.push(CardRow::new("Environment", "Production", Production));
-    }
-    rows.extend(
-        card.question
-            .items
-            .into_iter()
-            .enumerate()
-            .map(|(index, item)| {
-                CardRow::new(
-                    if index == 0 { "Credential" } else { "" },
-                    item.name,
-                    Target,
-                )
-            }),
-    );
-    if let Some(project) = card.question.project {
-        rows.push(CardRow::new("Project", project.label, Value));
-        rows.push(CardRow::new("Project identity", project.key, Detail));
-    }
-    rows.extend([
-        CardRow::new("Folder", card.run.cwd, Value),
-        CardRow::new("Reason", card.question.why, Value),
-        CardRow::new("Purpose from the agent", card.run.purpose, Value),
-        CardRow::new("Reason from the agent", card.run.agent_request, Value),
-        CardRow::new("Command", card.run.command.join(" "), Detail),
-    ]);
-    remote_card(
-        format!("{} requests access", card.run.agent),
-        rows,
-        left,
-        card.qid,
+fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> LocalCard {
+    let choice = [RunChoice::ApproveOnce, RunChoice::Approve]
+        .into_iter()
+        .find(|choice| {
+            choice.valid_for(&remote.question.run.question)
+                && remote_owner_action(&remote.question, choice).is_some()
+        });
+    let action = choice
+        .as_ref()
+        .and_then(|choice| remote_owner_action(&remote.question, choice))
+        .unwrap_or(OwnerAction::OpenCliSession);
+    let device = remote.asker().to_owned();
+    let card = remote.question.card;
+    let target = Target::Remote {
+        source,
+        id: remote.id,
+        qid: card.qid.clone(),
+        digest: card.digest.clone(),
         device,
-    )
-}
-
-fn remote_credential_card(
-    card: crate::questions::credential_request::Card,
-    left: u64,
-    device: String,
-) -> LocalCard {
-    use RowKind::{Origin, Target, Value};
-    let title = format!("{} requests {}", card.agent.name, card.name);
-    let mut rows = vec![
-        CardRow::new("Credential", card.name, Target),
-        CardRow::new("Project", card.project, Value),
-        CardRow::new("Purpose from the agent", card.purpose, Value),
-        CardRow::new("Source from the agent", card.where_to_get, Value),
-    ];
-    if let Some(domain) = card.where_domain {
-        rows.push(CardRow::new("Domain", domain, Origin));
-    }
-    rows.extend(card.fields.into_iter().enumerate().map(|(index, field)| {
-        CardRow::new(if index == 0 { "Fields" } else { "" }, field.name, Value)
-    }));
-    remote_card(title, rows, left, card.qid, device)
-}
-
-fn remote_card(
-    title: String,
-    mut rows: Vec<CardRow>,
-    left: u64,
-    qid: String,
-    device: String,
-) -> LocalCard {
-    rows.retain(|row| !row.value.is_empty());
+        kind: RemoteKind::Run(choice),
+    };
+    let mut rows = Vec::new();
+    remote_run_rows(&card, &mut rows);
     (
-        card(
+        self::card(
             "remote",
-            title,
-            Vec::new(),
-            OwnerAction::OpenCliSession,
+            format!("{} requests execution", card.run.agent),
+            vec!["The requesting Mac checks this answer before the command can run.".into()],
+            action,
             left,
         ),
-        Target::Remote { qid, device },
+        target,
         CardContent {
             rows,
             ..CardContent::default()
         },
     )
+}
+
+fn remote_run_rows(card: &crate::questions::envelope::Card, rows: &mut Vec<CardRow>) {
+    use RowKind::{Detail, Production, Target, Value};
+    rows.push(CardRow::new("Action", &card.question.action, Value));
+    if card.question.production {
+        rows.push(CardRow::new("Environment", "Production", Production));
+    }
+    rows.extend(card.question.items.iter().enumerate().map(|(index, item)| {
+        CardRow::new(
+            if index == 0 { "Credential" } else { "" },
+            &item.name,
+            Target,
+        )
+    }));
+    if let Some(project) = &card.question.project {
+        rows.push(CardRow::new("Project", &project.label, Value));
+        rows.push(CardRow::new("Project identity", &project.key, Detail));
+    }
+    rows.extend([
+        CardRow::new("Folder", &card.run.cwd, Value),
+        CardRow::new("Reason", &card.question.why, Value),
+        CardRow::new("Purpose from the agent", &card.run.purpose, Value),
+        CardRow::new("Reason from the agent", &card.run.agent_request, Value),
+        CardRow::command(&card.run.command),
+    ]);
+}
+
+fn remote_credential_card(source: AnswerSource, remote: RemoteCredential, left: u64) -> LocalCard {
+    let action = remote.owner_action();
+    let device = remote.asker().to_owned();
+    let c = remote.card.card;
+    use RowKind::{Origin, Target as TargetRow, Value};
+    let title = format!("{} requests {}", c.agent.name, c.name);
+    let mut rows = vec![
+        CardRow::new("Credential", &c.name, TargetRow),
+        CardRow::new("Project", c.project, Value),
+        CardRow::new("Purpose from the agent", c.purpose, Value),
+        CardRow::new("Source from the agent", c.where_to_get, Value),
+    ];
+    if let Some(domain) = c.where_domain {
+        rows.push(CardRow::new("Domain", domain, Origin));
+    }
+    (
+        card("remote", title, Vec::new(), action, left),
+        Target::Remote {
+            source,
+            id: remote.id,
+            qid: c.qid,
+            digest: remote.card.digest,
+            device,
+            kind: RemoteKind::Credential(c.fields.clone()),
+        },
+        CardContent {
+            rows,
+            credential_fields: c.fields,
+            ..CardContent::default()
+        },
+    )
+}
+
+fn remote_access_card(
+    vault: &SharedVault,
+    source: AnswerSource,
+    remote: RemoteAccess,
+    left: u64,
+) -> LocalCard {
+    let state = match remote.answer_state {
+        RemoteAccessAnswerState::Submitting => RemoteAccessAnswerState::Open,
+        state => state,
+    };
+    let choices = if state == RemoteAccessAnswerState::Open {
+        access_choices(&remote.card.card)
+    } else {
+        Vec::new()
+    };
+    let action = remote.owner_action(Choice::AllowOnce);
+    let target = Target::Remote {
+        source,
+        id: remote.id,
+        qid: remote.card.card.qid.clone(),
+        digest: remote.card.digest.clone(),
+        device: remote.card.card.asker.name.clone(),
+        kind: RemoteKind::Access(choices, state),
+    };
+    let status = match state {
+        RemoteAccessAnswerState::Open | RemoteAccessAnswerState::Submitting => {
+            "The requesting Mac checks and applies this answer."
+        }
+        RemoteAccessAnswerState::Sent => "Sent. Waiting for the requesting Mac to confirm.",
+        RemoteAccessAnswerState::LocalReview => "Not confirmed. Check on the requesting Mac.",
+    };
+    let (mut card, _, mut content) = access_card(
+        vault,
+        AccessRecord {
+            id: remote.id,
+            epoch: [0; 32],
+            card: remote.card,
+            state: "open".into(),
+            cancelled: false,
+            receipt: None,
+            envelope: None,
+        },
+        left,
+    );
+    card.action = action;
+    card.fresh = true;
+    content.warnings.push(status.into());
+    (card, target, content)
 }
 
 fn card(
@@ -666,11 +959,12 @@ mod tests {
         let epoch = vault.epoch();
         let vault = Arc::new(Mutex::new(Some(vault)));
         let (card, target, content) = access_card(&vault, record, 60);
-        assert!(!card.fresh);
+        assert!(card.fresh);
         assert_eq!(content.rows[0].label, "Action");
         assert_eq!(content.rows[0].value, "Delete");
         assert_eq!(content.rows[1].label, "Environment");
         assert_eq!(content.rows[2].label, "Destinations");
+        let proof = OwnerProof::issue_for_test(card.action.clone(), epoch, Instant::now());
         vault
             .lock()
             .unwrap()
@@ -678,8 +972,11 @@ mod tests {
             .unwrap()
             .cancel_scoped_access_request(agent.id, id)
             .unwrap();
-        let proof = OwnerProof::issue_for_test(card.action.clone(), epoch, Instant::now());
         assert_eq!(target.apply(&card.action, epoch, Some(proof)), Err(CHANGED));
+        let guard = vault.lock().unwrap();
+        let status = guard.as_ref().unwrap().access_status(agent.id, id).unwrap();
+        assert_eq!(status.state, "invalidated");
+        assert_eq!(status.permit, "unavailable");
     }
 
     #[test]
@@ -763,11 +1060,12 @@ mod tests {
         assert_eq!(batch["auto_start"], false);
         drop(batch_ticket);
 
-        let remote_envelope = serde_json::from_value(serde_json::json!({
+        let remote_envelope: crate::questions::envelope::Card = serde_json::from_value(serde_json::json!({
             "v": 2, "qid": "example-request", "created_at": 1, "digest": "",
             "asker": {"device": "example-device", "name": "Office Mac"},
             "run": {
-                "id":"42", "agent":"Inventory agent", "command":["example","publish"],
+                "id":"42", "agent":"Inventory agent",
+                "command":["example", "publish now", "", "a\tb\nc", "slash\\n", "\"quoted\"", "a\u{202e}b"],
                 "cwd":"/example/imports", "env_names":[], "purpose":"Publish the inventory update.",
                 "risk":"high", "user_request":"", "request_source":"agent", "remember":null,
                 "agent_request":"Publish warehouse data.\nAction: Read"
@@ -783,11 +1081,21 @@ mod tests {
             }
         }))
         .unwrap();
-        let remote = local_json(remote_run_card(remote_envelope, 60, "Office Mac".into()));
-        assert_eq!(remote["device"], "Office Mac");
-        assert_eq!(remote["read_only"], true);
-        assert_eq!(remote["can_allow"], false);
+        let mut rows = Vec::new();
+        remote_run_rows(&remote_envelope, &mut rows);
+        let remote_rows: Vec<_> = rows
+            .into_iter()
+            .map(|mut row| {
+                row.render();
+                row
+            })
+            .collect();
+        let remote = serde_json::json!({"rows": remote_rows});
         let rows = remote["rows"].as_array().unwrap();
+        assert!(rows.iter().any(|row| {
+            row["label"] == "Command"
+                && row["value"] == r#"["example", "publish now", "", "a\tb\nc", "slash\\n", "\"quoted\"", "a\u{202e}b"]"#
+        }));
         assert!(rows.iter().any(|row| {
             row["label"] == "Reason from the agent"
                 && row["value"]
@@ -806,6 +1114,14 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn renders_the_entire_remote_command_for_review() {
+        let arg = "x".repeat(4_000);
+        let mut row = CardRow::command(&[arg.clone(), "last".into()]);
+        row.render();
+        assert_eq!(row.value, format!(r#"["{arg}", "last"]"#));
     }
 
     fn propose_mail(

@@ -270,8 +270,9 @@ impl Core {
         let own = using.keys.own_row_as(self.role)?;
         if own.relay_devices.get(&using.keys.team_id) != Some(&using.keys.device_id)
             || own.sign_key != using.member.public_key()
-            || (input.kind == access::Choice::AllowOnce
+            || (input.kind != access::Choice::Deny
                 && own.answer_key.as_ref() == Some(&own.sign_key))
+            || (own.kind == apassy::vault::TrustedDeviceKind::Watch && input.kind.reusable())
         {
             return Err(unavailable());
         }
@@ -320,8 +321,16 @@ impl Core {
                                 d.relay_devices.get(&context.keys.team_id)
                                     == Some(&context.keys.device_id)
                             });
+                            let choices: Vec<_> = access::Choice::DURATIONS
+                                .into_iter()
+                                .filter(|&choice| {
+                                    own.as_ref().is_some_and(|d| {
+                                        d.kind == apassy::vault::TrustedDeviceKind::Iphone
+                                    }) && card.card.offers(choice)
+                                })
+                                .collect();
                             rows.push(json!({"vault_id":vault,"card":card.card,"digest":card.digest,
-                                "state":state_of(record,now()),"receipt":receipt,
+                                "state":state_of(record,now()),"receipt":receipt,"duration_choices":choices,
                                 "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k))}));
                         }
                     }
@@ -391,7 +400,7 @@ impl Core {
                     .access_prepared
                     .insert((using.vault_id, input.qid), prepared);
                 Ok(ok(
-                    &json!({"bytes":encode_b64u(&bytes),"time":answer.time,"digest":answer.digest,"needs_face_id":input.kind==access::Choice::AllowOnce,"retry_before":answer.retry_before()}),
+                    &json!({"bytes":encode_b64u(&bytes),"time":answer.time,"digest":answer.digest,"needs_face_id":input.kind!=access::Choice::Deny,"retry_before":answer.retry_before()}),
                 ))
             }
             "access_request_answer" => {
@@ -430,7 +439,7 @@ impl Core {
                 }
                 answer.check(&card, now()).map_err(|_| unavailable())?;
                 let own = using.keys.own_row_as(self.role)?;
-                if answer.kind == access::Choice::AllowOnce {
+                if answer.kind != access::Choice::Deny {
                     answer.signature = input.signature.ok_or_else(unavailable)?;
                     answer
                         .verify(

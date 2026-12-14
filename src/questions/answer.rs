@@ -163,6 +163,8 @@ pub enum AnswerError {
     /// The question is not in the list of this Mac any more, or the questions through
     /// the relay are off or locked.
     Gone,
+    /// An access answer cannot safely be submitted again from this device.
+    AccessLocalReview,
     /// Another failure of the relay call.
     Relay(QuestionsError),
 }
@@ -186,6 +188,7 @@ impl AnswerError {
                 "."
             )
             .to_owned(),
+            Self::AccessLocalReview => "Not confirmed. Check on the requesting Mac.".to_owned(),
             Self::Relay(QuestionsError::Unreachable) => {
                 "The relay did not answer. Try again.".to_owned()
             }

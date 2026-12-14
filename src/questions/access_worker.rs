@@ -3,7 +3,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::access_request::{Answer, SignedBody, body_signature_message};
+use super::access_request::{
+    Answer, Outcome, SignedBody, body_signature_message, versioned_signature_message,
+};
 use super::envelope::{Sealed, answer_aad, card_aad, settle_aad};
 use super::worker::{Shared, lock, unix_now};
 
@@ -241,11 +243,20 @@ pub(super) fn run(shared: &Shared) {
                     while let Ok(bytes) = serde_json::to_vec(&receipt) {
                         if bytes.len() <= 512 {
                             a.settle = (|| {
+                                let version = if receipt.outcome == Outcome::ScopedGrant {
+                                    2
+                                } else {
+                                    1
+                                };
                                 let sig = active
                                     .client
-                                    .sign(&body_signature_message("settle", &bytes).ok()?)
+                                    .sign(
+                                        &versioned_signature_message("settle", &bytes, version)
+                                            .ok()?,
+                                    )
                                     .ok()?;
-                                let w = SignedBody::new("settle", &bytes, &sig).ok()?;
+                                let w =
+                                    SignedBody::versioned("settle", &bytes, &sig, version).ok()?;
                                 Sealed::new(
                                     &key,
                                     &settle_aad(&c.team_id, &c.qid, &c.key_id),

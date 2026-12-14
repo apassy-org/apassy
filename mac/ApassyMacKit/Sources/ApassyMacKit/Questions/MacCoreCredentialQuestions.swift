@@ -32,6 +32,15 @@ extension MacCore {
         let metadata = try JSONEncoder().encode(CredentialQuestionRequest(
             op: "question_answer", id: question.id, view: question.view, answer: .save
         ))
+        return try await sendCredentialValues(metadata: metadata, values: values)
+    }
+
+    func saveRemoteCredential(for question: Question, values: [SecretInput]) async throws -> QuestionAnswerReply {
+        let metadata = try JSONEncoder().encode(CardOperation(op: "card_answer", id: question.id, answer: "allow"))
+        return try await sendCredentialValues(metadata: metadata, values: values)
+    }
+
+    private func sendCredentialValues(metadata: Data, values: [SecretInput]) async throws -> QuestionAnswerReply {
         let key = #","values":["#.utf8
         var bytes = [UInt8]()
         // Reserve before writing values so the array does not move un-erased bytes.

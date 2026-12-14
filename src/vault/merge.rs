@@ -59,11 +59,14 @@ use ring::digest;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
-use super::sync::{SyncIdentity, content_digest, hash_value, read_sync_row, to_hex};
+use super::sync::{
+    SYNC_COPY_SCHEMA_VERSION, SyncIdentity, content_digest, hash_value, read_sync_row, to_hex,
+};
 use super::types::{SCHEMA_VERSION, VaultErrorKind, VaultResult, err};
 use super::{
     FOLDER_SCHEMA_VERSION, MAX_ITEM_EVENTS, TRUSTED_DEVICE_SCHEMA_VERSION, Vault, agents, history,
-    schema18, schema19, schema32, schema35, schema36, schema37, verify_expected_columns_in,
+    schema18, schema19, schema32, schema35, schema36, schema37, schema38,
+    verify_expected_columns_in,
 };
 
 /// Child tables of a credential in schema 14. Their triggers come with schema 14.
@@ -93,7 +96,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 41] = [
+pub const LOCAL_TABLES: [&str; 45] = [
     "agent",
     "grant_rule",
     "activity",
@@ -120,6 +123,10 @@ pub const LOCAL_TABLES: [&str; 41] = [
     "access_request_v1",
     "access_request_creation",
     "access_request_clock",
+    "scoped_access_grant",
+    "scoped_access_clock",
+    "scoped_access_answer_guard",
+    "access_scope_generation",
     "agent_exception",
     "owner_answer",
     "answer_clock",
@@ -205,7 +212,7 @@ pub const SYNCED_EVENT_KINDS: [&str; 11] = [
 /// credential, so a record whose folder is one of the folders here keeps the folders of
 /// this vault ([`keep_local_v35`]), and it has no link rows. Schemas 36 and 37 add
 /// local state only. The expiry of an owner answer stays with the answer on this device.
-pub(super) const UPGRADABLE_SCHEMA: i64 = schema37::PREVIOUS_SCHEMA_VERSION;
+pub(super) const UPGRADABLE_SCHEMA: i64 = schema37::ANSWER_EXPIRY_SCHEMA_VERSION;
 
 /// The earliest supported copy: schema 16, written by the released 0.3.x apps.
 /// Its ordinary reserved-name fields need the same conversion as a local migration.
@@ -214,7 +221,7 @@ pub(super) const OLDEST_UPGRADABLE_SCHEMA: i64 = super::RELAY_DEVICE_SCHEMA_VERS
 // Reserved-field conversion and [`keep_local_v18`]/[`keep_local_v19`] cover 16 to 19.
 // Schemas 20 through 23 add local state only, schema 24 only widens a `CHECK` of a
 // synced table, schema 25 only adds values of reserved item fields, schemas 26, 27, 28,
-// 29, 34, 36, and 37 add local state only, [`keep_local_v32`] covers 32, and
+// 29, 34, and 36 through 38 add local state only, [`keep_local_v32`] covers 32, and
 // [`keep_local_v35`] covers 35; future synced schemas require another merge step.
 const _: () =
     assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == super::schema28::NODE_TRUST_SCHEMA_VERSION);
@@ -223,17 +230,18 @@ const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADA
 /// The steps of the chain after the contiguous run of 16 to 28, in order. Numbers between
 /// them belong to no build (other plans hold them). A step that lands in a gap is added
 /// here with its own module.
-const LATER_SCHEMAS: [i64; 6] = [
+const LATER_SCHEMAS: [i64; 7] = [
     super::schema29::BOUNCER_HOST_SCHEMA_VERSION,
     super::schema32::SHORT_LIVED_SCHEMA_VERSION,
     super::schema34::ACCOUNT_KEY_SCHEMA_VERSION,
     schema35::MULTI_FOLDER_SCHEMA_VERSION,
     schema36::PROGRAM_APPROVAL_SCHEMA_VERSION,
     schema37::ANSWER_EXPIRY_SCHEMA_VERSION,
+    super::schema38::VERSION,
 ];
 // The schema before this one is the last of the later steps before it.
-const _: () = assert!(LATER_SCHEMAS[4] == UPGRADABLE_SCHEMA);
-const _: () = assert!(LATER_SCHEMAS[5] == SCHEMA_VERSION);
+const _: () = assert!(LATER_SCHEMAS[5] == UPGRADABLE_SCHEMA);
+const _: () = assert!(LATER_SCHEMAS[6] == SCHEMA_VERSION);
 
 /// Whether a merge, a check, or an adoption takes a copy of `version`: this schema or
 /// one of the earlier schemas that it upgrades. A number between two steps of the chain
@@ -1436,6 +1444,13 @@ pub(super) fn strip_attached(conn: &mut Connection, alias: &str) -> VaultResult<
         [],
     )
     .map_err(storage)?;
+    tx.execute_batch(&schema38::remove_local_schema_sql(alias))
+        .map_err(storage)?;
+    tx.execute_batch(&format!(
+        "UPDATE {alias}.vault_meta SET schema_version = {SYNC_COPY_SCHEMA_VERSION} WHERE id = 1;
+         PRAGMA {alias}.user_version = {SYNC_COPY_SCHEMA_VERSION};"
+    ))
+    .map_err(storage)?;
     tx.commit().map_err(storage)?;
     conn.execute_batch(&format!("VACUUM {alias}"))
         .map_err(storage)?;
@@ -1464,7 +1479,7 @@ pub struct ConflictCopy {
 pub struct MergeReport {
     /// Credentials that came from the other copy.
     pub inserted: usize,
-    /// Credentials that took the version of the other copy.
+    /// Credentials whose content was updated from the other copy.
     pub updated: usize,
     /// Credentials that a tombstone of the other copy deleted.
     pub deleted: usize,
@@ -1488,8 +1503,7 @@ pub struct MergeReport {
     /// The synced-content digest of the other copy, as the copy holds it (before an
     /// upgrade of its schema).
     pub remote_content: [u8; 32],
-    /// The schema version of the other copy: [`SCHEMA_VERSION`], 18 for a copy before
-    /// trusted devices, 17 before folders, or 16 before reserved passkey fields.
+    /// The schema version of the other copy.
     pub remote_schema: i64,
 }
 
@@ -1499,11 +1513,10 @@ impl MergeReport {
         self.inserted + self.updated + self.deleted + self.conflicts.len() + self.folders > 0
     }
 
-    /// Whether the other copy has an earlier schema than this vault. Then the caller
-    /// writes a new copy, also when the content is the same: the copy of the current
-    /// schema replaces it. The merge never changes the other copy.
+    /// Whether the other copy is older than the current export format. Then the caller
+    /// writes a new copy, also when the content is the same.
     pub fn remote_outdated(&self) -> bool {
-        self.remote_schema < SCHEMA_VERSION
+        self.remote_schema < SYNC_COPY_SCHEMA_VERSION
     }
 }
 
@@ -2606,6 +2619,22 @@ fn set_stamp(tx: &rusqlite::Transaction<'_>, uuid: &str, version: &Version) -> V
     .map_err(storage)
 }
 
+/// Adopt a peer's version of identical content without changing the item revision
+/// or rewriting its policy rows.
+fn update_record_version(
+    tx: &rusqlite::Transaction<'_>,
+    record: &Record,
+    version: &Version,
+    clock: &Clock,
+) -> VaultResult<()> {
+    tx.execute(
+        "UPDATE item SET updated_at = ?1, updated_by = ?2, clock = ?3 WHERE id = ?4",
+        (version.0, &version.1, clock_text(clock), record.id),
+    )
+    .map_err(storage)?;
+    set_stamp(tx, &record.uuid, version)
+}
+
 /// Count each local change since the last stamp in the clock of this device: a
 /// credential or a tombstone whose version differs from its stamp. Runs in the
 /// transaction of a merge or a push, with `applying` on, so the change of the clock does
@@ -2826,33 +2855,32 @@ fn merge_attached(conn: &mut Connection, scope: &SyncScope) -> VaultResult<Merge
             (Some(ours), Some(theirs)) => match compare(&ours.clock, &theirs.clock) {
                 // The same version, or an older copy: nothing to take.
                 Order::Equal | Order::Newer => {}
+                Order::Older if !differs(ours, theirs) => {
+                    update_record_version(&tx, ours, &theirs.version(), &theirs.clock)?;
+                }
                 Order::Older => {
                     replace_record(&tx, ours, theirs, &theirs.clock, by_row, &mut report)?;
                     report.updated += 1;
                 }
                 Order::Concurrent => {
+                    let differs = differs(ours, theirs);
                     // Divergent policy/credential edits invalidate local evaluation authority,
                     // including when a stricter remote record loses the conflict.
-                    if differs(ours, theirs) {
+                    if differs {
                         tx.execute("DELETE FROM bouncer_scope WHERE item_id = ?1", [ours.id])
                             .map_err(storage)?;
                     }
                     let clock = joined(&ours.clock, &theirs.clock);
                     let later = ours.version().max(theirs.version());
-                    if !differs(ours, theirs) {
-                        tx.execute(
-                            "UPDATE item SET updated_at = ?1, updated_by = ?2, clock = ?3
-                             WHERE id = ?4",
-                            (later.0, &later.1, clock_text(&clock), ours.id),
-                        )
-                        .map_err(storage)?;
-                        set_stamp(&tx, uuid, &later)?;
+                    if !differs {
+                        update_record_version(&tx, ours, &later, &clock)?;
                     } else if theirs.version() > ours.version() {
                         keep_conflict_copy(&tx, ours, &mut report)?;
                         replace_record(&tx, ours, theirs, &clock, by_row, &mut report)?;
                         report.updated += 1;
                     } else {
                         keep_conflict_copy(&tx, theirs, &mut report)?;
+                        schema38::invalidate_item(&tx, ours.id)?;
                         tx.execute(
                             "UPDATE item SET clock = ?1 WHERE id = ?2",
                             (clock_text(&clock), ours.id),
@@ -4821,7 +4849,10 @@ mod schema17_tests {
         // Mac A writes the current schema; the other updated Mac takes all of it.
         let push = w.dir.path().join("a-push.db");
         w.a.write_sync_copy(&push, "Mac A").unwrap();
-        assert_eq!(versions(&push), (SCHEMA_VERSION, SCHEMA_VERSION));
+        assert_eq!(
+            versions(&push),
+            (SYNC_COPY_SCHEMA_VERSION, SYNC_COPY_SCHEMA_VERSION)
+        );
         let report = w.b.merge_from(&push, &scope).unwrap();
         // The folder row, and the memberships of the credential and of its conflict copy.
         assert_eq!(report.folders, 3);
@@ -5004,7 +5035,10 @@ mod schema17_tests {
         assert!(!merge.changed_local());
         assert!(merge.remote_outdated());
         assert_eq!(w.a.sync_content(&SyncScope::vault()).unwrap(), content);
-        assert_eq!(versions(&file), (SCHEMA_VERSION, SCHEMA_VERSION));
+        assert_eq!(
+            versions(&file),
+            (SYNC_COPY_SCHEMA_VERSION, SYNC_COPY_SCHEMA_VERSION)
+        );
         let again = sync.sync(&mut w.a).unwrap();
         assert!(again.merge.is_none());
         assert!(!again.pushed);
@@ -5019,7 +5053,10 @@ mod schema17_tests {
         assert_eq!((merge.inserted, merge.updated), (0, 1));
         assert!(merge.conflicts.is_empty());
         assert!(outcome.pushed);
-        assert_eq!(versions(&file), (SCHEMA_VERSION, SCHEMA_VERSION));
+        assert_eq!(
+            versions(&file),
+            (SYNC_COPY_SCHEMA_VERSION, SYNC_COPY_SCHEMA_VERSION)
+        );
         let stripe = id_of(&w.a, "Stripe");
         assert_eq!(
             w.a.reveal(stripe, "token").unwrap().expose(),

@@ -189,6 +189,28 @@ import Testing
         #expect(WatchRequestRules.phase(of: request(state: "settled"), progress: nil, allowBlock: nil, at: now) == .ended)
     }
 
+    @Test func scopedConsentUsesItsOwnDeadlineAfterTheRequestEnds() {
+        let sample = request(expiresIn: -1)
+        let card = sample.card
+        for choice in [AccessChoice.always, .until_lock, .today, .for_24_hours] {
+            let timed = choice == .today || choice == .for_24_hours
+            let receipt = AccessReceipt(
+                vault_id: card.vault_id, team_id: card.team_id, qid: card.qid, request_id: card.request_id,
+                asker: card.asker.device, digest: sample.digest, outcome: "scoped_grant",
+                answered_by: card.asker.device, device_name: "Mac", device_kind: "mac", kind: choice.rawValue,
+                at: card.created_at, expires_at: card.expires_at, grant_expires_at: timed ? seconds + 60 : nil)
+            let settled = RelayAccessRequest(
+                vault_id: sample.vault_id, card: card, digest: sample.digest, state: "settled",
+                receipt: receipt, answer_key: nil)
+            let detail = WatchRequestRules.result(of: receipt, card: card, progress: nil, at: now)
+            #expect(detail.headline == "Granted · \(choice.title)")
+            #expect(!detail.accessExpired)
+            #expect(WatchRequestText.rowStatus(settled, at: now) == detail.headline)
+            let later = now.addingTimeInterval(60)
+            #expect(WatchRequestText.rowStatus(settled, at: later) == (timed ? "Access expired" : detail.headline))
+        }
+    }
+
     @Test func aConfirmedAnswerOfThisWatchIsAnsweredOnThisWatch() throws {
         let allowed = WatchPreview.settled(request(), choice: .allow_once, byWatch: true)
         let phase = WatchRequestRules.phase(of: allowed, progress: .sent(.allow_once, at: now), allowBlock: nil, at: now)

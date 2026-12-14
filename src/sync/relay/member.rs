@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -146,16 +146,38 @@ impl RelayMember {
     /// Authentication may retry after 401 (an unauthenticated POST is not accepted).
     /// Existing generic call/retry behavior is unchanged for every other caller.
     pub fn call_answer_once(&self, path: &str, body: &Value) -> Result<Value, RelayCallError> {
+        self.call_answer(path, body, None, || true)
+    }
+
+    /// One physical answer POST, including when a cached token is refused.
+    #[cfg(feature = "host")]
+    pub(crate) fn call_answer_once_before(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Instant,
+        still_fresh: impl Fn() -> bool,
+    ) -> Result<Value, RelayCallError> {
+        self.call_answer(path, body, Some(deadline), still_fresh)
+    }
+
+    fn call_answer(
+        &self,
+        path: &str,
+        body: &Value,
+        deadline: Option<Instant>,
+        still_fresh: impl Fn() -> bool,
+    ) -> Result<Value, RelayCallError> {
         if !path.starts_with("/v1/questions/") || !path.ends_with("/answers") {
             return Err(RelayCallError::Sync(SyncError::Damaged));
         }
         let session = &self.session;
-        let result = session.authed(|bearer| {
+        let post = |bearer: &str| {
             if let Some(left) = super::rate_limited(&session.url) {
                 return Err(super::rate_limit_error(left));
             }
             let mut request = json_request("POST", path, Some(bearer), body);
-            session.bind(&mut request, None);
+            session.bind(&mut request, deadline);
             let answer = crate::sync::relay_http::exchange(&session.url, &request)
                 .map_err(super::http_error)?;
             let result = super::decode(&answer);
@@ -176,7 +198,17 @@ impl RelayMember {
                 );
             }
             result
-        });
+        };
+        let result = if let Some(end) = deadline {
+            session.bearer(Some(end)).and_then(|bearer| {
+                if Instant::now() >= end || !still_fresh() {
+                    return Err(ApiError::Unreachable);
+                }
+                post(&bearer)
+            })
+        } else {
+            session.authed(post)
+        };
         match result {
             Err(_) if session.cancel.is_closed() => Err(RelayCallError::Sync(SyncError::Vault(
                 VaultErrorKind::Locked,

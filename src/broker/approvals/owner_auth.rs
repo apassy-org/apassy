@@ -111,6 +111,17 @@ pub enum OwnerAction {
         request_id: u64,
         digest: String,
     },
+    GrantScopedAccess {
+        request_id: u64,
+        digest: String,
+        choice: crate::questions::access_request::Choice,
+    },
+    AnswerRemoteAccess {
+        qid: String,
+        digest: String,
+        asker: String,
+        choice: crate::questions::access_request::Choice,
+    },
     GrantAccessRequest {
         request_id: u64,
         agent_id: u64,
@@ -926,6 +937,9 @@ impl OwnerAction {
             Self::RemovePasskey { .. } => "Remove a passkey",
             Self::DeleteItem { .. } => "Delete a credential",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
+            Self::GrantScopedAccess { choice, .. } | Self::AnswerRemoteAccess { choice, .. } => {
+                choice.label()
+            }
             Self::ApproveProgram(_) => "Allow this program until it changes",
             Self::AnswerRemoteQuestion { answer, .. }
                 if matches!(**answer, Self::ApproveRun(_)) =>
@@ -1052,6 +1066,8 @@ impl OwnerAction {
             }
             Self::RemoveOlderIphone { .. } => "remove the older paired iPhone".into(),
             Self::AllowAccessOnce { .. } => "allow one scoped access attempt".to_owned(),
+            Self::GrantScopedAccess { choice, .. } => format!("allow scoped access: {}", choice.label()),
+            Self::AnswerRemoteAccess { asker, choice, .. } => format!("answer a scoped access request from {asker}: {}", choice.label()),
             Self::GrantAccessRequest { .. } => "grant access for this exact request".to_owned(),
             Self::BackupVault { .. } => "write an encrypted vault backup".to_owned(),
             Self::ExportDecisions => "export the decision log".to_owned(),
@@ -1505,6 +1521,11 @@ impl OwnerAction {
             self,
             Self::AddRemoteAgent { .. }
                 | Self::ActivateMailTask { .. }
+                | Self::AllowAccessOnce { .. }
+                | Self::GrantScopedAccess { .. }
+                | Self::AnswerRemoteAccess { .. }
+                | Self::AnswerRemoteQuestion { .. }
+                | Self::SaveRemoteCredential { .. }
                 | Self::ChangeBouncerHosting { .. }
                 | Self::ChangeBouncerTraining { .. }
                 | Self::ChangeShortLivedSettings { .. }
@@ -3135,10 +3156,6 @@ mod evaluation_tests {
     #[test]
     fn global_owner_source_removes_sensitive_action_exclusions() {
         for action in [
-            OwnerAction::AllowAccessOnce {
-                request_id: 1,
-                digest: "test".into(),
-            },
             OwnerAction::BackupVault {
                 path: "/tmp/synthetic.backup".into(),
             },

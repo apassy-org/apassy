@@ -48,6 +48,9 @@ pub(super) const SCHEMA_V13_COLUMNS: [&str; 1] = [
 /// A device name in the sync record has at most this many bytes.
 pub const MAX_DEVICE_NAME_BYTES: usize = 64;
 
+/// Schema 38 adds only local state. Whole-vault sync copies still use schema 37.
+pub(super) const SYNC_COPY_SCHEMA_VERSION: i64 = super::schema37::ANSWER_EXPIRY_SCHEMA_VERSION;
+
 /// The sync record of a vault. It has no secret. Only an unlocked vault, or a copy
 /// opened with the passphrase, shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,10 +88,10 @@ pub struct AdoptedCopy {
 }
 
 impl AdoptedCopy {
-    /// The copy has an earlier schema than this app: the next sync must replace it with
-    /// a copy of the current schema, also when the content is the same.
+    /// The next sync must replace a copy older than the current export format,
+    /// also when its content is the same.
     pub fn outdated(&self) -> bool {
-        self.schema < SCHEMA_VERSION
+        self.schema < SYNC_COPY_SCHEMA_VERSION
     }
 }
 
@@ -430,8 +433,12 @@ impl Vault {
             .map_err(|_| err(VaultErrorKind::Storage))?;
         let stripped = merge::strip_attached(conn, PUSH).and_then(|()| {
             let (identity, _) = read_sync_row(conn, PUSH)?;
-            let content =
-                merge::sync_content_digest(conn, PUSH, &SyncScope::vault(), SCHEMA_VERSION)?;
+            let content = merge::sync_content_digest(
+                conn,
+                PUSH,
+                &SyncScope::vault(),
+                SYNC_COPY_SCHEMA_VERSION,
+            )?;
             Ok((identity, content))
         });
         let _ = conn.execute_batch(&format!("DETACH DATABASE {PUSH}"));
@@ -488,9 +495,8 @@ impl Vault {
     /// rules: each Mac registers its own. The new vault gets its own device ID, and its
     /// credentials count as stamped: they are the copy, not changes of this device.
     ///
-    /// A copy of the schema before the current one is copied first; only the new file
-    /// gets the migration (at its first open). The source file does not change.
-    /// [`AdoptedCopy::outdated`] tells the caller to push a copy of the current schema.
+    /// Only the new file gets local schema migrations. [`AdoptedCopy::outdated`]
+    /// tells the caller whether to push a copy of the current export format.
     pub fn adopt_sync_copy(
         source: &Path,
         destination: &Path,

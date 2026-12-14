@@ -9,6 +9,7 @@ public final class SessionModel {
     public private(set) var items: [ItemSummary] = []
     public private(set) var selection: Int64?
     public private(set) var selectedItem: ItemDetails?
+    public private(set) var accessGrantsRevision = 0
     public var canInteractWithDetail: Bool {
         guard let selection else { return false }
         return session?.state == .unlocked && !isWorking && selectedItem?.id == selection
@@ -201,8 +202,11 @@ public final class SessionModel {
 
     @discardableResult
     public func receiveEvent(_ json: String) -> Task<Void, Never>? {
-        guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)),
-              event.topics.contains(where: { ["session", "settings", "items"].contains($0) }) else { return nil }
+        guard let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) else { return nil }
+        if event.topics.contains(where: { ["questions", "cards", "items", "agents", "session"].contains($0) }) {
+            accessGrantsRevision &+= 1
+        }
+        guard event.topics.contains(where: { ["session", "settings", "items"].contains($0) }) else { return nil }
         if event.topics.contains("session") {
             if isWorking {
                 pendingSessionEvent = true

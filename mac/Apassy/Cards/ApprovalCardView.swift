@@ -14,6 +14,17 @@ struct ApprovalCardView: View {
     @State private var visibleBottom: CGFloat = 0
     @State private var targetsSeen = false
 
+    @State private var credentialValues: [String] = []
+
+    private var credentialReady: Bool {
+        card.credentialFields.isEmpty || (
+            credentialValues.count == card.credentialFields.count &&
+            zip(card.credentialFields, credentialValues).allSatisfy { field, value in
+                value.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count >= (field.secret ? 4 : 1)
+            }
+        )
+    }
+
     private var needsChoice: Bool { card.choices.count > 1 }
     private var maxFactsHeight: CGFloat { needsChoice ? 88 : 236 }
 
@@ -47,7 +58,9 @@ struct ApprovalCardView: View {
 
             if !ended {
                 factsPane
-                if needsChoice { accountList }
+                if needsChoice && card.source == .access { durationPicker }
+                else if needsChoice { accountList }
+                if !card.credentialFields.isEmpty { credentialForm }
                 warnings
             }
 
@@ -57,6 +70,8 @@ struct ApprovalCardView: View {
                 .frame(height: DS.tray)
                 .background(.quaternary.opacity(0.6))
         }
+        .onAppear { credentialValues = Array(repeating: "", count: card.credentialFields.count) }
+        .onDisappear { credentialValues.removeAll() }
     }
 
     private var factsPane: some View {
@@ -213,6 +228,40 @@ struct ApprovalCardView: View {
         .padding(.bottom, card.warnings.isEmpty ? 0 : DS.s3)
     }
 
+    private var durationPicker: some View {
+        Picker("Access duration", selection: $selectedChoice) {
+            Text("Select duration").tag(nil as Int?)
+            ForEach(card.choices.indices, id: \.self) { index in
+                Text(verbatim: card.choices[index].label).tag(Optional(index))
+            }
+        }
+        .padding(.horizontal, DS.s4)
+        .padding(.bottom, DS.s2)
+        .help("Today ends at midnight on the requesting Mac.")
+        .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
+    }
+
+    private var credentialForm: some View {
+        ScrollView {
+            VStack(spacing: DS.s2) {
+                ForEach(card.credentialFields.indices, id: \.self) { index in
+                    if credentialValues.indices.contains(index) {
+                        let field = card.credentialFields[index]
+                        if field.secret {
+                            SecureField(field.name, text: $credentialValues[index])
+                        } else {
+                            TextField(field.name, text: $credentialValues[index])
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxHeight: 150)
+        .padding(.horizontal, DS.s4)
+        .padding(.bottom, DS.s2)
+        .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
+    }
+
     private var accountList: some View {
         List(selection: $selectedChoice) {
             ForEach(card.choices.indices, id: \.self) { index in
@@ -268,7 +317,7 @@ struct ApprovalCardView: View {
                     }
                     Spacer()
                     if card.readOnly {
-                        if let device = card.device {
+                        if let device = card.device, card.source != .access {
                             Text(verbatim: "Answer on \(device).")
                                 .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                         }
@@ -276,13 +325,20 @@ struct ApprovalCardView: View {
                     } else {
                         Button("Deny") { Task { await model.answer(.deny, for: question) } }
                             .disabled(model.isSending)
-                        Button(card.source == .access ? "Allow Once" : "Allow") {
+                        Button(!card.credentialFields.isEmpty ? "Send Credential"
+                               : (card.source == .access && !needsChoice ? "Allow Once" : "Allow")) {
                             let choice = selectedChoice
-                            Task { await model.answer(.once, choice: choice, for: question) }
+                            if card.credentialFields.isEmpty {
+                                Task { await model.answer(.once, choice: choice, for: question) }
+                            } else {
+                                let inputs = credentialValues.map(SecretInput.init)
+                                credentialValues = Array(repeating: "", count: card.credentialFields.count)
+                                Task { await model.answerRemoteCredential(question, values: inputs) }
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(
-                            model.isSending || !card.canAllow || (needsChoice && selectedChoice == nil) ||
+                            model.isSending || !card.canAllow || !credentialReady || (needsChoice && selectedChoice == nil) ||
                             model.unseenTargets.contains(question.id) ||
                             (card.source == .mail && !mailReview.endWasVisible)
                         )
@@ -307,7 +363,11 @@ struct ApprovalCardView: View {
                 Spacer()
             }
         case .success(let answer):
-            status(answer == .deny ? "Denied" : "Allowed", icon: answer == .deny ? "x" : "check")
+            if card.device != nil {
+                status("Answer sent to the requesting Mac", icon: "check")
+            } else {
+                status(answer == .deny ? "Denied" : "Allowed", icon: answer == .deny ? "x" : "check")
+            }
         case .closed(let closed):
             switch closed.kind {
             case .vaultLocked: status("Vault locked", icon: "lock")

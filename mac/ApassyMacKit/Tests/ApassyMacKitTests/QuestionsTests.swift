@@ -1029,3 +1029,23 @@ private enum QuestionChange: CaseIterable {
     let result = try await core.saveCredential(for: question, values: [SecretInput("\"1"), SecretInput("óbc")])
     #expect(result.attempt == 1)
 }
+
+@Test func remoteAccessCardKeepsItsDurationIndexesAndOrigin() throws {
+    let json = """
+    {
+      "id": 19, "source": "access", "title": "Synthetic request",
+      "facts": [], "seconds_left": 20, "can_allow": true, "read_only": false,
+      "device": "Office Mac", "notification_key": 32, "choices": [
+        {"label":"Allow Once", "detail":""},
+        {"label":"Until Apassy Locks", "detail":""},
+        {"label":"Today", "detail":"Until midnight on the requesting Mac"},
+        {"label":"For 24 Hours", "detail":""},
+        {"label":"Always", "detail":""}
+      ]
+    }
+    """
+    let card = try JSONDecoder().decode(CardRequest.self, from: Data(json.utf8))
+    #expect(card.device == "Office Mac")
+    #expect(card.canAllow && !card.readOnly && !card.autoStart)
+    #expect(card.choices.map(\.label) == ["Allow Once", "Until Apassy Locks", "Today", "For 24 Hours", "Always"])
+}

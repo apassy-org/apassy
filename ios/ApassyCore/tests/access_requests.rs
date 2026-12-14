@@ -9,6 +9,10 @@ use questions_fixture::*;
 use serde_json::{Value, json};
 
 fn publish(s: &Setup) -> (String, access::Card, String) {
+    publish_card(s, false)
+}
+
+fn publish_card(s: &Setup, reusable: bool) -> (String, access::Card, String) {
     attach(s);
     let vault = as_the_mac(s, |v| v.sync_identity().unwrap().vault_id);
     let mut c: access::Card = serde_json::from_str(include_str!(
@@ -16,6 +20,10 @@ fn publish(s: &Setup) -> (String, access::Card, String) {
     ))
     .unwrap();
     c.vault_id = vault;
+    if reusable {
+        c.policy_digest.replace_range(..10, "a55c0a55c1");
+        c.item.delivery = access::Delivery::Placeholder;
+    }
     c.asker.relay_device_id = 1;
     c.created_at = questions_relay::now();
     c.expires_at = c.created_at + 300;
@@ -77,6 +85,37 @@ fn typed_access_calls_use_mac_authenticity_and_choice_specific_keys() {
         assert_eq!(answer.kind.text(), kind);
     }
 }
+#[test]
+fn signed_capability_offers_durations_and_prepares_a_face_id_answer() {
+    let s = setup_with_history(true);
+    let (vault, c, digest) = publish_card(&s, true);
+    let listed = call(&s.core, json!({"op":"access_requests_list"}));
+    assert_eq!(
+        listed["requests"][0]["duration_choices"],
+        json!(["until_lock", "today", "for_24_hours", "always"])
+    );
+    assert_eq!(
+        listed["requests"][0]["card"]["valid_answers"],
+        json!(["deny", "allow_once"])
+    );
+    let p = prepare(&s, &vault, &digest, "for_24_hours");
+    assert_eq!(p["needs_face_id"], true);
+    let bytes = decode_b64u(p["bytes"].as_str().unwrap()).unwrap();
+    let signer =
+        DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap();
+    let mut send = json!({"op":"access_request_answer","vault_id":vault,"qid":QID,"digest":digest,"kind":"for_24_hours","time":p["time"]});
+    assert_eq!(fails(&s.core, send.clone()), "access_unavailable");
+    send["signature"] = json!(encode_b64u(&signer.sign(&bytes).unwrap()));
+    assert_eq!(call(&s.core, send)["sent"], true);
+    let stored = &s.relay.answers()[0];
+    let aad = aad(&["apassy-question-v1", "answer", TEAM, QID, KEY_ID, "2"]);
+    let plaintext = open(&QUESTION_KEY, &aad, &stored.nonce, &stored.ciphertext).unwrap();
+    let answer = access::Answer::parse(&plaintext).unwrap();
+    assert_eq!(answer.request_id, c.request_id);
+    assert_eq!(answer.v, 2);
+    assert_eq!(answer.kind, access::Choice::For24Hours);
+}
+
 #[test]
 fn wrong_vault_and_three_uncertain_posts_never_reset_with_history_clear() {
     let s = setup_with_history(true);
@@ -171,6 +210,7 @@ fn only_a_mac_signed_access_receipt_confirms_historical_consent() {
         device_kind: Some(access::DeviceKind::Iphone),
         kind: Some(access::ReceiptChoice::AllowOnce),
         at: questions_relay::now(),
+        grant_expires_at: None,
         expires_at: c.expires_at,
     };
     let body = serde_json::to_vec(&receipt).unwrap();

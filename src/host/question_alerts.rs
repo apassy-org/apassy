@@ -77,6 +77,17 @@ pub fn open_remote_credential(request: &crate::questions::RemoteCredential) -> O
     }
 }
 
+pub fn open_remote_access(request: &crate::questions::worker::RemoteAccess) -> OpenQuestion {
+    let card = &request.card.card;
+    OpenQuestion {
+        key: EventKey::Remote(remote_key(&card.qid)),
+        agent: card.agent.name.clone(),
+        ends_at: card.expires_at,
+        answered_here: request.answer_state
+            != crate::questions::worker::RemoteAccessAnswerState::Open,
+    }
+}
+
 /// A question that waits now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenQuestion {

@@ -20,14 +20,39 @@ fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
 pub enum Choice {
     Deny,
     AllowOnce,
+    UntilLock,
+    Today,
+    #[serde(rename = "for_24_hours")]
+    For24Hours,
+    Always,
 }
 impl Choice {
     pub fn text(self) -> &'static str {
         match self {
             Self::Deny => "deny",
             Self::AllowOnce => "allow_once",
+            Self::UntilLock => "until_lock",
+            Self::Today => "today",
+            Self::For24Hours => "for_24_hours",
+            Self::Always => "always",
         }
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deny => "Deny",
+            Self::AllowOnce => "Allow Once",
+            Self::UntilLock => "Until Apassy Locks",
+            Self::Today => "Today",
+            Self::For24Hours => "For 24 Hours",
+            Self::Always => "Always",
+        }
+    }
+
+    pub fn reusable(self) -> bool {
+        !matches!(self, Self::Deny | Self::AllowOnce)
+    }
+
+    pub const DURATIONS: [Self; 4] = [Self::UntilLock, Self::Today, Self::For24Hours, Self::Always];
 }
 
 pub use crate::agent::wire::{AccessAction as Action, AccessScope as Scope};
@@ -132,6 +157,7 @@ pub enum Outcome {
     AllowedOnce,
     Denied,
     GrantedOnMac,
+    ScopedGrant,
     Expired,
     Invalidated,
 }
@@ -141,7 +167,25 @@ pub enum ReceiptChoice {
     Deny,
     AllowOnce,
     GrantOnMac,
+    UntilLock,
+    Today,
+    #[serde(rename = "for_24_hours")]
+    For24Hours,
+    Always,
 }
+impl From<Choice> for ReceiptChoice {
+    fn from(choice: Choice) -> Self {
+        match choice {
+            Choice::Deny => Self::Deny,
+            Choice::AllowOnce => Self::AllowOnce,
+            Choice::UntilLock => Self::UntilLock,
+            Choice::Today => Self::Today,
+            Choice::For24Hours => Self::For24Hours,
+            Choice::Always => Self::Always,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceKind {
@@ -171,6 +215,8 @@ pub struct Receipt {
     pub kind: Option<ReceiptChoice>,
     pub at: u64,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,9 +296,14 @@ fn field(out: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 pub fn body_digest(part: &str, body: &[u8]) -> Result<[u8; 32], Error> {
-    let tag = match part {
-        "card" => b"apassy-access-request-card-v1\0".as_slice(),
-        "settle" => b"apassy-access-request-settle-v1\0".as_slice(),
+    versioned_body_digest(part, body, 1)
+}
+
+fn versioned_body_digest(part: &str, body: &[u8], version: u32) -> Result<[u8; 32], Error> {
+    let tag = match (part, version) {
+        ("card", 1) => b"apassy-access-request-card-v1\0".as_slice(),
+        ("settle", 1) => b"apassy-access-request-settle-v1\0".as_slice(),
+        ("settle", 2) => b"apassy-access-request-settle-v2\0".as_slice(),
         _ => return Err(Error::Malformed),
     };
     let mut bytes = tag.to_vec();
@@ -266,23 +317,41 @@ pub fn body_digest(part: &str, body: &[u8]) -> Result<[u8; 32], Error> {
         .map_err(|_| Error::Malformed)
 }
 pub fn body_signature_message(part: &str, body: &[u8]) -> Result<Vec<u8>, Error> {
-    let tag = match part {
-        "card" => b"apassy-access-request-card-sign-v1\0".as_slice(),
-        "settle" => b"apassy-access-request-settle-sign-v1\0".as_slice(),
+    versioned_signature_message(part, body, 1)
+}
+
+pub(crate) fn versioned_signature_message(
+    part: &str,
+    body: &[u8],
+    version: u32,
+) -> Result<Vec<u8>, Error> {
+    let tag = match (part, version) {
+        ("card", 1) => b"apassy-access-request-card-sign-v1\0".as_slice(),
+        ("settle", 1) => b"apassy-access-request-settle-sign-v1\0".as_slice(),
+        ("settle", 2) => b"apassy-access-request-settle-sign-v2\0".as_slice(),
         _ => return Err(Error::Malformed),
     };
     let mut out = tag.to_vec();
-    out.extend(body_digest(part, body)?);
+    out.extend(versioned_body_digest(part, body, version)?);
     Ok(out)
 }
 impl SignedBody {
     pub fn new(part: &str, body: &[u8], signature: &[u8]) -> Result<Self, Error> {
+        Self::versioned(part, body, signature, 1)
+    }
+
+    pub(crate) fn versioned(
+        part: &str,
+        body: &[u8],
+        signature: &[u8],
+        version: u32,
+    ) -> Result<Self, Error> {
         let wrapper = Self {
             protocol: PROTOCOL.into(),
-            v: 1,
+            v: version,
             part: part.into(),
             body: encode_b64u(body),
-            digest: hex(&body_digest(part, body)?),
+            digest: hex(&versioned_body_digest(part, body, version)?),
             signature: encode_b64u(signature),
         };
         wrapper.check_bounds()?;
@@ -301,8 +370,10 @@ impl SignedBody {
     }
     fn check_bounds(&self) -> Result<(), Error> {
         if self.protocol != PROTOCOL
-            || self.v != 1
-            || !["card", "settle"].contains(&self.part.as_str())
+            || !matches!(
+                (self.part.as_str(), self.v),
+                ("card", 1) | ("settle", 1 | 2)
+            )
         {
             return Err(Error::Malformed);
         }
@@ -323,7 +394,7 @@ impl SignedBody {
         {
             return Err(Error::Bounds);
         }
-        if hex(&body_digest(&self.part, &body)?) != self.digest {
+        if hex(&versioned_body_digest(&self.part, &body, self.v)?) != self.digest {
             return Err(Error::Signature);
         }
         Ok(())
@@ -332,7 +403,11 @@ impl SignedBody {
         self.check_bounds()?;
         let body = canonical_b64(&self.body).ok_or(Error::Malformed)?;
         let signature = canonical_b64(&self.signature).ok_or(Error::Malformed)?;
-        if !verify_ecdsa(key, &body_signature_message(&self.part, &body)?, &signature) {
+        if !verify_ecdsa(
+            key,
+            &versioned_signature_message(&self.part, &body, self.v)?,
+            &signature,
+        ) {
             return Err(Error::Signature);
         }
         Ok(body)
@@ -394,7 +469,34 @@ pub fn hosts_valid(hosts: &[String]) -> bool {
         && hosts.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes())
 }
 
+// Keep the capability inside the encrypted, signed card. Older decoders still
+// see a valid hex policy digest. The remaining 216 bits bind the policy state.
+const SCOPED_GRANT_PREFIX: &str = "a55c0a55c1";
+
+pub(crate) fn scoped_policy_digest(mut digest: String) -> String {
+    digest.replace_range(..SCOPED_GRANT_PREFIX.len(), SCOPED_GRANT_PREFIX);
+    digest
+}
+
+pub(crate) fn is_access_card(bytes: &[u8]) -> bool {
+    SignedBody::parse(bytes, "card").is_ok()
+}
+
 impl Card {
+    pub fn supports_mac_answers(&self) -> bool {
+        self.policy_digest.starts_with(SCOPED_GRANT_PREFIX)
+    }
+
+    pub fn offers(&self, choice: Choice) -> bool {
+        if choice.reusable() {
+            self.supports_mac_answers()
+                && self.item.delivery == Delivery::Placeholder
+                && self.valid_answers.contains(&Choice::AllowOnce)
+        } else {
+            self.valid_answers.contains(&choice)
+        }
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         if !uuid(&self.vault_id)
             || !uuid(&self.asker.device)
@@ -499,13 +601,13 @@ pub fn verify_card(
 }
 impl Answer {
     pub fn prepare(card: &VerifiedCard, by: &str, kind: Choice, time: u64) -> Result<Self, Error> {
-        if !uuid(by) || !card.card.valid_answers.contains(&kind) {
+        if !uuid(by) || !card.card.offers(kind) {
             return Err(Error::Identity);
         }
         let c = &card.card;
         let a = Self {
             protocol: PROTOCOL.into(),
-            v: 1,
+            v: if kind.reusable() { 2 } else { 1 },
             part: "answer".into(),
             qid: c.qid.clone(),
             request_id: c.request_id.clone(),
@@ -527,7 +629,11 @@ impl Answer {
         serde_json::from_slice(bytes).map_err(|_| Error::Malformed)
     }
     pub fn message(&self, card: &VerifiedCard) -> Result<Vec<u8>, Error> {
-        let mut out = b"apassy-access-request-answer-v1\0".to_vec();
+        let mut out = match self.v {
+            1 => b"apassy-access-request-answer-v1\0".to_vec(),
+            2 => b"apassy-access-request-answer-v2\0".to_vec(),
+            _ => return Err(Error::Malformed),
+        };
         for s in [
             &card.card.vault_id,
             &card.card.team_id,
@@ -552,7 +658,7 @@ impl Answer {
     pub fn check(&self, card: &VerifiedCard, now: u64) -> Result<(), Error> {
         let c = &card.card;
         if self.protocol != PROTOCOL
-            || self.v != 1
+            || self.v != if self.kind.reusable() { 2 } else { 1 }
             || self.part != "answer"
             || self.qid != c.qid
             || self.request_id != c.request_id
@@ -560,7 +666,7 @@ impl Answer {
             || self.digest != card.digest
             || self.expires_at != c.expires_at
             || !uuid(&self.by)
-            || !c.valid_answers.contains(&self.kind)
+            || !c.offers(self.kind)
         {
             return Err(Error::Identity);
         }
@@ -611,6 +717,18 @@ pub fn verify_receipt(bytes: &[u8], key: &[u8], card: &VerifiedCard) -> Result<R
         Outcome::GrantedOnMac => {
             r.kind == Some(ReceiptChoice::GrantOnMac) && r.device_kind == Some(DeviceKind::Mac)
         }
+        Outcome::ScopedGrant => Choice::DURATIONS.iter().any(|choice| {
+            c.offers(*choice)
+                && r.kind == Some((*choice).into())
+                && r.device_kind != Some(DeviceKind::Watch)
+                && match choice {
+                    Choice::Today => r.grant_expires_at.is_some_and(|end| {
+                        end > r.at && end.saturating_sub(r.at) <= 26 * 3600 && end <= MAX_TIME
+                    }),
+                    Choice::For24Hours => r.grant_expires_at == r.at.checked_add(86400),
+                    _ => r.grant_expires_at.is_none(),
+                }
+        }),
         Outcome::Expired | Outcome::Invalidated => {
             r.kind.is_none()
                 && r.answered_by.is_none()
@@ -619,6 +737,8 @@ pub fn verify_receipt(bytes: &[u8], key: &[u8], card: &VerifiedCard) -> Result<R
         }
     };
     if !terminal
+        || (wrapper.v == 2) != (r.outcome == Outcome::ScopedGrant)
+        || (r.outcome != Outcome::ScopedGrant && r.grant_expires_at.is_some())
         || (r.kind.is_some()
             && (r.at < c.created_at
                 || r.at >= c.expires_at
@@ -767,6 +887,65 @@ mod tests {
             assert!(sealed.open(&question_key, &wrong).is_none());
         }
     }
+    #[test]
+    fn reusable_answers_and_receipts_are_bound_to_the_marked_card_and_version() {
+        let (mut verified, _) = vector();
+        let card = &mut verified.card;
+        let at = card.created_at + 1;
+        let by = "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+        assert!(!card.offers(Choice::For24Hours));
+        card.policy_digest = scoped_policy_digest(card.policy_digest.clone());
+        assert_eq!(card.valid_answers, [Choice::Deny, Choice::AllowOnce]);
+        assert!(card.offers(Choice::For24Hours));
+        verified.body = serde_json::to_vec(&verified.card).unwrap();
+        verified.digest = hex(&body_digest("card", &verified.body).unwrap());
+
+        let key = DeviceKey::generate().unwrap();
+        let mut answer = Answer::prepare(&verified, by, Choice::For24Hours, at).unwrap();
+        assert_eq!(answer.v, 2);
+        answer.signature = encode_b64u(&key.sign(&answer.message(&verified).unwrap()).unwrap());
+        answer.verify(&verified, key.public_key(), at).unwrap();
+        let mut tampered = answer.clone();
+        tampered.kind = Choice::Always;
+        assert_eq!(
+            tampered.verify(&verified, key.public_key(), at),
+            Err(Error::Signature)
+        );
+        answer.v = 1;
+        assert!(answer.verify(&verified, key.public_key(), at).is_err());
+
+        let card = &verified.card;
+        let receipt = Receipt {
+            vault_id: card.vault_id.clone(),
+            team_id: card.team_id.clone(),
+            qid: card.qid.clone(),
+            request_id: card.request_id.clone(),
+            asker: card.asker.device.clone(),
+            digest: verified.digest.clone(),
+            outcome: Outcome::ScopedGrant,
+            answered_by: Some(by.into()),
+            device_name: Some("Mac".into()),
+            device_kind: Some(DeviceKind::Mac),
+            kind: Some(ReceiptChoice::For24Hours),
+            at,
+            expires_at: card.expires_at,
+            grant_expires_at: Some(at + 86400),
+        };
+        let signed_receipt = |version| {
+            let bytes = serde_json::to_vec(&receipt).unwrap();
+            let sign = key
+                .sign(&versioned_signature_message("settle", &bytes, version).unwrap())
+                .unwrap();
+            let wire = SignedBody::versioned("settle", &bytes, &sign, version).unwrap();
+            serde_json::to_vec(&wire).unwrap()
+        };
+        assert_eq!(
+            verify_receipt(&signed_receipt(2), key.public_key(), &verified),
+            Ok(receipt.clone())
+        );
+        assert!(verify_receipt(&signed_receipt(1), key.public_key(), &verified).is_err());
+    }
+
     #[test]
     fn freshness_edges_and_long_prompt() {
         let (card, _) = vector();

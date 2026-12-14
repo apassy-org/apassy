@@ -4,9 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use super::approvals::{OwnerAction, OwnerProof};
 use crate::agent::wire::WireResponse;
-use crate::questions::access_request::{
-    self as wire, Choice, DeviceKind, Outcome, Receipt, ReceiptChoice,
-};
+use crate::questions::access_request::{self as wire, Choice, DeviceKind, Outcome, Receipt};
 use crate::relay::membership::{questions_membership, this_device};
 use crate::vault::{AgentSummary, EnvDelivery, Vault, VaultErrorKind};
 
@@ -160,11 +158,12 @@ fn create_with_source(
             Some(crate::vault::Environment::Local) => return Err(VaultErrorKind::InvalidInput),
         };
         let policy_digest = vault
-            .access_policy_digest(
+            .access_policy_digest_for_scope(
                 agent.id,
                 item,
                 cwd,
                 project.as_ref().map_or("", |p| p.key.as_str()),
+                complete && delivery.delivery == wire::Delivery::Placeholder,
             )
             .map_err(|e| e.kind())?;
         let card=wire::Card {
@@ -192,20 +191,22 @@ fn create_with_source(
             .map_err(|e| e.kind())
     })();
     match result {
-        Ok((id, new)) => WireResponse::success(
-            serde_json::json!({"request_id":id,"new":new,"state":"open","note":"Access consent only. The bouncer still checks each command. Query status, then explicitly attach access_request_id to one matching one-item run. Cancel if abandoning this request."}),
-        ),
+        Ok((id, new)) => {
+            let state = vault
+                .access_status(agent.id, id)
+                .map_or_else(|_| "open".into(), |s| s.state);
+            WireResponse::success(serde_json::json!({
+                "request_id": id, "new": new, "state": state,
+                "note": "The bouncer still checks each command. Check status and attach access_request_id to a matching one-item run. Only a scoped grant can be referenced again."
+            }))
+        }
         Err(VaultErrorKind::Busy) => {
             let waiting = vault
                 .scoped_access_requests()
                 .unwrap_or_default()
                 .iter()
                 .any(|r| {
-                    r.card.card.agent.id == agent.id.to_string()
-                        && (r.state == "open"
-                            || vault
-                                .access_status(agent.id, r.id)
-                                .is_ok_and(|s| s.permit == "available"))
+                    r.card.card.agent.id == agent.id.to_string() && vault.access_request_blocks(r)
                 });
             WireResponse::failure(
                 if waiting {
@@ -253,24 +254,23 @@ impl RemoteAccessAnswer {
         if !vault.access_record_live(&r) {
             return Err(wire::Error::Expired);
         }
+        let c = &r.card.card;
         let device = vault
-            .trusted_device(&answer.by)
+            .trusted_device_by_relay_id(&c.team_id, stamped)
             .map_err(|_| wire::Error::Identity)?
+            .filter(|device| device.uuid == answer.by && device.uuid != c.asker.device)
             .ok_or(wire::Error::Identity)?;
-        // An iPhone and an Apple Watch (ADR 0039 §3) answer the same way: Deny with the
-        // relay key, Allow once with the answer key. A Mac row never answers here.
-        if receipt_kind(device.kind).is_none()
-            || device.relay_devices.get(&r.card.card.team_id) != Some(&stamped)
-        {
-            return Err(wire::Error::Identity);
-        }
-        if answer.kind == Choice::AllowOnce && device.answer_key.as_ref() == Some(&device.sign_key)
-        {
-            return Err(wire::Error::Identity);
-        }
-        let key = match answer.kind {
-            Choice::Deny => &device.sign_key,
-            Choice::AllowOnce => device.answer_key.as_ref().ok_or(wire::Error::Identity)?,
+        use crate::vault::TrustedDeviceKind::{Iphone, Mac, Watch};
+        let key = match (device.kind, answer.kind) {
+            (Mac, _) if c.supports_mac_answers() => &device.sign_key,
+            (Mac, _) => return Err(wire::Error::Identity),
+            (Iphone | Watch, Choice::Deny) => &device.sign_key,
+            (Watch, choice) if choice.reusable() => return Err(wire::Error::Identity),
+            (Iphone | Watch, _) => device
+                .answer_key
+                .as_ref()
+                .filter(|key| *key != &device.sign_key)
+                .ok_or(wire::Error::Identity)?,
         };
         answer.verify(&r.card, key, crate::vault::access_once::now())?;
         Ok(Self {
@@ -305,7 +305,7 @@ impl RemoteAccessAnswer {
             self.answer.kind,
             &self.device.uuid,
             &self.device.name,
-            receipt_kind(self.device.kind).ok_or(wire::Error::Identity)?,
+            receipt_kind(self.device.kind),
         );
         vault
             .commit_access_answer(
@@ -313,14 +313,18 @@ impl RemoteAccessAnswer {
                 self.answer.kind,
                 receipt,
                 Some((
-                    crate::sync::sha256_hex(if self.answer.kind == Choice::Deny {
-                        &self.device.sign_key
-                    } else {
-                        self.device
-                            .answer_key
-                            .as_deref()
-                            .ok_or(wire::Error::Identity)?
-                    }),
+                    crate::sync::sha256_hex(
+                        if self.answer.kind == Choice::Deny
+                            || self.device.kind == crate::vault::TrustedDeviceKind::Mac
+                        {
+                            &self.device.sign_key
+                        } else {
+                            self.device
+                                .answer_key
+                                .as_deref()
+                                .ok_or(wire::Error::Identity)?
+                        },
+                    ),
                     serde_json::to_string(&self.device.relay_devices)
                         .map_err(|_| wire::Error::Identity)?,
                 )),
@@ -328,13 +332,11 @@ impl RemoteAccessAnswer {
             .map_err(|_| wire::Error::Expired)
     }
 }
-/// The receipt kind of a device that may answer an access request from afar: an iPhone
-/// or an Apple Watch. `None` for a Mac.
-fn receipt_kind(kind: crate::vault::TrustedDeviceKind) -> Option<DeviceKind> {
+fn receipt_kind(kind: crate::vault::TrustedDeviceKind) -> DeviceKind {
     match kind {
-        crate::vault::TrustedDeviceKind::Iphone => Some(DeviceKind::Iphone),
-        crate::vault::TrustedDeviceKind::Watch => Some(DeviceKind::Watch),
-        crate::vault::TrustedDeviceKind::Mac => None,
+        crate::vault::TrustedDeviceKind::Iphone => DeviceKind::Iphone,
+        crate::vault::TrustedDeviceKind::Watch => DeviceKind::Watch,
+        crate::vault::TrustedDeviceKind::Mac => DeviceKind::Mac,
     }
 }
 fn receipt(
@@ -354,21 +356,35 @@ fn receipt(
         digest: r.card.digest.clone(),
         outcome: if choice == Choice::Deny {
             Outcome::Denied
+        } else if choice.reusable() {
+            Outcome::ScopedGrant
         } else {
             Outcome::AllowedOnce
         },
         answered_by: Some(by.into()),
         device_name: Some(short(name, 64)),
         device_kind: Some(kind),
-        kind: Some(if choice == Choice::Deny {
-            ReceiptChoice::Deny
-        } else {
-            ReceiptChoice::AllowOnce
-        }),
+        kind: Some(choice.into()),
+        grant_expires_at: None,
         at: crate::vault::access_once::now(),
         expires_at: c.expires_at,
     }
 }
+pub(crate) fn owner_action(id: u64, digest: String, choice: Choice) -> OwnerAction {
+    if choice == Choice::AllowOnce {
+        OwnerAction::AllowAccessOnce {
+            request_id: id,
+            digest,
+        }
+    } else {
+        OwnerAction::GrantScopedAccess {
+            request_id: id,
+            digest,
+            choice,
+        }
+    }
+}
+
 pub fn local_answer(
     vault: &mut Vault,
     id: u64,
@@ -378,14 +394,11 @@ pub fn local_answer(
     let r = vault
         .scoped_access_request(id)
         .map_err(|_| "The request is unavailable.")?;
-    if choice == Choice::AllowOnce {
+    if choice != Choice::Deny {
         proof
             .ok_or("A fresh owner check is required.")?
             .check(
-                &OwnerAction::AllowAccessOnce {
-                    request_id: id,
-                    digest: r.card.digest.clone(),
-                },
+                &owner_action(id, r.card.digest.clone(), choice),
                 &vault.epoch(),
             )
             .map_err(|e| e.message())?;
@@ -409,8 +422,15 @@ pub(crate) struct Admission {
     id: u64,
     operation: [u8; 32],
     pub hosts: Vec<String>,
+    epoch: [u8; 32],
+    reusable: bool,
+    deadline: Option<std::time::Duration>,
 }
 impl Admission {
+    pub(crate) fn reusable(&self) -> bool {
+        self.reusable
+    }
+
     pub(crate) fn identity(&self) -> &[u8; 32] {
         &self.operation
     }
@@ -423,16 +443,54 @@ impl Admission {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let v = guard.as_mut().ok_or_else(fail)?;
-        let operation = v.consume_access_once(id, scope).map_err(|_| fail())?;
+        let reusable = v
+            .scoped_access_request(id)
+            .is_ok_and(|r| r.state == "scoped_grant");
+        let operation = if reusable {
+            v.admit_scoped_grant(id, scope)
+        } else {
+            v.consume_access_once(id, scope)
+        }
+        .map_err(|_| fail())?;
+        let deadline = if reusable {
+            let remaining = v.scoped_grant_remaining(id);
+            if remaining.is_zero() {
+                return Err(fail());
+            }
+            if remaining == std::time::Duration::MAX {
+                None
+            } else {
+                Some(
+                    super::approvals::owner_window::sleep_inclusive_now()
+                        .and_then(|now| now.checked_add(remaining))
+                        .ok_or_else(fail)?,
+                )
+            }
+        } else {
+            None
+        };
         Ok(Self {
             vault: Arc::downgrade(shared),
             id,
             operation,
             hosts: scope.hosts.into(),
+            epoch: v.epoch(),
+            reusable,
+            deadline,
         })
     }
     pub fn live_in(&self, vault: &Vault) -> bool {
-        vault.access_admission_live(self.id, &self.operation)
+        !vault.is_locked()
+            && vault.epoch() == self.epoch
+            && self.deadline.is_none_or(|deadline| {
+                super::approvals::owner_window::sleep_inclusive_now()
+                    .is_some_and(|now| now < deadline)
+            })
+            && if self.reusable {
+                !vault.scoped_grant_remaining(self.id).is_zero()
+            } else {
+                vault.access_admission_live(self.id, &self.operation)
+            }
     }
     pub fn live(&self) -> bool {
         self.vault.upgrade().is_some_and(|v| {
@@ -480,7 +538,14 @@ impl Admission {
                 v.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
-                    .map(|v| v.access_admission_remaining(self.id, &self.operation))
+                    .filter(|v| v.epoch() == self.epoch)
+                    .map(|v| {
+                        if self.reusable {
+                            v.scoped_grant_remaining(self.id)
+                        } else {
+                            v.access_admission_remaining(self.id, &self.operation)
+                        }
+                    })
             })
             .unwrap_or(std::time::Duration::ZERO)
     }
@@ -626,7 +691,14 @@ mod tests {
             .unwrap()
             .id;
         let agent = vault.register_agent("claude-code").unwrap().0.id;
-        vault.set_env_binding(item, "API_TOKEN", "token").unwrap();
+        vault
+            .set_env_binding_with(
+                item,
+                "API_TOKEN",
+                "token",
+                &EnvDelivery::Placeholder(vec!["api.example.test".into()]),
+            )
+            .unwrap();
         vault.set_agent_sees_all(agent, true).unwrap();
         let mac = DeviceKey::generate().unwrap();
         vault
@@ -817,19 +889,60 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_row_never_answers_from_afar() {
+    fn only_a_mac_or_iphone_can_send_a_reusable_choice_with_its_own_key() {
+        for kind in [
+            TrustedDeviceKind::Mac,
+            TrustedDeviceKind::Iphone,
+            TrustedDeviceKind::Watch,
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (sign, answer) = keys();
+            let (mut vault, id, by) = open_request(&dir, |v| device(v, kind, &sign, &answer, TEAM));
+            let (correct, wrong) = if kind == TrustedDeviceKind::Mac {
+                (&sign, &answer)
+            } else {
+                (&answer, &sign)
+            };
+            assert!(
+                RemoteAccessAnswer::verify(
+                    &vault,
+                    id,
+                    signed(&vault, id, &by, Choice::For24Hours, wrong),
+                    7
+                )
+                .is_err()
+            );
+            let result = RemoteAccessAnswer::verify(
+                &vault,
+                id,
+                signed(&vault, id, &by, Choice::For24Hours, correct),
+                7,
+            );
+            if kind == TrustedDeviceKind::Watch {
+                assert_eq!(result.unwrap_err(), wire::Error::Identity);
+            } else {
+                result.unwrap().commit(&mut vault).unwrap();
+                let receipt = vault.scoped_access_request(id).unwrap().receipt.unwrap();
+                assert_eq!(receipt.outcome, Outcome::ScopedGrant);
+                assert_eq!(receipt.grant_expires_at, Some(receipt.at + 86400));
+                assert_eq!(receipt.device_kind, Some(receipt_kind(kind)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mac_answer_uses_the_mapped_relay_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let (sign, answer) = keys();
         let (vault, id, mac) = open_request(&dir, |v| {
             device(v, TrustedDeviceKind::Mac, &sign, &answer, TEAM)
         });
-        for (choice, key) in [(Choice::Deny, &sign), (Choice::AllowOnce, &answer)] {
-            let reply = signed(&vault, id, &mac, choice, key);
-            assert_eq!(
-                RemoteAccessAnswer::verify(&vault, id, reply, 7).unwrap_err(),
-                wire::Error::Identity,
-                "{choice:?}"
-            );
-        }
+        let reply = signed(&vault, id, &mac, Choice::AllowOnce, &answer);
+        assert_eq!(
+            RemoteAccessAnswer::verify(&vault, id, reply, 7).unwrap_err(),
+            wire::Error::Signature,
+        );
+        let reply = signed(&vault, id, &mac, Choice::AllowOnce, &sign);
+        assert!(RemoteAccessAnswer::verify(&vault, id, reply, 7).is_ok());
     }
 }

@@ -2398,8 +2398,7 @@ fn version_19_migration_moves_relay_device_and_is_atomic() {
     // Schema 36 (allowed programs), 35 (folders and links), 34 (the account key source),
     // 32 (short-lived credentials), 29 (the host of the bouncer brain), and 28 (the pinned
     // trust of a membership) first.
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    remove_changes_after_schema35(&conn);
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2578,8 +2577,7 @@ fn build_schema27(path: &Path) {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    remove_changes_after_schema35(&conn);
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2765,8 +2763,7 @@ fn build_previous(path: &Path) -> u64 {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    remove_changes_after_schema35(&conn);
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2906,8 +2903,7 @@ fn build_before_32(path: &Path) -> u64 {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    remove_changes_after_schema35(&conn);
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(SCHEMA32_ONLY).expect("drop schema 32");
@@ -2981,6 +2977,33 @@ fn schema_32_adds_short_lived_and_member_key() {
     assert_eq!(vault.search("").expect("search").len(), 1);
     drop(vault);
     assert_eq!(raw_versions(&blocked), (CURRENT_VERSION, CURRENT_VERSION));
+}
+
+fn remove_changes_after_schema35(conn: &rusqlite::Connection) {
+    // Drop schema 38 triggers before dropping the columns used by those triggers.
+    let triggers: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type='trigger'
+             AND (name GLOB 'access_scope_*' OR name GLOB 'scoped_access_*')",
+        )
+        .expect("list schema 38 triggers")
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for trigger in triggers {
+        conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .expect("drop schema 38 trigger");
+    }
+    conn.execute_batch(
+        "DROP TABLE scoped_access_grant;
+         DROP TABLE scoped_access_clock;
+         DROP TABLE scoped_access_answer_guard;
+         DROP TABLE access_scope_generation;",
+    )
+    .expect("drop schema 38 tables");
+    conn.execute_batch(AFTER_SCHEMA35)
+        .expect("drop changes after schema 35");
 }
 
 /// The changes after schema 35 (`src/vault/schema36.rs` and `src/vault/schema37.rs`):
@@ -3068,8 +3091,7 @@ fn build_before_34(path: &Path) {
     drop(vault);
     let conn = rusqlite::Connection::open(path).expect("open");
     conn.pragma_update(None, "key", PASS).expect("key");
-    conn.execute_batch(AFTER_SCHEMA35)
-        .expect("drop changes after schema 35");
+    remove_changes_after_schema35(&conn);
     conn.execute_batch(SCHEMA35_ONLY).expect("drop schema 35");
     conn.execute_batch(SCHEMA34_ONLY).expect("drop schema 34");
     conn.execute_batch(&format!(

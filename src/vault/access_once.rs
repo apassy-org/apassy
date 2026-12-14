@@ -67,78 +67,8 @@ fn storage<E>(_: E) -> super::VaultError {
     err(VaultErrorKind::Storage)
 }
 
-/// Connection-local mutation counters prevent an authorization ABA: restoring
-/// earlier values must not restore an earlier signed consent. TEMP triggers also
-/// cover transactional merge paths without relying on each setter remembering a
-/// callback. Their updates roll back with the policy transaction. A new
-/// connection has a new vault epoch and no permit authority.
+/// Persistent mutation counters also invalidate grants across an unlock or restart.
 fn policy_generations(conn: &rusqlite::Connection, agent: u64, item: u64) -> VaultResult<[u64; 3]> {
-    let installed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='access_policy_generation')",
-        [], |r|r.get(0)).map_err(storage)?;
-    if !installed {
-        let mut sql = String::from(
-            "SAVEPOINT access_policy_generation_install;
-            CREATE TEMP TABLE access_policy_generation (
-            entity TEXT NOT NULL, entity_id INTEGER NOT NULL, generation INTEGER NOT NULL,
-            PRIMARY KEY(entity,entity_id));",
-        );
-        for (table, entity, id) in [
-            ("agent", "agent", "id"),
-            ("agent_exception", "agent", "agent_id"),
-            ("exec_grant", "agent", "agent_id"),
-            ("grant_rule", "agent", "agent_id"),
-            ("item", "item", "id"),
-            ("env_binding", "item", "item_id"),
-            ("declaration", "item", "item_id"),
-            ("declaration_source", "item", "item_id"),
-            ("item_policy", "item", "item_id"),
-            ("item_field", "item", "item_id"),
-            ("item_archive", "item", "item_id"),
-            ("restore_review", "item", "item_id"),
-            ("trusted_device", "global", ""),
-            ("relay_membership", "global", ""),
-            ("vault_secret", "global", ""),
-        ] {
-            for (event, rows) in [
-                ("INSERT", &["NEW"][..]),
-                ("UPDATE", &["OLD", "NEW"][..]),
-                ("DELETE", &["OLD"][..]),
-            ] {
-                sql.push_str(&format!("CREATE TEMP TRIGGER access_policy_{table}_{event} AFTER {event} ON main.{table} BEGIN "));
-                for row in rows {
-                    let identity = if id.is_empty() {
-                        "0".into()
-                    } else {
-                        format!("{row}.{id}")
-                    };
-                    sql.push_str(&format!(
-                        "INSERT INTO access_policy_generation(entity,entity_id,generation)
-                        VALUES('{entity}',{identity},1) ON CONFLICT(entity,entity_id)
-                        DO UPDATE SET generation=generation+1;"
-                    ));
-                }
-                sql.push_str(" END;");
-            }
-        }
-        // Ordinary metadata writes do not revoke authority; these exact vault
-        // policy columns do. Inserts/deletes occur only at initialization/restore,
-        // which already create a different epoch.
-        for (table, column) in [
-            ("vault_meta", "token_lifetime_days"),
-            ("sync_meta", "vault_id"),
-        ] {
-            sql.push_str(&format!("CREATE TEMP TRIGGER access_policy_{table}_UPDATE AFTER UPDATE OF {column} ON main.{table}
-                WHEN OLD.{column} IS NOT NEW.{column} BEGIN
-                INSERT INTO access_policy_generation(entity,entity_id,generation) VALUES('global',0,1)
-                ON CONFLICT(entity,entity_id) DO UPDATE SET generation=generation+1; END;"));
-        }
-        sql.push_str(" RELEASE access_policy_generation_install;");
-        if let Err(error) = conn.execute_batch(&sql) {
-            let _ = conn.execute_batch("ROLLBACK TO access_policy_generation_install; RELEASE access_policy_generation_install;");
-            return Err(storage(error));
-        }
-    }
     let mut values = [0; 3];
     for (index, (entity, id)) in [("global", 0), ("agent", agent), ("item", item)]
         .into_iter()
@@ -146,7 +76,7 @@ fn policy_generations(conn: &rusqlite::Connection, agent: u64, item: u64) -> Vau
     {
         let value: i64 = conn
             .query_row(
-                "SELECT generation FROM access_policy_generation WHERE entity=?1 AND entity_id=?2",
+                "SELECT generation FROM access_scope_generation WHERE entity=?1 AND entity_id=?2",
                 params![entity, i64::try_from(id).map_err(storage)?],
                 |r| r.get(0),
             )
@@ -176,9 +106,12 @@ pub struct AccessStatus {
     pub state: String,
     pub expires_at: u64,
     pub permit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_expires_at: Option<u64>,
 }
 
 /// Complete facts from the broker's checked run, never reason-text inference.
+#[derive(Clone, Copy)]
 pub(crate) struct CheckedScope<'a> {
     pub agent: u64,
     pub item: u64,
@@ -186,6 +119,17 @@ pub(crate) struct CheckedScope<'a> {
     pub project: &'a str,
     pub action: wire::Action,
     pub hosts: &'a [String],
+}
+
+impl CheckedScope<'_> {
+    fn matches(&self, c: &Card) -> bool {
+        c.agent.id == self.agent.to_string()
+            && c.item.local_id == self.item.to_string()
+            && c.cwd == self.cwd
+            && c.project.as_ref().map(|p| p.key.as_str()) == Some(self.project)
+            && c.action == Some(self.action)
+            && c.hosts == self.hosts
+    }
 }
 
 fn terminal_receipt(r: &AccessRecord, outcome: wire::Outcome) -> Receipt {
@@ -204,7 +148,91 @@ fn terminal_receipt(r: &AccessRecord, outcome: wire::Outcome) -> Receipt {
         kind: None,
         at: now(),
         expires_at: c.expires_at,
+        grant_expires_at: None,
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScopedGrant {
+    pub id: u64,
+    pub digest: String,
+    pub agent: String,
+    pub item: String,
+    pub project: String,
+    pub folder: String,
+    pub action: wire::Action,
+    pub hosts: Vec<String>,
+    pub choice: wire::ReceiptChoice,
+    pub expires_at: Option<u64>,
+    pub available: bool,
+}
+
+fn grant_expiry(conn: &rusqlite::Connection, choice: Choice, at: u64) -> VaultResult<Option<u64>> {
+    match choice {
+        Choice::Today => {
+            // Compute on the origin using its local timezone, including DST. Refuse an
+            // unrepresentable midnight instead of silently issuing a longer grant.
+            let midnight: Option<i64> = conn
+                .query_row(
+                    "WITH next(day) AS (SELECT date(?1, 'unixepoch', 'localtime', '+1 day')),
+                 converted(at, day) AS (SELECT unixepoch(day, 'utc'), day FROM next)
+                 SELECT CASE WHEN datetime(at, 'unixepoch', 'localtime') = day || ' 00:00:00'
+                     THEN at END FROM converted",
+                    [super::agents::to_sql_time(at)?],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            midnight
+                .and_then(|end| u64::try_from(end).ok())
+                .filter(|end| *end > at && end - at <= 26 * 3600 && *end <= wire::MAX_TIME)
+                .map(Some)
+                .ok_or_else(|| err(VaultErrorKind::Expired))
+        }
+        Choice::For24Hours => at
+            .checked_add(86400)
+            .filter(|end| *end <= wire::MAX_TIME)
+            .map(Some)
+            .ok_or_else(|| err(VaultErrorKind::Expired)),
+        _ => Ok(None),
+    }
+}
+
+fn update_grant_clock(tx: &rusqlite::Transaction<'_>, at: u64) -> VaultResult<()> {
+    let at = super::agents::to_sql_time(at)?;
+    let prior = tx
+        .query_row(
+            "SELECT high_water FROM scoped_access_clock WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM scoped_access_grant WHERE expires_at IS NOT NULL AND (expires_at <= ?1 OR ?2)",
+        params![at, prior.is_some_and(|prior| at < prior)],
+    )
+    .map_err(storage)?;
+    if prior != Some(at) {
+        tx.execute(
+            "INSERT INTO scoped_access_clock VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET high_water=excluded.high_water",
+            [at],
+        ).map_err(storage)?;
+    }
+    Ok(())
+}
+
+pub(super) fn expire_grants_on_unlock(conn: &mut rusqlite::Connection) -> VaultResult<()> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM scoped_access_grant WHERE id IN (SELECT id FROM access_request_v1
+          WHERE json_extract(CAST(receipt AS TEXT), '$.kind') = 'until_lock')",
+        [],
+    )
+    .map_err(storage)?;
+    update_grant_clock(&tx, now())?;
+    tx.commit().map_err(storage)
 }
 
 /// What a run of an item puts in the process environment, as an access card names it
@@ -267,15 +295,49 @@ impl Vault {
         cwd: &str,
         project: &str,
     ) -> VaultResult<String> {
+        self.policy_digest(agent, item, cwd, project, false)
+    }
+
+    pub(crate) fn access_policy_digest_for_scope(
+        &self,
+        agent: u64,
+        item: u64,
+        cwd: &str,
+        project: &str,
+        reusable: bool,
+    ) -> VaultResult<String> {
+        self.policy_digest(agent, item, cwd, project, reusable)
+            .map(wire::scoped_policy_digest)
+    }
+
+    fn policy_digest(
+        &self,
+        agent: u64,
+        item: u64,
+        cwd: &str,
+        project: &str,
+        reusable: bool,
+    ) -> VaultResult<String> {
         let conn = self.conn_ref()?;
         let generations = policy_generations(conn, agent, item)?;
-        let mut out = Zeroizing::new(b"apassy-access-policy-v2\0".to_vec());
+        let mut out = Zeroizing::new(b"apassy-access-policy-v3\0".to_vec());
         let field = |out: &mut Vec<u8>, bytes: &[u8]| -> VaultResult<()> {
             out.extend(u32::try_from(bytes.len()).map_err(storage)?.to_be_bytes());
             out.extend(bytes);
             Ok(())
         };
-        for bytes in [self.epoch.as_slice(), cwd.as_bytes(), project.as_bytes()] {
+        out.push(u8::from(reusable));
+        if reusable {
+            use std::os::unix::fs::MetadataExt;
+            for path in [cwd, project] {
+                let identity = std::fs::metadata(path).map_err(storage)?;
+                out.extend(identity.dev().to_be_bytes());
+                out.extend(identity.ino().to_be_bytes());
+            }
+        } else {
+            field(&mut out, &self.epoch)?;
+        }
+        for bytes in [cwd.as_bytes(), project.as_bytes()] {
             field(&mut out, bytes)?;
         }
         for generation in generations {
@@ -388,7 +450,7 @@ impl Vault {
     }
     fn query_scoped_access(&self, id: Option<u64>) -> VaultResult<Vec<AccessRecord>> {
         let mut stmt = self.conn_ref()?.prepare(
-            "SELECT v.id,v.epoch,v.card,v.digest,CASE WHEN r.state='granted' THEN 'granted_on_mac' ELSE r.state END,v.cancelled,v.receipt,v.envelope
+            "SELECT v.id,v.epoch,v.card,v.digest,CASE WHEN r.state='granted' AND json_extract(CAST(v.receipt AS TEXT), '$.outcome')='scoped_grant' THEN 'scoped_grant' WHEN r.state='granted' THEN 'granted_on_mac' ELSE r.state END,v.cancelled,v.receipt,v.envelope
              FROM access_request_v1 v JOIN access_request r ON r.id=v.id WHERE (?1 IS NULL OR v.id=?1) ORDER BY v.id DESC LIMIT 100"
         ).map_err(storage)?;
         let rows = stmt
@@ -442,11 +504,36 @@ impl Vault {
             return Err(err(VaultErrorKind::NotFound));
         }
         self.expire_scoped_access_requests()?;
+        if card.offers(Choice::Always) {
+            let mut stmt = self
+                .conn_ref()?
+                .prepare(
+                    "SELECT g.id FROM scoped_access_grant g JOIN access_request r ON r.id=g.id
+                 WHERE r.agent_id=?1 AND r.item_id=?2 ORDER BY g.id DESC",
+                )
+                .map_err(storage)?;
+            let ids = stmt
+                .query_map(params![to_sql_id(agent)?, to_sql_id(item)?], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(storage)?;
+            for id in ids {
+                let id = u64::try_from(id.map_err(storage)?).map_err(storage)?;
+                if self.scoped_grant_record(id).is_ok_and(|(r, _)| {
+                    let old = r.card.card;
+                    old.policy_digest == card.policy_digest
+                        && old.cwd == card.cwd
+                        && old.project == card.project
+                        && old.action == card.action
+                        && old.hosts == card.hosts
+                }) {
+                    return Ok((id, false));
+                }
+            }
+        }
         for old in self.scoped_access_requests()? {
             let c = &old.card.card;
-            if c.agent.id == card.agent.id
-                && (old.state == "open" || self.access_status(agent, old.id)?.permit == "available")
-            {
+            if c.agent.id == card.agent.id && self.access_request_blocks(&old) {
                 if c.item == card.item
                     && c.policy_digest == card.policy_digest
                     && c.cwd == card.cwd
@@ -564,21 +651,7 @@ impl Vault {
 
     fn access_record_live_in_vault(&self, record: &AccessRecord) -> bool {
         let c = &record.card.card;
-        self.list_agents().is_ok_and(|agents| {
-                agents.iter().any(|a| {
-                    a.id.to_string() == c.agent.id && !a.revoked && !a.token_expired_at(now())
-                })
-            })
-            // ADR 0049: the run gets exactly the variables and the delivery the owner saw.
-            && c
-                .item
-                .local_id
-                .parse::<u64>()
-                .ok()
-                .and_then(|item| self.access_delivery(item).ok())
-                .is_some_and(|current| {
-                    current.binding_name == c.item.binding_name && current.delivery == c.item.delivery
-                })
+        self.access_scope_live(record)
             && record.epoch == self.epoch
             && !record.cancelled
             && now() < c.expires_at
@@ -598,14 +671,236 @@ impl Vault {
                         .as_secs();
                     now().abs_diff(c.created_at.saturating_add(elapsed)) <= 2
                 })
+    }
+
+    fn access_scope_live(&self, record: &AccessRecord) -> bool {
+        let c = &record.card.card;
+        let (Ok(agent), Ok(item)) = (c.agent.id.parse::<u64>(), c.item.local_id.parse::<u64>())
+        else {
+            return false;
+        };
+        self.list_agents().is_ok_and(|agents| {
+            agents.iter().any(|a| a.id == agent && !a.revoked && !a.token_expired_at(now()))
+        })
+            && self.agent_view(agent).is_ok_and(|view| view.visible(item))
+            && self.is_archived(item).is_ok_and(|archived| !archived)
+            && self.needs_review(item).is_ok_and(|marked| !marked)
+            // ADR 0049: the run gets exactly the variables and the delivery the owner saw.
+            && self.access_delivery(item).is_ok_and(|current| {
+                current.binding_name == c.item.binding_name && current.delivery == c.item.delivery
+                    && (current.complete || !c.offers(Choice::AllowOnce))
+            })
+            && self.access_policy_digest_for_scope(
+                agent, item, &c.cwd, c.project.as_ref().map_or("", |p| p.key.as_str()),
+                c.offers(Choice::Always),
+            ).is_ok_and(|d| d == c.policy_digest)
+    }
+
+    fn scoped_grant_record(&self, id: u64) -> VaultResult<(AccessRecord, Option<u64>)> {
+        let at = now();
+        let expires_at = self
+            .conn_ref()?
+            .query_row(
+                "SELECT expires_at FROM scoped_access_grant WHERE id=?1
+             AND (expires_at IS NULL OR (expires_at>?2 AND ?2 >= COALESCE(
+                 (SELECT high_water FROM scoped_access_clock WHERE id=1),0)))",
+                params![to_sql_id(id)?, super::agents::to_sql_time(at)?],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or_else(|| err(VaultErrorKind::NotFound))?
+            .map(u64::try_from)
+            .transpose()
+            .map_err(storage)?;
+        let r = self.scoped_access_request(id)?;
+        let c = &r.card.card;
+        let receipt = r
+            .receipt
+            .as_ref()
+            .ok_or_else(|| err(VaultErrorKind::NotFound))?;
+        let duration = receipt.kind;
+        if r.cancelled
+            || r.state != "scoped_grant"
+            || receipt.outcome != wire::Outcome::ScopedGrant
+            || receipt.grant_expires_at != expires_at
+            || !c.offers(Choice::Always)
+            || at < receipt.at
+            || match duration {
+                Some(wire::ReceiptChoice::UntilLock) => {
+                    r.epoch != self.epoch || expires_at.is_some()
+                }
+                Some(wire::ReceiptChoice::Today | wire::ReceiptChoice::For24Hours) => {
+                    expires_at.is_none()
+                }
+                Some(wire::ReceiptChoice::Always) => expires_at.is_some(),
+                _ => true,
+            }
+            || !Self::access_record_path_live(&r)
+            || !self.access_scope_live(&r)
+        {
+            return Err(err(VaultErrorKind::NotFound));
+        }
+        Ok((r, expires_at))
+    }
+
+    pub(crate) fn scoped_grant_remaining(&self, id: u64) -> Duration {
+        self.scoped_grant_record(id)
+            .map_or(Duration::ZERO, |(_, expires)| {
+                expires.map_or(Duration::MAX, |end| {
+                    Duration::from_secs(end.saturating_sub(now()))
+                })
+            })
+    }
+
+    pub(crate) fn admit_scoped_grant(
+        &mut self,
+        id: u64,
+        scope: &CheckedScope<'_>,
+    ) -> VaultResult<[u8; 32]> {
+        self.advance_scoped_grant_clock()?;
+        let (r, _) = self.scoped_grant_record(id)?;
+        if !scope.matches(&r.card.card) {
+            return Err(err(VaultErrorKind::NotFound));
+        }
+        super::fresh_epoch()
+    }
+
+    fn advance_scoped_grant_clock(&mut self) -> VaultResult<()> {
+        let at = now();
+        // Keep read-only polling cheap and avoid writing a fresh clock every second.
+        let prior = self
+            .conn_ref()?
+            .query_row(
+                "SELECT high_water FROM scoped_access_clock WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let sql_now = super::agents::to_sql_time(at)?;
+        if prior.is_some_and(|prior| (prior..prior.saturating_add(5)).contains(&sql_now)) {
+            return Ok(());
+        }
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        update_grant_clock(&tx, at)?;
+        tx.commit().map_err(storage)
+    }
+
+    fn unused_access_once(&self, id: u64) -> bool {
+        self.access_once
+            .permits
+            .get(&id)
+            .is_some_and(|p| !p.consumed && !p.cancelled)
             && self
-                .access_policy_digest(
-                    c.agent.id.parse().unwrap_or(0),
-                    c.item.local_id.parse().unwrap_or(0),
-                    &c.cwd,
-                    c.project.as_ref().map_or("", |p| p.key.as_str()),
-                )
-                .is_ok_and(|d| d == c.policy_digest)
+                .access_once
+                .deadlines
+                .get(&id)
+                .is_some_and(|d| monotonic() < *d)
+    }
+
+    pub(crate) fn access_request_blocks(&self, record: &AccessRecord) -> bool {
+        record.state == "open"
+            || (record.state == "allowed_once"
+                && self.unused_access_once(record.id)
+                && self.access_record_live(record))
+    }
+
+    pub fn scoped_grants_for_item(&self, item: u64) -> VaultResult<Vec<ScopedGrant>> {
+        let mut stmt = self
+            .conn_ref()?
+            .prepare(
+                "SELECT r.id, g.expires_at, g.id IS NOT NULL
+                 FROM access_request r LEFT JOIN scoped_access_grant g ON r.id=g.id
+                 WHERE r.item_id=?1 AND (
+                    (g.id IS NOT NULL AND (g.expires_at IS NULL OR g.expires_at>?2))
+                    OR r.state='allowed_once'
+                 ) ORDER BY r.id DESC",
+            )
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(
+                params![to_sql_id(item)?, super::agents::to_sql_time(now())?],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .map_err(storage)?;
+        let mut grants = Vec::new();
+        for row in rows {
+            let (id, expires_at, reusable) = row.map_err(storage)?;
+            let id = u64::try_from(id).map_err(storage)?;
+            if !reusable && !self.unused_access_once(id) {
+                continue;
+            }
+            let r = self.scoped_access_request(id)?;
+            // Usability may change while this grant is outstanding, for example when
+            // a project disk is disconnected. The owner can still revoke it.
+            let available = if reusable {
+                self.scoped_grant_record(id).is_ok()
+            } else {
+                self.access_record_live(&r)
+            };
+            let c = r.card.card;
+            let (Some(project), Some(action), Some(choice)) = (
+                c.project,
+                c.action,
+                r.receipt.and_then(|receipt| receipt.kind),
+            ) else {
+                return Err(err(VaultErrorKind::Storage));
+            };
+            grants.push(ScopedGrant {
+                id,
+                digest: r.card.digest,
+                agent: c.agent.name,
+                item: c.item.name,
+                project: project.label,
+                folder: c.cwd,
+                action,
+                hosts: c.hosts,
+                choice,
+                expires_at: if reusable {
+                    expires_at.map(u64::try_from).transpose().map_err(storage)?
+                } else {
+                    Some(c.expires_at)
+                },
+                available,
+            });
+        }
+        Ok(grants)
+    }
+
+    pub fn revoke_scoped_grant(&mut self, id: u64, item: u64, digest: &str) -> VaultResult<()> {
+        let changed = self
+            .conn_mut()?
+            .execute(
+                "DELETE FROM scoped_access_grant WHERE id=?1
+             AND EXISTS (SELECT 1 FROM access_request r JOIN access_request_v1 v ON r.id=v.id
+                         WHERE r.id=?1 AND r.item_id=?2 AND v.digest=?3)",
+                params![to_sql_id(id)?, to_sql_id(item)?, digest],
+            )
+            .map_err(storage)?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let r = self.scoped_access_request(id)?;
+        if r.state != "allowed_once"
+            || r.cancelled
+            || r.card.card.item.local_id != item.to_string()
+            || r.card.digest != digest
+            || !self.unused_access_once(id)
+        {
+            return Err(err(VaultErrorKind::NotFound));
+        }
+        let agent = r.card.card.agent.id.parse().map_err(storage)?;
+        self.cancel_scoped_access_request(agent, id)
     }
 
     pub fn access_status(&self, agent: u64, id: u64) -> VaultResult<AccessStatus> {
@@ -626,6 +921,7 @@ impl Vault {
         let permit = match self.access_once.permits.get(&id) {
             Some(p) if p.consumed => "consumed",
             Some(p) if live && !p.cancelled => "available",
+            _ if self.scoped_grant_record(id).is_ok() => "available",
             _ => "unavailable",
         };
         Ok(AccessStatus {
@@ -633,6 +929,7 @@ impl Vault {
             state: state.into(),
             expires_at: r.card.card.expires_at,
             permit: permit.into(),
+            grant_expires_at: r.receipt.and_then(|receipt| receipt.grant_expires_at),
         })
     }
     pub fn cancel_scoped_access_request(&mut self, agent: u64, id: u64) -> VaultResult<()> {
@@ -645,6 +942,11 @@ impl Vault {
             .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        tx.execute(
+            "DELETE FROM scoped_access_grant WHERE id=?1",
+            [to_sql_id(id)?],
+        )
+        .map_err(storage)?;
         tx.execute(
             "UPDATE access_request_v1 SET cancelled=1 WHERE id=?1",
             [to_sql_id(id)?],
@@ -660,6 +962,7 @@ impl Vault {
         Ok(())
     }
     pub fn expire_scoped_access_requests(&mut self) -> VaultResult<()> {
+        self.advance_scoped_grant_clock()?;
         for r in self.scoped_access_requests()? {
             if r.state == "open" && !self.access_record_live(&r) {
                 let expired = now() >= r.card.card.expires_at;
@@ -691,18 +994,20 @@ impl Vault {
         &mut self,
         id: u64,
         choice: Choice,
-        receipt: Receipt,
+        mut receipt: Receipt,
         remote: Option<(String, String)>,
     ) -> VaultResult<()> {
         let r = self.scoped_access_request(id)?;
         if r.state != "open" {
             return Err(err(VaultErrorKind::Conflict));
         }
-        if !self.access_record_live(&r) || !r.card.card.valid_answers.contains(&choice) {
+        if !self.access_record_live(&r) || !r.card.card.offers(choice) {
             return Err(err(VaultErrorKind::Expired));
         }
         let state = if choice == Choice::Deny {
             "denied"
+        } else if choice.reusable() {
+            "granted"
         } else {
             "allowed_once"
         };
@@ -711,6 +1016,21 @@ impl Vault {
             .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        if choice.reusable() {
+            update_grant_clock(&tx, receipt.at)?;
+            receipt.grant_expires_at = grant_expiry(&tx, choice, receipt.at)?;
+            tx.execute(
+                "INSERT INTO scoped_access_grant(id,expires_at) VALUES(?1,?2)",
+                params![
+                    to_sql_id(id)?,
+                    receipt
+                        .grant_expires_at
+                        .map(super::agents::to_sql_time)
+                        .transpose()?
+                ],
+            )
+            .map_err(storage)?;
+        }
         if tx
             .execute(
                 "UPDATE access_request SET state=?2,decided_at=?3 WHERE id=?1 AND state='open'",
@@ -726,7 +1046,12 @@ impl Vault {
             params![
                 to_sql_id(id)?,
                 serde_json::to_vec(&receipt).map_err(storage)?,
-                if remote.is_some() {if choice==Choice::Deny{"remote_sign_key"}else{"remote_face_id_answer_key"}}else{"local"},
+                match (remote.is_some(), receipt.device_kind, choice) {
+                    (false, _, _) => "local",
+                    (true, Some(wire::DeviceKind::Mac), _) => "remote_mac_sign_key",
+                    (true, _, Choice::Deny) => "remote_sign_key",
+                    (true, _, _) => "remote_face_id_answer_key",
+                },
                 remote.as_ref().map(|r|r.0.as_str()), remote.as_ref().map(|r|r.1.as_str())
             ],
         )
@@ -750,24 +1075,8 @@ impl Vault {
         id: u64,
         scope: &CheckedScope<'_>,
     ) -> VaultResult<[u8; 32]> {
-        let CheckedScope {
-            agent,
-            item,
-            cwd,
-            project,
-            action,
-            hosts,
-        } = *scope;
         let r = self.scoped_access_request(id)?;
-        let c = &r.card.card;
-        if r.state != "allowed_once"
-            || !self.access_record_live(&r)
-            || c.agent.id != agent.to_string()
-            || c.item.local_id != item.to_string()
-            || c.cwd != cwd
-            || c.project.as_ref().map(|p| p.key.as_str()) != Some(project)
-            || c.action != Some(action)
-            || c.hosts != hosts
+        if r.state != "allowed_once" || !self.access_record_live(&r) || !scope.matches(&r.card.card)
         {
             return Err(err(VaultErrorKind::NotFound));
         }
@@ -858,6 +1167,10 @@ mod tests {
     use crate::contracts::CredentialKind;
     use crate::vault::{Field, ItemDraft, SecretValue};
     fn fixture() -> (tempfile::TempDir, Vault, u64, u64, u64) {
+        fixture_with_delivery(false)
+    }
+
+    fn fixture_with_delivery(placeholder: bool) -> (tempfile::TempDir, Vault, u64, u64, u64) {
         let dir = tempfile::tempdir().unwrap();
         let mut v =
             Vault::create(&dir.path().join("synthetic.db"), "synthetic-access-test").unwrap();
@@ -876,7 +1189,13 @@ mod tests {
             })
             .unwrap()
             .id;
-        v.set_env_binding(item, "API_TOKEN", "token").unwrap();
+        let delivery = if placeholder {
+            super::super::EnvDelivery::Placeholder(vec!["api.example.test".into()])
+        } else {
+            super::super::EnvDelivery::Value
+        };
+        v.set_env_binding_with(item, "API_TOKEN", "token", &delivery)
+            .unwrap();
         let (a, _) = v.register_agent("Synthetic agent").unwrap();
         v.set_agent_sees_all(a.id, true).unwrap();
         let response = access_once::create(
@@ -895,16 +1214,17 @@ mod tests {
         (dir, v, a.id, item, id)
     }
     fn allow(v: &mut Vault, id: u64) {
+        approve_duration(v, id, Choice::AllowOnce);
+    }
+
+    fn approve_duration(v: &mut Vault, id: u64, choice: Choice) {
         let r = v.scoped_access_request(id).unwrap();
         let proof = OwnerProof::issue_for_test(
-            OwnerAction::AllowAccessOnce {
-                request_id: id,
-                digest: r.card.digest.clone(),
-            },
+            access_once::owner_action(id, r.card.digest, choice),
             v.epoch(),
             std::time::Instant::now(),
         );
-        access_once::local_answer(v, id, Choice::AllowOnce, Some(proof)).unwrap();
+        access_once::local_answer(v, id, choice, Some(proof)).unwrap();
     }
     fn consume(v: &mut Vault, id: u64, agent: u64, item: u64) -> VaultResult<[u8; 32]> {
         let c = v.scoped_access_request(id)?.card.card;
@@ -920,6 +1240,652 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn reusable_access_checks_the_original_scope_on_every_use_and_can_be_revoked() {
+        let (_dir, mut vault, agent, item, id) = fixture_with_delivery(true);
+        let record = vault.scoped_access_request(id).unwrap();
+        let card = record.card.card;
+        let scope = CheckedScope {
+            agent,
+            item,
+            cwd: &card.cwd,
+            project: &card.project.as_ref().unwrap().key,
+            action: wire::Action::Read,
+            hosts: &card.hosts,
+        };
+        let proof = |choice| {
+            OwnerProof::issue_for_test(
+                access_once::owner_action(id, record.card.digest.clone(), choice),
+                vault.epoch(),
+                std::time::Instant::now(),
+            )
+        };
+        let incorrect = proof(Choice::UntilLock);
+        let correct = proof(Choice::Always);
+        assert!(
+            access_once::local_answer(&mut vault, id, Choice::Always, Some(incorrect)).is_err()
+        );
+        access_once::local_answer(&mut vault, id, Choice::Always, Some(correct)).unwrap();
+        assert_eq!(
+            vault.access_status(agent, id).unwrap().state,
+            "scoped_grant"
+        );
+        for mismatch in [
+            CheckedScope {
+                agent: agent + 1,
+                ..scope
+            },
+            CheckedScope {
+                item: item + 1,
+                ..scope
+            },
+            CheckedScope {
+                cwd: "/different",
+                ..scope
+            },
+            CheckedScope {
+                project: "/different",
+                ..scope
+            },
+            CheckedScope {
+                action: wire::Action::Change,
+                ..scope
+            },
+            CheckedScope {
+                hosts: &["api.example.test:8443".into()],
+                ..scope
+            },
+        ] {
+            assert!(vault.admit_scoped_grant(id, &mismatch).is_err());
+        }
+        let first = vault.admit_scoped_grant(id, &scope).unwrap();
+        assert_ne!(first, vault.admit_scoped_grant(id, &scope).unwrap());
+        vault.lock().unwrap();
+        vault.unlock("synthetic-access-test").unwrap();
+        assert!(vault.admit_scoped_grant(id, &scope).is_ok());
+        assert_eq!(vault.scoped_grants_for_item(item).unwrap().len(), 1);
+        assert!(
+            vault
+                .revoke_scoped_grant(id, item, "different digest")
+                .is_err()
+        );
+        vault
+            .revoke_scoped_grant(id, item, &record.card.digest)
+            .unwrap();
+        assert!(vault.admit_scoped_grant(id, &scope).is_err());
+        assert_eq!(
+            vault.access_status(agent, id).unwrap().permit,
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn another_scope_can_be_requested_after_a_reusable_grant() {
+        for choice in [Choice::Always, Choice::AllowOnce] {
+            let (dir, mut vault, agent, item, id) = fixture_with_delivery(true);
+            approve_duration(&mut vault, id, choice);
+            let summary = vault.list_agents().unwrap().remove(0);
+            let request = |vault: &mut Vault, action| {
+                access_once::create(
+                    vault,
+                    &summary,
+                    item,
+                    "Request synthetic access",
+                    dir.path().to_str(),
+                    &wire::Scope {
+                        action,
+                        hosts: vec!["api.example.test".into()],
+                    },
+                )
+            };
+            let duplicate = request(&mut vault, wire::Action::Read).result.unwrap();
+            assert_eq!(duplicate["request_id"], id);
+            assert_eq!(duplicate["new"], false);
+            if choice == Choice::Always {
+                let immediate = request(&mut vault, wire::Action::Change);
+                assert_eq!(immediate.error.unwrap().code, "access_request_rate_limited");
+            }
+
+            // Advance the rate-limit fixture without waiting or expiring the permit.
+            vault
+                .conn_ref()
+                .unwrap()
+                .execute(
+                    "UPDATE access_request_creation SET at=at-30 WHERE id=?1",
+                    [to_sql_id(id).unwrap()],
+                )
+                .unwrap();
+            let changed = request(&mut vault, wire::Action::Change);
+            if choice == Choice::Always {
+                let changed = changed.result.unwrap();
+                assert_ne!(changed["request_id"], id);
+                assert_eq!(changed["new"], true);
+                assert_eq!(vault.access_status(agent, id).unwrap().permit, "available");
+            } else {
+                assert_eq!(changed.error.unwrap().code, "access_request_waiting");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_bookkeeping_preserves_grants_but_policy_changes_invalidate_them() {
+        let (dir, mut vault, agent, item, id) = fixture_with_delivery(true);
+        approve_duration(&mut vault, id, Choice::Always);
+        let copy = dir.path().join("export.apassy");
+        vault.write_sync_copy(&copy, "Test Mac").unwrap();
+        assert_eq!(vault.access_status(agent, id).unwrap().permit, "available");
+
+        vault
+            .conn_ref()
+            .unwrap()
+            .execute(
+                "UPDATE agent SET note='Metadata edit', see_all=see_all WHERE id=?1",
+                [to_sql_id(agent).unwrap()],
+            )
+            .unwrap();
+        assert_eq!(vault.access_status(agent, id).unwrap().permit, "available");
+        vault.set_always_ask(item, true).unwrap();
+        vault.set_always_ask(item, false).unwrap();
+        assert_eq!(
+            vault.access_status(agent, id).unwrap().permit,
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn sync_joins_identical_versions_without_extending_consent_to_divergent_policy() {
+        let (dir, mut local, agent, item, id) = fixture_with_delivery(true);
+        approve_duration(&mut local, id, Choice::Always);
+        let seed = dir.path().join("seed.apassy");
+        local.write_sync_copy(&seed, "Test Mac").unwrap();
+        let (mut remote, _) = Vault::adopt_sync_copy(
+            &seed,
+            &dir.path().join("remote.vault"),
+            "synthetic-access-test",
+        )
+        .unwrap();
+        remote.unlock("synthetic-access-test").unwrap();
+        let scope = super::super::SyncScope::vault();
+        let item_id = to_sql_id(item).unwrap();
+        let mark_version = |vault: &Vault, at: i64| {
+            let conn = vault.conn_ref().unwrap();
+            conn.execute(
+                "UPDATE item SET updated_at=?1, updated_by=(SELECT device_id FROM sync_device)
+                 WHERE id=?2",
+                params![at, item_id],
+            )
+            .unwrap();
+        };
+        mark_version(&local, 9_000_000_000_000);
+        mark_version(&remote, 8_000_000_000_000);
+        let same_version = dir.path().join("same-content.apassy");
+        remote.write_sync_copy(&same_version, "Test peer").unwrap();
+        assert!(
+            local
+                .merge_from(&same_version, &scope)
+                .unwrap()
+                .conflicts
+                .is_empty()
+        );
+        assert_eq!(local.access_status(agent, id).unwrap().permit, "available");
+
+        mark_version(&local, 9_000_000_000_001);
+        remote
+            .set_env_binding_with(
+                item,
+                "OTHER_TOKEN",
+                "token",
+                &super::super::EnvDelivery::Placeholder(vec!["api.example.test".into()]),
+            )
+            .unwrap();
+        let divergent = dir.path().join("divergent.apassy");
+        remote.write_sync_copy(&divergent, "Test peer").unwrap();
+        assert_eq!(
+            local
+                .merge_from(&divergent, &scope)
+                .unwrap()
+                .conflicts
+                .len(),
+            1
+        );
+        assert_eq!(
+            local.access_delivery(item).unwrap().binding_name,
+            "API_TOKEN"
+        );
+        assert_eq!(
+            local.access_status(agent, id).unwrap().permit,
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn saving_the_same_binding_on_a_peer_preserves_an_always_grant() {
+        let (dir, mut local, agent, item, id) = fixture_with_delivery(true);
+        approve_duration(&mut local, id, Choice::Always);
+        let seed = dir.path().join("seed.apassy");
+        local.write_sync_copy(&seed, "Origin").unwrap();
+        let (mut peer, _) = Vault::adopt_sync_copy(
+            &seed,
+            &dir.path().join("peer.vault"),
+            "synthetic-access-test",
+        )
+        .unwrap();
+        peer.unlock("synthetic-access-test").unwrap();
+        let item_on_peer = peer.search("").unwrap()[0].id;
+        let binding = peer.env_binding(item_on_peer).unwrap().unwrap();
+        let revision_and_clock = |vault: &Vault, item: u64| -> (i64, String) {
+            vault
+                .conn_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT revision, clock FROM item WHERE id=?1",
+                    [to_sql_id(item).unwrap()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let (revision, seed_clock) = revision_and_clock(&local, item);
+        assert_eq!(revision_and_clock(&peer, item_on_peer).1, seed_clock);
+        // The schema 37 setter wrote the row even when all binding values matched.
+        peer.conn_ref()
+            .unwrap()
+            .execute(
+                "UPDATE env_binding SET env_name=env_name WHERE item_id=?1",
+                [to_sql_id(item_on_peer).unwrap()],
+            )
+            .unwrap();
+        let scope = super::super::SyncScope::vault();
+        let unchanged = dir.path().join("unchanged.apassy");
+        peer.write_sync_copy(&unchanged, "Peer").unwrap();
+        let (_, peer_clock) = revision_and_clock(&peer, item_on_peer);
+        assert_ne!(peer_clock, seed_clock);
+        let merge = local.merge_from(&unchanged, &scope).unwrap();
+        assert_eq!(merge.remote_schema, 37);
+        assert_eq!(merge.updated, 0);
+        assert!(merge.conflicts.is_empty());
+        assert_eq!(local.access_status(agent, id).unwrap().permit, "available");
+        local
+            .write_sync_copy(&dir.path().join("roundtrip.apassy"), "Origin")
+            .unwrap();
+        assert_eq!(revision_and_clock(&local, item), (revision, peer_clock));
+
+        peer.set_env_binding_with(item_on_peer, "NEW_TOKEN", &binding.field, &binding.delivery)
+            .unwrap();
+        let changed = dir.path().join("changed.apassy");
+        peer.write_sync_copy(&changed, "Peer").unwrap();
+        let merge = local.merge_from(&changed, &scope).unwrap();
+        assert_eq!(merge.updated, 1);
+        assert!(merge.conflicts.is_empty());
+        assert_eq!(
+            local.env_binding(item).unwrap().unwrap().env_name,
+            "NEW_TOKEN"
+        );
+        assert_eq!(
+            local.access_status(agent, id).unwrap().permit,
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn access_answer_guard_survives_uncertain_delivery_restart_and_success() {
+        use super::super::access_answer_guard::AccessPostStatus;
+        const FIRST_MAC: &str = "01c0a3b6-d181-439f-aeb4-58fda2cbd111";
+        const SECOND_MAC: &str = "01c0a3b6-d181-439f-aeb4-58fda2cbd222";
+        let (_dir, mut vault, _, _, id) = fixture_with_delivery(true);
+        let card = vault.scoped_access_request(id).unwrap().card;
+        let at = card.card.created_at + 1;
+        let retry_before = at + 50;
+
+        assert_eq!(
+            vault
+                .reserve_access_post(FIRST_MAC, &card, None, at, retry_before)
+                .unwrap(),
+            1
+        );
+        // A definitive rejection lets the owner choose again, spending the same budget.
+        vault
+            .finish_access_post(FIRST_MAC, &card, 1, AccessPostStatus::Ready)
+            .unwrap();
+        assert_eq!(
+            vault
+                .reserve_access_post(FIRST_MAC, &card, None, at, retry_before)
+                .unwrap(),
+            2
+        );
+        // If the result is uncertain, only the retained answer can use the final attempt.
+        assert!(
+            vault
+                .reserve_access_post(FIRST_MAC, &card, None, at, retry_before)
+                .is_err()
+        );
+        assert_eq!(
+            vault
+                .reserve_access_post(FIRST_MAC, &card, Some(2), at + 2, retry_before)
+                .unwrap(),
+            3
+        );
+        assert!(
+            vault
+                .reserve_access_post(FIRST_MAC, &card, Some(3), at + 6, retry_before)
+                .is_err()
+        );
+        // The second Mac has its own budget. A successful answer awaits the signed settle.
+        assert_eq!(
+            vault
+                .reserve_access_post(SECOND_MAC, &card, None, at, retry_before)
+                .unwrap(),
+            1
+        );
+        vault
+            .finish_access_post(SECOND_MAC, &card, 1, AccessPostStatus::Sent(at))
+            .unwrap();
+
+        // Reopening after a lost response must not reopen that POST, or a successful one.
+        let path = vault.path().to_path_buf();
+        drop(vault);
+        let mut vault = Vault::open(&path).unwrap();
+        vault.unlock("synthetic-access-test").unwrap();
+        assert_eq!(
+            vault.access_post_status(FIRST_MAC, &card).unwrap(),
+            AccessPostStatus::LocalReview
+        );
+        assert_eq!(
+            vault.access_post_status(SECOND_MAC, &card).unwrap(),
+            AccessPostStatus::Sent(at)
+        );
+        for device in [FIRST_MAC, SECOND_MAC] {
+            assert!(
+                vault
+                    .reserve_access_post(device, &card, None, at + 8, retry_before)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn access_answer_guard_refuses_a_retry_at_the_signed_deadline_or_request_expiry() {
+        let (_dir, mut vault, _, _, id) = fixture_with_delivery(true);
+        let card = vault.scoped_access_request(id).unwrap().card;
+        let at = card.card.created_at + 1;
+        let retry_before = at + 50;
+        let expires = card.card.expires_at;
+        let device = "01c0a3b6-d181-439f-aeb4-58fda2cbd333";
+        assert_eq!(
+            vault
+                .reserve_access_post(device, &card, None, at, retry_before)
+                .unwrap(),
+            1
+        );
+        assert!(
+            vault
+                .reserve_access_post(device, &card, Some(1), retry_before, retry_before)
+                .is_err()
+        );
+        assert!(
+            vault
+                .reserve_access_post(device, &card, Some(1), expires, expires + 1)
+                .is_err()
+        );
+        assert_eq!(
+            vault
+                .reserve_access_post(device, &card, Some(1), retry_before - 1, retry_before)
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn access_answer_guard_rejects_timestamps_outside_sqlite_and_wire_ranges() {
+        use super::super::access_answer_guard::AccessPostStatus;
+        let (_dir, mut vault, _, _, id) = fixture_with_delivery(true);
+        let card = vault.scoped_access_request(id).unwrap().card;
+        let at = card.card.created_at + 1;
+        let device = "01c0a3b6-d181-439f-aeb4-58fda2cbd333";
+        let mut oversized_card = card.clone();
+        oversized_card.card.expires_at = u64::MAX;
+        assert!(vault.access_post_status(device, &oversized_card).is_err());
+        assert!(
+            vault
+                .reserve_access_post(device, &oversized_card, None, at, at + 50)
+                .is_err()
+        );
+
+        assert_eq!(
+            vault
+                .reserve_access_post(device, &card, None, at, at + 50)
+                .unwrap(),
+            1
+        );
+        assert!(
+            vault
+                .finish_access_post(device, &card, 1, AccessPostStatus::Sent(u64::MAX))
+                .is_err()
+        );
+        assert_eq!(
+            vault.access_post_status(device, &card).unwrap(),
+            AccessPostStatus::LocalReview
+        );
+        vault
+            .finish_access_post(device, &card, 1, AccessPostStatus::Sent(at))
+            .unwrap();
+        assert_eq!(
+            vault.access_post_status(device, &card).unwrap(),
+            AccessPostStatus::Sent(at)
+        );
+
+        let conn = vault.conn_ref().unwrap();
+        conn.execute("UPDATE scoped_access_answer_guard SET expires_at=-1", [])
+            .unwrap();
+        assert!(vault.access_post_status(device, &card).is_err());
+        conn.execute(
+            "UPDATE scoped_access_answer_guard SET expires_at=?1, sent_at=-1",
+            [super::super::agents::to_sql_time(card.card.expires_at).unwrap()],
+        )
+        .unwrap();
+        assert!(vault.access_post_status(device, &card).is_err());
+    }
+
+    #[test]
+    fn sync_export_has_schema37_and_imports_without_scoped_authority() {
+        use super::super::access_answer_guard::AccessPostStatus;
+        use super::super::{
+            OPEN_READONLY, apply_key, sync, verify_cipher_defaults, verify_readable_schema,
+        };
+        const PASS: &str = "synthetic-access-test";
+        let (dir, mut vault, _, item, id) = fixture_with_delivery(true);
+        approve_duration(&mut vault, id, Choice::Always);
+        let card = vault.scoped_access_request(id).unwrap().card;
+        let answering_mac = "01c0a3b6-d181-439f-aeb4-58fda2cbd111";
+        let signed_at = card.card.created_at + 1;
+        vault
+            .reserve_access_post(answering_mac, &card, None, signed_at, signed_at + 50)
+            .unwrap();
+        let path = dir.path().join("export.apassy");
+        let export = vault.write_sync_copy(&path, "Test Mac").unwrap();
+
+        // The schema-37 reader checks this header, the matching columns, and the
+        // digest over the stored schema and rows. No schema-38 objects travel.
+        let conn = rusqlite::Connection::open_with_flags(&path, OPEN_READONLY).unwrap();
+        apply_key(&conn, PASS).unwrap();
+        verify_cipher_defaults(&conn).unwrap();
+        assert_eq!(verify_readable_schema(&conn).unwrap(), 37);
+        let (identity, digest) = sync::read_sync_row(&conn, "main").unwrap();
+        assert_eq!(identity, export.identity);
+        assert_eq!(
+            digest.unwrap().as_slice(),
+            sync::content_digest(&conn, "main").unwrap().as_slice()
+        );
+        let scoped_objects: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema
+             WHERE name GLOB 'scoped_access_*' OR name GLOB 'access_scope_*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(scoped_objects, 0);
+        for table in [
+            "access_request",
+            "access_request_v1",
+            "access_request_creation",
+            "access_request_clock",
+        ] {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+        drop(conn);
+
+        let (mut adopted, report) =
+            Vault::adopt_sync_copy(&path, &dir.path().join("adopted.apassy"), PASS).unwrap();
+        assert!(!report.outdated());
+        assert_eq!(report.content, export.content);
+        adopted.unlock(PASS).unwrap();
+        assert_eq!(
+            verify_readable_schema(adopted.conn_ref().unwrap()).unwrap(),
+            38
+        );
+        assert!(adopted.scoped_grants_for_item(item).unwrap().is_empty());
+        assert!(adopted.scoped_access_request(id).is_err());
+        assert_eq!(
+            adopted.access_post_status(answering_mac, &card).unwrap(),
+            AccessPostStatus::Ready
+        );
+        assert_eq!(
+            vault.access_post_status(answering_mac, &card).unwrap(),
+            AccessPostStatus::LocalReview
+        );
+        let merge = vault
+            .merge_from(&path, &super::super::SyncScope::vault())
+            .unwrap();
+        assert!(!merge.remote_outdated());
+    }
+
+    #[test]
+    fn owner_can_revoke_an_outstanding_grant_with_its_project_disconnected() {
+        for choice in [Choice::Always, Choice::AllowOnce] {
+            let (_dir, mut vault, agent, item, first) = fixture_with_delivery(true);
+            let project_dir = tempfile::tempdir().unwrap();
+            let project = project_dir.path().join("project");
+            let moved = project_dir.path().join("disconnected");
+            std::fs::create_dir(&project).unwrap();
+            vault.cancel_scoped_access_request(agent, first).unwrap();
+            vault
+                .conn_ref()
+                .unwrap()
+                .execute("DELETE FROM access_request_creation", [])
+                .unwrap();
+            let summary = vault.list_agents().unwrap().remove(0);
+            let reply = access_once::create(
+                &mut vault,
+                &summary,
+                item,
+                "Read in a movable project",
+                project.to_str(),
+                &wire::Scope {
+                    action: wire::Action::Read,
+                    hosts: vec!["api.example.test".into()],
+                },
+            );
+            let id = reply.result.unwrap()["request_id"].as_u64().unwrap();
+            approve_duration(&mut vault, id, choice);
+            let before = vault.scoped_grants_for_item(item).unwrap();
+            assert_eq!(before.len(), 1);
+            assert!(before[0].available);
+
+            std::fs::rename(&project, &moved).unwrap();
+            let unavailable = vault.scoped_grants_for_item(item).unwrap();
+            assert_eq!(unavailable.len(), 1);
+            let grant = &unavailable[0];
+            assert_eq!(grant.id, id);
+            assert_eq!(grant.choice, wire::ReceiptChoice::from(choice));
+            assert!(!grant.available);
+            assert_eq!(
+                vault.access_status(agent, id).unwrap().permit,
+                "unavailable"
+            );
+            assert!(
+                vault
+                    .revoke_scoped_grant(id, item + 1, &grant.digest)
+                    .is_err()
+            );
+            assert!(vault.revoke_scoped_grant(id, item, "wrong digest").is_err());
+            vault.revoke_scoped_grant(id, item, &grant.digest).unwrap();
+
+            std::fs::rename(&moved, &project).unwrap();
+            assert!(vault.scoped_grants_for_item(item).unwrap().is_empty());
+            assert_eq!(
+                vault.access_status(agent, id).unwrap().permit,
+                "unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn duration_options_end_at_their_origin_boundaries() {
+        for choice in Choice::DURATIONS {
+            let (_dir, mut vault, agent, item, id) = fixture_with_delivery(true);
+            let record = vault.scoped_access_request(id).unwrap();
+            let action = access_once::owner_action(id, record.card.digest, choice);
+            let proof =
+                OwnerProof::issue_for_test(action, vault.epoch(), std::time::Instant::now());
+            access_once::local_answer(&mut vault, id, choice, Some(proof)).unwrap();
+            let grant = vault.scoped_grants_for_item(item).unwrap().pop().unwrap();
+            let receipt = vault.scoped_access_request(id).unwrap().receipt.unwrap();
+            match choice {
+                Choice::Today => {
+                    let end = grant.expires_at.unwrap();
+                    assert!(end > receipt.at && end - receipt.at <= 26 * 3600);
+                    let local: String = vault
+                        .conn_ref()
+                        .unwrap()
+                        .query_row(
+                            "SELECT time(?1, 'unixepoch', 'localtime')",
+                            [i64::try_from(end).unwrap()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(local, "00:00:00");
+                }
+                Choice::For24Hours => assert_eq!(grant.expires_at, Some(receipt.at + 86400)),
+                _ => assert_eq!(grant.expires_at, None),
+            }
+            vault.lock().unwrap();
+            vault.unlock("synthetic-access-test").unwrap();
+            assert_eq!(
+                vault.access_status(agent, id).unwrap().permit,
+                if choice == Choice::UntilLock {
+                    "unavailable"
+                } else {
+                    "available"
+                }
+            );
+            if let Some(end) = grant.expires_at {
+                let tx = vault.conn_mut().unwrap().transaction().unwrap();
+                update_grant_clock(&tx, end).unwrap();
+                tx.commit().unwrap();
+                assert_eq!(
+                    vault.access_status(agent, id).unwrap().permit,
+                    "unavailable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn real_value_cards_keep_once_without_offering_a_reusable_grant() {
+        let (_dir, mut vault, _, _, id) = fixture();
+        let record = vault.scoped_access_request(id).unwrap();
+        assert!(!record.card.card.offers(Choice::Always));
+        let action = access_once::owner_action(id, record.card.digest, Choice::Always);
+        let proof = OwnerProof::issue_for_test(action, vault.epoch(), std::time::Instant::now());
+        assert!(access_once::local_answer(&mut vault, id, Choice::Always, Some(proof)).is_err());
+        allow(&mut vault, id);
+    }
+
     #[test]
     fn first_answer_and_one_consumer_win_without_durable_authority() {
         let (_d, mut v, agent, item, id) = fixture();
@@ -939,6 +1905,7 @@ mod tests {
         let operation = consume(&mut v, id, agent, item).unwrap();
         assert!(v.access_admission_live(id, &operation));
         assert!(consume(&mut v, id, agent, item).is_err());
+        assert!(v.scoped_grants_for_item(item).unwrap().is_empty());
         for table in [
             "exec_grant",
             "owner_answer",
