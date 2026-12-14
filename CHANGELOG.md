@@ -4,6 +4,19 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.25] - 2026-12-14
+
+### Added
+
+- **Revocable agent access:** choose **Allow Once**, or grant reusable access **Until Apassy Locks**, **Today**, **For 24 Hours**, or **Always**. Reusable grants require placeholder-only delivery. **Today** ends at midnight on the requesting Mac. Revoke access there under **Agent Access Grants** on the credential. Commands still go through their own execution checks and may ask for approval.
+- **Answer from another Mac:** a trusted Mac running the native app can answer execution, credential and supported access requests from another Mac.
+- **Access receipts on Apple Watch:** see the confirmed grant, its duration and its expiry when it has one. On the Watch, you can answer **Allow Once** or **Deny**.
+
+### Upgrade notes
+
+- The signed Mac app requires macOS 26 or later on Apple silicon. Version 0.5.23 is the last signed release for macOS 15.
+- Local vaults upgrade to schema 38. Sync exports use schema 37, and reusable grants stay on the requesting Mac.
+
 ## [0.5.24] - 2026-12-10
 
 ### Changed

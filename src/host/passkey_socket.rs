@@ -2508,6 +2508,14 @@ mod tests {
         }
     }
 
+    fn wait_for_finishing(host: &mut Host) {
+        // The reply can arrive before the worker finishes history and notices.
+        until(|| {
+            poll_finishing(host);
+            host.platform.finishing.is_none().then_some(())
+        });
+    }
+
     fn panel(host: &Host) -> (CardDesk, Arc<OwnerPrompt>, Receiver<Value>) {
         let (send, events) = mpsc::channel();
         let prompt = Arc::new(OwnerPrompt::new(Some(
@@ -2549,10 +2557,7 @@ mod tests {
         });
         assert_eq!(reply(answer)["result"]["ok"], true);
         assert!(host.session.owner_window.covers(epoch));
-        until(|| {
-            poll_finishing(&mut host);
-            host.platform.finishing.is_none().then_some(())
-        });
+        wait_for_finishing(&mut host);
 
         let (ticket, _, second) = PlatformTicket::for_test(RID2);
         let (request, ticket) = fill_request(&host, RID2, item, ticket);
@@ -2567,6 +2572,7 @@ mod tests {
         });
         assert_eq!(reply(answer)["result"]["ok"], true);
         assert!(events.try_recv().is_err());
+        wait_for_finishing(&mut host);
     }
 
     #[test]
@@ -2671,6 +2677,7 @@ mod tests {
         questions.shutdown();
         queue.invalidate_all();
         assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+        wait_for_finishing(&mut host);
     }
 
     fn reply(line: Out) -> Value {
@@ -2734,8 +2741,9 @@ mod tests {
             "{}",
             response["result"]["error"]["code"]
         );
-        let host = host.lock().unwrap();
+        let mut host = host.lock().unwrap();
         assert_eq!(host.session.passkeys_for(RP, &[]).unwrap().len(), 1);
+        wait_for_finishing(&mut host);
     }
 
     #[test]
@@ -2874,10 +2882,7 @@ mod tests {
             let response = reply(lines.recv_timeout(WAIT).unwrap());
             assert_eq!(response["result"]["error"]["code"], "cancelled", "{action}");
             assert!(response["result"].get("result").is_none());
-            until(|| {
-                poll_finishing(&mut host);
-                host.platform.finishing.is_none().then_some(())
-            });
+            wait_for_finishing(&mut host);
             let notices = host.notices().list();
             if action == "peer" {
                 assert_eq!(host.session.passkeys_for(RP, &[]).unwrap().len(), 1);
@@ -2958,6 +2963,7 @@ mod tests {
         let response = reply(lines.recv_timeout(WAIT).unwrap());
         assert_eq!(response["result"]["error"]["code"], "cancelled");
         assert!(response["result"].get("result").is_none());
+        wait_for_finishing(&mut host);
         let history = host.session.item_events(item, 10).unwrap();
         assert!(
             !history
