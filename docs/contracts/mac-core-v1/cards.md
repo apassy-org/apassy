@@ -7,7 +7,7 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 `{"op":"cards"}` gives the waiting cards in arrival order. The reply contains:
 
 - `questions`. Each card has an `id`, a `title`, a `source`, a list of plain-text
-  `facts`, and `seconds_left`. `read_only` marks a request from another Mac.
+  `facts`, and `seconds_left`. `read_only` marks cards without live controls.
   `can_allow` says whether the owner can allow the request. `device` names the
   other Mac. `notification_key` identifies the remote request to open after a click.
   `rows` supplies plain-text `label` and `value` fields with a `kind` for each
@@ -16,8 +16,8 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   credential, or similar value that the panel shows in full. Each destination
   and recipient gets its own row. The panel keeps `detail` rows in Details. It places
   `warnings` outside the scroll area and shows `mail_body` in a separate box.
-  `choices` lists the plain-text `label` and `detail` of each account. Its index
-  identifies the account. `auto_start` gives the panel permission to start one
+  `choices` lists the plain-text `label` and `detail` of each account or
+  access duration. Its index identifies the selected choice. `auto_start` gives the panel permission to start one
   automatic check when the card is visible.
 - `attempt`. The current or last answer attempt, or null. It uses the
   [questions attempt fields](questions.md). The card answer `allow` appears as
@@ -103,3 +103,23 @@ The kinds are `run`, `credential`, `remote`, `history`, `history_activity`,
 activity, so the panel opens History without a decision ID. A click grants no
 authority. `notification_activated` asks the notification watcher to check
 for new clicks when the app becomes active.
+
+## Requests from another Mac
+
+A native Mac can send Allow Once or Deny for an execution question. The card
+shows the command as a list of individually quoted and escaped arguments.
+A native Mac can send a credential or dismiss a credential request. Credential cards supply
+`credential_fields` in the required order. The `allow` request carries one
+hex-encoded UTF-8 entry in `values` for each field. The values go through the
+secret-input path, and the core seals the signed reply before submission.
+The UI shows that an answer was sent. The origin decides whether it counts.
+
+Scoped access cards use the duration choices from the
+[relay access contract](../relay-access-request-v1.md). Every affirmative
+answer requires a fresh owner check bound to its choice. The native item
+detail calls `scoped_access_grants` with `item` for outstanding grants and
+unused Allow Once permits on this Mac. The `available` field indicates whether
+the grant meets the current execution checks. A grant remains revocable while
+its project folder is unavailable.
+It uses `scoped_access_revoke` with `item`, `id`, and `digest` to revoke the
+specific grant displayed. Revocation makes outstanding delivery checks fail.

@@ -1,6 +1,19 @@
 import Foundation
 
-public enum AccessChoice: String, Codable, Sendable { case deny, allow_once }
+public enum AccessChoice: String, Codable, Sendable {
+  case deny, allow_once, until_lock, today, for_24_hours, always
+
+  public var title: String {
+    switch self {
+    case .deny: "Deny"
+    case .allow_once: "Allow Once"
+    case .until_lock: "Until Apassy Locks"
+    case .today: "Today"
+    case .for_24_hours: "For 24 Hours"
+    case .always: "Always"
+    }
+  }
+}
 
 public struct RelayAccessCard: Codable, Equatable, Sendable {
   public struct Asker: Codable, Equatable, Sendable {
@@ -153,6 +166,7 @@ public struct AccessReceipt: Codable, Equatable, Sendable {
   public let kind: String?
   public let at: UInt64
   public let expires_at: UInt64
+  public let grant_expires_at: UInt64?
   public init(
     vault_id: String,
     team_id: String,
@@ -166,7 +180,8 @@ public struct AccessReceipt: Codable, Equatable, Sendable {
     device_kind: String?,
     kind: String?,
     at: UInt64,
-    expires_at: UInt64
+    expires_at: UInt64,
+    grant_expires_at: UInt64? = nil
   ) {
     self.vault_id = vault_id
     self.team_id = team_id
@@ -181,6 +196,7 @@ public struct AccessReceipt: Codable, Equatable, Sendable {
     self.kind = kind
     self.at = at
     self.expires_at = expires_at
+    self.grant_expires_at = grant_expires_at
   }
 }
 
@@ -192,6 +208,11 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
   public let state: String
   public let receipt: AccessReceipt?
   public let answer_key: String?
+  public let duration_choices: [AccessChoice]?
+
+  public func offers(_ choice: AccessChoice) -> Bool {
+    card.valid_answers.contains(choice) || (duration_choices?.contains(choice) == true)
+  }
   public var id: String {
     "\(vault_id):\(card.vault_id):\(card.asker.device):\(card.request_id):\(card.qid):\(digest)"
   }
@@ -201,7 +222,8 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     digest: String,
     state: String,
     receipt: AccessReceipt?,
-    answer_key: String?
+    answer_key: String?,
+    duration_choices: [AccessChoice]? = nil
   ) {
     self.vault_id = vault_id
     self.card = card
@@ -209,6 +231,7 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     self.state = state
     self.receipt = receipt
     self.answer_key = answer_key
+    self.duration_choices = duration_choices
   }
 }
 public struct AccessRequestsSnapshot: Decodable, Sendable {

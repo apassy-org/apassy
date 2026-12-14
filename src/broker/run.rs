@@ -1727,6 +1727,18 @@ fn run_inner(
     // remembers nothing: "Allow once" only.
     let (valid, remember) = if needs_approval && cloud.is_some() {
         (vec![AnswerKind::Once], None)
+    } else if needs_approval && access_admission.as_ref().is_some_and(|a| a.reusable()) {
+        // The owner can still approve this execution. A reusable access grant must
+        // never turn that approval into an execution rule with broader scope.
+        (
+            vec![
+                AnswerKind::Once,
+                AnswerKind::NeverForAgent,
+                AnswerKind::AlwaysAskForAgent,
+                AnswerKind::Disconnect,
+            ],
+            None,
+        )
     } else if needs_approval {
         let valid = valid_answers(
             &checked,
@@ -1982,7 +1994,7 @@ fn run_inner(
                 if access_admission.is_some() {
                     return WireResponse::failure(
                         "access_once_unavailable",
-                        "This admission could not wait for execution approval. Its allowance was consumed; query status.",
+                        "This admission could not wait for execution approval. Check access and operation status.",
                     );
                 }
                 let text = match refusal {

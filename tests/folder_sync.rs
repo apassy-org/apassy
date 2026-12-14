@@ -392,7 +392,24 @@ fn agent_side_data_never_syncs_and_is_stripped_from_the_pushed_copy() {
 
     // Inside the pushed copy: no local data, and a default companion setting.
     let (_dir, conn) = peek(&world.file(), PASS);
+    let schema38_only = [
+        "scoped_access_grant",
+        "scoped_access_clock",
+        "scoped_access_answer_guard",
+        "access_scope_generation",
+    ];
     for table in LOCAL_TABLES {
+        if schema38_only.contains(&table) {
+            let present: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .expect("schema");
+            assert!(!present, "{table} is absent from the schema 37 copy");
+            continue;
+        }
         assert_eq!(
             count(&conn, &format!("SELECT count(*) FROM {table}")),
             i64::from(table == "companion_setting"),

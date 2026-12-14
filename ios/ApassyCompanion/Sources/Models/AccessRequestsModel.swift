@@ -9,6 +9,7 @@ enum AccessRequestPresentation {
     switch receipt?.outcome {
     case "allowed_once": "Allowed once"
     case "denied": "Denied"
+    case "scoped_grant": receipt?.kind.flatMap(AccessChoice.init(rawValue:))?.title ?? "Scoped access"
     case "granted_on_mac": "Durable access granted on the Mac"
     case "expired": "Access expired"
     case "invalidated": "Access request invalidated"
@@ -18,18 +19,21 @@ enum AccessRequestPresentation {
   }
 
   static func isAllowed(_ receipt: AccessReceipt?) -> Bool {
-    receipt?.outcome == "allowed_once" || receipt?.outcome == "granted_on_mac"
+    ["allowed_once", "granted_on_mac", "scoped_grant"].contains(receipt?.outcome ?? "")
   }
 
   static func answerDevice(_ receipt: AccessReceipt?) -> String? {
     guard let receipt,
-      ["allowed_once", "denied", "granted_on_mac"].contains(receipt.outcome)
+      ["allowed_once", "denied", "granted_on_mac", "scoped_grant"].contains(receipt.outcome)
     else { return nil }
     return receipt.device_name
   }
 
   static func showsExpiredAccess(_ receipt: AccessReceipt, at date: Date) -> Bool {
-    receipt.outcome == "allowed_once"
+    if receipt.outcome == "scoped_grant", let end = receipt.grant_expires_at {
+      return date.timeIntervalSince1970 >= Double(end)
+    }
+    return receipt.outcome == "allowed_once"
       && date.timeIntervalSince1970 >= Double(receipt.expires_at)
   }
 }
@@ -121,17 +125,17 @@ final class AccessRequestsModel {
   func answer(_ request: RelayAccessRequest, choice: AccessChoice) async {
     // Deny can cancel a pending match; it never uses the answer signer.
     if choice == .deny, busy != nil { cancel(clear: false) }
-    guard busy == nil, actionable(request), request.card.valid_answers.contains(choice) else {
+    guard busy == nil, actionable(request), request.offers(choice) else {
       return
     }
-    if choice == .allow_once, !canAllow(request) {
-      messages[request.id] = "Allow once needs Face ID on this iPhone. Deny or review on the Mac."
+    if choice != .deny, !canAllow(request) {
+      messages[request.id] = "Allowing access needs Face ID on this iPhone. Deny or review on the Mac."
       return
     }
     generation += 1
     let current = generation
     busy = request.id
-    messages[request.id] = choice == .allow_once ? "Preparing Face ID…" : "Sending Deny…"
+    messages[request.id] = choice != .deny ? "Preparing Face ID…" : "Sending Deny…"
     let auth = ApprovalAuthentication(window: signers.faceIDWindow)
     authentication = auth
     defer {
@@ -146,7 +150,7 @@ final class AccessRequestsModel {
       guard current == generation else { return }
       let prepared = try await service.accessRequestPrepare(request, choice: choice)
       guard current == generation, prepared.digest == request.digest,
-        prepared.needs_face_id == (choice == .allow_once),
+        prepared.needs_face_id == (choice != .deny),
         let bytes = Base64URL.decode(prepared.bytes)
       else { return }
       let started = ContinuousClock.now
@@ -166,17 +170,17 @@ final class AccessRequestsModel {
       }
       defer { expiry.cancel() }
       let signature: Data?
-      if choice == .allow_once {
+      if choice != .deny {
         guard let key = request.answer_key.flatMap(Base64URL.decode),
           let signer = signers.signer(team: request.card.team_id, registered: key),
           try signer.publicKey() == key
         else { throw CompanionKeyError.biometryChanged }
-        messages[request.id] = "Face ID — allow one scoped use attempt"
+        messages[request.id] = "Face ID · \(choice.title)"
         signature = try await withTaskCancellationHandler {
           try await signer.signAccess(
             bytes,
             reason:
-              "allow one scoped use attempt by \(ApprovalPrompt.shortName(request.card.agent.name))",
+              "approve \(choice.title) for \(ApprovalPrompt.shortName(request.card.agent.name))",
             authentication: auth)
         } onCancel: {
           auth.cancel()

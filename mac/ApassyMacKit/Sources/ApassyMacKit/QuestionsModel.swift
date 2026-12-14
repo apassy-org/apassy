@@ -168,7 +168,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             switch activation.kind {
             case .run: question.kind == .run && question.id == id
             case .credential: question.kind == .credential && question.notificationKey == id
-            case .remote: question.card?.source == .remote && question.notificationKey == id
+            case .remote: question.card?.device != nil && question.notificationKey == id
             default: false
             }
         }
@@ -208,6 +208,13 @@ public final class QuestionsModel: OwnerCheckHandling {
     public func answerCredential(_ question: Question, values: [SecretInput]) async {
         guard question.kind == .credential, question.answers.save == true else { return }
         await submitAnswer(.save, question: question, credential: .save(values))
+    }
+
+    public func answerRemoteCredential(_ question: Question, values: [SecretInput]) async {
+        guard let card = question.card, card.device != nil, card.canAllow,
+              !card.credentialFields.isEmpty, values.count == card.credentialFields.count,
+              !unseenTargets.contains(question.id) else { return }
+        await submitAnswer(.once, question: question, credential: .save(values))
     }
 
     public func useExisting(_ question: Question, item: UInt64) async {
@@ -483,7 +490,11 @@ public final class QuestionsModel: OwnerCheckHandling {
             guard current(question), tray.answer == answer else { throw CoreError.notWaiting }
             do {
                 switch credential {
-                case .save(let values): return try await core.saveCredential(for: question, values: values)
+                case .save(let values):
+                    if question.kind == .card {
+                        return try await core.saveRemoteCredential(for: question, values: values)
+                    }
+                    return try await core.saveCredential(for: question, values: values)
                 case .link(let item): return try await core.linkCredential(for: question, item: item)
                 case nil:
                     if question.kind == .card {

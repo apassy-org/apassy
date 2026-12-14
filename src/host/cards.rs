@@ -133,6 +133,41 @@ pub(super) struct Pending {
     status: Mutex<Status>,
 }
 
+impl Host {
+    pub fn scoped_access_grants(
+        &self,
+        item: u64,
+    ) -> crate::vault::VaultResult<Vec<crate::vault::access_once::ScopedGrant>> {
+        let shared = self.session.shared_vault();
+        let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|v| !v.is_locked())
+            .ok_or_else(|| crate::vault::VaultError::new(crate::vault::VaultErrorKind::Locked))?
+            .scoped_grants_for_item(item)
+    }
+
+    pub fn revoke_scoped_access_grant(
+        &self,
+        item: u64,
+        id: u64,
+        digest: &str,
+    ) -> crate::vault::VaultResult<()> {
+        let shared = self.session.shared_vault();
+        let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = guard
+            .as_mut()
+            .filter(|v| !v.is_locked())
+            .ok_or_else(|| crate::vault::VaultError::new(crate::vault::VaultErrorKind::Locked))?
+            .revoke_scoped_grant(id, item, digest);
+        drop(guard);
+        if result.is_ok() {
+            (self.waker)(Topic::Questions);
+        }
+        result
+    }
+}
+
 impl Pending {
     fn status(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
@@ -217,6 +252,8 @@ impl Pending {
                     RowKind::Destinations | RowKind::Origin | RowKind::Recipient | RowKind::Target
                 ) || fits_display(&row.value)
             })
+            && self.content.credential_fields.iter().all(|field| fits_display(&field.name)
+                && crate::questions::access_request::display_text(&field.name) == field.name)
             && self.choices.iter().all(|choice| {
                 fits_display(&choice.label)
                     && fits_display(&choice.detail)
@@ -317,6 +354,8 @@ struct CardContent {
     rows: Vec<CardRow>,
     warnings: Vec<String>,
     mail_body: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    credential_fields: Vec<crate::questions::credential_request::CardField>,
 }
 
 #[derive(Clone, Serialize)]
@@ -324,6 +363,8 @@ struct CardRow {
     label: &'static str,
     value: String,
     kind: RowKind,
+    #[serde(skip)]
+    escaped_command: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -342,7 +383,29 @@ enum RowKind {
 impl CardRow {
     fn new(label: &'static str, value: impl Into<String>, kind: RowKind) -> Self {
         let value = value.into();
-        Self { label, value, kind }
+        Self {
+            label,
+            value,
+            kind,
+            escaped_command: false,
+        }
+    }
+
+    fn command(argv: &[String]) -> Self {
+        Self {
+            label: "Command",
+            value: format!("{argv:?}"),
+            kind: RowKind::Target,
+            escaped_command: true,
+        }
+    }
+
+    fn render(&mut self) {
+        // The size of remote argv is bounded by the signed card. Keep every argument
+        // and preserve the escaping of its quoted representation.
+        if !self.escaped_command {
+            self.value = display(&self.value);
+        }
     }
 }
 
@@ -358,6 +421,7 @@ struct AnswerWork {
     answer: CardAnswer,
     choice: Option<usize>,
     automatic: bool,
+    values: Vec<crate::vault::SecretValue>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -656,7 +720,7 @@ impl CardDesk {
                     for (card, target, content) in added {
                         state.insert(Pending {
                             card,
-                            choices: Vec::new(),
+                            choices: target.choices(),
                             local: Some(target),
                             content,
                             auto_started: AtomicBool::new(false),
@@ -731,7 +795,7 @@ impl CardDesk {
                         .insert(0, CardRow::new("Origin", origin, RowKind::Origin));
                 }
                 for row in &mut content.rows {
-                    row.value = display(&row.value);
+                    row.render();
                 }
                 let device = pending.local.as_ref().and_then(local::Target::device);
                 let priority = interrupted_run.is_some() && pending.can_interrupt_run();
@@ -742,7 +806,7 @@ impl CardDesk {
                     facts,
                     content,
                     seconds_left: left.as_secs() + u64::from(left.subsec_nanos() != 0),
-                    read_only: device.is_some(),
+                    read_only: pending.local.as_ref().is_some_and(local::Target::read_only),
                     can_allow: pending.can_allow(),
                     auto_start: pending.auto_start() && !(priority && prompt_busy),
                     priority,
@@ -789,6 +853,18 @@ impl CardDesk {
         choice: Option<usize>,
         automatic: bool,
     ) -> Result<u64, super::questions::QuestionError> {
+        self.answer_with_values(gate, id, answer, choice, automatic, Vec::new())
+    }
+
+    pub fn answer_with_values(
+        &self,
+        gate: OwnerGate,
+        id: u64,
+        answer: CardAnswer,
+        choice: Option<usize>,
+        automatic: bool,
+        values: Vec<crate::vault::SecretValue>,
+    ) -> Result<u64, super::questions::QuestionError> {
         use super::questions::QuestionError;
         let mut state = self.state();
         let panel = state.panel.clone().ok_or(QuestionError::Unavailable)?;
@@ -806,12 +882,12 @@ impl CardDesk {
         {
             return Err(QuestionError::InvalidInput);
         }
-        if pending
-            .local
-            .as_ref()
-            .and_then(local::Target::device)
-            .is_some()
+        if pending.local.as_ref().is_some_and(local::Target::read_only)
             || (answer == CardAnswer::Allow && !pending.can_allow())
+            || !pending.local.as_ref().map_or_else(
+                || values.is_empty(),
+                |target| target.accepts_values(&values, answer == CardAnswer::Allow),
+            )
         {
             return Err(QuestionError::NotOffered);
         }
@@ -852,6 +928,7 @@ impl CardDesk {
             answer,
             choice,
             automatic,
+            values,
         };
         let result = std::thread::Builder::new()
             .name("apassy-card-answer".into())
@@ -952,6 +1029,7 @@ impl Pending {
             answer,
             choice,
             mut automatic,
+            values,
         } = work;
         let no_longer_waiting = "The request no longer waits for an answer.";
         if !self.showing() {
@@ -1030,7 +1108,10 @@ impl Pending {
         }
         let seed = proof.as_mut().and_then(OwnerProof::take_window_seed);
         if let Some(target) = &self.local {
-            target.apply(&self.card.action, self.epoch, proof)?;
+            let action = self
+                .resolve_choice(choice)
+                .map_or(&self.card.action, |(_, action)| action);
+            target.apply_answer(action, self.epoch, proof, values)?;
             if let Some(seed) = seed {
                 seed.apply();
             }
@@ -1501,6 +1582,7 @@ mod tests {
                         answer: CardAnswer::Allow,
                         choice: None,
                         automatic: true,
+                        values: Vec::new(),
                     }
                 )
                 .is_err()
@@ -1517,6 +1599,7 @@ mod tests {
                     answer: CardAnswer::Allow,
                     choice: None,
                     automatic: false,
+                    values: Vec::new(),
                 },
             )
             .unwrap();

@@ -29,7 +29,7 @@ extension PreviewVaultService {
   {
     guard unlocked,
       accessPreviewRows.contains(where: { $0.id == request.id && $0.state == "open" }),
-      request.card.valid_answers.contains(choice), (accessPreviewAttempts[request.id] ?? 0) < 3
+      request.offers(choice), (accessPreviewAttempts[request.id] ?? 0) < 3
     else { throw VaultError(.accessUnavailable, "Review on the synthetic Mac.") }
     let now = UInt64(Date.now.timeIntervalSince1970)
     guard now < request.card.expires_at else {
@@ -37,7 +37,7 @@ extension PreviewVaultService {
     }
     return PreparedAccessAnswer(
       bytes: Base64URL.encode(Data("synthetic:\(request.id):\(choice.rawValue):\(now)".utf8)),
-      time: now, digest: request.digest, needs_face_id: choice == .allow_once,
+      time: now, digest: request.digest, needs_face_id: choice != .deny,
       retry_before: min(now + 50, request.card.expires_at))
   }
   public func accessRequestAnswer(
@@ -47,7 +47,7 @@ extension PreviewVaultService {
     guard unlocked,
       let index = accessPreviewRows.firstIndex(where: { $0.id == request.id && $0.state == "open" }
       ),
-      (accessPreviewAttempts[request.id] ?? 0) < 3, (choice == .allow_once) == (signature != nil),
+      (accessPreviewAttempts[request.id] ?? 0) < 3, (choice != .deny) == (signature != nil),
       prepared.digest == request.digest,
       UInt64(Date.now.timeIntervalSince1970) < prepared.retry_before
     else { throw VaultError(.accessUnavailable, "The fixture answer is unavailable.") }

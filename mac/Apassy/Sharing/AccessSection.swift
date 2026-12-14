@@ -33,6 +33,115 @@ struct AccessSection: View {
     }
 }
 
+struct ScopedAgentAccessSection: View {
+    struct Context: Hashable {
+        let vault: String
+        let item: Int64
+    }
+
+    private struct Refresh: Equatable {
+        let event: Int
+        let change: Int
+    }
+
+    let context: Context
+    let session: SessionModel
+    @State private var grants: [ScopedAccessGrant]?
+    @State private var loadFailed = false
+    @State private var revokeFailed = false
+    @State private var revoking = false
+    @State private var changeRevision = 0
+
+    private var refresh: Refresh {
+        Refresh(event: session.accessGrantsRevision, change: changeRevision)
+    }
+
+    private var isCurrent: Bool {
+        session.canInteractWithDetail && session.selection == context.item &&
+            session.session?.vault?.path == context.vault
+    }
+
+    var body: some View {
+        let request = refresh
+        let expiry = grants?.compactMap(\.expiresAt).min()
+        Section {
+            ForEach(grants ?? []) { grant in
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    LabeledContent(grant.agent, value: duration(grant))
+                    Text(verbatim: "\(grant.action.capitalized) · \(grant.project)")
+                    Text(verbatim: grant.folder)
+                    Text(verbatim: grant.hosts.joined(separator: ", "))
+                    if !grant.available {
+                        Text("Currently unavailable").foregroundStyle(.secondary)
+                    }
+                    Button("Revoke Grant", role: .destructive) {
+                        Task { await revoke(grant) }
+                    }
+                    .disabled(revoking)
+                }
+            }
+            if loadFailed {
+                Text("Apassy could not load agent access grants.").foregroundStyle(.secondary)
+            } else if grants == nil {
+                Text("Loading agent access grants…").foregroundStyle(.secondary)
+            } else if grants?.isEmpty == true {
+                Text("No agent access grants.").foregroundStyle(.secondary)
+            }
+            if revokeFailed {
+                Text("Apassy could not revoke this grant.").foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Agent Access Grants")
+                .task(id: request) { await load(request) }
+                .task(id: expiry) {
+                    guard let expiry else { return }
+                    let delay = TimeInterval(expiry) - Date().timeIntervalSince1970
+                    if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                    guard !Task.isCancelled, isCurrent else { return }
+                    changeRevision &+= 1
+                }
+        }
+    }
+
+    private func duration(_ grant: ScopedAccessGrant) -> String {
+        if grant.choice == "allow_once" { return "Once" }
+        if let end = grant.expiresAt {
+            return "Until \(Date(timeIntervalSince1970: TimeInterval(end)).formatted())"
+        }
+        return grant.choice == "until_lock" ? "Until Apassy Locks" : "Always"
+    }
+
+    private func load(_ request: Refresh) async {
+        guard !Task.isCancelled, isCurrent, request == refresh else { return }
+        do {
+            let entries = try await session.core.scopedAccessGrants(item: context.item)
+            guard !Task.isCancelled, isCurrent, request == refresh else { return }
+            grants = entries
+            loadFailed = false
+        } catch {
+            guard !Task.isCancelled, isCurrent, request == refresh else { return }
+            grants = nil
+            loadFailed = true
+        }
+    }
+
+    private func revoke(_ grant: ScopedAccessGrant) async {
+        guard isCurrent, !revoking else { return }
+        revoking = true
+        defer { revoking = false }
+        do {
+            try await session.core.revokeScopedAccessGrant(item: context.item, grant: grant)
+            guard isCurrent else { return }
+            grants?.removeAll { $0.id == grant.id }
+            revokeFailed = false
+        } catch {
+            guard isCurrent else { return }
+            revokeFailed = true
+        }
+        changeRevision &+= 1
+    }
+}
+
 struct PublicLinkAccessRow: View {
     let row: LinkRow
     let model: SharingModel

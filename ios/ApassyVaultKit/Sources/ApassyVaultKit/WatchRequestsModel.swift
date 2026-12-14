@@ -247,7 +247,8 @@ public final class WatchRequestsModel {
     func answerFinished() async { await answerTask?.value }
 
     private func canStart(_ request: RelayAccessRequest, choice: AccessChoice, at date: Date) -> Bool {
-        guard request.card.valid_answers.contains(choice), WatchRequestRules.isActionable(request, at: date),
+        guard choice == .deny || choice == .allow_once,
+            request.card.valid_answers.contains(choice), WatchRequestRules.isActionable(request, at: date),
             progress[request.id]?.postedChoice == nil
         else { return false }
         guard choice == .allow_once else { return true }

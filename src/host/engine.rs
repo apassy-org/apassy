@@ -247,6 +247,7 @@ impl Host {
                 let remote = worker.remote_source();
                 // ADR 0049: a credential request of another Mac notifies the same way.
                 let credentials = worker.remote_credential_source();
+                let access = worker.remote_access_source();
                 center.set_remote_source(move || {
                     remote().map(|questions| {
                         questions
@@ -257,6 +258,13 @@ impl Host {
                                     .unwrap_or_default()
                                     .iter()
                                     .map(super::question_alerts::open_remote_credential),
+                            )
+                            .chain(
+                                access()
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .filter(|request| request.card.card.supports_mac_answers())
+                                    .map(super::question_alerts::open_remote_access),
                             )
                             .collect()
                     })

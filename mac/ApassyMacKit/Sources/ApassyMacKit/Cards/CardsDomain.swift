@@ -1,7 +1,7 @@
 import Foundation
 
 public enum CardsDomain {
-    public static let readOperations: Set<String> = ["cards", "owner_check_engaged"]
+    public static let readOperations: Set<String> = ["cards", "owner_check_engaged", "scoped_access_grants"]
 }
 
 public enum CardSource: String, Codable, Equatable, Sendable {
@@ -47,6 +47,29 @@ public struct MailReviewProgress: Equatable, Sendable {
     }
 }
 
+public struct CardCredentialField: Codable, Equatable, Sendable {
+    public let name: String
+    public let secret: Bool
+}
+
+public struct ScopedAccessGrant: Codable, Equatable, Identifiable, Sendable {
+    public let id: UInt64
+    public let digest: String
+    public let agent: String
+    public let project: String
+    public let folder: String
+    public let action: String
+    public let hosts: [String]
+    public let choice: String
+    public let expiresAt: UInt64?
+    public let available: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, digest, agent, project, folder, action, hosts, choice, available
+        case expiresAt = "expires_at"
+    }
+}
+
 public struct CardRequest: Codable, Equatable, Sendable {
     public let id: UInt64
     public let title: String
@@ -58,6 +81,7 @@ public struct CardRequest: Codable, Equatable, Sendable {
     public let device: String?
     public let notificationKey: UInt64?
     public var choices: [CardChoice] = []
+    public var credentialFields: [CardCredentialField] = []
     public var autoStart = false
     public var rows: [CardRow] = []
     public var warnings: [String] = []
@@ -67,6 +91,7 @@ public struct CardRequest: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, title, source, facts, device, choices, rows, warnings, priority
         case mailBody = "mail_body"
+        case credentialFields = "credential_fields"
         case autoStart = "auto_start"
         case secondsLeft = "seconds_left"
         case readOnly = "read_only"
@@ -88,6 +113,7 @@ extension CardRequest {
         device = try fields.decodeIfPresent(String.self, forKey: .device)
         notificationKey = try fields.decodeIfPresent(UInt64.self, forKey: .notificationKey)
         choices = try fields.decodeIfPresent([CardChoice].self, forKey: .choices) ?? []
+        credentialFields = try fields.decodeIfPresent([CardCredentialField].self, forKey: .credentialFields) ?? []
         autoStart = try fields.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
         rows = try fields.decodeIfPresent([CardRow].self, forKey: .rows) ?? []
         warnings = try fields.decodeIfPresent([String].self, forKey: .warnings) ?? []
@@ -171,12 +197,23 @@ private struct ActivationReply: Decodable, Sendable {
     let route: RequestActivation?
 }
 
-private struct CardOperation: Encodable, Sendable {
+struct CardOperation: Encodable, Sendable {
     let op: String
     var id: UInt64?
     var answer: String?
     var choice: Int?
     var auto: Bool?
+}
+
+private struct ScopedGrantOperation: Encodable, Sendable {
+    let op: String
+    let item: Int64
+    var id: UInt64?
+    var digest: String?
+}
+
+private struct ScopedGrantList: Decodable, Sendable {
+    let grants: [ScopedAccessGrant]
 }
 
 extension MacCore {
@@ -190,6 +227,17 @@ extension MacCore {
         try await send(CardOperation(
             op: "card_answer", id: id, answer: answer == .deny ? "deny" : "allow",
             choice: choice, auto: automatic
+        ))
+    }
+
+    public func scopedAccessGrants(item: Int64) async throws -> [ScopedAccessGrant] {
+        let result: ScopedGrantList = try await send(ScopedGrantOperation(op: "scoped_access_grants", item: item))
+        return result.grants
+    }
+
+    public func revokeScopedAccessGrant(item: Int64, grant: ScopedAccessGrant) async throws {
+        let _: EmptyResult = try await send(ScopedGrantOperation(
+            op: "scoped_access_revoke", item: item, id: grant.id, digest: grant.digest
         ))
     }
 

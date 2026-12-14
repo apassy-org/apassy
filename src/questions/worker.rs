@@ -73,6 +73,9 @@ use crate::relay::membership::{
 use crate::sync::decode_b64u;
 use crate::sync::relay_http::Cancel;
 use crate::vault::ItemEventKind;
+use crate::vault::access_answer_guard::AccessPostStatus;
+#[cfg(feature = "host")]
+use crate::vault::access_answer_guard::MAX_ATTEMPTS as MAX_ACCESS_POSTS;
 use crate::vault::usage::InteractionKind;
 use crate::vault::{
     ActivityDecision, Environment, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind,
@@ -284,6 +287,7 @@ pub struct QuestionsView {
     /// The open credential requests of the other Macs of the vault, opened and checked,
     /// the soonest end first (ADR 0049).
     pub remote_credentials: Vec<RemoteCredential>,
+    pub remote_access: Vec<RemoteAccess>,
     /// The latest answers through the relay that took effect, oldest first.
     pub answered: Vec<RemoteAnswered>,
     /// The latest answers that did not count, oldest first.
@@ -348,6 +352,7 @@ impl RemoteQuestion {
 /// shows in Decisions › Requests with the same form as a request of this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCredential {
+    asking_key: Vec<u8>,
     /// The number of the request in the view of this Mac.
     pub id: u64,
     pub team_id: String,
@@ -367,8 +372,48 @@ impl RemoteCredential {
         self.card.card.expires_at
     }
 
+    pub(crate) fn owner_action(&self) -> OwnerAction {
+        OwnerAction::SaveRemoteCredential {
+            qid: self.card.card.qid.clone(),
+            digest: self.card.digest.clone(),
+            asker: self.card.card.asker.name.clone(),
+            name: self.card.card.name.clone(),
+        }
+    }
+
     pub fn qid(&self) -> &str {
         &self.card.card.qid
+    }
+}
+
+/// A signed scoped access request opened from another trusted Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAccess {
+    asking_key: Vec<u8>,
+    pub id: u64,
+    pub card: super::access_request::VerifiedCard,
+    pub answer_state: RemoteAccessAnswerState,
+    relay_closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteAccessAnswerState {
+    Open,
+    #[cfg(feature = "host")]
+    Submitting,
+    Sent,
+    LocalReview,
+}
+
+#[cfg(feature = "host")]
+impl RemoteAccess {
+    pub(crate) fn owner_action(&self, choice: super::access_request::Choice) -> OwnerAction {
+        OwnerAction::AnswerRemoteAccess {
+            qid: self.card.card.qid.clone(),
+            digest: self.card.digest.clone(),
+            asker: self.card.card.asker.name.clone(),
+            choice,
+        }
     }
 }
 
@@ -395,6 +440,7 @@ struct Remote {
     receive_problem: Option<String>,
     /// The open credential requests of the other Macs, by `qid` (ADR 0049).
     credentials: BTreeMap<String, RemoteCredential>,
+    access: BTreeMap<String, RemoteAccess>,
     /// The sync identity of the vault of the session and this Mac's trusted device UUID:
     /// a credential card names both.
     vault_id: Option<String>,
@@ -436,6 +482,20 @@ impl Remote {
         self.open.retain(|_, question| question.expires_at() > now);
         self.credentials
             .retain(|_, request| request.expires_at() > now);
+        self.access.retain(|_, request| {
+            let card = &request.card.card;
+            let mut mapped = devices
+                .iter()
+                .filter(|d| d.relay_devices.get(team_id) == Some(&card.asker.relay_device_id));
+            card.expires_at > now
+                && super::answer::key_named(keys, &card.key_id).is_some()
+                && mapped.next().is_some_and(|d| {
+                    d.uuid == card.asker.device
+                        && d.kind == TrustedDeviceKind::Mac
+                        && d.sign_key == request.asking_key
+                })
+                && mapped.next().is_none()
+        });
         let retry: Vec<_> = self.pending.keys().cloned().collect();
         for qid in retry {
             let Some(mut pending) = self.pending.remove(&qid) else {
@@ -447,18 +507,20 @@ impl Remote {
                     open_credential(&pending.record, team_id, &vault_id, &me, keys, devices, now)
             {
                 match opened {
-                    Ok(card) => {
-                        if let Some(known) = self.credentials.get_mut(&qid) {
-                            known.card = card;
-                        } else {
+                    Ok((card, asking_key)) => {
+                        if self
+                            .credentials
+                            .get(&qid)
+                            .is_none_or(|old| old.card != card || old.asking_key != asking_key)
+                        {
                             self.next_id += 1;
-                            let id = self.next_id;
                             self.credentials.insert(
                                 qid,
                                 RemoteCredential {
-                                    id,
+                                    id: self.next_id,
                                     team_id: team_id.to_owned(),
                                     card,
+                                    asking_key,
                                     sent: None,
                                 },
                             );
@@ -472,6 +534,31 @@ impl Remote {
                         pending.reason = reason;
                         self.pending.insert(qid, pending);
                     }
+                }
+                continue;
+            }
+            if let (Some(vault_id), Some(me)) = (&self.vault_id, &self.me)
+                && let Some(opened) =
+                    open_access(&pending.record, team_id, vault_id, me, keys, devices, now)
+            {
+                if let Ok((card, asking_key)) = opened {
+                    if self.access.get(&qid).is_none_or(|old| old.card != card) {
+                        self.next_id += 1;
+                        self.access.insert(
+                            qid,
+                            RemoteAccess {
+                                id: self.next_id,
+                                card,
+                                asking_key,
+                                answer_state: RemoteAccessAnswerState::Open,
+                                relay_closed: false,
+                            },
+                        );
+                    }
+                } else {
+                    self.access.remove(&qid);
+                    pending.reason = Unreadable::CouldNotRead;
+                    self.pending.insert(qid, pending);
                 }
                 continue;
             }
@@ -531,6 +618,14 @@ impl Remote {
                 self.pending.remove(&record.qid);
                 self.open.remove(&record.qid);
                 self.credentials.remove(&record.qid);
+                if let Some(request) = self.access.get_mut(&record.qid) {
+                    if request.verified_settle(record, keys, devices) {
+                        self.access.remove(&record.qid);
+                    } else {
+                        request.relay_closed = true;
+                        request.answer_state = RemoteAccessAnswerState::LocalReview;
+                    }
+                }
             }
         }
         // Key/trust sync or terminal updates can release slots before admitting a page.
@@ -574,6 +669,58 @@ impl Remote {
     }
 }
 
+impl RemoteAccess {
+    fn verified_settle(
+        &self,
+        record: &QuestionRecord,
+        keys: &[QuestionKey],
+        devices: &[TrustedDevice],
+    ) -> bool {
+        let card = &self.card.card;
+        if record.from_device_id != card.asker.relay_device_id
+            || record.expires_at != card.expires_at
+        {
+            return false;
+        }
+        let mut mapped = devices.iter().filter(|device| {
+            device.relay_devices.get(&card.team_id) == Some(&card.asker.relay_device_id)
+        });
+        if !mapped.next().is_some_and(|device| {
+            device.uuid == card.asker.device
+                && device.kind == TrustedDeviceKind::Mac
+                && device.sign_key == self.asking_key
+        }) || mapped.next().is_some()
+        {
+            return false;
+        }
+        let Some(sealed) = record.settle.as_ref().map(|settle| settle.sealed()) else {
+            return false;
+        };
+        if sealed.key_id != card.key_id || sealed.ciphertext_len() > 1040 {
+            return false;
+        }
+        super::answer::key_named(keys, &sealed.key_id)
+            .and_then(|key| sealed.open(key, &settle_aad(&card.team_id, &card.qid, &card.key_id)))
+            .is_some_and(|body| {
+                super::access_request::verify_receipt(&body, &self.asking_key, &self.card).is_ok()
+            })
+    }
+
+    fn update_post_status(&mut self, status: AccessPostStatus, now: u64) {
+        self.answer_state = if self.relay_closed {
+            RemoteAccessAnswerState::LocalReview
+        } else {
+            match status {
+                AccessPostStatus::Ready => RemoteAccessAnswerState::Open,
+                AccessPostStatus::Sent(at) if now < at.saturating_add(60) => {
+                    RemoteAccessAnswerState::Sent
+                }
+                _ => RemoteAccessAnswerState::LocalReview,
+            }
+        };
+    }
+}
+
 /// Open and check a credential card of another Mac (ADR 0049, relay-credential-request-v1
 /// section 4): `None` when the record is not one (the run parser takes it), else the
 /// verified card or why it shows no form. The asker must be a live trusted Mac with the
@@ -586,7 +733,7 @@ fn open_credential(
     keys: &[QuestionKey],
     devices: &[TrustedDevice],
     now: u64,
-) -> Option<Result<super::credential_request::VerifiedCard, Unreadable>> {
+) -> Option<Result<(super::credential_request::VerifiedCard, Vec<u8>), Unreadable>> {
     use super::credential_request as protocol;
     let key = super::answer::key_named(keys, &record.key_id)?;
     let aad = card_aad(
@@ -603,11 +750,14 @@ fn open_credential(
     if record.to != TO_MEMBER {
         return Some(Err(Unreadable::CouldNotRead));
     }
-    for mac in devices.iter().filter(|device| {
-        device.kind == TrustedDeviceKind::Mac
-            && device.uuid != me
-            && device.relay_devices.get(team_id) == Some(&record.from_device_id)
-    }) {
+    let mut mapped = devices
+        .iter()
+        .filter(|d| d.relay_devices.get(team_id) == Some(&record.from_device_id));
+    if let Some(mac) = mapped.next()
+        && mapped.next().is_none()
+        && mac.kind == TrustedDeviceKind::Mac
+        && mac.uuid != me
+    {
         let context = protocol::Context {
             vault_id,
             team_id,
@@ -618,12 +768,376 @@ fn open_credential(
             expires_at: record.expires_at,
         };
         match protocol::verify_card(&plaintext, &mac.sign_key, &context, now) {
-            Ok(card) => return Some(Ok(card)),
+            Ok(card) => return Some(Ok((card, mac.sign_key.clone()))),
             Err(protocol::Error::Expired) => return Some(Err(Unreadable::Expired)),
             Err(_) => {}
         }
     }
     Some(Err(Unreadable::CouldNotRead))
+}
+
+fn open_access(
+    record: &QuestionRecord,
+    team_id: &str,
+    vault_id: &str,
+    me: &str,
+    keys: &[QuestionKey],
+    devices: &[TrustedDevice],
+    now: u64,
+) -> Option<Result<(super::access_request::VerifiedCard, Vec<u8>), Unreadable>> {
+    use super::access_request as protocol;
+    let key = super::answer::key_named(keys, &record.key_id)?;
+    let plaintext = record.card().open(
+        key,
+        &card_aad(
+            team_id,
+            &record.qid,
+            &record.key_id,
+            &record.to,
+            record.expires_at,
+        ),
+    )?;
+    if !protocol::is_access_card(&plaintext) {
+        return None;
+    }
+    let verify = || {
+        let mut matches = devices
+            .iter()
+            .filter(|d| d.relay_devices.get(team_id) == Some(&record.from_device_id));
+        let mac = matches.next()?;
+        if matches.next().is_some()
+            || mac.kind != TrustedDeviceKind::Mac
+            || mac.uuid == me
+            || record.to != TO_MEMBER
+        {
+            return None;
+        }
+        let context = protocol::Context {
+            vault_id,
+            team_id,
+            qid: &record.qid,
+            key_id: &record.key_id,
+            asker: &mac.uuid,
+            relay_device_id: record.from_device_id,
+            expires_at: record.expires_at,
+        };
+        protocol::verify_card(&plaintext, &mac.sign_key, &context, now)
+            .ok()
+            .map(|card| (card, mac.sign_key.clone()))
+    };
+    Some(verify().ok_or(Unreadable::CouldNotRead))
+}
+
+/// Keeps the answer path tied to the same worker without keeping a retired worker alive.
+#[cfg(feature = "host")]
+#[derive(Clone)]
+pub(crate) struct AnswerSource(Weak<Shared>);
+
+#[cfg(feature = "host")]
+impl AnswerSource {
+    pub(crate) fn run(&self, id: u64) -> Result<RemoteAnswering, AnswerError> {
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        shared.answering(&shared, id)
+    }
+
+    pub(crate) fn credential(&self, id: u64) -> Result<CredentialAnswering, AnswerError> {
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        shared.credential_answering(&shared, id)
+    }
+
+    pub(crate) fn access(
+        &self,
+        id: u64,
+        choice: super::access_request::Choice,
+        proof: Option<OwnerProof>,
+        epoch: [u8; 32],
+    ) -> Result<AnswerReceipt, AnswerError> {
+        use super::access_request::Choice;
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        let active = lock(&shared.state)
+            .active
+            .clone()
+            .filter(|active| active.epoch == epoch)
+            .ok_or(AnswerError::Gone)?;
+        let remote = lock(&shared.remote)
+            .access
+            .values()
+            .find(|r| r.id == id && r.answer_state == RemoteAccessAnswerState::Open)
+            .cloned()
+            .ok_or(AnswerError::Gone)?;
+        let card = &remote.card;
+        if !card.card.supports_mac_answers() || card.card.team_id != active.team_id {
+            return Err(AnswerError::NotOffered);
+        }
+        if choice != Choice::Deny {
+            proof
+                .ok_or(AnswerError::NeedsOwnerCheck)?
+                .check(&remote.owner_action(choice), &epoch)
+                .map_err(|_| AnswerError::NeedsOwnerCheck)?;
+        }
+
+        let device = active.client.device_id().ok_or(AnswerError::Gone)?;
+        let (post, attempt, sealed) = {
+            let mut guard = lock(&shared.vault);
+            let vault = Shared::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
+            let key = remote.live_key(vault, &active)?;
+            let mut view = lock(&shared.remote);
+            let current = remote.open_for_post(&mut view, RemoteAccessAnswerState::Open)?;
+            let status = vault.access_post_status(&active.me.uuid, card);
+            if !matches!(status, Ok(AccessPostStatus::Ready)) {
+                current.update_post_status(
+                    status.unwrap_or(AccessPostStatus::LocalReview),
+                    unix_now(),
+                );
+                drop(view);
+                shared.publish_remote();
+                return Err(AnswerError::AccessLocalReview);
+            }
+            let post =
+                PreparedAccessPost::sign(&active.client, &active.me.uuid, card, key, choice)?;
+            let sealed = post.seal(card, device)?;
+            let attempt = match post.reserve(vault, card, &active.me.uuid, None) {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    if error == AnswerError::AccessLocalReview {
+                        current.update_post_status(AccessPostStatus::LocalReview, unix_now());
+                        drop(view);
+                        shared.publish_remote();
+                    }
+                    return Err(error);
+                }
+            };
+            current.answer_state = RemoteAccessAnswerState::Submitting;
+            (post, attempt, sealed)
+        };
+        let (attempt, mut final_status, result) = post.submit(
+            attempt,
+            sealed,
+            |sealed, deadline| {
+                active
+                    .client
+                    .post_access_answer(&card.card.qid, sealed, deadline, || {
+                        let mut guard = lock(&shared.vault);
+                        let Some(vault) = Shared::vault_of(&mut guard, &active) else {
+                            return false;
+                        };
+                        remote.live_key(vault, &active).is_ok()
+                            && remote
+                                .open_for_post(
+                                    &mut lock(&shared.remote),
+                                    RemoteAccessAnswerState::Submitting,
+                                )
+                                .is_ok()
+                            && post.remaining().is_some()
+                    })
+            },
+            |previous, delay| {
+                std::thread::sleep(delay);
+                let mut guard = lock(&shared.vault);
+                let vault = Shared::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
+                remote.live_key(vault, &active)?;
+                let mut view = lock(&shared.remote);
+                remote.open_for_post(&mut view, RemoteAccessAnswerState::Submitting)?;
+                let sealed = post.seal(card, device)?;
+                let attempt = post.reserve(vault, card, &active.me.uuid, Some(previous))?;
+                Ok((attempt, sealed))
+            },
+        );
+
+        let mut guard = lock(&shared.vault);
+        let persisted = Shared::vault_of(&mut guard, &active).is_some_and(|vault| {
+            vault
+                .finish_access_post(&active.me.uuid, card, attempt, final_status)
+                .is_ok()
+        });
+        if !persisted {
+            final_status = AccessPostStatus::LocalReview;
+        }
+        if let Some(current) = lock(&shared.remote)
+            .access
+            .get_mut(&card.card.qid)
+            .filter(|r| r.id == id)
+        {
+            current.update_post_status(final_status, unix_now());
+        }
+        drop(guard);
+        shared.publish_remote();
+        if !persisted || final_status == AccessPostStatus::LocalReview {
+            return Err(AnswerError::AccessLocalReview);
+        }
+        result
+    }
+}
+
+#[cfg(feature = "host")]
+impl RemoteAccess {
+    fn live_key(&self, vault: &Vault, active: &Active) -> Result<QuestionKey, AnswerError> {
+        let card = &self.card.card;
+        let device = active.client.device_id().ok_or(AnswerError::Gone)?;
+        if vault
+            .trusted_device_by_relay_id(&active.team_id, device)
+            .ok()
+            .flatten()
+            .as_ref()
+            != Some(&active.me)
+        {
+            return Err(AnswerError::Gone);
+        }
+        Shared::check_answer_live(
+            vault,
+            active,
+            &card.key_id,
+            card.asker.relay_device_id,
+            &card.asker.device,
+            &self.asking_key,
+        )
+    }
+
+    fn open_for_post<'a>(
+        &self,
+        remote: &'a mut Remote,
+        state: RemoteAccessAnswerState,
+    ) -> Result<&'a mut Self, AnswerError> {
+        remote
+            .access
+            .get_mut(&self.card.card.qid)
+            .filter(|current| {
+                current.id == self.id && !current.relay_closed && current.answer_state == state
+            })
+            .ok_or(AnswerError::Gone)
+    }
+}
+
+/// This object only lives through one owner-initiated submission. Each attempt seals
+/// the same signed bytes with a fresh nonce.
+#[cfg(feature = "host")]
+struct PreparedAccessPost {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    key: QuestionKey,
+    signed_at: u64,
+    retry_before: u64,
+    monotonic_end: Duration,
+}
+
+#[cfg(feature = "host")]
+impl PreparedAccessPost {
+    fn sign(
+        client: &QuestionsClient,
+        by: &str,
+        card: &super::access_request::VerifiedCard,
+        key: QuestionKey,
+        choice: super::access_request::Choice,
+    ) -> Result<Self, AnswerError> {
+        let boot = crate::broker::approvals::owner_window::sleep_inclusive_now()
+            .ok_or(AnswerError::Gone)?;
+        let wall = UNIX_EPOCH.elapsed().map_err(|_| AnswerError::Gone)?;
+        let mut answer = super::access_request::Answer::prepare(card, by, choice, wall.as_secs())
+            .map_err(|_| AnswerError::NotOffered)?;
+        let retry_before = answer.retry_before();
+        let monotonic_end = boot + Duration::from_secs(retry_before).saturating_sub(wall);
+        answer.signature = crate::sync::encode_b64u(
+            &client
+                .sign(&answer.message(card).map_err(|_| AnswerError::Unbuildable)?)
+                .map_err(|_| AnswerError::Sign)?,
+        );
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(&answer).map_err(|_| AnswerError::Unbuildable)?,
+        );
+        Ok(Self {
+            bytes,
+            key,
+            signed_at: answer.time,
+            retry_before,
+            monotonic_end,
+        })
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        let wall = UNIX_EPOCH.elapsed().ok()?;
+        let boot = crate::broker::approvals::owner_window::sleep_inclusive_now()?;
+        if wall.as_secs() < self.signed_at {
+            return None;
+        }
+        let wall_remaining = Duration::from_secs(self.retry_before).checked_sub(wall)?;
+        let boot_remaining = self.monotonic_end.checked_sub(boot)?;
+        let remaining = wall_remaining.min(boot_remaining);
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    fn seal(
+        &self,
+        card: &super::access_request::VerifiedCard,
+        from: u64,
+    ) -> Result<Sealed, AnswerError> {
+        let card = &card.card;
+        Sealed::new(
+            &self.key,
+            &answer_aad(&card.team_id, &card.qid, &card.key_id, from),
+            &self.bytes,
+        )
+        .ok_or(AnswerError::Unbuildable)
+    }
+
+    fn reserve(
+        &self,
+        vault: &mut Vault,
+        card: &super::access_request::VerifiedCard,
+        device: &str,
+        previous: Option<u8>,
+    ) -> Result<u8, AnswerError> {
+        self.remaining().ok_or(AnswerError::Expired)?;
+        vault
+            .reserve_access_post(device, card, previous, unix_now(), self.retry_before)
+            .map_err(|_| AnswerError::AccessLocalReview)
+    }
+
+    fn submit(
+        &self,
+        mut attempt: u8,
+        mut sealed: Sealed,
+        mut post: impl FnMut(&Sealed, Instant) -> Result<AnswerReceipt, QuestionsError>,
+        mut retry: impl FnMut(u8, Duration) -> Result<(u8, Sealed), AnswerError>,
+    ) -> (u8, AccessPostStatus, Result<AnswerReceipt, AnswerError>) {
+        let mut status = AccessPostStatus::LocalReview;
+        let result = (|| {
+            let mut retried = false;
+            loop {
+                let deadline = Instant::now() + self.remaining().ok_or(AnswerError::Expired)?;
+                match post(&sealed, deadline) {
+                    Ok(receipt) => {
+                        status = AccessPostStatus::Sent(unix_now());
+                        return Ok(receipt);
+                    }
+                    // A first, explicit rate-limit refusal did not insert an answer.
+                    // Another owner-initiated choice still shares this attempt budget.
+                    Err(error)
+                        if !retried
+                            && error.status() == Some(429)
+                            && attempt < MAX_ACCESS_POSTS =>
+                    {
+                        status = AccessPostStatus::Ready;
+                        return Err(AnswerError::Relay(error));
+                    }
+                    Err(error)
+                        if access_post_is_uncertain(&error) && attempt < MAX_ACCESS_POSTS => {}
+                    Err(_) => return Err(AnswerError::AccessLocalReview),
+                }
+                let delay = Duration::from_secs(RETRY_WAITS[usize::from(attempt - 1)]);
+                if self.remaining().is_none_or(|left| left <= delay) {
+                    return Err(AnswerError::AccessLocalReview);
+                }
+                (attempt, sealed) = retry(attempt, delay)?;
+                retried = true;
+            }
+        })();
+        (attempt, status, result)
+    }
+}
+
+#[cfg(feature = "host")]
+fn access_post_is_uncertain(error: &QuestionsError) -> bool {
+    matches!(error, QuestionsError::Unreachable)
+        || error.status().is_some_and(|status| status >= 500)
 }
 
 /// The relay is untrusted: bound every variable-size field before retaining a record.
@@ -679,6 +1193,27 @@ impl RemoteAnswering {
         choice: Choice,
         proof: Option<OwnerProof>,
     ) -> Result<AnswerReceipt, AnswerError> {
+        let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
+        shared.ensure_answer_live(
+            self.epoch,
+            &self.by,
+            &self.question.team_id,
+            &self.question.record.key_id,
+            self.question.record.from_device_id,
+            &self.question.asker.uuid,
+            &self.question.asker.sign_key,
+        )?;
+        let current = lock(&shared.remote)
+            .open
+            .get(&self.question.record.qid)
+            .is_some_and(|question| {
+                question.id == self.id
+                    && question.sent.is_none()
+                    && question.question == self.question
+            });
+        if !current {
+            return Err(AnswerError::Gone);
+        }
         let result = answer_from_mac(
             &self.client,
             &self.question,
@@ -734,13 +1269,7 @@ impl CredentialAnswering {
 
     /// The owner check that a save needs on this Mac: the card exactly as shown.
     pub fn owner_action(&self) -> OwnerAction {
-        let card = &self.remote.card;
-        OwnerAction::SaveRemoteCredential {
-            qid: card.card.qid.clone(),
-            digest: card.digest.clone(),
-            asker: card.card.asker.name.clone(),
-            name: card.card.name.clone(),
-        }
+        self.remote.owner_action()
     }
 
     /// Sign, seal, and post the answer. A save carries `values` (one for each field of the
@@ -760,7 +1289,24 @@ impl CredentialAnswering {
                 .check(&self.owner_action(), &self.epoch)
                 .map_err(|_| AnswerError::NeedsOwnerCheck)?;
         }
+        let shared = self.shared.upgrade().ok_or(AnswerError::Gone)?;
         let card = &self.remote.card;
+        shared.ensure_answer_live(
+            self.epoch,
+            &self.by,
+            &self.remote.team_id,
+            &card.card.key_id,
+            card.card.asker.relay_device_id,
+            &card.card.asker.device,
+            &self.remote.asking_key,
+        )?;
+        let current = lock(&shared.remote)
+            .credentials
+            .get(&card.card.qid)
+            .is_some_and(|request| request == &self.remote && request.sent.is_none());
+        if !current {
+            return Err(AnswerError::Gone);
+        }
         let mut answer = Answer::prepare(card, &self.by, choice, values, unix_now()).map_err(
             |error| match error {
                 Error::Expired => AnswerError::Expired,
@@ -1036,6 +1582,23 @@ impl QuestionsWorker {
             let view = lock(&shared.view);
             (view.on && view.remote_listed).then(|| view.remote_credentials.clone())
         }
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn remote_access_source(
+        &self,
+    ) -> impl Fn() -> Option<Vec<RemoteAccess>> + Send + Sync + 'static {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            let shared = shared.upgrade()?;
+            let view = lock(&shared.view);
+            (view.on && view.remote_listed).then(|| view.remote_access.clone())
+        }
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn answer_source(&self) -> AnswerSource {
+        AnswerSource(Arc::downgrade(&self.shared))
     }
 
     /// What it takes to answer the credential request `id` of another Mac from this Mac
@@ -2478,6 +3041,68 @@ impl Shared {
 // ---- The lister: the questions of the other devices. ----
 
 impl Shared {
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_answer_live(
+        &self,
+        epoch: [u8; 32],
+        by: &str,
+        team: &str,
+        key_id: &str,
+        from: u64,
+        asker: &str,
+        asking_key: &[u8],
+    ) -> Result<(), AnswerError> {
+        let active = lock(&self.state)
+            .active
+            .clone()
+            .filter(|active| {
+                active.epoch == epoch && active.team_id == team && active.me.uuid == by
+            })
+            .ok_or(AnswerError::Gone)?;
+        let mut guard = lock(&self.vault);
+        let vault = Self::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
+        Self::check_answer_live(vault, &active, key_id, from, asker, asking_key).map(drop)
+    }
+
+    fn check_answer_live(
+        vault: &Vault,
+        active: &Active,
+        key_id: &str,
+        from: u64,
+        asker: &str,
+        asking_key: &[u8],
+    ) -> Result<QuestionKey, AnswerError> {
+        let team = active.team_id.as_str();
+        let membership = questions_membership(vault)
+            .ok()
+            .flatten()
+            .filter(|membership| {
+                membership.team_id == team
+                    && Some(membership.device_id) == active.client.device_id()
+            })
+            .ok_or(AnswerError::Gone)?;
+        if this_device(vault, &membership).ok().flatten().as_ref() != Some(&active.me)
+            || !vault
+                .trusted_device_by_relay_id(team, from)
+                .ok()
+                .flatten()
+                .is_some_and(|device| {
+                    device.uuid == asker
+                        && device.uuid != active.me.uuid
+                        && device.kind == TrustedDeviceKind::Mac
+                        && device.sign_key == asking_key
+                })
+        {
+            return Err(AnswerError::Gone);
+        }
+        vault
+            .question_key()
+            .ok()
+            .flatten()
+            .filter(|key| key.key_id() == key_id)
+            .ok_or(AnswerError::Gone)
+    }
+
     /// The questions of the other devices go: the vault locked, changed, or the
     /// questions went off.
     fn forget_remote(&self) {
@@ -2503,14 +3128,18 @@ impl Shared {
         list.sort_by_key(|question| (question.expires_at(), question.id));
         let mut credentials: Vec<RemoteCredential> = remote.credentials.values().cloned().collect();
         credentials.sort_by_key(|request| (request.expires_at(), request.id));
+        let mut access: Vec<_> = remote.access.values().cloned().collect();
+        access.sort_by_key(|r| (r.card.card.expires_at, r.id));
         let mut view = lock(&self.view);
         let listed = remote.listed && remote.session.is_some();
         let changed = view.remote != list
             || view.remote_credentials != credentials
+            || view.remote_access != access
             || view.receive_problem != remote.receive_problem
             || view.remote_listed != listed;
         view.remote = list;
         view.remote_credentials = credentials;
+        view.remote_access = access;
         view.remote_listed = listed;
         view.receive_problem = remote.receive_problem.clone();
         drop(view);
@@ -2689,6 +3318,16 @@ impl Shared {
                     false
                 }
             };
+            for request in remote.access.values_mut() {
+                #[cfg(feature = "host")]
+                if request.answer_state == RemoteAccessAnswerState::Submitting {
+                    continue;
+                }
+                let status = vault
+                    .access_post_status(&active.me.uuid, &request.card)
+                    .unwrap_or(AccessPostStatus::LocalReview);
+                request.update_post_status(status, now);
+            }
             remote.receive_problem = if fetched.is_err() {
                 Some(RECEIVE_NETWORK.to_owned())
             } else if remote
@@ -2815,6 +3454,200 @@ mod receive_tests {
             settled_at: None,
             settle: None,
         }
+    }
+
+    #[test]
+    #[cfg(feature = "host")]
+    fn remote_access_retries_one_signature_and_stops_at_success_or_three_posts() {
+        use super::super::access_request::{self, Answer, Choice, VerifiedCard};
+        let signing_key = crate::sync::DeviceKey::generate().unwrap();
+        let key = QuestionKey::from_bytes([7; 32]);
+        let by = "01c0a3b6-d181-439f-aeb4-58fda2cbd111";
+        let mut card: access_request::Card = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/access-request-v1/card-body.json"
+        ))
+        .unwrap();
+        card.key_id = key.key_id();
+        card.created_at = unix_now();
+        card.expires_at = card.created_at + 300;
+        let body = serde_json::to_vec(&card).unwrap();
+        let digest = access_request::hex(&access_request::body_digest("card", &body).unwrap());
+        let card = VerifiedCard { card, body, digest };
+        let client = QuestionsClient::new(
+            "https://relay.example.test",
+            &card.card.team_id,
+            3,
+            signing_key.pkcs8().unwrap().clone(),
+        )
+        .unwrap();
+        let aad = answer_aad(&card.card.team_id, &card.card.qid, &card.card.key_id, 3);
+
+        for succeeds in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sender.apassy");
+            let passphrase = "Synthetic remote access sender";
+            let mut vault = Vault::create(&path, passphrase).unwrap();
+            vault.unlock(passphrase).unwrap();
+            let post = PreparedAccessPost::sign(&client, by, &card, key.clone(), Choice::AllowOnce)
+                .unwrap();
+            let mut posts = Vec::new();
+            let mut delays = Vec::new();
+            let attempt = post.reserve(&mut vault, &card, by, None).unwrap();
+            let (attempt, status, result) = post.submit(
+                attempt,
+                post.seal(&card, 3).unwrap(),
+                |sealed, _| {
+                    posts.push(sealed.clone());
+                    if succeeds && posts.len() == 2 {
+                        Ok(AnswerReceipt {
+                            id: 2,
+                            at: unix_now(),
+                        })
+                    } else {
+                        Err(QuestionsError::Unreachable)
+                    }
+                },
+                |attempt, delay| {
+                    delays.push(delay.as_secs());
+                    let sealed = post.seal(&card, 3)?;
+                    let next = post.reserve(&mut vault, &card, by, Some(attempt))?;
+                    Ok((next, sealed))
+                },
+            );
+            assert_eq!(usize::from(attempt), posts.len());
+            if succeeds {
+                assert_eq!(posts.len(), 2);
+                assert_eq!(delays, [2]);
+                assert_eq!(result.unwrap().id, 2);
+                assert!(matches!(status, AccessPostStatus::Sent(_)));
+            } else {
+                assert_eq!(posts.len(), 3);
+                assert_eq!(delays, [2, 4]);
+                assert_eq!(result, Err(AnswerError::AccessLocalReview));
+                assert_eq!(status, AccessPostStatus::LocalReview);
+            }
+            let signed = posts[0].open(&key, &aad).unwrap();
+            let answer = Answer::parse(&signed).unwrap();
+            answer
+                .verify(&card, signing_key.public_key(), answer.time)
+                .unwrap();
+            for (index, envelope) in posts.iter().enumerate() {
+                assert_eq!(
+                    envelope.open(&key, &aad).unwrap().as_slice(),
+                    signed.as_slice()
+                );
+                assert!(
+                    posts[..index]
+                        .iter()
+                        .all(|other| other.nonce != envelope.nonce)
+                );
+            }
+            vault
+                .finish_access_post(by, &card, attempt, status)
+                .unwrap();
+            drop(vault);
+            let mut vault = Vault::open(&path).unwrap();
+            vault.unlock(passphrase).unwrap();
+            assert_eq!(vault.access_post_status(by, &card).unwrap(), status);
+            assert!(
+                vault
+                    .reserve_access_post(by, &card, None, unix_now(), post.retry_before)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_access_post_waits_for_a_verified_settle() {
+        let key = QuestionKey::from_bytes(std::array::from_fn(|i| i as u8));
+        let card: super::super::access_request::Card = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/access-request-v1/card-body.json"
+        ))
+        .unwrap();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/access-request-v1/vectors.json"
+        ))
+        .unwrap();
+        let asking = TrustedDevice {
+            uuid: card.asker.device.clone(),
+            name: card.asker.name.clone(),
+            kind: TrustedDeviceKind::Mac,
+            relay_devices: BTreeMap::from([(card.team_id.clone(), card.asker.relay_device_id)]),
+            sign_key: decode_b64u(vectors["public_key"].as_str().unwrap()).unwrap(),
+            answer_key: None,
+            created_at: 0,
+            updated_at: 0,
+            updated_by: String::new(),
+        };
+        let mut remote = Remote {
+            vault_id: Some(card.vault_id.clone()),
+            me: Some("01c0a3b6-d181-439f-aeb4-58fda2cbd111".into()),
+            ..Remote::default()
+        };
+        let mut record = sealed_record(1, card.created_at);
+        let sealed = Sealed::new(
+            &key,
+            &card_aad(
+                &card.team_id,
+                &card.qid,
+                &card.key_id,
+                TO_MEMBER,
+                card.expires_at,
+            ),
+            include_bytes!("../../tests/fixtures/access-request-v1/card.json"),
+        )
+        .unwrap();
+        record.qid.clone_from(&card.qid);
+        record.key_id = sealed.key_id;
+        record.nonce = sealed.nonce;
+        record.ciphertext = sealed.ciphertext;
+        record.expires_at = card.expires_at;
+        record.from_device_id = card.asker.relay_device_id;
+        let keys = [key];
+        let devices = [asking];
+        let now = card.created_at + 30;
+        let mut list = QuestionList {
+            seq: 1,
+            questions: vec![record],
+        };
+        assert!(!remote.receive_list(&list, 0, &card.team_id, &keys, &devices, now));
+        // The original signer and the new holder of the relay ID must not
+        // satisfy separate halves of the identity check on an empty refresh.
+        let mut moved = Remote {
+            access: remote.access.clone(),
+            ..Remote::default()
+        };
+        let mut original = devices[0].clone();
+        original.relay_devices.clear();
+        let mut replacement = devices[0].clone();
+        replacement.uuid = "579ad551-45e8-4547-a2d5-140cd55df212".into();
+        moved.retry_pending(&card.team_id, &keys, &[original, replacement], now);
+        assert!(!moved.access.contains_key(&card.qid));
+
+        let opened = remote.access.get_mut(&card.qid).unwrap();
+        opened.update_post_status(AccessPostStatus::Sent(now), now);
+        assert_eq!(opened.answer_state, RemoteAccessAnswerState::Sent);
+        opened.update_post_status(AccessPostStatus::Sent(now), now + 60);
+        assert_eq!(opened.answer_state, RemoteAccessAnswerState::LocalReview);
+        list.questions[0].state = "settled".into();
+        assert!(!remote.receive_list(&list, 1, &card.team_id, &keys, &devices, now));
+        assert_eq!(
+            remote.access[&card.qid].answer_state,
+            RemoteAccessAnswerState::LocalReview
+        );
+        let sealed = Sealed::new(
+            &keys[0],
+            &settle_aad(&card.team_id, &card.qid, &card.key_id),
+            include_bytes!("../../tests/fixtures/access-request-v1/settle.json"),
+        )
+        .unwrap();
+        list.questions[0].settle = Some(super::super::client::WireSealed {
+            key_id: sealed.key_id,
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext,
+        });
+        assert!(!remote.receive_list(&list, 1, &card.team_id, &keys, &devices, now));
+        assert!(!remote.access.contains_key(&card.qid));
     }
 
     #[test]

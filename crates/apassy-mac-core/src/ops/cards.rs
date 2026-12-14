@@ -9,7 +9,8 @@ use serde_json::json;
 
 use crate::lock_host;
 
-use super::{Context, Error, Reply, Result, parse};
+use super::item_edit::{HexSecret, take_secret};
+use super::{Context, Error, Reply, Result, parse, required};
 
 pub(super) struct State(CardDesk);
 
@@ -34,7 +35,12 @@ impl State {
     }
 }
 
-pub(super) const OPS: &[&str] = &["cards", "card_answer"];
+pub(super) const OPS: &[&str] = &[
+    "cards",
+    "card_answer",
+    "scoped_access_grants",
+    "scoped_access_revoke",
+];
 
 #[derive(Deserialize)]
 struct Answer {
@@ -43,6 +49,15 @@ struct Answer {
     choice: Option<usize>,
     #[serde(default)]
     auto: bool,
+    #[serde(default)]
+    values: Vec<Option<HexSecret>>,
+}
+
+#[derive(Deserialize)]
+struct GrantRequest {
+    item: u64,
+    id: Option<u64>,
+    digest: Option<String>,
 }
 
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
@@ -56,12 +71,42 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
                 answer,
                 choice,
                 auto,
+                values,
             } = parse(input)?;
             let gate = lock_host(host)?.owner_gate();
-            let attempt = state.0.answer_with_choice(gate, id, answer, choice, auto)?;
+            let values = values
+                .into_iter()
+                .map(|value| apassy::vault::SecretValue::new(take_secret(value)))
+                .collect();
+            let attempt = state
+                .0
+                .answer_with_values(gate, id, answer, choice, auto, values)?;
             Ok(Reply::Json(
                 json!({"state": "checking", "attempt": attempt}),
             ))
+        }
+        "scoped_access_grants" => {
+            let request: GrantRequest = parse(input)?;
+            let entries = lock_host(host)?
+                .scoped_access_grants(request.item)
+                .map_err(|_| Error::new("not_available", "Could not read agent access grants."))?;
+            Ok(Reply::Json(json!({"grants": entries})))
+        }
+        "scoped_access_revoke" => {
+            let request: GrantRequest = parse(input)?;
+            lock_host(host)?
+                .revoke_scoped_access_grant(
+                    request.item,
+                    required(request.id)?,
+                    &required(request.digest)?,
+                )
+                .map_err(|_| {
+                    Error::new(
+                        "not_available",
+                        "This grant was already revoked or changed.",
+                    )
+                })?;
+            Ok(Reply::Json(json!({})))
         }
         _ => Err(Error::invalid_input()),
     }

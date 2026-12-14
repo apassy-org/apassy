@@ -306,6 +306,22 @@ impl QuestionsClient {
         )
     }
 
+    #[cfg(feature = "host")]
+    pub(super) fn post_access_answer(
+        &self,
+        qid: &str,
+        answer: &Sealed,
+        deadline: std::time::Instant,
+        still_fresh: impl Fn() -> bool,
+    ) -> Result<AnswerReceipt, QuestionsError> {
+        let path = question_path(qid, "answers")?;
+        let result = self
+            .member
+            .call_answer_once_before(&path, &sealed_body(answer), deadline, still_fresh)
+            .map_err(QuestionsError::from_call)?;
+        serde_json::from_value(result).map_err(|_| QuestionsError::Unreachable)
+    }
+
     /// `GET /v1/questions/{qid}/answers?after=N&wait=S`: the asker only.
     pub fn answers(
         &self,

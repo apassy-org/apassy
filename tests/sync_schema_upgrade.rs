@@ -37,6 +37,7 @@ const PASS: &str = "synthetic-upgrade-pass";
 const NEW_PASS: &str = "synthetic-upgrade-new-pass";
 const WRONG: &str = "synthetic-upgrade-wrong";
 const CURRENT: i64 = apassy::vault::SCHEMA_VERSION;
+const EXPORT_SCHEMA: i64 = 37;
 /// Schema 18: folders, before trusted devices. Never released.
 const MID: i64 = 18;
 const OLD: i64 = 17;
@@ -196,8 +197,8 @@ fn set_schema(path: &Path, passphrase: &str, version: i64, digest: bool) {
         .unwrap();
     assert_eq!(
         marks,
-        (CURRENT, CURRENT),
-        "the app writes the current schema"
+        (EXPORT_SCHEMA, EXPORT_SCHEMA),
+        "the app exports the schema 37 format"
     );
     let stored: Vec<u8> = conn
         .query_row(
@@ -420,12 +421,12 @@ fn a_new_mac_adopts_a_schema17_copy_without_a_change_to_the_copy() {
     // The copy of B is the current schema; A takes it with no change and no conflict.
     let b_copy = root.path().join("b-copy.apassy");
     b.write_sync_copy(&b_copy, "Mac B").unwrap();
-    assert_eq!(versions(&b_copy, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&b_copy, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let report = a.merge_from(&b_copy, &SyncScope::vault()).unwrap();
     assert!(!report.changed_local());
     assert!(report.conflicts.is_empty());
     assert!(!report.remote_outdated());
-    assert_eq!(report.remote_schema, CURRENT);
+    assert_eq!(report.remote_schema, EXPORT_SCHEMA);
     // The old copy again: nothing to take, but it is outdated.
     let report = a.merge_from(&copy, &SyncScope::vault()).unwrap();
     assert!(!report.changed_local());
@@ -538,12 +539,12 @@ fn folder_sync_adopts_a_schema17_file_and_a_new_passphrase_replaces_it() {
     c.unlock(PASS).unwrap();
     assert_eq!(content(&c), content(&a));
     assert!(sync_c.sync(&mut c).unwrap().pushed);
-    assert_eq!(versions(&file, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&file, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     assert!(!sync_c.sync(&mut c).unwrap().pushed);
     // An edit on the new Mac goes up with the current schema.
     c.add(item("Gamma", "SYNTH-gamma")).unwrap();
     assert!(sync_c.sync(&mut c).unwrap().pushed);
-    assert_eq!(versions(&file, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&file, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let outcome = sync_a.sync(&mut a).unwrap();
     let merge = outcome.merge.unwrap();
     assert_eq!((merge.inserted, merge.updated), (1, 0));
@@ -568,7 +569,7 @@ fn folder_sync_adopts_a_schema17_file_and_a_new_passphrase_replaces_it() {
     assert!(!merge.changed_local());
     assert!(merge.remote_outdated());
     assert!(outcome.pushed, "the same content, but an earlier schema");
-    assert_eq!(versions(&file, NEW_PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&file, NEW_PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     assert_eq!(titles(&a), ["Alpha", "Gamma"]);
     let again = sync_a.sync(&mut a).unwrap();
     assert!(again.merge.is_none());
@@ -765,7 +766,7 @@ fn a_new_mac_adopts_a_schema17_relay_copy_and_its_first_sync_upgrades_it() {
     // Mac A merges version 3: the current schema, the same records.
     let outcome = t.a.sync.sync(&mut t.vault_a).unwrap();
     let merge = outcome.merge.unwrap();
-    assert_eq!(merge.remote_schema, CURRENT);
+    assert_eq!(merge.remote_schema, EXPORT_SCHEMA);
     assert!(!merge.changed_local());
     assert!(!outcome.pushed);
 }
@@ -824,7 +825,7 @@ fn a_17_copy_merges_and_is_replaced_by_an_18_copy() {
     // The copy of schema 18 replaces the old one.
     let current = root.path().join("a-copy.apassy");
     a.write_sync_copy(&current, "Mac A").unwrap();
-    assert_eq!(versions(&current, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&current, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let (mut b, adopted) =
         Vault::adopt_sync_copy(&current, &root.path().join("b.db"), PASS).unwrap();
     assert!(!adopted.outdated());
@@ -922,7 +923,7 @@ fn an_18_copy_merges_and_is_replaced_by_a_19_copy() {
     // The current copy replaces the old one.
     let current = root.path().join("a-copy.apassy");
     a.write_sync_copy(&current, "Mac A").unwrap();
-    assert_eq!(versions(&current, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&current, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let (mut b, adopted) =
         Vault::adopt_sync_copy(&current, &root.path().join("b.db"), PASS).unwrap();
     assert!(!adopted.outdated());
@@ -968,7 +969,7 @@ fn a_pushed_copy_has_no_bouncer_host_row_and_a_later_copy_is_refused() {
     // The pushed copy: the table is there and empty, and the bearer is in no byte of it.
     let copy = root.path().join("a-copy.apassy");
     a.write_sync_copy(&copy, "Mac A").unwrap();
-    assert_eq!(versions(&copy, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&copy, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let conn = open_raw(&copy, PASS);
     let rows: i64 = conn
         .query_row("SELECT count(*) FROM bouncer_host", [], |row| row.get(0))
@@ -1107,7 +1108,7 @@ fn short_lived_settings_sync_and_hold_no_secret() {
     // The pushed copy has both rows, and no column of them holds the secret.
     let copy = root.path().join("a-copy.apassy");
     a.write_sync_copy(&copy, "Mac A").unwrap();
-    assert_eq!(versions(&copy, PASS), (CURRENT, CURRENT));
+    assert_eq!(versions(&copy, PASS), (EXPORT_SCHEMA, EXPORT_SCHEMA));
     let conn = open_raw(&copy, PASS);
     for sql in [
         "SELECT kind || settings || enabled FROM short_lived",

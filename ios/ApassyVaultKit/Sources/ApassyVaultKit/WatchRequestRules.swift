@@ -27,7 +27,7 @@ public enum WatchAnswerProgress: Equatable, Sendable {
 
 /// The confirmed result of an access request (screen A4).
 public struct WatchResult: Equatable, Sendable {
-    public enum Outcome: Equatable, Sendable { case allowedOnce, denied, grantedOnMac, expired, invalidated }
+    public enum Outcome: Equatable, Sendable { case allowedOnce, scopedGrant(AccessChoice), denied, grantedOnMac, expired, invalidated }
 
     public let outcome: Outcome
     /// "This watch", or the escaped name of the answering device.
@@ -35,13 +35,13 @@ public struct WatchResult: Equatable, Sendable {
     /// This watch sent the answer that the Mac confirmed.
     public let byThisWatch: Bool
     /// The deadline of the consent.
-    public let until: UInt64
-    /// The request has expired since.
+    public let until: UInt64?
+    /// The consent deadline has passed.
     public let accessExpired: Bool
 
     public var symbol: String {
         switch outcome {
-        case .allowedOnce: "checkmark.circle.fill"
+        case .allowedOnce, .scopedGrant: "checkmark.circle.fill"
         case .denied: "xmark.circle"
         case .grantedOnMac: "checkmark.circle"
         case .expired: "clock"
@@ -52,6 +52,7 @@ public struct WatchResult: Equatable, Sendable {
     public var headline: String {
         switch outcome {
         case .allowedOnce: "Allowed once"
+        case .scopedGrant(let choice): "Granted · \(choice.title)"
         case .denied: "Denied"
         case .grantedOnMac: "Access granted on the Mac"
         case .expired: "Expired"
@@ -64,12 +65,22 @@ public struct WatchResult: Equatable, Sendable {
         var lines: [String]
         switch outcome {
         case .allowedOnce:
+            guard let until else { return ["Check on the Mac."] }
             lines = [
                 "Consent recorded for one attempt before \(WatchRequestText.time(until)).",
                 "The bouncer still checks the command and may ask you.",
                 "Check on \(mac) for remaining availability.",
             ]
             if accessExpired { lines.append("Access expired") }
+        case .scopedGrant:
+            lines = []
+            if accessExpired {
+                lines.append("Access expired")
+            } else if let until {
+                let date = Date(timeIntervalSince1970: Double(until))
+                lines.append("Until \(date.formatted(date: .abbreviated, time: .shortened))")
+            }
+            lines.append("Check on \(mac) for remaining availability.")
         case .denied, .expired: lines = ["Nothing was allowed."]
         case .grantedOnMac: lines = []
         case .invalidated: lines = ["Review on the Mac."]
@@ -198,6 +209,11 @@ public enum WatchRequestRules {
         let outcome: WatchResult.Outcome =
             switch receipt.outcome {
             case "allowed_once": .allowedOnce
+            case "scoped_grant":
+                switch receipt.kind.flatMap(AccessChoice.init(rawValue:)) {
+                case .some(let choice) where choice != .deny && choice != .allow_once: .scopedGrant(choice)
+                default: .invalidated
+                }
             case "denied": .denied
             case "granted_on_mac": .grantedOnMac
             case "expired": .expired
@@ -206,8 +222,9 @@ public enum WatchRequestRules {
         let byThisWatch =
             progress?.postedChoice.map { $0.rawValue == receipt.kind } == true && receipt.device_kind == "watch"
         let answeredOn = byThisWatch ? "This watch" : receipt.device_name.map(WatchRequestText.escaped)
+        let until = receipt.outcome == "scoped_grant" ? receipt.grant_expires_at : receipt.expires_at
         return WatchResult(
-            outcome: outcome, answeredOn: answeredOn, byThisWatch: byThisWatch, until: receipt.expires_at,
-            accessExpired: now.timeIntervalSince1970 >= Double(card.expires_at))
+            outcome: outcome, answeredOn: answeredOn, byThisWatch: byThisWatch, until: until,
+            accessExpired: until.map { now.timeIntervalSince1970 >= Double($0) } ?? false)
     }
 }

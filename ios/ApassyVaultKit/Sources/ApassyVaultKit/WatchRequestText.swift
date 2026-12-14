@@ -89,6 +89,9 @@ public enum WatchRequestText {
     public static func rowStatus(_ request: RelayAccessRequest, at date: Date) -> String {
         if let receipt = request.receipt {
             switch receipt.outcome {
+            case "scoped_grant":
+                let result = WatchRequestRules.result(of: receipt, card: request.card, progress: nil, at: date)
+                return result.accessExpired ? "Access expired" : result.headline
             case "allowed_once": return "Allowed once"
             case "denied": return "Denied"
             case "expired": return "Expired"

@@ -3,6 +3,7 @@ import Foundation
 extension FakeTransport {
     static let cardsHandlers: [String: Handler] = [
         "cards": { _, _ in #"{"ok":true,"result":{"questions":[],"attempt":null}}"# },
+        "scoped_access_grants": { _, _ in #"{"ok":true,"result":{"grants":[]}}"# },
         "notification_activation": { _, _ in #"{"ok":true,"result":{"route":null}}"# },
         "notification_activated": { _, _ in #"{"ok":true,"result":{}}"# }
     ]
