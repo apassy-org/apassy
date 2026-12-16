@@ -108,6 +108,9 @@ for new clicks when the app becomes active.
 
 A native Mac can send Allow Once or Deny for an execution question. The card
 shows the command as a list of individually quoted and escaped arguments.
+It shows every argument, so the display limit of 2,000 characters does not
+apply to the command and a longer command can receive Allow. The card limit
+of 32,768 bytes bounds its size.
 A native Mac can send a credential or dismiss a credential request. Credential cards supply
 `credential_fields` in the required order. The `allow` request carries one
 hex-encoded UTF-8 entry in `values` for each field. The values go through the
