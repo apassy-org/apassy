@@ -247,10 +247,17 @@ impl Pending {
             && fits_display(&self.card.title)
             && action_targets_fit(&self.card.action)
             && self.content.rows.iter().all(|row| {
-                !matches!(
-                    row.kind,
-                    RowKind::Destinations | RowKind::Origin | RowKind::Recipient | RowKind::Target
-                ) || fits_display(&row.value)
+                // `render` never cuts a remote command, so the display limit cannot hide
+                // part of it. The signed card bounds its size.
+                row.escaped_command
+                    || !matches!(
+                        row.kind,
+                        RowKind::Destinations
+                            | RowKind::Origin
+                            | RowKind::Recipient
+                            | RowKind::Target
+                    )
+                    || fits_display(&row.value)
             })
             && self.content.credential_fields.iter().all(|field| fits_display(&field.name)
                 && crate::questions::access_request::display_text(&field.name) == field.name)
@@ -1440,6 +1447,49 @@ mod tests {
             assert!(!fake.pending().unwrap().finish(proof(&card)), "{case}");
             assert!(fake.pending().unwrap().finish(CardEnd::Denied));
             assert!(matches!(ticket.try_take(), Some(CardEnd::Denied)));
+        }
+    }
+
+    #[test]
+    fn a_whole_long_remote_command_can_receive_an_allow_proof() {
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        let long = "x".repeat(MAX_DISPLAY_CHARS + 1);
+        for (case, row, allowed) in [
+            (
+                "command",
+                CardRow::command(&[long.clone(), "last".into()]),
+                true,
+            ),
+            (
+                "target",
+                CardRow::new("Credential", long.clone(), RowKind::Target),
+                false,
+            ),
+        ] {
+            let card = card();
+            let pending = desk.state().insert(Pending {
+                card: card.clone(),
+                choices: Vec::new(),
+                local: None,
+                content: CardContent {
+                    rows: vec![row],
+                    ..CardContent::default()
+                },
+                auto_started: AtomicBool::new(false),
+                epoch: EPOCH,
+                status: Mutex::new(Status::Waiting),
+            });
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            let shown = &snapshot["questions"][0];
+            assert_eq!(shown["can_allow"], allowed, "{case}");
+            if allowed {
+                assert_eq!(shown["rows"][0]["value"], format!(r#"["{long}", "last"]"#));
+            }
+            assert_eq!(pending.finish(proof(&card), None), allowed, "{case}");
+            if !allowed {
+                assert!(pending.finish(CardEnd::Denied, None), "{case}");
+            }
         }
     }
 

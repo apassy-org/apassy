@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed
+
+- **Long commands from another Mac:** **Allow** now works for an execution request from another Mac when its command is longer than 2,000 characters. The card already showed the whole command, but Apassy kept **Allow** off.
+
 ## [0.5.25] - 2026-12-14
 
 ### Added
