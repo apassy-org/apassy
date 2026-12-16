@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed
+
+- **Agents page on the Mac:** the page shows the agents and the sidebar again. The text of the **Remote Agents** section made the page much taller than the window, so the window showed only an empty area.
+
 ## [0.5.25] - 2026-12-14
 
 ### Added

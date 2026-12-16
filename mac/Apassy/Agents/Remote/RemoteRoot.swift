@@ -126,6 +126,12 @@ struct RemoteSection: View {
             .padding(DS.s3)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.bar)
+            // The split view measures the minimum height of its column at a width near
+            // zero. There a text with a fixed vertical size wraps after each character, and
+            // the column became taller than the window: the whole window, with the sidebar,
+            // moved out of view. The section still gets its full height when it fits.
+            .frame(minHeight: 0, alignment: .top)
+            .clipped()
             .onChange(of: model.sessionRevision) { removal = nil }
             .confirmationDialog("Remove remote agent?", isPresented: Binding(
                 get: { removal != nil },
