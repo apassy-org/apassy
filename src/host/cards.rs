@@ -248,7 +248,7 @@ impl Pending {
             && action_targets_fit(&self.card.action)
             && self.content.rows.iter().all(|row| {
                 // `render` never cuts a remote command, so the display limit cannot hide
-                // part of it. The signed card bounds its size.
+                // part of it. `Card::parse` bounds its size (`MAX_CARD_BYTES`).
                 row.escaped_command
                     || !matches!(
                         row.kind,
