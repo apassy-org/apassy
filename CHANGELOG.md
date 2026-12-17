@@ -4,6 +4,13 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.26] - 2026-12-17
+
+### Fixed
+
+- **Long commands from another Mac:** **Allow** now works for an execution request from another Mac when its command is longer than 2,000 characters. The card already showed the whole command, but Apassy kept **Allow** off.
+- **Agents page on the Mac:** the page shows the agents and the sidebar again. The text of the **Remote Agents** section made the page much taller than the window, so the window showed only an empty area.
+
 ## [0.5.25] - 2026-12-14
 
 ### Added
