@@ -65,6 +65,11 @@ def timestamp(value):
     return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
 
 
+# GitHub records the step times and the artifact time with different clocks, in whole
+# seconds. The artifact of 0.5.26 was created 1 s after its upload step completed.
+UPLOAD_CLOCK_SLACK = datetime.timedelta(seconds=5)
+
+
 def resolve_artifact(run, repository, commit, run_id, attempt=None):
     outputs = validate_run(run, repository, commit, run_id, attempt)
     latest = run["run_attempt"]
@@ -107,8 +112,9 @@ def resolve_artifact(run, repository, commit, run_id, attempt=None):
             raise ValueError("missing or ambiguous artifact upload step")
         upload = uploads[0]
         if (upload["status"] != "completed" or upload["conclusion"] != "success"
-                or not (timestamp(upload["started_at"]) <= timestamp(artifact["created_at"])
-                        <= timestamp(upload["completed_at"]))):
+                or not (timestamp(upload["started_at"]) - UPLOAD_CLOCK_SLACK
+                        <= timestamp(artifact["created_at"])
+                        <= timestamp(upload["completed_at"]) + UPLOAD_CLOCK_SLACK)):
             raise ValueError("artifact does not match the successful upload step")
         if artifact["expired"] is False:
             eligible.append((number, artifact))
