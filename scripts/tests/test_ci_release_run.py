@@ -156,6 +156,18 @@ class ReleaseRunTests(unittest.TestCase):
             self.resolve(numbers=(1,), jobs=[job])
         with self.assertRaises(ValueError):
             self.resolve(artifacts=[{**self.artifact(1), "created_at": "2026-11-02T11:00:00Z"}])
+        for created in ("2026-11-02T09:59:54Z", "2026-11-02T10:00:08Z"):
+            with self.subTest(created=created), self.assertRaises(ValueError):
+                self.resolve(numbers=(1,), artifacts=[{**self.artifact(1), "created_at": created}])
+
+    def test_artifact_time_allows_clock_slack_around_the_upload_step(self):
+        # 0.5.26: the step completed at 09:25:28Z and the artifact has 09:25:29Z.
+        for created in ("2026-11-02T09:59:55Z", "2026-11-02T10:00:03Z",
+                        "2026-11-02T10:00:07Z"):
+            with self.subTest(created=created):
+                result = self.resolve(
+                    numbers=(1,), artifacts=[{**self.artifact(1), "created_at": created}])
+                self.assertEqual(result["artifact_id"], "101")
 
     def test_missing_and_expired_artifacts_are_rejected(self):
         for items in ([], [{**self.artifact(1), "expired": True}]):
