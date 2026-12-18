@@ -29,10 +29,21 @@ struct MainWindow: View {
     @Environment(NoticesModel.self) private var notices: NoticesModel?
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var automaticUnlock = AutomaticUnlock()
 
     private struct CredentialFilter: Equatable {
         let kind: CredentialKind?
         let folder: FolderFilter?
+    }
+
+    private struct SessionMark: Equatable {
+        let state: Session.State?
+        let vault: String?
+    }
+
+    private var sessionMark: SessionMark {
+        SessionMark(state: model.session?.state, vault: model.session?.vault?.path)
     }
 
     var body: some View {
@@ -48,6 +59,16 @@ struct MainWindow: View {
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
             if state != .unlocked { route = .credentials }
+        }
+        .onChange(of: sessionMark, initial: true) { _, mark in
+            automaticUnlock.observe(mark.state, vault: mark.vault)
+        }
+        .onChange(of: model.isLocking) { _, locking in
+            if locking { automaticUnlock.ownerLocked() }
+        }
+        .onChange(of: appearsActive, initial: true) { _, active in
+            let requested = active && router?.takeMainRequest() == true
+            automaticUnlock.windowActive(active, busy: model.isWorking, requested: requested)
         }
         .onChange(of: router?.route, initial: true) { _, destination in
             guard let destination else { return }
@@ -92,7 +113,8 @@ struct MainWindow: View {
         case .credentials:
             if model.session?.state == .locked {
                 domainColumns(
-                    LockedView(model: model).navigationSubtitle(temporaryDataSubtitle),
+                    LockedView(model: model, automaticUnlock: $automaticUnlock)
+                        .navigationSubtitle(temporaryDataSubtitle),
                     minDetailWidth: DS.detailMin
                 )
             } else {

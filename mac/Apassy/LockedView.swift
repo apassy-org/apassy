@@ -3,6 +3,7 @@ import SwiftUI
 
 struct LockedView: View {
     let model: SessionModel
+    var automaticUnlock: Binding<AutomaticUnlock>?
 
     var body: some View {
         ContentUnavailableView {
@@ -20,7 +21,9 @@ struct LockedView: View {
                 Text("Agents’ requests wait until you unlock.")
             }
         } actions: {
-            if !model.isLocking { UnlockView(model: model, offersSyncedVaults: true) }
+            if !model.isLocking {
+                UnlockView(model: model, offersSyncedVaults: true, automaticUnlock: automaticUnlock)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("All credentials")

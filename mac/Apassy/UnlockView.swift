@@ -4,6 +4,8 @@ import SwiftUI
 struct UnlockView: View {
     let model: SessionModel
     var offersSyncedVaults = false
+    /// The main window passes this, so Touch ID starts when the owner comes to the locked window.
+    var automaticUnlock: Binding<AutomaticUnlock>?
     @State private var passphrase = ""
     @State private var showPassphrase = false
     @State private var offersRecovery = false
@@ -16,6 +18,11 @@ struct UnlockView: View {
 
     private var showsField: Bool {
         showPassphrase || !passphrase.isEmpty || !offersTouchID || model.error == .needsPassphrase
+    }
+
+    private var startsTouchID: Bool {
+        automaticUnlock?.wrappedValue.isArmed == true && model.session?.state == .locked
+            && !showsField && !model.isWorking && !showForgot
     }
 
     var body: some View {
@@ -58,6 +65,12 @@ struct UnlockView: View {
             }
         }
         .onDisappear { passphrase = "" }
+        .onChange(of: startsTouchID, initial: true) {
+            guard startsTouchID, let automaticUnlock else { return }
+            automaticUnlock.wrappedValue.observe(model.session?.state, vault: model.session?.vault?.path)
+            guard automaticUnlock.wrappedValue.take() else { return }
+            Task { await model.unlockTouchID() }
+        }
         .onChange(of: showsField, initial: true) { passphraseFocused = showsField }
         .onChange(of: model.error, initial: true) {
             if model.error == .wrongPassphrase { offersRecovery = true }

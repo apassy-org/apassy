@@ -55,6 +55,9 @@ pub(super) enum Target {
         digest: String,
         device: String,
         kind: RemoteKind,
+        /// The owner check of Allow once starts by itself when the panel shows the card
+        /// ([`run_starts_automatically`]). Only a run card can have it.
+        automatic: bool,
     },
 }
 
@@ -244,6 +247,34 @@ impl Target {
             } => choice.is_some(),
             _ => true,
         }
+    }
+
+    /// The asking computer and the run digest of a card that starts by itself. The check
+    /// starts once for each of them, also when the asker posts the same run again under a
+    /// new relay `qid` (ADR 0030, amendment of 2026-12-02).
+    pub(super) fn automatic_run(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Remote {
+                device,
+                digest,
+                kind: RemoteKind::Run(Some(_)),
+                automatic: true,
+                ..
+            } => Some((device.as_str(), digest.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Whether the owner check of Allow once starts by itself when the panel shows the card.
+    pub(super) fn starts_automatically(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                kind: RemoteKind::Run(Some(_)),
+                automatic: true,
+                ..
+            }
+        )
     }
 
     pub(super) fn read_only(&self) -> bool {
@@ -745,6 +776,11 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         .and_then(|choice| remote_owner_action(&remote.question, choice))
         .unwrap_or(OwnerAction::OpenCliSession);
     let device = remote.asker().to_owned();
+    let automatic = run_starts_automatically(
+        choice.is_some(),
+        &remote.question.card,
+        &remote.question.run.question,
+    );
     let card = remote.question.card;
     let target = Target::Remote {
         source,
@@ -753,6 +789,7 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         digest: card.digest.clone(),
         device,
         kind: RemoteKind::Run(choice),
+        automatic,
     };
     let mut rows = Vec::new();
     remote_run_rows(&card, &mut rows);
@@ -770,6 +807,36 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
             ..CardContent::default()
         },
     )
+}
+
+/// Whether the card of a run from another computer starts its owner check by itself: when
+/// the card offers Allow and the run is no cloud run (owner decision 2026-12-18, "zostaw
+/// kliknięcie tylko dla agentów z chmury"; ADR 0030). The check answers as a click on Allow
+/// would.
+fn run_starts_automatically(
+    can_allow: bool,
+    card: &crate::questions::envelope::Card,
+    run: &crate::broker::approvals::QuestionInfo,
+) -> bool {
+    can_allow && !is_cloud_run(card, run)
+}
+
+/// A run of a cloud agent, as far as this computer can tell. A card v2 names the kind of
+/// reason; a card v1, which every Mac publishes now, does not. A cloud run has no folder of
+/// the asking computer: its card shows a fixed label there (`CloudContext::card_cwd`,
+/// which starts with `CLOUD_CARD_CWD_START`), and an older one showed the root. The folder
+/// of a local run is an absolute path, or empty for a connector operation of a local agent
+/// (`apassy_use_credential`, a mail task); both start by themselves.
+fn is_cloud_run(
+    card: &crate::questions::envelope::Card,
+    run: &crate::broker::approvals::QuestionInfo,
+) -> bool {
+    use crate::broker::CLOUD_CARD_CWD_START;
+    use crate::broker::route_diagnostics::ReasonKind;
+    run.reason == ReasonKind::CloudAgent
+        || card.reason_kind() == Some(ReasonKind::CloudAgent)
+        || card.run.cwd.starts_with(CLOUD_CARD_CWD_START)
+        || card.run.cwd == "/"
 }
 
 fn remote_run_rows(card: &crate::questions::envelope::Card, rows: &mut Vec<CardRow>) {
@@ -822,6 +889,7 @@ fn remote_credential_card(source: AnswerSource, remote: RemoteCredential, left: 
             digest: remote.card.digest,
             device,
             kind: RemoteKind::Credential(c.fields.clone()),
+            automatic: false,
         },
         CardContent {
             rows,
@@ -854,6 +922,7 @@ fn remote_access_card(
         digest: remote.card.digest.clone(),
         device: remote.card.card.asker.name.clone(),
         kind: RemoteKind::Access(choices, state),
+        automatic: false,
     };
     let status = match state {
         RemoteAccessAnswerState::Open | RemoteAccessAnswerState::Submitting => {
@@ -907,6 +976,65 @@ mod tests {
     use crate::questions::access_request::{Action, Scope};
     use crate::vault::{Field, ItemDraft, SecretValue};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_remote_run_starts_by_itself_unless_it_is_a_cloud_run() {
+        use crate::broker::route_diagnostics::ReasonKind;
+        use crate::questions::envelope::Card;
+        let card = |cwd: &str, project: &str| {
+            let json = format!(
+                r#"{{"v":1,"qid":"q","asker":{{"device":"d","name":"n"}},"created_at":1,"run":{{"id":"1","agent":"a","command":["ls"],"cwd":{cwd},"env_names":[],"purpose":"","risk":"","user_request":"","request_source":"","agent_request":"","remember":null}},"question":{{"id":"1","item_ids":[],"items":[],"project":{project},"action":"read","production":false,"why":"","valid_answers":["once"]}},"digest":"x"}}"#,
+                cwd = serde_json::to_string(cwd).unwrap(),
+            );
+            Card::parse(json.as_bytes()).unwrap()
+        };
+        let project = r#"{"key":"k","label":"apassy"}"#;
+        let local = card("/Users/owner/Dev/apassy", project);
+        let local_run = local.to_run().unwrap();
+        let cloud_label = card("(the cloud agent, not on this Mac)", "null");
+        let linux_cloud_label = card("(the cloud agent, not on this computer)", "null");
+        // A connector operation of a local agent has no folder.
+        let no_folder = card("", "null");
+        let root = card("/", "null");
+        // Every Mac publishes card v1. A card v2 names the kind of reason.
+        let mut cloud_reason = local_run.clone();
+        cloud_reason.question.reason = ReasonKind::CloudAgent;
+        let v2_cloud = Card::from_run_with_version("q", "d", "n", 1, &cloud_reason, 2);
+        let mut hook_reason = local_run.clone();
+        hook_reason.question.reason = ReasonKind::HookFlags;
+        let v2_local = Card::from_run_with_version("q", "d", "n", 1, &hook_reason, 2);
+        for (case, can_allow, card, expected) in [
+            ("a local run of card v1", true, &local, true),
+            ("a local run of card v2", true, &v2_local, true),
+            ("a local connector operation", true, &no_folder, true),
+            ("no Allow", false, &local, false),
+            (
+                "the fixed folder label of a cloud run",
+                true,
+                &cloud_label,
+                false,
+            ),
+            (
+                "the label of a cloud run on Linux",
+                true,
+                &linux_cloud_label,
+                false,
+            ),
+            ("the root folder", true, &root, false),
+            ("a card v2 that names a cloud run", true, &v2_cloud, false),
+        ] {
+            let run = card.to_run().unwrap();
+            assert_eq!(
+                run_starts_automatically(can_allow, card, &run.question),
+                expected,
+                "{case}"
+            );
+        }
+        // The run itself can say that it is a cloud run.
+        let mut run = local_run;
+        run.question.reason = ReasonKind::CloudAgent;
+        assert!(!run_starts_automatically(true, &local, &run.question));
+    }
 
     fn draft(title: &str) -> ItemDraft {
         ItemDraft {

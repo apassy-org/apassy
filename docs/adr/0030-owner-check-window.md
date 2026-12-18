@@ -319,3 +319,48 @@ window shows it, and the window shows above every app.
   panel moves above them (pop-up menu level, every Space). Linux keeps always on top.
 - Not established by tests: physical Touch ID, the window over another app's
   full-screen Space, and Spaces behavior need a run on a signed app.
+
+## Amendment — 2026-12-18: Touch ID at once
+
+Owner decision (2026-12-18: "tak, Touch ID od razu po pokazaniu karty. to samo dla odblokowywania
+aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
+
+- The execution card of a run from another computer starts its check by itself, and answers as
+  a click on Allow would, unless the run is a cloud run (owner, 2026-12-18: "zostaw kliknięcie
+  tylko dla agentów z chmury"). Every Mac publishes card v1, which names no kind of reason, so
+  the receiving computer counts as a cloud run: a card v2 that names one, a run whose reason is
+  one, and a card whose folder is the fixed label of a cloud run (`CloudContext::card_cwd`, it
+  starts with `CLOUD_CARD_CWD_START`) or the root `/` that an older Mac showed. The folder of a
+  local run is an absolute path, or empty for a connector operation of a local agent; both start
+  by themselves. For
+  these cards this replaces the rule of 2026-12-02, which started only a card v2 with an
+  eligible reason and never a run that labels an unknown credential. Before, `CardDesk`
+  started no local card, so such a card always waited for a click on Allow. Access, mail,
+  connect and credential cards keep their buttons.
+- A browser, AutoFill or platform card that arrives during such an automatic check ends its
+  prompt and goes first, so a touch meant for the new card cannot answer the other computer's
+  request. The check starts once for each asking computer and run digest in a vault session,
+  also when the run comes again under a new relay `qid`.
+- The automatic check of a card starts as soon as the request panel shows it. It no longer waits
+  until the owner scrolled to the last target, and the first request no longer waits one second.
+  The Touch ID text describes the request as before; the card keeps the whole command, and the
+  owner can scroll it while Touch ID waits.
+  Accepted risk: the owner can allow a command whose end they did not see. Allow, after a cancel
+  or without an automatic check, still waits until the last target was visible.
+- A request that follows an earlier owner check in the panel, or a vault unlock, still waits about
+  one second, so one touch cannot answer two of them.
+- The lock screen of the main window starts Touch ID unlock once when the owner comes to the
+  locked window: the window opens, or becomes active again after the owner left it, while the
+  vault is locked; also after the owner switches to another vault. It does not start after a lock
+  while the owner uses the window (Lock, the timer, the CLI), nor when the main window becomes
+  active within 2 seconds of the owner's Lock in the menu bar or Settings (an owner who comes to
+  the window later starts it), nor for a window that the core brings up for a CLI command
+  (`apassy unlock`, `show`, `open`) or the browser extension: an agent can run those. Such a
+  request marks the next activation of the main window within 10 seconds, once. After a cancel, it starts again only when the owner leaves the window
+  and comes back. It starts only for a vault with Touch ID unlock turned on, and not after the
+  owner chose the passphrase.
+- Consequence: when the owner comes to the locked window while a run waits, two touches about one
+  second apart, with no click, unlock the vault and allow the run. The panel shows the request
+  during the second check.
+- Unchanged: an answer to a request of another computer always needs a fresh check; vault unlock
+  is always fresh; the unlock of the request panel and of Quick Access waits for a click.

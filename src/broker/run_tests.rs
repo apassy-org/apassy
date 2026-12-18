@@ -120,6 +120,7 @@ fn a_cloud_card_shows_no_folder_of_the_agent() {
         card,
         concat!("(the cloud agent, not on this ", crate::computer!(), ")")
     );
+    assert!(card.starts_with(super::CLOUD_CARD_CWD_START));
     assert!(!card.contains('\n') && !card.contains("Approved") && !card.contains("/work"));
     let empty = CloudContext {
         agent_cwd: None,

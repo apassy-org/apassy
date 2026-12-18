@@ -833,6 +833,14 @@ fn open_access(
 #[derive(Clone)]
 pub(crate) struct AnswerSource(Weak<Shared>);
 
+#[cfg(all(feature = "host", test))]
+impl AnswerSource {
+    /// A source without a worker, for card tests: every answer fails as `Gone`.
+    pub(crate) fn gone() -> Self {
+        Self(Weak::new())
+    }
+}
+
 #[cfg(feature = "host")]
 impl AnswerSource {
     pub(crate) fn run(&self, id: u64) -> Result<RemoteAnswering, AnswerError> {
