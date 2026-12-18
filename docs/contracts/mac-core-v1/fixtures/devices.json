@@ -31,7 +31,7 @@
             "id": "q:t_7k2m5q4x3c:9",
             "name": "Apple Watch",
             "kind": "watch",
-            "answers": "Access requests: Allow Once and Deny.",
+            "answers": "Runs and access requests: Allow Once and Deny. Never deletes.",
             "state": "offline",
             "last_seen": null,
             "removable": true,
