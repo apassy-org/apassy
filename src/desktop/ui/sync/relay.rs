@@ -1638,7 +1638,7 @@ impl DesktopApp {
                         Ok(()) => {
                             let text = match add.handoff.as_ref() {
                                 Some((_, _, name, true)) => format!(
-                                    "Connected. {} can now allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access.",
+                                    "Connected. {} can now allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access.",
                                     crate::questions::device_link::watch_label(name)
                                 ),
                                 Some((_, _, name, false)) => format!(
@@ -6399,7 +6399,7 @@ pub(crate) fn watch_confirm_title(name: &str) -> String {
 }
 
 /// What a watch can do, under [`watch_confirm_title`].
-pub(crate) const WATCH_CONFIRM_LINE: &str = "This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access.";
+pub(crate) const WATCH_CONFIRM_LINE: &str = "This watch can allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access.";
 
 /// Whether the `device_name` of a link ends in the marker and key of an Apple Watch.
 pub(crate) fn link_is_watch(device_name: &str) -> bool {

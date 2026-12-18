@@ -279,6 +279,8 @@ pub fn remove_team_file(config: &RelayConfig, id: &TeamId) -> RelayResult<()> {
         with(".pre-v7.tmp"),
         with(".pre-v8"),
         with(".pre-v8.tmp"),
+        with(".pre-v9"),
+        with(".pre-v9.tmp"),
     ];
     for file in std::iter::once(path.clone().into_os_string()).chain(extra) {
         match std::fs::remove_file(&file) {

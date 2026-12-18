@@ -1245,6 +1245,57 @@ fn ask_mode_waits_for_the_owner() {
     assert_eq!(code(&run(&fx, &fx.project, "echo no")), "approval_denied");
 }
 
+/// The question of the real run producer (`src/broker/run.rs`) carries the certainty of
+/// its argv by the formula of relay-questions-v1 section 22.3:
+/// `classify_certain(command, &Analysis::default())` is `Some`. A known read is certain,
+/// a shell text is not; the watch policy reads the same value.
+#[test]
+fn a_run_question_carries_the_certainty_of_its_argv() {
+    use apassy::broker::action_kind::classify_certain;
+    use apassy::broker::shell_risk::Analysis;
+    use apassy::questions::watch_run::RunPolicy;
+    let fx = fixture(ExecMode::Ask, Duration::from_secs(10));
+    let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    for (command, known) in [
+        (argv(&["ls"]), true),
+        (argv(&["/bin/sh", "-c", "echo synthetic"]), false),
+    ] {
+        assert_eq!(
+            classify_certain(&command, &Analysis::default()).is_some(),
+            known,
+            "{command:?}"
+        );
+        let approvals = Arc::clone(fx.broker.approvals());
+        let denier = std::thread::spawn(move || {
+            let pending = first_pending(&approvals);
+            approvals.deny(pending.id);
+            pending
+        });
+        let response = client::send(
+            &fx.socket,
+            &fx.token,
+            Action::Run {
+                access_request_id: None,
+                codes: Default::default(),
+                items: vec![fx.item_id],
+                command: command.clone(),
+                cwd: fx.project.display().to_string(),
+                purpose: "Test the certainty of the command.".into(),
+                path: Some("/usr/bin:/bin".into()),
+                user_request: Some("Test the certainty of the command.".into()),
+            },
+        )
+        .expect("broker answer");
+        assert_eq!(code(&response), "approval_denied");
+        let pending = denier.join().expect("denier");
+        assert_eq!(pending.command, command);
+        assert_eq!(pending.question.action_known, known, "{command:?}");
+        assert!(!pending.question.mail && !pending.question.capture);
+        let policy = RunPolicy::of(&pending.question).expect("a run has a policy");
+        assert_eq!(policy.action_known, known, "{command:?}");
+    }
+}
+
 #[test]
 fn ask_mode_times_out_without_a_decision() {
     let fx = fixture(ExecMode::Ask, Duration::from_millis(300));

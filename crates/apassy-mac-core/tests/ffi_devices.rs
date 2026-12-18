@@ -360,7 +360,10 @@ fn pairs_phone_and_watch_and_revokes_them_after_the_owner_selects_remove() {
     });
     let rows = snapshot["devices"].as_array().unwrap();
     let watch = rows.iter().find(|row| row["id"] == watch_id).unwrap();
-    assert_eq!(watch["answers"], "Access requests: Allow Once and Deny.");
+    assert_eq!(
+        watch["answers"],
+        "Runs and access requests: Allow Once and Deny. Never deletes."
+    );
     assert_eq!(watch["parent"], phone_id);
     assert_eq!(rows[0]["state"], "this_mac");
 

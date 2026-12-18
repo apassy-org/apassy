@@ -3955,7 +3955,7 @@ fn connect_watch_from_devices(relay_sync: bool) {
     a.relay_settle_for_test();
     assert_eq!(
         a.status_text,
-        "Connected. Test Watch (Apple Watch) can now allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access.",
+        "Connected. Test Watch (Apple Watch) can now allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access.",
         "{}",
         a.status_text
     );

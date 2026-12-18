@@ -36,7 +36,7 @@ struct DevicesTests {
                 #expect(snapshot.devices.first?.removable == false)
                 #expect(snapshot.devices[1].lastSeen == 1764875000)
                 #expect(snapshot.devices[2].parent == snapshot.devices[1].id)
-                #expect(snapshot.devices[2].answers == "Access requests: Allow Once and Deny.")
+                #expect(snapshot.devices[2].answers == "Runs and access requests: Allow Once and Deny. Never deletes.")
                 let linux = try #require(snapshot.devices.first { $0.kind == .linux })
                 #expect(linux.removable == false)
                 #expect(linux.answers == "Syncs a vault. Disconnect it in the existing Vault Sync settings.")

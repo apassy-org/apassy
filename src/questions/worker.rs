@@ -45,7 +45,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::answer::{AnswerError, OpenedQuestion, Unreadable, answer_from_mac, open_question};
+use super::answer::{
+    AnswerError, OpenedQuestion, SettleReading, Unreadable, answer_from_mac, open_question,
+    read_settle,
+};
 use super::client::{
     AnswerReceipt, AnswerRecord, MAX_WAIT, QuestionList, QuestionRecord, QuestionsClient,
     QuestionsError,
@@ -61,17 +64,23 @@ use super::envelope::{
 };
 use super::feed::FeedState;
 use super::feed_reader::{OtherMac, OtherMacs, Reader as FeedReader};
+use super::watch_run::{
+    CARD_EXT_V, ExtensionPlaintext, MAX_SETTLE_DEVICE_NAME_BYTES, PostedQuestion, RunPolicy,
+    SettleSigned, SettleV2, WatchAnswerKind, WatchAnswerV2, WatchPolicy, ext_aad, hash_of_hex, hex,
+    policy_hash, policy_message, settle_message, shorten_device_name,
+};
 use crate::broker::SharedVault;
 use crate::broker::approvals::{
-    ApprovalOutcome, ApprovalQueue, ApprovalRefusal, CheckMethod, OwnerAction, OwnerAuthError,
-    OwnerCheck, OwnerGate, OwnerProof, PendingRun, RunEnd, StricterAnswer, verify_remote_answer,
+    AnswerBy, ApprovalOutcome, ApprovalQueue, ApprovalRefusal, CheckMethod, OwnerAction,
+    OwnerAuthError, OwnerCheck, OwnerGate, OwnerProof, PendingRun, RunEnd, StricterAnswer,
+    verify_remote_answer, verify_watch_answer,
 };
-use crate::companion::digest::question_digest_v2_hex;
+use crate::companion::digest::{question_digest_v2, question_digest_v2_hex};
 use crate::relay::membership::{
     FREE_RELAY_PATHS_END_VERSION, PathEnded, questions_membership, this_device, this_device_removed,
 };
-use crate::sync::decode_b64u;
 use crate::sync::relay_http::Cancel;
+use crate::sync::{decode_b64u, encode_b64u};
 use crate::vault::ItemEventKind;
 use crate::vault::access_answer_guard::AccessPostStatus;
 #[cfg(feature = "host")]
@@ -86,6 +95,12 @@ use crate::vault::{
 pub const QUESTION_WAIT: Duration = Duration::from_secs(300);
 /// The waits between two posts of a question that failed for a reason that can pass.
 const RETRY_WAITS: [u64; 5] = [2, 4, 8, 16, 30];
+/// The problem that Settings shows while the relay does not answer a post.
+const RELAY_SILENT: &str = concat!(
+    "The relay does not answer. Questions wait on this ",
+    crate::computer!(),
+    "."
+);
 /// With more than one open question, the reader asks for the answers of each this often.
 const SHORT_POLL_EVERY: Duration = Duration::from_secs(2);
 /// How often the poster reads the membership of the open vault again.
@@ -323,6 +338,71 @@ pub struct QuestionsView {
     /// The team and the Unix time of the last answer through the relay that took effect:
     /// the first round trip of "Move Approvals to Connect" (plan s7 unit M5).
     pub last_answer: Option<(String, u64)>,
+    /// The questions of other Macs that ended, with their checked settle, oldest first:
+    /// those received with a card extension, and those settled with a settle v2
+    /// (section 22.7). A question without either shows nothing, as before.
+    pub remote_settled: Vec<RemoteSettled>,
+}
+
+/// The end of a question of another Mac, as its settle says after this Mac checked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSettled {
+    pub qid: String,
+    pub agent: String,
+    /// The asking Mac, as its card names it.
+    pub asker: String,
+    /// The `outcome` of the verified settle; `None`: "Not confirmed".
+    pub outcome: Option<String>,
+    pub device_name: Option<String>,
+    /// `mac`, `iphone`, or `watch`.
+    pub device_kind: Option<String>,
+    /// When this Mac saw it (Unix seconds).
+    pub at: u64,
+}
+
+impl RemoteSettled {
+    fn of(question: &OpenedQuestion, reading: &SettleReading, at: u64) -> Self {
+        let (outcome, device_name, device_kind) = match reading {
+            SettleReading::Signed(settle) => (
+                Some(settle.outcome.as_str().to_owned()),
+                settle.device_name.clone(),
+                settle.device_kind.map(|kind| kind.as_str().to_owned()),
+            ),
+            SettleReading::Unsigned(body) => (
+                Some(body.outcome.clone()),
+                body.device_name.clone(),
+                body.device_kind.clone(),
+            ),
+            SettleReading::NotConfirmed => (None, None, None),
+        };
+        Self {
+            qid: question.record.qid.clone(),
+            agent: question.card.run.agent.clone(),
+            asker: question.card.asker.name.clone(),
+            outcome,
+            device_name,
+            device_kind,
+            at,
+        }
+    }
+
+    /// "Answered on DEVICE" (with "(Apple Watch)" after the name of a watch), "Expired",
+    /// or "Not confirmed. Check on ASKER." when the settle did not verify.
+    pub fn line(&self) -> String {
+        match (self.outcome.as_deref(), self.device_name.as_deref()) {
+            (Some("approved" | "denied"), Some(name)) => {
+                if self.device_kind.as_deref() == Some("watch") {
+                    format!("Answered on {}", super::device_link::watch_label(name))
+                } else {
+                    format!("Answered on {name}")
+                }
+            }
+            (Some("timed_out"), _) => "Expired".to_owned(),
+            (Some("replaced"), _) => "Replaced by a new question".to_owned(),
+            (Some(_), _) => format!("Ended on {}", self.asker),
+            (None, _) => format!("Not confirmed. Check on {}.", self.asker),
+        }
+    }
 }
 
 /// A question of another device of the vault, opened and checked (section 13): it shows
@@ -445,6 +525,8 @@ struct Remote {
     /// a credential card names both.
     vault_id: Option<String>,
     me: Option<String>,
+    /// The questions that ended, with their checked settle ([`QuestionsView::remote_settled`]).
+    settled: Vec<RemoteSettled>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -563,8 +645,17 @@ impl Remote {
                 continue;
             }
             match open_question(&pending.record, team_id, keys, devices, now) {
-                Ok(question) => {
+                Ok(mut question) => {
                     if let Some(known) = self.open.get_mut(&qid) {
+                        // A reader never downgrades a record that it received with a
+                        // valid extension (section 22.7): a relay that lists it again
+                        // without one does not make its settle v1 count.
+                        if question.extension.is_none()
+                            && known.question.card == question.card
+                            && known.question.record.expires_at == question.record.expires_at
+                        {
+                            question.extension = known.question.extension.clone();
+                        }
                         known.question = question;
                     } else {
                         self.next_id += 1;
@@ -616,7 +707,11 @@ impl Remote {
         for record in &list.questions {
             if record.state != "open" || record.expires_at <= now {
                 self.pending.remove(&record.qid);
-                self.open.remove(&record.qid);
+                if let Some(question) = self.open.remove(&record.qid)
+                    && record.state == "settled"
+                {
+                    self.note_settled(&question.question, record, keys, devices, now);
+                }
                 self.credentials.remove(&record.qid);
                 if let Some(request) = self.access.get_mut(&record.qid) {
                     if request.verified_settle(record, keys, devices) {
@@ -646,10 +741,15 @@ impl Remote {
                 continue;
             }
             if self.pending.contains_key(&record.qid) || self.pending.len() < MAX_PENDING {
+                let mut record = record.clone();
+                // An extension out of its form reads as none (section 22.3).
+                if !record.card_ext.as_ref().is_some_and(bounded_extension) {
+                    record.card_ext = None;
+                }
                 self.pending.insert(
                     record.qid.clone(),
                     PendingRemote {
-                        record: record.clone(),
+                        record,
                         reason: Unreadable::CouldNotRead,
                     },
                 );
@@ -666,6 +766,30 @@ impl Remote {
         self.since = deferred.map_or(next, |seq| next.min(seq.saturating_sub(1)).max(since));
         self.retry_pending(team_id, keys, devices, now);
         invalid || deferred.is_some()
+    }
+}
+
+impl Remote {
+    /// Keep the checked settle of a question of another Mac that ended
+    /// ([`QuestionsView::remote_settled`]): for a question received with an extension,
+    /// or settled with a settle v2. Without either, nothing changes from before.
+    fn note_settled(
+        &mut self,
+        question: &OpenedQuestion,
+        record: &QuestionRecord,
+        keys: &[QuestionKey],
+        devices: &[TrustedDevice],
+        now: u64,
+    ) {
+        let reading = read_settle(question, record, keys, devices);
+        if question.extension.is_none() && !matches!(reading, SettleReading::Signed(_)) {
+            return;
+        }
+        self.settled.retain(|settled| settled.qid != record.qid);
+        push_line(
+            &mut self.settled,
+            RemoteSettled::of(question, &reading, now),
+        );
     }
 }
 
@@ -1154,6 +1278,26 @@ fn bounded_remote(record: &QuestionRecord, now: u64) -> bool {
         && record.expires_at <= now.saturating_add(600)
 }
 
+/// A card extension within its bounds before it is kept: at most 1040 bytes sealed
+/// (section 22.9). [`open_question`] checks the rest.
+fn bounded_extension(ext: &super::client::WireSealed) -> bool {
+    valid_key_id(&ext.key_id)
+        && ext.nonce.len() == 16
+        && ext.ciphertext.len() <= super::watch_run::EXTENSION_CIPHERTEXT_BYTES.div_ceil(3) * 4
+}
+
+/// The capability that a list with `wait=0` gives (section 22.2): its `card_ext_v`.
+/// `None`, unknown, when the relay did not answer for a reason that can pass: a later
+/// try reads it again. `0` for any other failure: the question goes as body v1, and its
+/// post meets the real refusal (a `404` or a `410` of the path, say).
+fn capability_of(fetched: &Result<QuestionList, QuestionsError>) -> Option<u64> {
+    match fetched {
+        Ok(list) => Some(list.card_ext_v),
+        Err(error) if error.can_pass() => None,
+        Err(_) => Some(0),
+    }
+}
+
 /// An answer of this Mac to a question of another device, ready to send on a thread of
 /// its own ([`QuestionsWorker::answering`]). It holds the relay key of this Mac in memory
 /// while it lives.
@@ -1399,6 +1543,47 @@ struct Asked {
     /// each, in order. A device's next answer must have a later `time`, so a replayed or
     /// reordered answer never applies twice.
     applied: BTreeMap<String, Vec<(u64, &'static str)>>,
+    /// The watch policy published with the question (section 22.3), kept next to the
+    /// digest and fixed at publication. `None`: posted as body v1, settle v1.
+    published: Option<Published>,
+    /// The sealed card extension of a body v2, for a retry with the same bytes.
+    ext: Option<Sealed>,
+    /// The watch policy of a question whose capability read did not get an answer
+    /// (section 22.2): nothing of it went to the relay yet, and its next try reads the
+    /// capability again before it posts. `None` once that try decided the body: body v2
+    /// with `published`, or body v1 with no policy.
+    unpublished: Option<RunPolicy>,
+}
+
+/// The watch policy that this Mac published with a question (relay-questions-v1 section
+/// 22.3). A call that joins the run never changes it.
+#[derive(Debug, Clone)]
+struct Published {
+    policy: RunPolicy,
+    /// The policy hash `H`.
+    hash: [u8; 32],
+    /// This Mac's `trusted_device.uuid`, the `asker` of the extension.
+    asker: String,
+}
+
+/// A signed settle v2 that the relay did not take for a reason that can pass: the same
+/// sealed bytes go again (section 22.7).
+struct PendingSettle {
+    sealed: Sealed,
+    expires_at: u64,
+    tries: usize,
+    next_try: Instant,
+}
+
+/// How often a settle v2 goes again at most.
+const SETTLE_TRIES: usize = 5;
+
+/// The device that a settle names (section 9.4): its UUID, name, and kind (`mac`,
+/// `iphone`, or `watch`).
+struct SettleDevice<'a> {
+    uuid: &'a str,
+    name: &'a str,
+    kind: &'a str,
 }
 
 impl Asked {
@@ -1434,6 +1619,12 @@ pub(super) struct State {
     /// The hosted relay ended the questions of this team for good (`410`): no call to it
     /// while the vault asks through it.
     ended: Option<(String, PathEnded)>,
+    /// The `card_ext_v` of the latest `GET /v1/questions` result of the session
+    /// (section 22.2). `None` until a list answered: the poster reads one before it posts
+    /// a question with a policy. A `400` to one body v2 does not change it.
+    card_ext_v: Option<u64>,
+    /// The signed settles v2 that go again, by `qid`.
+    unsettled: BTreeMap<String, PendingSettle>,
 }
 
 pub(super) struct Shared {
@@ -1753,11 +1944,10 @@ struct Reading {
 enum Verdict {
     /// It did not count, with the reason for Activity.
     Refused { device: String, reason: String },
-    /// It took effect and ends the question.
+    /// It took effect and ends the question: the queue recorded `by` with it.
     Settled {
         outcome: SettleOutcome,
-        device: TrustedDevice,
-        kind: &'static str,
+        by: AnswerBy,
     },
     /// It took effect and the question still waits (a correction).
     Corrected,
@@ -1808,6 +1998,8 @@ impl Shared {
             state.local_only.clear();
             state.environment.clear();
             state.checked_at = None;
+            state.card_ext_v = None;
+            state.unsettled.clear();
             state.active.take()
         };
         if let Some(active) = active {
@@ -1937,6 +2129,8 @@ impl Shared {
             let mut state = lock(&self.state);
             state.asked.clear();
             state.local_only.clear();
+            state.card_ext_v = None;
+            state.unsettled.clear();
             state.active.replace(active.clone())
         };
         if let Some(old) = old {
@@ -2008,7 +2202,7 @@ impl Shared {
                 state.local_only.remove(&end.id);
                 match state.asked.get_mut(&end.id) {
                     Some(asked) if asked.applying => {
-                        asked.ended = Some(end);
+                        asked.ended = Some(end.clone());
                         None
                     }
                     Some(_) => state.asked.remove(&end.id),
@@ -2083,6 +2277,7 @@ impl Shared {
                 Next::Nothing => {}
             }
         }
+        self.retry_settles(&active);
         self.publish();
     }
 
@@ -2134,7 +2329,7 @@ impl Shared {
             );
             return;
         }
-        let (key, team_item) = {
+        let (key, team_item, watch) = {
             let mut guard = lock(&self.vault);
             let Some(vault) = Self::vault_of(&mut guard, active) else {
                 return;
@@ -2145,7 +2340,14 @@ impl Shared {
                 .item_ids
                 .iter()
                 .any(|item| vault.item_home(*item).is_ok_and(|home| home.is_some()));
-            (key, team_item)
+            // A live `watch` row with a device number in this team (section 22.2).
+            let watch = vault.trusted_devices().is_ok_and(|devices| {
+                devices.iter().any(|device| {
+                    device.kind == TrustedDeviceKind::Watch
+                        && device.relay_devices.contains_key(&active.team_id)
+                })
+            });
+            (key, team_item, watch)
         };
         let Some(key) = key else {
             return;
@@ -2188,6 +2390,26 @@ impl Shared {
         let Some(sealed) = Sealed::new(&key, &aad, &plaintext) else {
             return;
         };
+        // Body v2 only with a live watch row, a policy, and a relay that announced
+        // `card_ext_v` 1 (section 22.2); the capability is read only then, so a vault
+        // without a watch posts exactly as before. A read without an answer leaves the
+        // capability unknown: the question keeps its policy unpublished and posts
+        // nothing now, and its next try reads the capability again (`decide_body`).
+        let mut unpublished = None;
+        let publication = match RunPolicy::of(&run.question).filter(|_| watch) {
+            Some(policy) => match self.card_ext_v(active) {
+                Some(CARD_EXT_V) => self
+                    .publication(active, &key, &qid, to, expires_at, &card.digest, policy)
+                    .filter(|(_, ext)| ext.nonce != sealed.nonce),
+                Some(_) => None,
+                None => {
+                    unpublished = Some(policy);
+                    None
+                }
+            },
+            None => None,
+        };
+        let (published, ext) = publication.unzip();
         if let Some(old) = &replaces {
             self.settle(active, old, SettleOutcome::Replaced, None, Some(&qid));
         }
@@ -2210,14 +2432,140 @@ impl Shared {
                 ended: None,
                 finished: false,
                 applied: BTreeMap::new(),
+                published,
+                ext,
+                unpublished,
             },
         );
         self.post(active, run.id);
     }
 
+    /// The relay's `card_ext_v` (section 22.2): the value of the latest list result of
+    /// the session, or, before the first one, of a list with `wait=0` now. `None` when
+    /// that list got no answer for a reason that can pass (`capability_of`): it stays
+    /// unknown, and the next try reads it again.
+    fn card_ext_v(&self, active: &Active) -> Option<u64> {
+        if let Some(known) = lock(&self.state).card_ext_v {
+            return Some(known);
+        }
+        let since = lock(&self.remote).since;
+        let fetched = active.client.list(since, Duration::ZERO);
+        if let Ok(list) = &fetched {
+            self.note_card_ext_v(active, list.card_ext_v);
+        }
+        capability_of(&fetched)
+    }
+
+    /// The body of a question whose policy waits for the capability (`unpublished`),
+    /// before its post: with `card_ext_v` 1 its extension is sealed now (body v2), with
+    /// another value it goes as body v1 with no policy. `false` when the capability is
+    /// still unknown: the question plans its next try, as a post that did not pass,
+    /// and nothing goes. `true` for every other question.
+    fn decide_body(&self, active: &Active, run_id: u64) -> bool {
+        let waiting = lock(&self.state).asked.get(&run_id).and_then(|asked| {
+            asked.unpublished.clone().map(|policy| {
+                (
+                    policy,
+                    asked.key.clone(),
+                    asked.qid.clone(),
+                    asked.to,
+                    asked.expires_at,
+                    asked.digest.clone(),
+                    asked.card.nonce.clone(),
+                )
+            })
+        });
+        let Some((policy, key, qid, to, expires_at, digest, nonce)) = waiting else {
+            return true;
+        };
+        let Some(capability) = self.card_ext_v(active) else {
+            let mut state = lock(&self.state);
+            if let Some(asked) = state.asked.get_mut(&run_id) {
+                let wait = RETRY_WAITS[asked.tries.min(RETRY_WAITS.len() - 1)];
+                asked.tries += 1;
+                asked.next_try = Instant::now() + Duration::from_secs(wait);
+            }
+            drop(state);
+            lock(&self.view).problem = Some(RELAY_SILENT.to_owned());
+            return false;
+        };
+        let publication = if capability == CARD_EXT_V {
+            self.publication(active, &key, &qid, to, expires_at, &digest, policy)
+                .filter(|(_, ext)| ext.nonce != nonce)
+        } else {
+            None
+        };
+        let mut state = lock(&self.state);
+        match state.asked.get_mut(&run_id) {
+            Some(asked) if asked.qid == qid && asked.unpublished.is_some() => {
+                asked.unpublished = None;
+                (asked.published, asked.ext) = publication.unzip();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep the `card_ext_v` of a list result of the session of `active`.
+    fn note_card_ext_v(&self, active: &Active, card_ext_v: u64) {
+        let mut state = lock(&self.state);
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|now| now.team_id == active.team_id && now.epoch == active.epoch)
+        {
+            state.card_ext_v = Some(card_ext_v);
+        }
+    }
+
+    /// Sign `policy` for the question `qid` with this Mac's `sign_key` and seal its card
+    /// extension (section 22.3). `None` when it cannot be made: the question then goes
+    /// as body v1, with no policy.
+    #[allow(clippy::too_many_arguments)]
+    fn publication(
+        &self,
+        active: &Active,
+        key: &QuestionKey,
+        qid: &str,
+        to: &str,
+        expires_at: u64,
+        digest: &str,
+        policy: RunPolicy,
+    ) -> Option<(Published, Sealed)> {
+        let digest = hash_of_hex(digest)?;
+        let key_id = key.key_id();
+        let posted = PostedQuestion {
+            team_id: &active.team_id,
+            qid,
+            key_id: &key_id,
+            to,
+            asker: &active.me.uuid,
+            digest: &digest,
+            expires_at,
+        };
+        let message = policy_message(&posted, &policy);
+        let signature = active.client.sign(&message).ok()?;
+        let plaintext = ExtensionPlaintext::new(&posted, &policy, &signature)
+            .to_padded()
+            .ok()?;
+        let aad = ext_aad(&active.team_id, qid, &key_id, to, expires_at);
+        let sealed = Sealed::new(key, &aad, &plaintext)?;
+        Some((
+            Published {
+                hash: policy_hash(&message),
+                policy,
+                asker: active.me.uuid.clone(),
+            },
+            sealed,
+        ))
+    }
+
     /// Post the card of the question of `run_id`, or plan the next try.
     fn post(&self, active: &Active, run_id: u64) {
-        let Some((qid, expires_at, card, to, agent)) =
+        if !self.decide_body(active, run_id) {
+            return;
+        }
+        let Some((qid, expires_at, card, to, agent, ext)) =
             lock(&self.state).asked.get(&run_id).map(|asked| {
                 (
                     asked.qid.clone(),
@@ -2225,12 +2573,38 @@ impl Shared {
                     asked.card.clone(),
                     asked.to,
                     asked.agent.clone(),
+                    asked.ext.clone(),
                 )
             })
         else {
             return;
         };
-        let result = active.client.post_question(&qid, to, expires_at, &card);
+        let result = match &ext {
+            Some(ext) => active
+                .client
+                .post_question_with_ext(&qid, to, expires_at, &card, ext),
+            None => active.client.post_question(&qid, to, expires_at, &card),
+        };
+        // A relay that refuses body v2 with `400` stored nothing: drop the policy of
+        // this question only, and post the same `qid`, card, and nonce as body v1
+        // (section 22.2). The question then gets settle v1. The capability stays: the
+        // `400` can have another reason, and the next list result decides it.
+        let result = match result {
+            Err(error) if ext.is_some() && error.status() == Some(400) => {
+                {
+                    let mut state = lock(&self.state);
+                    match state.asked.get_mut(&run_id) {
+                        Some(asked) if asked.qid == qid => {
+                            asked.ext = None;
+                            asked.published = None;
+                        }
+                        _ => return,
+                    }
+                }
+                active.client.post_question(&qid, to, expires_at, &card)
+            }
+            other => other,
+        };
         // A retry of a post that landed gets `409 conflict`: the question is posted.
         let posted = match &result {
             Ok(_) => true,
@@ -2273,14 +2647,7 @@ impl Shared {
             asked.tries += 1;
             asked.next_try = Instant::now() + Duration::from_secs(wait);
             drop(state);
-            lock(&self.view).problem = Some(
-                concat!(
-                    "The relay does not answer. Questions wait on this ",
-                    crate::computer!(),
-                    "."
-                )
-                .to_owned(),
-            );
+            lock(&self.view).problem = Some(RELAY_SILENT.to_owned());
             return;
         }
         state.asked.remove(&run_id);
@@ -2337,6 +2704,8 @@ impl Shared {
         let first = {
             let mut state = lock(&self.state);
             state.unsupported_until = Some(Instant::now() + UNSUPPORTED_WAIT);
+            // After the wait, a list reads the capability again (section 22.2).
+            state.card_ext_v = None;
             let first = state.unsupported_logged.as_deref() != Some(active.team_id.as_str());
             state.unsupported_logged = Some(active.team_id.clone());
             first
@@ -2379,7 +2748,9 @@ impl Shared {
         self.changed();
     }
 
-    /// Settle a question that ended on this Mac with `end`.
+    /// Settle a question that ended on this Mac with `end`: the device that the queue
+    /// recorded with the winning answer, or this Mac (as the iPhone of the local
+    /// companion for its approval).
     fn settle_local(&self, active: &Active, asked: &Asked, end: RunEnd) {
         let outcome = match end.outcome {
             ApprovalOutcome::Approved
@@ -2389,18 +2760,34 @@ impl Shared {
             ApprovalOutcome::TimedOut => SettleOutcome::TimedOut,
             ApprovalOutcome::Invalidated => SettleOutcome::Invalidated,
         };
-        let by = match outcome {
-            SettleOutcome::Approved | SettleOutcome::Denied => {
+        let answered = matches!(outcome, SettleOutcome::Approved | SettleOutcome::Denied);
+        let (by, kind) = match (&end.by, answered) {
+            (Some(by), true) => (
+                Some(SettleDevice {
+                    uuid: &by.uuid,
+                    name: &by.name,
+                    kind: by.kind.as_str(),
+                }),
+                Some(by.answer),
+            ),
+            (None, true) => {
                 let kind = if end.method == Some(CheckMethod::Companion) {
                     "iphone"
                 } else {
                     "mac"
                 };
-                Some((&active.me, kind))
+                (
+                    Some(SettleDevice {
+                        uuid: &active.me.uuid,
+                        name: &active.me.name,
+                        kind,
+                    }),
+                    None,
+                )
             }
-            _ => None,
+            (_, false) => (None, None),
         };
-        self.settle(active, asked, outcome, by, None);
+        self.settle_with(active, asked, outcome, by, kind, None);
     }
 
     /// Post the settle of `asked`, best effort.
@@ -2409,28 +2796,39 @@ impl Shared {
         active: &Active,
         asked: &Asked,
         outcome: SettleOutcome,
-        by: Option<(&TrustedDevice, &str)>,
+        by: Option<SettleDevice<'_>>,
         replaced_by: Option<&str>,
     ) {
         self.settle_with(active, asked, outcome, by, None, replaced_by);
     }
 
+    /// Post the settle of `asked`: settle v2, signed, for a question posted with a policy
+    /// (section 22.7), also when the relay lists it without its extension now; settle
+    /// v1 for one posted as body v1.
     fn settle_with(
         &self,
         active: &Active,
         asked: &Asked,
         outcome: SettleOutcome,
-        by: Option<(&TrustedDevice, &str)>,
+        by: Option<SettleDevice<'_>>,
         kind: Option<&str>,
         replaced_by: Option<&str>,
     ) {
+        if let Some(published) = &asked.published {
+            if let Some(sealed) =
+                Self::signed_settle(active, asked, published, outcome, by, kind, replaced_by)
+            {
+                self.send_settle(active, asked, sealed);
+            }
+            return;
+        }
         let body = SettleBody {
             v: VERSION,
             qid: asked.qid.clone(),
             outcome: outcome.as_str().to_owned(),
-            answered_by: by.map(|(device, _)| device.uuid.clone()),
-            device_name: by.map(|(device, _)| device.name.clone()),
-            device_kind: by.map(|(_, kind)| kind.to_owned()),
+            answered_by: by.as_ref().map(|device| device.uuid.to_owned()),
+            device_name: by.as_ref().map(|device| device.name.to_owned()),
+            device_kind: by.as_ref().map(|device| device.kind.to_owned()),
             kind: kind.map(str::to_owned),
             at: unix_now(),
             replaced_by: replaced_by.map(str::to_owned),
@@ -2441,6 +2839,132 @@ impl Shared {
         let aad = settle_aad(&active.team_id, &asked.qid, &asked.key.key_id());
         if let Some(sealed) = Sealed::new(&asked.key, &aad, &plaintext) {
             let _ = active.client.settle(&asked.qid, &sealed);
+        }
+    }
+
+    /// The sealed settle v2 of `asked` (section 22.7): signed with this Mac's `sign_key`
+    /// over `settle_message`, with the published policy hash, the device name shortened
+    /// to 64 bytes, and sealed under the settle AAD. `None` when it cannot be made.
+    #[allow(clippy::too_many_arguments)]
+    fn signed_settle(
+        active: &Active,
+        asked: &Asked,
+        published: &Published,
+        outcome: SettleOutcome,
+        by: Option<SettleDevice<'_>>,
+        kind: Option<&str>,
+        replaced_by: Option<&str>,
+    ) -> Option<Sealed> {
+        let digest = hash_of_hex(&asked.digest)?;
+        let key_id = asked.key.key_id();
+        let posted = PostedQuestion {
+            team_id: &active.team_id,
+            qid: &asked.qid,
+            key_id: &key_id,
+            to: asked.to,
+            asker: &published.asker,
+            digest: &digest,
+            expires_at: asked.expires_at,
+        };
+        let outcome = match outcome {
+            SettleOutcome::Approved => super::watch_run::SettleOutcome::Approved,
+            SettleOutcome::Denied => super::watch_run::SettleOutcome::Denied,
+            SettleOutcome::TimedOut => super::watch_run::SettleOutcome::TimedOut,
+            SettleOutcome::Invalidated => super::watch_run::SettleOutcome::Invalidated,
+            SettleOutcome::Replaced => super::watch_run::SettleOutcome::Replaced,
+        };
+        let device_kind = by.as_ref().and_then(|device| match device.kind {
+            "mac" => Some(super::watch_run::DeviceKind::Mac),
+            "iphone" => Some(super::watch_run::DeviceKind::Iphone),
+            "watch" => Some(super::watch_run::DeviceKind::Watch),
+            _ => None,
+        });
+        let device_name = by
+            .as_ref()
+            .map(|device| shorten_device_name(device.name, MAX_SETTLE_DEVICE_NAME_BYTES));
+        let signed = SettleSigned {
+            policy_hash: Some(&published.hash),
+            outcome,
+            answered_by: by.as_ref().map(|device| device.uuid),
+            device_name,
+            device_kind,
+            kind,
+            at: unix_now(),
+            replaced_by,
+        };
+        let signature = active.client.sign(&settle_message(&posted, &signed)).ok()?;
+        let body = SettleV2 {
+            v: super::watch_run::SETTLE_VERSION,
+            qid: asked.qid.clone(),
+            asker: published.asker.clone(),
+            digest: asked.digest.clone(),
+            policy_hash: Some(hex(&published.hash)),
+            expires_at: asked.expires_at,
+            outcome,
+            answered_by: signed.answered_by.map(str::to_owned),
+            device_name: signed.device_name.map(str::to_owned),
+            device_kind,
+            kind: kind.map(str::to_owned),
+            at: signed.at,
+            replaced_by: replaced_by.map(str::to_owned),
+            signature: encode_b64u(&signature),
+        };
+        let plaintext = body.to_plaintext().ok()?;
+        let aad = settle_aad(&active.team_id, &asked.qid, &key_id);
+        Sealed::new(&asked.key, &aad, &plaintext)
+    }
+
+    /// Post a sealed settle v2. When the relay does not take it for a reason that can
+    /// pass, the same sealed bytes go again from the poster ([`Self::retry_settles`]), so
+    /// a retry is identical (section 10.7).
+    fn send_settle(&self, active: &Active, asked: &Asked, sealed: Sealed) {
+        if let Err(error) = active.client.settle(&asked.qid, &sealed)
+            && error.can_pass()
+            && unix_now() < asked.expires_at
+        {
+            lock(&self.state).unsettled.insert(
+                asked.qid.clone(),
+                PendingSettle {
+                    sealed,
+                    expires_at: asked.expires_at,
+                    tries: 1,
+                    next_try: Instant::now() + Duration::from_secs(RETRY_WAITS[0]),
+                },
+            );
+        }
+    }
+
+    /// Send again the signed settles that the relay did not take, with the same bytes.
+    fn retry_settles(&self, active: &Active) {
+        let now = Instant::now();
+        let due: Vec<(String, Sealed)> = {
+            let mut state = lock(&self.state);
+            let clock = unix_now();
+            state
+                .unsettled
+                .retain(|_, pending| pending.expires_at > clock && pending.tries < SETTLE_TRIES);
+            state
+                .unsettled
+                .iter()
+                .filter(|(_, pending)| pending.next_try <= now)
+                .map(|(qid, pending)| (qid.clone(), pending.sealed.clone()))
+                .collect()
+        };
+        for (qid, sealed) in due {
+            let result = active.client.settle(&qid, &sealed);
+            let mut state = lock(&self.state);
+            match result {
+                Err(error) if error.can_pass() => {
+                    if let Some(pending) = state.unsettled.get_mut(&qid) {
+                        let wait = RETRY_WAITS[pending.tries.min(RETRY_WAITS.len() - 1)];
+                        pending.tries += 1;
+                        pending.next_try = Instant::now() + Duration::from_secs(wait);
+                    }
+                }
+                _ => {
+                    state.unsettled.remove(&qid);
+                }
+            }
         }
     }
 
@@ -2617,19 +3141,21 @@ impl Shared {
                 self.done_applying(reading);
                 false
             }
-            Verdict::Settled {
-                outcome,
-                device,
-                kind,
-            } => {
+            Verdict::Settled { outcome, by } => {
+                // The queue recorded `by` with this answer under its lock: the settle is
+                // built from that record, after the lock (section 22.6 step 10).
                 let asked = lock(&self.state).asked.remove(&reading.run_id);
                 if let Some(asked) = asked {
                     self.settle_with(
                         active,
                         &asked,
                         outcome,
-                        Some((&device, device.kind.as_str())),
-                        Some(kind),
+                        Some(SettleDevice {
+                            uuid: &by.uuid,
+                            name: &by.name,
+                            kind: by.kind.as_str(),
+                        }),
+                        Some(by.answer),
                         None,
                     );
                 }
@@ -2639,9 +3165,9 @@ impl Shared {
                     RemoteAnswered {
                         run_id: reading.run_id,
                         agent: reading.agent.clone(),
-                        device_name: device.name.clone(),
-                        device_kind: device.kind,
-                        kind: kind.to_owned(),
+                        device_name: by.name.clone(),
+                        device_kind: by.kind,
+                        kind: by.answer.to_owned(),
                         at: unix_now(),
                     },
                 );
@@ -2658,7 +3184,7 @@ impl Shared {
                     let mut state = lock(&self.state);
                     match state.asked.get_mut(&reading.run_id) {
                         Some(asked) if asked.ended.is_some() => {
-                            let end = asked.ended;
+                            let end = asked.ended.take();
                             state.asked.remove(&reading.run_id).zip(end)
                         }
                         Some(asked) => {
@@ -2685,7 +3211,7 @@ impl Shared {
                 Some(asked) => {
                     asked.applying = false;
                     if asked.ended.is_some() {
-                        let end = asked.ended;
+                        let end = asked.ended.take();
                         state.asked.remove(&reading.run_id).zip(end)
                     } else {
                         None
@@ -2719,6 +3245,10 @@ impl Shared {
         let Some(plaintext) = record.sealed().open(&reading.key, &aad) else {
             return refuse(&unknown, "it could not be read");
         };
+        // An answer v2 of an Apple Watch has its own checks (section 22.6).
+        if let Ok(answer) = WatchAnswerV2::parse(&plaintext) {
+            return self.judge_watch(active, reading, record, &answer);
+        }
         // 2. The fields of its kind, `v` 1, and this `qid`.
         let parsed = AnswerBody::parse(&plaintext).and_then(|body| {
             let choice = Choice::from_body(&body)?;
@@ -2745,8 +3275,9 @@ impl Shared {
         let Some(run) = run else {
             return Verdict::Ended;
         };
-        // An Apple Watch answers access requests only (ADR 0039 §3): for a run question
-        // it is no device of this vault, whatever it answers.
+        // An Apple Watch answers a run question only with an answer v2 (section 22.5,
+        // [`Self::judge_watch`]): an answer v1 from a `watch` row is refused, whatever it
+        // answers (section 5.3; ADR 0039 §3).
         let Some(device) = device.filter(|device| {
             device.kind != TrustedDeviceKind::Watch
                 && device
@@ -2843,13 +3374,11 @@ impl Shared {
                 "it is not newer than an answer of this device that counted",
             );
         }
-        // 8. The queue takes it.
+        // 8. The queue takes it, with the device that answered: the queue records both
+        // under its lock when this answer wins, so no other answer takes the device and
+        // the decision log and the uses name it (schema 27).
         let kind = choice.kind();
-        // The decision log and the uses name the device that answered (schema 27).
-        self.queue
-            .note_answer_device(run.id, &answered_on_label(&device));
         let verdict = self.apply(active, &run, choice, proof, device, body.time);
-        self.queue.forget_answer_device(run.id);
         if matches!(verdict, Verdict::Settled { .. } | Verdict::Corrected) {
             let mut state = lock(&self.state);
             if let Some(asked) = state
@@ -2867,6 +3396,190 @@ impl Shared {
         verdict
     }
 
+    /// Check a watch answer v2 (section 22.6) and apply it when it passes. Steps 1 (it
+    /// opened) and the form (it parsed) are done.
+    fn judge_watch(
+        &self,
+        active: &Active,
+        reading: &Reading,
+        record: &AnswerRecord,
+        answer: &WatchAnswerV2,
+    ) -> Verdict {
+        let unknown = format!("device {}", record.device_id);
+        let refuse = |device: &str, reason: &str| Verdict::Refused {
+            device: device.to_owned(),
+            reason: reason.to_owned(),
+        };
+        // 2. This question, and this Mac as its asker.
+        if answer.qid != reading.qid || answer.asker != active.me.uuid {
+            return refuse(&unknown, "it has a bad form");
+        }
+        // 3. A live `watch` row whose device number in this team is the stamped one; the
+        // run as it waits now.
+        let (device, run) = {
+            let mut guard = lock(&self.vault);
+            let Some(vault) = Self::vault_of(&mut guard, active) else {
+                return Verdict::Ended;
+            };
+            let device = vault.trusted_device(&answer.by).ok().flatten();
+            let run = self
+                .queue
+                .pending()
+                .into_iter()
+                .find(|run| run.id == reading.run_id);
+            (device, run)
+        };
+        let Some(run) = run else {
+            return Verdict::Ended;
+        };
+        let Some(device) = device.filter(|device| {
+            device.kind == TrustedDeviceKind::Watch
+                && device.relay_devices.get(&active.team_id) == Some(&record.device_id)
+        }) else {
+            return refuse(&unknown, "the device is not a device of this vault");
+        };
+        let name = device.name.clone();
+        // 4. The question went with a policy, and the answer names the published one.
+        let published = lock(&self.state)
+            .asked
+            .get(&reading.run_id)
+            .filter(|asked| asked.qid == reading.qid)
+            .and_then(|asked| asked.published.clone());
+        let Some(published) = published else {
+            return refuse(&name, "the question has no watch policy");
+        };
+        if hash_of_hex(&answer.policy_hash) != Some(published.hash)
+            || answer.watch_policy != published.policy.watch_policy
+            || answer.expires_at != reading.expires_at
+        {
+            return refuse(&name, "it does not match the published watch policy");
+        }
+        // 5. The digest of the run as it waits now.
+        if answer.digest != question_digest_v2_hex(&run) {
+            return refuse(&name, "the request changed");
+        }
+        let digest = question_digest_v2(&run);
+        let key_id = reading.key.key_id();
+        let posted = PostedQuestion {
+            team_id: &active.team_id,
+            qid: &reading.qid,
+            key_id: &key_id,
+            to: reading.to,
+            asker: &published.asker,
+            digest: &digest,
+            expires_at: reading.expires_at,
+        };
+        // 6. An `approve` only under `allow_once`, and only while the policy of the run
+        // as it waits now has the published hash. A `deny` always counts.
+        if answer.kind == WatchAnswerKind::Approve {
+            let same = published.policy.watch_policy == WatchPolicy::AllowOnce
+                && RunPolicy::of(&run.question).is_some_and(|now| {
+                    policy_hash(&policy_message(&posted, &now)) == published.hash
+                });
+            if !same {
+                return refuse(&name, "the request changed");
+            }
+            // Section 12.3 step 6.
+            if reading.to == TO_APPROVERS && !matches!(record.role.as_str(), "owner" | "manager") {
+                return refuse(&name, "an owner or a manager of the team must answer");
+            }
+        }
+        // 7 and 8. The time, and the signature over the rebuilt `answer_message`: `deny`
+        // with the row's `sign_key`; `approve` with its `answer_key` through the owner
+        // gate, which makes a proof only for this waiting run.
+        let Some(signature) = decode_b64u(&answer.signature) else {
+            return refuse(&name, "it has a bad form");
+        };
+        let proof = match answer.kind {
+            WatchAnswerKind::Deny => {
+                let signed = answer.signed(&published.hash);
+                if let Err(error) =
+                    verify_watch_answer(&device, &posted, &signed, &signature, unix_now())
+                {
+                    return refuse(&name, remote_reason(&error));
+                }
+                None
+            }
+            WatchAnswerKind::Approve => {
+                let check = OwnerCheck::RemoteWatch {
+                    device_uuid: answer.by.clone(),
+                    team_id: active.team_id.clone(),
+                    qid: reading.qid.clone(),
+                    key_id: key_id.clone(),
+                    asker: published.asker.clone(),
+                    policy_hash: published.hash,
+                    expires_at: reading.expires_at,
+                    time: answer.time,
+                    signature,
+                };
+                match self
+                    .gate
+                    .authorize(OwnerAction::ApproveRun(run.clone()), check)
+                {
+                    Ok(proof) => Some(proof),
+                    Err(error) => return refuse(&name, remote_reason(&error)),
+                }
+            }
+        };
+        // 9. Section 12.3 step 7a.
+        let last = lock(&self.state)
+            .asked
+            .get(&reading.run_id)
+            .filter(|asked| asked.qid == reading.qid)
+            .and_then(|asked| asked.last_time(&answer.by));
+        if last.is_some_and(|last| answer.time <= last) {
+            return refuse(
+                &name,
+                "it is not newer than an answer of this device that counted",
+            );
+        }
+        // 10. The queue takes it; the first valid terminal answer of any device wins,
+        // and the queue records the watch with it under its lock.
+        let kind = answer.kind.as_str();
+        let by = AnswerBy {
+            uuid: device.uuid.clone(),
+            name: name.clone(),
+            kind: TrustedDeviceKind::Watch,
+            label: answered_on_label(&device),
+            answer: kind,
+        };
+        let verdict = match proof {
+            Some(proof) => match self.queue.approve_from(proof, Some(by.clone())) {
+                Ok(()) => Verdict::Settled {
+                    outcome: SettleOutcome::Approved,
+                    by,
+                },
+                Err(ApprovalRefusal::NotWaiting | ApprovalRefusal::Changed) => Verdict::Ended,
+                Err(refusal) => Verdict::Refused {
+                    device: name,
+                    reason: refusal.message().trim_end_matches('.').to_owned(),
+                },
+            },
+            None => match self.queue.deny_run(&run, None, Some(by.clone())) {
+                Ok(()) => Verdict::Settled {
+                    outcome: SettleOutcome::Denied,
+                    by,
+                },
+                Err(_) => Verdict::Ended,
+            },
+        };
+        if matches!(verdict, Verdict::Settled { .. }) {
+            let mut state = lock(&self.state);
+            if let Some(asked) = state
+                .asked
+                .get_mut(&reading.run_id)
+                .filter(|asked| asked.qid == reading.qid)
+            {
+                asked
+                    .applied
+                    .entry(answer.by.clone())
+                    .or_default()
+                    .push((answer.time, kind));
+            }
+        }
+        verdict
+    }
+
     fn apply(
         &self,
         active: &Active,
@@ -2877,11 +3590,16 @@ impl Shared {
         time: u64,
     ) -> Verdict {
         let name = device.name.clone();
-        let kind = choice.kind();
+        let by = AnswerBy {
+            uuid: device.uuid.clone(),
+            name: device.name.clone(),
+            kind: device.kind,
+            label: answered_on_label(&device),
+            answer: choice.kind(),
+        };
         let settled = |outcome| Verdict::Settled {
             outcome,
-            device: device.clone(),
-            kind,
+            by: by.clone(),
         };
         match choice {
             Choice::ApproveAsDevelopment | Choice::ApproveAsProduction => {
@@ -2898,20 +3616,25 @@ impl Shared {
                 };
                 // Same exact-run, item, epoch and deadline guard as the Mac buttons.
                 // The broker persists only after checking the original authorization baseline.
-                if self
-                    .queue
-                    .classify_and_approve(run, environment, item.item_id, proof)
-                {
+                if self.queue.classify_and_approve(
+                    run,
+                    environment,
+                    item.item_id,
+                    proof,
+                    Some(by.clone()),
+                ) {
                     settled(SettleOutcome::Approved)
                 } else {
                     Verdict::Ended
                 }
             }
             Choice::DenyWithComment { ref comment } => {
-                if self.queue.deny_with_comment(run.id, comment) {
-                    settled(SettleOutcome::Denied)
-                } else {
-                    Verdict::Ended
+                match self
+                    .queue
+                    .deny_run(run, Some(comment.as_str()), Some(by.clone()))
+                {
+                    Ok(()) => settled(SettleOutcome::Denied),
+                    Err(_) => Verdict::Ended,
                 }
             }
             Choice::Approve
@@ -2924,7 +3647,7 @@ impl Shared {
                         reason: "the owner check did not pass".to_owned(),
                     };
                 };
-                match self.queue.approve(proof) {
+                match self.queue.approve_from(proof, Some(by.clone())) {
                     Ok(()) => settled(SettleOutcome::Approved),
                     Err(ApprovalRefusal::NotWaiting | ApprovalRefusal::Changed) => Verdict::Ended,
                     Err(refusal) => Verdict::Refused {
@@ -2933,13 +3656,10 @@ impl Shared {
                     },
                 }
             }
-            Choice::Deny => {
-                if self.queue.deny(run.id) {
-                    settled(SettleOutcome::Denied)
-                } else {
-                    Verdict::Ended
-                }
-            }
+            Choice::Deny => match self.queue.deny_run(run, None, Some(by.clone())) {
+                Ok(()) => settled(SettleOutcome::Denied),
+                Err(_) => Verdict::Ended,
+            },
             Choice::NeverForAgent | Choice::AlwaysAskForAgent | Choice::Disconnect => {
                 let stricter = match choice {
                     Choice::NeverForAgent => StricterAnswer::NeverForAgent,
@@ -2950,15 +3670,17 @@ impl Shared {
                 let Some(vault) = Self::vault_of(&mut guard, active) else {
                     return Verdict::Ended;
                 };
-                match self.queue.deny_stricter(run.id, stricter, vault) {
+                match self
+                    .queue
+                    .deny_stricter_from(run, stricter, vault, Some(by.clone()))
+                {
                     Ok(true) => settled(SettleOutcome::Denied),
                     Ok(false) => Verdict::Ended,
                     Err(error) if error.kind() == VaultErrorKind::InvalidInput => {
                         drop(guard);
-                        if self.queue.deny(run.id) {
-                            settled(SettleOutcome::Denied)
-                        } else {
-                            Verdict::Ended
+                        match self.queue.deny_run(run, None, Some(by.clone())) {
+                            Ok(()) => settled(SettleOutcome::Denied),
+                            Err(_) => Verdict::Ended,
                         }
                     }
                     // The run is denied; the vault change failed.
@@ -3136,7 +3858,9 @@ impl Shared {
             || view.remote_credentials != credentials
             || view.remote_access != access
             || view.receive_problem != remote.receive_problem
-            || view.remote_listed != listed;
+            || view.remote_listed != listed
+            || view.remote_settled != remote.settled;
+        view.remote_settled.clone_from(&remote.settled);
         view.remote = list;
         view.remote_credentials = credentials;
         view.remote_access = access;
@@ -3290,6 +4014,10 @@ impl Shared {
         }
         if matches!(&fetched, Err(QuestionsError::Closed)) || self.stop.load(Ordering::SeqCst) {
             return;
+        }
+        // Every list result replaces the capability (section 22.2).
+        if let Ok(list) = &fetched {
+            self.note_card_ext_v(&active, list.card_ext_v);
         }
         // Retry with current vault data even if the relay returned an empty delta or
         // failed. Hold the vault through the commit so a lock cannot publish stale cards.
@@ -3453,6 +4181,7 @@ mod receive_tests {
             state: "open".to_owned(),
             settled_at: None,
             settle: None,
+            card_ext: None,
         }
     }
 
@@ -3608,6 +4337,7 @@ mod receive_tests {
         let now = card.created_at + 30;
         let mut list = QuestionList {
             seq: 1,
+            card_ext_v: 0,
             questions: vec![record],
         };
         assert!(!remote.receive_list(&list, 0, &card.team_id, &keys, &devices, now));
@@ -3650,12 +4380,54 @@ mod receive_tests {
         assert!(!remote.access.contains_key(&card.qid));
     }
 
+    /// Section 22.2: a list that got no answer for a reason that can pass leaves the
+    /// capability unknown, so the next try of the question reads it again; another
+    /// failure is no capability (body v1, whose post meets the real refusal).
+    #[test]
+    fn a_capability_read_without_an_answer_stays_unknown() {
+        let list = |card_ext_v| QuestionList {
+            seq: 0,
+            card_ext_v,
+            questions: Vec::new(),
+        };
+        assert_eq!(capability_of(&Ok(list(1))), Some(1));
+        assert_eq!(capability_of(&Ok(list(0))), Some(0));
+        for error in [
+            QuestionsError::Unreachable,
+            QuestionsError::Relay {
+                status: 503,
+                code: "unavailable".to_owned(),
+            },
+            QuestionsError::Relay {
+                status: 429,
+                code: "rate_limited".to_owned(),
+            },
+        ] {
+            assert_eq!(capability_of(&Err(error.clone())), None, "{error:?}");
+        }
+        for error in [
+            QuestionsError::Relay {
+                status: 404,
+                code: "not_found".to_owned(),
+            },
+            QuestionsError::Relay {
+                status: 410,
+                code: "hosted_retired".to_owned(),
+            },
+            QuestionsError::Removed,
+            QuestionsError::Closed,
+        ] {
+            assert_eq!(capability_of(&Err(error.clone())), Some(0), "{error:?}");
+        }
+    }
+
     #[test]
     fn a_full_receive_cache_defers_the_cursor_and_admits_the_next_page_after_expiry() {
         let now = 1_790_000_000;
         let mut remote = Remote::default();
         let first = QuestionList {
             seq: 200,
+            card_ext_v: 0,
             questions: (1..=100).map(|seq| sealed_record(seq, now)).collect(),
         };
         assert!(!remote.receive_list(&first, 0, "t_synthetic1", &[], &[], now));
@@ -3663,6 +4435,7 @@ mod receive_tests {
         assert_eq!(remote.pending.len(), MAX_PENDING);
         let next = QuestionList {
             seq: 200,
+            card_ext_v: 0,
             questions: (101..=200).map(|seq| sealed_record(seq, now + 1)).collect(),
         };
         assert!(remote.receive_list(&next, 100, "t_synthetic1", &[], &[], now + 1));

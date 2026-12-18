@@ -491,7 +491,13 @@ fn a_command_that_is_not_known_waits_for_the_owner_before_it_runs() {
     );
     assert!(run.question.item_ids.is_empty());
     assert_eq!(run.question.valid_answers, vec![AnswerKind::Once]);
-    assert_eq!(run.question.action, ActionKind::Read);
+    // A capture command is classified as a run is (ADR 0051, relay-questions-v1
+    // section 22.4): `sh -c` runs a shell text, so the rules are not certain of it, and
+    // it is no longer the constant `read`.
+    assert_ne!(run.question.action, ActionKind::Read);
+    assert_ne!(run.question.action, ActionKind::Delete);
+    assert!(!run.question.action_known);
+    assert!(!run.question.mail);
     assert!(
         run.remember.is_none(),
         "nothing is remembered for a capture"
@@ -504,7 +510,7 @@ fn a_command_that_is_not_known_waits_for_the_owner_before_it_runs() {
                 duration: AnswerDuration::Always,
                 run: run.clone(),
                 project,
-                action: ActionKind::Read,
+                action: run.question.action,
             },
             OwnerCheck::passphrase(PASS),
         )
@@ -716,6 +722,11 @@ fn a_file_outside_the_project_waits_for_the_owner() {
             canonical.display()
         )
     );
+    // A file read keeps `read`, no flags, and a certain action: no program runs
+    // (relay-questions-v1 section 22.4).
+    assert_eq!(run.question.action, ActionKind::Read);
+    assert!(run.question.flags.is_empty());
+    assert!(run.question.action_known);
     assert!(fx.broker.approvals().deny(run.id));
     assert_eq!(code(&call.join().expect("denied")), "approval_denied");
     let call = spawn_send(&fx, file_action(&fx, &file, None));

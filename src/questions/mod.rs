@@ -25,6 +25,9 @@
 //! - [`credential_request`]: the credential requests of agents (ADR 0049, contract
 //!   relay-credential-request-v1): the card, the answer with the values, and the settle;
 //!   `credential_worker` posts them and applies the answers on the asking Mac.
+//! - [`watch_run`]: the run questions of the Apple Watch (ADR 0051, section 22): the
+//!   watch policy of a waiting run, the card extension, the watch answer v2, and the
+//!   signed settle v2, with their exact signed bytes.
 //! - [`connect`]: the connect requests of remote agents as connect cards (card v2, section
 //!   7.4) for the iPhones, and their checked answers for the node (section 12.7).
 //!
@@ -42,11 +45,13 @@ pub mod device_link;
 pub mod envelope;
 pub mod feed;
 pub mod feed_reader;
+pub mod watch_run;
 pub mod worker;
 
 pub use answer::{
-    AnswerError, OpenedQuestion, PreparedAnswer, Unreadable, answer_from_mac, local_action,
-    open_question, open_settle, prepare_answer, remote_owner_action, seal_answer, send_answer,
+    AnswerError, OpenedQuestion, PreparedAnswer, SettleReading, Unreadable, VerifiedExtension,
+    answer_from_mac, local_action, open_extension, open_question, open_settle, prepare_answer,
+    read_settle, remote_owner_action, seal_answer, send_answer,
 };
 pub use client::{
     AnswerList, AnswerReceipt, AnswerRecord, FeedActionList, FeedActionPosted, FeedActionRecord,
@@ -65,5 +70,5 @@ pub use feed_reader::{OtherFeed, OtherMac};
 pub use worker::{
     CredentialAnswering, QUESTION_WAIT, QuestionsConfig, QuestionsView, QuestionsWorker,
     RemoteAnswered, RemoteAnswering, RemoteCredential, RemoteQuestion, RemoteRefused,
-    SENT_CREDENTIAL,
+    RemoteSettled, SENT_CREDENTIAL,
 };

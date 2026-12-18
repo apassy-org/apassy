@@ -240,11 +240,11 @@ fn a_vault_from_the_first_alpha_is_refused() {
     // A vault of a version that is not known is refused with another message.
     let conn = rusqlite::Connection::open(config.legacy_vault_path()).unwrap();
     conn.execute_batch(&format!(
-        "PRAGMA key = '{OLD_KEY}'; PRAGMA user_version = 9;"
+        "PRAGMA key = '{OLD_KEY}'; PRAGMA user_version = 10;"
     ))
     .unwrap();
     drop(conn);
-    let error = Relay::migrate(&config, &old_key).expect_err("version 9 is unknown");
+    let error = Relay::migrate(&config, &old_key).expect_err("version 10 is unknown");
     assert!(error.message.contains("unknown schema version"), "{error}");
     assert!(!config.directory_path().exists());
     assert!(
@@ -257,11 +257,11 @@ fn a_vault_from_the_first_alpha_is_refused() {
 }
 
 #[test]
-fn a_new_vault_is_version_8_with_no_value_column() {
+fn a_new_vault_is_version_9_with_no_value_column() {
     let relay = start(UpstreamOptions::default());
     let version = relay.vault_rows("SELECT user_version, '' FROM pragma_user_version");
-    assert_eq!(version[0].0, b"8");
-    assert_eq!(store::SCHEMA_VERSION, 8);
+    assert_eq!(version[0].0, b"9");
+    assert_eq!(store::SCHEMA_VERSION, 9);
 }
 
 #[test]

@@ -135,7 +135,7 @@ private struct FakeDevices {
         DeviceRow(id: "q:fake:7", name: "iPhone 17 Pro", kind: .iphone,
                   answers: "Every answer, production and new credentials too.", state: .ready, lastSeen: now, removable: true, parent: nil),
         DeviceRow(id: "q:fake:8", name: "Apple Watch", kind: .watch,
-                  answers: "Access requests: Allow Once and Deny.", state: .ready, lastSeen: now, removable: true, parent: "q:fake:7"),
+                  answers: "Runs and access requests: Allow Once and Deny. Never deletes.", state: .ready, lastSeen: now, removable: true, parent: "q:fake:7"),
         DeviceRow(id: "q:fake:9", name: "iPhone 13 mini", kind: .iphone,
                   answers: "Every answer, production and new credentials too.", state: .offline, lastSeen: now - 259_200, removable: true, parent: nil),
     ]
@@ -177,7 +177,7 @@ private struct FakeDevices {
                 self.pair?.set(.done)
                 rows.append(DeviceRow(
                     id: "q:fake:\(pair.id)", name: pair.device.name, kind: pair.kind == .iphone ? .iphone : .watch,
-                    answers: pair.kind == .iphone ? "Every answer, production and new credentials too." : "Access requests: Allow Once and Deny.",
+                    answers: pair.kind == .iphone ? "Every answer, production and new credentials too." : "Runs and access requests: Allow Once and Deny. Never deletes.",
                     state: .ready, lastSeen: Self.now, removable: true, parent: nil
                 ))
             default: break

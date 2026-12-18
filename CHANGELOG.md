@@ -4,6 +4,15 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Run questions on the Apple Watch (Mac side):** when a paired Apple Watch is in your questions and the relay supports it, the Mac now tells the watch which answers it may give for each run question: **Deny** always, and **Allow Once** unless the run deletes data, needs a lasting answer, or has an unconfirmed credential. The Mac checks every watch answer again before the run continues, and the first answer from any device wins. Other Macs show who answered only after they check the Mac's signature. The watch app that shows and answers these questions comes in a later update; until then the watch shows access requests only. The pairing text for a new watch now says what it can do.
+- **Capture questions:** before an agent captures the output of a command, the question now shows the kind of action and the warnings of that command, as a run question does. A command that deletes data shows as a delete.
+
+### Upgrade notes
+
+- Relay team schema 9: each team file gets two columns for the sealed watch policy of a question, after a copy `<team>.db.pre-v9`. `apassy-relay downgrade-schema-8` is the way back (relay `docs/OPERATIONS.md` section 31).
+
 ## [0.5.26] - 2026-12-17
 
 ### Fixed

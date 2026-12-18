@@ -880,6 +880,29 @@ mod tests {
                     );
                     std::thread::sleep(Duration::from_millis(5));
                 };
+                // The question of the real mail producer (`mail_policy::authorize`) is a
+                // mail question: its watch policy adds `real_recipient` to its flags
+                // (relay-questions-v1 section 22.4), and its run flags stay as they are.
+                assert!(pending.question.mail);
+                assert!(!pending.question.capture);
+                assert!(pending.question.action_known);
+                assert!(
+                    !pending
+                        .question
+                        .flags
+                        .iter()
+                        .any(|flag| flag == crate::questions::watch_run::REAL_RECIPIENT)
+                );
+                let policy = crate::questions::watch_run::RunPolicy::of(&pending.question)
+                    .expect("a mail question has a policy");
+                assert!(
+                    policy
+                        .flags
+                        .iter()
+                        .any(|flag| flag == crate::questions::watch_run::REAL_RECIPIENT),
+                    "{policy:?}"
+                );
+                assert!(policy.action_known);
                 ctx.approvals
                     .approve(OwnerProof::issue_for_test(
                         OwnerAction::ApproveRun(pending),

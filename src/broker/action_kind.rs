@@ -195,6 +195,16 @@ pub fn classify(command: &[String], analysis: &Analysis) -> ActionKind {
     kind
 }
 
+/// The certainty of the command alone, with no flags, for the warning of the Apple Watch
+/// (relay-questions-v1 section 22.3, ADR 0051 "Unclear commands"): with the empty
+/// analysis, `classify_certain` is `Some` exactly when `certain_command` is true, so no
+/// flag and no known write changes it. `false` for an unknown program, a program by a
+/// path outside the system folders, a project script, inline code, a wrapper that runs
+/// other commands, and a command that prints the environment.
+pub fn action_known(command: &[String]) -> bool {
+    classify_certain(command, &Analysis::default()).is_some()
+}
+
 /// The kind of action of `command` only when a rule positively identifies it, for a
 /// production allowance (ADR 0025 §3b, Gate 1 review). `None` when the kind comes only
 /// from the fallback of [`classify`] ("everything else is a change"): the broker then

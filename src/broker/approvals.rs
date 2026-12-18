@@ -82,7 +82,7 @@ pub use owner_auth::{
     CheckMethod, ConnectGroupChange, LocalAuthenticator, OwnerAction, OwnerAuthError, OwnerCheck,
     OwnerGate, OwnerProof, PROOF_LIFETIME, ProofRefusal, ShareEntry, action_words,
     grant_declarations, grant_has_production, link_lasts, remote_key, touch_id_detail,
-    verify_remote_action, verify_remote_answer,
+    verify_remote_action, verify_remote_answer, verify_watch_answer,
 };
 
 /// How often a waiting run checks that its vault session is still valid.
@@ -139,6 +139,25 @@ pub struct QuestionInfo {
     /// The rule flags of the run, for the title of the card (ADR 0046). Not in the
     /// digest that an iPhone signs, and not on the relay card.
     pub flags: Vec<String>,
+    /// The certainty of the command alone, with no flags: true exactly when
+    /// `classify_certain(command, &Analysis::default())` is `Some`
+    /// ([`crate::broker::action_kind::action_known`]; relay-questions-v1 section 22.3).
+    /// `false` for an unknown or unclear command. A file read, a connector operation
+    /// with a declared action, and mail are `true`. It is a warning of the Apple Watch
+    /// only: it never changes the watch policy, and it is not in the digest. A call that
+    /// joins the waiting run never changes it (`template_of` clears it).
+    pub action_known: bool,
+    /// A mail question (`apassy_send_task_mail`, `src/broker/mail_policy.rs`): it sends
+    /// one message to real people, so the watch policy of the question adds
+    /// `real_recipient` to its flags (relay-questions-v1 section 22.4). The flags of the
+    /// run itself do not change. Not in the digest.
+    pub mail: bool,
+    /// A capture question (`ask_first` in `src/broker/agent_items.rs`, ADR 0025 §6): its
+    /// rule flags come from the classification of its argv and feed only the watch
+    /// policy (relay-questions-v1 section 22.4). The capture asks by its own rules, not
+    /// by those flags, and "Allow This Program" can end its questions, so the owner's
+    /// window never says that a command like it asks every time. Not in the digest.
+    pub capture: bool,
 }
 
 impl QuestionInfo {
@@ -173,6 +192,9 @@ impl Default for QuestionInfo {
             items: Vec::new(),
             valid_answers: vec![AnswerKind::Once],
             flags: Vec::new(),
+            action_known: false,
+            mail: false,
+            capture: false,
         }
     }
 }
@@ -446,9 +468,9 @@ pub struct Settled {
     /// The call joined a question that already waited.
     pub attached: bool,
     /// The device that answered through the relay, as the activity names it ("iPhone",
-    /// "Apple Watch", or the name of another Mac), from
-    /// [`ApprovalQueue::note_answer_device`]. `None` for an answer on this Mac, by the
-    /// paired iPhone ([`CheckMethod::Companion`]), and for no answer.
+    /// "Apple Watch", or the name of another Mac): the [`AnswerBy::label`] that the
+    /// winning answer carried. `None` for an answer on this Mac, by the paired iPhone
+    /// ([`CheckMethod::Companion`]), and for no answer.
     pub answered_on: Option<String>,
 }
 
@@ -471,13 +493,35 @@ impl Settled {
 
 /// How a waiting run ended, for a watcher of the queue: the questions through the relay
 /// settle their copy on the relay with it ([`ApprovalQueue::take_ended`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunEnd {
     pub id: u64,
     pub outcome: ApprovalOutcome,
     /// The check of an approval: Touch ID, the passphrase, the iPhone, or a device
     /// through the relay.
     pub method: Option<CheckMethod>,
+    /// The device through the relay whose answer ended the run, recorded with the
+    /// answer under the queue lock. `None` for an answer on this Mac or through the
+    /// local companion, and for an end without an answer.
+    pub by: Option<AnswerBy>,
+}
+
+/// The device of an answer through the relay, which the questions worker hands to the
+/// queue with the answer itself. The queue records it under its lock with the answer
+/// that wins (relay-questions-v1 section 22.6 step 10): a later answer of any device,
+/// the Touch ID of this Mac included, finds the run settled and has no effect, and no
+/// other answer can take this attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerBy {
+    /// The `trusted_device.uuid` of the device.
+    pub uuid: String,
+    /// Its name, for "Answered on …".
+    pub name: String,
+    pub kind: crate::vault::TrustedDeviceKind,
+    /// How the decision log and the uses name it ([`Settled::answered_on`]).
+    pub label: String,
+    /// The answer kind of the settle, for example `approve_once` or, for a watch, `approve`.
+    pub answer: &'static str,
 }
 
 /// An end visible to independent readers of the queue.
@@ -646,6 +690,16 @@ struct Decision {
     answered_on: Option<String>,
 }
 
+/// What an answer adds to its decision, apart from the answer and the check.
+#[derive(Debug, Default)]
+struct Extras {
+    grant: Option<GrantChoice>,
+    remember: Option<AnswerChoice>,
+    evaluation: Option<EvaluationChoice>,
+    /// The device of an answer through the relay.
+    by: Option<AnswerBy>,
+}
+
 /// The question of one waiting run (ADR 0025).
 #[derive(Debug, Clone)]
 struct Question {
@@ -682,7 +736,11 @@ fn template_of(run: &PendingRun) -> PendingRun {
     template.remember = None;
     template.question.why.clear();
     template.question.reason = Default::default();
+    // The flags and the certainty of the command are fixed with the first run: they feed
+    // the watch policy that was published with the question (relay-questions-v1 section
+    // 22.3), so a joined call compares without them and keeps the first run.
     template.question.flags.clear();
+    template.question.action_known = false;
     template
 }
 
@@ -733,9 +791,6 @@ struct QueueState {
     ended: std::collections::VecDeque<RunEnd>,
     end_notes: std::collections::VecDeque<EndNote>,
     end_seq: u64,
-    /// The device of an answer through the relay that the questions worker hands to the
-    /// queue now ([`ApprovalQueue::note_answer_device`]).
-    answer_devices: BTreeMap<u64, String>,
     /// How many waiting runs timed out since the queue started
     /// ([`ApprovalQueue::timed_out_total`]).
     timed_out: u64,
@@ -1141,6 +1196,16 @@ impl ApprovalQueue {
     /// offer. Its run ends with [`ApprovalOutcome::ApprovedAndRemembered`], and the
     /// broker then adds one approval to the pattern (ADR 0010).
     pub fn approve(&self, proof: OwnerProof) -> Result<(), ApprovalRefusal> {
+        self.approve_from(proof, None)
+    }
+
+    /// [`Self::approve`] of an answer through the relay: `by` is recorded with the
+    /// approval under the queue lock, only when this approval ends the run.
+    pub fn approve_from(
+        &self,
+        proof: OwnerProof,
+        by: Option<AnswerBy>,
+    ) -> Result<(), ApprovalRefusal> {
         let Some(confirmed) = proof.action().run() else {
             return Err(ApprovalRefusal::NotAnApproval);
         };
@@ -1247,9 +1312,12 @@ impl ApprovalQueue {
                     confirmed.id,
                     answer,
                     Some(method),
-                    grant,
-                    remember,
-                    evaluation,
+                    Extras {
+                        grant,
+                        remember,
+                        evaluation,
+                        by,
+                    },
                 );
                 self.changed.notify_all();
                 drop(state);
@@ -1403,7 +1471,7 @@ impl ApprovalQueue {
         if !state.pending.iter().any(|run| run.id == id) {
             return false;
         }
-        Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
+        Self::settle(&mut state, id, Answer::Deny, None, Extras::default());
         self.changed.notify_all();
         drop(state);
         self.notify_watchers();
@@ -1422,7 +1490,7 @@ impl ApprovalQueue {
             .map(|(&id, _)| id)
             .collect();
         for id in &ids {
-            Self::settle(&mut state, *id, Answer::Deny, None, None, None, None);
+            Self::settle(&mut state, *id, Answer::Deny, None, Extras::default());
         }
         if !ids.is_empty() {
             self.changed.notify_all();
@@ -1435,6 +1503,19 @@ impl ApprovalQueue {
     /// Deny the exact run shown by the native request panel.
     #[cfg(feature = "host")]
     pub(crate) fn deny_shown(&self, run: &PendingRun) -> Result<(), ApprovalRefusal> {
+        self.deny_run(run, None, None)
+    }
+
+    /// Deny exactly `run`, as it waits now: `NotWaiting` when no run with its ID waits or
+    /// its deadline passed, `Changed` when the waiting run differs. `comment` is the
+    /// owner's refusal text ("Deny with a comment"). `by` is the device of an answer
+    /// through the relay, recorded with the denial under the queue lock.
+    pub fn deny_run(
+        &self,
+        run: &PendingRun,
+        comment: Option<&str>,
+        by: Option<AnswerBy>,
+    ) -> Result<(), ApprovalRefusal> {
         let mut state = self.state();
         if Self::past_deadline(&state, run.id) {
             return Err(ApprovalRefusal::NotWaiting);
@@ -1445,7 +1526,21 @@ impl ApprovalQueue {
             Some(current) if current != run => return Err(ApprovalRefusal::Changed),
             Some(_) => {}
         }
-        Self::settle(&mut state, run.id, Answer::Deny, None, None, None, None);
+        Self::settle(
+            &mut state,
+            run.id,
+            Answer::Deny,
+            None,
+            Extras {
+                by,
+                ..Extras::default()
+            },
+        );
+        if let Some(comment) = comment
+            && let Some(decision) = state.decisions.get_mut(&run.id)
+        {
+            decision.refusal_comment = Some(refusal_comment(comment));
+        }
         self.changed.notify_all();
         drop(state);
         self.notify_watchers();
@@ -1458,7 +1553,7 @@ impl ApprovalQueue {
         if !state.pending.iter().any(|run| run.id == id) {
             return false;
         }
-        Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
+        Self::settle(&mut state, id, Answer::Deny, None, Extras::default());
         state.decisions.get_mut(&id).unwrap().refusal_comment = Some(refusal_comment(comment));
         self.changed.notify_all();
         drop(state);
@@ -1466,12 +1561,15 @@ impl ApprovalQueue {
         true
     }
 
+    /// Approve `run` with the classification of its one unconfirmed item. `by` is the
+    /// device of an answer through the relay, recorded under the queue lock.
     pub(crate) fn classify_and_approve(
         &self,
         run: &PendingRun,
         environment: crate::vault::Environment,
         item_id: u64,
         proof: OwnerProof,
+        by: Option<AnswerBy>,
     ) -> bool {
         let mut state = self.state();
         let expected = if matches!(proof.action(), OwnerAction::ClassifyRemoteRun { .. }) {
@@ -1510,9 +1608,10 @@ impl ApprovalQueue {
             run.id,
             Answer::Approve,
             Some(proof.method()),
-            None,
-            None,
-            None,
+            Extras {
+                by,
+                ..Extras::default()
+            },
         );
         state.decisions.get_mut(&run.id).unwrap().classification = Some((environment, item_id));
         self.changed.notify_all();
@@ -1535,10 +1634,39 @@ impl ApprovalQueue {
         stricter: StricterAnswer,
         vault: &mut Vault,
     ) -> VaultResult<bool> {
+        self.deny_stricter_with(id, None, stricter, vault, None)
+    }
+
+    /// [`Self::deny_stricter`] of exactly `run` as it waits now (`Ok(false)` when it
+    /// changed or no longer waits), for an answer through the relay: `by` is recorded
+    /// with the denial under the queue lock.
+    pub fn deny_stricter_from(
+        &self,
+        run: &PendingRun,
+        stricter: StricterAnswer,
+        vault: &mut Vault,
+        by: Option<AnswerBy>,
+    ) -> VaultResult<bool> {
+        self.deny_stricter_with(run.id, Some(run), stricter, vault, by)
+    }
+
+    fn deny_stricter_with(
+        &self,
+        id: u64,
+        expected: Option<&PendingRun>,
+        stricter: StricterAnswer,
+        vault: &mut Vault,
+        by: Option<AnswerBy>,
+    ) -> VaultResult<bool> {
         let mut state = self.state();
         let Some(run) = state.pending.iter().find(|run| run.id == id).cloned() else {
             return Ok(false);
         };
+        if expected.is_some_and(|expected| *expected != run)
+            || (expected.is_some() && Self::past_deadline(&state, id))
+        {
+            return Ok(false);
+        }
         let Some(agent) = state.questions.get(&id).map(|question| question.agent_id) else {
             return Err(VaultError::new(VaultErrorKind::InvalidInput));
         };
@@ -1556,7 +1684,16 @@ impl ApprovalQueue {
             }
             StricterAnswer::Disconnect => vault.revoke_agent(agent),
         };
-        Self::settle(&mut state, id, Answer::Deny, None, None, None, None);
+        Self::settle(
+            &mut state,
+            id,
+            Answer::Deny,
+            None,
+            Extras {
+                by,
+                ..Extras::default()
+            },
+        );
         self.changed.notify_all();
         drop(state);
         self.notify_watchers();
@@ -1576,23 +1713,6 @@ impl ApprovalQueue {
     /// "Deny, and disconnect the agent".
     pub fn deny_and_disconnect(&self, id: u64, vault: &mut Vault) -> VaultResult<bool> {
         self.deny_stricter(id, StricterAnswer::Disconnect, vault)
-    }
-
-    /// Name the device of the answer to the waiting run `id` that the questions worker
-    /// hands to the queue next (an answer through the relay): the answer that settles
-    /// the run takes it ([`Settled::answered_on`]). The worker calls
-    /// [`ApprovalQueue::forget_answer_device`] after its call, whatever it did, so the
-    /// name never reaches a later answer on this Mac. Nothing for a run that does not wait.
-    pub fn note_answer_device(&self, id: u64, device: &str) {
-        let mut state = self.state();
-        if state.pending.iter().any(|run| run.id == id) {
-            state.answer_devices.insert(id, device.to_owned());
-        }
-    }
-
-    /// Forget the device of [`ApprovalQueue::note_answer_device`] when no answer took it.
-    pub fn forget_answer_device(&self, id: u64) {
-        self.state().answer_devices.remove(&id);
     }
 
     /// The ends of waiting runs since the last call, oldest first: an answer, a timeout,
@@ -1619,6 +1739,7 @@ impl ApprovalQueue {
         id: u64,
         outcome: ApprovalOutcome,
         method: Option<CheckMethod>,
+        by: Option<&AnswerBy>,
         vault_locked: bool,
     ) {
         if let Some(run) = state.pending.iter().find(|run| run.id == id) {
@@ -1633,7 +1754,7 @@ impl ApprovalQueue {
                 agent: run.agent.clone(),
                 outcome,
                 method,
-                answered_on: state.answer_devices.get(&id).cloned(),
+                answered_on: by.map(|by| by.label.clone()),
                 at: SystemTime::now(),
                 vault_locked,
                 unlock_wait: false,
@@ -1643,6 +1764,7 @@ impl ApprovalQueue {
                 id,
                 outcome,
                 method,
+                by: by.cloned(),
             });
         }
     }
@@ -1655,17 +1777,31 @@ impl ApprovalQueue {
         state.end_notes.push_back(note);
     }
 
+    /// Record the answer that ends the waiting run `id`, under the queue lock that the
+    /// caller holds: its end, its decision, and the device of an answer through the relay
+    /// with it ([`AnswerBy`]).
     fn settle(
         state: &mut QueueState,
         id: u64,
         answer: Answer,
         method: Option<CheckMethod>,
-        grant: Option<GrantChoice>,
-        remember: Option<AnswerChoice>,
-        evaluation: Option<EvaluationChoice>,
+        extras: Extras,
     ) {
-        Self::note_end(state, id, Self::outcome_of(answer), method, false);
-        let answered_on = state.answer_devices.remove(&id);
+        let Extras {
+            grant,
+            remember,
+            evaluation,
+            by,
+        } = extras;
+        Self::note_end(
+            state,
+            id,
+            Self::outcome_of(answer),
+            method,
+            by.as_ref(),
+            false,
+        );
+        let answered_on = by.map(|by| by.label);
         state.pending.retain(|run| run.id != id);
         state.waiting_since.remove(&id);
         state.deadlines.remove(&id);
@@ -1702,8 +1838,7 @@ impl ApprovalQueue {
 
     /// Remove a run that ended without a decision: a timeout, or an invalid session.
     fn forget(state: &mut QueueState, id: u64, outcome: ApprovalOutcome, vault_locked: bool) {
-        Self::note_end(state, id, outcome, None, vault_locked);
-        state.answer_devices.remove(&id);
+        Self::note_end(state, id, outcome, None, None, vault_locked);
         state.pending.retain(|pending| pending.id != id);
         state.waiting_since.remove(&id);
         state.deadlines.remove(&id);
@@ -1733,6 +1868,7 @@ impl ApprovalQueue {
                 id,
                 ApprovalOutcome::Invalidated,
                 None,
+                None,
                 vault_locked,
             );
         }
@@ -1745,7 +1881,6 @@ impl ApprovalQueue {
         state.questions.clear();
         state.revoked_agents.clear();
         state.decisions.clear();
-        state.answer_devices.clear();
         if vault_locked {
             state.end_notes.clear();
         }
@@ -2165,7 +2300,7 @@ mod tests {
                     _ => {}
                 }
                 assert_eq!(
-                    queue.classify_and_approve(&pending, environment, item_id, proof),
+                    queue.classify_and_approve(&pending, environment, item_id, proof, None),
                     end == "happy",
                     "{end}"
                 );
@@ -2240,11 +2375,11 @@ mod tests {
             };
             // The second unconfirmed item is not the one that the devices name.
             assert!(
-                !queue.classify_and_approve(&pending, environment, 8, proof(8)),
+                !queue.classify_and_approve(&pending, environment, 8, proof(8), None),
                 "{case}"
             );
             assert!(
-                queue.classify_and_approve(&pending, environment, 7, proof(7)),
+                queue.classify_and_approve(&pending, environment, 7, proof(7), None),
                 "{case}"
             );
             let settled = waiter.join().unwrap().unwrap();
@@ -3365,6 +3500,7 @@ mod tests {
                 id: old,
                 outcome: ApprovalOutcome::Invalidated,
                 method: None,
+                by: None,
             }]
         );
         assert!(queue.state().replaced.is_empty());
@@ -3397,6 +3533,253 @@ mod tests {
             second.state().next_id
         };
         assert_ne!(old, new, "run IDs start at a random value");
+    }
+
+    fn device_by(kind: crate::vault::TrustedDeviceKind, answer: &'static str) -> AnswerBy {
+        let (uuid, name, label) = match kind {
+            crate::vault::TrustedDeviceKind::Watch => (
+                "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d",
+                "Test Watch",
+                "Apple Watch",
+            ),
+            crate::vault::TrustedDeviceKind::Iphone => (
+                "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b",
+                "Test iPhone",
+                "iPhone",
+            ),
+            crate::vault::TrustedDeviceKind::Mac => (
+                "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d",
+                "Synthetic Mac mini",
+                "Synthetic Mac mini",
+            ),
+        };
+        AnswerBy {
+            uuid: uuid.to_owned(),
+            name: name.to_owned(),
+            kind,
+            label: label.to_owned(),
+            answer,
+        }
+    }
+
+    /// The first terminal answer of any device wins (relay-questions-v1 section 22.6
+    /// step 10), and the queue records its device with it under its lock: a late Touch
+    /// ID, a losing deny, and a stale approval have no effect and take no attribution;
+    /// an answer without a device (on this Mac, or the local companion) names none.
+    #[test]
+    fn the_first_answer_wins_with_its_device_recorded_under_the_lock() {
+        use crate::vault::TrustedDeviceKind::{Iphone, Watch};
+        let queue = Arc::new(ApprovalQueue::new());
+        // A watch approval wins; a late Touch ID and a late deny change nothing.
+        let waiter = start_waiter(&queue);
+        let id = wait_until_pending(&queue);
+        let waiting = queue.pending()[0].clone();
+        let late_touch_id = proof_for(&queue, id);
+        assert_eq!(
+            queue.approve_from(proof_for(&queue, id), Some(device_by(Watch, "approve"))),
+            Ok(())
+        );
+        assert_eq!(
+            queue.approve(late_touch_id),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        assert_eq!(
+            queue.deny_run(&waiting, None, Some(device_by(Iphone, "deny"))),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+        let ended = queue.take_ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].by, Some(device_by(Watch, "approve")));
+        let (notes, _) = queue.ends_since(0);
+        assert_eq!(
+            notes.last().unwrap().answered_on.as_deref(),
+            Some("Apple Watch")
+        );
+
+        // A local approval wins: the losing watch deny takes no attribution.
+        let waiter = start_waiter(&queue);
+        let id = wait_until_pending(&queue);
+        let waiting = queue.pending()[0].clone();
+        assert_eq!(queue.approve(proof_for(&queue, id)), Ok(()));
+        assert_eq!(
+            queue.deny_run(&waiting, None, Some(device_by(Watch, "deny"))),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Approved);
+        let ended = queue.take_ended();
+        assert_eq!(ended[0].by, None);
+        assert_eq!(ended[0].method, Some(CheckMethod::Passphrase));
+
+        // The exact-run deny: another run under the same ID is `Changed`, and the run
+        // waits on; the exact run is denied with its device and its comment.
+        let waiter = start_waiter(&queue);
+        wait_until_pending(&queue);
+        let waiting = queue.pending()[0].clone();
+        let mut changed = waiting.clone();
+        changed.cwd = "/tmp/other".to_owned();
+        assert_eq!(
+            queue.deny_run(&changed, None, Some(device_by(Watch, "deny"))),
+            Err(ApprovalRefusal::Changed)
+        );
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(
+            queue.deny_run(&waiting, Some("not now"), Some(device_by(Watch, "deny"))),
+            Ok(())
+        );
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Denied);
+        assert_eq!(queue.take_ended()[0].by, Some(device_by(Watch, "deny")));
+
+        // Past the deadline the exact-run deny is refused under the lock.
+        let waiter = start_waiter(&queue);
+        let id = wait_until_pending(&queue);
+        let waiting = queue.pending()[0].clone();
+        let deadline = queue.state().deadlines.get(&id).copied().unwrap();
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("a past instant");
+        queue.state().deadlines.insert(id, past);
+        assert_eq!(
+            queue.deny_run(&waiting, None, Some(device_by(Watch, "deny"))),
+            Err(ApprovalRefusal::NotWaiting)
+        );
+        queue.state().deadlines.insert(id, deadline);
+        assert!(queue.deny(id));
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Denied);
+        assert_eq!(queue.take_ended()[0].by, None);
+
+        // A timeout and an invalidation name no device.
+        assert_eq!(
+            queue.wait_for(run(), Duration::from_millis(20), || true),
+            ApprovalOutcome::TimedOut
+        );
+        let waiter = start_waiter(&queue);
+        wait_until_pending(&queue);
+        queue.invalidate_all();
+        assert_eq!(waiter.join().unwrap(), ApprovalOutcome::Invalidated);
+        let ended = queue.take_ended();
+        assert_eq!(ended.len(), 2);
+        assert!(ended.iter().all(|end| end.by.is_none()), "{ended:?}");
+    }
+
+    /// The Mac, a watch, and an iPhone answer one run at the same moment: exactly one
+    /// answer takes effect, and the recorded device is the device of that answer.
+    #[test]
+    fn concurrent_answers_of_the_mac_a_watch_and_an_iphone_have_one_winner() {
+        use crate::vault::TrustedDeviceKind::{Iphone, Watch};
+        let queue = Arc::new(ApprovalQueue::new());
+        for _ in 0..20 {
+            let waiter = start_waiter(&queue);
+            let id = wait_until_pending(&queue);
+            let waiting = queue.pending()[0].clone();
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            // Each answer makes its proof on its own thread, then all three go at once.
+            let touch_id = {
+                let (queue, barrier) = (Arc::clone(&queue), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let proof = proof_for(&queue, id);
+                    barrier.wait();
+                    queue.approve(proof).ok().map(|()| None)
+                })
+            };
+            let watch = {
+                let (queue, barrier) = (Arc::clone(&queue), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    let proof = proof_for(&queue, id);
+                    barrier.wait();
+                    queue
+                        .approve_from(proof, Some(device_by(Watch, "approve")))
+                        .ok()
+                        .map(|()| Some(device_by(Watch, "approve")))
+                })
+            };
+            let iphone = {
+                let (queue, barrier) = (Arc::clone(&queue), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    queue
+                        .deny_run(&waiting, None, Some(device_by(Iphone, "deny")))
+                        .ok()
+                        .map(|()| Some(device_by(Iphone, "deny")))
+                })
+            };
+            let answers = [touch_id, watch, iphone];
+            let winners: Vec<Option<AnswerBy>> = answers
+                .into_iter()
+                .filter_map(|answer| answer.join().unwrap())
+                .collect();
+            assert_eq!(winners.len(), 1, "one answer takes effect");
+            let outcome = waiter.join().unwrap();
+            let ended = queue.take_ended();
+            assert_eq!(ended.len(), 1);
+            assert_eq!(ended[0].by, winners[0]);
+            assert_eq!(ended[0].outcome, outcome);
+        }
+    }
+
+    /// A call that joins the waiting run is compared without its flags and without the
+    /// certainty of its command: the first run keeps both, and so the watch policy that
+    /// was published with it (relay-questions-v1 section 22.3).
+    #[test]
+    fn a_joined_call_compares_without_its_flags_and_the_certainty_of_its_command() {
+        let mut first = run();
+        first.question.flags = vec!["secret_output".to_owned()];
+        first.question.action_known = true;
+        let mut joined = first.clone();
+        joined.question.flags = vec!["hook_unverified".to_owned()];
+        joined.question.action_known = false;
+        assert_eq!(template_of(&first), template_of(&joined));
+        assert!(template_of(&first).question.flags.is_empty());
+        assert!(!template_of(&first).question.action_known);
+        // The mail mark is part of the request: another request does not join.
+        let mut mail = first.clone();
+        mail.question.mail = true;
+        assert_ne!(template_of(&first), template_of(&mail));
+        let mut other = first.clone();
+        other.command = vec!["false".to_owned()];
+        assert_ne!(template_of(&first), template_of(&other));
+    }
+
+    /// The queue keeps the first run of a joined question: its flags and its certainty
+    /// stay those of the first call.
+    #[test]
+    fn a_joined_call_keeps_the_flags_and_the_certainty_of_the_first_run() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let mut first = run();
+        first.question.flags = vec!["secret_output".to_owned()];
+        first.question.action_known = true;
+        let mut joined = first.clone();
+        joined.question.flags = vec!["hook_unverified".to_owned()];
+        joined.question.action_known = false;
+        let ask = |run: PendingRun| {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                queue.wait_for_question(run, 7, [1; 32], [2; 32], Duration::from_secs(5), || true)
+            })
+        };
+        let waiting = ask(first);
+        let id = wait_until_pending(&queue);
+        let second = ask(joined);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while queue
+            .state()
+            .questions
+            .get(&id)
+            .is_none_or(|question| question.turn == 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second call did not join"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pending = queue.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].question.flags, vec!["secret_output".to_owned()]);
+        assert!(pending[0].question.action_known);
+        assert!(queue.deny(id));
+        let _ = waiting.join();
+        let _ = second.join();
     }
 }
 #[test]
