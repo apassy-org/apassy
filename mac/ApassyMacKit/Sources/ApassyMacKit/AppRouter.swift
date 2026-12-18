@@ -29,9 +29,20 @@ public final class AppRouter {
         presentMain?()
     }
 
-    /// True for two seconds after `showMainOnRequest`, the time that the window takes to show.
+    /// How long a request of the core marks the next activation of the main window. It is long, so
+    /// a slow window still counts; the first activation uses the mark up.
+    public static let mainRequestWindow: Duration = .seconds(10)
+
+    /// True when the core asked for the main window within `mainRequestWindow`.
     public var showsMainOnRequest: Bool {
-        requestedAt.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
+        requestedAt.map { ContinuousClock.now - $0 < Self.mainRequestWindow } ?? false
+    }
+
+    /// Whether the window that becomes active now is the one that the core asked for. It answers
+    /// true at most once for each request.
+    public func takeMainRequest() -> Bool {
+        defer { requestedAt = nil }
+        return showsMainOnRequest
     }
 
     public func openItem(_ id: UInt64) {

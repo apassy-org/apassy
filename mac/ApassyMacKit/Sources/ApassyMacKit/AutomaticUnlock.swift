@@ -8,7 +8,8 @@ import Foundation
 /// - after a lock while the owner uses the window (Lock, the timer, the CLI), until the owner leaves
 ///   the window and comes back;
 /// - after the owner's own Lock in another window (the menu bar, ⌘L in Settings), when the main
-///   window becomes active again at once, until the owner leaves it and comes back;
+///   window becomes active again within `lockPause`, until the owner leaves it and comes back; the
+///   owner who comes to the window later, after that lock, starts it;
 /// - for a window that the core brings up for a CLI command or the browser extension, because an
 ///   agent can run those;
 /// - again after a cancel, until the owner leaves the window and comes back. Leaving while a Touch
@@ -17,8 +18,13 @@ public struct AutomaticUnlock: Equatable, Sendable {
     private var armed = true
     private var active = false
     private var leftIdle = false
+    private var lockedAt: ContinuousClock.Instant?
     private var state: Session.State?
     private var vault: String?
+
+    /// How long after the owner's own Lock the window that becomes active again counts as part of
+    /// the lock (the menu closes, Settings gives back the focus), not as an arrival.
+    public static let lockPause: Duration = .seconds(2)
 
     public init() {}
 
@@ -42,20 +48,23 @@ public struct AutomaticUnlock: Equatable, Sendable {
     }
 
     /// The owner locked the vault with Lock or ⌘L, in this window or in another one.
-    public mutating func ownerLocked() {
+    public mutating func ownerLocked(at now: ContinuousClock.Instant = .now) {
         armed = false
-        leftIdle = false
+        lockedAt = now
     }
 
     /// The window became active or inactive. `busy` is true while an unlock or a lock runs.
     /// `requested` is true when the core brought the window up for a CLI command or the extension.
-    public mutating func windowActive(_ isActive: Bool, busy: Bool, requested: Bool = false) {
+    public mutating func windowActive(
+        _ isActive: Bool, busy: Bool, requested: Bool = false, at now: ContinuousClock.Instant = .now
+    ) {
         guard isActive != active else { return }
         active = isActive
         if isActive {
+            let justLocked = lockedAt.map { now - $0 < Self.lockPause } ?? false
             if requested {
                 armed = false
-            } else if leftIdle {
+            } else if leftIdle, !justLocked {
                 armed = true
             }
             leftIdle = false

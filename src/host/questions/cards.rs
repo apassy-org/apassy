@@ -823,17 +823,19 @@ fn run_starts_automatically(
 
 /// A run of a cloud agent, as far as this computer can tell. A card v2 names the kind of
 /// reason; a card v1, which every Mac publishes now, does not. A cloud run has no folder of
-/// the asking computer: its card shows a fixed label there (`CloudContext::card_cwd`),
-/// and an older one showed the root. A local run always has an absolute folder. So a folder
-/// that is not an absolute path, or is the root, counts as a cloud run and keeps the click.
+/// the asking computer: its card shows a fixed label there (`CloudContext::card_cwd`,
+/// which starts with `CLOUD_CARD_CWD_START`), and an older one showed the root. The folder
+/// of a local run is an absolute path, or empty for a connector operation of a local agent
+/// (`apassy_use_credential`, a mail task); both start by themselves.
 fn is_cloud_run(
     card: &crate::questions::envelope::Card,
     run: &crate::broker::approvals::QuestionInfo,
 ) -> bool {
+    use crate::broker::CLOUD_CARD_CWD_START;
     use crate::broker::route_diagnostics::ReasonKind;
     run.reason == ReasonKind::CloudAgent
         || card.reason_kind() == Some(ReasonKind::CloudAgent)
-        || !card.run.cwd.starts_with('/')
+        || card.run.cwd.starts_with(CLOUD_CARD_CWD_START)
         || card.run.cwd == "/"
 }
 
@@ -990,6 +992,9 @@ mod tests {
         let local = card("/Users/owner/Dev/apassy", project);
         let local_run = local.to_run().unwrap();
         let cloud_label = card("(the cloud agent, not on this Mac)", "null");
+        let linux_cloud_label = card("(the cloud agent, not on this computer)", "null");
+        // A connector operation of a local agent has no folder.
+        let no_folder = card("", "null");
         let root = card("/", "null");
         // Every Mac publishes card v1. A card v2 names the kind of reason.
         let mut cloud_reason = local_run.clone();
@@ -1001,11 +1006,18 @@ mod tests {
         for (case, can_allow, card, expected) in [
             ("a local run of card v1", true, &local, true),
             ("a local run of card v2", true, &v2_local, true),
+            ("a local connector operation", true, &no_folder, true),
             ("no Allow", false, &local, false),
             (
                 "the fixed folder label of a cloud run",
                 true,
                 &cloud_label,
+                false,
+            ),
+            (
+                "the label of a cloud run on Linux",
+                true,
+                &linux_cloud_label,
                 false,
             ),
             ("the root folder", true, &root, false),

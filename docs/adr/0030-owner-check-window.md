@@ -329,8 +329,10 @@ aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
   a click on Allow would, unless the run is a cloud run (owner, 2026-12-18: "zostaw kliknięcie
   tylko dla agentów z chmury"). Every Mac publishes card v1, which names no kind of reason, so
   the receiving computer counts as a cloud run: a card v2 that names one, a run whose reason is
-  one, and a card whose folder is not an absolute path or is the root `/` (a cloud run shows a
-  fixed label there, `CloudContext::card_cwd`; a local run always has an absolute folder). For
+  one, and a card whose folder is the fixed label of a cloud run (`CloudContext::card_cwd`, it
+  starts with `CLOUD_CARD_CWD_START`) or the root `/` that an older Mac showed. The folder of a
+  local run is an absolute path, or empty for a connector operation of a local agent; both start
+  by themselves. For
   these cards this replaces the rule of 2026-12-02, which started only a card v2 with an
   eligible reason and never a run that labels an unknown credential. Before, `CardDesk`
   started no local card, so such a card always waited for a click on Allow. Access, mail,
@@ -351,9 +353,10 @@ aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
   locked window: the window opens, or becomes active again after the owner left it, while the
   vault is locked; also after the owner switches to another vault. It does not start after a lock
   while the owner uses the window (Lock, the timer, the CLI), nor when the main window becomes
-  active at once after the owner's Lock in the menu bar or Settings, nor for a window that the
-  core brings up for a CLI command (`apassy unlock`, `show`, `open`) or the browser extension:
-  an agent can run those. After a cancel, it starts again only when the owner leaves the window
+  active within 2 seconds of the owner's Lock in the menu bar or Settings (an owner who comes to
+  the window later starts it), nor for a window that the core brings up for a CLI command
+  (`apassy unlock`, `show`, `open`) or the browser extension: an agent can run those. Such a
+  request marks the next activation of the main window within 10 seconds, once. After a cancel, it starts again only when the owner leaves the window
   and comes back. It starts only for a vault with Touch ID unlock turned on, and not after the
   owner chose the passphrase.
 - Consequence: when the owner comes to the locked window while a run waits, two touches about one

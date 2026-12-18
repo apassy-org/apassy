@@ -67,9 +67,8 @@ struct MainWindow: View {
             if locking { automaticUnlock.ownerLocked() }
         }
         .onChange(of: appearsActive, initial: true) { _, active in
-            automaticUnlock.windowActive(
-                active, busy: model.isWorking, requested: router?.showsMainOnRequest == true
-            )
+            let requested = active && router?.takeMainRequest() == true
+            automaticUnlock.windowActive(active, busy: model.isWorking, requested: requested)
         }
         .onChange(of: router?.route, initial: true) { _, destination in
             guard let destination else { return }

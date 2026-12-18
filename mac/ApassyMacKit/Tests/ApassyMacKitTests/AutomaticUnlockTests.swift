@@ -77,18 +77,35 @@ struct AutomaticUnlockTests {
 
     @Test func theOwnersLockInAnotherWindowDoesNotStartTouchIDWhenTheWindowReturns() {
         var unlock = AutomaticUnlock()
+        let lock = ContinuousClock.now
         unlock.observe(.unlocked)
-        unlock.windowActive(true, busy: false)
+        unlock.windowActive(true, busy: false, at: lock - .seconds(60))
         // The menu-bar window or Settings takes the focus, and the owner locks there.
-        unlock.windowActive(false, busy: false)
-        unlock.ownerLocked()
+        unlock.windowActive(false, busy: false, at: lock - .seconds(1))
+        unlock.ownerLocked(at: lock)
         unlock.observe(.locked)
-        unlock.windowActive(true, busy: false)
+        // The menu closes, and the main window becomes active again at once.
+        unlock.windowActive(true, busy: false, at: lock + .milliseconds(300))
         var started = unlock.take()
         #expect(!started)
-        unlock.windowActive(false, busy: false)
-        unlock.windowActive(true, busy: false)
+        unlock.windowActive(false, busy: false, at: lock + .seconds(5))
+        unlock.windowActive(true, busy: false, at: lock + .seconds(6))
         started = unlock.take()
+        #expect(started)
+    }
+
+    @Test func theOwnerWhoComesBackLaterAfterALockInAnotherWindowStartsTouchID() {
+        var unlock = AutomaticUnlock()
+        let lock = ContinuousClock.now
+        unlock.observe(.unlocked)
+        unlock.windowActive(true, busy: false, at: lock - .seconds(600))
+        // The main window waits in the background. The owner locks from the menu bar.
+        unlock.windowActive(false, busy: false, at: lock - .seconds(300))
+        unlock.ownerLocked(at: lock)
+        unlock.observe(.locked)
+        // An hour later the owner opens the main window.
+        unlock.windowActive(true, busy: false, at: lock + .seconds(3600))
+        let started = unlock.take()
         #expect(started)
     }
 
@@ -119,16 +136,20 @@ struct AutomaticUnlockTests {
         #expect(!started)
     }
 
-    @Test @MainActor func aWindowThatTheCoreAsksForIsMarkedForTwoSeconds() {
+    @Test @MainActor func aWindowThatTheCoreAsksForIsMarkedForItsNextActivationOnly() {
         let router = AppRouter()
         var shown = 0
         router.presentMain = { shown += 1 }
         #expect(!router.showsMainOnRequest)
         router.showMain()
         #expect(shown == 1)
-        #expect(!router.showsMainOnRequest)
+        #expect(!router.takeMainRequest())
         router.showMainOnRequest()
         #expect(shown == 2)
         #expect(router.showsMainOnRequest)
+        #expect(router.takeMainRequest())
+        // The next activation is the owner's.
+        #expect(!router.takeMainRequest())
+        #expect(!router.showsMainOnRequest)
     }
 }
