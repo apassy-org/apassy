@@ -1178,6 +1178,7 @@ fn connect_mode_backs_up_plain_files_and_refuses_the_keyed_rollbacks() {
         rollback::check(&config).map(drop).unwrap_err(),
         rollback::downgrade_to_6(&config).map(drop).unwrap_err(),
         rollback::downgrade_to_7(&config).map(drop).unwrap_err(),
+        rollback::downgrade_to_8(&config).map(drop).unwrap_err(),
         Directory::downgrade_to_1005(&config, false)
             .map(drop)
             .unwrap_err(),
@@ -1922,7 +1923,7 @@ fn the_backup_and_the_cutover_cover_every_file_and_leave_no_keyed_copy_of_a_stor
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let heads: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
         .unwrap();

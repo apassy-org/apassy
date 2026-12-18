@@ -28,6 +28,7 @@ const USAGE: &str = "Usage:
   apassy-relay rollback-check
   apassy-relay downgrade-schema-6
   apassy-relay downgrade-schema-7
+  apassy-relay downgrade-schema-8
   apassy-relay downgrade-directory-1003 [--delete-vault-stores]
   apassy-relay downgrade-directory-1004 [--delete-vault-stores]
   apassy-relay downgrade-directory-1005 [--delete-vault-stores]
@@ -74,6 +75,10 @@ It exits 1 when any team failed.
 `downgrade-schema-7` runs with the relay stopped: every team file of schema 8 goes back
 to 7 in place; the push handles stay for the next start of schema 8 (docs/OPERATIONS.md
 25.2). It exits 1 when any team failed.
+`downgrade-schema-8` runs with the relay stopped: every team file of schema 9 goes back
+to 8 in place; the card extensions of the questions stay, unread by the image of schema 8
+(docs/SPEC.md 25.13). Run it before `downgrade-schema-7` or `downgrade-schema-6`, which
+leave a file of schema 9 as it is. It exits 1 when any team failed.
 `downgrade-directory-1003` runs with the relay stopped: relay.db goes from 1004 or 1005
 back to 1003 in place, and its OAuth clients, connect requests, refresh tokens, and unused
 node pairing codes are dropped (docs/OPERATIONS.md 24.3).
@@ -119,6 +124,7 @@ enum Command {
     RollbackCheck,
     DowngradeSchema6,
     DowngradeSchema7,
+    DowngradeSchema8,
     DowngradeDirectory1003 {
         delete_vault_stores: bool,
     },
@@ -352,6 +358,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "rollback-check" if args.len() == 1 => Ok(Command::RollbackCheck),
         "downgrade-schema-6" if args.len() == 1 => Ok(Command::DowngradeSchema6),
         "downgrade-schema-7" if args.len() == 1 => Ok(Command::DowngradeSchema7),
+        "downgrade-schema-8" if args.len() == 1 => Ok(Command::DowngradeSchema8),
         "downgrade-directory-1003" if args.len() == 1 => Ok(Command::DowngradeDirectory1003 {
             delete_vault_stores: false,
         }),
@@ -613,6 +620,31 @@ fn main() -> ExitCode {
                         "apassy-relay: relay.db is at version {to}; the image of directory 1005 can open it."
                     );
                     ExitCode::SUCCESS
+                }
+                Err(error) => fail(&error.message),
+            }
+        }
+        Command::DowngradeSchema8 => {
+            match apassy_relay::server::rollback::downgrade_to_8(&config) {
+                Ok(teams) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&teams).unwrap_or_default()
+                    );
+                    let failed = teams.iter().filter(|team| team.error.is_some()).count();
+                    if failed == 0 {
+                        eprintln!(
+                            "apassy-relay: {} teams are at schema 8 or below; the image of schema 8 can open them.",
+                            teams.len()
+                        );
+                        ExitCode::SUCCESS
+                    } else {
+                        eprintln!(
+                            "apassy-relay: {failed} of {} teams could not go back to schema 8 (docs/SPEC.md 25.13).",
+                            teams.len()
+                        );
+                        ExitCode::from(1)
+                    }
                 }
                 Err(error) => fail(&error.message),
             }
@@ -951,6 +983,11 @@ mod tests {
             Command::DowngradeSchema7
         ));
         assert!(parse(&args(&["downgrade-schema-7", "--now"])).is_err());
+        assert!(matches!(
+            parse(&args(&["downgrade-schema-8"])).unwrap(),
+            Command::DowngradeSchema8
+        ));
+        assert!(parse(&args(&["downgrade-schema-8", "--now"])).is_err());
         assert!(matches!(
             parse(&args(&["downgrade-directory-1004"])).unwrap(),
             Command::DowngradeDirectory1004 {

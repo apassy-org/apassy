@@ -30,8 +30,9 @@ use crate::secret::SecretString;
 /// adds the feeds of the Macs and their actions (docs/SPEC.md section 27). Version 7
 /// adds the item list of an agent, `agent.items` (docs/SPEC.md section 30.4). Version 8
 /// adds the push handles of a node (`push_handle`, docs/SPEC.md section 32.5,
-/// push-gateway-v1 section 10).
-pub const SCHEMA_VERSION: i64 = 8;
+/// push-gateway-v1 section 10). Version 9 adds the card extension of a question
+/// (`question.ext_nonce`, `question.ext_ciphertext`, docs/SPEC.md section 25.13).
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// `max_page_count` without a cap: SQLite clamps it to its own largest value.
 const NO_PAGE_CAP: u64 = 4_294_967_294;
@@ -154,6 +155,13 @@ CREATE TABLE device_wrapped_key (
   device_id INTEGER NOT NULL REFERENCES device(id), name TEXT NOT NULL, wrapped BLOB NOT NULL,
   by_device INTEGER NOT NULL REFERENCES device(id), at INTEGER NOT NULL,
   PRIMARY KEY (device_id, name));
+";
+
+/// Team schema 9 (docs/SPEC.md section 25.13): the card extension of a question, NULL
+/// for every question posted with body v1. Its `key_id` is the question's.
+const QUESTION_EXT_SCHEMA: &str = "
+ALTER TABLE question ADD COLUMN ext_nonce BLOB;
+ALTER TABLE question ADD COLUMN ext_ciphertext BLOB;
 ";
 
 const FEED_SCHEMA: &str = "
@@ -532,10 +540,17 @@ impl Store {
         Self::create_plain(path, config, &team_schema())
     }
 
-    /// Opens the plain file of one vault store. It is always of the current schema: a
-    /// plain file is made new in `connect` mode, so there is nothing to migrate.
+    /// Opens the plain file of one vault store. A plain file is made new in `connect`
+    /// mode at the schema of its relay; a file of schema 8 (made before team schema 9)
+    /// moves to 9 with the copy rule of the keyed files (`migrate_v9`). Any other
+    /// version is refused.
     pub fn open_team_plain(path: &Path, config: &RelayConfig) -> RelayResult<Self> {
         let store = Self::open_plain(path, config)?;
+        if store.user_version()? == 8 {
+            store
+                .migrate_v9(path)
+                .map_err(|error| migrate_error(9, &error))?;
+        }
         if store.user_version()? != SCHEMA_VERSION {
             return Err(RelayError::internal(
                 "A plain team file has another schema version than this relay.",
@@ -609,6 +624,11 @@ impl Store {
                     error.message
                 ))
             })?;
+        }
+        if store.user_version()? == 8 {
+            store
+                .migrate_v9(path)
+                .map_err(|error| migrate_error(9, &error))?;
         }
         Ok(store)
     }
@@ -721,6 +741,44 @@ impl Store {
         }
         tx.pragma_update(None, "user_version", 8).map_err(db)?;
         tx.commit().map_err(db)
+    }
+
+    /// Keeps a version 8 backup (`.pre-v9`) and adds the two columns of the card
+    /// extension in one transaction (docs/SPEC.md section 25.13). Additive: both columns
+    /// are NULL for every existing question, and no other table changes. A file that
+    /// `downgrade_to_v8` took back has the columns already: they stay, and only the
+    /// version changes.
+    fn migrate_v9(&self, path: &Path) -> RelayResult<()> {
+        let mut conn = self.lock();
+        write_pre(path, ".pre-v9")?;
+        let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate).map_err(db)?;
+        let has_nonce = has_column(&tx, "question", "ext_nonce")?;
+        let has_ciphertext = has_column(&tx, "question", "ext_ciphertext")?;
+        match (has_nonce, has_ciphertext) {
+            (true, true) => {}
+            (false, false) => tx.execute_batch(QUESTION_EXT_SCHEMA).map_err(db)?,
+            _ => {
+                return Err(RelayError::internal(
+                    "The question table has only one of the two columns of the card extension.",
+                ));
+            }
+        }
+        tx.pragma_update(None, "user_version", 9).map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
+    /// The way back of version 9 in place, for the image of schema 8 (`apassy-relay
+    /// downgrade-schema-8`, docs/SPEC.md section 25.13), with the relay stopped. That
+    /// image never reads the two columns of the card extension, so only the version
+    /// changes: the extensions stay until the 24-hour deletion removes their rows, and
+    /// the open questions list no extension until the next start of schema 9.
+    pub fn downgrade_to_v8(&self) -> RelayResult<()> {
+        if self.user_version()? != 9 {
+            return Err(RelayError::internal(
+                "Only a team file of schema version 9 goes back to version 8.",
+            ));
+        }
+        self.tx(|tx| tx.pragma_update(None, "user_version", 8).map_err(db))
     }
 
     /// The way back of version 8 in place, for the image of schema 7 (docs/OPERATIONS.md
@@ -984,7 +1042,17 @@ pub fn copy_private(source: &Path, dest: &Path) -> RelayResult<u64> {
     Ok(bytes)
 }
 
-/// Writes `<file><suffix>` (`.pre-v3` to `.pre-v8`): a copy of the file before a schema
+/// The error of a migration to `version` that failed: the file is still at the version
+/// before it, unchanged.
+fn migrate_error(version: i64, error: &RelayError) -> RelayError {
+    RelayError::internal(format!(
+        "The team file cannot be moved to schema version {version}: {} It is still version {} and unchanged; free disk space or read the log, then start the relay again.",
+        error.message,
+        version - 1
+    ))
+}
+
+/// Writes `<file><suffix>` (`.pre-v3` to `.pre-v9`): a copy of the file before a schema
 /// change, the way back for an image that cannot read the new version. The copy goes to
 /// `<suffix>.tmp`, is synced, and is renamed over `<suffix>`, so a stop at any point
 /// leaves either the old backup or the new one. A backup that exists while the file is
@@ -1122,7 +1190,7 @@ fn finish_open(conn: Connection) -> RelayResult<Connection> {
 /// The schema of a new team file.
 fn team_schema() -> String {
     format!(
-        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}PRAGMA user_version = 8;"
+        "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}{QUESTION_EXT_SCHEMA}PRAGMA user_version = 9;"
     )
 }
 
@@ -1465,7 +1533,7 @@ mod tests {
         let before = crate::now_unix();
         let store = Store::open_team(&path, &key).unwrap();
         let after = crate::now_unix();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
             fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
@@ -1559,7 +1627,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
     }
 
@@ -1574,20 +1642,20 @@ mod tests {
         fs::write(dir.path().join("team.db.pre-v3.tmp"), b"a half temp copy").unwrap();
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         assert_eq!(
             fs::read(dir.path().join("team.db.pre-v3")).unwrap(),
             original
         );
         assert!(!dir.path().join("team.db.pre-v3.tmp").exists());
         drop(store);
-        // A version 8 file opens again and keeps its backup.
+        // A version 9 file opens again and keeps its backup.
         assert_eq!(
             Store::open_team(&path, &key)
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(
             fs::read(dir.path().join("team.db.pre-v3")).unwrap(),
@@ -1654,7 +1722,7 @@ mod tests {
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
         // Version 3 goes through 4, 5, 6, and 7 to 8 in one start.
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v4");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1689,7 +1757,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -1727,7 +1795,7 @@ mod tests {
         v4_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v5");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1750,7 +1818,7 @@ mod tests {
                     .map_err(db)?;
                 assert_eq!(team, ("Team".to_string(), 0));
                 conn.execute_batch(
-                    "INSERT INTO question VALUES ('q1', 1, 1, 0, 'k', X'00', X'01', 1, 100, 400, 'open', NULL, NULL, NULL);
+                    "INSERT INTO question VALUES ('q1', 1, 1, 0, 'k', X'00', X'01', 1, 100, 400, 'open', NULL, NULL, NULL, NULL, NULL);
                      INSERT INTO question_answer (qid, device_id, member_id, role, key_id, nonce, ciphertext, at)
                         VALUES ('q1', 2, 1, 'owner', 'k', X'00', X'01', 101);
                      INSERT INTO push_token VALUES (2, X'61', 'production', 'b', 100, NULL);
@@ -1758,10 +1826,10 @@ mod tests {
                 )
                 .map_err(db)?;
                 for bad in [
-                    "INSERT INTO question VALUES ('q2', 1, 1, 2, 'k', X'00', X'01', 2, 100, 400, 'open', NULL, NULL, NULL)",
-                    "INSERT INTO question VALUES ('q3', 1, 1, 0, 'k', X'00', X'01', 3, 100, 400, 'gone', NULL, NULL, NULL)",
-                    "INSERT INTO question VALUES ('q4', 9, 1, 0, 'k', X'00', X'01', 4, 100, 400, 'open', NULL, NULL, NULL)",
-                    "INSERT INTO question VALUES ('q1', 1, 1, 0, 'k', X'00', X'01', 5, 100, 400, 'open', NULL, NULL, NULL)",
+                    "INSERT INTO question VALUES ('q2', 1, 1, 2, 'k', X'00', X'01', 2, 100, 400, 'open', NULL, NULL, NULL, NULL, NULL)",
+                    "INSERT INTO question VALUES ('q3', 1, 1, 0, 'k', X'00', X'01', 3, 100, 400, 'gone', NULL, NULL, NULL, NULL, NULL)",
+                    "INSERT INTO question VALUES ('q4', 9, 1, 0, 'k', X'00', X'01', 4, 100, 400, 'open', NULL, NULL, NULL, NULL, NULL)",
+                    "INSERT INTO question VALUES ('q1', 1, 1, 0, 'k', X'00', X'01', 5, 100, 400, 'open', NULL, NULL, NULL, NULL, NULL)",
                     "INSERT INTO question_answer (qid, device_id, member_id, role, key_id, nonce, ciphertext, at) VALUES ('nope', 2, 1, 'owner', 'k', X'00', X'01', 1)",
                     "INSERT INTO question_answer (qid, device_id, member_id, role, key_id, nonce, ciphertext, at) VALUES ('q1', 2, 1, 'boss', 'k', X'00', X'01', 1)",
                     "INSERT INTO push_token VALUES (1, X'61', 'staging', 'b', 100, NULL)",
@@ -1792,7 +1860,7 @@ mod tests {
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -1862,7 +1930,7 @@ mod tests {
         v5_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v6");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -1923,13 +1991,13 @@ mod tests {
                 .unwrap(),
             5
         );
-        // A version 8 file opens again and keeps its backup.
+        // A version 9 file opens again and keeps its backup.
         assert_eq!(
             Store::open_team(&path, &key)
                 .unwrap()
                 .user_version()
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(fs::read(&backup).unwrap(), original);
     }
@@ -2008,7 +2076,7 @@ mod tests {
         v6_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v7");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -2041,7 +2109,10 @@ mod tests {
             })
             .unwrap();
         // The way back: the agent with a list is revoked and its pending run denied,
-        // so the image of schema 6 cannot give it more; the other agent stays.
+        // so the image of schema 6 cannot give it more; the other agent stays. A file
+        // of version 9 goes back to 8 first (`downgrade-schema-8`).
+        assert!(store.downgrade_to_v6(500).is_err());
+        store.downgrade_to_v8().unwrap();
         assert_eq!(store.downgrade_to_v6(500).unwrap(), 1);
         assert_eq!(store.user_version().unwrap(), 6);
         assert!(store.downgrade_to_v6(501).is_err());
@@ -2077,9 +2148,9 @@ mod tests {
             })
             .unwrap();
         drop(store);
-        // The image of schema 8 moves it up again and keeps the empty column.
+        // The image of schema 9 moves it up again and keeps the empty column.
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         store
             .with(|conn| {
                 assert_eq!(agent_items(conn, AgentId(2))?, None);
@@ -2120,14 +2191,14 @@ mod tests {
     }
 
     #[test]
-    fn a_version_9_file_is_refused() {
+    fn a_version_10_file_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team.db");
         let key = SecretString::new("schema migration test passphrase".into());
         drop(Store::create_team(&path, &key).unwrap());
         Store::open_at(&path, &key)
             .unwrap()
-            .with(|conn| conn.pragma_update(None, "user_version", 9).map_err(db))
+            .with(|conn| conn.pragma_update(None, "user_version", 10).map_err(db))
             .unwrap();
         let error = Store::open_team(&path, &key).err().unwrap();
         assert!(error.message.contains("unknown schema version"), "{error}");
@@ -2155,11 +2226,11 @@ mod tests {
     }
 
     #[test]
-    fn fresh_team_uses_v8_and_has_a_member_token_deadline() {
+    fn fresh_team_uses_v9_and_has_a_member_token_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let key = SecretString::new("new schema test passphrase".into());
         let store = Store::create_team(&dir.path().join("team.db"), &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         store
             .with(|conn| {
                 conn.execute(
@@ -2268,7 +2339,7 @@ mod tests {
         v7_vault(&path, &key);
         let original = fs::read(&path).unwrap();
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let backup = dir.path().join("team.db.pre-v8");
         assert_eq!(fs::read(&backup).unwrap(), original);
         assert_eq!(
@@ -2300,7 +2371,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // The way back: only the version; a second run is refused.
+        // The way back: only the version; a second run is refused. A file of version 9
+        // goes back to 8 first.
+        assert!(store.downgrade_to_v7().is_err());
+        store.downgrade_to_v8().unwrap();
         store.downgrade_to_v7().unwrap();
         assert_eq!(store.user_version().unwrap(), 7);
         assert!(store.downgrade_to_v7().is_err());
@@ -2315,7 +2389,7 @@ mod tests {
         drop(store);
         // Up again: the table stays, without the handle of the revoked device.
         let store = Store::open_team(&path, &key).unwrap();
-        assert_eq!(store.user_version().unwrap(), 8);
+        assert_eq!(store.user_version().unwrap(), 9);
         let devices: Vec<i64> = store
             .with(|conn| {
                 let mut statement = conn
@@ -2327,7 +2401,191 @@ mod tests {
             .unwrap();
         assert_eq!(devices, vec![1]);
         // Schema 8 goes back to 6 in one step too.
+        store.downgrade_to_v8().unwrap();
         assert_eq!(store.downgrade_to_v6(300).unwrap(), 0);
         assert_eq!(store.user_version().unwrap(), 6);
+    }
+
+    /// A team file as the image of schema 8 made it: no extension columns, two open
+    /// questions and one that this image purged.
+    fn v8_file(store: &Store) {
+        store
+            .with(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO team (id, name, created_at, question_seq) VALUES (1, 'Team', 100, 3);
+                     INSERT INTO member (name, role, created_at) VALUES ('owner', 'owner', 100);
+                     INSERT INTO device (member_id, name, public_key, key_holder, created_at)
+                        VALUES (1, 'Mac', X'04AA', 1, 100);
+                     INSERT INTO device (member_id, name, public_key, created_at)
+                        VALUES (1, 'iPhone', X'04BB', 100);
+                     INSERT INTO question VALUES ('q1', 1, 1, 0, 'k', X'00', X'01', 1, 100, 400, 'open', NULL, NULL, NULL);
+                     INSERT INTO question VALUES ('q2', 1, 1, 0, 'k', X'00', X'02', 2, 100, 400, 'open', NULL, NULL, NULL);
+                     INSERT INTO question VALUES ('q3', 1, 1, 0, 'k', X'00', X'', 3, 100, 400, 'expired', NULL, NULL, NULL);",
+                )
+                .map_err(db)
+            })
+            .unwrap();
+    }
+
+    fn v8_schema() -> String {
+        format!(
+            "{SCHEMA}{DEVICE_SCHEMA}{SYNC_SCHEMA}{QUESTION_SCHEMA}{FEED_SCHEMA}{AGENT_ITEMS_SCHEMA}{PUSH_HANDLE_SCHEMA}PRAGMA user_version = 8;"
+        )
+    }
+
+    type Extension = (String, Option<Vec<u8>>, Option<Vec<u8>>);
+
+    /// The extension columns of each question, by `qid`.
+    fn extensions(store: &Store) -> Vec<Extension> {
+        store
+            .with(|conn| {
+                let mut statement = conn
+                    .prepare("SELECT qid, ext_nonce, ext_ciphertext FROM question ORDER BY qid")
+                    .map_err(db)?;
+                let rows = statement
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(db)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(db)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn v9_migration_adds_the_card_extension_and_the_downgrade_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("team.db");
+        let key = SecretString::new("schema migration test passphrase".into());
+        v8_file(&Store::create_at(&path, &key, &v8_schema()).unwrap());
+        let original = fs::read(&path).unwrap();
+        let store = Store::open_team(&path, &key).unwrap();
+        assert_eq!(store.user_version().unwrap(), 9);
+        assert_eq!(SCHEMA_VERSION, 9);
+        let backup = dir.path().join("team.db.pre-v9");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("team.db.pre-v9.tmp").exists());
+        assert!(!dir.path().join("team.db.pre-v8").exists());
+        // A migrated file has the schema of a new one.
+        let fresh = Store::create_team(&dir.path().join("fresh.db"), &key).unwrap();
+        assert_eq!(team_schema_of(&store), team_schema_of(&fresh));
+        drop(fresh);
+        // The open questions stay, with no extension; their cards and the sequence are
+        // untouched.
+        assert_eq!(
+            extensions(&store),
+            vec![
+                ("q1".to_string(), None, None),
+                ("q2".to_string(), None, None),
+                ("q3".to_string(), None, None),
+            ]
+        );
+        store
+            .with(|conn| {
+                let kept: (Vec<u8>, Vec<u8>, i64) = conn
+                    .query_row(
+                        "SELECT (SELECT ciphertext FROM question WHERE qid = 'q1'), \
+                         (SELECT ciphertext FROM question WHERE qid = 'q2'), \
+                         (SELECT question_seq FROM team)",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(db)?;
+                assert_eq!(kept, (vec![1], vec![2], 3));
+                conn.execute(
+                    "UPDATE question SET ext_nonce = X'0A', ext_ciphertext = X'0B' WHERE qid = 'q2'",
+                    [],
+                )
+                .map_err(db)?;
+                Ok(())
+            })
+            .unwrap();
+        // The way back: only the version; a second run is refused, and so are the older
+        // downgrades on a file of version 9.
+        assert!(store.downgrade_to_v7().is_err());
+        assert!(store.downgrade_to_v6(300).is_err());
+        store.downgrade_to_v8().unwrap();
+        assert_eq!(store.user_version().unwrap(), 8);
+        assert!(store.downgrade_to_v8().is_err());
+        // The columns and the extension stay for the next start of schema 9.
+        assert_eq!(extensions(&store)[1].2, Some(vec![0x0b]));
+        drop(store);
+        let store = Store::open_team(&path, &key).unwrap();
+        assert_eq!(store.user_version().unwrap(), 9);
+        assert_eq!(
+            extensions(&store)[1],
+            ("q2".to_string(), Some(vec![0x0a]), Some(vec![0x0b]))
+        );
+        let fresh = Store::create_team(&dir.path().join("fresh2.db"), &key).unwrap();
+        assert_eq!(team_schema_of(&store), team_schema_of(&fresh));
+        drop(store);
+        // The copy of the second migration is the file of version 8.
+        assert_eq!(
+            Store::open_at(&backup, &key)
+                .unwrap()
+                .user_version()
+                .unwrap(),
+            8
+        );
+    }
+
+    #[test]
+    fn a_failed_v9_backup_leaves_version_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("team.db");
+        let key = SecretString::new("schema migration test passphrase".into());
+        v8_file(&Store::create_at(&path, &key, &v8_schema()).unwrap());
+        let original = fs::read(&path).unwrap();
+        fs::create_dir(dir.path().join("team.db.pre-v9.tmp")).unwrap();
+        fs::write(dir.path().join("team.db.pre-v9.tmp/x"), b"x").unwrap();
+        let error = Store::open_team(&path, &key).err().unwrap();
+        assert!(error.message.contains("version 9"), "{error}");
+        assert!(error.message.contains("still version 8"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!dir.path().join("team.db.pre-v9").exists());
+        let old = Store::open_at(&path, &key).unwrap();
+        assert_eq!(old.user_version().unwrap(), 8);
+        old.with(|conn| {
+            assert!(!has_column(conn, "question", "ext_nonce")?);
+            assert!(!has_column(conn, "question", "ext_ciphertext")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// `connect` mode keeps plain team files: one of schema 8 moves to 9 as a keyed one
+    /// does, with its plain `.pre-v9` copy.
+    #[test]
+    fn a_plain_file_of_schema_8_moves_to_9() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RelayConfig::from_lookup(|name| match name {
+            "APASSY_RELAY_DATA" => Some(dir.path().to_string_lossy().into_owned()),
+            "APASSY_RELAY_PUBLIC_URL" => Some("https://relay.example.test".to_string()),
+            "APASSY_RELAY_EDGE_SECRET" => Some("test-edge-secret-32-bytes-minimum".to_string()),
+            "APASSY_RELAY_KEY" => Some("test-master-key-16-bytes-minimum".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        config.connect.mode = crate::config::RelayMode::Connect;
+        config.master_key = SecretString::new(String::new());
+        let path = dir.path().join("plain.db");
+        v8_file(&Store::create_plain(&path, &config, &v8_schema()).unwrap());
+        let original = fs::read(&path).unwrap();
+        let store = Store::open_team_plain(&path, &config).unwrap();
+        assert_eq!(store.user_version().unwrap(), 9);
+        assert_eq!(
+            fs::read(dir.path().join("plain.db.pre-v9")).unwrap(),
+            original
+        );
+        assert_eq!(extensions(&store).len(), 3);
+        // Another version is still refused.
+        store.downgrade_to_v8().unwrap();
+        store
+            .with(|conn| conn.pragma_update(None, "user_version", 7).map_err(db))
+            .unwrap();
+        drop(store);
+        assert!(Store::open_team_plain(&path, &config).is_err());
     }
 }

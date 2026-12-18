@@ -1117,7 +1117,7 @@ New actions, all without the head text, the signature, or any snapshot byte: `sy
 | `key_id` | 16 lowercase hex characters; an answer and a settle must carry the question's `key_id` (400 otherwise) |
 | `nonce` | base64url of exactly 12 bytes |
 | Ciphertext | base64url, not empty (400); a card at most 32784 bytes, an answer at most 8208, a settle at most 1040 (decoded); over: 413 `payload_too_large` |
-| `v` | `1` in every body; another value is 400. Since team schema 9 (25.13, not implemented), `POST /v1/questions` also takes `2`, with `card_ext` |
+| `v` | `1` in every body; another value is 400. Since team schema 9 (25.13), `POST /v1/questions` also takes `2`, with `card_ext` |
 | `expires_at` | unix seconds, `now + 10 < expires_at <= now + 600` on the relay clock (400 otherwise). The app uses 300 s. The relay never changes it: the card's AAD binds it |
 | State at a time | `settled` stays settled; an `open` question with `expires_at <= now` is `expired` at once, in every answer and check, before maintenance marks it |
 | Asker | the device of the access token that posted the question (`question.device_id`) |
@@ -1321,7 +1321,7 @@ New actions, with device ids and counts only: no `qid`, no `key_id`, no nonce, n
 
 ### 25.13 The card extension: team schema 9
 
-**Status: contract of 2026-12-18 for ADR 0051 of the core, not implemented.** The core's contract is `docs/contracts/relay-questions-v1.md` section 22. An asking Mac posts, with each run question, a second sealed envelope: the **card extension**. It holds the policy of the Apple Watch for that question, signed by the Mac. The relay stores it, returns it, counts it, and purges it with the card. It never opens it. The core pads every extension to the same size, so the relay learns only that the asker has this version.
+**Status: contract of 2026-12-18 for ADR 0051 of the core; built (core PR 1, part A), not deployed.** The core's contract is `docs/contracts/relay-questions-v1.md` section 22. An asking Mac posts, with each run question, a second sealed envelope: the **card extension**. It holds the policy of the Apple Watch for that question, signed by the Mac. The relay stores it, returns it, counts it, and purges it with the card. It never opens it. The core pads every extension to the same size, so the relay learns only that the asker has this version.
 
 **Wire.**
 
@@ -1337,7 +1337,7 @@ ALTER TABLE question ADD COLUMN ext_nonce BLOB;
 ALTER TABLE question ADD COLUMN ext_ciphertext BLOB;
 ```
 
-`Store::open_team` migrates a version 8 file with the copy rule of 23.2: `<file>.pre-v9` (mode 0600), then in one transaction the two columns and `PRAGMA user_version = 9` (`migrate_v9`). The change is additive: both columns are NULL for every existing row, and no other table changes. A version 2 to 7 file goes on to 9 in one start, with each copy. A new team file is made at version 9; versions above 9 are refused, and the schema 8 image refuses a version 9 file. `remove_team_file` also removes `.pre-v9` and `.pre-v9.tmp`. The `key_id` of the extension is the question's and is not stored again.
+`Store::open_team` migrates a version 8 file with the copy rule of 23.2: `<file>.pre-v9` (mode 0600), then in one transaction the two columns and `PRAGMA user_version = 9` (`migrate_v9`). `Store::open_team_plain` does the same for a plain file of schema 8 (`APASSY_RELAY_MODE=connect`, section 29 of docs/OPERATIONS.md): such files exist since the cutover, so a plain file is no longer always of the current schema. The change is additive: both columns are NULL for every existing row, and no other table changes. A version 2 to 7 file goes on to 9 in one start, with each copy. A new team file is made at version 9; versions above 9 are refused, and the schema 8 image refuses a version 9 file. `remove_team_file` also removes `.pre-v9` and `.pre-v9.tmp`. The `key_id` of the extension is the question's and is not stored again.
 
 The way back in place: `apassy-relay downgrade-schema-8`, with the relay stopped (it takes `relay.lock`): every team file of version 9 is set to version 8 and nothing else changes; the schema 8 image never reads the two columns. Open questions then have no extension, so the watches show them with Open on iPhone only. `ext_ciphertext` and `ext_nonce` stay in the file: the schema 8 image does not purge them, so they stay until the 24-hour deletion of 25.8 removes the row. To go further back, to 7 or 6, run `downgrade-schema-8` first, then the existing commands: `downgrade-schema-7` (a file of version 8 to 7) or `downgrade-schema-6` (a file of version 7 or 8 to 6) (`src/server/rollback.rs`, 32.5 and 30.4); these leave a file of version 9 as it is. A file that comes back to 9 keeps the columns: `migrate_v9` sees them and only sets the version. A question that schema 8 purged meanwhile has an empty card but may still have `ext_ciphertext`; at schema 9, "not purged" for the list field `card_ext` keys on the empty card, never on the extension columns, so such a question lists no extension; the purge of 25.8 selects by time, so its next pass clears the columns. The other way back is the `.pre-v9` copy.
 

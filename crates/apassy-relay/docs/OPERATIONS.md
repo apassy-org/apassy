@@ -78,7 +78,9 @@ runs on the production VPS, and no local Docker/Colima/Lima VM runs on the Mac.
    `x-apassy-relay-commit`. Check authenticated team/approval/sync paths and the
    backup timer. Public liveness alone is not acceptance for those paths.
 7. Rollback: stop the relay and select the archived previous image and compose
-   settings. From the release with team schema 8 and directory 1005 (section 25) back
+   settings. From the release with team schema 9 (section 31) back to an image of schema
+   8, run `apassy-relay downgrade-schema-8` with the relay stopped first (section 31.2).
+   From the release with team schema 8 and directory 1005 (section 25) back
    to an image of schema 7 and directory 1004, run `apassy-relay downgrade-schema-7`
    (section 25.2), then `apassy-relay downgrade-directory-1004` (section 25.3), with
    the relay stopped. From the release with directory 1004 (section 24) back to an image of
@@ -2245,3 +2247,37 @@ Release the relay and the edge Worker first, then the apps: an app that makes li
 3. **A live link for "Only these e-mail addresses":** on the owner's Mac, make a one-time link of a test item for one address of the owner; open it in a browser, ask for the code, open it with the mailed code, and see the item; then the list shows it opened. Revoke any test link that is left. Required: a release whose mail is not read back this way ships no app that makes such links.
 4. **The limiters:** `wrangler.jsonc` of the deployed Worker has the three link bindings (1009, 1010, 1011).
 5. **The plans of the hosted relay:** `docker compose config | grep APASSY_RELAY_ACCOUNT_PLANS` shows `billing`, and `GET /v1/plans` lists the prices (30.4).
+
+## 31. Team schema 9: the card extension of a question
+
+Team schema 9 (docs/SPEC.md section 25.13, ADR 0051 of the core) adds two nullable columns to
+`question`: the sealed card extension that an asking Mac posts with `POST /v1/questions` body
+`v: 2` for the Apple Watch. The relay never opens it. `GET /v1/questions` announces
+`card_ext_v: 1`. Deploying it on the hosted relay is a change of production schema and needs
+the owner's authorization.
+
+### 31.1 The migration
+
+At its first start the image copies each team file of schema 8 to `teams/<id>.db.pre-v9`
+(mode 0600, encrypted like the file; a plain file of `APASSY_RELAY_MODE=connect` gets a plain
+copy), then adds the two columns and sets version 9 in one transaction. Every existing
+question keeps NULL columns: it has no extension. A failed copy leaves the file at 8,
+unchanged, and the relay does not start: free disk space and start it again.
+
+- `ls /data/teams/*.db.pre-v9`: one copy for each team that existed before the start.
+
+### 31.2 Rollback
+
+**In place.** Stop the relay and run `apassy-relay downgrade-schema-8` (with the
+configuration of the schema 9 image, `docker compose run --rm --no-deps -T relay
+downgrade-schema-8 > downgrade.json`). Every team file of version 9 goes to version 8; only the
+version changes. The schema 8 image never reads the two columns; its open questions then have no
+extension, so the watches offer Open on iPhone only. The extensions stay in the file until the
+24-hour deletion of their rows. To go further back, run `downgrade-schema-7` or
+`downgrade-schema-6` after it: both leave a file of version 9 as it is. A later start of a
+schema 9 image moves the files to 9 again (a new `.pre-v9`) and keeps the columns. The command
+exits 1 when any team failed; its JSON names each team with `from`, `to`, and `error`. It
+refuses `APASSY_RELAY_MODE=connect`, as the other team downgrades (section 29.6).
+
+**From the copy.** `cp -p "/data/teams/$id.db.pre-v9" "/data/teams/$id.db"` for each team,
+with the relay stopped. This also undoes every change of the team since the migration.

@@ -941,13 +941,25 @@ fn a_node_goes_back_to_schema_6_and_its_listed_agents_are_revoked() {
         .unwrap();
     let token = made.token.as_ref().expect("token now").expose().to_string();
     Box::new(node).stop();
+    // A file of schema 9 is left as it is by `downgrade-schema-6`: it goes back to 8
+    // first (`downgrade-schema-8`).
+    let teams = apassy_relay::server::rollback::downgrade_to_6(&config).unwrap();
+    assert_eq!(
+        serde_json::to_value(&teams).unwrap(),
+        json!([{"team": team.0, "from": 9, "to": 9, "agents_revoked": 0}])
+    );
+    let teams = apassy_relay::server::rollback::downgrade_to_8(&config).unwrap();
+    assert_eq!(
+        serde_json::to_value(&teams).unwrap(),
+        json!([{"team": team.0, "from": 9, "to": 8, "agents_revoked": 0}])
+    );
     let teams = apassy_relay::server::rollback::downgrade_to_6(&config).unwrap();
     let answer = serde_json::to_value(&teams).unwrap();
     assert_eq!(
         answer,
         json!([{"team": team.0, "from": 8, "to": 6, "agents_revoked": 1}])
     );
-    // The image of schema 8 moves the file up again; the agent stays revoked.
+    // The image of schema 9 moves the file up again; the agent stays revoked.
     let node = EmbeddedNode::start(config).unwrap();
     let public = node.running().public_listener_url().unwrap();
     let (status, _) = mcp(&public, &token, "apassy_list_access", json!({}));

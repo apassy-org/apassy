@@ -386,7 +386,8 @@ pub fn check(config: &RelayConfig) -> RelayResult<Vec<TeamRollback>> {
     Ok(answers)
 }
 
-/// What `downgrade-schema-6` or `downgrade-schema-7` did to one team file.
+/// What `downgrade-schema-6`, `downgrade-schema-7`, or `downgrade-schema-8` did to one
+/// team file.
 #[derive(Debug, Serialize)]
 pub struct Downgraded {
     pub team: TeamId,
@@ -427,6 +428,22 @@ pub fn downgrade_to_7(config: &RelayConfig) -> RelayResult<Vec<Downgraded>> {
     downgrade_each(config, |store, _| {
         if store.user_version()? == 8 {
             store.downgrade_to_v7()?;
+        }
+        Ok(0)
+    })
+}
+
+/// `apassy-relay downgrade-schema-8` (docs/SPEC.md section 25.13): with the relay
+/// stopped (it takes `relay.lock`), every team file of version 9 goes back to version 8
+/// in place, for the image of schema 8. Only the version changes: the extension columns
+/// of the questions stay, unread by that image, until the 24-hour deletion removes their
+/// rows (`Store::downgrade_to_v8`). A file of another version is left as it is. One team
+/// that fails does not stop the others.
+pub fn downgrade_to_8(config: &RelayConfig) -> RelayResult<Vec<Downgraded>> {
+    config.refuse_connect_mode("`apassy-relay downgrade-schema-8`")?;
+    downgrade_each(config, |store, _| {
+        if store.user_version()? == 9 {
+            store.downgrade_to_v8()?;
         }
         Ok(0)
     })
