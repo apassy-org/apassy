@@ -1024,6 +1024,27 @@ mod tests {
         assert!(!run_starts_automatically(true, &local, &run.question));
     }
 
+    fn draft(title: &str) -> ItemDraft {
+        ItemDraft {
+            title: title.into(),
+            kind: CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: vec![],
+            fields: vec![Field {
+                name: "token".into(),
+                value: SecretValue::new("synthetic-cards-test-token".into()),
+                secret: true,
+            }],
+        }
+    }
+
+    fn vault(dir: &std::path::Path) -> Vault {
+        let passphrase = "Synthetic local card passphrase";
+        let mut vault = Vault::create(&dir.join("cards.apassy"), passphrase).unwrap();
+        vault.unlock(passphrase).unwrap();
+        vault
+    }
+
     #[test]
     fn access_answer_rechecks_a_cancelled_request() {
         let dir = tempfile::tempdir().unwrap();
