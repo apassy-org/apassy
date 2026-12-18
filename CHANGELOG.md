@@ -4,6 +4,11 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Touch ID at once on the Mac:** a request card that Apassy can answer with Touch ID asks for your fingerprint as soon as it shows. You no longer click **Allow** first or scroll to the end of the card, and **Deny** stays available. A request that comes right after another Touch ID still waits about a second, so one touch cannot answer two requests.
+- **Touch ID unlock at once on the Mac:** when you open or switch to the locked Apassy window, Touch ID unlock starts without a click. It does not start right after you lock the vault, and after a cancel it starts again when you come back to the window.
+
 ## [0.5.26] - 2026-12-17
 
 ### Fixed

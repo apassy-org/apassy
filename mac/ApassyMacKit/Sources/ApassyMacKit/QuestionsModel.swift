@@ -112,17 +112,19 @@ public final class QuestionsModel: OwnerCheckHandling {
         await startAutomaticCheck()?.value
     }
 
+    /// The automatic check starts as soon as the panel shows the request, also when a card hides
+    /// a target below its scroll area (owner decision 2026-12-18). Only a request that follows an
+    /// earlier owner check waits `automaticDelay`, so one touch cannot answer two requests.
     @discardableResult
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
               let question, question.answers.once else { return nil }
         if question.kind != .run {
-            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2,
-                  !unseenTargets.contains(question.id) else { return nil }
+            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
         }
         autoStarted = true
-        let delay = (question.kind == .card || hasSeenCheck) ? automaticDelay : .zero
+        let delay = hasSeenCheck ? automaticDelay : .zero
         automaticDelayPending = delay > .zero
         let task = Task {
             defer {
@@ -136,11 +138,6 @@ public final class QuestionsModel: OwnerCheckHandling {
             automaticDelayPending = false
             if delay > .zero { hasSeenCheck = false }
             guard panelShown else { return }
-            if question.kind == .card, unseenTargets.contains(question.id) {
-                // The owner scrolled back or the body changed: wait until every target was visible.
-                autoStarted = false
-                return
-            }
             await send(.once, question: question, scope: nil, automatic: true)
         }
         automaticSend = task
@@ -344,11 +341,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     /// The card view reports whether the last target row of a card was visible.
-    /// Allow and the automatic Touch ID wait while a card that does not fit hides a target.
+    /// Allow waits while a card that does not fit hides a target. The automatic Touch ID does not wait.
     public func setTargetsSeen(_ seen: Bool, for id: UInt64) {
         if seen {
-            guard unseenTargets.remove(id) != nil else { return }
-            if question?.id == id { startAutomaticCheck() }
+            unseenTargets.remove(id)
         } else if !unseenTargets.contains(id) {
             unseenTargets.insert(id)
         }

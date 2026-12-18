@@ -34,9 +34,9 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 The first row of a group of target rows (`destinations`, `origin`, `recipient`,
 or `target`) has the label; the next rows of the group have an empty label. The
 panel shows the count in the label, for example "Destinations (10)". If the card
-body does not fit, Allow and the automatic check wait until the last target
-value, including the last untyped fact, was visible. Deny, Later, and Close do
-not wait.
+body does not fit, Allow waits until the last target value, including the last
+untyped fact, was visible. The automatic check does not wait (owner decision
+2026-12-18). Deny, Later, and Close do not wait.
 
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
 The reply contains `state: "checking"` and the numeric `attempt` ID. The
@@ -74,8 +74,10 @@ existing browser gesture, AutoFill, browser debugging, or local owner policy
 to the exact action. A successful fresh card check can open the owner window
 under the existing policy. Mail task approvals always need a fresh check.
 
-The panel waits about one second after a service card becomes visible before
-it requests an automatic check. It does not retry `busy`. An accepted automatic
+The panel requests the automatic check as soon as a service card becomes
+visible. Only a request that follows an earlier owner check in the panel waits
+about one second first, so one touch cannot answer two requests. It does not
+retry `busy`. An accepted automatic
 start can only occur once for each card, including if the owner opens it again
 after Later. A busy reply before a check starts does not use this one start.
 

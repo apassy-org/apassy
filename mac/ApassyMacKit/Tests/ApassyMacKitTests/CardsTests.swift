@@ -324,10 +324,9 @@ import Synchronization
         return #"{"ok":true,"result":"# + String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self) + "}"
     }
 
-    @Test(arguments: [false, true])
-    @MainActor func hiddenTargetsHoldAllowAndTheAutomaticCheck(seenLater: Bool) async throws {
+    @Test @MainActor func hiddenTargetsHoldAllowButNotTheAutomaticCheck() async throws {
         let fake = FakeTransport(state: .unlocked)
-        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .zero)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .seconds(5))
         var card = CardRequest.fixture(.browser)
         card.autoStart = true
         await fake.showCards([card])
@@ -335,27 +334,28 @@ import Synchronization
         await fake.register(op: "card_answer") { _, data in
             let request = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
             answers.withLock { $0.append(request) }
-            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+            // A busy automatic start leaves the answers in the tray.
+            return request.auto
+                ? #"{"ok":false,"error":{"code":"busy","message":"A check is active."}}"#
+                : #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
         }
         await model.load()
         #expect(model.question?.id == card.id)
         model.setTargetsSeen(false, for: card.id)
         #expect(model.unseenTargets == [card.id])
+        let clock = ContinuousClock()
+        let begin = clock.now
         await model.panelDidShow()
-        await model.answer(.once)
-        #expect(answers.withLock { $0.isEmpty })
+        // The first request has no pause, and the hidden target does not hold the check.
+        #expect(clock.now - begin < .seconds(1))
+        #expect(answers.withLock { $0.map(\.auto) } == [true])
 
-        if seenLater {
-            model.setTargetsSeen(true, for: card.id)
-            #expect(model.unseenTargets.isEmpty)
-            try await waitFor { answers.withLock { $0.count } == 1 }
-            #expect(answers.withLock { $0[0].auto })
-        } else {
-            // Deny is never gated.
-            await model.answer(.deny)
-            try await waitFor { answers.withLock { $0.count } == 1 }
-            #expect(answers.withLock { $0[0].auto } == false)
-        }
+        await model.answer(.once)
+        #expect(answers.withLock { $0.count } == 1)
+        model.setTargetsSeen(true, for: card.id)
+        #expect(model.unseenTargets.isEmpty)
+        await model.answer(.once)
+        #expect(answers.withLock { $0.map(\.auto) } == [true, false])
     }
 
     @Test @MainActor func aCardThatFitsStartsItsCheckAtOnce() async throws {
@@ -514,10 +514,10 @@ import Synchronization
         #expect(model.question == nil)
     }
 
-    @Test @MainActor func automaticCheckWaitsForVisibilityAndDoesNotRetryWhenBusy() async throws {
+    @Test @MainActor func automaticCheckWaitsForThePanelAndDoesNotRetryWhenBusy() async throws {
         let calls = Mutex(0)
         let fake = FakeTransport(state: .unlocked)
-        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(80))
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .seconds(5))
         var card = CardRequest.fixture(.browser)
         card.autoStart = true
         await fake.showCards([card])
@@ -528,10 +528,12 @@ import Synchronization
             return #"{"ok":false,"error":{"code":"busy","message":"A check is active."}}"#
         }
         await model.load()
-        let shown = Task { await model.panelDidShow() }
-        try await Task.sleep(for: .milliseconds(20))
         #expect(calls.withLock { $0 } == 0)
-        await shown.value
+        let clock = ContinuousClock()
+        let begin = clock.now
+        await model.panelDidShow()
+        #expect(clock.now - begin < .seconds(1))
+        #expect(calls.withLock { $0 } == 1)
         await model.load()
         await model.panelDidShow()
         #expect(calls.withLock { $0 } == 1)

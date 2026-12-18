@@ -29,6 +29,8 @@ struct MainWindow: View {
     @Environment(NoticesModel.self) private var notices: NoticesModel?
     @FocusState private var credentialListFocused: Bool
     @State private var didFocusCredentialList = false
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var automaticUnlock = AutomaticUnlock()
 
     private struct CredentialFilter: Equatable {
         let kind: CredentialKind?
@@ -48,6 +50,10 @@ struct MainWindow: View {
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
             if state != .unlocked { route = .credentials }
+            automaticUnlock.observe(state)
+        }
+        .onChange(of: appearsActive, initial: true) { _, active in
+            automaticUnlock.windowActive(active, busy: model.isWorking)
         }
         .onChange(of: router?.route, initial: true) { _, destination in
             guard let destination else { return }
@@ -92,7 +98,8 @@ struct MainWindow: View {
         case .credentials:
             if model.session?.state == .locked {
                 domainColumns(
-                    LockedView(model: model).navigationSubtitle(temporaryDataSubtitle),
+                    LockedView(model: model, automaticUnlock: $automaticUnlock)
+                        .navigationSubtitle(temporaryDataSubtitle),
                     minDetailWidth: DS.detailMin
                 )
             } else {

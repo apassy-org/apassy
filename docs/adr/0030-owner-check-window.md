@@ -319,3 +319,24 @@ window shows it, and the window shows above every app.
   panel moves above them (pop-up menu level, every Space). Linux keeps always on top.
 - Not established by tests: physical Touch ID, the window over another app's
   full-screen Space, and Spaces behavior need a run on a signed app.
+
+## Amendment — 2026-12-18: Touch ID at once
+
+Owner decision (2026-12-18: "tak, Touch ID od razu po pokazaniu karty. to samo dla odblokowywania
+aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
+
+- The automatic check of a card starts as soon as the request panel shows it. It no longer waits
+  until the owner scrolled to the last target, and the first request no longer waits one second.
+  The Touch ID text describes the request as before; the card keeps the whole command, and the
+  owner can scroll it while Touch ID waits.
+  Accepted risk: the owner can allow a command whose end they did not see. Allow, after a cancel
+  or without an automatic check, still waits until the last target was visible.
+- A request that follows an earlier owner check in the panel still waits about one second, so one
+  touch cannot answer two requests.
+- The lock screen of the main window starts Touch ID unlock once when the owner comes to the
+  locked window: the window opens or becomes active while the vault is locked. A lock while the
+  owner uses the window (Lock, the timer, the CLI) does not start it. After a cancel, it starts
+  again only when the owner leaves the window and comes back. It starts only for a vault with
+  Touch ID unlock turned on, and not after the owner chose the passphrase.
+- Unchanged: an answer to a request of another computer always needs a fresh check; vault unlock
+  is always fresh; the unlock of the request panel and of Quick Access waits for a click.
