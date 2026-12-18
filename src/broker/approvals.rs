@@ -2293,7 +2293,7 @@ mod tests {
                     _ => {}
                 }
                 assert_eq!(
-                    queue.classify_and_approve(&pending, environment, item_id, proof),
+                    queue.classify_and_approve(&pending, environment, item_id, proof, None),
                     end == "happy",
                     "{end}"
                 );
@@ -2368,11 +2368,11 @@ mod tests {
             };
             // The second unconfirmed item is not the one that the devices name.
             assert!(
-                !queue.classify_and_approve(&pending, environment, 8, proof(8)),
+                !queue.classify_and_approve(&pending, environment, 8, proof(8), None),
                 "{case}"
             );
             assert!(
-                queue.classify_and_approve(&pending, environment, 7, proof(7)),
+                queue.classify_and_approve(&pending, environment, 7, proof(7), None),
                 "{case}"
             );
             let settled = waiter.join().unwrap().unwrap();
@@ -3493,6 +3493,7 @@ mod tests {
                 id: old,
                 outcome: ApprovalOutcome::Invalidated,
                 method: None,
+                by: None,
             }]
         );
         assert!(queue.state().replaced.is_empty());
