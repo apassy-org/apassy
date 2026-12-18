@@ -70,21 +70,58 @@ This replaces decision 2 of 2026-12-04 (see "Superseded" below) and adds decisio
      distinct `answer_key`, a published `allow_once` policy and a successful live eligibility
      check;
    - the queue applies the first valid terminal answer from any device; everything else is refused
-     fail closed. Other devices show "Answered on …" only after a settle signed by the Mac.
+     fail closed. For a question that a reader received with an extension, other devices show
+     "Answered on …" only after a settle signed by the Mac. A question without one keeps the
+     unsigned settle v1 of today (see the threats: a relay can strip the extension).
 5. **A second deliberate tap** (owner amendment of 2026-12-18). On a question with Allow Once, the
-   watch asks for a second tap when the run or any item is production, or when the run has a
-   serious risk flag: `secret_output`, `production`, `privilege`, `real_recipient`, `remote_code`,
-   `system_change`, or a flag name that this watch app does not know. The flags about where the
-   request came from (`hook_unverified`, `hook_ambiguous`, `hook_channel`, `injection_phrase`,
-   `foreign_host`, `db_host_from_command`, `rule_pack_error`) and an unclear command show their
-   warning on the card, with one tap. `data_loss` and `irreversible` never reach Allow Once: they
-   make the run `Delete`, and the policy is Deny-only for them. The flow is Allow Once, then a
-   confirmation screen with each warning, then **Confirm**.
-   One fresh wrist authentication is used, at the signature, after Confirm. This is watch UX: the
-   Mac cannot verify it, and the answer does not claim it.
+   watch asks for a second tap when the run or any item is production, or when the run has a flag
+   of the first row below. The flags of the third row and an unclear command
+   (`action_known: false`) show their warning on the card, with one tap. The flow is Allow Once,
+   then a confirmation screen with each warning, then **Confirm**. One fresh wrist authentication
+   is used, at the signature, after Confirm. This is watch UX: the Mac cannot verify it, and the
+   answer does not claim it.
+
+   | Rule | Flags |
+   | --- | --- |
+   | Second tap (serious risk) | `secret_output`, `foreign_host` ("The secret would go to an unknown host"), `remote_code`, `production`, `privilege`, `system_change`, `real_recipient`, `remote_access`, `new_dependency`, `hook_channel` ("touches the agent's prompt hook") |
+   | Deny-only (they make the action `Delete`) | `data_loss`, `irreversible` |
+   | Warning only, one tap | `db_host_from_command`, `ask_owner`, `rule_pack_error`, `hook_unverified`, `hook_ambiguous`, `injection_phrase` |
+   | A flag name that the watch does not know | Second tap, with "Another warning: <name>" |
+
+   The warning line of each flag is the sentence of the broker's `FLAGS` table
+   (`src/broker/reasons.rs`; `injection_phrase` is its `INJECTION` sentence):
+
+   | Flag | Warning on the watch |
+   | --- | --- |
+   | `secret_output` | The command could print the secret. |
+   | `foreign_host` | The secret would go to an unknown host. |
+   | `remote_code` | The command runs code from the internet. |
+   | `production` | The command targets production. |
+   | `privilege` | The command asks for admin rights. |
+   | `system_change` | The command changes system files. |
+   | `real_recipient` | The command sends to real people. |
+   | `remote_access` | The command reaches into a remote machine. |
+   | `new_dependency` | The command installs an unknown package. |
+   | `hook_channel` | The command touches the agent's prompt hook. |
+   | `data_loss` | The command could delete data. (Deny-only card) |
+   | `irreversible` | The command cannot be undone. (Deny-only card) |
+   | `db_host_from_command` | The command names its own database host. |
+   | `ask_owner` | A rule asks you about this command. |
+   | `rule_pack_error` | A rule pack did not load. |
+   | `hook_unverified` | Apassy could not confirm your prompt. |
+   | `hook_ambiguous` | Apassy could not tell which agent session asked. |
+   | `injection_phrase` | The request text mentions the bouncer or an approval. |
+   | any other name | Another warning: <name> |
+   | `action_known: false` | Apassy can't tell what this command does. |
+
+   These are the 18 flag names of this version. A new flag of the broker gets a row of this table
+   in the same pull request; until a watch app knows it, it shows "Another warning: <name>" with a
+   second tap.
 6. **Watches that are already paired gain the new authority on update** (owner amendment of
    2026-12-18). The `watch` row, its keys and its pairing do not change. A watch paired before
-   this change answers run questions once both the watch app and the asking Mac have this version.
+   this change answers run questions once the watch app, the asking Mac and the relay of the
+   questions team have this version: the relay must announce team schema 9 (`card_ext_v: 1`,
+   relay SPEC section 25.13), or the Mac posts no policy and the watch offers Open on iPhone only.
 
 ### Superseded: decision 2 of 2026-12-04
 
@@ -109,14 +146,37 @@ answers that an iPhone may give (`Choice::valid_for`, `allowed_answer_kinds` in
 - **Flags and deleting.** `classify` (`src/broker/action_kind.rs`) makes a run with a `data_loss`
   or `irreversible` flag a `delete` (`DELETE_FLAGS`). In `src/broker/run.rs` the action is
   classified after every flag is added, and later code only removes `db_host_from_command`. The
-  other constructors of `QuestionInfo` (`decide.rs`, `agent_items.rs`, `mail_policy.rs`) never
-  carry these two flags. So today these flags always come with `delete`. The predicate still
-  checks them, so a later change to the classifier cannot make a deleting run eligible.
-- **Unclear commands.** `action_known` is `classify_certain(...).is_some()` for the run. The broker
-  computes it today (`run.rs`, next to `classify`) and drops it; it must keep it for the run. It is
-  `false` for an unknown program, a project script, inline code, a wrapper, and when a flag raises
-  the kind. Runs that the broker makes without a command classifier (connector operations, mail,
-  file reads of `agent_items.rs`) use `true`. It never changes the policy.
+  predicate still checks the two flags, so a later change to the classifier cannot make a deleting
+  run eligible.
+- **Capture commands** (`Ask::Command` in `src/broker/agent_items.rs`). Today the question of a
+  capture has the constant action `read` and no flags, and no classifier runs, although the command
+  runs outside the sandbox with the network. PR 1 changes the asking Mac: it classifies the argv of
+  a capture, as the card shows it, with the classifier of a run (`classify` and `classify_certain`
+  over the analysis of that argv, `analyze_run` without env names or provider hosts). The question
+  carries the resulting action and flags; a `delete` (also from `data_loss` or `irreversible`)
+  makes it `deny_only`, and `action_known` comes from the same result (below). Until PR 1 has this
+  change, the Mac posts a capture question without a policy (body v1), so the watch offers Open on
+  iPhone only for it.
+- **Connector operations** (`src/broker/decide.rs`) carry the constant action `read`. Each
+  connector operation must declare its real action. The two operations of this version
+  (`get_sales_summary` and `get_report_job_status` of `reporting-api-v0`, `src/broker/profile.rs`)
+  are reads. A new operation without a declared action is posted without a policy. Mail
+  (`mail_policy.rs`) carries `change` and no flags.
+- **Unclear commands.** `action_known` is the certainty of the argv alone. `classify_certain` also
+  returns `None` when a flag that is not in `NEUTRAL_FLAGS` raises the kind, so `git log` with
+  `hook_unverified` would be "unclear". So PR 1 computes `action_known` as
+  `classify_certain(command, &analysis).is_some()`, where `analysis` is the analysis of the run
+  without the flags of the "Warning only" row of decision 5 and without `hook_channel` (the flags
+  about the origin of the request, the rules and the hook, which say nothing about what the argv
+  does). The broker computes the certainty today (`run.rs`, next to `classify`) and drops it; it
+  must keep this value for the run. It is `false` for an unknown program, a project script, inline
+  code, a wrapper, and when another flag raises the kind. A connector operation with a declared
+  action and mail use `true`. It never changes the policy.
+- **The policy is fixed** when the question is published. A later call that joins the waiting run
+  keeps the first run: the queue compares calls without their flags (`template_of`,
+  `src/broker/approvals.rs`), so a joined call never changes the flags or the policy. When the
+  answer arrives, the Mac computes the policy of the run as it waits again and accepts Allow Once
+  only when its hash equals the published one.
 - **Team production.** A production question about a team item stays on the asking Mac
   (`TEAM_PRODUCTION`, `src/questions/worker.rs`), as today. No watch sees it.
 
@@ -126,10 +186,14 @@ The full rules are in relay-questions-v1 section 22. In short:
 
 - **Card v1 stays byte for byte.** The card, its AAD and digest v2 do not change. The policy goes in
   a separate sealed **card extension** (`card_ext`), posted with the card in `POST /v1/questions`
-  body `v: 2`, on a relay that announces `card_ext_v: 1` (team schema 9).
+  body `v: 2`, on a relay that announces `card_ext_v: 1` (team schema 9), and only when the
+  questions team has a live `watch` row. Without a watch the Mac posts body v1 and settle v1, as
+  today, so a user without a watch loses nothing on an old iPhone.
 - **Extension plaintext:**
   `{"v":1,"qid","asker","digest","expires_at","watch_policy","action_known","flags","signature"}`, padded with spaces to
-  exactly 1024 bytes so that its size says nothing about the flags.
+  exactly 1024 bytes so that its size says nothing about the flags. At most 24 flags of at most 24
+  bytes each, so all 18 names fit; a run with more is posted without a policy, never with a cut
+  list.
 - **Watch answer v2:**
   `{"v":2,"qid","asker","by","kind","digest","watch_policy","policy_hash","expires_at","time","signature"}`,
   `kind` `deny` or `approve`. The outer answer post and its AAD stay v1.
@@ -166,8 +230,9 @@ the question key alone cannot forge a policy, a watch answer or a settle.
 
 | Combination | Behavior |
 | --- | --- |
-| New Mac, old iPhone | The iPhone reads and answers card v1 and ignores `card_ext`. It cannot read settle v2, so its result shows "Not confirmed" until the question leaves the list. |
-| New Mac, new iPhone | The iPhone answers with v1 as today, and shows "Answered on …" only after it verifies settle v2. |
+| New Mac, no `watch` row in the questions team | Body v1 and settle v1, exactly as today, for every iPhone and Mac. |
+| New Mac with a watch, old iPhone | The iPhone reads and answers card v1 and ignores `card_ext`. It cannot read settle v2: a question that it answers, or sees answered, shows "Not confirmed" until the question leaves the list. This is display only: its answer still counts. |
+| New Mac with a watch, new iPhone | The iPhone answers with v1 as today, and shows "Answered on …" only after it verifies settle v2. |
 | New Mac, old watch | The old watch lists access requests only, as today. It gains nothing until the watch app updates. |
 | Old Mac, new watch | No `card_ext`. The watch shows the run with **Open on iPhone** only, and no Deny: an old Mac refuses every watch answer to a run. |
 | New Mac, new watch | Deny on every listed run; Allow Once when the signed policy is `allow_once`. |
@@ -184,10 +249,13 @@ the question key alone cannot forge a policy, a watch answer or a settle.
 | A misleading command or a hidden delete | A `delete` action, `data_loss` and `irreversible` are Deny-only; an unclear command shows "Apassy can't tell what this command does" | An unclear command that deletes data, which the classifier does not see, can be allowed once. |
 | Repeated requests | No bulk approval, no automatic approval, no notification action, one interaction per question | Fatigue. The second tap slows production runs and runs with a serious risk flag. |
 | A relay or a question-key holder | The policy, the watch answer and the settle are signed; the Mac checks eligibility again when the answer arrives | Denial of service: the relay can drop the extension, so the watch shows Open on iPhone only. |
+| A relay that strips `card_ext`, working with a holder of the question key | A reader confirms a question that it received with an extension only from a signed settle v2. No pinning: a reader cannot know that a record should have had one. | The relay can list the question without its extension and serve a forged, unsigned settle v1. Old and new iPhones and Macs then show a false "Answered on …". This is display only, as it is today for every question: the asking Mac's decision and the watch are not affected (the watch shows no answer controls without an extension). |
 | A relay that moves or replays a watch answer | The outer AAD binds the stamped device; the Mac needs an exact device mapping; `time` ±60 s, the digest, the policy hash, the queue deadline and the first winner | None known. |
-| A removed or compromised watch | Removal tombstones the row and rotates the question key (ADR 0039 §8) | Until the asking Mac sees the removal, an answer signed earlier can still win within its 60 s. |
+| A removed or compromised watch | Removal tombstones the row and rotates the question key (ADR 0039 §8) | Until the asking Mac syncs the removal, the watch can still sign **new** answers with its keys (Deny, and Allow Once while it is unlocked on a wrist), not only replay old ones, for the questions that it can still read. |
 | A watch key used for a lasting answer | Answer v2 has only `deny` and `approve`; answer v1 from a `watch` row is refused for every kind | None known. |
-| A changed run after the watch showed it | Digest v2 and the policy hash are in the signed answer. A new policy replaces the question with a new `qid`. | None known. |
+| A changed run after the watch showed it | Digest v2 and the policy hash are in the signed answer. The policy is fixed at publication; a joined call does not change it; the Mac rebuilds the policy when the answer arrives and needs the same hash. | None known. |
+| A cloud-agent run | Cloud runs offer only `once` (`valid_answers: [once]`, `src/broker/run.rs`), so the watch can give nothing lasting; the card names the agent and shows its texts as the agent's; the bouncer still checks the run | A cloud-agent run gets Allow Once on the watch with one tap, unless the run is production or has a serious flag. The owner accepted Allow Once for every run with `once`. |
+| A misleading purpose or request text | The card shows `why`, `risk`, `user_request` with its `request_source`, and the agent's purpose as the agent's text; the digest covers all of them | The owner can trust a text that the agent wrote. `request_source` says where the request text came from. |
 
 The Mac cannot attest that watchOS checked the wrist (ADR 0039 section 3, "What the Mac cannot
 verify"). It cannot verify the second tap either.
@@ -198,12 +266,14 @@ verify"). It cannot verify the second tap either.
   `allow_once`, then **Open on iPhone**. A Deny-only card has Deny and Open on iPhone.
 - At the top: the agent, the asking Mac, and the time left.
 - A **Production** badge when the run or any item is production.
-- One warning line for each flag (for example `secret_output`: "May show a secret value"), and for
-  an unclear command ("Apassy can't tell what this command does"). An unknown flag name shows
-  "Another warning: <flag>".
+- One warning line for each flag, with the words of the table of decision 5 (for example
+  `secret_output`: "The command could print the secret."), and for an unclear command ("Apassy
+  can't tell what this command does."). An unknown flag name shows "Another warning: <flag>".
 - The real command with its argument boundaries (one row per argument), the folder, the project,
-  the items with their environment, and the agent's purpose as the agent's text. Long commands
-  expand; the answer controls follow the facts.
+  the items with their environment, the question's `why`, the run's `risk`, the `user_request`
+  with its `request_source` (where the text came from), and the agent's purpose as the agent's
+  text. The digest covers all of them. Long texts and commands expand; the answer controls follow
+  the facts.
 - The second tap (decision 5): Allow Once opens a confirmation screen with the warnings and the
   Production badge, then **Confirm** and **Cancel**. Confirm starts the one wrist check.
 - After an answer: "Sent. Waiting for the Mac to confirm." Only a verified settle v2 shows
@@ -219,7 +289,8 @@ verify"). It cannot verify the second tap either.
 | --- | --- |
 | `relay-questions-v1` | Section 22: `card_ext`, `card_ext_v`, body v2, watch answer v2, settle v2, verification, limits, compatibility, vectors |
 | Relay (`apassy-relay`) | Team schema 9: the extension columns of `question`; body v2; `card_ext_v`; the list field (SPEC section 25.13) |
-| `owner_auth` and the questions worker (Mac) | Publish the signed policy; replace a question when its policy changes; accept answer v2 from a `watch` row (`deny` with `sign_key`, `approve` with `answer_key` after the live check); keep refusing answer v1 from a watch; sign settle v2 |
+| Broker (Mac) | Keep `action_known` for a run (computed as in "Unclear commands"); classify capture commands (`Ask::Command`) like runs, with their action and flags; a declared action for each connector operation |
+| `owner_auth` and the questions worker (Mac) | Publish the signed policy, only to a questions team with a live `watch` row; keep `card_ext_v` from every list result; accept answer v2 from a `watch` row (`deny` with `sign_key`, `approve` with `answer_key` after the live check and the same policy hash); keep refusing answer v1 from a watch; sign settle v2 |
 | `ios-core-v1` | Section 5.13: `watch_runs_list`, `watch_run_open`, `watch_run_prepare`, `watch_run_answer`, `watch_run_cancel_prepared`; section 5.10: settle v2 verification on the iPhone |
 | Watch app | Run questions next to access requests; the card above; Open on iPhone |
 | ADR 0039 | Decision 2, the section 3 table, the pairing text and the threat table point here |
