@@ -979,11 +979,21 @@ mod tests {
             ("Allow, not once", Some(&approve), &plain, hook, false),
             ("no Allow", None, &plain, hook, false),
             ("card v1 names no reason", once, &plain, None, false),
-            ("the asker names a cloud run", once, &plain, Some(ReasonKind::CloudAgent), false),
+            (
+                "the asker names a cloud run",
+                once,
+                &plain,
+                Some(ReasonKind::CloudAgent),
+                false,
+            ),
             ("the run is a cloud run", once, &cloud_run, hook, false),
             ("an unknown credential", once, &unknown_item, hook, false),
         ] {
-            assert_eq!(run_starts_automatically(choice, run, asker), expected, "{case}");
+            assert_eq!(
+                run_starts_automatically(choice, run, asker),
+                expected,
+                "{case}"
+            );
         }
     }
 
