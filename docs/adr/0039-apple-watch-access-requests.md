@@ -89,7 +89,7 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
 | Access request **Deny** | `sign_key` (relay device key) | none | `access_once`: a row of kind `iphone` **or `watch`**, mapped to this team; signature with `sign_key` |
 | Access request **Allow once** | `answer_key` (Secure Enclave P-256) | a fresh `LAContext` evaluated with `.deviceOwnerAuthenticationWithWristDetection`, passed to the signature | `access_once`: as above with `answer_key`, and `answer_key != sign_key` |
 | Run question **Deny** (answer v2, [ADR 0051](0051-watch-run-questions.md)) | `sign_key` | none | a live `watch` row with the exact stamped device number of this team; signature with `sign_key`; the digest and the hash of the policy that the Mac published |
-| Run question **Allow Once** (answer v2, `approve`) | `answer_key` | as access request Allow once; a second tap first for production and flagged runs (watch UX, not verifiable) | as Deny, with `answer_key != sign_key`, a published `allow_once` policy, and a live eligibility check (ADR 0051 decision 2) |
+| Run question **Allow Once** (answer v2, `approve`) | `answer_key` | as access request Allow once; a second tap first for production and serious risk flags (watch UX, not verifiable; ADR 0051 decision 5) | as Deny, with `answer_key != sign_key`, a published `allow_once` policy, and a live eligibility check (ADR 0051 decision 2) |
 | Any other **run question** answer (answer v1 of any kind; never, always ask, disconnect, correct environment, in project, production, classification) | — | — | **Refused** for a `watch` row, fail closed |
 | Any **feed action** | — | — | **Refused** for a `watch` row |
 

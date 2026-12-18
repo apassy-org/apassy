@@ -812,7 +812,7 @@ New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` 
 ```
 
 - `policy` is present only when the record has a `card_ext` that passes relay-questions-v1 section 22.8. Then the watch offers Deny, and Allow Once when `watch_policy` is `allow_once` after check 5 of section 22.8. Without `policy`, the watch offers **Open on iPhone** only.
-- `production` is true when the run or any item is production. `second_tap` is `production || flags non-empty` (ADR 0051 decision 5). It is UX only: the Mac cannot verify it, and no answer carries it.
+- `production` is true when the run or any item is production. `second_tap` is true when `production` is true, or when a flag is one of `secret_output`, `production`, `privilege`, `real_recipient`, `remote_code` and `system_change`, or is a flag name that this core does not know (ADR 0051 decision 5). The other flags and `action_known: false` show a warning only. It is UX only: the Mac cannot verify it, and no answer carries it.
 - `receipt` is `{"outcome", "device_name", "device_kind", "kind", "at", "replaced_by"}` only from a settle v2 that verifies (relay-questions-v1 section 22.7); else null. An ended run has no control.
 - A card that fails a check has `problem` ("This question could not be read.", "Update Apassy to read this question.", "Sync this vault to read this question.") and no `policy`.
 

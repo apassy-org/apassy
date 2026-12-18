@@ -25,7 +25,9 @@ The owner decided, on 2026-12-18:
 - **Unknown commands too.** "Zezwól też na nieznane". An unknown or unclear command is eligible. The
   watch shows a warning for it. It is not a gate.
 - **A second deliberate tap** on the watch for a production run or item, and for a run with a
-  warning flag: Allow Once, then a confirmation screen with the warnings, then Confirm.
+  serious risk flag: Allow Once, then a confirmation screen with the warnings, then Confirm.
+  Other flags and an unclear command show a warning only ("Tylko poważne ryzyka"; "Nie, tylko
+  napis").
 - **Watches that are already paired gain this authority** when Apassy updates. There is no Mac
   confirmation and no new pairing. The pairing text for new watches changes.
 - The watch answers run questions itself. A Watch double-click on the Mac is not part of this work.
@@ -70,8 +72,14 @@ This replaces decision 2 of 2026-12-04 (see "Superseded" below) and adds decisio
    - the queue applies the first valid terminal answer from any device; everything else is refused
      fail closed. Other devices show "Answered on …" only after a settle signed by the Mac.
 5. **A second deliberate tap** (owner amendment of 2026-12-18). On a question with Allow Once, the
-   watch asks for a second tap when the run or any item is production, or when the run has any
-   flag. The flow is Allow Once, then a confirmation screen with each warning, then **Confirm**.
+   watch asks for a second tap when the run or any item is production, or when the run has a
+   serious risk flag: `secret_output`, `production`, `privilege`, `real_recipient`, `remote_code`,
+   `system_change`, or a flag name that this watch app does not know. The flags about where the
+   request came from (`hook_unverified`, `hook_ambiguous`, `hook_channel`, `injection_phrase`,
+   `foreign_host`, `db_host_from_command`, `rule_pack_error`) and an unclear command show their
+   warning on the card, with one tap. `data_loss` and `irreversible` never reach Allow Once: they
+   make the run `Delete`, and the policy is Deny-only for them. The flow is Allow Once, then a
+   confirmation screen with each warning, then **Confirm**.
    One fresh wrist authentication is used, at the signature, after Confirm. This is watch UX: the
    Mac cannot verify it, and the answer does not claim it.
 6. **Watches that are already paired gain the new authority on update** (owner amendment of
@@ -171,10 +179,10 @@ the question key alone cannot forge a policy, a watch answer or a settle.
 
 | Threat | Guard | Residual risk |
 | --- | --- | --- |
-| Someone wears or holds the owner's unlocked watch | A fresh wrist check for each approval, no reusable window, one run per answer, a second tap for production and flags, accurate pairing text | A person who has the owner's watch unlocked on a wrist can allow one run at a time, production included. The owner accepted this. |
+| Someone wears or holds the owner's unlocked watch | A fresh wrist check for each approval, no reusable window, one run per answer, a second tap for production and serious risk flags, accurate pairing text | A person who has the owner's watch unlocked on a wrist can allow one run at a time, production included. The owner accepted this. |
 | A compromised asking agent | The watch shows the real command with its argument boundaries, the folder, the agent, the asking Mac, the items, the environment and every warning. The agent's purpose text is shown as the agent's text. The bouncer still checks the run. | The owner can misread a long command on a small screen. Long commands expand; the second tap shows the warnings again. |
 | A misleading command or a hidden delete | A `delete` action, `data_loss` and `irreversible` are Deny-only; an unclear command shows "Apassy can't tell what this command does" | An unclear command that deletes data, which the classifier does not see, can be allowed once. |
-| Repeated requests | No bulk approval, no automatic approval, no notification action, one interaction per question | Fatigue. The second tap slows production and flagged runs. |
+| Repeated requests | No bulk approval, no automatic approval, no notification action, one interaction per question | Fatigue. The second tap slows production runs and runs with a serious risk flag. |
 | A relay or a question-key holder | The policy, the watch answer and the settle are signed; the Mac checks eligibility again when the answer arrives | Denial of service: the relay can drop the extension, so the watch shows Open on iPhone only. |
 | A relay that moves or replays a watch answer | The outer AAD binds the stamped device; the Mac needs an exact device mapping; `time` ±60 s, the digest, the policy hash, the queue deadline and the first winner | None known. |
 | A removed or compromised watch | Removal tombstones the row and rotates the question key (ADR 0039 §8) | Until the asking Mac sees the removal, an answer signed earlier can still win within its 60 s. |
@@ -225,13 +233,8 @@ verify"). It cannot verify the second tap either.
 - Card v1, its AAD and digest v2; answer v1 and settle v1 for the iPhone and the Mac.
 - The watch holds no vault items and no secret values.
 
-## Open questions for the owner
+## Owner answers (2026-12-18)
 
-1. **Which flags need the second tap.** Decision 5 counts every flag. Some flags are not risks of
-   the command: `hook_unverified`, `hook_ambiguous` and `hook_channel` (the user request of the host
-   hook), `injection_phrase`, `foreign_host`, `db_host_from_command`, and `rule_pack_error`. With
-   every flag, many local runs will need the second tap. The proposal keeps every flag; the owner
-   may narrow it to `secret_output`, `production`, `privilege`, `real_recipient`, `remote_code`
-   and `system_change`.
-2. **An unclear command and the second tap.** An unclear command alone shows a warning but does
-   not need the second tap. The owner may want the second tap for it too.
+1. **Which flags need the second tap:** the serious risks only ("Tylko poważne ryzyka"), as in
+   decision 5. The other flags show a warning with one tap.
+2. **An unclear command alone:** a warning, no second tap ("Nie, tylko napis").
