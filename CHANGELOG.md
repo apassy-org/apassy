@@ -4,6 +4,14 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Capture questions:** before an agent captures the output of a command, the question now shows the kind of action and the warnings of that command, as a run question does. A command that deletes data shows as a delete.
+
+### Upgrade notes
+
+- Relay team schema 9: each team file gets two columns for the sealed watch policy of a question, after a copy `<team>.db.pre-v9`. `apassy-relay downgrade-schema-8` is the way back (relay `docs/OPERATIONS.md` section 31).
+
 ## [0.5.26] - 2026-12-17
 
 ### Fixed

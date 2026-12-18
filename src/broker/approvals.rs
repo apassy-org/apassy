@@ -139,6 +139,19 @@ pub struct QuestionInfo {
     /// The rule flags of the run, for the title of the card (ADR 0046). Not in the
     /// digest that an iPhone signs, and not on the relay card.
     pub flags: Vec<String>,
+    /// The certainty of the command alone, with no flags: true exactly when
+    /// `classify_certain(command, &Analysis::default())` is `Some`
+    /// ([`crate::broker::action_kind::action_known`]; relay-questions-v1 section 22.3).
+    /// `false` for an unknown or unclear command. A file read, a connector operation
+    /// with a declared action, and mail are `true`. It is a warning of the Apple Watch
+    /// only: it never changes the watch policy, and it is not in the digest. A call that
+    /// joins the waiting run never changes it (`template_of` clears it).
+    pub action_known: bool,
+    /// A mail question (`apassy_send_task_mail`, `src/broker/mail_policy.rs`): it sends
+    /// one message to real people, so the watch policy of the question adds
+    /// `real_recipient` to its flags (relay-questions-v1 section 22.4). The flags of the
+    /// run itself do not change. Not in the digest.
+    pub mail: bool,
 }
 
 impl QuestionInfo {
@@ -173,6 +186,8 @@ impl Default for QuestionInfo {
             items: Vec::new(),
             valid_answers: vec![AnswerKind::Once],
             flags: Vec::new(),
+            action_known: false,
+            mail: false,
         }
     }
 }
@@ -682,7 +697,11 @@ fn template_of(run: &PendingRun) -> PendingRun {
     template.remember = None;
     template.question.why.clear();
     template.question.reason = Default::default();
+    // The flags and the certainty of the command are fixed with the first run: they feed
+    // the watch policy that was published with the question (relay-questions-v1 section
+    // 22.3), so a joined call compares without them and keeps the first run.
     template.question.flags.clear();
+    template.question.action_known = false;
     template
 }
 
@@ -3397,6 +3416,71 @@ mod tests {
             second.state().next_id
         };
         assert_ne!(old, new, "run IDs start at a random value");
+    }
+
+    /// A call that joins the waiting run is compared without its flags and without the
+    /// certainty of its command: the first run keeps both, and so the watch policy that
+    /// was published with it (relay-questions-v1 section 22.3).
+    #[test]
+    fn a_joined_call_compares_without_its_flags_and_the_certainty_of_its_command() {
+        let mut first = run();
+        first.question.flags = vec!["secret_output".to_owned()];
+        first.question.action_known = true;
+        let mut joined = first.clone();
+        joined.question.flags = vec!["hook_unverified".to_owned()];
+        joined.question.action_known = false;
+        assert_eq!(template_of(&first), template_of(&joined));
+        assert!(template_of(&first).question.flags.is_empty());
+        assert!(!template_of(&first).question.action_known);
+        // The mail mark is part of the request: another request does not join.
+        let mut mail = first.clone();
+        mail.question.mail = true;
+        assert_ne!(template_of(&first), template_of(&mail));
+        let mut other = first.clone();
+        other.command = vec!["false".to_owned()];
+        assert_ne!(template_of(&first), template_of(&other));
+    }
+
+    /// The queue keeps the first run of a joined question: its flags and its certainty
+    /// stay those of the first call.
+    #[test]
+    fn a_joined_call_keeps_the_flags_and_the_certainty_of_the_first_run() {
+        let queue = Arc::new(ApprovalQueue::new());
+        let mut first = run();
+        first.question.flags = vec!["secret_output".to_owned()];
+        first.question.action_known = true;
+        let mut joined = first.clone();
+        joined.question.flags = vec!["hook_unverified".to_owned()];
+        joined.question.action_known = false;
+        let ask = |run: PendingRun| {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                queue.wait_for_question(run, 7, [1; 32], [2; 32], Duration::from_secs(5), || true)
+            })
+        };
+        let waiting = ask(first);
+        let id = wait_until_pending(&queue);
+        let second = ask(joined);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while queue
+            .state()
+            .questions
+            .get(&id)
+            .is_none_or(|question| question.turn == 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second call did not join"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pending = queue.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].question.flags, vec!["secret_output".to_owned()]);
+        assert!(pending[0].question.action_known);
+        assert!(queue.deny(id));
+        let _ = waiting.join();
+        let _ = second.join();
     }
 }
 #[test]

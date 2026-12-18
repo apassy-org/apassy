@@ -3453,6 +3453,7 @@ mod receive_tests {
             state: "open".to_owned(),
             settled_at: None,
             settle: None,
+            card_ext: None,
         }
     }
 
@@ -3608,6 +3609,7 @@ mod receive_tests {
         let now = card.created_at + 30;
         let mut list = QuestionList {
             seq: 1,
+            card_ext_v: 0,
             questions: vec![record],
         };
         assert!(!remote.receive_list(&list, 0, &card.team_id, &keys, &devices, now));
@@ -3656,6 +3658,7 @@ mod receive_tests {
         let mut remote = Remote::default();
         let first = QuestionList {
             seq: 200,
+            card_ext_v: 0,
             questions: (1..=100).map(|seq| sealed_record(seq, now)).collect(),
         };
         assert!(!remote.receive_list(&first, 0, "t_synthetic1", &[], &[], now));
@@ -3663,6 +3666,7 @@ mod receive_tests {
         assert_eq!(remote.pending.len(), MAX_PENDING);
         let next = QuestionList {
             seq: 200,
+            card_ext_v: 0,
             questions: (101..=200).map(|seq| sealed_record(seq, now + 1)).collect(),
         };
         assert!(remote.receive_list(&next, 100, "t_synthetic1", &[], &[], now + 1));

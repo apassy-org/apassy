@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::broker::action_kind::ActionKind;
 use crate::contracts::CredentialKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,10 @@ pub struct ParamSpec {
 #[derive(Debug)]
 pub struct OperationSpec {
     pub name: &'static str,
+    /// The real kind of action of the operation, which its question carries (ADR 0051,
+    /// relay-questions-v1 section 22.4). Every operation declares it: the type has no
+    /// operation without one, so no connector question has a guessed action.
+    pub action: ActionKind,
     pub description: &'static str,
     pub params: &'static [ParamSpec],
     /// Permitted output fields. The broker drops every other field.
@@ -121,6 +126,7 @@ pub const REPORTING_API_V0: Profile = Profile {
     operations: &[
         OperationSpec {
             name: "get_sales_summary",
+            action: ActionKind::Read,
             description: "Read one sales summary for one project and one date range.",
             params: &[
                 ParamSpec {
@@ -152,6 +158,7 @@ pub const REPORTING_API_V0: Profile = Profile {
         },
         OperationSpec {
             name: "get_report_job_status",
+            action: ActionKind::Read,
             description: "Read the state of one report job.",
             params: &[ParamSpec {
                 name: "job_id",

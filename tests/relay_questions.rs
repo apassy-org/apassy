@@ -467,6 +467,8 @@ fn contract_run(id: u64, ids: [u64; 2], valid_answers: Vec<AnswerKind>) -> Pendi
         question: QuestionInfo {
             reason: Default::default(),
             flags: Vec::new(),
+            action_known: false,
+            mail: false,
             id,
             item_ids: ids.to_vec(),
             project: Some(Project {
@@ -3886,4 +3888,121 @@ mod credential_requests {
         assert_eq!(answer.values[1].value.expose(), CLIENT_SECRET);
         assert!(!format!("{answer:?}").contains(CLIENT_SECRET));
     }
+}
+
+/// Relay team schema 9 (relay-questions-v1 section 22.2) on the fake relay: the client
+/// posts body v2, reads `card_ext_v` and each record's `card_ext`, and reads a list of a
+/// relay without them as `card_ext_v` 0 and no extension. Body v1 posts are unchanged.
+#[test]
+fn the_client_reads_the_card_extension_and_the_relay_capability() {
+    let root = TempDir::new().expect("temp dir");
+    let relay = FakeRelay::start();
+    let data = root.path().join("a").join("Apassy");
+    fs::create_dir_all(&data).expect("data dir");
+    let vault_path: PathBuf = data.join("vault.db");
+    let sync = RelaySync::new(RelayConfig::in_data_dir(
+        &data,
+        &vault_path,
+        &relay.url,
+        "vault",
+    ));
+    let mut vault = Vault::create(&vault_path, PASS).expect("create");
+    vault.unlock(PASS).expect("unlock");
+    sync.create_team(&mut vault, "Personal", &relay.team_code(), "Synthetic Mac")
+        .expect("create team");
+    enable_questions(&mut vault, "Synthetic Mac").expect("questions on");
+    let membership = questions_membership(&vault).unwrap().expect("membership");
+    let mac = QuestionsClient::from_membership(&membership).expect("client");
+    let code = sync.create_link(&vault).expect("link");
+    let pending = PendingJoin::request_with_key(
+        &code.link,
+        "",
+        "Test iPhone",
+        DeviceKey::generate().expect("key"),
+    )
+    .expect("join");
+    let links = sync.pending_links(&vault, Some(&code)).expect("links");
+    sync.confirm_link(&vault, &links[0]).expect("confirm");
+    let phone =
+        QuestionsClient::from_member(pending.poll().expect("poll").expect("joined").member());
+
+    let expires_at = now() + 300;
+    let card = Sealed {
+        key_id: "630dcd2966c43366".to_owned(),
+        nonce: "AAECAwQFBgcICQoL".to_owned(),
+        ciphertext: encode_b64u(&[9; 40]),
+    };
+    let ext = Sealed {
+        key_id: card.key_id.clone(),
+        nonce: "MDEyMzQ1Njc4OTo7".to_owned(),
+        ciphertext: encode_b64u(&[4; 1040]),
+    };
+    let v2 = encode_b64u(&[1; 16]);
+    let v1 = encode_b64u(&[2; 16]);
+    mac.post_question_with_ext(&v2, "member", expires_at, &card, &ext)
+        .expect("body v2");
+    mac.post_question(&v1, "member", expires_at, &card)
+        .expect("body v1");
+    assert_eq!(
+        relay.question_card_ext(&v2),
+        Some((ext.nonce.clone(), ext.ciphertext.clone()))
+    );
+    assert_eq!(relay.question_card_ext(&v1), None);
+    let list = phone.list(0, Duration::ZERO).expect("list");
+    assert_eq!(list.card_ext_v, 1);
+    let records: Vec<_> = list
+        .questions
+        .iter()
+        .map(|q| (q.qid.clone(), q.card_ext.clone()))
+        .collect();
+    assert_eq!(records.len(), 2);
+    let with = list
+        .questions
+        .iter()
+        .find(|q| q.qid == v2)
+        .expect("v2 listed");
+    let sealed = with.card_ext.as_ref().expect("card_ext").sealed();
+    assert_eq!(sealed, ext);
+    assert_eq!(with.card(), card);
+    let without = list
+        .questions
+        .iter()
+        .find(|q| q.qid == v1)
+        .expect("v1 listed");
+    assert!(without.card_ext.is_none());
+
+    // An extension of 1041 bytes, the card's nonce, and another key_id are refused.
+    let mut big = ext.clone();
+    big.ciphertext = encode_b64u(&[4; 1041]);
+    let error = mac
+        .post_question_with_ext(&encode_b64u(&[3; 16]), "member", expires_at, &card, &big)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(413));
+    let mut same = ext.clone();
+    same.nonce.clone_from(&card.nonce);
+    let error = mac
+        .post_question_with_ext(&encode_b64u(&[3; 16]), "member", expires_at, &card, &same)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(400));
+    let mut other = ext.clone();
+    other.key_id = "0000000000000000".to_owned();
+    let error = mac
+        .post_question_with_ext(&encode_b64u(&[3; 16]), "member", expires_at, &card, &other)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(400));
+
+    // A relay without team schema 9: no capability, no extension, and body v2 is 400;
+    // body v1 with the same qid still posts.
+    relay.set_no_card_ext(true);
+    let old = phone.list(0, Duration::ZERO).expect("list");
+    assert_eq!(old.card_ext_v, 0);
+    assert!(old.questions.iter().all(|q| q.card_ext.is_none()));
+    let again = encode_b64u(&[5; 16]);
+    let error = mac
+        .post_question_with_ext(&again, "member", expires_at, &card, &ext)
+        .unwrap_err();
+    assert_eq!(error.status(), Some(400));
+    mac.post_question(&again, "member", expires_at, &card)
+        .expect("the same qid as body v1");
+    assert_eq!(relay.question_card_ext(&again), None);
 }

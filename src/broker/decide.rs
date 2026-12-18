@@ -743,6 +743,8 @@ struct CallChecked {
     profile: &'static str,
     secret_field: &'static str,
     op_name: &'static str,
+    /// The declared kind of action of the operation (`OperationSpec::action`).
+    op_action: ActionKind,
     /// The state of the item that the decision used. A later check must match it.
     revision: u64,
     name: String,
@@ -1052,7 +1054,8 @@ fn ask_owner(
             id: 0,
             item_ids: vec![item_id],
             project: None,
-            action: ActionKind::Read,
+            // The declared action of the operation (relay-questions-v1 section 22.4).
+            action: checked.op_action,
             production: false,
             why: why.to_owned(),
             items: vec![QuestionItem {
@@ -1067,6 +1070,9 @@ fn ask_owner(
                 always_ask: checked.always_ask || checked.standing == Standing::AlwaysAsk,
             }],
             valid_answers,
+            // A declared action is certain.
+            action_known: true,
+            mail: false,
         },
     };
     let same_session = || {
@@ -1498,6 +1504,7 @@ fn check_call(
         profile: profile.id,
         secret_field: profile.secret_field,
         op_name: op.name,
+        op_action: op.action,
         revision: details.summary.revision,
         name: details.summary.title,
         declaration,

@@ -243,6 +243,8 @@ fn question(items: Vec<QuestionItem>, extra: &[AnswerKind]) -> QuestionInfo {
     QuestionInfo {
         reason: Default::default(),
         flags: Vec::new(),
+        action_known: false,
+        mail: false,
         id: 0,
         item_ids: items.iter().map(|item| item.item_id).collect(),
         project: Some(project("acme-billing")),
@@ -2184,6 +2186,7 @@ pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQue
             state: "open".to_owned(),
             settled_at: None,
             settle: None,
+            card_ext: None,
         },
         card,
         run,
