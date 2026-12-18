@@ -249,6 +249,22 @@ impl Target {
         }
     }
 
+    /// The asking computer and the run digest of a card that starts by itself. The check
+    /// starts once for each of them, also when the asker posts the same run again under a
+    /// new relay `qid` (ADR 0030, amendment of 2026-12-02).
+    pub(super) fn automatic_run(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Remote {
+                device,
+                digest,
+                kind: RemoteKind::Run(Some(_)),
+                automatic: true,
+                ..
+            } => Some((device.as_str(), digest.as_str())),
+            _ => None,
+        }
+    }
+
     /// Whether the owner check of Allow once starts by itself when the panel shows the card.
     pub(super) fn starts_automatically(&self) -> bool {
         matches!(

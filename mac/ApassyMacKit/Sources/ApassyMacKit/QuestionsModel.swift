@@ -572,7 +572,8 @@ public final class QuestionsModel: OwnerCheckHandling {
         )
         if interruption != handledInterruption {
             handledInterruption = interruption
-            if let shown = question, shown.kind == .run, shown.id == interruption.run,
+            // A run, or a card of another computer whose automatic check a service card ended.
+            if let shown = question, shown.kind == .run || shown.kind == .card, shown.id == interruption.run,
                shown.id != ownerChoice, !isSending, !tray.hasOwnerAnswer,
                let next = waiting.first(where: { $0.card?.priority == true && !hidden.contains($0.id) }) {
                 show(next)

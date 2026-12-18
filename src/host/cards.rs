@@ -299,6 +299,9 @@ const BASE: u64 = 1 << 53;
 
 #[derive(Default)]
 struct State {
+    /// The runs of other computers (asker, digest) whose automatic check started in this
+    /// vault session. Memory only: a lock or a new session forgets them.
+    automatic_runs: std::collections::BTreeSet<(String, String)>,
     epoch: Option<[u8; 32]>,
     stopped: bool,
     panel: Option<Panel>,
@@ -324,6 +327,10 @@ struct Attempt {
     view: AttemptView,
     passphrases: u8,
     automatic: bool,
+    /// A browser, AutoFill or platform card arrived during this automatic check of a card
+    /// of another computer: its prompt ends, so a touch meant for the new card cannot
+    /// answer this one.
+    preempted: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -464,15 +471,48 @@ impl State {
         self.waiting.len() != count
     }
 
+    /// `run` is the ID of a run, or of a card of another computer whose automatic check a
+    /// service card ended ([`Self::preempt_automatic_remote_check`]).
     fn interrupt(&mut self, run: u64) {
         self.interrupted_run = Some(run);
         self.interruption += 1;
+    }
+
+    /// End the automatic check of a card of another computer that the owner has not
+    /// engaged, as `RunChecks::post_priority_card` ends the one of a local run. Returns the
+    /// ID of that card.
+    fn preempt_automatic_remote_check(&mut self) -> Option<u64> {
+        let waiting = &self.waiting;
+        let active = self.attempt.as_mut().filter(|active| {
+            active.automatic
+                && !active.preempted
+                && active.view.state == "checking"
+                && waiting
+                    .get(&active.view.question)
+                    .is_some_and(|card| card.local.is_some() && card.showing())
+        })?;
+        active.preempted = true;
+        Some(active.view.question)
+    }
+
+    /// Whether the run of this card of another computer already had its automatic check,
+    /// maybe under another relay `qid`.
+    fn ran_automatically(&self, pending: &Pending) -> bool {
+        pending
+            .local
+            .as_ref()
+            .and_then(local::Target::automatic_run)
+            .is_some_and(|(asker, digest)| {
+                self.automatic_runs
+                    .contains(&(asker.to_owned(), digest.to_owned()))
+            })
     }
 
     fn end(&mut self) {
         for (_, pending) in std::mem::take(&mut self.waiting) {
             pending.lock();
         }
+        self.automatic_runs.clear();
         self.interrupted_run = None;
         self.local_read = None;
         self.local_read_pending = false;
@@ -592,6 +632,10 @@ impl CardDesk {
             .flatten();
         if let Some((id, _)) = &interruption {
             state.interrupt(*id);
+        } else if pending.can_interrupt_run()
+            && let Some(card) = state.preempt_automatic_remote_check()
+        {
+            state.interrupt(card);
         }
         drop(state);
         if let Some((_, cancel)) = interruption {
@@ -750,15 +794,22 @@ impl CardDesk {
     }
 
     pub fn snapshot(&self) -> CardSnapshot {
-        let (waiting, attempt, interrupted_run, interruption, prompt_busy) = {
+        let (waiting, repeated, attempt, interrupted_run, interruption, prompt_busy) = {
             let state = self.state();
             let waiting: Vec<_> = state
                 .waiting
                 .iter()
                 .map(|(&id, pending)| (id, Arc::clone(pending)))
                 .collect();
+            let repeated: std::collections::BTreeSet<u64> = state
+                .waiting
+                .iter()
+                .filter(|(_, pending)| state.ran_automatically(pending))
+                .map(|(&id, _)| id)
+                .collect();
             (
                 waiting,
+                repeated,
                 state.attempt.as_ref().map(|active| active.view.clone()),
                 state.interrupted_run,
                 state.interruption,
@@ -820,7 +871,9 @@ impl CardDesk {
                     seconds_left: left.as_secs() + u64::from(left.subsec_nanos() != 0),
                     read_only: pending.local.as_ref().is_some_and(local::Target::read_only),
                     can_allow: pending.can_allow(),
-                    auto_start: pending.auto_start() && !(priority && prompt_busy),
+                    auto_start: pending.auto_start()
+                        && !(priority && prompt_busy)
+                        && !repeated.contains(&id),
                     priority,
                     choices: pending
                         .choices
@@ -886,7 +939,12 @@ impl CardDesk {
             .filter(|pending| pending.showing())
             .cloned()
             .ok_or(QuestionError::NotWaiting)?;
-        if automatic && (answer != CardAnswer::Allow || !pending.auto_start() || choice.is_some()) {
+        if automatic
+            && (answer != CardAnswer::Allow
+                || !pending.auto_start()
+                || choice.is_some()
+                || state.ran_automatically(&pending))
+        {
             return Err(QuestionError::NotOffered);
         }
         if (answer == CardAnswer::Allow && pending.resolve_choice(choice).is_none())
@@ -914,6 +972,15 @@ impl CardDesk {
         }
         if automatic {
             pending.auto_started.store(true, Ordering::Relaxed);
+            if let Some((asker, digest)) = pending
+                .local
+                .as_ref()
+                .and_then(local::Target::automatic_run)
+            {
+                state
+                    .automatic_runs
+                    .insert((asker.to_owned(), digest.to_owned()));
+            }
         }
         state.next_attempt += 1;
         let attempt = BASE + state.next_attempt;
@@ -931,6 +998,7 @@ impl CardDesk {
             },
             passphrases: 0,
             automatic,
+            preempted: false,
         });
         drop(state);
         let desk = self.clone();
@@ -1016,7 +1084,9 @@ impl CardDesk {
         self.state().attempt.as_ref().is_some_and(|active| {
             // The current prompt remains busy until its accepted reply is read.
             // A new prompt after the third passphrase means that check failed.
-            active.view.id == attempt && (active.passphrases < 3 || prompt.busy())
+            active.view.id == attempt
+                && !active.preempted
+                && (active.passphrases < 3 || prompt.busy())
         })
     }
 }
@@ -1486,6 +1556,114 @@ mod tests {
             let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
             assert_eq!(snapshot["questions"][0]["auto_start"], expected, "{case}");
             assert!(pending.finish(CardEnd::Denied, None), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_remote_run_starts_by_itself_once_also_under_a_new_qid() {
+        use crate::questions::Choice as RunChoice;
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        desk.state()
+            .automatic_runs
+            .insert(("Mac mini".into(), "digest".into()));
+        for (qid, digest, expected) in [("second", "digest", false), ("third", "other", true)] {
+            let pending = desk.state().insert(Pending {
+                card: card(),
+                choices: Vec::new(),
+                local: Some(local::Target::Remote {
+                    source: crate::questions::worker::AnswerSource::gone(),
+                    id: 7,
+                    qid: qid.into(),
+                    digest: digest.into(),
+                    device: "Mac mini".into(),
+                    kind: local::RemoteKind::Run(Some(RunChoice::ApproveOnce)),
+                    automatic: true,
+                }),
+                content: CardContent::default(),
+                auto_started: AtomicBool::new(false),
+                epoch: EPOCH,
+                status: Mutex::new(Status::Waiting),
+            });
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            assert_eq!(snapshot["questions"][0]["auto_start"], expected, "{qid}");
+            assert!(pending.finish(CardEnd::Denied, None), "{qid}");
+        }
+        // A lock or a new vault session forgets the runs.
+        desk.set_epoch(None);
+        assert!(desk.state().automatic_runs.is_empty());
+    }
+
+    #[test]
+    fn a_browser_card_ends_the_automatic_check_of_a_remote_card() {
+        use crate::questions::Choice as RunChoice;
+        for automatic in [true, false] {
+            let (desk, _) = CardDesk::fake();
+            // A panel is attached, as in the app: a desk without one refuses a second card.
+            let prompt = Arc::new(OwnerPrompt::new(Some(
+                |_: super::super::owner_prompt::OwnerPromptEvent<'_>| {},
+            )));
+            desk.attach_test_prompt(EPOCH, prompt, Arc::new(|_| {}));
+            let remote = desk.state().insert(Pending {
+                card: card(),
+                choices: Vec::new(),
+                local: Some(local::Target::Remote {
+                    source: crate::questions::worker::AnswerSource::gone(),
+                    id: 7,
+                    qid: "qid".into(),
+                    digest: "digest".into(),
+                    device: "Mac mini".into(),
+                    kind: local::RemoteKind::Run(Some(RunChoice::ApproveOnce)),
+                    automatic: true,
+                }),
+                content: CardContent::default(),
+                auto_started: AtomicBool::new(true),
+                epoch: EPOCH,
+                status: Mutex::new(Status::Waiting),
+            });
+            let remote_id = BASE + 1;
+            // The automatic check of the remote card waits for a touch; a click on Allow
+            // makes it the owner's.
+            desk.state().attempt = Some(Attempt {
+                view: AttemptView {
+                    id: BASE + 1,
+                    question: remote_id,
+                    answer: "once",
+                    state: "checking",
+                    message: None,
+                },
+                passphrases: 0,
+                automatic,
+                preempted: false,
+            });
+            let _ticket = desk.post(Card {
+                source: "browser",
+                title: "Fill a login".into(),
+                facts: vec!["Account: owner@example.test".into()],
+                action: OwnerAction::FillLogin {
+                    item_id: 1,
+                    login: "Login".into(),
+                    origin: "https://example.test".into(),
+                },
+                ..card()
+            });
+            let preempted = desk.state().attempt.as_ref().unwrap().preempted;
+            assert_eq!(preempted, automatic, "automatic: {automatic}");
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            let browser = snapshot["questions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|card| card["source"] == "browser")
+                .unwrap();
+            if automatic {
+                assert_eq!(snapshot["interrupted_run"], remote_id);
+                assert_eq!(browser["priority"], true);
+            } else {
+                assert!(snapshot["interrupted_run"].is_null());
+                assert_eq!(browser["priority"], false);
+            }
+            assert!(remote.finish(CardEnd::Denied, None));
         }
     }
 

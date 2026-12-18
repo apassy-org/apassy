@@ -24,7 +24,10 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   `once` in the attempt.
 - `interrupted_run`. The run ID whose automatic check ended or was blocked
   before it started for a service card, or null. Cards with `priority: true` go in front of this run. The run stays
-  in the queue.
+  in the queue. It can also be the ID of a card of another computer whose
+  automatic check a browser, AutoFill or platform card ended: Rust ends that
+  prompt, so a touch meant for the new card cannot answer the other computer's
+  request, and the panel moves to the new card as it does for a run.
 - `interruption`. A number that grows each time Rust records an interruption, or
   null when `interrupted_run` is null. Two interruptions of the same run have
   different numbers, so the panel acts on each one once. The panel does not
@@ -77,8 +80,8 @@ existing browser gesture, AutoFill, browser debugging, or local owner policy
 to the exact action. A successful fresh card check can open the owner window
 under the existing policy. Mail task approvals always need a fresh check.
 
-The panel requests the automatic check as soon as a service card becomes
-visible. Only a request that follows an earlier owner check in the panel, or a
+The panel requests the automatic check as soon as a card with `auto_start`
+becomes visible. Only a request that follows an earlier owner check in the panel, or a
 vault unlock, waits about one second first, so one touch cannot answer two
 requests. It does not
 retry `busy`. An accepted automatic

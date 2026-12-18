@@ -118,4 +118,17 @@ struct AutomaticUnlockTests {
         started = unlock.take()
         #expect(!started)
     }
+
+    @Test @MainActor func aWindowThatTheCoreAsksForIsMarkedForTwoSeconds() {
+        let router = AppRouter()
+        var shown = 0
+        router.presentMain = { shown += 1 }
+        #expect(!router.showsMainOnRequest)
+        router.showMain()
+        #expect(shown == 1)
+        #expect(!router.showsMainOnRequest)
+        router.showMainOnRequest()
+        #expect(shown == 2)
+        #expect(router.showsMainOnRequest)
+    }
 }

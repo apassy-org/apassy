@@ -319,7 +319,7 @@ import Synchronization
     @Test @MainActor func aCardThatFollowsAnOwnerCheckWaits() async throws {
         let fake = FakeTransport(questions: .queue)
         let model = QuestionsModel(
-            core: MacCore(transport: fake), resultHold: .milliseconds(5), automaticDelay: .milliseconds(150)
+            core: MacCore(transport: fake), resultHold: .milliseconds(5), automaticDelay: .milliseconds(400)
         )
         model.start()
         defer { model.stop() }
@@ -348,7 +348,7 @@ import Synchronization
 
     @Test @MainActor func theFirstCheckAfterAVaultUnlockWaits() async throws {
         let fake = FakeTransport(state: .unlocked)
-        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(150))
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(400))
         var card = CardRequest.fixture(.browser)
         card.autoStart = true
         await fake.showCards([card])
