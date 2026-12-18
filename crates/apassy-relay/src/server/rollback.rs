@@ -439,8 +439,13 @@ pub fn downgrade_to_7(config: &RelayConfig) -> RelayResult<Vec<Downgraded>> {
 /// of the questions stay, unread by that image, until the 24-hour deletion removes their
 /// rows (`Store::downgrade_to_v8`). A file of another version is left as it is. One team
 /// that fails does not stop the others.
+///
+/// Unlike the older downgrades, it also runs in `connect` mode, on the plain files: the
+/// image of schema 8 already serves Connect, and a schema 9 image moves each plain file
+/// of version 8 to 9 at its start (`Store::open_team_plain`), so this is the way back in
+/// place. Connect answers `/v1/questions` with `410 hosted_retired`, so the two columns
+/// are empty there.
 pub fn downgrade_to_8(config: &RelayConfig) -> RelayResult<Vec<Downgraded>> {
-    config.refuse_connect_mode("`apassy-relay downgrade-schema-8`")?;
     downgrade_each(config, |store, _| {
         if store.user_version()? == 9 {
             store.downgrade_to_v8()?;
@@ -450,7 +455,8 @@ pub fn downgrade_to_8(config: &RelayConfig) -> RelayResult<Vec<Downgraded>> {
 }
 
 /// Runs `step` on the file of every team of the directory, with the relay stopped.
-/// `step` returns the agents it revoked.
+/// `step` returns the agents it revoked. In `connect` mode the files are plain; only
+/// `downgrade_to_8` gets here in that mode, as the others refuse it first.
 fn downgrade_each(
     config: &RelayConfig,
     step: impl Fn(&Store, u64) -> RelayResult<u64>,
@@ -469,7 +475,12 @@ fn downgrade_each(
                 error: None,
             };
             let result = (|| -> RelayResult<()> {
-                let store = Store::open_at(&config.team_path(&row.id), &row.file_key)?;
+                let path = config.team_path(&row.id);
+                let store = if config.connect.plain_files() {
+                    Store::open_plain(&path, config)?
+                } else {
+                    Store::open_at(&path, &row.file_key)?
+                };
                 answer.from = Some(store.user_version()?);
                 answer.agents_revoked = step(&store, now)?;
                 answer.to = Some(store.user_version()?);

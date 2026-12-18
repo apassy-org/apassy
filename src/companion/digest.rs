@@ -468,6 +468,7 @@ mod tests {
             flags: Vec::new(),
             action_known: false,
             mail: false,
+            capture: false,
             id: 123_456_789_012_345,
             item_ids: vec![7, 9],
             project: Some(Project {

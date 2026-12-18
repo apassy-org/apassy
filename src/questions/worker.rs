@@ -95,6 +95,12 @@ use crate::vault::{
 pub const QUESTION_WAIT: Duration = Duration::from_secs(300);
 /// The waits between two posts of a question that failed for a reason that can pass.
 const RETRY_WAITS: [u64; 5] = [2, 4, 8, 16, 30];
+/// The problem that Settings shows while the relay does not answer a post.
+const RELAY_SILENT: &str = concat!(
+    "The relay does not answer. Questions wait on this ",
+    crate::computer!(),
+    "."
+);
 /// With more than one open question, the reader asks for the answers of each this often.
 const SHORT_POLL_EVERY: Duration = Duration::from_secs(2);
 /// How often the poster reads the membership of the open vault again.
@@ -1280,6 +1286,18 @@ fn bounded_extension(ext: &super::client::WireSealed) -> bool {
         && ext.ciphertext.len() <= super::watch_run::EXTENSION_CIPHERTEXT_BYTES.div_ceil(3) * 4
 }
 
+/// The capability that a list with `wait=0` gives (section 22.2): its `card_ext_v`.
+/// `None`, unknown, when the relay did not answer for a reason that can pass: a later
+/// try reads it again. `0` for any other failure: the question goes as body v1, and its
+/// post meets the real refusal (a `404` or a `410` of the path, say).
+fn capability_of(fetched: &Result<QuestionList, QuestionsError>) -> Option<u64> {
+    match fetched {
+        Ok(list) => Some(list.card_ext_v),
+        Err(error) if error.can_pass() => None,
+        Err(_) => Some(0),
+    }
+}
+
 /// An answer of this Mac to a question of another device, ready to send on a thread of
 /// its own ([`QuestionsWorker::answering`]). It holds the relay key of this Mac in memory
 /// while it lives.
@@ -1530,6 +1548,11 @@ struct Asked {
     published: Option<Published>,
     /// The sealed card extension of a body v2, for a retry with the same bytes.
     ext: Option<Sealed>,
+    /// The watch policy of a question whose capability read did not get an answer
+    /// (section 22.2): nothing of it went to the relay yet, and its next try reads the
+    /// capability again before it posts. `None` once that try decided the body: body v2
+    /// with `published`, or body v1 with no policy.
+    unpublished: Option<RunPolicy>,
 }
 
 /// The watch policy that this Mac published with a question (relay-questions-v1 section
@@ -1598,7 +1621,7 @@ pub(super) struct State {
     ended: Option<(String, PathEnded)>,
     /// The `card_ext_v` of the latest `GET /v1/questions` result of the session
     /// (section 22.2). `None` until a list answered: the poster reads one before it posts
-    /// a question with a policy.
+    /// a question with a policy. A `400` to one body v2 does not change it.
     card_ext_v: Option<u64>,
     /// The signed settles v2 that go again, by `qid`.
     unsettled: BTreeMap<String, PendingSettle>,
@@ -2369,16 +2392,22 @@ impl Shared {
         };
         // Body v2 only with a live watch row, a policy, and a relay that announced
         // `card_ext_v` 1 (section 22.2); the capability is read only then, so a vault
-        // without a watch posts exactly as before.
-        let publication = if watch {
-            RunPolicy::of(&run.question)
-                .filter(|_| self.card_ext_v(active) == CARD_EXT_V)
-                .and_then(|policy| {
-                    self.publication(active, &key, &qid, to, expires_at, &card.digest, policy)
-                })
-                .filter(|(_, ext)| ext.nonce != sealed.nonce)
-        } else {
-            None
+        // without a watch posts exactly as before. A read without an answer leaves the
+        // capability unknown: the question keeps its policy unpublished and posts
+        // nothing now, and its next try reads the capability again (`decide_body`).
+        let mut unpublished = None;
+        let publication = match RunPolicy::of(&run.question).filter(|_| watch) {
+            Some(policy) => match self.card_ext_v(active) {
+                Some(CARD_EXT_V) => self
+                    .publication(active, &key, &qid, to, expires_at, &card.digest, policy)
+                    .filter(|(_, ext)| ext.nonce != sealed.nonce),
+                Some(_) => None,
+                None => {
+                    unpublished = Some(policy);
+                    None
+                }
+            },
+            None => None,
         };
         let (published, ext) = publication.unzip();
         if let Some(old) = &replaces {
@@ -2405,25 +2434,75 @@ impl Shared {
                 applied: BTreeMap::new(),
                 published,
                 ext,
+                unpublished,
             },
         );
         self.post(active, run.id);
     }
 
     /// The relay's `card_ext_v` (section 22.2): the value of the latest list result of
-    /// the session, or, before the first one, of a list with `wait=0` now. `0` when the
-    /// relay does not answer: the question then goes as body v1.
-    fn card_ext_v(&self, active: &Active) -> u64 {
+    /// the session, or, before the first one, of a list with `wait=0` now. `None` when
+    /// that list got no answer for a reason that can pass (`capability_of`): it stays
+    /// unknown, and the next try reads it again.
+    fn card_ext_v(&self, active: &Active) -> Option<u64> {
         if let Some(known) = lock(&self.state).card_ext_v {
-            return known;
+            return Some(known);
         }
         let since = lock(&self.remote).since;
-        match active.client.list(since, Duration::ZERO) {
-            Ok(list) => {
-                self.note_card_ext_v(active, list.card_ext_v);
-                list.card_ext_v
+        let fetched = active.client.list(since, Duration::ZERO);
+        if let Ok(list) = &fetched {
+            self.note_card_ext_v(active, list.card_ext_v);
+        }
+        capability_of(&fetched)
+    }
+
+    /// The body of a question whose policy waits for the capability (`unpublished`),
+    /// before its post: with `card_ext_v` 1 its extension is sealed now (body v2), with
+    /// another value it goes as body v1 with no policy. `false` when the capability is
+    /// still unknown: the question plans its next try, as a post that did not pass,
+    /// and nothing goes. `true` for every other question.
+    fn decide_body(&self, active: &Active, run_id: u64) -> bool {
+        let waiting = lock(&self.state).asked.get(&run_id).and_then(|asked| {
+            asked.unpublished.clone().map(|policy| {
+                (
+                    policy,
+                    asked.key.clone(),
+                    asked.qid.clone(),
+                    asked.to,
+                    asked.expires_at,
+                    asked.digest.clone(),
+                    asked.card.nonce.clone(),
+                )
+            })
+        });
+        let Some((policy, key, qid, to, expires_at, digest, nonce)) = waiting else {
+            return true;
+        };
+        let Some(capability) = self.card_ext_v(active) else {
+            let mut state = lock(&self.state);
+            if let Some(asked) = state.asked.get_mut(&run_id) {
+                let wait = RETRY_WAITS[asked.tries.min(RETRY_WAITS.len() - 1)];
+                asked.tries += 1;
+                asked.next_try = Instant::now() + Duration::from_secs(wait);
             }
-            Err(_) => 0,
+            drop(state);
+            lock(&self.view).problem = Some(RELAY_SILENT.to_owned());
+            return false;
+        };
+        let publication = if capability == CARD_EXT_V {
+            self.publication(active, &key, &qid, to, expires_at, &digest, policy)
+                .filter(|(_, ext)| ext.nonce != nonce)
+        } else {
+            None
+        };
+        let mut state = lock(&self.state);
+        match state.asked.get_mut(&run_id) {
+            Some(asked) if asked.qid == qid && asked.unpublished.is_some() => {
+                asked.unpublished = None;
+                (asked.published, asked.ext) = publication.unzip();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2483,6 +2562,9 @@ impl Shared {
 
     /// Post the card of the question of `run_id`, or plan the next try.
     fn post(&self, active: &Active, run_id: u64) {
+        if !self.decide_body(active, run_id) {
+            return;
+        }
         let Some((qid, expires_at, card, to, agent, ext)) =
             lock(&self.state).asked.get(&run_id).map(|asked| {
                 (
@@ -2503,14 +2585,14 @@ impl Shared {
                 .post_question_with_ext(&qid, to, expires_at, &card, ext),
             None => active.client.post_question(&qid, to, expires_at, &card),
         };
-        // A relay that refuses body v2 with `400` stored nothing: drop the capability
-        // and the policy of this question, and post the same `qid`, card, and nonce as
-        // body v1 (section 22.2). The question then gets settle v1.
+        // A relay that refuses body v2 with `400` stored nothing: drop the policy of
+        // this question only, and post the same `qid`, card, and nonce as body v1
+        // (section 22.2). The question then gets settle v1. The capability stays: the
+        // `400` can have another reason, and the next list result decides it.
         let result = match result {
             Err(error) if ext.is_some() && error.status() == Some(400) => {
                 {
                     let mut state = lock(&self.state);
-                    state.card_ext_v = Some(0);
                     match state.asked.get_mut(&run_id) {
                         Some(asked) if asked.qid == qid => {
                             asked.ext = None;
@@ -2565,14 +2647,7 @@ impl Shared {
             asked.tries += 1;
             asked.next_try = Instant::now() + Duration::from_secs(wait);
             drop(state);
-            lock(&self.view).problem = Some(
-                concat!(
-                    "The relay does not answer. Questions wait on this ",
-                    crate::computer!(),
-                    "."
-                )
-                .to_owned(),
-            );
+            lock(&self.view).problem = Some(RELAY_SILENT.to_owned());
             return;
         }
         state.asked.remove(&run_id);
@@ -4303,6 +4378,47 @@ mod receive_tests {
         });
         assert!(!remote.receive_list(&list, 1, &card.team_id, &keys, &devices, now));
         assert!(!remote.access.contains_key(&card.qid));
+    }
+
+    /// Section 22.2: a list that got no answer for a reason that can pass leaves the
+    /// capability unknown, so the next try of the question reads it again; another
+    /// failure is no capability (body v1, whose post meets the real refusal).
+    #[test]
+    fn a_capability_read_without_an_answer_stays_unknown() {
+        let list = |card_ext_v| QuestionList {
+            seq: 0,
+            card_ext_v,
+            questions: Vec::new(),
+        };
+        assert_eq!(capability_of(&Ok(list(1))), Some(1));
+        assert_eq!(capability_of(&Ok(list(0))), Some(0));
+        for error in [
+            QuestionsError::Unreachable,
+            QuestionsError::Relay {
+                status: 503,
+                code: "unavailable".to_owned(),
+            },
+            QuestionsError::Relay {
+                status: 429,
+                code: "rate_limited".to_owned(),
+            },
+        ] {
+            assert_eq!(capability_of(&Err(error.clone())), None, "{error:?}");
+        }
+        for error in [
+            QuestionsError::Relay {
+                status: 404,
+                code: "not_found".to_owned(),
+            },
+            QuestionsError::Relay {
+                status: 410,
+                code: "hosted_retired".to_owned(),
+            },
+            QuestionsError::Removed,
+            QuestionsError::Closed,
+        ] {
+            assert_eq!(capability_of(&Err(error.clone())), Some(0), "{error:?}");
+        }
     }
 
     #[test]

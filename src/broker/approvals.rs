@@ -152,6 +152,12 @@ pub struct QuestionInfo {
     /// `real_recipient` to its flags (relay-questions-v1 section 22.4). The flags of the
     /// run itself do not change. Not in the digest.
     pub mail: bool,
+    /// A capture question (`ask_first` in `src/broker/agent_items.rs`, ADR 0025 §6): its
+    /// rule flags come from the classification of its argv and feed only the watch
+    /// policy (relay-questions-v1 section 22.4). The capture asks by its own rules, not
+    /// by those flags, and "Allow This Program" can end its questions, so the owner's
+    /// window never says that a command like it asks every time. Not in the digest.
+    pub capture: bool,
 }
 
 impl QuestionInfo {
@@ -188,6 +194,7 @@ impl Default for QuestionInfo {
             flags: Vec::new(),
             action_known: false,
             mail: false,
+            capture: false,
         }
     }
 }

@@ -78,7 +78,8 @@ to 7 in place; the push handles stay for the next start of schema 8 (docs/OPERAT
 `downgrade-schema-8` runs with the relay stopped: every team file of schema 9 goes back
 to 8 in place; the card extensions of the questions stay, unread by the image of schema 8
 (docs/SPEC.md 25.13). Run it before `downgrade-schema-7` or `downgrade-schema-6`, which
-leave a file of schema 9 as it is. It exits 1 when any team failed.
+leave a file of schema 9 as it is. It also runs in APASSY_RELAY_MODE=connect, on the plain
+files. It exits 1 when any team failed.
 `downgrade-directory-1003` runs with the relay stopped: relay.db goes from 1004 or 1005
 back to 1003 in place, and its OAuth clients, connect requests, refresh tokens, and unused
 node pairing codes are dropped (docs/OPERATIONS.md 24.3).
@@ -89,7 +90,8 @@ Connect accounts) back to 1005 in place, and the vault stores of the accounts ar
 with their snapshots; the accounts stay, unread by that image (docs/OPERATIONS.md 26.3).
 The three directory downgrades delete the vault stores of the accounts only with
 --delete-vault-stores; without it a relay.db that holds vault stores is refused unchanged.
-The downgrades and `rollback-check` refuse APASSY_RELAY_MODE=connect: its files are plain.
+The downgrades (except `downgrade-schema-8`) and `rollback-check` refuse
+APASSY_RELAY_MODE=connect: its files are plain.
 `backup` runs with the relay stopped: a byte-for-byte copy of the data directory in a new
 folder of APASSY_RELAY_BACKUP_DIR, with MANIFEST.json (\"stopped\": true); `admin backup`
 is the one of a running relay.

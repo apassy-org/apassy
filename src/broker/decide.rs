@@ -1073,6 +1073,7 @@ fn ask_owner(
             // A declared action is certain.
             action_known: true,
             mail: false,
+            capture: false,
         },
     };
     let same_session = || {

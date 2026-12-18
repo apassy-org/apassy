@@ -281,6 +281,7 @@ pub(super) fn authorize(
                 // `real_recipient` for it (relay-questions-v1 section 22.4).
                 action_known: true,
                 mail: true,
+                capture: false,
             },
         };
         let wait = lock(&ctx.vault)

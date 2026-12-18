@@ -87,6 +87,7 @@ fn run(ids: [u64; 2]) -> PendingRun {
             flags: Vec::new(),
             action_known: false,
             mail: false,
+            capture: false,
             id: 0,
             item_ids: ids.to_vec(),
             project: Some(Project {

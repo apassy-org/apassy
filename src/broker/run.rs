@@ -1942,6 +1942,7 @@ fn run_inner(
                 // reads the flags too, for the production allowance).
                 action_known: action_known(request.command),
                 mail: false,
+                capture: false,
             },
         };
         // The answer time of the decision log (schema 27) starts with the question.

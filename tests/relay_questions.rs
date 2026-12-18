@@ -469,6 +469,7 @@ fn contract_run(id: u64, ids: [u64; 2], valid_answers: Vec<AnswerKind>) -> Pendi
             flags: Vec::new(),
             action_known: false,
             mail: false,
+            capture: false,
             id,
             item_ids: ids.to_vec(),
             project: Some(Project {
@@ -4423,6 +4424,17 @@ mod watch_runs {
             read_settle(&opened, &record, &watch.keys, &watch.devices),
             SettleReading::Unsigned(settle)
         );
+        // The `400` dropped the policy of that question only, not the capability: the
+        // next question goes as body v2 again, as the list results still announce it.
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let next = posted_qid(&world, std::slice::from_ref(&qid));
+        assert!(
+            world.relay.question_card_ext(&next).is_some(),
+            "body v2 again"
+        );
+        assert_eq!(bodies_with_ext(&world, &next), 1);
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
     }
 
     /// A watch allows one run with its answer key: the run goes on with a remote check,
@@ -4818,13 +4830,16 @@ mod watch_runs {
     fn the_first_terminal_answer_wins_over_the_watch() {
         let world = world(true);
         let watch = watch(&world, WATCH_UUID, "Test Watch", false);
-        // A deny on this Mac while the watch approval waits on the relay.
+        // A deny on this Mac while the watch approval waits on the relay. The reads of
+        // the answers wait at the gate until the test opens it: its bound is far beyond
+        // any runner, so the order does not depend on the speed of the runner.
         let reads = world
             .relay
-            .hold("GET /v1/questions/", Duration::from_millis(2500));
+            .hold("GET /v1/questions/", Duration::from_secs(120));
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let (_, opened) = watch.next(&[]);
         watch.send(&opened, &watch.draft(&opened)).expect("posted");
+        reads.wait_entered();
         assert!(world.queue.deny(world.queue.pending()[0].id));
         reads.release();
         let ended = settled(waiting);
@@ -4848,7 +4863,7 @@ mod watch_runs {
         let seen = [opened.record.qid.clone()];
         let reads = world
             .relay
-            .hold("GET /v1/questions/", Duration::from_millis(2500));
+            .hold("GET /v1/questions/", Duration::from_secs(120));
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let b = world.mac_b();
         let opened_b = b.next(&seen);
@@ -4863,6 +4878,7 @@ mod watch_runs {
         .unwrap();
         let (_, opened) = watch.next(&seen);
         watch.send(&opened, &watch.draft(&opened)).expect("posted");
+        reads.wait_entered();
         reads.release();
         let ended = settled(waiting);
         assert_eq!(ended.outcome, ApprovalOutcome::Denied);

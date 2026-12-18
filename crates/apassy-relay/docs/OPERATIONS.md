@@ -79,7 +79,10 @@ runs on the production VPS, and no local Docker/Colima/Lima VM runs on the Mac.
    backup timer. Public liveness alone is not acceptance for those paths.
 7. Rollback: stop the relay and select the archived previous image and compose
    settings. From the release with team schema 9 (section 31) back to an image of schema
-   8, run `apassy-relay downgrade-schema-8` with the relay stopped first (section 31.2).
+   8, run `apassy-relay downgrade-schema-8` with the relay stopped first (section 31.2),
+   in both modes: in `APASSY_RELAY_MODE=connect` it takes the plain files back to 8,
+   since the schema 9 image moved them to 9 at its start, and the schema 8 image
+   refuses a plain file of 9.
    From the release with team schema 8 and directory 1005 (section 25) back
    to an image of schema 7 and directory 1004, run `apassy-relay downgrade-schema-7`
    (section 25.2), then `apassy-relay downgrade-directory-1004` (section 25.3), with
@@ -93,8 +96,9 @@ runs on the production VPS, and no local Docker/Colima/Lima VM runs on the Mac.
    verified backup only for data recovery, while stopped, reconciling all access
    changes since it was taken (restoring can revive revoked identities). Revalidate
    snapshots before reopening. An older image reintroduces the audited defects.
-   From `APASSY_RELAY_MODE=connect` (section 29) no downgrade command applies: the way
-   back is the stopped backup of the cutover and the image before it (section 29.6).
+   From `APASSY_RELAY_MODE=connect` (section 29) back to relay mode no downgrade command
+   applies: the way back is the stopped backup of the cutover and the image before it
+   (section 29.6). Between two Connect images only `downgrade-schema-8` applies (above).
    Worker rollback must retain both downloads from its matching verified artifacts.
 8. Verify the other application publication surfaces separately. Record pending
    store reviews and old public versions explicitly; the relay does not publish them.
@@ -2276,8 +2280,15 @@ extension, so the watches offer Open on iPhone only. The extensions stay in the 
 24-hour deletion of their rows. To go further back, run `downgrade-schema-7` or
 `downgrade-schema-6` after it: both leave a file of version 9 as it is. A later start of a
 schema 9 image moves the files to 9 again (a new `.pre-v9`) and keeps the columns. The command
-exits 1 when any team failed; its JSON names each team with `from`, `to`, and `error`. It
-refuses `APASSY_RELAY_MODE=connect`, as the other team downgrades (section 29.6).
+exits 1 when any team failed; its JSON names each team with `from`, `to`, and `error`.
+
+Unlike the other team downgrades, it also runs in `APASSY_RELAY_MODE=connect` (with the
+configuration of that mode): a schema 9 image moves each plain file of version 8 to 9 at its
+start, and the schema 8 image refuses a plain file of 9, so this command is the way back in
+place to a Connect image of schema 8. It sets the version of each plain file to 8 and nothing
+else; the two columns are empty there, since Connect answers `/v1/questions` with
+`410 hosted_retired`. Going back from Connect to relay mode is still only the stopped backup
+(section 29.6).
 
 **From the copy.** `cp -p "/data/teams/$id.db.pre-v9" "/data/teams/$id.db"` for each team,
 with the relay stopped. This also undoes every change of the team since the migration.

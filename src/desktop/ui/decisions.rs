@@ -2492,9 +2492,15 @@ pub(super) fn question_headline(question: &QuestionInfo) -> &str {
 /// How long a question like this keeps asking, when no answer can change it (ADR 0046).
 /// Only the owner's window says it: it is not part of the why text. A production
 /// credential, a folder outside a project, and a run without a task already say it in
-/// their why text, so the question does not repeat it (History does).
+/// their why text, so the question does not repeat it (History does). A capture
+/// question, and any question that offers "Allow This Program", never says it: the
+/// capture asks by its own rules, its flags feed only the watch policy, and that
+/// answer ends its questions.
 pub(super) fn asks_every_time(question: &QuestionInfo) -> Option<&'static str> {
     use crate::broker::route_diagnostics::ReasonKind;
+    if question.capture || offers_program(question) {
+        return None;
+    }
     if question.flags.is_empty()
         && matches!(
             question.reason,

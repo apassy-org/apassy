@@ -565,6 +565,7 @@ impl Card {
                 flags: Vec::new(),
                 action_known: false,
                 mail: false,
+                capture: false,
                 id: question_id,
                 item_ids,
                 project: self.question.project.as_ref().map(|project| Project {
