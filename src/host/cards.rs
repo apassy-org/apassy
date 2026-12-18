@@ -268,7 +268,7 @@ impl Pending {
             })
     }
 
-    /// A service card, or a run card of another computer that names an eligible reason
+    /// A service card, or the run card of another computer that is not a cloud run
     /// (`local::Target::starts_automatically`), starts its owner check by itself. Other
     /// local cards (access, mail, connect, credential) keep their buttons.
     fn auto_start(&self) -> bool {

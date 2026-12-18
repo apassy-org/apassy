@@ -325,11 +325,20 @@ window shows it, and the window shows above every app.
 Owner decision (2026-12-18: "tak, Touch ID od razu po pokazaniu karty. to samo dla odblokowywania
 aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
 
-- The native app follows the rule of the amendment of 2026-12-02 for a run of another computer
-  again: its execution card starts the check of Allow once by itself when the asking computer
-  names a kind of reason other than a cloud run (card v2) and the run labels no unknown
-  credential. Before, `CardDesk` started no local card, so such a card always waited for a
-  click on Allow. Access, mail, connect and credential cards keep their buttons.
+- The execution card of a run from another computer starts its check by itself, and answers as
+  a click on Allow would, unless the run is a cloud run (owner, 2026-12-18: "zostaw kliknięcie
+  tylko dla agentów z chmury"). Every Mac publishes card v1, which names no kind of reason, so
+  the receiving computer counts as a cloud run: a card v2 that names one, a run whose reason is
+  one, and a card whose folder is not an absolute path or is the root `/` (a cloud run shows a
+  fixed label there, `CloudContext::card_cwd`; a local run always has an absolute folder). For
+  these cards this replaces the rule of 2026-12-02, which started only a card v2 with an
+  eligible reason and never a run that labels an unknown credential. Before, `CardDesk`
+  started no local card, so such a card always waited for a click on Allow. Access, mail,
+  connect and credential cards keep their buttons.
+- A browser, AutoFill or platform card that arrives during such an automatic check ends its
+  prompt and goes first, so a touch meant for the new card cannot answer the other computer's
+  request. The check starts once for each asking computer and run digest in a vault session,
+  also when the run comes again under a new relay `qid`.
 - The automatic check of a card starts as soon as the request panel shows it. It no longer waits
   until the owner scrolled to the last target, and the first request no longer waits one second.
   The Touch ID text describes the request as before; the card keeps the whole command, and the

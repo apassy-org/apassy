@@ -70,9 +70,9 @@ fact can contain a target, so the same limit applies to every service fact.
 
 The panel sends `auto: true` only for an eligible card at the front of the
 queue: a service card, or the execution card of a run from another computer
-when the asking computer names a kind of reason other than a cloud run and the
-run labels no unknown credential (ADR 0030). Other local cards (access, mail,
-connect, credential requests) keep their buttons. Browser debugging, cards with several accounts, and cards with
+that is not a cloud run (ADR 0030, amendment of 2026-12-18), once for each
+asking computer and run digest in a vault session. Other local cards (access,
+mail, connect, credential requests) keep their buttons. Browser debugging, cards with several accounts, and cards with
 more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the

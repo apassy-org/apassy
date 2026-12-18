@@ -777,9 +777,9 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         .unwrap_or(OwnerAction::OpenCliSession);
     let device = remote.asker().to_owned();
     let automatic = run_starts_automatically(
-        choice.as_ref(),
+        choice.is_some(),
+        &remote.question.card,
         &remote.question.run.question,
-        remote.question.card.reason_kind(),
     );
     let card = remote.question.card;
     let target = Target::Remote {
@@ -809,22 +809,32 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
     )
 }
 
-/// Whether the card of a run from another computer starts the owner check of Allow once by
-/// itself, by the rule of the egui window (ADR 0030, amendments of 2026-12-02 and
-/// 2026-12-18): only for Allow once; only when the asking computer names a kind of reason
-/// other than a cloud run (a card v1 names none, and the receiving computer cannot tell a
-/// cloud run from the run itself); and not for a run that labels an unknown credential,
-/// whose answers are "Allow as dev" and "Allow as prod".
+/// Whether the card of a run from another computer starts its owner check by itself: when
+/// the card offers Allow and the run is no cloud run (owner decision 2026-12-18, "zostaw
+/// kliknięcie tylko dla agentów z chmury"; ADR 0030). The check answers as a click on Allow
+/// would.
 fn run_starts_automatically(
-    choice: Option<&RunChoice>,
+    can_allow: bool,
+    card: &crate::questions::envelope::Card,
     run: &crate::broker::approvals::QuestionInfo,
-    asker_reason: Option<crate::broker::route_diagnostics::ReasonKind>,
+) -> bool {
+    can_allow && !is_cloud_run(card, run)
+}
+
+/// A run of a cloud agent, as far as this computer can tell. A card v2 names the kind of
+/// reason; a card v1, which every Mac publishes now, does not. A cloud run has no folder of
+/// the asking computer: its card shows a fixed label there (`CloudContext::card_cwd`),
+/// and an older one showed the root. A local run always has an absolute folder. So a folder
+/// that is not an absolute path, or is the root, counts as a cloud run and keeps the click.
+fn is_cloud_run(
+    card: &crate::questions::envelope::Card,
+    run: &crate::broker::approvals::QuestionInfo,
 ) -> bool {
     use crate::broker::route_diagnostics::ReasonKind;
-    matches!(choice, Some(RunChoice::ApproveOnce))
-        && run.reason != ReasonKind::CloudAgent
-        && run.classifiable_item().is_none()
-        && asker_reason.is_some_and(|kind| kind != ReasonKind::CloudAgent)
+    run.reason == ReasonKind::CloudAgent
+        || card.reason_kind() == Some(ReasonKind::CloudAgent)
+        || !card.run.cwd.starts_with('/')
+        || card.run.cwd == "/"
 }
 
 fn remote_run_rows(card: &crate::questions::envelope::Card, rows: &mut Vec<CardRow>) {
@@ -966,72 +976,52 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn a_remote_run_starts_by_itself_only_for_an_eligible_reason() {
-        use crate::broker::approvals::{QuestionInfo, QuestionItem};
+    fn a_remote_run_starts_by_itself_unless_it_is_a_cloud_run() {
         use crate::broker::route_diagnostics::ReasonKind;
-        let plain = QuestionInfo {
-            reason: ReasonKind::HookFlags,
-            ..QuestionInfo::default()
+        use crate::questions::envelope::Card;
+        let card = |cwd: &str, project: &str| {
+            let json = format!(
+                r#"{{"v":1,"qid":"q","asker":{{"device":"d","name":"n"}},"created_at":1,"run":{{"id":"1","agent":"a","command":["ls"],"cwd":{cwd},"env_names":[],"purpose":"","risk":"","user_request":"","request_source":"","agent_request":"","remember":null}},"question":{{"id":"1","item_ids":[],"items":[],"project":{project},"action":"read","production":false,"why":"","valid_answers":["once"]}},"digest":"x"}}"#,
+                cwd = serde_json::to_string(cwd).unwrap(),
+            );
+            Card::parse(json.as_bytes()).unwrap()
         };
-        let cloud_run = QuestionInfo {
-            reason: ReasonKind::CloudAgent,
-            ..QuestionInfo::default()
-        };
-        let unknown_item = QuestionInfo {
-            reason: ReasonKind::HookFlags,
-            items: vec![QuestionItem {
-                item_id: 1,
-                unconfirmed: true,
-                ..QuestionItem::default()
-            }],
-            ..QuestionInfo::default()
-        };
-        let approve_once = RunChoice::ApproveOnce;
-        let approve = RunChoice::Approve;
-        let once = Some(&approve_once);
-        let hook = Some(ReasonKind::HookFlags);
-        for (case, choice, run, asker, expected) in [
-            ("eligible", once, &plain, hook, true),
-            ("Allow, not once", Some(&approve), &plain, hook, false),
-            ("no Allow", None, &plain, hook, false),
-            ("card v1 names no reason", once, &plain, None, false),
+        let project = r#"{"key":"k","label":"apassy"}"#;
+        let local = card("/Users/owner/Dev/apassy", project);
+        let local_run = local.to_run().unwrap();
+        let cloud_label = card("(the cloud agent, not on this Mac)", "null");
+        let root = card("/", "null");
+        // Every Mac publishes card v1. A card v2 names the kind of reason.
+        let mut cloud_reason = local_run.clone();
+        cloud_reason.question.reason = ReasonKind::CloudAgent;
+        let v2_cloud = Card::from_run_with_version("q", "d", "n", 1, &cloud_reason, 2);
+        let mut hook_reason = local_run.clone();
+        hook_reason.question.reason = ReasonKind::HookFlags;
+        let v2_local = Card::from_run_with_version("q", "d", "n", 1, &hook_reason, 2);
+        for (case, can_allow, card, expected) in [
+            ("a local run of card v1", true, &local, true),
+            ("a local run of card v2", true, &v2_local, true),
+            ("no Allow", false, &local, false),
             (
-                "the asker names a cloud run",
-                once,
-                &plain,
-                Some(ReasonKind::CloudAgent),
+                "the fixed folder label of a cloud run",
+                true,
+                &cloud_label,
                 false,
             ),
-            ("the run is a cloud run", once, &cloud_run, hook, false),
-            ("an unknown credential", once, &unknown_item, hook, false),
+            ("the root folder", true, &root, false),
+            ("a card v2 that names a cloud run", true, &v2_cloud, false),
         ] {
+            let run = card.to_run().unwrap();
             assert_eq!(
-                run_starts_automatically(choice, run, asker),
+                run_starts_automatically(can_allow, card, &run.question),
                 expected,
                 "{case}"
             );
         }
-    }
-
-    fn draft(title: &str) -> ItemDraft {
-        ItemDraft {
-            title: title.into(),
-            kind: CredentialKind::ApiKey,
-            notes: String::new(),
-            tags: vec![],
-            fields: vec![Field {
-                name: "token".into(),
-                value: SecretValue::new("synthetic-cards-test-token".into()),
-                secret: true,
-            }],
-        }
-    }
-
-    fn vault(dir: &std::path::Path) -> Vault {
-        let passphrase = "Synthetic local card passphrase";
-        let mut vault = Vault::create(&dir.join("cards.apassy"), passphrase).unwrap();
-        vault.unlock(passphrase).unwrap();
-        vault
+        // The run itself can say that it is a cloud run.
+        let mut run = local_run;
+        run.question.reason = ReasonKind::CloudAgent;
+        assert!(!run_starts_automatically(true, &local, &run.question));
     }
 
     #[test]
