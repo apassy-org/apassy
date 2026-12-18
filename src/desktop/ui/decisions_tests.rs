@@ -2201,6 +2201,7 @@ pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQue
             updated_at: 0,
             updated_by: String::new(),
         },
+        extension: None,
     }
 }
 

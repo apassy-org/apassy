@@ -12,8 +12,10 @@
 //!   bytes of section 22, which the receivers rebuild from their own values and never
 //!   parse.
 //!
-//! This module holds the shapes and the bytes only. The questions worker publishes the
-//! policy, checks the answers, and signs the settle (part B of the first pull request).
+//! This module holds the shapes and the bytes only. The questions worker
+//! (`super::worker`) publishes the policy, checks the watch answers, and signs the
+//! settle; `super::answer` verifies the extension and the settle of a question of
+//! another Mac.
 
 use std::fmt;
 
@@ -689,8 +691,8 @@ pub struct SettleV2 {
 
 impl SettleV2 {
     /// The checks that need no question: `v`, the forms, a known `kind`, and the fields
-    /// that go with the outcome (a device for `approved` and `denied`, none otherwise;
-    /// `replaced_by` exactly with `replaced`).
+    /// that go with the outcome (a device for `approved` and `denied`, with a `kind` or
+    /// none; no device and no `kind` otherwise; `replaced_by` exactly with `replaced`).
     pub fn validate(&self) -> Result<(), WatchRunError> {
         if self.v != SETTLE_VERSION {
             return Err(WatchRunError::Version);
@@ -715,10 +717,10 @@ impl SettleV2 {
                 .is_none_or(|kind| SETTLE_KINDS.contains(&kind)),
         )?;
         check(self.replaced_by.as_deref().is_none_or(valid_qid))?;
-        let device = self.answered_by.is_some()
-            && self.device_name.is_some()
-            && self.device_kind.is_some()
-            && self.kind.is_some();
+        // `kind` may be null with a device: an answer on the asker's own card has no
+        // answer kind of section 9.1 (sections 9.4 and 22.7: "or `null`").
+        let device =
+            self.answered_by.is_some() && self.device_name.is_some() && self.device_kind.is_some();
         let no_device = self.answered_by.is_none()
             && self.device_name.is_none()
             && self.device_kind.is_none()

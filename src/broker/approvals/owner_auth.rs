@@ -66,12 +66,15 @@ use crate::broker::SharedVault;
 use crate::broker::action_kind::ActionKind;
 use crate::broker::project::Project;
 use crate::companion::crypto::{ApproveAction, approve_string, verify_ecdsa};
-use crate::companion::digest::{question_digest_v2_hex, run_digest_hex};
+use crate::companion::digest::{question_digest_v2, question_digest_v2_hex, run_digest_hex};
 use crate::companion::wire::valid_device_id;
 use crate::native::{
     AuthCancel, HelperErrorCode, MAX_AGENT_NAME_CHARS, MAX_REASON_CHARS, NativeError,
 };
 use crate::questions::envelope::{Choice, RemoteEnvironment, answer_string};
+use crate::questions::watch_run::{
+    AnswerSigned, PostedQuestion, WatchAnswerKind, WatchPolicy, answer_message,
+};
 use crate::vault::answers::AnswerDuration;
 use crate::vault::bouncer_scopes::EvaluationConfirmation;
 use crate::vault::exceptions::ExceptionKind;
@@ -1965,6 +1968,23 @@ pub enum OwnerCheck {
         signature: Vec<u8>,
         correction_of: Option<Box<PendingRun>>,
     },
+    /// The `approve` of an Apple Watch through the relay (relay-questions-v1 sections 22.5
+    /// and 22.6 step 8): the watch `device_uuid`, the values of the posted question that
+    /// `answer_message` binds, the published policy hash, the time in the signed bytes,
+    /// and the DER ECDSA signature of the watch's answer key. The digest comes from the
+    /// run of the action. It makes a proof only for [`OwnerAction::ApproveRun`] of that
+    /// run, under an `allow_once` policy; the caller has checked the policy before.
+    RemoteWatch {
+        device_uuid: String,
+        team_id: String,
+        qid: String,
+        key_id: String,
+        asker: String,
+        policy_hash: [u8; 32],
+        expires_at: u64,
+        time: u64,
+        signature: Vec<u8>,
+    },
     /// The signature of an action of the feed through the relay (relay-feed-v1 section
     /// 9.5 step 8): the signed fields of the action string (the sender `by`, this Mac
     /// `to`, the team, the `action_id`, the exception as the feed showed it, the feed
@@ -1990,9 +2010,10 @@ impl OwnerCheck {
             Self::Polkit => CheckMethod::Polkit,
             Self::Passphrase(_) => CheckMethod::Passphrase,
             Self::Companion { .. } => CheckMethod::Companion,
-            Self::Remote { .. } | Self::RemoteChoice { .. } | Self::RemoteAction { .. } => {
-                CheckMethod::Remote
-            }
+            Self::Remote { .. }
+            | Self::RemoteChoice { .. }
+            | Self::RemoteWatch { .. }
+            | Self::RemoteAction { .. } => CheckMethod::Remote,
         }
     }
 }
@@ -2019,6 +2040,15 @@ impl fmt::Debug for OwnerCheck {
             } => write!(
                 f,
                 "OwnerCheck::Remote {{ device_uuid: {device_uuid}, qid: {qid}, time: {time}, signature: [redacted] }}"
+            ),
+            Self::RemoteWatch {
+                device_uuid,
+                qid,
+                time,
+                ..
+            } => write!(
+                f,
+                "OwnerCheck::RemoteWatch {{ device_uuid: {device_uuid}, qid: {qid}, time: {time}, signature: [redacted] }}"
             ),
             Self::RemoteAction { signed, .. } => write!(
                 f,
@@ -2644,6 +2674,31 @@ impl OwnerGate {
                 },
                 epoch,
             )?,
+            OwnerCheck::RemoteWatch {
+                device_uuid,
+                team_id,
+                qid,
+                key_id,
+                asker,
+                policy_hash,
+                expires_at,
+                time,
+                signature,
+            } => self.check_remote_watch(
+                &action,
+                &WatchApproval {
+                    device_uuid: &device_uuid,
+                    team_id: &team_id,
+                    qid: &qid,
+                    key_id: &key_id,
+                    asker: &asker,
+                    policy_hash: &policy_hash,
+                    expires_at,
+                    time,
+                    signature: &signature,
+                },
+                epoch,
+            )?,
             OwnerCheck::RemoteAction { signed, signature } => {
                 self.check_remote_action(&action, &signed, &signature, epoch)?;
             }
@@ -2792,6 +2847,56 @@ impl OwnerGate {
             answer.signature,
             now,
         )
+    }
+
+    /// Verify the `approve` of an Apple Watch (relay-questions-v1 section 22.6 step 8):
+    /// only [`OwnerAction::ApproveRun`], one run; the live `watch` row from the vault in
+    /// the session `epoch`; the time; and the signature of its answer key over
+    /// `answer_message`, rebuilt with the digest v2 of the run in the action and an
+    /// `allow_once` policy.
+    fn check_remote_watch(
+        &self,
+        action: &OwnerAction,
+        approval: &WatchApproval<'_>,
+        epoch: [u8; 32],
+    ) -> Result<(), OwnerAuthError> {
+        let OwnerAction::ApproveRun(run) = action else {
+            return Err(OwnerAuthError::RemoteUnsupported);
+        };
+        let device = {
+            let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+            match guard.as_ref() {
+                Some(vault) if !vault.is_locked() && vault.epoch() == epoch => vault
+                    .trusted_device(approval.device_uuid)
+                    .map_err(|error| OwnerAuthError::Other(error.to_string()))?,
+                _ => return Err(OwnerAuthError::SessionChanged),
+            }
+        };
+        let Some(device) = device else {
+            return Err(OwnerAuthError::RemoteRejected);
+        };
+        let digest = question_digest_v2(run);
+        let posted = PostedQuestion {
+            team_id: approval.team_id,
+            qid: approval.qid,
+            key_id: approval.key_id,
+            // `to` is not in `answer_message`.
+            to: "",
+            asker: approval.asker,
+            digest: &digest,
+            expires_at: approval.expires_at,
+        };
+        let signed = AnswerSigned {
+            by: approval.device_uuid,
+            kind: WatchAnswerKind::Approve,
+            watch_policy: WatchPolicy::AllowOnce,
+            policy_hash: approval.policy_hash,
+            time: approval.time,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        verify_watch_answer(&device, &posted, &signed, approval.signature, now)
     }
 
     /// Verify the signature of an action of the feed (relay-feed-v1 section 9.5 step 8):
@@ -2974,6 +3079,64 @@ struct RemoteAnswer<'a> {
     time: u64,
     signature: &'a [u8],
     correction_of: Option<&'a PendingRun>,
+}
+
+/// The parts of [`OwnerCheck::RemoteWatch`] for the check.
+struct WatchApproval<'a> {
+    device_uuid: &'a str,
+    team_id: &'a str,
+    qid: &'a str,
+    key_id: &'a str,
+    asker: &'a str,
+    policy_hash: &'a [u8; 32],
+    expires_at: u64,
+    time: u64,
+    signature: &'a [u8],
+}
+
+/// Verify a watch answer v2 at the time `now` (relay-questions-v1 sections 22.5 and 22.6
+/// steps 7 and 8), over the `answer_message` rebuilt from `posted` and `signed`:
+///
+/// - `device` is a `watch` row whose UUID is `by` (any other kind: `RemoteRejected`);
+/// - `now - 60 <= time <= now + 60` and `time < expires_at` (else `RemoteStale`);
+/// - `deny` verifies with the row's `sign_key`; `approve` only under an `allow_once`
+///   policy, with the row's `answer_key`, which must be set and differ from its
+///   `sign_key` (else `RemoteRejected`).
+///
+/// The device mapping, the published policy, the digest, and the queue deadline are the
+/// caller's (section 22.6 steps 3 to 7).
+pub fn verify_watch_answer(
+    device: &TrustedDevice,
+    posted: &PostedQuestion<'_>,
+    signed: &AnswerSigned<'_>,
+    signature: &[u8],
+    now: u64,
+) -> Result<(), OwnerAuthError> {
+    if device.kind != TrustedDeviceKind::Watch || device.uuid != signed.by {
+        return Err(OwnerAuthError::RemoteRejected);
+    }
+    if signed.time.saturating_add(PROOF_LIFETIME.as_secs()) < now
+        || signed.time > now.saturating_add(REMOTE_FUTURE_SLACK)
+        || signed.time >= posted.expires_at
+    {
+        return Err(OwnerAuthError::RemoteStale);
+    }
+    let key = match signed.kind {
+        WatchAnswerKind::Deny => Some(device.sign_key.as_slice()),
+        WatchAnswerKind::Approve if signed.watch_policy == WatchPolicy::AllowOnce => device
+            .answer_key
+            .as_deref()
+            .filter(|key| *key != device.sign_key.as_slice()),
+        WatchAnswerKind::Approve => None,
+    };
+    let Some(key) = key else {
+        return Err(OwnerAuthError::RemoteRejected);
+    };
+    if verify_ecdsa(key, &answer_message(posted, signed), signature) {
+        Ok(())
+    } else {
+        Err(OwnerAuthError::RemoteRejected)
+    }
 }
 
 /// The answer of `action` and the run whose digest it signs. `RemoteUnsupported` for an
@@ -4515,6 +4678,187 @@ mod watch_answer_tests {
                 Ok(()),
                 "{choice:?}"
             );
+        }
+    }
+
+    fn posted(digest: &[u8; 32], expires_at: u64) -> PostedQuestion<'_> {
+        PostedQuestion {
+            team_id: TEAM,
+            qid: "oKGio6SlpqeoqaqrrK2urw",
+            key_id: "630dcd2966c43366",
+            to: "member",
+            asker: "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d",
+            digest,
+            expires_at,
+        }
+    }
+
+    fn signed<'a>(
+        by: &'a str,
+        hash: &'a [u8; 32],
+        kind: WatchAnswerKind,
+        watch_policy: WatchPolicy,
+        time: u64,
+    ) -> AnswerSigned<'a> {
+        AnswerSigned {
+            by,
+            kind,
+            watch_policy,
+            policy_hash: hash,
+            time,
+        }
+    }
+
+    /// A watch answer v2 (relay-questions-v1 sections 22.5 and 22.6 steps 7 and 8):
+    /// `deny` verifies with the `sign_key` under either policy, `approve` only with a
+    /// distinct `answer_key` under `allow_once`; the other key, a row of another kind,
+    /// another signer, an old or future time, a time at the expiry, and other signed
+    /// bytes do not count.
+    #[test]
+    fn a_watch_answer_v2_verifies_only_with_the_key_of_its_kind() {
+        let sign = DeviceKey::generate().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        let watch = row(TrustedDeviceKind::Watch, &sign, &answer);
+        let digest = [7; 32];
+        let hash = [9; 32];
+        let question = posted(&digest, NOW + 200);
+        let by = watch.uuid.as_str();
+        let sig = |key: &DeviceKey, signed: &AnswerSigned<'_>| {
+            key.sign(&answer_message(&question, signed)).unwrap()
+        };
+        for policy in [WatchPolicy::DenyOnly, WatchPolicy::AllowOnce] {
+            let deny = signed(by, &hash, WatchAnswerKind::Deny, policy, NOW);
+            assert_eq!(
+                verify_watch_answer(&watch, &question, &deny, &sig(&sign, &deny), NOW),
+                Ok(()),
+                "a deny counts under {policy:?}"
+            );
+            assert_eq!(
+                verify_watch_answer(&watch, &question, &deny, &sig(&answer, &deny), NOW),
+                Err(OwnerAuthError::RemoteRejected),
+                "a deny signed with the answer key"
+            );
+        }
+        let approve = signed(
+            by,
+            &hash,
+            WatchAnswerKind::Approve,
+            WatchPolicy::AllowOnce,
+            NOW,
+        );
+        assert_eq!(
+            verify_watch_answer(&watch, &question, &approve, &sig(&answer, &approve), NOW),
+            Ok(())
+        );
+        assert_eq!(
+            verify_watch_answer(&watch, &question, &approve, &sig(&sign, &approve), NOW),
+            Err(OwnerAuthError::RemoteRejected),
+            "an approve signed with the sign key"
+        );
+        // An approve under deny_only, whatever key signs it.
+        let deny_only = signed(
+            by,
+            &hash,
+            WatchAnswerKind::Approve,
+            WatchPolicy::DenyOnly,
+            NOW,
+        );
+        for key in [&sign, &answer] {
+            assert_eq!(
+                verify_watch_answer(&watch, &question, &deny_only, &sig(key, &deny_only), NOW),
+                Err(OwnerAuthError::RemoteRejected)
+            );
+        }
+        // The same key as sign_key and answer_key, and no answer key.
+        let same = TrustedDevice {
+            answer_key: Some(sign.public_key().to_vec()),
+            ..watch.clone()
+        };
+        assert_eq!(
+            verify_watch_answer(&same, &question, &approve, &sig(&sign, &approve), NOW),
+            Err(OwnerAuthError::RemoteRejected)
+        );
+        let keyless = TrustedDevice {
+            answer_key: None,
+            ..watch.clone()
+        };
+        assert_eq!(
+            verify_watch_answer(&keyless, &question, &approve, &sig(&answer, &approve), NOW),
+            Err(OwnerAuthError::RemoteRejected)
+        );
+        // The same keys in an iPhone or a Mac row: answer v2 comes from a watch only.
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Mac] {
+            let other = row(kind, &sign, &answer);
+            assert_eq!(
+                verify_watch_answer(&other, &question, &approve, &sig(&answer, &approve), NOW),
+                Err(OwnerAuthError::RemoteRejected),
+                "{kind:?}"
+            );
+        }
+        // Another `by` than the row.
+        let stranger = signed(
+            "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d",
+            &hash,
+            WatchAnswerKind::Approve,
+            WatchPolicy::AllowOnce,
+            NOW,
+        );
+        assert_eq!(
+            verify_watch_answer(&watch, &question, &stranger, &sig(&answer, &stranger), NOW),
+            Err(OwnerAuthError::RemoteRejected)
+        );
+        // Old and future signatures, and a time at the expiry of the question.
+        for time in [NOW - 61, NOW + 61] {
+            let late = signed(
+                by,
+                &hash,
+                WatchAnswerKind::Approve,
+                WatchPolicy::AllowOnce,
+                time,
+            );
+            assert_eq!(
+                verify_watch_answer(&watch, &question, &late, &sig(&answer, &late), NOW),
+                Err(OwnerAuthError::RemoteStale),
+                "{time}"
+            );
+        }
+        let expired = posted(&digest, NOW);
+        let at_end = signed(
+            by,
+            &hash,
+            WatchAnswerKind::Deny,
+            WatchPolicy::AllowOnce,
+            NOW,
+        );
+        let signature = sign.sign(&answer_message(&expired, &at_end)).unwrap();
+        assert_eq!(
+            verify_watch_answer(&watch, &expired, &at_end, &signature, NOW),
+            Err(OwnerAuthError::RemoteStale)
+        );
+        // A signature over another policy hash or another digest.
+        let other_hash = [8; 32];
+        let altered = signed(
+            by,
+            &other_hash,
+            WatchAnswerKind::Approve,
+            WatchPolicy::AllowOnce,
+            NOW,
+        );
+        assert_eq!(
+            verify_watch_answer(&watch, &question, &altered, &sig(&answer, &approve), NOW),
+            Err(OwnerAuthError::RemoteRejected),
+            "an altered policy hash"
+        );
+        let other_digest = [6; 32];
+        let substituted = posted(&other_digest, NOW + 200);
+        assert_eq!(
+            verify_watch_answer(&watch, &substituted, &approve, &sig(&answer, &approve), NOW),
+            Err(OwnerAuthError::RemoteRejected),
+            "a substituted digest"
+        );
+        // An answer v1 of the watch still counts for no run question.
+        for choice in every_choice() {
+            assert_eq!(remote_key(&watch, &choice), None, "{choice:?}");
         }
     }
 

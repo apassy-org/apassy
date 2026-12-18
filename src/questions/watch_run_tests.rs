@@ -984,8 +984,20 @@ fn a_settle_v2_parses_strictly_with_every_nullable_field_present() {
         ..timed_out.clone()
     };
     assert!(replaced.validate().is_ok());
+    // An answer on the asker's own card names the device without an answer kind
+    // (sections 9.4 and 22.7: `kind` "or null").
+    let local = SettleV2 {
+        device_kind: Some(DeviceKind::Mac),
+        kind: None,
+        ..settle()
+    };
+    assert!(local.validate().is_ok());
     // The fields that go with the outcome.
     for wrong in [
+        SettleV2 {
+            kind: Some("deny".to_owned()),
+            ..timed_out.clone()
+        },
         SettleV2 {
             answered_by: None,
             ..settle()

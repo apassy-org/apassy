@@ -850,6 +850,18 @@ impl FakeRelay {
             .and_then(|question| question.card_ext.clone())
     }
 
+    /// The settle envelope of a question as the relay stored it (key id, nonce,
+    /// ciphertext), or `None` before its settle.
+    pub fn question_settle(&self, qid: &str) -> Option<(String, String, String)> {
+        let relay = lock(&self.shared.0);
+        relay
+            .teams
+            .values()
+            .flat_map(|team| team.questions.iter())
+            .find(|question| question.qid == qid)
+            .and_then(|question| question.settle.clone())
+    }
+
     /// Act as a relay without team schema 6: every `/v1/feed` route answers `404`.
     pub fn set_no_feed(&self, no_feed: bool) {
         lock(&self.shared.0).no_feed = no_feed;

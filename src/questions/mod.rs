@@ -49,8 +49,9 @@ pub mod watch_run;
 pub mod worker;
 
 pub use answer::{
-    AnswerError, OpenedQuestion, PreparedAnswer, Unreadable, answer_from_mac, local_action,
-    open_question, open_settle, prepare_answer, remote_owner_action, seal_answer, send_answer,
+    AnswerError, OpenedQuestion, PreparedAnswer, SettleReading, Unreadable, VerifiedExtension,
+    answer_from_mac, local_action, open_extension, open_question, open_settle, prepare_answer,
+    read_settle, remote_owner_action, seal_answer, send_answer,
 };
 pub use client::{
     AnswerList, AnswerReceipt, AnswerRecord, FeedActionList, FeedActionPosted, FeedActionRecord,
@@ -69,5 +70,5 @@ pub use feed_reader::{OtherFeed, OtherMac};
 pub use worker::{
     CredentialAnswering, QUESTION_WAIT, QuestionsConfig, QuestionsView, QuestionsWorker,
     RemoteAnswered, RemoteAnswering, RemoteCredential, RemoteQuestion, RemoteRefused,
-    SENT_CREDENTIAL,
+    RemoteSettled, SENT_CREDENTIAL,
 };

@@ -4006,3 +4006,890 @@ fn the_client_reads_the_card_extension_and_the_relay_capability() {
         .expect("the same qid as body v1");
     assert_eq!(relay.question_card_ext(&again), None);
 }
+
+/// Run questions on the Apple Watch (ADR 0051, relay-questions-v1 section 22): the asking
+/// Mac publishes a signed watch policy with body v2, checks a watch answer v2, lets the
+/// first terminal answer of any device win, and signs settle v2; another reader checks
+/// that settle. The watch is a device of the team with its relay key (`sign_key`) and a
+/// separate answer key, registered in vault A as its row would come through the sync.
+mod watch_runs {
+    use super::*;
+    use apassy::questions::client::QuestionRecord;
+    use apassy::questions::watch_run::{
+        AnswerSigned, PostedQuestion, SettleV2, WatchAnswerKind, WatchAnswerV2, WatchPolicy,
+        answer_message, hash_of_hex, settle_message,
+    };
+    use apassy::questions::{SettleReading, read_settle};
+
+    const WATCH_UUID: &str = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+
+    /// A watch of the team: its relay client (its `sign_key`) and its answer key.
+    struct Watch {
+        client: QuestionsClient,
+        answer: DeviceKey,
+        keys: Vec<QuestionKey>,
+        devices: Vec<TrustedDevice>,
+        uuid: String,
+        team: String,
+    }
+
+    /// Which key of the watch signs an answer.
+    #[derive(Clone, Copy)]
+    enum Key {
+        Sign,
+        Answer,
+    }
+
+    /// What a watch answer v2 says and signs. The tests change one field at a time.
+    #[derive(Clone)]
+    struct Draft {
+        kind: WatchAnswerKind,
+        watch_policy: WatchPolicy,
+        policy_hash: [u8; 32],
+        digest: [u8; 32],
+        time: u64,
+        key: Key,
+    }
+
+    /// A watch joins the team with a link and gets a `watch` row in vault A with its
+    /// device number. `same_key`: its answer key is its relay key (a broken row).
+    fn watch(world: &World, uuid: &str, name: &str, same_key: bool) -> Watch {
+        let key = DeviceKey::generate().expect("key");
+        let sign_public = key.public_key().to_vec();
+        let answer = DeviceKey::generate().expect("answer key");
+        let joined = {
+            let guard = world.shared_a.lock().unwrap();
+            let vault = guard.as_ref().unwrap();
+            let code = world.a.sync.create_link(vault).expect("link");
+            let pending = PendingJoin::request_with_key(&code.link, "", name, key).expect("join");
+            let links = world
+                .a
+                .sync
+                .pending_links(vault, Some(&code))
+                .expect("links");
+            world
+                .a
+                .sync
+                .confirm_link(vault, &links[0])
+                .expect("confirm");
+            pending.poll().expect("poll").expect("confirmed")
+        };
+        let device_id = joined.device_id();
+        let answer_public = if same_key {
+            sign_public.clone()
+        } else {
+            answer.public_key().to_vec()
+        };
+        world.with_a(|vault| {
+            vault
+                .register_trusted_device(
+                    uuid,
+                    name,
+                    TrustedDeviceKind::Watch,
+                    &sign_public,
+                    Some(&answer_public),
+                )
+                .expect("register");
+            vault
+                .set_trusted_device_relay_id(uuid, &world.team, device_id)
+                .expect("relay id");
+        });
+        let (keys, devices) = world.with_a(|vault| {
+            (
+                vec![vault.question_key().unwrap().unwrap()],
+                vault.trusted_devices().unwrap(),
+            )
+        });
+        Watch {
+            client: QuestionsClient::from_member(joined.member()),
+            answer,
+            keys,
+            devices,
+            uuid: uuid.to_owned(),
+            team: world.team.clone(),
+        }
+    }
+
+    impl Watch {
+        /// The next open question not in `seen`, as the relay lists it, opened.
+        fn next(&self, seen: &[String]) -> (QuestionRecord, OpenedQuestion) {
+            let start = Instant::now();
+            loop {
+                let list = self.client.list(0, Duration::from_secs(2)).expect("list");
+                if let Some(record) = list
+                    .questions
+                    .iter()
+                    .find(|record| record.state == "open" && !seen.contains(&record.qid))
+                {
+                    let opened =
+                        open_question(record, &self.team, &self.keys, &self.devices, now())
+                            .expect("the card opens");
+                    return (record.clone(), opened);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "no question came"
+                );
+            }
+        }
+
+        /// The record of `qid` as the relay lists it now.
+        fn record(&self, qid: &str) -> QuestionRecord {
+            self.client
+                .list(0, Duration::ZERO)
+                .expect("list")
+                .questions
+                .into_iter()
+                .find(|record| record.qid == qid)
+                .expect("listed")
+        }
+
+        /// The answer that the watch would give: `approve` with the published policy.
+        fn draft(&self, opened: &OpenedQuestion) -> Draft {
+            let extension = opened.extension.as_ref().expect("a verified extension");
+            Draft {
+                kind: WatchAnswerKind::Approve,
+                watch_policy: extension.policy.watch_policy,
+                policy_hash: extension.hash,
+                digest: hash_of_hex(&opened.card.digest).unwrap(),
+                time: now(),
+                key: Key::Answer,
+            }
+        }
+
+        /// Sign, seal, and post `draft` as a watch answer v2, without the checks of the
+        /// watch core: the tests send answers that the Mac must refuse.
+        fn send(
+            &self,
+            opened: &OpenedQuestion,
+            draft: &Draft,
+        ) -> Result<apassy::questions::AnswerReceipt, QuestionsError> {
+            let record = &opened.record;
+            let posted = PostedQuestion {
+                team_id: &self.team,
+                qid: &record.qid,
+                key_id: &record.key_id,
+                to: &record.to,
+                asker: &opened.card.asker.device,
+                digest: &draft.digest,
+                expires_at: record.expires_at,
+            };
+            let signed = AnswerSigned {
+                by: &self.uuid,
+                kind: draft.kind,
+                watch_policy: draft.watch_policy,
+                policy_hash: &draft.policy_hash,
+                time: draft.time,
+            };
+            let message = answer_message(&posted, &signed);
+            let signature = match draft.key {
+                Key::Sign => self.client.sign(&message).expect("sign"),
+                Key::Answer => self.answer.sign(&message).expect("sign"),
+            };
+            let body = WatchAnswerV2 {
+                v: 2,
+                qid: record.qid.clone(),
+                asker: opened.card.asker.device.clone(),
+                by: self.uuid.clone(),
+                kind: draft.kind,
+                digest: hex(&draft.digest),
+                watch_policy: draft.watch_policy,
+                policy_hash: hex(&draft.policy_hash),
+                expires_at: record.expires_at,
+                time: draft.time,
+                signature: encode_b64u(&signature),
+            };
+            self.post(opened, &serde_json::to_vec(&body).unwrap())
+        }
+
+        /// Seal and post a plaintext as an answer of this watch.
+        fn post(
+            &self,
+            opened: &OpenedQuestion,
+            plaintext: &[u8],
+        ) -> Result<apassy::questions::AnswerReceipt, QuestionsError> {
+            let key = &self.keys[0];
+            let qid = &opened.record.qid;
+            let device_id = self.client.device_id().expect("device id");
+            let sealed = Sealed::new(
+                key,
+                &answer_aad(&self.team, qid, &key.key_id(), device_id),
+                plaintext,
+            )
+            .unwrap();
+            self.client.post_answer(qid, &sealed)
+        }
+    }
+
+    /// A run that a watch may allow once: a deploy with a production item and a warning
+    /// flag, `once` offered, no unconfirmed item, no correction.
+    fn allow_once_run(world: &World) -> PendingRun {
+        let mut run = world.run(vec![
+            AnswerKind::Once,
+            AnswerKind::Production(ActionKind::Deploy),
+            AnswerKind::NeverForAgent,
+        ]);
+        run.question.items[1].unconfirmed = false;
+        run.question.flags = vec!["secret_output".to_owned()];
+        run
+    }
+
+    /// A run that deletes: Deny-only on the watch.
+    fn deny_only_run(world: &World) -> PendingRun {
+        let mut run = allow_once_run(world);
+        run.question.action = ActionKind::Delete;
+        run.question.flags = vec!["data_loss".to_owned()];
+        run
+    }
+
+    /// The `qid` of the next question of Mac A on the relay, not in `seen`.
+    fn posted_qid(world: &World, seen: &[String]) -> String {
+        let start = Instant::now();
+        loop {
+            if let Some(qid) = world
+                .worker
+                .view()
+                .posted
+                .values()
+                .find(|qid| !seen.contains(qid))
+            {
+                return qid.clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "nothing posted");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The bodies that went to the relay for `qid` with a card extension.
+    fn bodies_with_ext(world: &World, qid: &str) -> usize {
+        world
+            .relay
+            .request_bodies()
+            .iter()
+            .filter(|body| body.contains(qid) && body.contains("\"card_ext\""))
+            .count()
+    }
+
+    /// The settled record of `qid`, as `watch` lists it.
+    fn settled_record(watch: &Watch, world: &World, qid: &str) -> QuestionRecord {
+        let start = Instant::now();
+        while world.relay.question_state(qid).as_deref() != Some("settled") {
+            assert!(start.elapsed() < Duration::from_secs(20), "no settle");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        watch.record(qid)
+    }
+
+    /// The reasons of the Activity lines of the answers that did not count, newest first.
+    fn reasons(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.split(" did not count: ")
+                    .nth(1)
+                    .unwrap_or(line)
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// Body v2 goes only when the relay announced `card_ext_v` 1, the team has a live
+    /// `watch` row, and the run has a policy; else body v1, exactly as before. The
+    /// capability follows every list result: an old relay gets body v1 and is never
+    /// sent body v2, and an upgraded one gets body v2 again.
+    #[test]
+    fn the_mac_posts_body_v2_only_with_a_watch_a_policy_and_the_capability() {
+        let world = world(true);
+        let mut seen = Vec::new();
+        // No watch in the team: body v1.
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let qid = posted_qid(&world, &seen);
+        assert_eq!(world.relay.question_card_ext(&qid), None);
+        assert_eq!(bodies_with_ext(&world, &qid), 0);
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+        seen.push(qid);
+
+        // A live watch: body v2 with a verified extension, `allow_once`.
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let qid = posted_qid(&world, &seen);
+        assert!(world.relay.question_card_ext(&qid).is_some());
+        let (_, opened) = watch.next(&seen);
+        let extension = opened.extension.clone().expect("verified");
+        assert_eq!(extension.policy.watch_policy, WatchPolicy::AllowOnce);
+        assert_eq!(extension.policy.flags, ["secret_output"]);
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+        seen.push(qid);
+
+        // A run whose flags do not fit has no policy: body v1.
+        let mut crowded = allow_once_run(&world);
+        crowded.question.flags = (0..25).map(|at| format!("flag_{at:02}")).collect();
+        let waiting = world.ask(crowded, Duration::from_secs(60));
+        let qid = posted_qid(&world, &seen);
+        assert_eq!(world.relay.question_card_ext(&qid), None);
+        assert_eq!(bodies_with_ext(&world, &qid), 0);
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+        seen.push(qid);
+
+        // An old relay: the next list says so, and the Mac posts body v1 only.
+        world.relay.answer_polls_at_once(true);
+        world.relay.set_no_card_ext(true);
+        std::thread::sleep(Duration::from_millis(600));
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let qid = posted_qid(&world, &seen);
+        assert_eq!(world.relay.question_card_ext(&qid), None);
+        assert_eq!(bodies_with_ext(&world, &qid), 0, "never body v2");
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+        seen.push(qid);
+
+        // The relay is upgraded: the next list says so, and body v2 comes back.
+        world.relay.set_no_card_ext(false);
+        std::thread::sleep(Duration::from_millis(600));
+        world.relay.answer_polls_at_once(false);
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let qid = posted_qid(&world, &seen);
+        assert!(world.relay.question_card_ext(&qid).is_some());
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+    }
+
+    /// A relay that announces the capability but refuses body v2 with `400` gets the
+    /// same `qid` again as body v1; the Mac keeps no policy for it, so a watch answer
+    /// does not count, and its settle is settle v1.
+    #[test]
+    fn a_body_v2_refused_with_400_goes_again_as_body_v1_without_a_policy() {
+        let world = world(true);
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        world.relay.fail_next("POST /v1/questions", 1, 400);
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let qid = posted_qid(&world, &[]);
+        assert_eq!(
+            world.relay.question_card_ext(&qid),
+            None,
+            "stored as body v1"
+        );
+        assert_eq!(bodies_with_ext(&world, &qid), 1, "one body v2 first");
+        let (_, opened) = watch.next(&[]);
+        assert!(opened.extension.is_none());
+        // The watch would not answer without an extension; one that does is refused.
+        let draft = Draft {
+            kind: WatchAnswerKind::Deny,
+            watch_policy: WatchPolicy::AllowOnce,
+            policy_hash: [0; 32],
+            digest: hash_of_hex(&opened.card.digest).unwrap(),
+            time: now(),
+            key: Key::Sign,
+        };
+        watch.send(&opened, &draft).expect("posted");
+        let lines = world.wait_refused(1);
+        assert_eq!(
+            reasons(&lines),
+            ["the question has no watch policy."],
+            "{lines:?}"
+        );
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        assert_eq!(settled(waiting).outcome, ApprovalOutcome::Denied);
+        let record = settled_record(&watch, &world, &qid);
+        let settle = open_settle(&record, &watch.team, &watch.keys).expect("settle v1");
+        assert_eq!(settle.outcome, "denied");
+        assert_eq!(
+            read_settle(&opened, &record, &watch.keys, &watch.devices),
+            SettleReading::Unsigned(settle)
+        );
+    }
+
+    /// A watch allows one run with its answer key: the run goes on with a remote check,
+    /// the Mac names the watch, and the signed settle v2 verifies for a reader, also for
+    /// one that got the record without its extension (a relay downgraded after the
+    /// post). A forged settle v1, a settle v2 of another key, and a settle v2 without the
+    /// hash of the extension are not confirmed. A late answer finds it settled.
+    #[test]
+    fn a_watch_allows_one_run_and_the_signed_settle_names_it() {
+        let world = world(true);
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let (_, opened) = watch.next(&[]);
+        let qid = opened.record.qid.clone();
+        watch.send(&opened, &watch.draft(&opened)).expect("posted");
+        let ended = settled(waiting);
+        assert_eq!(ended.outcome, ApprovalOutcome::Approved);
+        assert_eq!(ended.method, Some(CheckMethod::Remote));
+        assert_eq!(ended.answered_on.as_deref(), Some("Apple Watch"));
+        let view = world.wait_answered(1);
+        let answered = view.answered.last().unwrap();
+        assert_eq!(answered.line(), "Answered on Test Watch");
+        assert_eq!(answered.device_kind, TrustedDeviceKind::Watch);
+        assert_eq!(answered.kind, "approve");
+
+        // The signed settle v2.
+        let record = settled_record(&watch, &world, &qid);
+        let SettleReading::Signed(settle) =
+            read_settle(&opened, &record, &watch.keys, &watch.devices)
+        else {
+            panic!("a verified settle v2");
+        };
+        assert_eq!(settle.outcome.as_str(), "approved");
+        assert_eq!(settle.answered_by.as_deref(), Some(WATCH_UUID));
+        assert_eq!(settle.device_name.as_deref(), Some("Test Watch"));
+        assert_eq!(settle.device_kind.map(|kind| kind.as_str()), Some("watch"));
+        assert_eq!(settle.kind.as_deref(), Some("approve"));
+        let extension = opened.extension.clone().unwrap();
+        assert_eq!(settle.policy_hash, Some(hex(&extension.hash)));
+        // A reader without the extension checks no hash and accepts it.
+        let mut stripped = opened.clone();
+        stripped.extension = None;
+        assert!(matches!(
+            read_settle(&stripped, &record, &watch.keys, &watch.devices),
+            SettleReading::Signed(_)
+        ));
+        // A relay downgraded after the post lists the record without the extension.
+        world.relay.set_no_card_ext(true);
+        let downgraded = watch.record(&qid);
+        assert!(downgraded.card_ext.is_none());
+        let reopened = open_question(&downgraded, &watch.team, &watch.keys, &watch.devices, now())
+            .expect("the card opens");
+        assert!(reopened.extension.is_none());
+        assert!(matches!(
+            read_settle(&reopened, &downgraded, &watch.keys, &watch.devices),
+            SettleReading::Signed(_)
+        ));
+        world.relay.set_no_card_ext(false);
+
+        // A holder of the question key forges settles.
+        let key = &watch.keys[0];
+        let forge = |plaintext: &[u8]| {
+            let sealed = Sealed::new(
+                key,
+                &settle_aad(&watch.team, &qid, &key.key_id()),
+                plaintext,
+            )
+            .unwrap();
+            let mut forged = record.clone();
+            forged.settle = Some(apassy::questions::client::WireSealed {
+                key_id: sealed.key_id,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+            });
+            forged
+        };
+        let v1 = SettleBody {
+            v: 1,
+            qid: qid.clone(),
+            outcome: "approved".to_owned(),
+            answered_by: Some(PHONE_UUID.to_owned()),
+            device_name: Some("Test iPhone".to_owned()),
+            device_kind: Some("iphone".to_owned()),
+            kind: Some("approve_once".to_owned()),
+            at: now(),
+            replaced_by: None,
+        };
+        let forged_v1 = forge(&serde_json::to_vec(&v1).unwrap());
+        assert_eq!(
+            read_settle(&opened, &forged_v1, &watch.keys, &watch.devices),
+            SettleReading::NotConfirmed,
+            "a settle v1 of a question with an extension"
+        );
+        // Without the extension the same settle v1 reads as before (the residual risk).
+        assert!(matches!(
+            read_settle(&stripped, &forged_v1, &watch.keys, &watch.devices),
+            SettleReading::Unsigned(_)
+        ));
+        // A settle v2 signed with another key (the watch's).
+        let digest = hash_of_hex(&opened.card.digest).unwrap();
+        let posted = PostedQuestion {
+            team_id: &watch.team,
+            qid: &qid,
+            key_id: &record.key_id,
+            to: &record.to,
+            asker: &opened.card.asker.device,
+            digest: &digest,
+            expires_at: record.expires_at,
+        };
+        let mut other = settle.clone();
+        other.device_name = Some("Test iPhone".to_owned());
+        let message = settle_message(&posted, &other.signed(Some(&extension.hash)));
+        other.signature = encode_b64u(&watch.answer.sign(&message).unwrap());
+        let forged_v2 = forge(&other.to_plaintext().unwrap());
+        assert_eq!(
+            read_settle(&opened, &forged_v2, &watch.keys, &watch.devices),
+            SettleReading::NotConfirmed,
+            "a settle v2 that the asking Mac did not sign"
+        );
+        // The asking Mac's own settle v2 with the hash removed, on a record with an
+        // extension: the signature no longer verifies, and the hash is required.
+        let unhashed = SettleV2 {
+            policy_hash: None,
+            ..settle.clone()
+        };
+        let forged_null = forge(&unhashed.to_plaintext().unwrap());
+        assert_eq!(
+            read_settle(&opened, &forged_null, &watch.keys, &watch.devices),
+            SettleReading::NotConfirmed
+        );
+
+        // A late answer finds the question settled.
+        let mut late = watch.draft(&opened);
+        late.kind = WatchAnswerKind::Deny;
+        late.key = Key::Sign;
+        assert_eq!(
+            watch.send(&opened, &late).unwrap_err().code(),
+            Some("question_settled")
+        );
+    }
+
+    /// A Deny-only question (a delete): the watch's `deny` counts with its relay key,
+    /// and an `approve` does not, whatever policy it claims.
+    #[test]
+    fn a_watch_denies_a_deny_only_question_and_cannot_approve_it() {
+        let world = world(true);
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        let waiting = world.ask(deny_only_run(&world), Duration::from_secs(60));
+        let (_, opened) = watch.next(&[]);
+        let draft = watch.draft(&opened);
+        assert_eq!(draft.watch_policy, WatchPolicy::DenyOnly);
+        // `approve` under `deny_only`: not an answer v2 at all.
+        watch.send(&opened, &draft).expect("posted");
+        world.wait_refused(1);
+        // `approve` that claims `allow_once`: not the published policy.
+        let claimed = Draft {
+            watch_policy: WatchPolicy::AllowOnce,
+            ..draft.clone()
+        };
+        watch.send(&opened, &claimed).expect("posted");
+        let lines = world.wait_refused(2);
+        assert_eq!(
+            reasons(&lines),
+            [
+                "it does not match the published watch policy.",
+                "it has a bad form.",
+            ],
+            "{lines:?}"
+        );
+        assert_eq!(world.queue.pending().len(), 1, "the run still waits");
+        let deny = Draft {
+            kind: WatchAnswerKind::Deny,
+            key: Key::Sign,
+            time: now(),
+            ..draft
+        };
+        watch.send(&opened, &deny).expect("posted");
+        let ended = settled(waiting);
+        assert_eq!(ended.outcome, ApprovalOutcome::Denied);
+        assert_eq!(ended.answered_on.as_deref(), Some("Apple Watch"));
+        let record = settled_record(&watch, &world, &opened.record.qid);
+        let SettleReading::Signed(settle) =
+            read_settle(&opened, &record, &watch.keys, &watch.devices)
+        else {
+            panic!("a verified settle v2");
+        };
+        assert_eq!(settle.outcome.as_str(), "denied");
+        assert_eq!(settle.kind.as_deref(), Some("deny"));
+        assert_eq!(settle.device_kind.map(|kind| kind.as_str()), Some("watch"));
+    }
+
+    /// Watch answers that do not count, each with an Activity line: the wrong key, a
+    /// row whose two keys are the same, an altered policy hash, a substituted digest, an
+    /// old and a future time, an answer v1 of a watch, a removed watch, and a watch with
+    /// another device number in the team. The run waits on, and a valid deny ends it.
+    #[test]
+    fn watch_answers_that_do_not_count_are_refused_and_logged() {
+        let world = world(true);
+        let first = watch(&world, WATCH_UUID, "Test Watch", false);
+        let second = watch(
+            &world,
+            "5b4a3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+            "Second Watch",
+            false,
+        );
+        let broken = watch(
+            &world,
+            "3c2d1e0f-9a8b-4c7d-8e6f-5a4b3c2d1e0f",
+            "Broken Watch",
+            true,
+        );
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let (_, opened) = first.next(&[]);
+        let draft = first.draft(&opened);
+        // 1. An approve signed with the relay key.
+        first
+            .send(
+                &opened,
+                &Draft {
+                    key: Key::Sign,
+                    ..draft.clone()
+                },
+            )
+            .unwrap();
+        world.wait_refused(1);
+        // 2. An altered policy hash.
+        first
+            .send(
+                &opened,
+                &Draft {
+                    policy_hash: [1; 32],
+                    ..draft.clone()
+                },
+            )
+            .unwrap();
+        world.wait_refused(2);
+        // 3. A substituted digest.
+        first
+            .send(
+                &opened,
+                &Draft {
+                    digest: [2; 32],
+                    ..draft.clone()
+                },
+            )
+            .unwrap();
+        world.wait_refused(3);
+        // 4 and 5. An old and a future signature.
+        let (_, opened_second) = second.next(&[]);
+        for time in [now() - 120, now() + 120] {
+            second
+                .send(
+                    &opened_second,
+                    &Draft {
+                        time,
+                        ..second.draft(&opened_second)
+                    },
+                )
+                .unwrap();
+        }
+        world.wait_refused(5);
+        // 6. An answer v1 of the watch, signed with its relay key.
+        let v1 = AnswerBody::new(
+            &opened_second.record.qid,
+            &second.uuid,
+            &Choice::Deny,
+            &opened_second.card.digest,
+            now(),
+            &second
+                .client
+                .sign(
+                    answer_string(
+                        &second.uuid,
+                        &second.team,
+                        &opened_second.record.qid,
+                        &Choice::Deny,
+                        &opened_second.card.digest,
+                        now(),
+                    )
+                    .unwrap()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        );
+        second
+            .post(&opened_second, &v1.to_plaintext().unwrap())
+            .unwrap();
+        world.wait_refused(6);
+        // 7. A row whose answer key is its relay key.
+        let (_, opened_broken) = broken.next(&[]);
+        broken
+            .send(
+                &opened_broken,
+                &Draft {
+                    key: Key::Sign,
+                    ..broken.draft(&opened_broken)
+                },
+            )
+            .unwrap();
+        world.wait_refused(7);
+        // 8. A removed watch, and 9. a watch with another device number in the team.
+        world.with_a(|vault| {
+            assert!(vault.remove_trusted_device(&first.uuid).unwrap());
+            vault
+                .set_trusted_device_relay_id(&broken.uuid, &world.team, 999)
+                .unwrap();
+        });
+        let (_, opened_first) = first.next(&[]);
+        let deny = Draft {
+            kind: WatchAnswerKind::Deny,
+            key: Key::Sign,
+            time: now(),
+            ..first.draft(&opened_first)
+        };
+        // The first watch used its three answers: the relay refuses a fourth.
+        assert_eq!(
+            first.send(&opened_first, &deny).unwrap_err().code(),
+            Some("too_many_answers")
+        );
+        broken
+            .send(
+                &opened_broken,
+                &Draft {
+                    kind: WatchAnswerKind::Deny,
+                    key: Key::Sign,
+                    time: now(),
+                    ..broken.draft(&opened_broken)
+                },
+            )
+            .unwrap();
+        let lines = world.wait_refused(8);
+        assert_eq!(world.queue.pending().len(), 1, "the run still waits");
+        let mut got = reasons(&lines);
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "it does not match the published watch policy.",
+                "its signature does not verify.",
+                "its signature does not verify.",
+                "the answer is too old.",
+                "the answer is too old.",
+                "the device is not a device of this vault.",
+                "the device is not a device of this vault.",
+                "the request changed.",
+            ],
+            "{lines:?}"
+        );
+        // A removed watch: its next answer to a new question is refused too.
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        settled(waiting);
+        let seen = [opened.record.qid.clone()];
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let (_, again) = first.next(&seen);
+        first
+            .send(
+                &again,
+                &Draft {
+                    kind: WatchAnswerKind::Deny,
+                    key: Key::Sign,
+                    time: now(),
+                    ..deny
+                },
+            )
+            .unwrap();
+        let lines = world.wait_refused(9);
+        assert_eq!(
+            reasons(&lines[..1]),
+            ["the device is not a device of this vault."]
+        );
+        // The second watch denies: it counts.
+        let (_, opened_second) = second.next(&seen);
+        second
+            .send(
+                &opened_second,
+                &Draft {
+                    kind: WatchAnswerKind::Deny,
+                    key: Key::Sign,
+                    ..second.draft(&opened_second)
+                },
+            )
+            .unwrap();
+        let ended = settled(waiting);
+        assert_eq!(ended.outcome, ApprovalOutcome::Denied);
+        assert_eq!(ended.answered_on.as_deref(), Some("Apple Watch"));
+    }
+
+    /// The first terminal answer of any device wins. A deny on this Mac before a watch
+    /// approval is read: the run is denied, the approval has no effect, and the signed
+    /// settle names this Mac. Mac B's deny before a stale watch approval on the relay:
+    /// the deny counts, and the settle names Mac B.
+    #[test]
+    fn the_first_terminal_answer_wins_over_the_watch() {
+        let world = world(true);
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        // A deny on this Mac while the watch approval waits on the relay.
+        let reads = world
+            .relay
+            .hold("GET /v1/questions/", Duration::from_millis(2500));
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let (_, opened) = watch.next(&[]);
+        watch.send(&opened, &watch.draft(&opened)).expect("posted");
+        assert!(world.queue.deny(world.queue.pending()[0].id));
+        reads.release();
+        let ended = settled(waiting);
+        assert_eq!(ended.outcome, ApprovalOutcome::Denied);
+        assert_eq!(ended.answered_on, None);
+        let record = settled_record(&watch, &world, &opened.record.qid);
+        let SettleReading::Signed(settle) =
+            read_settle(&opened, &record, &watch.keys, &watch.devices)
+        else {
+            panic!("a verified settle v2");
+        };
+        assert_eq!(settle.outcome.as_str(), "denied");
+        assert_eq!(settle.device_kind.map(|kind| kind.as_str()), Some("mac"));
+        assert_eq!(settle.device_name.as_deref(), Some("Synthetic MacBook"));
+        assert!(
+            world.worker.view().answered.is_empty(),
+            "no remote answer counted"
+        );
+
+        // Mac B denies first; the watch approval after it on the relay is stale.
+        let seen = [opened.record.qid.clone()];
+        let reads = world
+            .relay
+            .hold("GET /v1/questions/", Duration::from_millis(2500));
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let b = world.mac_b();
+        let opened_b = b.next(&seen);
+        let deny = prepare_answer(&opened_b, &b.uuid, Choice::Deny, now()).unwrap();
+        send_answer(
+            &b.client,
+            &opened_b,
+            &deny,
+            &b.sign(deny.text.as_bytes()),
+            &b.keys,
+        )
+        .unwrap();
+        let (_, opened) = watch.next(&seen);
+        watch.send(&opened, &watch.draft(&opened)).expect("posted");
+        reads.release();
+        let ended = settled(waiting);
+        assert_eq!(ended.outcome, ApprovalOutcome::Denied);
+        assert_eq!(ended.answered_on.as_deref(), Some("Synthetic Mac mini"));
+        let record = settled_record(&watch, &world, &opened.record.qid);
+        let SettleReading::Signed(settle) =
+            read_settle(&opened, &record, &watch.keys, &watch.devices)
+        else {
+            panic!("a verified settle v2");
+        };
+        assert_eq!(settle.device_name.as_deref(), Some("Synthetic Mac mini"));
+        assert_eq!(settle.kind.as_deref(), Some("deny"));
+        assert!(
+            world.refused_lines().is_empty(),
+            "the stale approval is not refused"
+        );
+    }
+
+    /// A signed settle that the relay did not take goes again with the same bytes.
+    #[test]
+    fn a_signed_settle_goes_again_with_the_same_bytes() {
+        let world = world(true);
+        let watch = watch(&world, WATCH_UUID, "Test Watch", false);
+        let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
+        let (_, opened) = watch.next(&[]);
+        let qid = opened.record.qid.clone();
+        world
+            .relay
+            .fail_next(&format!("POST /v1/questions/{qid}/settle"), 1, 503);
+        let deny = Draft {
+            kind: WatchAnswerKind::Deny,
+            key: Key::Sign,
+            ..watch.draft(&opened)
+        };
+        watch.send(&opened, &deny).expect("posted");
+        assert_eq!(settled(waiting).outcome, ApprovalOutcome::Denied);
+        let record = settled_record(&watch, &world, &qid);
+        let (_, nonce, ciphertext) = world.relay.question_settle(&qid).expect("a settle");
+        let sent: Vec<String> = world
+            .relay
+            .request_bodies()
+            .into_iter()
+            .filter(|body| body.contains(&nonce))
+            .collect();
+        assert!(sent.len() >= 2, "{sent:?}");
+        assert!(sent.iter().all(|body| *body == sent[0]));
+        assert!(sent[0].contains(&ciphertext));
+        assert!(matches!(
+            read_settle(&opened, &record, &watch.keys, &watch.devices),
+            SettleReading::Signed(_)
+        ));
+    }
+}

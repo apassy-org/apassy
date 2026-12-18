@@ -821,6 +821,7 @@ mod tests {
                     updated_at: 0,
                     updated_by: String::new(),
                 },
+                extension: None,
             },
             sent: None,
         };
