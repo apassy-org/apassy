@@ -79,8 +79,10 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
   The safety words are unchanged. The text before ADR 0051 was "This watch can allow an access
   request once while it is unlocked on a wrist. It cannot approve runs or change access."
 - **Watches that are already paired** gain the run-question authority of ADR 0051 when the watch
-  app and the asking Mac update (owner decision of 2026-12-18). There is no new confirmation and no
-  new pairing: the row, its kind and its keys do not change.
+  app, the asking Mac and the relay of the questions team are updated (owner decision of
+  2026-12-18; ADR 0051 decision 6). The relay must announce team schema 9 (`card_ext_v: 1`);
+  until then the Mac posts no policy and the watch offers Open on iPhone only. There is no new
+  confirmation and no new pairing: the row, its kind and its keys do not change.
 
 ## 3. Answer authentication
 
@@ -89,7 +91,7 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
 | Access request **Deny** | `sign_key` (relay device key) | none | `access_once`: a row of kind `iphone` **or `watch`**, mapped to this team; signature with `sign_key` |
 | Access request **Allow once** | `answer_key` (Secure Enclave P-256) | a fresh `LAContext` evaluated with `.deviceOwnerAuthenticationWithWristDetection`, passed to the signature | `access_once`: as above with `answer_key`, and `answer_key != sign_key` |
 | Run question **Deny** (answer v2, [ADR 0051](0051-watch-run-questions.md)) | `sign_key` | none | a live `watch` row with the exact stamped device number of this team; signature with `sign_key`; the digest and the hash of the policy that the Mac published |
-| Run question **Allow Once** (answer v2, `approve`) | `answer_key` | as access request Allow once; a second tap first for production and serious risk flags (watch UX, not verifiable; ADR 0051 decision 5) | as Deny, with `answer_key != sign_key`, a published `allow_once` policy, and a live eligibility check (ADR 0051 decision 2) |
+| Run question **Allow Once** (answer v2, `approve`) | `answer_key` | as access request Allow once; a second tap first for production and serious risk flags (watch UX, not verifiable; ADR 0051 decision 5) | as Deny, with `answer_key != sign_key`, a published `allow_once` policy, and the same policy hash when the Mac computes the policy again from the waiting run (ADR 0051 decisions 2 and 4) |
 | Any other **run question** answer (answer v1 of any kind; never, always ask, disconnect, correct environment, in project, production, classification) | — | — | **Refused** for a `watch` row, fail closed |
 | Any **feed action** | — | — | **Refused** for a `watch` row |
 

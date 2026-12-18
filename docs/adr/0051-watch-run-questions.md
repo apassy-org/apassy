@@ -67,8 +67,17 @@ This replaces decision 2 of 2026-12-04 (see "Superseded" below) and adds decisio
    - it verifies the choice, the signature, freshness, the current question digest, the hash of
      the published policy, and the eligibility again at the time of the answer;
    - `deny` is accepted with `sign_key`, also on a Deny-only card; `approve` (one run) only with a
-     distinct `answer_key`, a published `allow_once` policy and a successful live eligibility
-     check;
+     distinct `answer_key`, a published `allow_once` policy, and the same policy when the Mac
+     computes it again at the answer. This recomputation reads the snapshot of the waiting run in
+     the queue (`PendingRun`: its action, items, `valid_answers`, flags and `action_known`); it does not read the
+     vault again. The vault is checked again later, by the broker: after any approval of a run it
+     checks the vault epoch (`src/broker/run.rs:2174`), runs the check of the run again
+     (`check_inner`, `run.rs:2190`), and refuses the run with "The credential or its access
+     changed while Apassy checked this run. Send the request again." when the item authorization,
+     the folder, the project, the provider hosts or the command binding differ
+     (`run.rs:2232-2236`). A call with other credentials never joins a waiting question
+     (`baseline`, `src/broker/approvals.rs:1803-1808`). A capture uses no credential; its
+     baseline is the pinned program (`src/broker/agent_items.rs:2446-2449`);
    - the queue applies the first valid terminal answer from any device; everything else is refused
      fail closed. For a question that a reader received with an extension, other devices show
      "Answered on …" only after a settle signed by the Mac. A question without one keeps the
@@ -151,32 +160,60 @@ answers that an iPhone may give (`Choice::valid_for`, `allowed_answer_kinds` in
 - **Capture commands** (`Ask::Command` in `src/broker/agent_items.rs`). Today the question of a
   capture has the constant action `read` and no flags, and no classifier runs, although the command
   runs outside the sandbox with the network. PR 1 changes the asking Mac: it classifies the argv of
-  a capture, as the card shows it, with the classifier of a run (`classify` and `classify_certain`
-  over the analysis of that argv, `analyze_run` without env names or provider hosts). The question
-  carries the resulting action and flags; a `delete` (also from `data_loss` or `irreversible`)
-  makes it `deny_only`, and `action_known` comes from the same result (below). Until PR 1 has this
-  change, the Mac posts a capture question without a policy (body v1), so the watch offers Open on
-  iPhone only for it.
+  a capture, as the card shows it, with the classifier of a run: `classify` over
+  `analyze_run(&argv, purpose, &[], &[])`, the call form of `src/broker/run.rs:3072`, with no env
+  names and no provider hosts. `purpose` is the capture's own purpose text, the `purpose` of
+  `ask_first` (`agent_items.rs:2347`): the trimmed `purpose` of the request, `""` when the request
+  has none (`agent_items.rs:2946`), the text that the card shows as `agent_request`. It is not
+  `PendingRun.purpose`, which holds the question text. The question carries the resulting action
+  and flags; a `delete` (also from `data_loss` or `irreversible`) makes it `deny_only`, and
+  `action_known` is computed as for a run (below). Until PR 1 has this change, the Mac posts a
+  capture question without a policy (body v1), so the watch offers Open on iPhone only for it.
+  - `argv[0]` of a capture question is the resolved path of the program
+    (`agent_items.rs:2840-2841`). Outside `/bin`, `/usr/bin`, `/sbin` and `/usr/sbin`,
+    `certain_command` is false (`src/broker/action_kind.rs:286-288`), so `action_known` is
+    `false`, and a read becomes `change`, because a path can name a program that the agent wrote
+    (`action_kind.rs:1132-1135`). For example `/opt/homebrew/bin/gh auth status` is `change` with
+    `action_known: false`, where `gh auth status` is a certain read. This result is conservative:
+    it shows a warning and never makes a question eligible that would otherwise be Deny-only.
+    Delete detection still works, because the classifier reads the base name of the program
+    (`program_name`) and the delete words: `/opt/homebrew/bin/rm …` is `delete`.
+- **File reads** (`Ask::File` in `src/broker/agent_items.rs:2396-2441`, the argv
+  `["read", <path>]`). A capture of a file outside the project keeps the action `read` and no
+  flags, and uses `action_known: true`. It is not classified: Apassy itself reads one file that is
+  already open, no program runs, and `read` is not a program name.
 - **Connector operations** (`src/broker/decide.rs`) carry the constant action `read`. Each
   connector operation must declare its real action. The two operations of this version
   (`get_sales_summary` and `get_report_job_status` of `reporting-api-v0`, `src/broker/profile.rs`)
-  are reads. A new operation without a declared action is posted without a policy. Mail
-  (`mail_policy.rs`) carries `change` and no flags.
-- **Unclear commands.** `action_known` is the certainty of the argv alone. `classify_certain` also
-  returns `None` when a flag that is not in `NEUTRAL_FLAGS` raises the kind, so `git log` with
-  `hook_unverified` would be "unclear". So PR 1 computes `action_known` as
-  `classify_certain(command, &analysis).is_some()`, where `analysis` is the analysis of the run
-  without the flags of the "Warning only" row of decision 5 and without `hook_channel` (the flags
-  about the origin of the request, the rules and the hook, which say nothing about what the argv
-  does). The broker computes the certainty today (`run.rs`, next to `classify`) and drops it; it
-  must keep this value for the run. It is `false` for an unknown program, a project script, inline
-  code, a wrapper, and when another flag raises the kind. A connector operation with a declared
-  action and mail use `true`. It never changes the policy.
+  are reads. A new operation without a declared action is posted without a policy.
+- **Mail** (`src/broker/mail_policy.rs`) carries the action `change` and flags:
+  `resolved.flags` (`hook_unverified`, `hook_ambiguous`) and `injection_phrase` from the task,
+  the intent, the subject and the body (`mail_policy.rs:142-151`, into `QuestionInfo.flags` at
+  `:279`). A mail question sends to real people, so the asking Mac adds `real_recipient` to the
+  flags of the policy of every mail question that it publishes: the watch then asks for the second
+  tap and shows "The command sends to real people.". The flags of a policy may so be a superset of
+  the flags of the run (`QuestionInfo.flags`); the Mac adds `real_recipient` again when it builds
+  the policy again at the answer, so the hash stays the same. The flags are not in digest v2
+  (relay-questions-v1 section 8), and the card has no flags, so this changes no digest and no
+  card. `real_recipient` changes no policy (only `data_loss` and `irreversible` do).
+- **Unclear commands.** `action_known` is the certainty of the argv alone, with no flags:
+  `classify_certain(command, &Analysis::default()).is_some()`. `Analysis` derives `Default`
+  (`src/broker/shell_risk.rs:53`): no flags, `known_safe`, `known_command` and `known_write`
+  false. `classify_certain` itself uses `classify(command, &Analysis::default())` for its rules
+  (`action_kind.rs:239`), so with the empty analysis it is `Some` exactly when
+  `certain_command(command)` is true. No flag and no known write of the analysis changes it, so
+  `git log` with `hook_unverified` is `true`, and the flag shows its own warning. The broker
+  computes the certainty today (`run.rs`, next to `classify`) with the full analysis, for the
+  production allowance; PR 1 keeps this separate value for the run. It is `false` for an unknown
+  program, a program by a path outside the system folders, a project script, inline code, a
+  wrapper that runs other commands, and a command that prints the environment. A file read, a
+  connector operation with a declared action, and mail use `true`. It never changes the policy.
 - **The policy is fixed** when the question is published. A later call that joins the waiting run
-  keeps the first run: the queue compares calls without their flags (`template_of`,
-  `src/broker/approvals.rs`), so a joined call never changes the flags or the policy. When the
-  answer arrives, the Mac computes the policy of the run as it waits again and accepts Allow Once
-  only when its hash equals the published one.
+  keeps the first run: the queue compares calls without their flags and without `action_known`
+  (`template_of`, `src/broker/approvals.rs`), so a joined call never changes the flags,
+  `action_known` or the policy. When the answer arrives, the Mac computes the policy of the run as
+  it waits again, from the snapshot in the queue, and accepts Allow Once only when its hash equals
+  the published one.
 - **Team production.** A production question about a team item stays on the asking Mac
   (`TEAM_PRODUCTION`, `src/questions/worker.rs`), as today. No watch sees it.
 
@@ -238,7 +275,7 @@ the question key alone cannot forge a policy, a watch answer or a settle.
 | New Mac, new watch | Deny on every listed run; Allow Once when the signed policy is `allow_once`. |
 | Old Mac, watch answer v2 | Cannot happen: a watch sends v2 only after it verified a policy of the asking Mac. An old Mac refuses it anyway. |
 | New Mac, old relay | The relay has no `card_ext_v`. The Mac posts body v1 with no policy and keeps settle v1. The watch offers Open on iPhone only. |
-| New Mac, relay downgraded after the post | The question has no `card_ext` in the list. As with an old relay. A body v2 refused with `400` is posted again as body v1, with the same `qid`. |
+| New Mac, relay downgraded after the post | The question has no `card_ext` in the list. As with an old relay: the watch offers Open on iPhone only. The Mac still sends settle v2 for it. A reader that has no extension for the record accepts that settle v2 when its signature, `qid`, digest and `expires_at` verify against the asking Mac; its non-null `policy_hash` is not checked, because the reader has no policy to check it against. A body v2 refused with `400` is posted again as body v1, with the same `qid`. |
 
 ## Threats
 
@@ -289,8 +326,11 @@ verify"). It cannot verify the second tap either.
 | --- | --- |
 | `relay-questions-v1` | Section 22: `card_ext`, `card_ext_v`, body v2, watch answer v2, settle v2, verification, limits, compatibility, vectors |
 | Relay (`apassy-relay`) | Team schema 9: the extension columns of `question`; body v2; `card_ext_v`; the list field (SPEC section 25.13) |
-| Broker (Mac) | Keep `action_known` for a run (computed as in "Unclear commands"); classify capture commands (`Ask::Command`) like runs, with their action and flags; a declared action for each connector operation |
-| `owner_auth` and the questions worker (Mac) | Publish the signed policy, only to a questions team with a live `watch` row; keep `card_ext_v` from every list result; accept answer v2 from a `watch` row (`deny` with `sign_key`, `approve` with `answer_key` after the live check and the same policy hash); keep refusing answer v1 from a watch; sign settle v2 |
+| Broker (Mac) | Keep `action_known` for a run (computed as in "Unclear commands"); classify capture commands (`Ask::Command`) like runs, with their action and flags, and keep `read` and `action_known: true` for a file read (`Ask::File`); a declared action for each connector operation; `real_recipient` in the policy flags of a mail question |
+| Broker queue (Mac) | The new `action_known` field of the waiting run is cleared in `template_of` (`src/broker/approvals.rs:677-687`), like the flags, so a joined call compares the same way and keeps the first run |
+| `owner_auth` and the questions worker (Mac) | Publish the signed policy, only to a questions team with a live `watch` row; keep `card_ext_v` from every list result; accept answer v2 from a `watch` row (`deny` with `sign_key`, `approve` with `answer_key` after the recomputed policy has the same hash); keep refusing answer v1 from a watch; sign settle v2 |
+| Questions worker (Mac): `400` | New behaviour: a body v2 refused with `400` drops `card_ext_v` and is posted again as body v1 with the same `qid`. Today every `400` ends the post with "The relay did not take this question. Answer it on this Mac." (`src/questions/worker.rs:2286-2321`) |
+| Mac texts of the old authority | The texts that state the old authority of a watch ("It cannot approve runs", or access requests only): `src/desktop/ui/sync/relay.rs:1641` (after a link) and `:6402` (`WATCH_CONFIRM_LINE`), `src/desktop/owner_check.rs:939,950` (the Touch ID reasons of a watch link), and `src/host/devices.rs:170` ("Access requests: Allow Once and Deny."). They get the text of ADR 0039 section 2 |
 | `ios-core-v1` | Section 5.13: `watch_runs_list`, `watch_run_open`, `watch_run_prepare`, `watch_run_answer`, `watch_run_cancel_prepared`; section 5.10: settle v2 verification on the iPhone |
 | Watch app | Run questions next to access requests; the card above; Open on iPhone |
 | ADR 0039 | Decision 2, the section 3 table, the pairing text and the threat table point here |
