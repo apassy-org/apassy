@@ -4293,6 +4293,28 @@ mod watch_runs {
             .collect()
     }
 
+    /// Two new question lists, not answer or settle calls (the fake relay logs paths
+    /// without their query): the second starts only after the Mac read the first.
+    fn wait_for_list_polls(world: &World) {
+        let lists = || {
+            world
+                .relay
+                .log()
+                .iter()
+                .filter(|line| line.as_str() == "GET /v1/questions")
+                .count()
+        };
+        let polls = lists();
+        let started = Instant::now();
+        while lists() < polls + 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the Mac did not list again"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Body v2 goes only when the relay announced `card_ext_v` 1, the team has a live
     /// `watch` row, and the run has a policy; else body v1, exactly as before. The
     /// capability follows every list result: an old relay gets body v1 and is never
@@ -4337,8 +4359,8 @@ mod watch_runs {
         // An old relay: the next list says so, and the Mac posts body v1 only.
         world.relay.answer_polls_at_once(true);
         world.relay.set_no_card_ext(true);
-        // Two new polls: the Mac has read a list without the capability.
-        wait_for_receiver_polls(&world);
+        // Two new list polls: the Mac has read a list without the capability.
+        wait_for_list_polls(&world);
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let qid = posted_qid(&world, &seen);
         assert_eq!(world.relay.question_card_ext(&qid), None);
@@ -4349,7 +4371,7 @@ mod watch_runs {
 
         // The relay is upgraded: the next list says so, and body v2 comes back.
         world.relay.set_no_card_ext(false);
-        wait_for_receiver_polls(&world);
+        wait_for_list_polls(&world);
         world.relay.answer_polls_at_once(false);
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let qid = posted_qid(&world, &seen);
