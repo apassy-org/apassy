@@ -47,6 +47,8 @@ pub(super) mod envelope;
 mod push_gateway;
 #[path = "watch.rs"]
 mod watch;
+#[path = "watch_runs.rs"]
+mod watch_runs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -104,6 +106,9 @@ pub struct State {
     /// The answer POSTs of each credential card in this process: no secret, kept over a
     /// lock (`credential_requests.rs`).
     credential_sends: BTreeMap<(String, String), credential_requests::Sends>,
+    /// The prepared run answers of the Apple Watch, one for each vault and `qid`
+    /// (`watch_runs.rs`): dropped with `access_prepared`.
+    run_prepared: BTreeMap<(String, String), watch_runs::PreparedRun>,
     /// By vault ID.
     pub(super) contexts: BTreeMap<String, Context>,
     /// A join of a notifications-only team that waits for the Mac.
@@ -437,6 +442,11 @@ struct Record {
     settled_at: Option<u64>,
     #[serde(default)]
     settle: Option<Sealed>,
+    /// The sealed card extension of a run (relay-questions-v1 section 22.2), on a relay
+    /// that stores it. Only the watch shows its policy; every reader checks a settle
+    /// against it (section 22.7).
+    #[serde(default)]
+    card_ext: Option<Sealed>,
     /// The kind of the answer this iPhone posted, for "Sent. Waiting for …".
     #[serde(skip)]
     answered: Option<&'static str>,
@@ -1064,23 +1074,6 @@ impl Keys {
         }
         Ok(card)
     }
-
-    /// The settle of `record`, when it opens.
-    fn settle(&self, record: &Record) -> Option<envelope::Settle> {
-        let sealed = record.settle.as_ref()?;
-        let (key_id, key) = self.key.as_ref()?;
-        if *key_id != sealed.key_id {
-            return None;
-        }
-        let aad = envelope::settle_aad(&self.team_id, &record.qid, &sealed.key_id);
-        let plaintext = envelope::open(
-            key,
-            &decode_b64u(&sealed.nonce)?,
-            &aad,
-            &decode_b64u(&sealed.ciphertext)?,
-        )?;
-        envelope::parse_settle(&plaintext, &record.qid)
-    }
 }
 
 fn card_out(card: &envelope::Card) -> CardOut {
@@ -1273,7 +1266,9 @@ fn question_out(
             Some(AnyCard::Connect(card)) => Some(connect_out(card)),
             _ => None,
         },
-        settle: keys.settle(record).map(settle_out),
+        // A settle v2 counts only when it verifies; a record with a valid extension
+        // takes no settle v1 (ios-core-v1 section 5.10).
+        settle: keys.settle_any(record, card.as_ref()).map(settle_out),
         answered: record.answered,
     }
 }
@@ -1562,6 +1557,7 @@ impl Core {
         state.drops += 1;
         state.access_prepared.clear();
         state.credential_prepared.clear();
+        state.run_prepared.clear();
         let leftovers = std::mem::take(&mut state.leftovers);
         let members = std::mem::take(&mut state.contexts)
             .into_values()
@@ -1591,6 +1587,7 @@ impl Core {
             let mut state = guard(&self.questions);
             state.access_prepared.clear();
             state.credential_prepared.clear();
+            state.run_prepared.clear();
         }
         Ended {
             members: Vec::new(),
@@ -2141,7 +2138,9 @@ impl Core {
                             record.expires_at,
                             now(),
                         ),
-                        context.keys.settle(&record),
+                        context
+                            .keys
+                            .settle_for(&record, &card.asker.device, &card.digest, true),
                     ));
                 }
                 context.records.insert(record.qid.clone(), record);
@@ -3643,6 +3642,7 @@ mod tests {
             state: "open".into(),
             settled_at: None,
             settle: None,
+            card_ext: None,
             answered: None,
         }
     }

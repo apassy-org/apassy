@@ -55,6 +55,8 @@ pub struct StoredQuestion {
     pub state: String,
     pub settled_at: Option<u64>,
     pub settle: Option<Value>,
+    /// The sealed card extension of a body v2 (relay-questions-v1 section 22.2).
+    pub card_ext: Option<Value>,
 }
 
 /// An answer as the relay stamps it.
@@ -99,6 +101,9 @@ struct Relay {
     action_seq: u64,
     /// The next feed reads that get `403 feed_rate` (a scripted answer).
     feed_rate_next: usize,
+    /// The relay lists no `card_ext`, as a relay before team schema 9, or one that was
+    /// downgraded after the post (relay-questions-v1 section 22.10).
+    strip_card_ext: bool,
     /// The hosted relay ended the free paths (docs/operations/connect.md): the questions,
     /// the feed, the actions, and the push answer 410 with this code; `hosted_retired`
     /// also the sign-in.
@@ -338,6 +343,19 @@ impl QuestionsRelay {
         ciphertext: &str,
         expires_at: u64,
     ) {
+        self.post_question_with_ext(qid, key_id, nonce, ciphertext, expires_at, None);
+    }
+
+    /// The asking Mac posts a sealed card with a sealed card extension (body v2).
+    pub fn post_question_with_ext(
+        &self,
+        qid: &str,
+        key_id: &str,
+        nonce: &str,
+        ciphertext: &str,
+        expires_at: u64,
+        card_ext: Option<Value>,
+    ) {
         let (mutex, changed) = &*self.shared;
         let mut relay = lock(mutex);
         relay.seq += 1;
@@ -355,6 +373,7 @@ impl QuestionsRelay {
             state: "open".to_owned(),
             settled_at: None,
             settle: None,
+            card_ext,
         });
         changed.notify_all();
     }
@@ -375,6 +394,11 @@ impl QuestionsRelay {
         question.settled_at = Some(now());
         question.settle = Some(json!({"key_id": key_id, "nonce": nonce, "ciphertext": ciphertext}));
         changed.notify_all();
+    }
+
+    /// List no `card_ext` from now on (an old or a downgraded relay).
+    pub fn strip_card_ext(&self, strip: bool) {
+        lock(&self.shared.0).strip_card_ext = strip;
     }
 
     /// The public key of device `id`.
@@ -880,7 +904,7 @@ fn ended_path(path: &str, code: &str) -> bool {
         || code == "hosted_retired" && path.starts_with("/v1/")
 }
 
-fn question_view(question: &StoredQuestion) -> Value {
+fn question_view(question: &StoredQuestion, strip_card_ext: bool) -> Value {
     let mut view = json!({
         "qid": question.qid, "seq": question.seq, "to": question.to,
         "from_device_id": question.from_device_id, "from_device_name": "MacBook Pro",
@@ -891,6 +915,9 @@ fn question_view(question: &StoredQuestion) -> Value {
     if let (Some(at), Some(settle)) = (question.settled_at, &question.settle) {
         view["settled_at"] = json!(at);
         view["settle"] = settle.clone();
+    }
+    if let Some(card_ext) = question.card_ext.as_ref().filter(|_| !strip_card_ext) {
+        view["card_ext"] = card_ext.clone();
     }
     view
 }
@@ -1052,7 +1079,7 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> (u16, Val
                             .questions
                             .iter()
                             .filter(|q| q.seq > since && q.from_device_id != device)
-                            .map(question_view)
+                            .map(|q| question_view(q, relay.strip_card_ext))
                             .collect();
                         let left = end.saturating_duration_since(Instant::now());
                         if !found.is_empty() || left.is_zero() {

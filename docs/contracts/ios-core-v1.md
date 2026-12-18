@@ -794,20 +794,22 @@ Added 2026-11-03. The watch answers ADR 0033 access requests with **Allow once**
 - `vault` is null while `unpaired` or `connecting`. `macs` (the names of the live Mac rows) and `own` are filled only while the replica is open; else `[]` and null.
 - `own.found`: the replica holds the row of this watch. `own.answer_key_matches`: that row has the kind `watch` and an answer key other than its relay key, and it is `answer_key` when the call gives one.
 
-**`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes its history key of that vault and the passphrase from the watch keychain.
+**`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), its run guards (`request-history/watch-run-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes its history key of that vault and the passphrase from the watch keychain.
 
 New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` has a watch message.
 
 **Run questions on the watch** (added 2026-12-18 for ADR 0051; relay-questions-v1 section 22; not implemented). Calls of the `watch` role only: the `app` and `autofill` roles get `not_allowed` ("This call is for Apple Watch only."). A call needs the replica unlocked (`locked` otherwise).
 
-`watch_runs_list` `{}` reads the list of the questions team (as `questions_list`, with `card_ext_v`) and answers `{"protocol": "apassy-watch-run", "version": 1, "runs": [WatchRun]}`, newest first. Records that are access requests, credential requests, connect cards, or handoffs are not in it; a handoff is known by its reserved `key_id` (relay-questions-v1 section 21) and skipped before any opening. Any other record that cannot be opened (no key with its `key_id`, a bad seal) cannot be known as a run or as another kind: it is in it, with `problem` and no kind (`agent`, `action`, `production`, `policy`, and `receipt` null), so that the watch can say "Sync this vault to read this question." or "This question could not be read.". A run card is in it when it passes section 7.3 of relay-questions-v1 and its asker is a live `mac` row with a device number equal to `from_device_id`:
+`watch_runs_list` `{}` reads the list of the questions team (as `questions_list`, with `card_ext_v`) and answers `{"protocol": "apassy-watch-run", "version": 1, "runs": [WatchRun]}`, newest first. Records that are access requests, credential requests, connect cards, or handoffs are not in it; a handoff is known by its reserved `key_id` (relay-questions-v1 section 21) and skipped before any opening. Any other record that cannot be opened (no key with its `key_id`, a bad seal) cannot be known as a run or as another kind: it is in it, with `problem` and no kind (`digest`, `agent`, `action`, `production`, `policy`, and `receipt` null), so that the watch can say "Sync this vault to read this question." or "This question could not be read.". A run card is in it when it passes section 7.3 of relay-questions-v1 and its asker is a live `mac` row with a device number equal to `from_device_id`:
 
 ```json
 {"vault_id": "…", "qid": "oKGio6SlpqeoqaqrrK2urw", "state": "open", "asker_name": "MacBook Pro",
  "expires_at": 1790000300, "digest": "0807…", "agent": "claude-code", "action": "change",
  "production": false, "problem": null,
  "policy": {"watch_policy": "allow_once", "policy_hash": "af45…", "action_known": false,
-            "flags": ["secret_output"], "second_tap": true},
+            "flags": ["secret_output"], "second_tap": true,
+            "warnings": ["The command could print the secret.",
+                         "Apassy can't tell what this command does."]},
  "receipt": null}
 ```
 
@@ -821,11 +823,12 @@ New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` 
   | Warning only, one tap | `db_host_from_command`, `ask_owner`, `rule_pack_error`, `hook_unverified`, `hook_ambiguous`, `injection_phrase` |
   | A flag name that the watch does not know | Second tap, with "Another warning: <name>" |
 
-  The flags of the "Warning only" row and `action_known: false` show a warning only. The core gives the warning text of each flag from the table of ADR 0051 decision 5 (the sentences of `src/broker/reasons.rs`). `second_tap` is UX only: the Mac cannot verify it, and no answer carries it.
+  The flags of the "Warning only" row and `action_known: false` show a warning only. The core gives the warning text of each flag from the table of ADR 0051 decision 5 (the sentences of `src/broker/reasons.rs`) in `warnings`: one line for each flag, in the order of `flags`, then "Apassy can't tell what this command does." when `action_known` is false. `second_tap` is UX only: the Mac cannot verify it, and no answer carries it.
+- `watch_policy` of `policy` is the policy after check 5: an `allow_once` that the card refuses shows as `deny_only`. `policy_hash` is always the hash of the signed policy, and answer v2 carries the signed `watch_policy` with it (relay-questions-v1 section 22.6 step 4).
 - `receipt` is `{"outcome", "device_name", "device_kind", "kind", "at", "replaced_by"}` only from a settle v2 that verifies (relay-questions-v1 section 22.7); else null. An ended run has no control.
 - A record that cannot be opened (above), a card that opens as a run but fails another check of section 7.3, and a run card whose asker row fails check 2 of section 22.8 have `problem` ("This question could not be read.", "Update Apassy to read this question.", "Sync this vault to read this question."), no `policy`, and no control. A record that opens as an access request, a credential request, a connect card, or a handoff is never in the list, also when it fails a later check.
 
-`watch_run_open` `{"vault_id", "qid"}` answers one `WatchRun` with the display card: the `run` and `question` of the card as in `question_open` (section 5.10), with `why`, `risk`, `user_request`, `request_source`, and the agent's `purpose` (ADR 0051, "The watch card"), texts made safe for display (control and format characters replaced by `?`), and `command` as a list of arguments, never joined. The core keeps the exact card.
+`watch_run_open` `{"vault_id", "qid"}` answers one `WatchRun` with the display card in `card`: `{"asker_device", "created_at", "run", "question", "digest"}`, the `run` and `question` of the card as in `question_open` (section 5.10), with `why`, `risk`, `user_request`, `request_source`, and the agent's `purpose` (ADR 0051, "The watch card"), texts made safe for display (control and format characters replaced by `?`), and `command` as a list of arguments, never joined. The core keeps the exact card.
 
 `watch_run_prepare` `{"vault_id", "qid", "digest", "policy_hash", "kind"}`, `kind` `deny` or `approve`:
 
@@ -843,7 +846,7 @@ New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` 
 
 `watch_run_cancel_prepared` `{}` drops every run preparation. A `lock`, a `suspend`, a change of the selected vault or of its trusted rows, and the scene going to the background drop them too; the app invalidates its `LAContext` then.
 
-Errors of these calls, besides those of section 4: `locked`, `unreadable`, `already_answered`, `expired`, `not_routed`, `too_many_answers`, `stale_answer` (the preparation is older than 50 seconds or past `retry_before`: prepare again), `answer_key_changed`, `removed`, `history_storage_unavailable`, and `run_unavailable` ("This run can't be answered on this watch.") for any other refusal, such as an `approve` without an `allow_once` policy.
+Errors of these calls, besides those of section 4: `locked`, `unreadable`, `already_answered`, `expired`, `not_routed`, `too_many_answers` (also from the guard, before a fourth POST), `stale_answer` (the preparation is older than 50 seconds or past `retry_before`: prepare again), `answer_key_changed` (also an `approve` signature that does not verify with the answer key of this watch), `removed`, `history_storage_unavailable`, `invalid_input` (an `approve` without a signature, a `deny` with one, a preparation with a `time` or a signature), and `run_unavailable` ("This run can't be answered on this watch.") for any other refusal, such as an `approve` without an `allow_once` policy. An answer that does not match the preparation that waits ends that preparation.
 
 ### 5.14 Apassy Connect: this iPhone as a device of an account (plan s7 unit I1)
 

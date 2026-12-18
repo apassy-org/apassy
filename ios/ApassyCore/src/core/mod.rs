@@ -16,9 +16,10 @@
 //! sync goes through one transport (`transport.rs`, section 5.15): the tailnet route of a
 //! pinned node first, and its Apassy Connect dial second, with the same pinned TLS.
 //!
-//! The Apple Watch runs this core with the role `watch` (ADR 0039, section 5.13): it holds
-//! one questions-only replica vault, answers access requests only, and refuses every
-//! other call ([`WATCH_OPS`]).
+//! The Apple Watch runs this core with the role `watch` (ADR 0039, ADR 0051, section
+//! 5.13): it holds one questions-only replica vault, answers access requests and run
+//! questions (Deny, and Allow Once under a signed policy of the asking Mac), and refuses
+//! every other call ([`WATCH_OPS`]).
 //!
 //! A vault file opens outside the vault mutex for its key derivation (`unlock`,
 //! `questions_unlock`), but only under the `opening` mutex, which `lock`, `suspend`, and
@@ -74,12 +75,14 @@ type AnswerLocks = BTreeMap<(String, String), Weak<Mutex<()>>>;
 pub enum Role {
     App,
     Autofill,
-    /// The Apple Watch app (ADR 0039): access requests only.
+    /// The Apple Watch app (ADR 0039, ADR 0051): access requests and run questions.
     Watch,
 }
 
-/// The calls of the Apple Watch core: its replica vault, the access requests, and its
-/// connection. Every other call fails with `not_allowed`.
+/// The calls of the Apple Watch core: its replica vault, the access requests, the run
+/// questions, and its connection. Every other call fails with `not_allowed`; the run
+/// calls of the iPhone (`questions_list`, `question_open`, `question_answer_string`,
+/// `question_answer`) stay closed: they make answer v1.
 const WATCH_OPS: &[&str] = &[
     "info",
     "select",
@@ -93,6 +96,11 @@ const WATCH_OPS: &[&str] = &[
     "access_request_answer",
     "access_request_cancel_prepared",
     "questions_wait",
+    "watch_runs_list",
+    "watch_run_open",
+    "watch_run_prepare",
+    "watch_run_answer",
+    "watch_run_cancel_prepared",
     "watch_connect_start",
     "watch_connect_poll",
     "watch_connect_cancel",
@@ -738,6 +746,15 @@ impl Core {
             | "watch_forget" => {
                 self.require_watch()?;
                 self.watch_call(&op, request)
+            }
+            // 5.13 Run questions on the Apple Watch (ADR 0051): the watch only.
+            "watch_runs_list"
+            | "watch_run_open"
+            | "watch_run_prepare"
+            | "watch_run_answer"
+            | "watch_run_cancel_prepared" => {
+                self.require_watch()?;
+                self.watch_run_call(&op, request)
             }
             // 5.10 Questions through the relay: the app only.
             "questions_list"
