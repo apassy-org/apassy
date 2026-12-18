@@ -325,18 +325,30 @@ window shows it, and the window shows above every app.
 Owner decision (2026-12-18: "tak, Touch ID od razu po pokazaniu karty. to samo dla odblokowywania
 aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
 
+- The native app follows the rule of the amendment of 2026-12-02 for a run of another computer
+  again: its execution card starts the check of Allow once by itself when the asking computer
+  names a kind of reason other than a cloud run (card v2) and the run labels no unknown
+  credential. Before, `CardDesk` started no local card, so such a card always waited for a
+  click on Allow. Access, mail, connect and credential cards keep their buttons.
 - The automatic check of a card starts as soon as the request panel shows it. It no longer waits
   until the owner scrolled to the last target, and the first request no longer waits one second.
   The Touch ID text describes the request as before; the card keeps the whole command, and the
   owner can scroll it while Touch ID waits.
   Accepted risk: the owner can allow a command whose end they did not see. Allow, after a cancel
   or without an automatic check, still waits until the last target was visible.
-- A request that follows an earlier owner check in the panel still waits about one second, so one
-  touch cannot answer two requests.
+- A request that follows an earlier owner check in the panel, or a vault unlock, still waits about
+  one second, so one touch cannot answer two of them.
 - The lock screen of the main window starts Touch ID unlock once when the owner comes to the
-  locked window: the window opens or becomes active while the vault is locked. A lock while the
-  owner uses the window (Lock, the timer, the CLI) does not start it. After a cancel, it starts
-  again only when the owner leaves the window and comes back. It starts only for a vault with
-  Touch ID unlock turned on, and not after the owner chose the passphrase.
+  locked window: the window opens, or becomes active again after the owner left it, while the
+  vault is locked; also after the owner switches to another vault. It does not start after a lock
+  while the owner uses the window (Lock, the timer, the CLI), nor when the main window becomes
+  active at once after the owner's Lock in the menu bar or Settings, nor for a window that the
+  core brings up for a CLI command (`apassy unlock`, `show`, `open`) or the browser extension:
+  an agent can run those. After a cancel, it starts again only when the owner leaves the window
+  and comes back. It starts only for a vault with Touch ID unlock turned on, and not after the
+  owner chose the passphrase.
+- Consequence: when the owner comes to the locked window while a run waits, two touches about one
+  second apart, with no click, unlock the vault and allow the run. The panel shows the request
+  during the second check.
 - Unchanged: an answer to a request of another computer always needs a fresh check; vault unlock
   is always fresh; the unlock of the request panel and of Quick Access waits for a click.

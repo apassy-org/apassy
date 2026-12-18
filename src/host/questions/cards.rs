@@ -55,6 +55,9 @@ pub(super) enum Target {
         digest: String,
         device: String,
         kind: RemoteKind,
+        /// The owner check of Allow once starts by itself when the panel shows the card
+        /// ([`run_starts_automatically`]). Only a run card can have it.
+        automatic: bool,
     },
 }
 
@@ -244,6 +247,18 @@ impl Target {
             } => choice.is_some(),
             _ => true,
         }
+    }
+
+    /// Whether the owner check of Allow once starts by itself when the panel shows the card.
+    pub(super) fn starts_automatically(&self) -> bool {
+        matches!(
+            self,
+            Self::Remote {
+                kind: RemoteKind::Run(Some(_)),
+                automatic: true,
+                ..
+            }
+        )
     }
 
     pub(super) fn read_only(&self) -> bool {
@@ -745,6 +760,11 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         .and_then(|choice| remote_owner_action(&remote.question, choice))
         .unwrap_or(OwnerAction::OpenCliSession);
     let device = remote.asker().to_owned();
+    let automatic = run_starts_automatically(
+        choice.as_ref(),
+        &remote.question.run.question,
+        remote.question.card.reason_kind(),
+    );
     let card = remote.question.card;
     let target = Target::Remote {
         source,
@@ -753,6 +773,7 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         digest: card.digest.clone(),
         device,
         kind: RemoteKind::Run(choice),
+        automatic,
     };
     let mut rows = Vec::new();
     remote_run_rows(&card, &mut rows);
@@ -770,6 +791,24 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
             ..CardContent::default()
         },
     )
+}
+
+/// Whether the card of a run from another computer starts the owner check of Allow once by
+/// itself, by the rule of the egui window (ADR 0030, amendments of 2026-12-02 and
+/// 2026-12-18): only for Allow once; only when the asking computer names a kind of reason
+/// other than a cloud run (a card v1 names none, and the receiving computer cannot tell a
+/// cloud run from the run itself); and not for a run that labels an unknown credential,
+/// whose answers are "Allow as dev" and "Allow as prod".
+fn run_starts_automatically(
+    choice: Option<&RunChoice>,
+    run: &crate::broker::approvals::QuestionInfo,
+    asker_reason: Option<crate::broker::route_diagnostics::ReasonKind>,
+) -> bool {
+    use crate::broker::route_diagnostics::ReasonKind;
+    matches!(choice, Some(RunChoice::ApproveOnce))
+        && run.reason != ReasonKind::CloudAgent
+        && run.classifiable_item().is_none()
+        && asker_reason.is_some_and(|kind| kind != ReasonKind::CloudAgent)
 }
 
 fn remote_run_rows(card: &crate::questions::envelope::Card, rows: &mut Vec<CardRow>) {
@@ -822,6 +861,7 @@ fn remote_credential_card(source: AnswerSource, remote: RemoteCredential, left: 
             digest: remote.card.digest,
             device,
             kind: RemoteKind::Credential(c.fields.clone()),
+            automatic: false,
         },
         CardContent {
             rows,
@@ -854,6 +894,7 @@ fn remote_access_card(
         digest: remote.card.digest.clone(),
         device: remote.card.card.asker.name.clone(),
         kind: RemoteKind::Access(choices, state),
+        automatic: false,
     };
     let status = match state {
         RemoteAccessAnswerState::Open | RemoteAccessAnswerState::Submitting => {
@@ -907,6 +948,44 @@ mod tests {
     use crate::questions::access_request::{Action, Scope};
     use crate::vault::{Field, ItemDraft, SecretValue};
     use std::sync::Mutex;
+
+    #[test]
+    fn a_remote_run_starts_by_itself_only_for_an_eligible_reason() {
+        use crate::broker::approvals::{QuestionInfo, QuestionItem};
+        use crate::broker::route_diagnostics::ReasonKind;
+        let plain = QuestionInfo {
+            reason: ReasonKind::HookFlags,
+            ..QuestionInfo::default()
+        };
+        let cloud_run = QuestionInfo {
+            reason: ReasonKind::CloudAgent,
+            ..QuestionInfo::default()
+        };
+        let unknown_item = QuestionInfo {
+            reason: ReasonKind::HookFlags,
+            items: vec![QuestionItem {
+                item_id: 1,
+                unconfirmed: true,
+                ..QuestionItem::default()
+            }],
+            ..QuestionInfo::default()
+        };
+        let approve_once = RunChoice::ApproveOnce;
+        let approve = RunChoice::Approve;
+        let once = Some(&approve_once);
+        let hook = Some(ReasonKind::HookFlags);
+        for (case, choice, run, asker, expected) in [
+            ("eligible", once, &plain, hook, true),
+            ("Allow, not once", Some(&approve), &plain, hook, false),
+            ("no Allow", None, &plain, hook, false),
+            ("card v1 names no reason", once, &plain, None, false),
+            ("the asker names a cloud run", once, &plain, Some(ReasonKind::CloudAgent), false),
+            ("the run is a cloud run", once, &cloud_run, hook, false),
+            ("an unknown credential", once, &unknown_item, hook, false),
+        ] {
+            assert_eq!(run_starts_automatically(choice, run, asker), expected, "{case}");
+        }
+    }
 
     fn draft(title: &str) -> ItemDraft {
         ItemDraft {

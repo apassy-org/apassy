@@ -65,8 +65,11 @@ card that fits this count. If a target value exceeds the display limit of 2,000
 characters, `can_allow` is false and Rust refuses Allow. An untyped service
 fact can contain a target, so the same limit applies to every service fact.
 
-The panel sends `auto: true` only for an eligible service card at the front
-of the queue. Browser debugging, cards with several accounts, and cards with
+The panel sends `auto: true` only for an eligible card at the front of the
+queue: a service card, or the execution card of a run from another computer
+when the asking computer names a kind of reason other than a cloud run and the
+run labels no unknown credential (ADR 0030). Other local cards (access, mail,
+connect, credential requests) keep their buttons. Browser debugging, cards with several accounts, and cards with
 more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
@@ -75,8 +78,9 @@ to the exact action. A successful fresh card check can open the owner window
 under the existing policy. Mail task approvals always need a fresh check.
 
 The panel requests the automatic check as soon as a service card becomes
-visible. Only a request that follows an earlier owner check in the panel waits
-about one second first, so one touch cannot answer two requests. It does not
+visible. Only a request that follows an earlier owner check in the panel, or a
+vault unlock, waits about one second first, so one touch cannot answer two
+requests. It does not
 retry `busy`. An accepted automatic
 start can only occur once for each card, including if the owner opens it again
 after Later. A busy reply before a check starts does not use this one start.

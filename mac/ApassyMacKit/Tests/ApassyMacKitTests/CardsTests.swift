@@ -316,6 +316,67 @@ import Synchronization
         try await waitFor { model.ownerCheck?.question == next.id }
     }
 
+    @Test @MainActor func aCardThatFollowsAnOwnerCheckWaits() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(
+            core: MacCore(transport: fake), resultHold: .milliseconds(5), automaticDelay: .milliseconds(150)
+        )
+        model.start()
+        defer { model.stop() }
+        await model.load()
+        await model.panelDidShow()
+        try await waitFor { model.ownerCheck != nil }
+        let first = try #require(model.ownerCheck)
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        card.priority = true
+        await fake.showCards([card])
+        let answers = Mutex(0)
+        await fake.register(op: "card_answer") { _, _ in
+            answers.withLock { $0 += 1 }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.finishTouch(first.checkID, outcome: .passed)
+        try await waitFor { model.question?.id == card.id }
+        let next = try #require(model.question)
+        let visible = Task { await model.panelDidShow(for: next) }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(answers.withLock { $0 } == 0)
+        await visible.value
+        #expect(answers.withLock { $0 } == 1)
+    }
+
+    @Test @MainActor func theFirstCheckAfterAVaultUnlockWaits() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(150))
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        await fake.showCards([card])
+        let vault = Mutex(Session.State.locked)
+        await fake.register(op: "questions") { _, _ in
+            let snapshot = QuestionSnapshot(
+                broker: true, vault: vault.withLock { $0 }, questions: [], closed: [], attempt: nil
+            )
+            return #"{"ok":true,"result":"# + String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self) + "}"
+        }
+        let answers = Mutex(0)
+        await fake.register(op: "card_answer") { _, _ in
+            answers.withLock { $0 += 1 }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.load()
+        #expect(model.question == nil)
+        // A Touch ID unlock happened just now: the card waits like a request after a check.
+        vault.withLock { $0 = .unlocked }
+        await model.load()
+        #expect(model.question?.id == card.id)
+        let visible = Task { await model.panelDidShow() }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(answers.withLock { $0 } == 0)
+        await visible.value
+        #expect(answers.withLock { $0 } == 1)
+    }
+
     @MainActor private func cardsReply(
         _ cards: [CardRequest], run: UInt64?, generation: UInt64?
     ) throws -> String {

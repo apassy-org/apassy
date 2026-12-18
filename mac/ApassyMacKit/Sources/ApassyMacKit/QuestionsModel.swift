@@ -20,6 +20,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private var cardSnapshot: CardSnapshot?
     @ObservationIgnored private var handledInterruption = Interruption()
     @ObservationIgnored private var hasSeenCheck = false
+    /// The vault state of the last snapshot, and when this model saw the vault unlock. A Touch ID
+    /// unlock counts as an earlier owner check for the pause before the next automatic check.
+    @ObservationIgnored private var vaultLocked: Bool?
+    @ObservationIgnored private var unlockedAt: ContinuousClock.Instant?
     // A run that the owner opened from the menu or a notification. A priority card does not take its place.
     @ObservationIgnored private var ownerChoice: UInt64?
     /// Cards whose body does not fit and whose last target row was not yet visible.
@@ -114,7 +118,8 @@ public final class QuestionsModel: OwnerCheckHandling {
 
     /// The automatic check starts as soon as the panel shows the request, also when a card hides
     /// a target below its scroll area (owner decision 2026-12-18). Only a request that follows an
-    /// earlier owner check waits `automaticDelay`, so one touch cannot answer two requests.
+    /// earlier owner check or a vault unlock waits `automaticDelay`, so one touch cannot answer
+    /// two of them.
     @discardableResult
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
@@ -124,7 +129,8 @@ public final class QuestionsModel: OwnerCheckHandling {
             guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
         }
         autoStarted = true
-        let delay = hasSeenCheck ? automaticDelay : .zero
+        let afterUnlock = unlockedAt.map { ContinuousClock.now - $0 < automaticDelay } ?? false
+        let delay = hasSeenCheck || afterUnlock ? automaticDelay : .zero
         automaticDelayPending = delay > .zero
         let task = Task {
             defer {
@@ -539,6 +545,9 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func apply(_ value: QuestionSnapshot) {
+        let locked = value.vault != .unlocked
+        if vaultLocked == true, !locked { unlockedAt = .now }
+        vaultLocked = locked
         let previousIDs = Set(waiting.map(\.id))
         let cards = (cardSnapshot?.questions ?? []).map { Question(card: $0) }
         let priority = cards.filter { $0.card?.priority == true }

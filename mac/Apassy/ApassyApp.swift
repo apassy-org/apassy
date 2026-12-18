@@ -90,7 +90,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         model.startEventReader { [weak self, weak questions] json in
             guard let self,
                   let event = try? JSONDecoder().decode(CoreEvent.self, from: Data(json.utf8)) else { return }
-            if event.topics.contains("show_main") { self.router.showMain() }
+            if event.topics.contains("show_main") { self.router.showMainOnRequest() }
             if event.topics.contains("questions") || event.topics.contains("session") {
                 self.questionEvents.schedule(event) { _ in await questions?.load() }
             }

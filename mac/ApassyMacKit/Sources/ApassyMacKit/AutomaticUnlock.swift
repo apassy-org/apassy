@@ -3,36 +3,61 @@ import Foundation
 /// When the lock screen of the main window starts Touch ID by itself (owner decision 2026-12-18).
 ///
 /// Touch ID starts once when the owner comes to the locked window: the window opens, or it becomes
-/// active while the vault is locked. A lock while the owner uses the window (Lock, the timer, the CLI)
-/// does not start it, so an unlock prompt never follows a lock at once. After a cancel, Touch ID
-/// starts again only when the owner leaves the window and comes back. Leaving while a Touch ID unlock
-/// runs does not count, because the Touch ID prompt can take the focus of the window.
+/// active again after the owner left it, while the vault is locked. It also starts after the owner
+/// switches to another vault. It does not start:
+/// - after a lock while the owner uses the window (Lock, the timer, the CLI), until the owner leaves
+///   the window and comes back;
+/// - after the owner's own Lock in another window (the menu bar, ⌘L in Settings), when the main
+///   window becomes active again at once, until the owner leaves it and comes back;
+/// - for a window that the core brings up for a CLI command or the browser extension, because an
+///   agent can run those;
+/// - again after a cancel, until the owner leaves the window and comes back. Leaving while a Touch
+///   ID unlock runs does not count, because the Touch ID prompt can take the focus of the window.
 public struct AutomaticUnlock: Equatable, Sendable {
     private var armed = true
     private var active = false
     private var leftIdle = false
     private var state: Session.State?
+    private var vault: String?
 
     public init() {}
 
     /// When this turns true, the lock screen asks `take()`.
     public var isArmed: Bool { armed && active }
 
-    /// The vault session has this state. The window and the lock screen both report it, so the
-    /// result does not depend on the order in which SwiftUI runs their change handlers. An unknown
-    /// state (a failed read) keeps the last known one, so unlocked, unknown, locked is a lock too.
-    public mutating func observe(_ new: Session.State?) {
+    /// The vault session has this state, for the vault at `vault` (its path). The window and the
+    /// lock screen both report it, so the result does not depend on the order in which SwiftUI runs
+    /// their change handlers. An unknown state (a failed read) keeps the last known one, so
+    /// unlocked, unknown, locked is a lock too.
+    public mutating func observe(_ new: Session.State?, vault path: String? = nil) {
         guard let new, new != .unknown else { return }
-        if state == .unlocked, new == .locked { armed = false }
+        if let path, let vault, path != vault {
+            // The owner opened another vault: its lock screen is a new arrival.
+            armed = new == .locked
+        } else if state == .unlocked, new == .locked {
+            armed = false
+        }
         state = new
+        if let path { vault = path }
+    }
+
+    /// The owner locked the vault with Lock or ⌘L, in this window or in another one.
+    public mutating func ownerLocked() {
+        armed = false
+        leftIdle = false
     }
 
     /// The window became active or inactive. `busy` is true while an unlock or a lock runs.
-    public mutating func windowActive(_ isActive: Bool, busy: Bool) {
+    /// `requested` is true when the core brought the window up for a CLI command or the extension.
+    public mutating func windowActive(_ isActive: Bool, busy: Bool, requested: Bool = false) {
         guard isActive != active else { return }
         active = isActive
         if isActive {
-            if leftIdle { armed = true }
+            if requested {
+                armed = false
+            } else if leftIdle {
+                armed = true
+            }
             leftIdle = false
         } else {
             leftIdle = !busy

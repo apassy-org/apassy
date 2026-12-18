@@ -74,4 +74,48 @@ struct AutomaticUnlockTests {
         let started = unlock.take()
         #expect(!started)
     }
+
+    @Test func theOwnersLockInAnotherWindowDoesNotStartTouchIDWhenTheWindowReturns() {
+        var unlock = AutomaticUnlock()
+        unlock.observe(.unlocked)
+        unlock.windowActive(true, busy: false)
+        // The menu-bar window or Settings takes the focus, and the owner locks there.
+        unlock.windowActive(false, busy: false)
+        unlock.ownerLocked()
+        unlock.observe(.locked)
+        unlock.windowActive(true, busy: false)
+        var started = unlock.take()
+        #expect(!started)
+        unlock.windowActive(false, busy: false)
+        unlock.windowActive(true, busy: false)
+        started = unlock.take()
+        #expect(started)
+    }
+
+    @Test func aWindowThatTheCoreBringsUpDoesNotStartTouchID() {
+        var unlock = AutomaticUnlock()
+        unlock.observe(.locked)
+        // `apassy unlock` or the browser extension shows the window.
+        unlock.windowActive(true, busy: false, requested: true)
+        #expect(!unlock.isArmed)
+        var started = unlock.take()
+        #expect(!started)
+        unlock.windowActive(false, busy: false)
+        unlock.windowActive(true, busy: false)
+        started = unlock.take()
+        #expect(started)
+    }
+
+    @Test func anotherVaultStartsTouchIDAndTheSameVaultDoesNot() {
+        var unlock = AutomaticUnlock()
+        unlock.observe(.unlocked, vault: "/vaults/a")
+        unlock.windowActive(true, busy: false)
+        unlock.observe(.locked, vault: "/vaults/b")
+        var started = unlock.take()
+        #expect(started)
+        unlock.observe(.unlocked, vault: "/vaults/b")
+        unlock.observe(.locked, vault: "/vaults/b")
+        started = unlock.take()
+        #expect(!started)
+    }
 }

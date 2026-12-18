@@ -19,6 +19,21 @@ public final class AppRouter {
         presentMain?()
     }
 
+    /// When the core last asked to show the main window: for a CLI command (`apassy unlock`,
+    /// `show`, `open`) or the browser extension. An agent can run those, so the lock screen
+    /// does not start Touch ID for a window that they bring up.
+    @ObservationIgnored public private(set) var requestedAt: ContinuousClock.Instant?
+
+    public func showMainOnRequest() {
+        requestedAt = .now
+        presentMain?()
+    }
+
+    /// True for two seconds after `showMainOnRequest`, the time that the window takes to show.
+    public var showsMainOnRequest: Bool {
+        requestedAt.map { ContinuousClock.now - $0 < .seconds(2) } ?? false
+    }
+
     public func openItem(_ id: UInt64) {
         open(.item(id))
     }

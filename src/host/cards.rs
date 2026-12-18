@@ -268,8 +268,13 @@ impl Pending {
             })
     }
 
+    /// A service card, or a run card of another computer that names an eligible reason
+    /// (`local::Target::starts_automatically`), starts its owner check by itself. Other
+    /// local cards (access, mail, connect, credential) keep their buttons.
     fn auto_start(&self) -> bool {
-        self.local.is_none()
+        self.local
+            .as_ref()
+            .is_none_or(local::Target::starts_automatically)
             && self.card.facts.len() <= MAX_AUTOMATIC_FACTS
             && self.can_allow()
             && !self.auto_started.load(Ordering::Relaxed)
@@ -1447,6 +1452,40 @@ mod tests {
             assert!(!fake.pending().unwrap().finish(proof(&card)), "{case}");
             assert!(fake.pending().unwrap().finish(CardEnd::Denied));
             assert!(matches!(ticket.try_take(), Some(CardEnd::Denied)));
+        }
+    }
+
+    #[test]
+    fn only_an_eligible_remote_run_card_starts_by_itself() {
+        use crate::questions::Choice as RunChoice;
+        let (desk, _) = CardDesk::fake();
+        desk.set_epoch(Some(EPOCH));
+        for (case, choice, automatic, expected) in [
+            ("eligible run", Some(RunChoice::ApproveOnce), true, true),
+            ("not eligible", Some(RunChoice::ApproveOnce), false, false),
+            ("no Allow", None, true, false),
+        ] {
+            let card = card();
+            let pending = desk.state().insert(Pending {
+                card,
+                choices: Vec::new(),
+                local: Some(local::Target::Remote {
+                    source: crate::questions::worker::AnswerSource::gone(),
+                    id: 7,
+                    qid: "qid".into(),
+                    digest: "digest".into(),
+                    device: "Mac mini".into(),
+                    kind: local::RemoteKind::Run(choice),
+                    automatic,
+                }),
+                content: CardContent::default(),
+                auto_started: AtomicBool::new(false),
+                epoch: EPOCH,
+                status: Mutex::new(Status::Waiting),
+            });
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            assert_eq!(snapshot["questions"][0]["auto_start"], expected, "{case}");
+            assert!(pending.finish(CardEnd::Denied, None), "{case}");
         }
     }
 

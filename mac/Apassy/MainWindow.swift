@@ -37,6 +37,15 @@ struct MainWindow: View {
         let folder: FolderFilter?
     }
 
+    private struct SessionMark: Equatable {
+        let state: Session.State?
+        let vault: String?
+    }
+
+    private var sessionMark: SessionMark {
+        SessionMark(state: model.session?.state, vault: model.session?.vault?.path)
+    }
+
     var body: some View {
         // The bands sit under the toolbar in the titlebar, so they move the columns down.
         columns
@@ -50,10 +59,17 @@ struct MainWindow: View {
         .onChange(of: model.session?.state, initial: true) { _, state in
             showCreateVault = state == .noVault
             if state != .unlocked { route = .credentials }
-            automaticUnlock.observe(state)
+        }
+        .onChange(of: sessionMark, initial: true) { _, mark in
+            automaticUnlock.observe(mark.state, vault: mark.vault)
+        }
+        .onChange(of: model.isLocking) { _, locking in
+            if locking { automaticUnlock.ownerLocked() }
         }
         .onChange(of: appearsActive, initial: true) { _, active in
-            automaticUnlock.windowActive(active, busy: model.isWorking)
+            automaticUnlock.windowActive(
+                active, busy: model.isWorking, requested: router?.showsMainOnRequest == true
+            )
         }
         .onChange(of: router?.route, initial: true) { _, destination in
             guard let destination else { return }

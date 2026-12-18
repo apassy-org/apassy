@@ -67,7 +67,7 @@ struct UnlockView: View {
         .onDisappear { passphrase = "" }
         .onChange(of: startsTouchID, initial: true) {
             guard startsTouchID, let automaticUnlock else { return }
-            automaticUnlock.wrappedValue.observe(model.session?.state)
+            automaticUnlock.wrappedValue.observe(model.session?.state, vault: model.session?.vault?.path)
             guard automaticUnlock.wrappedValue.take() else { return }
             Task { await model.unlockTouchID() }
         }
