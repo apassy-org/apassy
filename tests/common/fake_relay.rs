@@ -612,6 +612,8 @@ impl FakeRelay {
     /// device or while it stops.
     pub fn answer_polls_at_once(&self, at_once: bool) {
         lock(&self.shared.0).polls_at_once = at_once;
+        // A question list that waits already answers now.
+        self.shared.1.notify_all();
     }
 
     /// Damage the stored bytes of `version`: its head no longer matches them.
@@ -2261,7 +2263,9 @@ fn list_questions<'a>(
     if wait > 0 && !relay.polls_at_once {
         let (guard, _) = changed
             .wait_timeout_while(relay, Duration::from_secs(wait), |relay| {
-                !relay.stopped && no_new_question(relay, team_id, device_id, since)
+                !relay.stopped
+                    && !relay.polls_at_once
+                    && no_new_question(relay, team_id, device_id, since)
             })
             .unwrap_or_else(PoisonError::into_inner);
         relay = guard;

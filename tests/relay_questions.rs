@@ -4337,7 +4337,8 @@ mod watch_runs {
         // An old relay: the next list says so, and the Mac posts body v1 only.
         world.relay.answer_polls_at_once(true);
         world.relay.set_no_card_ext(true);
-        std::thread::sleep(Duration::from_millis(600));
+        // Two new polls: the Mac has read a list without the capability.
+        wait_for_receiver_polls(&world);
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let qid = posted_qid(&world, &seen);
         assert_eq!(world.relay.question_card_ext(&qid), None);
@@ -4348,7 +4349,7 @@ mod watch_runs {
 
         // The relay is upgraded: the next list says so, and body v2 comes back.
         world.relay.set_no_card_ext(false);
-        std::thread::sleep(Duration::from_millis(600));
+        wait_for_receiver_polls(&world);
         world.relay.answer_polls_at_once(false);
         let waiting = world.ask(allow_once_run(&world), Duration::from_secs(60));
         let qid = posted_qid(&world, &seen);
