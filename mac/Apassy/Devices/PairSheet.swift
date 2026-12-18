@@ -101,6 +101,11 @@ struct PairSheet: View {
                 .accessibilityLabel("Safety words: \(words.joined(separator: ", "))")
                 Text("If the words are different, choose They Don’t Match.")
                     .font(.callout).foregroundStyle(.secondary)
+                if pair.kind == .watch {
+                    // ADR 0039 section 2, as amended by ADR 0051.
+                    Text("This watch can allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
         case .sending:
             ProgressView("Send the pairing keys")
