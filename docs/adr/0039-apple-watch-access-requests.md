@@ -6,6 +6,11 @@ Status: accepted by the owner (plan and decisions of 2026-11-03), merged to main
 with wrist detection, the mirrored notification tap, LTE without the iPhone, and Always On redaction.
 No release, deployment, account change, or App ID registration is authorized by this ADR.
 
+Amended by [ADR 0051](0051-watch-run-questions.md) (owner amendments of 2026-12-04 and
+2026-12-18): the watch also answers run questions, with Deny and, except for deleting, Allow Once.
+Decision 2, the table of section 3, the pairing text of section 2 and the threat table of section 8
+point there.
+
 UX: [flow spec](../product/apple-watch-access/flow-spec.md) (Gate A accepted 2026-11-03).
 Builds on [ADR 0033](0033-iphone-access-requests.md), [ADR 0032](0032-connect-onboarding.md) and
 contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
@@ -18,10 +23,15 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
    - It has its own Secure Enclave answer key.
    - It works over Wi‑Fi or LTE without the iPhone nearby.
    - It is not a remote screen of the iPhone.
-2. **Access requests only.**
+2. **Access requests, and run questions since ADR 0051.**
    - The watch answers ADR 0033 access requests with **Allow once** or **Deny**.
-   - It never shows or answers run questions, feed actions, or credential requests.
+   - It answers run questions with **Deny** and, when the asking Mac permits it, **Allow Once**:
+     every run question except deleting, production included ([ADR 0051](0051-watch-run-questions.md)).
+     It never gives a lasting answer.
+   - It never shows or answers feed actions or credential requests.
    - It holds no vault items.
+   - *Superseded text (2026-11-03): "Access requests only. It never shows or answers run questions".
+     ADR 0051 replaced it.*
 3. **Allow once while the watch is unlocked on the wrist.**
    - This replaces ADR 0033's "fresh Face ID" for this device kind only.
    - It is weaker than Face ID: anyone wearing the owner's unlocked watch can allow.
@@ -63,10 +73,14 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
   - The watch then refuses a row of the wrong kind (`answer_key_changed` path).
 - **The Mac confirmation for a watch link says:**
   - "Connect Apple Watch “<name>”"
-  - "This watch can allow an access request once while it is unlocked on a wrist. It cannot approve
-    runs or change access."
+  - "This watch can allow one run or one access request at a time while it is unlocked on a wrist,
+    including production. It cannot delete, remember an answer, or change access."
 
-  The safety words are unchanged.
+  The safety words are unchanged. The text before ADR 0051 was "This watch can allow an access
+  request once while it is unlocked on a wrist. It cannot approve runs or change access."
+- **Watches that are already paired** gain the run-question authority of ADR 0051 when the watch
+  app and the asking Mac update (owner decision of 2026-12-18). There is no new confirmation and no
+  new pairing: the row, its kind and its keys do not change.
 
 ## 3. Answer authentication
 
@@ -74,7 +88,9 @@ contracts [relay-questions-v1](../contracts/relay-questions-v1.md) and
 | --- | --- | --- | --- |
 | Access request **Deny** | `sign_key` (relay device key) | none | `access_once`: a row of kind `iphone` **or `watch`**, mapped to this team; signature with `sign_key` |
 | Access request **Allow once** | `answer_key` (Secure Enclave P-256) | a fresh `LAContext` evaluated with `.deviceOwnerAuthenticationWithWristDetection`, passed to the signature | `access_once`: as above with `answer_key`, and `answer_key != sign_key` |
-| Any **run question** answer (approve, deny, never, always ask, disconnect, correct environment) | — | — | **Refused** for a `watch` row: `owner_auth` treats the device as unknown (`Identity`) for every kind, fail closed |
+| Run question **Deny** (answer v2, [ADR 0051](0051-watch-run-questions.md)) | `sign_key` | none | a live `watch` row with the exact stamped device number of this team; signature with `sign_key`; the digest and the hash of the policy that the Mac published |
+| Run question **Allow Once** (answer v2, `approve`) | `answer_key` | as access request Allow once; a second tap first for production and flagged runs (watch UX, not verifiable) | as Deny, with `answer_key != sign_key`, a published `allow_once` policy, and a live eligibility check (ADR 0051 decision 2) |
+| Any other **run question** answer (answer v1 of any kind; never, always ask, disconnect, correct environment, in project, production, classification) | — | — | **Refused** for a `watch` row, fail closed |
 | Any **feed action** | — | — | **Refused** for a `watch` row |
 
 **The answer key on the watch:**
@@ -160,9 +176,9 @@ relay-access-request-v1 §4 to §6, unchanged.
 
 | Threat | Control | Residual risk |
 | --- | --- | --- |
-| Someone wears or holds the owner's unlocked watch | The key works only while the watch is unlocked and on a wrist; taking it off locks it; Allow once is one scoped attempt; the bouncer still checks the run; no durable authority from the watch | A person who coerces the owner, or who has the owner's watch unlocked on their own wrist, can allow one attempt. Taking the watch off the owner's wrist locks it, so a grab-and-run gives no Allow once |
+| Someone wears or holds the owner's unlocked watch | The key works only while the watch is unlocked and on a wrist; taking it off locks it; Allow once is one scoped attempt; the bouncer still checks the run; no durable authority from the watch | A person who coerces the owner, or who has the owner's watch unlocked on their own wrist, can allow one attempt (one access request or, since ADR 0051, one run, production included). Taking the watch off the owner's wrist locks it, so a grab-and-run gives no Allow once |
 | Stolen watch | Locked off the wrist; the passcode is needed; the owner removes it on a Mac (row tombstone, key rotation) | Deny-only denial of service while unlocked |
-| Watch key used for runs | Mac refuses `watch` rows in run and feed paths | none known |
+| Watch key used for runs | Since ADR 0051 the Mac accepts from a `watch` row only answer v2 `deny`, and `approve` for one run under a signed `allow_once` policy, never for deleting; it refuses every lasting answer and every feed action | One run at a time, production included, by a person who wears the owner's unlocked watch (ADR 0051 threats) |
 | Relay strips or adds the `~W` marker | Owner check covers the name; Mac copy shows the kind; watch refuses a wrong-kind row | Owner inattention at confirmation |
 | iPhone sees the handoff link | Trusted vault holder, same class as today | A compromised iPhone already holds the vault |
 | Watch replica file theft | SQLCipher with a keychain passphrase, this device only | — |
@@ -173,7 +189,8 @@ relay-access-request-v1 §4 to §6, unchanged.
   - schema 24 and `TrustedDeviceKind::Watch`;
   - the `~W` link name;
   - the confirmation copy;
-  - `access_once` accepts `watch`; `owner_auth` and feed refuse `watch`;
+  - `access_once` accepts `watch`; `owner_auth` and feed refuse `watch` (since ADR 0051, `owner_auth`
+    accepts run answer v2 from `watch`);
   - Devices and Activity show "(Apple Watch)".
 - **Core:**
   - the `commoncrypto` build;
