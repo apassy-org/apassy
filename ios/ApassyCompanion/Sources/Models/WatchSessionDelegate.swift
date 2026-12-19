@@ -4,7 +4,8 @@ import Synchronization
 import WatchConnectivity
 
 /// The delegate of the WatchConnectivity session of the iPhone (`AppleWatchLink`). WatchConnectivity
-/// calls it on a queue of its own, so it only reports the state.
+/// calls it on a queue of its own, so it only reports the state, and passes on Open on iPhone of a
+/// run question (`WatchRunLocator`, ADR 0051): a locator, never a command, a key, or an answer.
 final class WatchSessionDelegate: NSObject, WCSessionDelegate, Sendable {
     /// The state of the session, read on the queue of WatchConnectivity.
     struct State: Sendable {
@@ -25,9 +26,17 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, Sendable {
     }
 
     private let onChange: @Sendable (State) -> Void
+    /// Open on iPhone from the watch: nil when Apassy took the locator, else a sentence for the watch.
+    private let onOpenRun: @Sendable (WatchRunLocator) async -> String?
 
-    init(onChange: @escaping @Sendable (State) -> Void) {
+    init(
+        onChange: @escaping @Sendable (State) -> Void,
+        onOpenRun: @escaping @Sendable (WatchRunLocator) async -> String? = { _ in
+            "Update Apassy on your iPhone."
+        }
+    ) {
         self.onChange = onChange
+        self.onOpenRun = onOpenRun
         super.init()
     }
 
@@ -50,6 +59,31 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, Sendable {
 
     func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
         onChange(State(session, context: applicationContext))
+    }
+
+    /// Open on iPhone: the watch sends the locator of a run (`WatchRunLocator.message`). The reply is
+    /// `[okKey: true]` when Apassy took it, else `[errorKey: <a sentence>]`. Nothing else is read.
+    func session(
+        _ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void
+    ) {
+        let reply = Reply(send: replyHandler)
+        guard let locator = WatchRunLocator(message: message) else {
+            reply.send([WatchHandoff.errorKey: "Update Apassy on your iPhone and on your watch."])
+            return
+        }
+        let onOpenRun = onOpenRun
+        Task {
+            if let problem = await onOpenRun(locator) {
+                reply.send([WatchHandoff.errorKey: problem])
+            } else {
+                reply.send([WatchHandoff.okKey: true])
+            }
+        }
+    }
+
+    /// The reply block of WatchConnectivity, called once from the task that handled the message.
+    private struct Reply: @unchecked Sendable {
+        let send: ([String: Any]) -> Void
     }
 
     /// One message with the link (`WatchHandoff`); the reply says whether the watch took it.

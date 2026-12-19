@@ -55,4 +55,9 @@ struct KeychainWatchAnswerKeys: WatchAnswerKeys {
     func attempt(team: String) -> any WatchSigningAttempt {
         WristSigningAttempt(service: WatchAnswerKeyPolicy.service(team: team), account: Self.account)
     }
+
+    /// A run question (ADR 0051): the same fresh context and check of the wrist, with its own reason.
+    func attempt(team: String, reason: String) -> any WatchSigningAttempt {
+        WristSigningAttempt(service: WatchAnswerKeyPolicy.service(team: team), account: Self.account, reason: reason)
+    }
 }

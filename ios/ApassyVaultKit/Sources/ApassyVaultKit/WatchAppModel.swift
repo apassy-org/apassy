@@ -63,10 +63,12 @@ public enum WatchScreen: Equatable, Sendable {
     }
 }
 
-/// The Apple Watch app (ADR 0039): its connection, its replica vault, and its requests.
+/// The Apple Watch app (ADR 0039): its connection, its replica vault, and its inbox of access
+/// requests and run questions (ADR 0051).
 ///
 /// The replica opens when the app becomes active and suspends in the background. In the
-/// background a running signature is cancelled and the requests are dropped (ADR 0033 section 7).
+/// background a running signature is cancelled, the run preparations of the core are dropped, and
+/// the requests and runs are dropped (ADR 0033 section 7).
 @MainActor @Observable
 public final class WatchAppModel {
     public private(set) var screen: WatchScreen = .starting
@@ -102,7 +104,8 @@ public final class WatchAppModel {
     public init(
         service: (any WatchService)?, keys: any WatchAnswerKeys, replica: any WatchReplicaStore,
         deviceName: String, startupError: String? = nil, launchLink: String? = nil,
-        progress: [String: WatchAnswerProgress] = [:], path: [WatchRoute] = [], showsSettings: Bool = false,
+        progress: [String: WatchAnswerProgress] = [:], runProgress: [String: WatchRunProgress] = [:],
+        path: [WatchRoute] = [], showsSettings: Bool = false,
         pollInterval: Duration = .seconds(2), retryDelays: [Duration] = [.seconds(2), .seconds(4)]
     ) {
         self.service = service
@@ -114,7 +117,8 @@ public final class WatchAppModel {
         self.showsSettings = showsSettings
         self.pollInterval = pollInterval
         self.requests = WatchRequestsModel(
-            service: service ?? UnavailableWatchService(), keys: keys, progress: progress, retryDelays: retryDelays)
+            service: service ?? UnavailableWatchService(), keys: keys, progress: progress, runProgress: runProgress,
+            retryDelays: retryDelays)
         if service == nil {
             screen = .unavailable(startupError ?? "Apassy couldn't open its data on this watch.")
         }
@@ -236,6 +240,7 @@ public final class WatchAppModel {
                 await forgetLocally(problem: .other(WatchListNotice.connectAgain.message))
                 return
             }
+            requests.setTeam(secret.team)
             var status = try await service.status(answerKey: keys.publicKey(team: secret.team))
             // The scene may have gone to the background during each call: stay closed then.
             guard phase != .background else { return reopenLater() }
@@ -411,6 +416,7 @@ public final class WatchAppModel {
                     let status = try await service.status(answerKey: answerKey)
                     guard generation == connectGeneration else { return }
                     self.status = status
+                    requests.setTeam(team)
                     apply(status)
                     let vault = status.vault?.name ?? info.vault?.name ?? ""
                     screen = .connected(

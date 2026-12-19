@@ -28,6 +28,11 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
         static let pushTokenSet = "push_token_set"
         static let pushTokenClear = "push_token_clear"
         static let pushSummaryKeys = "push_summary_keys"
+        static let runsList = "watch_runs_list"
+        static let runOpen = "watch_run_open"
+        static let runPrepare = "watch_run_prepare"
+        static let runAnswer = "watch_run_answer"
+        static let runCancelPrepared = "watch_run_cancel_prepared"
     }
 
     private struct Empty: Decodable, Sendable {}
@@ -143,6 +148,37 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     public func wait(timeout: Int) async throws -> Bool {
         try await call(Op.wait, ["timeout": min(max(timeout, 1), 25)], as: Waited.self).changed
     }
+
+    // MARK: - Run questions (section 5.13, "Run questions on the watch", ADR 0051)
+
+    public func watchRunsList() async throws -> WatchRunsSnapshot { try await call(Op.runsList) }
+
+    public func watchRunOpen(vaultID: String, qid: String) async throws -> WatchOpenedRun {
+        try await call(Op.runOpen, ["vault_id": vaultID, "qid": qid])
+    }
+
+    public func watchRunPrepare(_ run: WatchRun, policyHash: String, kind: WatchRunAnswer) async throws
+        -> WatchRunPrepared
+    {
+        guard let digest = run.digest else { throw VaultError(.runUnavailable, WatchRunText.changed) }
+        return try await call(
+            Op.runPrepare,
+            ["vault_id": run.vaultID, "qid": run.qid, "digest": digest, "policy_hash": policyHash, "kind": kind.rawValue])
+    }
+
+    public func watchRunAnswer(_ run: WatchRun, kind: WatchRunAnswer, prepared: WatchRunPrepared, signature: Data?)
+        async throws -> WatchRunSent
+    {
+        // The digest and the policy hash of the preparation: an answer that does not match it ends it.
+        var input: [String: Any] = [
+            "vault_id": run.vaultID, "qid": run.qid, "digest": prepared.digest, "policy_hash": prepared.policyHash,
+            "kind": kind.rawValue, "time": prepared.time,
+        ]
+        if let signature { input["signature"] = Base64URL.encode(signature) }
+        return try await call(Op.runAnswer, input)
+    }
+
+    public func watchRunCancelPrepared() async { try? await call(Op.runCancelPrepared) }
 
     // MARK: Notifications on this watch (push-gateway-v1 section 11)
 

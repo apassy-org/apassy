@@ -31,7 +31,7 @@ struct ConnectedView: View {
                     }
                     .font(.footnote)
                 } else {
-                    Text("Allow once works while this watch is unlocked on your wrist. Run approvals stay on your iPhone and Mac.")
+                    Text("Allow once works while this watch is unlocked on your wrist, one at a time, production included. Deleting and lasting answers stay on your iPhone and Mac.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -51,7 +51,7 @@ struct ConnectedView: View {
 
     private var scope: String {
         let on = macs.isEmpty ? "" : " on \(WatchRequestText.list(macs, conjunction: "and"))"
-        return "This watch answers access requests for “\(vault)”\(on)."
+        return "This watch answers access requests and runs for “\(vault)”\(on)."
     }
 }
 

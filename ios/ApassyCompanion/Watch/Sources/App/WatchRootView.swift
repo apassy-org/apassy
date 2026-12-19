@@ -2,7 +2,7 @@ import ApassyVaultKit
 import SwiftUI
 
 /// The one navigation stack of the watch: setup until the watch is connected, then Requests, with
-/// Request and Exact identities above it (flow spec, section 2).
+/// Request and Exact identities, or Run (ADR 0051), above it (flow spec, section 2).
 struct WatchRootView: View {
     @Bindable var model: WatchAppModel
     @Environment(\.scenePhase) private var scenePhase
@@ -15,6 +15,7 @@ struct WatchRootView: View {
                     switch route {
                     case .request(let id): RequestDetailView(model: model, id: id)
                     case .identities(let id): ExactIdentitiesView(requests: model.requests, id: id)
+                    case .run(let id): RunDetailView(model: model, id: id)
                     }
                 }
         }
@@ -57,6 +58,10 @@ struct WatchRootView: View {
 
 #Preview("Requests") {
     WatchRootView(model: WatchPreview.model(.requests))
+}
+
+#Preview("Runs") {
+    WatchRootView(model: WatchPreview.model(.runs))
 }
 
 #Preview("Not connected") {

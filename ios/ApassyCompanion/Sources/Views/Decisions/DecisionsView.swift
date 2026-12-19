@@ -183,6 +183,22 @@ struct DecisionsView: View {
             destination = .waiting
             Task { _ = await questions.takeFocus(stillFree: { true }) }
         }
+        // Open on iPhone from the watch (ADR 0051): the question that the core of this iPhone
+        // verified, with the same team, Mac, `qid` and digest; never a guess.
+        .onChange(of: questions?.watchOpenRequests ?? 0, initial: true) { _, requests in
+            guard requests > 0, let questions, questions.waitsForWatchOpen else { return }
+            path = []
+            destination = .waiting
+            Task {
+                if let identity = await questions.takeWatchOpen() { path = [.question(identity)] }
+            }
+        }
+        // A locked vault opened later: the question shows once the list has it.
+        .onChange(of: questions?.questions.map(\.requestIdentity) ?? [], initial: true) { _, _ in
+            guard let identity = questions?.pendingWatchOpen() else { return }
+            destination = .waiting
+            path = [.question(identity)]
+        }
         .onChange(of: questions?.phase) { _, phase in
             if phase == .locked { historyQuery = "" }
         }

@@ -7,6 +7,10 @@ import WatchConnectivity
 /// watch with Apassy is paired and reachable, and the handoff of a Connect code to it.
 ///
 /// The iPhone only passes the code on. It never uses the link and never keeps it.
+///
+/// It also takes Open on iPhone of a run question from the watch (ADR 0051): a `WatchRunLocator`
+/// (team, asker, `qid`, digest) for Requests, which finds the vault, unlocks it, and opens the
+/// question only when the core of this iPhone verified the same card.
 @MainActor @Observable
 final class AppleWatchLink {
     /// What the watch said about a Connect code.
@@ -34,9 +38,16 @@ final class AppleWatchLink {
     /// watch, the page says how to install it and keeps the scan off.
     var canAddWatch: Bool { WCSession.isSupported() && isPaired }
 
-    @ObservationIgnored private let delegate = WatchSessionDelegate { state in
-        Task { @MainActor in AppleWatchLink.shared.apply(state) }
-    }
+    @ObservationIgnored private let delegate = WatchSessionDelegate(
+        onChange: { state in
+            Task { @MainActor in AppleWatchLink.shared.apply(state) }
+        },
+        onOpenRun: { locator in await AppleWatchLink.openRun(locator) })
+
+    /// Requests takes Open on iPhone (`QuestionsModel.openFromWatch`); nil until the vault is made.
+    @ObservationIgnored private var runHandler: (@MainActor (WatchRunLocator) -> Void)?
+    /// A locator that came before Requests could take it.
+    @ObservationIgnored private var pendingRun: WatchRunLocator?
 
     private init() {}
 
@@ -60,6 +71,27 @@ final class AppleWatchLink {
         isPaired = state.paired
         isWatchAppInstalled = state.installed
         isReachable = state.reachable
+    }
+
+    /// Requests takes Open on iPhone from now on, and a locator that waited.
+    func setRunHandler(_ handler: @escaping @MainActor (WatchRunLocator) -> Void) {
+        runHandler = handler
+        if let pendingRun {
+            self.pendingRun = nil
+            handler(pendingRun)
+        }
+    }
+
+    /// Open on iPhone from the watch. Nil when Apassy took it (the owner opens Apassy on this
+    /// iPhone), else a sentence for the watch.
+    static func openRun(_ locator: WatchRunLocator) -> String? {
+        guard locator.isWellFormed else { return "Update Apassy on your iPhone and on your watch." }
+        if let handler = shared.runHandler {
+            handler(locator)
+        } else {
+            shared.pendingRun = locator
+        }
+        return nil
     }
 
     /// Send the Connect code to Apassy on the watch, which must be open.

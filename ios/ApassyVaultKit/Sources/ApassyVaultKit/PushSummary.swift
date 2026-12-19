@@ -122,13 +122,13 @@ public enum PushSummary {
 public enum PushSummaryNotification {
     public enum Device: Sendable {
         case iphone
-        /// The watch answers access requests only: a run question says where to answer it.
+        /// The watch lists access requests and run questions (ADR 0051): a run shows the summary
+        /// text of the iPhone. The summary carries no policy; the watch app reads it from the list.
         case watch
     }
 
     /// The key of the sealed summary in the APNs payload.
     public static let payloadKey = "s"
-    public static let watchRunBody = "Answer on your iPhone or Mac"
 
     /// The title and body of a notification whose payload carries a summary that one of `keys`
     /// opens; nil keeps the fixed text ("A question is waiting").
@@ -138,10 +138,13 @@ public enum PushSummaryNotification {
         guard let text = userInfo[payloadKey] as? String,
             let content = PushSummary.open(text, keys: keys, now: now)
         else { return nil }
-        switch (device, content.kind) {
-        case (.watch, .run): return (content.title, watchRunBody)
-        default: return (content.title, content.body)
-        }
+        return texts(of: content, device: device)
+    }
+
+    /// The title and body of an opened summary on `device`: the same on the iPhone and the watch,
+    /// for an access request and a run alike (push-gateway-v1 section 11).
+    static func texts(of content: PushSummary.Content, device: Device) -> (title: String, body: String) {
+        (content.title, content.body)
     }
 }
 

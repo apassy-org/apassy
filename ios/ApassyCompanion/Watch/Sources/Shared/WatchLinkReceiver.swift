@@ -8,7 +8,8 @@ import WatchConnectivity
 /// `[okKey: true]` when the watch took the link, else `[errorKey: <a sentence>]`.
 ///
 /// It also tells the iPhone the connection of this watch (`WatchConnectionReport`, the application
-/// context) for Settings › Devices › Apple Watch.
+/// context) for Settings › Devices › Apple Watch, and sends Open on iPhone of a run question
+/// (`WatchRunLocator`, ADR 0051): where the question is, never what it says.
 ///
 /// WatchConnectivity calls the delegate on a queue of its own; the model runs on the main actor.
 final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
@@ -76,5 +77,45 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
     /// The reply block of WatchConnectivity, called once from the task that handled the message.
     private struct Reply: @unchecked Sendable {
         let send: ([String: Any]) -> Void
+    }
+
+    /// Open on iPhone: send the locator of a run to Apassy on the paired iPhone, which opens the
+    /// question that its own core verified. `unreachable` when the iPhone cannot be reached now:
+    /// the question stays open on the Mac.
+    func openOnIPhone(_ locator: WatchRunLocator) async -> WatchRunHandoffResult {
+        guard WCSession.isSupported() else { return .unreachable }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return .unreachable }
+        let message = locator.message
+        return await withCheckedContinuation { (continuation: CheckedContinuation<WatchRunHandoffResult, Never>) in
+            let once = ResumeOnce(continuation)
+            session.sendMessage(
+                message,
+                replyHandler: { @Sendable reply in
+                    if reply[WatchHandoff.okKey] as? Bool == true {
+                        once.resume(.sent)
+                    } else {
+                        once.resume(.refused(reply[WatchHandoff.errorKey] as? String ?? ""))
+                    }
+                },
+                errorHandler: { @Sendable _ in once.resume(.unreachable) })
+        }
+    }
+
+    /// Resumes the continuation once, whichever handler of WatchConnectivity comes.
+    private final class ResumeOnce: Sendable {
+        private let continuation: Mutex<CheckedContinuation<WatchRunHandoffResult, Never>?>
+
+        init(_ continuation: CheckedContinuation<WatchRunHandoffResult, Never>) {
+            self.continuation = Mutex(continuation)
+        }
+
+        func resume(_ result: WatchRunHandoffResult) {
+            let pending = continuation.withLock { (value: inout CheckedContinuation<WatchRunHandoffResult, Never>?) in
+                defer { value = nil }
+                return value
+            }
+            pending?.resume(returning: result)
+        }
     }
 }

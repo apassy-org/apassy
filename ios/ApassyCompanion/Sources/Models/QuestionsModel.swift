@@ -230,6 +230,9 @@ final class QuestionsModel {
     private(set) var notificationsPending: [String] = []
     /// Counts private notification opens; Requests returns to its refreshed list.
     private(set) var focusRequests = 0
+    /// Counts Open on iPhone from the watch (ADR 0051); Requests opens that question once the core of
+    /// this iPhone verified it.
+    private(set) var watchOpenRequests = 0
     /// The name of this iPhone that a connection gives the Mac, so that two devices are told apart.
     var deviceName: String
     /// The vaults on this iPhone with a questions team whose questions the core does not hold now:
@@ -266,6 +269,8 @@ final class QuestionsModel {
     /// Whether the core lists every vault that it keeps (`QuestionsList.vaults`).
     @ObservationIgnored private var listsEveryVault = false
     @ObservationIgnored private var focusPending = false
+    /// The locator of Open on iPhone that waits for its question, and when it came.
+    @ObservationIgnored private var watchOpen: (locator: WatchRunLocator, at: Date)?
     private var sentAt: [String: Date] = [:]
     @ObservationIgnored private var notificationAuthorization: RequestNotificationAuthorization?
     @ObservationIgnored private var notificationStatusTask: Task<Void, Never>?
@@ -1044,6 +1049,66 @@ final class QuestionsModel {
     }
 
     func unlockPromptClosed() { unlockPrompt = nil }
+
+    // MARK: Open on iPhone (ADR 0051)
+
+    /// How long a locator from the watch waits for its vault to open.
+    static let watchOpenLifetime: TimeInterval = 600
+    static let watchOpenMissingText =
+        "The question from your watch isn't here. Unlock its vault, or answer it on the Mac."
+
+    /// The watch asked to open a run question here. The locator names the team, the asking Mac, the
+    /// `qid` and the digest only: it carries no command, no key, and no authority.
+    func openFromWatch(_ locator: WatchRunLocator) {
+        guard locator.isWellFormed else { return }
+        watchOpen = (locator, now())
+        watchOpenRequests += 1
+    }
+
+    /// A locator of the watch waits for its question.
+    var waitsForWatchOpen: Bool { watchOpen != nil }
+
+    /// The question of `locator` in the list: the same `qid`, digest and asking Mac, in a vault of the
+    /// same questions team. Only a card that the core of this iPhone opened and checked has a digest.
+    func question(for locator: WatchRunLocator) -> RemoteQuestion? {
+        questions.first { question in
+            guard question.qid == locator.qid, let card = question.card, card.digest == locator.digest,
+                card.askerDevice == locator.asker
+            else { return false }
+            return vault(of: question)?.status.teamID == locator.team
+        }
+    }
+
+    /// The question that the watch asked for, from the list as it is: its request identity once the
+    /// list has it, else nil. A locator older than `watchOpenLifetime` is dropped.
+    func pendingWatchOpen() -> String? {
+        guard let pending = watchOpen else { return nil }
+        guard now().timeIntervalSince(pending.at) < Self.watchOpenLifetime else {
+            watchOpen = nil
+            return nil
+        }
+        guard let question = question(for: pending.locator) else { return nil }
+        watchOpen = nil
+        if notice == Self.watchOpenMissingText { notice = nil }
+        return question.requestIdentity
+    }
+
+    /// Open on iPhone: read the list, open the locked vaults whose passphrase Face ID keeps (the
+    /// owner asked for this question on the watch), then find the question. Nil while it is not
+    /// there: it waits for an unlock until it expires, with a line under the list. The question
+    /// stays open on the Mac.
+    func takeWatchOpen() async -> String? {
+        guard watchOpen != nil else { return nil }
+        await refresh()
+        if let identity = pendingWatchOpen() { return identity }
+        guard watchOpen != nil else { return nil }
+        if !faceIDLocked.isEmpty {
+            await unlockFaceIDTapped()
+            if let identity = pendingWatchOpen() { return identity }
+        }
+        if watchOpen != nil, phase == .ready { notice = Self.watchOpenMissingText }
+        return nil
+    }
 
     /// Only an active, unlocked Requests list can replace a foreground banner. A detail or sheet
     /// does not stand in for the list, because the generic payload may concern another request.

@@ -36,7 +36,7 @@ struct ConnectView: View {
                 Label("Waiting for your iPhone", systemImage: "iphone")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                Text("This watch answers access requests only. Your passwords stay on your Mac and iPhone.")
+                Text("This watch answers requests from your agents. Your passwords stay on your Mac and iPhone.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 if let onSample {

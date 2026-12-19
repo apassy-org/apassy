@@ -1,8 +1,8 @@
 import Foundation
 
-// The Apple Watch that answers access requests only (ADR 0039, contract ios-core-v1 section
-// 5.13). The watch has its own relay key, its own answer key, and a questions-only replica
-// vault; it never holds a credential.
+// The Apple Watch that answers access requests (ADR 0039) and run questions (ADR 0051, contract
+// ios-core-v1 section 5.13). The watch has its own relay key, its own answer key, and a
+// questions-only replica vault; it never holds a credential.
 
 /// The vault that the watch answers access requests for.
 public struct WatchVault: Codable, Equatable, Sendable {
@@ -143,6 +143,8 @@ public enum WatchRoute: Hashable, Sendable {
     case request(String)
     /// Its exact identities.
     case identities(String)
+    /// A run question, by `WatchRun.id` (ADR 0051).
+    case run(String)
 }
 
 /// The scene phase of the watch app, without SwiftUI.

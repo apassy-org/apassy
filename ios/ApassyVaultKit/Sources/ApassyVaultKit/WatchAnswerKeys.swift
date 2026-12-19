@@ -15,6 +15,13 @@ public protocol WatchAnswerKeys: Sendable {
     var canSign: Bool { get }
     /// One signature, with its own authentication context.
     func attempt(team: String) -> any WatchSigningAttempt
+    /// One signature with its own authentication context, and the reason of its check of the
+    /// wrist (a run question has its own).
+    func attempt(team: String, reason: String) -> any WatchSigningAttempt
+}
+
+extension WatchAnswerKeys {
+    public func attempt(team: String, reason: String) -> any WatchSigningAttempt { attempt(team: team) }
 }
 
 /// One Allow once signature. The context is new for the attempt and is invalidated after the

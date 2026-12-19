@@ -64,6 +64,19 @@ import Testing
         #expect(PushSummaryNotification.texts(userInfo: ["s": 5], keys: [key], now: before, device: .iphone) == nil)
     }
 
+    /// Since ADR 0051 the watch lists run questions: a run shows the summary text of the iPhone,
+    /// with no "Answer on your iPhone or Mac" in its place.
+    @Test func aRunSummaryShowsTheSameTextOnTheWatch() {
+        let content = PushSummary.Content(
+            team: team, qid: "oKGio6SlpqeoqaqrrK2urw", expiresAt: 1_790_000_400, kind: .run, title: "Run waiting",
+            body: "Claude Code asks to run a command")
+        for device in [PushSummaryNotification.Device.iphone, .watch] {
+            let texts = PushSummaryNotification.texts(of: content, device: device)
+            #expect(texts.title == "Run waiting")
+            #expect(texts.body == "Claude Code asks to run a command")
+        }
+    }
+
     @Test func theTextRules() {
         #expect(PushSummary.validText("Run waiting", maxBytes: 64))
         #expect(!PushSummary.validText("", maxBytes: 64))
