@@ -36,6 +36,8 @@ const PROTOCOL: &str = "apassy-watch-run";
 /// The question key of a record is not the watch's: the replica of the watch never syncs, so
 /// the owner connects it again (not "Sync this vault" of the iPhone).
 const CONNECT_AGAIN: &str = "Connect this watch again to read this question.";
+/// The asking Mac of a record that could not be opened and names no trusted `mac` row.
+const UNKNOWN_MAC: &str = "another Mac";
 /// A preparation lives this long, and a retry of its answer too (section 5.13).
 const PREPARED_SECONDS: u64 = 50;
 /// At most this many answer POSTs for each `qid` (the relay allows 3 per device).
@@ -215,10 +217,26 @@ impl Keys {
     /// The name of the asking Mac that the watch shows: the name of its trusted `mac` row,
     /// never the unsigned name of the card. `watch_card` lists a run only with that row.
     fn asking_mac_name(&self, record: &Record, card: &envelope::Card) -> String {
-        let name = self
-            .asking_mac(&card.asker.device, record.from_device_id)
-            .map_or(record.from_device_name.as_str(), |mac| mac.name.as_str());
-        envelope::shown(name, SHOWN_NAME)
+        match self.asking_mac(&card.asker.device, record.from_device_id) {
+            Some(mac) => envelope::shown(&mac.name, SHOWN_NAME),
+            None => self.relay_mac_name(record.from_device_id),
+        }
+    }
+
+    /// The name for a record that could not be opened: the trusted `mac` row with the relay
+    /// device number of the record, else a fixed text. Never the relay's `from_device_name`,
+    /// which nothing signs.
+    fn relay_mac_name(&self, from_device_id: u64) -> String {
+        self.devices
+            .iter()
+            .find(|device| {
+                device.kind == TrustedDeviceKind::Mac
+                    && device.relay_devices.get(&self.team_id) == Some(&from_device_id)
+            })
+            .map_or_else(
+                || UNKNOWN_MAC.to_owned(),
+                |mac| envelope::shown(&mac.name, SHOWN_NAME),
+            )
     }
 
     /// The run card of `record` for the watch: section 7.3 and check 2 of section 22.8.
@@ -437,7 +455,13 @@ impl Keys {
     fn watch_run(&self, vault_id: &str, record: &Record, at: u64) -> Option<WatchRunOut> {
         match self.watch_card(record) {
             Listed::Other => None,
-            Listed::Problem(problem) => Some(WatchRunOut::problem(vault_id, record, at, problem)),
+            Listed::Problem(problem) => Some(WatchRunOut::problem(
+                vault_id,
+                record,
+                at,
+                problem,
+                self.relay_mac_name(record.from_device_id),
+            )),
             Listed::Run(card) => {
                 let extension = self.run_extension(record, &card.asker.device, &card.digest);
                 Some(WatchRunOut::run(
@@ -524,12 +548,18 @@ struct WatchRunOut {
 }
 
 impl WatchRunOut {
-    fn problem(vault_id: &str, record: &Record, at: u64, problem: &'static str) -> Self {
+    fn problem(
+        vault_id: &str,
+        record: &Record,
+        at: u64,
+        problem: &'static str,
+        asker_name: String,
+    ) -> Self {
         Self {
             vault_id: vault_id.to_owned(),
             qid: record.qid.clone(),
             state: state_of(record, at),
-            asker_name: envelope::shown(&record.from_device_name, SHOWN_NAME),
+            asker_name,
             expires_at: record.expires_at,
             digest: None,
             agent: None,

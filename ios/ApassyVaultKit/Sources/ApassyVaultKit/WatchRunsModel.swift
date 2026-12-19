@@ -476,8 +476,9 @@ public final class WatchRunsModel {
             if !posted { submitted.remove(id) }
             switch code {
             case .tooManyAnswers?, .historyStorageUnavailable?:
-                // An earlier post of this answer may have arrived: never "Answer on the Mac" then.
-                progress[id] = posted ? .sent(kind, at: .now) : .stopped(message)
+                // An earlier post of this answer may have arrived: never "Answer on the Mac"
+                // then, but no claim that it was sent either.
+                progress[id] = posted ? .uncertain(kind) : .stopped(message)
             case .alreadyAnswered?:
                 progress[id] = posted ? .uncertain(kind) : .stopped(message)
             case .answerKeyChanged?:

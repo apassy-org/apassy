@@ -246,8 +246,9 @@ public struct WatchRunSent: Decodable, Sendable {
 // MARK: - Open on iPhone
 
 /// What the watch sends to the paired iPhone for Open on iPhone: where the question is, never what
-/// it says. It carries no command, no key, and no authority; the iPhone finds the vault itself,
-/// unlocks it, and opens the question only when its own core verified the same card.
+/// it says. It carries no command, no key, and no authority; the iPhone finds the vault itself
+/// and opens the question only when its own core verified the same card, after the owner
+/// unlocked that vault.
 public struct WatchRunLocator: Equatable, Hashable, Sendable {
     /// The questions team.
     public let team: String

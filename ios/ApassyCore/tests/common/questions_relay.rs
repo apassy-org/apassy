@@ -907,7 +907,7 @@ fn ended_path(path: &str, code: &str) -> bool {
 fn question_view(question: &StoredQuestion, strip_card_ext: bool) -> Value {
     let mut view = json!({
         "qid": question.qid, "seq": question.seq, "to": question.to,
-        "from_device_id": question.from_device_id, "from_device_name": "MacBook Pro",
+        "from_device_id": question.from_device_id, "from_device_name": "Relay name",
         "key_id": question.key_id, "nonce": question.nonce, "ciphertext": question.ciphertext,
         "created_at": question.created_at, "expires_at": question.expires_at,
         "state": question.state,

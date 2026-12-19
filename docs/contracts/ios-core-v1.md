@@ -794,7 +794,7 @@ Added 2026-11-03. The watch answers ADR 0033 access requests with **Allow once**
 - `vault` is null while `unpaired` or `connecting`. `macs` (the names of the live Mac rows) and `own` are filled only while the replica is open; else `[]` and null.
 - `own.found`: the replica holds the row of this watch. `own.answer_key_matches`: that row has the kind `watch` and an answer key other than its relay key, and it is `answer_key` when the call gives one.
 
-**`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), its run guards (`request-history/watch-run-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes its history key of that vault and the passphrase from the watch keychain.
+**`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), its run guards (`request-history/watch-run-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes every history key of the watch (the watch keeps the keys of its one vault only) and the passphrase from the watch keychain.
 
 New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` has a watch message.
 

@@ -389,7 +389,7 @@ import Testing
         #expect(await service.postedRunAnswers().count == 3)
     }
 
-    @Test func aStopAfterAPostThatMayHaveArrivedSaysSent() async throws {
+    @Test func aStopAfterAPostThatMayHaveArrivedIsNotConfirmed() async throws {
         let run = plainRun()
         let (model, service, _) = try await connected(runs: [run], settles: false)
         let runs = model.requests.runs
@@ -400,10 +400,10 @@ import Testing
             VaultError(.historyStorageUnavailable, "This watch could not save its answer guard. Answer on the Mac."))
         runs.deny(id)
         await runs.answerFinished()
-        // The first post may have arrived: "Sent. Waiting for the Mac to confirm.", never
-        // "Answer on the Mac".
-        #expect(runs.progress[id]?.postedKind == .deny)
-        #expect(runs.currentPhase(for: id) == .sent)
+        // The first post may have arrived: "Not confirmed", never "Answer on the Mac", and
+        // no claim that it was sent.
+        #expect(runs.progress[id] == .uncertain(.deny))
+        #expect(runs.currentPhase(for: id) == .notConfirmed)
     }
 
     // MARK: - The receipt

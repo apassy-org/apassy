@@ -9,8 +9,9 @@ import WatchConnectivity
 /// The iPhone only passes the code on. It never uses the link and never keeps it.
 ///
 /// It also takes Open on iPhone of a run question from the watch (ADR 0051): a `WatchRunLocator`
-/// (team, asker, `qid`, digest) for Requests, which finds the vault, unlocks it, and opens the
-/// question only when the core of this iPhone verified the same card.
+/// (team, asker, `qid`, digest) for Requests, which finds the vault and opens the question only
+/// when the core of this iPhone verified the same card; a locked vault waits for the owner's
+/// own unlock.
 @MainActor @Observable
 final class AppleWatchLink {
     /// What the watch said about a Connect code.
