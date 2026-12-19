@@ -39,6 +39,11 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     private struct Waited: Decodable, Sendable { var changed: Bool }
 
     private let core: CorePointer
+    // Owns the callback's unretained context until core_free has returned.
+    private let historyKeyStore: KeychainHistoryKeyStore
+    /// The private `request-history/` folder is made, is no symlink, and is out of backups: the
+    /// core may keep its access and run guards (`request_guard_storage_ready`).
+    let guardStorageReady: Bool
     /// `networkProblem`: the line of the transport after the last `connectStart` that could not
     /// reach the relay.
     private let lastProblem = Mutex<String?>(nil)
@@ -47,25 +52,59 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     /// - Parameters:
     ///   - dataDirectory: the data folder of the watch app (its replica vault and state).
     ///   - deviceName: the name of the watch, when a link names none.
-    public init(dataDirectory: URL, deviceName: String) throws {
+    ///   - historyKeyStore: the keys of the access and run guards; a fake-backed store in tests.
+    public init(dataDirectory: URL, deviceName: String,
+                historyKeyStore: KeychainHistoryKeyStore = .forThisWatch()) throws {
         #if os(watchOS)
             URLSessionCoreTransport.install()
         #endif
+        self.historyKeyStore = historyKeyStore
+        // As CoreVaultService (contract section 12): the guards may be kept only in a private
+        // local folder out of backups. Without it every answer fails with
+        // `history_storage_unavailable`, and nothing is sent.
+        let ready = Self.prepareGuardStorage(in: dataDirectory)
+        self.guardStorageReady = ready
         let config: [String: Any] = [
             "data_dir": dataDirectory.path(percentEncoded: false),
             "role": "watch",
-            // The access guards live in the data folder, which the app excludes from backups.
-            "request_guard_storage_ready": true,
+            "request_guard_storage_ready": ready,
+            // The access history of section 5.13, under the same keys.
+            "request_history_enabled": ready,
             "device_name": deviceName,
         ]
         let text = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
-        guard let core = text.withCString({ apassy_core_new($0) }) else {
+        let pointer = text.withCString { config in
+            apassy_core_new_with_history_key_provider(
+                config, CoreWire.historyKeyProvider, Unmanaged.passUnretained(historyKeyStore).toOpaque())
+        }
+        guard let core = pointer else {
             throw VaultError(.internal, "The vault core did not start.")
         }
         self.core = CorePointer(raw: core)
     }
 
-    deinit { apassy_core_free(core.raw) }
+    deinit {
+        withExtendedLifetime(historyKeyStore) {
+            apassy_core_free(core.raw)
+        }
+    }
+
+    /// Makes `request-history/` (mode 0700) and checks that it is a real folder out of backups.
+    private static func prepareGuardStorage(in dataDirectory: URL) -> Bool {
+        do {
+            var directory = dataDirectory.appending(path: "request-history", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            let resource = try directory.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            guard resource.isSymbolicLink != true, resource.isDirectory == true else { return false }
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try directory.setResourceValues(values)
+            return try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+        } catch {
+            return false
+        }
+    }
 
     private func call<R: Decodable & Sendable>(_ op: String, _ params: [String: Any] = [:], as: R.Type = R.self)
         async throws -> R
@@ -106,7 +145,11 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
 
     public func connectCancel() async throws { try await call(Op.connectCancel) }
 
-    public func forget() async throws { try await call(Op.forget) }
+    /// The core deletes the replica, its guards and its history; then the keys of those guards go.
+    public func forget() async throws {
+        try await call(Op.forget)
+        historyKeyStore.deleteAll()
+    }
 
     // MARK: - The replica vault
 

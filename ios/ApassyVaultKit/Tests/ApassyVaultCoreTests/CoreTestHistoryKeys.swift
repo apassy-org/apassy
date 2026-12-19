@@ -8,6 +8,7 @@ final class CoreTestHistoryKeys: @unchecked Sendable {
         let readVaultIDs: [String]
         let createdVaultIDs: [String]
         let generationCount: Int
+        let deleteAllCount: Int
     }
 
     private let lock = NSLock()
@@ -15,11 +16,12 @@ final class CoreTestHistoryKeys: @unchecked Sendable {
     private var readVaultIDs: [String] = []
     private var createdVaultIDs: [String] = []
     private var generationCount = 0
+    private var deleteAllCount = 0
 
     var snapshot: Snapshot {
         lock.withLock {
             Snapshot(readVaultIDs: readVaultIDs, createdVaultIDs: createdVaultIDs,
-                     generationCount: generationCount)
+                     generationCount: generationCount, deleteAllCount: deleteAllCount)
         }
     }
 
@@ -40,6 +42,11 @@ final class CoreTestHistoryKeys: @unchecked Sendable {
             lock.withLock {
                 generationCount += 1
                 return Data(repeating: UInt8(truncatingIfNeeded: generationCount), count: 32)
+            }
+        }, deleteAll: { [self] in
+            lock.withLock {
+                deleteAllCount += 1
+                keys.removeAll()
             }
         }))
     }
