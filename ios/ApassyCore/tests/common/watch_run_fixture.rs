@@ -140,7 +140,9 @@ pub(super) fn post_run(
     expires_at: u64,
     ext: Ext<'_>,
 ) -> Posted {
-    let card = Card::from_run(qid, ASKER, "MacBook Pro", now(), run);
+    // The card names the Mac otherwise than its trusted row ("MacBook Pro"): the card's name is
+    // not signed, and the watch shows the row's.
+    let card = Card::from_run(qid, ASKER, "Unsigned card name", now(), run);
     let plaintext = card.to_plaintext().unwrap();
     let card_aad = aad(&[
         "apassy-question-v1",

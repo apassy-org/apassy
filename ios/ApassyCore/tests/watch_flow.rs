@@ -951,7 +951,8 @@ fn a_paired_watch_answers_run_questions_under_a_signed_policy() {
     assert_eq!(
         run["receipt"],
         json!({"outcome": "approved", "device_name": "Test Watch", "device_kind": "watch",
-               "kind": "approve", "at": run["receipt"]["at"], "replaced_by": null})
+               "kind": "approve", "at": run["receipt"]["at"], "replaced_by": null,
+               "by_this_device": true})
     );
     assert_eq!(listed[&deny_only.qid]["receipt"], Value::Null);
     // The reserved null hash, another hash, and another signer are not confirmed.
@@ -972,19 +973,21 @@ fn a_paired_watch_answers_run_questions_under_a_signed_policy() {
         );
         assert_eq!(runs(&p.watch)[&deny_only.qid]["receipt"], Value::Null);
     }
+    // Answered by another device: `by_this_device` compares the signed `answered_by`
+    // with the row of this watch, not the device kind.
     settle_v2(
         &mac.relay,
         &deny_only,
         &mac.key,
         SettleOutcome::Denied,
-        &p.row.uuid,
+        "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d",
         "deny",
         deny_only.hash,
     );
-    assert_eq!(
-        runs(&p.watch)[&deny_only.qid]["receipt"]["outcome"],
-        "denied"
-    );
+    let receipt = &runs(&p.watch)[&deny_only.qid]["receipt"];
+    assert_eq!(receipt["outcome"], "denied");
+    assert_eq!(receipt["device_kind"], "watch");
+    assert_eq!(receipt["by_this_device"], false);
     // A settled run takes no answer.
     let (code, message) = failure(
         &p.watch,
@@ -1329,6 +1332,35 @@ fn the_watch_posts_a_run_answer_at_most_three_times_and_keeps_the_guard() {
     // Forget removes the guard file with the replica.
     call(&p.watch, json!({"op": "watch_forget"}));
     assert!(!file.exists());
+}
+
+#[test]
+fn an_answer_that_the_relay_took_is_sent_when_its_guard_cannot_be_marked() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let posted = post_run(
+        &mac.relay,
+        &qid_of(0x75),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    let prepared = prepare(&p, &posted, "deny");
+    let send = answer_request(&p, &posted, "deny", &prepared).to_string();
+    mac.relay.hold_answer_replies(true);
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| p.watch.call(&send));
+        mac.relay.wait_for_accepted_answer();
+        // The guard storage fails after the relay took the POST.
+        p.keys.set_unavailable(true);
+        mac.relay.hold_answer_replies(false);
+        let answer: Value = serde_json::from_str(&pending.join().unwrap()).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["result"], json!({"sent": true, "receipt": null}));
+    });
+    p.keys.set_unavailable(false);
+    assert_eq!(mac.relay.answer_post_attempts(), 1);
+    assert_eq!(mac.relay.answers().len(), 1);
 }
 
 #[test]

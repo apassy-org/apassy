@@ -205,7 +205,7 @@ public enum WatchPreview {
         let receipt = WatchRunReceipt(
             outcome: kind == .deny ? "denied" : "approved", deviceName: byWatch ? deviceName : "Synthetic iPhone",
             deviceKind: byWatch ? "watch" : "iphone", kind: byWatch ? kind.rawValue : (kind == .deny ? "deny" : "approve_once"),
-            at: UInt64(Date.now.timeIntervalSince1970))
+            at: UInt64(Date.now.timeIntervalSince1970), byThisDevice: byWatch)
         return WatchRun(
             vaultID: run.vaultID, qid: run.qid, state: "settled", askerName: run.askerName, expiresAt: run.expiresAt,
             digest: run.digest, agent: run.agent, action: run.action, production: run.production, problem: run.problem,

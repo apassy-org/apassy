@@ -56,7 +56,7 @@ import Testing
         let ended = WatchPreview.run(
             number: 3, policy: WatchPreview.policy(), state: "expired", created: now - 500, expires: now - 100)
         let unreadable = WatchPreview.run(
-            number: 4, policy: nil, problem: "Sync this vault to read this question.", created: now - 5, expires: now + 200)
+            number: 4, policy: nil, problem: "Connect this watch again to read this question.", created: now - 5, expires: now + 200)
         let (model, _, _) = try await connected(runs: [run, ended, unreadable], requests: [request], keys: keys)
         let requests = model.requests
         #expect(requests.rows.map(\.id) == [request.id])
@@ -65,7 +65,7 @@ import Testing
         // unreadable run cannot be answered, so it is with the ended ones.
         #expect(requests.inbox.map(\.id) == [request.id, run.run.id, unreadable.run.id, ended.run.id])
         #expect(requests.expiries.count == 4)
-        #expect(requests.runs.currentPhase(for: unreadable.run.id) == .problem("Sync this vault to read this question."))
+        #expect(requests.runs.currentPhase(for: unreadable.run.id) == .problem("Connect this watch again to read this question."))
         #expect(WatchRunText.rowStatus(unreadable.run, at: .now) == "Can't read this question")
         #expect(WatchRunText.title(unreadable.run) == "A question from Studio Mac")
         #expect(requests.runs.currentPhase(for: ended.run.id) == .expired)
@@ -389,6 +389,23 @@ import Testing
         #expect(await service.postedRunAnswers().count == 3)
     }
 
+    @Test func aStopAfterAPostThatMayHaveArrivedSaysSent() async throws {
+        let run = plainRun()
+        let (model, service, _) = try await connected(runs: [run], settles: false)
+        let runs = model.requests.runs
+        let id = run.run.id
+        await runs.open(id)
+        await service.failNextRunAnswer(VaultError(.relayUnreachable, "The relay can't be reached."))
+        await service.failNextRunAnswer(
+            VaultError(.historyStorageUnavailable, "This watch could not save its answer guard. Answer on the Mac."))
+        runs.deny(id)
+        await runs.answerFinished()
+        // The first post may have arrived: "Sent. Waiting for the Mac to confirm.", never
+        // "Answer on the Mac".
+        #expect(runs.progress[id]?.postedKind == .deny)
+        #expect(runs.currentPhase(for: id) == .sent)
+    }
+
     // MARK: - The receipt
 
     @Test func onlyAVerifiedReceiptSaysAnsweredOn() async throws {
@@ -422,7 +439,8 @@ import Testing
             Issue.record("not a result")
             return
         }
-        #expect(result.outcome == .allowedOnce && result.answeredOn == "Synthetic iPhone" && !result.byThisWatch)
+        // An iPhone's approval is "Allowed": "Allowed once" is a watch's Allow Once only.
+        #expect(result.outcome == .allowed && result.answeredOn == "Synthetic iPhone" && !result.byThisWatch)
         #expect(!runs.isConfirmedHere(settled.id))
     }
 }

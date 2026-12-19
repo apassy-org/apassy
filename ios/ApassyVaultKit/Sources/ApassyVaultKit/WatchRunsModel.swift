@@ -92,7 +92,7 @@ public final class WatchRunsModel {
     /// The Mac confirmed an answer that this watch sent (the success haptic).
     public func isConfirmedHere(_ id: String) -> Bool {
         guard let receipt = run(id)?.receipt else { return false }
-        return WatchRunRules.result(of: receipt, progress: progress[id]).byThisWatch
+        return WatchRunRules.result(of: receipt).byThisWatch
     }
 
     /// The times when a screen changes by itself: the expiry, and the end of the wait for a
@@ -240,7 +240,8 @@ public final class WatchRunsModel {
     }
 
     /// Cancel a signature and drop what the screens show: the scene went to the background, the
-    /// watch was removed, or it locked. Sent answers stay known. The core drops its preparations.
+    /// watch was removed, or it locked. Sent answers stay known. The core drops its preparations on
+    /// the suspend, the lock, or the removal.
     public func clearSensitive() {
         cancelSigning()
         listGeneration += 1
@@ -251,8 +252,8 @@ public final class WatchRunsModel {
         notice = nil
         hasKey = false
         progress = progress.filter { $0.value.postedKind != nil }
-        let service = service
-        Task { await service.watchRunCancelPrepared() }
+        // No call of its own: the suspend, the lock, or the removal that comes with this drops the
+        // preparations of the core. A late cancel could drop a fresh preparation after the return.
     }
 
     /// Forget everything, the sent answers too (the watch was removed on this watch).
@@ -348,8 +349,14 @@ public final class WatchRunsModel {
         }
         busyID = nil
         if hadAttempt {
+            // Only the preparation of the cancelled attempt: a new answer that started in the
+            // meantime keeps its own.
             let service = service
-            Task { await service.watchRunCancelPrepared() }
+            let mine = generation
+            Task { [weak self] in
+                guard let self, mine == self.generation else { return }
+                await service.watchRunCancelPrepared()
+            }
         }
     }
 
@@ -469,7 +476,8 @@ public final class WatchRunsModel {
             if !posted { submitted.remove(id) }
             switch code {
             case .tooManyAnswers?, .historyStorageUnavailable?:
-                progress[id] = .stopped(message)
+                // An earlier post of this answer may have arrived: never "Answer on the Mac" then.
+                progress[id] = posted ? .sent(kind, at: .now) : .stopped(message)
             case .alreadyAnswered?:
                 progress[id] = posted ? .uncertain(kind) : .stopped(message)
             case .answerKeyChanged?:

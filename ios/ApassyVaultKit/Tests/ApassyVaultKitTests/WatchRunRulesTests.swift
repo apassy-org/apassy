@@ -38,7 +38,7 @@ import Testing
               "receipt": null},
              {"vault_id": "v1", "qid": "AAECAwQFBgcICQoLDA0ODw", "state": "open", "asker_name": "MacBook Pro",
               "expires_at": 1790000300, "digest": null, "agent": null, "action": null, "production": null,
-              "problem": "Sync this vault to read this question.", "policy": null, "receipt": null}]}
+              "problem": "Connect this watch again to read this question.", "policy": null, "receipt": null}]}
             """
         let snapshot = try JSONDecoder().decode(WatchRunsSnapshot.self, from: Data(json.utf8))
         #expect(snapshot.protocolName == "apassy-watch-run" && snapshot.version == 1)
@@ -50,7 +50,7 @@ import Testing
         #expect(policy.policyHash == "af45" && policy.flags == ["secret_output"])
         #expect(policy.warnings.count == 2)
         let problem = snapshot.runs[1]
-        #expect(problem.problem == "Sync this vault to read this question.")
+        #expect(problem.problem == "Connect this watch again to read this question.")
         #expect(problem.digest == nil && problem.policy == nil && problem.receipt == nil)
     }
 
@@ -152,14 +152,19 @@ import Testing
     // MARK: - The results
 
     @Test func aVerifiedReceiptGivesTheResult() {
-        func result(_ outcome: String, kind: String?, device: String = "iphone", progress: WatchRunProgress? = nil)
+        func result(_ outcome: String, kind: String?, device: String = "iphone", byThisDevice: Bool = false)
             -> WatchRunResult
         {
             WatchRunRules.result(
-                of: WatchRunReceipt(outcome: outcome, deviceName: "Rafał’s iPhone", deviceKind: device, kind: kind, at: seconds),
-                progress: progress)
+                of: WatchRunReceipt(
+                    outcome: outcome, deviceName: "Rafał’s iPhone", deviceKind: device, kind: kind, at: seconds,
+                    byThisDevice: byThisDevice))
         }
-        #expect(result("approved", kind: "approve_once").outcome == .allowedOnce)
+        // "Allowed once" is a watch's Allow Once only (relay-questions-v1 section 22.7).
+        #expect(result("approved", kind: "approve", device: "watch").outcome == .allowedOnce)
+        #expect(result("approved", kind: "approve_once").outcome == .allowed)
+        #expect(result("approved", kind: "approve").outcome == .allowed)
+        #expect(result("approved", kind: "approve", device: "mac").headline == "Allowed")
         #expect(result("approved", kind: "approve_in_project").outcome == .allowed)
         #expect(result("denied", kind: "deny").outcome == .denied)
         #expect(result("timed_out", kind: nil).outcome == .expired)
@@ -167,18 +172,19 @@ import Testing
         #expect(result("invalidated", kind: nil).outcome == .invalidated)
         #expect(result("something new", kind: nil).outcome == .invalidated)
         #expect(result("denied", kind: "deny").answeredOn == "Rafał’s iPhone")
-        // This watch: the same kind, from a watch.
-        let mine = result("approved", kind: "approve", device: "watch", progress: .sent(.approve, at: now))
+        // This watch: only when the core found this watch in the signed `answered_by`.
+        let mine = result("approved", kind: "approve", device: "watch", byThisDevice: true)
         #expect(mine.byThisWatch && mine.answeredOn == "This watch" && mine.headline == "Allowed once")
-        #expect(!result("approved", kind: "approve", device: "watch", progress: .sent(.deny, at: now)).byThisWatch)
+        let otherWatch = result("approved", kind: "approve", device: "watch")
+        #expect(!otherWatch.byThisWatch && otherWatch.answeredOn == "Rafał’s iPhone")
         let receipt = WatchRunReceipt(outcome: "approved", deviceName: "Mac\u{202E}evil", deviceKind: "mac", kind: "approve_once", at: seconds)
-        #expect(WatchRunRules.result(of: receipt, progress: nil).answeredOn == "Mac\\u{202e}evil")
+        #expect(WatchRunRules.result(of: receipt).answeredOn == "Mac\\u{202e}evil")
         let settled = run(state: "settled", receipt: receipt)
         guard case .result = WatchRunRules.phase(of: settled, cardLoaded: false, progress: nil, allowBlock: nil, at: now) else {
             Issue.record("not a result")
             return
         }
-        #expect(WatchRunText.rowStatus(settled, at: now) == "Allowed once")
+        #expect(WatchRunText.rowStatus(settled, at: now) == "Allowed")
     }
 
     // MARK: - Open on iPhone

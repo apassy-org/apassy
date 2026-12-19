@@ -62,10 +62,13 @@ public struct WatchRunReceipt: Decodable, Equatable, Sendable {
     public let kind: String?
     public let at: UInt64
     public let replacedBy: String?
+    /// The core found the UUID of this watch's row in the signed `answered_by`. Missing (an older
+    /// core): false.
+    public let byThisDevice: Bool
 
     public init(
         outcome: String, deviceName: String? = nil, deviceKind: String? = nil, kind: String? = nil, at: UInt64,
-        replacedBy: String? = nil
+        replacedBy: String? = nil, byThisDevice: Bool = false
     ) {
         self.outcome = outcome
         self.deviceName = deviceName
@@ -73,6 +76,7 @@ public struct WatchRunReceipt: Decodable, Equatable, Sendable {
         self.kind = kind
         self.at = at
         self.replacedBy = replacedBy
+        self.byThisDevice = byThisDevice
     }
 
     enum CodingKeys: String, CodingKey {
@@ -80,7 +84,23 @@ public struct WatchRunReceipt: Decodable, Equatable, Sendable {
         case deviceName = "device_name"
         case deviceKind = "device_kind"
         case replacedBy = "replaced_by"
+        case byThisDevice = "by_this_device"
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try container.decode(String.self, forKey: .outcome)
+        deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
+        deviceKind = try container.decodeIfPresent(String.self, forKey: .deviceKind)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind)
+        at = try container.decode(UInt64.self, forKey: .at)
+        replacedBy = try container.decodeIfPresent(String.self, forKey: .replacedBy)
+        byThisDevice = try container.decodeIfPresent(Bool.self, forKey: .byThisDevice) ?? false
+    }
+
+    /// A watch's Allow Once (relay-questions-v1 section 22.7): `approve` from a watch. Every other
+    /// approval, of an iPhone or a Mac, is "Allowed".
+    public var isWatchAllowOnce: Bool { outcome == "approved" && deviceKind == "watch" && kind == "approve" }
 }
 
 /// One run question in the list of the watch (`WatchRun`). With a `problem`, the digest, the
@@ -97,7 +117,7 @@ public struct WatchRun: Decodable, Equatable, Identifiable, Sendable {
     public let action: String?
     /// The run or any item is production.
     public let production: Bool?
-    /// Why the question cannot be read ("Sync this vault to read this question." …), or nil.
+    /// Why the question cannot be read ("Connect this watch again to read this question." …), or nil.
     public let problem: String?
     public let policy: WatchRunPolicy?
     public let receipt: WatchRunReceipt?
@@ -420,7 +440,7 @@ public enum WatchRunRules {
         of run: WatchRun?, cardLoaded: Bool, progress: WatchRunProgress?, allowBlock: String?, at now: Date
     ) -> WatchRunPhase {
         guard let run else { return .unavailable }
-        if let receipt = run.receipt { return .result(result(of: receipt, progress: progress)) }
+        if let receipt = run.receipt { return .result(result(of: receipt)) }
         if let problem = run.problem { return .problem(WatchRequestText.escaped(problem)) }
         let expired = isExpired(run, at: now)
         var failure: String?
@@ -457,19 +477,18 @@ public enum WatchRunRules {
         return .decide(allowOnce: true, notes: notes)
     }
 
-    /// The confirmed result. It is "by this watch" when this watch posted the same kind and a
-    /// watch answered: the receipt has no identity of this watch to compare.
-    public static func result(of receipt: WatchRunReceipt, progress: WatchRunProgress?) -> WatchRunResult {
+    /// The confirmed result. It is "by this watch" only when the core found this watch in the
+    /// signed `answered_by` (`byThisDevice`).
+    public static func result(of receipt: WatchRunReceipt) -> WatchRunResult {
         let outcome: WatchRunResult.Outcome =
             switch receipt.outcome {
-            case "approved": ["approve", "approve_once"].contains(receipt.kind ?? "") ? .allowedOnce : .allowed
+            case "approved": receipt.isWatchAllowOnce ? .allowedOnce : .allowed
             case "denied": .denied
             case "timed_out": .expired
             case "replaced": .replaced
             default: .invalidated
             }
-        let byThisWatch =
-            progress?.postedKind.map { $0.rawValue == receipt.kind } == true && receipt.deviceKind == "watch"
+        let byThisWatch = receipt.byThisDevice
         let answeredOn = byThisWatch ? "This watch" : receipt.deviceName.map(WatchRequestText.escaped)
         return WatchRunResult(outcome: outcome, answeredOn: answeredOn, byThisWatch: byThisWatch)
     }
@@ -513,7 +532,7 @@ public enum WatchRunText {
 
     public static func askedOn(_ run: WatchRun) -> String { "Asked on \(mac(run))" }
 
-    /// The time left, as a static time (no countdown).
+    /// The time when it expires, as a static time (no countdown).
     public static func until(_ run: WatchRun) -> String { "Until \(WatchRequestText.time(run.expiresAt))" }
 
     public static func notConfirmed(_ run: WatchRun) -> String { "Not confirmed. Check on \(mac(run))." }
@@ -543,7 +562,7 @@ public enum WatchRunText {
     /// The status of a row: "Until <time>", or how it ended.
     public static func rowStatus(_ run: WatchRun, at date: Date) -> String {
         if let receipt = run.receipt {
-            return WatchRunRules.result(of: receipt, progress: nil).headline
+            return WatchRunRules.result(of: receipt).headline
         }
         if run.problem != nil { return "Can't read this question" }
         if WatchRunRules.isExpired(run, at: date) { return "Expired" }

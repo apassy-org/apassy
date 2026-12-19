@@ -33,6 +33,9 @@ use serde_json::Value;
 
 /// The protocol name of the answers of the run calls.
 const PROTOCOL: &str = "apassy-watch-run";
+/// The question key of a record is not the watch's: the replica of the watch never syncs, so
+/// the owner connects it again (not "Sync this vault" of the iPhone).
+const CONNECT_AGAIN: &str = "Connect this watch again to read this question.";
 /// A preparation lives this long, and a retry of its answer too (section 5.13).
 const PREPARED_SECONDS: u64 = 50;
 /// At most this many answer POSTs for each `qid` (the relay allows 3 per device).
@@ -209,13 +212,22 @@ impl Keys {
         })
     }
 
+    /// The name of the asking Mac that the watch shows: the name of its trusted `mac` row,
+    /// never the unsigned name of the card. `watch_card` lists a run only with that row.
+    fn asking_mac_name(&self, record: &Record, card: &envelope::Card) -> String {
+        let name = self
+            .asking_mac(&card.asker.device, record.from_device_id)
+            .map_or(record.from_device_name.as_str(), |mac| mac.name.as_str());
+        envelope::shown(name, SHOWN_NAME)
+    }
+
     /// The run card of `record` for the watch: section 7.3 and check 2 of section 22.8.
     fn watch_card(&self, record: &Record) -> Listed {
         let Some((key_id, key)) = &self.key else {
-            return Listed::Problem(SYNC_FIRST);
+            return Listed::Problem(CONNECT_AGAIN);
         };
         if *key_id != record.key_id {
-            return Listed::Problem(SYNC_FIRST);
+            return Listed::Problem(CONNECT_AGAIN);
         }
         let (Some(nonce), Some(ciphertext)) =
             (decode_b64u(&record.nonce), decode_b64u(&record.ciphertext))
@@ -401,16 +413,24 @@ impl Keys {
         record: &Record,
         card: &envelope::Card,
         extension: Option<&Verified>,
-    ) -> Option<SettleOut> {
+    ) -> Option<RunReceiptOut> {
         let plaintext = self.settle_plaintext(record)?;
-        self.signed_settle(
+        let settle = self.signed_settle(
             record,
             &plaintext,
             &card.asker.device,
             &card.digest,
             extension,
-        )
-        .map(|settle| settle_out(settle_view(settle)))
+        )?;
+        // The signed `answered_by` is the UUID of the row of this watch.
+        let by_this_device = settle
+            .answered_by
+            .as_deref()
+            .is_some_and(|by| self.own.as_ref().is_some_and(|own| own.uuid == by));
+        Some(RunReceiptOut {
+            settle: settle_out(settle_view(settle)),
+            by_this_device,
+        })
     }
 
     /// The run of `record` as the watch lists it, or `None` for a record of another kind.
@@ -425,6 +445,7 @@ impl Keys {
                     record,
                     at,
                     &card,
+                    self.asking_mac_name(record, &card),
                     extension.as_ref(),
                     self.run_receipt(record, &card, extension.as_ref()),
                 ))
@@ -468,6 +489,15 @@ impl PolicyOut {
     }
 }
 
+/// The receipt of a run (`WatchRunReceipt`): the verified settle v2, and whether its signed
+/// `answered_by` is this watch.
+#[derive(Serialize)]
+struct RunReceiptOut {
+    #[serde(flatten)]
+    settle: SettleOut,
+    by_this_device: bool,
+}
+
 /// A run of the watch (`WatchRun`, ios-core-v1 section 5.13).
 #[derive(Serialize)]
 struct WatchRunOut {
@@ -487,7 +517,7 @@ struct WatchRunOut {
     /// `allow_once`. Without it: Open on iPhone only.
     policy: Option<PolicyOut>,
     /// From a verified settle v2 only.
-    receipt: Option<SettleOut>,
+    receipt: Option<RunReceiptOut>,
     /// The display card, of `watch_run_open` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     card: Option<CardOut>,
@@ -512,19 +542,21 @@ impl WatchRunOut {
         }
     }
 
+    /// `asker_name`: [`Keys::asking_mac_name`], from the trusted row.
     fn run(
         vault_id: &str,
         record: &Record,
         at: u64,
         card: &envelope::Card,
+        asker_name: String,
         extension: Option<&Verified>,
-        receipt: Option<SettleOut>,
+        receipt: Option<RunReceiptOut>,
     ) -> Self {
         Self {
             vault_id: vault_id.to_owned(),
             qid: record.qid.clone(),
             state: state_of(record, at),
-            asker_name: envelope::shown(&card.asker.name, SHOWN_NAME),
+            asker_name,
             expires_at: record.expires_at,
             digest: Some(card.digest.clone()),
             agent: Some(envelope::shown(&card.run.agent, SHOWN_NAME)),
@@ -820,6 +852,7 @@ impl Core {
             &record,
             now(),
             &card,
+            using.keys.asking_mac_name(&record, &card),
             extension.as_ref(),
             receipt,
         );
@@ -1057,9 +1090,9 @@ impl Core {
             .keys
             .key
             .as_ref()
-            .ok_or_else(|| unreadable(SYNC_FIRST))?;
+            .ok_or_else(|| unreadable(CONNECT_AGAIN))?;
         if *key_id != answerable.record.key_id {
-            return Err(unreadable(SYNC_FIRST));
+            return Err(unreadable(CONNECT_AGAIN));
         }
         {
             // The context, the preparation, and the guard, together: a lock or a new
@@ -1160,7 +1193,10 @@ impl Core {
             });
         drop(state);
         self.drop_prepared(&vault_id, &input.qid);
-        marked?;
+        // The relay took the answer: it is sent, also when the guard could not mark it. The
+        // reserved attempts still bound the POSTs of this `qid`; an error here would tell the
+        // owner that nothing arrived.
+        let _ = marked;
         Ok(ok(&json!({"sent": true, "receipt": null})))
     }
 
@@ -1582,7 +1618,7 @@ mod tests {
         other_key.key_id = "0123456789abcdef".into();
         assert!(matches!(
             keys.watch_card(&other_key),
-            Listed::Problem(SYNC_FIRST)
+            Listed::Problem(CONNECT_AGAIN)
         ));
         // Without an extension: a run with no policy, and no settle v2 to check.
         let Listed::Run(card) = keys.watch_card(&run) else {

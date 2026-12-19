@@ -301,7 +301,7 @@ verify"). It cannot verify the second tap either.
 
 - Order of the controls: **Deny** first, then **Allow Once** when the signed policy is
   `allow_once`, then **Open on iPhone**. A Deny-only card has Deny and Open on iPhone.
-- At the top: the agent, the asking Mac, and the time left.
+- At the top: the agent, the asking Mac, and the time when it expires.
 - A **Production** badge when the run or any item is production.
 - One warning line for each flag, with the words of the table of decision 5 (for example
   `secret_output`: "The command could print the secret."), and for an unclear command ("Apassy
