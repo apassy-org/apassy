@@ -100,7 +100,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::action_kind::{ActionKind, classify, classify_certain};
+use super::action_kind::{ActionKind, action_known, classify, classify_certain};
 use super::approvals::{
     AnswerChoice, AnswerKind, ApprovalOutcome, CheckMethod, EvaluationChoice, PendingRun,
     QuestionInfo, QuestionItem, QuestionRefusal, Settled, action_words, baseline_of,
@@ -1938,6 +1938,11 @@ fn run_inner(
                 items: question_items,
                 valid_answers: valid,
                 flags: analysis.flags.clone(),
+                // The certainty of the argv alone, apart from `certain` above (which
+                // reads the flags too, for the production allowance).
+                action_known: action_known(request.command),
+                mail: false,
+                capture: false,
             },
         };
         // The answer time of the decision log (schema 27) starts with the question.

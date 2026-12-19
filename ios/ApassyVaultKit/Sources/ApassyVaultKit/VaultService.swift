@@ -95,6 +95,9 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case alreadyConnected = "already_connected"
         /// The Mac that confirmed the watch wrote no answer key for it: update Apassy on the Mac.
         case macUpdateNeeded = "mac_update_needed"
+        /// A run question that this watch cannot answer (ADR 0051): no `allow_once` policy, another
+        /// preparation, or another refusal of the core.
+        case runUnavailable = "run_unavailable"
     }
 
     public var code: Code

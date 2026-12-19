@@ -87,3 +87,132 @@ struct AnswerControlsView: View {
             .foregroundStyle(.secondary)
     }
 }
+
+/// The answers of a run and their state (ADR 0051, "The watch card"), after its facts. Deny first,
+/// then Allow Once when the signed policy allows it, then Open on iPhone. Deny never needs a check
+/// of the wrist; neither answer is selected when the screen opens. A run that is not open has no
+/// answer.
+struct RunAnswerControlsView: View {
+    let run: WatchRun
+    let phase: WatchRunPhase
+    let handoff: WatchRunHandoffState?
+    /// The facts are hidden (the scene is not active, or Always On): the buttons are off too, with
+    /// the one condition of `RunDetailView`, so nothing is answered without its facts.
+    let hidden: Bool
+    let onDeny: () -> Void
+    let onAllowOnce: () -> Void
+    let onOpenOnIPhone: () -> Void
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            switch phase {
+            case .loading:
+                ProgressView()
+            case .problem(let message):
+                Text(verbatim: message)
+                    .font(.footnote)
+            case .openOnIPhoneOnly(let notes):
+                notesView(notes)
+                openOnIPhoneButton(enabled: !hidden)
+            case .decide(let allowOnce, let notes):
+                notesView(notes)
+                buttons(allowOnce: allowOnce, enabled: !hidden)
+                if allowOnce { footnote }
+            case .confirm:
+                // The confirmation screen takes the place of the card (`RunDetailView`).
+                EmptyView()
+            case .checkingWrist:
+                Label(WatchRequestText.checkingWrist, systemImage: "applewatch")
+                    .font(.footnote)
+                buttons(allowOnce: true, enabled: false)
+            case .sending:
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .frame(width: 20, height: 20)
+                    Text(WatchRequestText.sending)
+                }
+            case .sent:
+                Text(WatchRunText.sent)
+            case .notConfirmed:
+                Text(verbatim: WatchRunText.notConfirmed(run))
+                    .privacySensitive()
+            case .answerElsewhere(let message):
+                Text(verbatim: message)
+                    .font(.footnote)
+                openOnIPhoneButton(enabled: !hidden)
+            case .ended:
+                Text(verbatim: WatchRunText.ended(run))
+                    .privacySensitive()
+            case .expired:
+                Text(WatchRunText.expired)
+            case .result(let result):
+                RunResultView(result: result, mac: WatchRunText.mac(run), onDone: onDone)
+            case .unavailable:
+                Text(WatchRunText.unavailable)
+            }
+            handoffLine
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func notesView(_ notes: [String]) -> some View {
+        ForEach(notes.indices, id: \.self) { index in
+            Text(verbatim: notes[index])
+                .font(.footnote)
+                .privacySensitive()
+        }
+    }
+
+    private func buttons(allowOnce: Bool, enabled: Bool) -> some View {
+        VStack(spacing: 10) {
+            Button(role: .destructive, action: onDeny) {
+                Text(WatchRunText.deny)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            if allowOnce {
+                Button(action: onAllowOnce) {
+                    Text(WatchRunText.allowOnce)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            openOnIPhoneButton(enabled: enabled)
+        }
+        .disabled(!enabled)
+    }
+
+    private func openOnIPhoneButton(enabled: Bool) -> some View {
+        Button(action: onOpenOnIPhone) {
+            Label(WatchRunText.openOnIPhone, systemImage: "iphone")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .disabled(!enabled || handoff == .sending)
+    }
+
+    @ViewBuilder
+    private var handoffLine: some View {
+        switch handoff {
+        case .sending?:
+            Text(WatchRequestText.sending)
+                .font(.footnote)
+        case .sent?:
+            Text(WatchRunText.handoffSent)
+                .font(.footnote)
+        case .failed(let message)?:
+            Text(verbatim: message)
+                .font(.footnote)
+                .privacySensitive()
+        case nil:
+            EmptyView()
+        }
+    }
+
+    private var footnote: some View {
+        Text(WatchRunText.allowFootnote)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+    }
+}

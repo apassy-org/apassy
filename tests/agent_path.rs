@@ -297,6 +297,20 @@ fn a_connector_use_without_a_running_bouncer_waits_for_the_owner() {
     });
     let pending = waiting(&fx);
     assert_eq!(pending.command[0], "apassy_use_credential");
+    // The question of the real connector producer (`src/broker/decide.rs`) carries the
+    // declared action of its operation, is certain of it, and is no mail or capture
+    // (relay-questions-v1 section 22.4): the watch policy reads these.
+    let declared = apassy::broker::profile::find(&pending.command[1])
+        .and_then(|profile| profile.operation(&pending.command[2]))
+        .expect("the operation of the question");
+    assert_eq!(pending.command[2], OP_SUMMARY);
+    assert_eq!(pending.question.action, declared.action);
+    assert!(pending.question.action_known);
+    assert!(!pending.question.mail && !pending.question.capture);
+    let policy = apassy::questions::watch_run::RunPolicy::of(&pending.question)
+        .expect("a connector question has a policy");
+    assert!(policy.action_known);
+    assert!(policy.flags.is_empty(), "{policy:?}");
     assert!(
         pending.question.why.contains("No bouncer runs")
             && pending.question.why.contains("off in Settings"),

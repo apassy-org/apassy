@@ -1,7 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// A1: the access requests that wait, newest first. The gear opens This watch.
+/// A1: one inbox of the access requests and the run questions (ADR 0051), the ones that wait first.
+/// The gear opens This watch.
 struct RequestsView: View {
     @Bindable var model: WatchAppModel
     /// The first list took more than about 2 s: show the empty or error state, not a spinner.
@@ -40,7 +41,8 @@ struct RequestsView: View {
 
     @ViewBuilder
     private func content(at date: Date) -> some View {
-        if requests.rows.isEmpty {
+        let inbox = requests.inbox(at: date)
+        if inbox.isEmpty {
             if !requests.loaded && !checkedLong {
                 ProgressView("Checking…")
             } else {
@@ -53,7 +55,7 @@ struct RequestsView: View {
             }
         } else {
             List {
-                if let notice = requests.notice {
+                if let notice = requests.inboxNotice {
                     Section {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: notice.title)
@@ -65,9 +67,16 @@ struct RequestsView: View {
                     }
                 }
                 Section {
-                    ForEach(requests.rows) { request in
-                        NavigationLink(value: WatchRoute.request(request.id)) {
-                            RequestRow(request: request, date: date)
+                    ForEach(inbox) { row in
+                        switch row {
+                        case .access(let request):
+                            NavigationLink(value: WatchRoute.request(request.id)) {
+                                RequestRow(request: request, date: date)
+                            }
+                        case .run(let run):
+                            NavigationLink(value: WatchRoute.run(run.id)) {
+                                RunRow(run: run, date: date)
+                            }
                         }
                     }
                 } footer: {
@@ -80,7 +89,7 @@ struct RequestsView: View {
     /// The list is empty: why, or that nothing waits.
     @ViewBuilder
     private var emptyState: some View {
-        if let notice = requests.notice {
+        if let notice = requests.inboxNotice {
             ContentUnavailableView {
                 Label(notice.title, systemImage: "exclamationmark.triangle")
             } description: {
@@ -94,9 +103,9 @@ struct RequestsView: View {
             }
         } else {
             ContentUnavailableView {
-                Label("No access requests waiting", systemImage: "checkmark.shield")
+                Label("No requests waiting", systemImage: "checkmark.shield")
             } description: {
-                Text("When an agent asks for a credential, the request appears here.")
+                Text("When an agent asks for a credential or to run a command, the request appears here.")
                 if let connection {
                     Text(verbatim: connection)
                         .privacySensitive()

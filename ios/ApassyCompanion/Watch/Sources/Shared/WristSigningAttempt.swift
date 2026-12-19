@@ -3,20 +3,25 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
-/// One Allow once signature (ADR 0039 section 3): a new `LAContext`, evaluated with
+/// One Allow once signature (ADR 0039 section 3), of an access request or of a run question (ADR 0051
+/// decision 3): a new `LAContext` for each attempt, evaluated with
 /// `.deviceOwnerAuthenticationWithWristDetection` (it fails when the watch is locked or off the
 /// wrist), passed to the Secure Enclave key, and invalidated after the signature, a failure, or
 /// `cancel` (the scene went to the background, the request changed, the prepared bytes expired).
 final class WristSigningAttempt: WatchSigningAttempt, @unchecked Sendable {
     private let service: String
     private let account: String
+    /// The reason of the check (not shown on watchOS, but it may not be empty).
+    private let reason: String
+    /// Fresh for this one signature; never reused.
     private let context = LAContext()
     private let lock = NSLock()
     private var ended = false
 
-    init(service: String, account: String) {
+    init(service: String, account: String, reason: String = "Allow one scoped use attempt") {
         self.service = service
         self.account = account
+        self.reason = reason.isEmpty ? "Allow one scoped use attempt" : reason
     }
 
     private var isEnded: Bool { lock.withLock { ended } }
@@ -42,7 +47,7 @@ final class WristSigningAttempt: WatchSigningAttempt, @unchecked Sendable {
             do {
                 // The reason is not shown on watchOS, but it may not be empty.
                 guard try await context.evaluatePolicy(
-                    .deviceOwnerAuthenticationWithWristDetection, localizedReason: "Allow one scoped use attempt")
+                    .deviceOwnerAuthenticationWithWristDetection, localizedReason: reason)
                 else { throw WatchKeyError.notOnWrist }
             } catch let error as WatchKeyError {
                 throw error

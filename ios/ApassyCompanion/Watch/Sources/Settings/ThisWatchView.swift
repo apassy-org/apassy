@@ -52,7 +52,7 @@ struct ThisWatchView: View {
                 Button("Remove", role: .destructive) { model.forget() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("It stops answering access requests. Also remove it on your Mac in Settings › Devices.")
+                Text("It stops answering requests. Also remove it on your Mac in Settings › Devices.")
             }
         }
         .task {

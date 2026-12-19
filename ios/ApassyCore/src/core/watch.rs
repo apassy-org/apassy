@@ -1,7 +1,7 @@
 //! The Apple Watch (ADR 0039; contract ios-core-v1 section 5.13). A child of questions,
 //! so the contexts and the checks of the access requests stay shared.
 //!
-//! The watch answers access requests only. It holds one questions-only replica vault:
+//! The watch answers access requests, and run questions (`watch_runs.rs`). It holds one questions-only replica vault:
 //! no item, the sync identity of the vault it answers for, its questions membership,
 //! the question key, and the public `trusted_device` rows of the ADR 0032 handoff. It
 //! never syncs, so the rows change only with a new connection.
@@ -512,8 +512,8 @@ impl Core {
     }
 
     /// `watch_forget`: leave the team (best effort, with the relay key of an open
-    /// replica), then delete the replica, its list entry, its access guards, and its
-    /// history. The watch is `unpaired` after it.
+    /// replica), then delete the replica, its list entry, its access and run guards, and
+    /// its history. The watch is `unpaired` after it.
     fn watch_forget(&self) -> CoreResult<String> {
         let connecting = guard(&self.questions).watch_connect.take();
         if let Some(connecting) = connecting {
@@ -540,9 +540,13 @@ impl Core {
         let guards_dir = self.paths.data_dir.join("request-history");
         for id in &ids {
             super::super::request_history::remove(&self.paths.data_dir, id)?;
-            let guards = format!("access-guards-v1-{id}.json");
-            let _ = std::fs::remove_file(guards_dir.join(format!(".{guards}.tmp")));
-            let _ = std::fs::remove_file(guards_dir.join(guards));
+            for guards in [
+                format!("access-guards-v1-{id}.json"),
+                super::watch_runs::run_guard_file(id),
+            ] {
+                let _ = std::fs::remove_file(guards_dir.join(format!(".{guards}.tmp")));
+                let _ = std::fs::remove_file(guards_dir.join(guards));
+            }
             let file = self.paths.vault_file(id);
             let _ = std::fs::remove_file(&file);
             let _ = std::fs::remove_file(sidecar(&file));

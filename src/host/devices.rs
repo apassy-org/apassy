@@ -167,7 +167,7 @@ pub struct Snapshot {
 fn answers(kind: TrustedDeviceKind) -> &'static str {
     match kind {
         TrustedDeviceKind::Iphone => "Every answer, production and new credentials too.",
-        TrustedDeviceKind::Watch => "Access requests: Allow Once and Deny.",
+        TrustedDeviceKind::Watch => "Runs and access requests: Allow Once and Deny. Never deletes.",
         TrustedDeviceKind::Mac => "Asks for approvals.",
     }
 }

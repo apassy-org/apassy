@@ -806,6 +806,7 @@ mod tests {
                     state: "open".to_owned(),
                     settled_at: None,
                     settle: None,
+                    card_ext: None,
                 },
                 card: Card::from_run(qid, asker, "Synthetic Mac mini", 1000, &run),
                 run,
@@ -820,6 +821,7 @@ mod tests {
                     updated_at: 0,
                     updated_by: String::new(),
                 },
+                extension: None,
             },
             sent: None,
         };

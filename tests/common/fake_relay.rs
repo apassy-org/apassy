@@ -249,6 +249,9 @@ struct FakeQuestion {
     /// The settle envelope: key id, nonce, ciphertext.
     settle: Option<(String, String, String)>,
     answers: Vec<FakeAnswer>,
+    /// The card extension of body v2 (relay-questions-v1 section 22.2): its nonce and
+    /// ciphertext as they came; its key id is the question's.
+    card_ext: Option<(String, String)>,
 }
 
 impl Team {
@@ -314,6 +317,9 @@ struct Relay {
     feed_body_limit: Option<usize>,
     /// A relay without team schema 6: every `/v1/feed` route answers `404`.
     no_feed: bool,
+    /// A relay without team schema 9 (relay SPEC 25.13): the list has no `card_ext_v`,
+    /// no record has `card_ext`, and `POST /v1/questions` with `v: 2` is `400`.
+    no_card_ext: bool,
     /// At most this many feeds in one answer of `GET /v1/feed`, then `more: true`.
     feed_page: Option<usize>,
     /// A relay that answers every `PUT /v1/feed` with `409 seq_not_newer`.
@@ -606,6 +612,8 @@ impl FakeRelay {
     /// device or while it stops.
     pub fn answer_polls_at_once(&self, at_once: bool) {
         lock(&self.shared.0).polls_at_once = at_once;
+        // A question list that waits already answers now.
+        self.shared.1.notify_all();
     }
 
     /// Damage the stored bytes of `version`: its head no longer matches them.
@@ -824,6 +832,36 @@ impl FakeRelay {
     /// whose read budget of the minute the device used up (relay-feed-v1 section 10.2).
     pub fn rate_feed_reads(&self, count: usize) {
         lock(&self.shared.0).feed_rate_next = count;
+    }
+
+    /// Act as a relay without team schema 9 (relay SPEC 25.13): no `card_ext_v`, no
+    /// `card_ext` in a record, and `POST /v1/questions` body v2 is `400`.
+    pub fn set_no_card_ext(&self, no_card_ext: bool) {
+        lock(&self.shared.0).no_card_ext = no_card_ext;
+    }
+
+    /// The card extension of a question as it came (nonce, ciphertext), or `None` for
+    /// a question posted with body v1 or not found.
+    pub fn question_card_ext(&self, qid: &str) -> Option<(String, String)> {
+        let relay = lock(&self.shared.0);
+        relay
+            .teams
+            .values()
+            .flat_map(|team| team.questions.iter())
+            .find(|question| question.qid == qid)
+            .and_then(|question| question.card_ext.clone())
+    }
+
+    /// The settle envelope of a question as the relay stored it (key id, nonce,
+    /// ciphertext), or `None` before its settle.
+    pub fn question_settle(&self, qid: &str) -> Option<(String, String, String)> {
+        let relay = lock(&self.shared.0);
+        relay
+            .teams
+            .values()
+            .flat_map(|team| team.questions.iter())
+            .find(|question| question.qid == qid)
+            .and_then(|question| question.settle.clone())
     }
 
     /// Act as a relay without team schema 6: every `/v1/feed` route answers `404`.
@@ -1944,8 +1982,10 @@ fn put(
     ok(view)
 }
 
-/// The ciphertext limits of the contract (section 15): card, answer, settle.
+/// The ciphertext limits of the contract (section 15): card, answer, settle, and the
+/// card extension (section 22.2).
 const CARD_BYTES: usize = 32_784;
+const CARD_EXT_BYTES: usize = 1_040;
 const ANSWER_BYTES: usize = 8_208;
 const SETTLE_BYTES: usize = 1_040;
 /// Open questions of a team (`open_questions`) and answers of a device to a question.
@@ -1994,6 +2034,11 @@ fn envelope(map: &Fields) -> Option<Envelope> {
     if map["v"].as_u64() != Some(1) {
         return None;
     }
+    envelope_fields(map)
+}
+
+/// `key_id`, `nonce`, and `ciphertext` of a body or of `card_ext`, in their forms.
+fn envelope_fields(map: &Fields) -> Option<Envelope> {
     let key_id = map["key_id"].as_str()?;
     if key_id.len() != 16
         || !key_id
@@ -2052,7 +2097,34 @@ fn question_view(team: &Team, question: &FakeQuestion) -> Value {
         view["settled_at"] = json!(at);
         view["settle"] = json!({"key_id": key_id, "nonce": nonce, "ciphertext": ciphertext});
     }
+    if let Some((nonce, ciphertext)) = &question.card_ext {
+        view["card_ext"] =
+            json!({"key_id": question.key_id, "nonce": nonce, "ciphertext": ciphertext});
+    }
     view
+}
+
+/// `card_ext` of a body v2 in its forms (relay SPEC 25.13): exactly `key_id`, `nonce`,
+/// and `ciphertext`, the question's `key_id`, a nonce that is not the card's. `Err` is
+/// the status and code of the refusal.
+fn card_ext_of(map: &Fields, card: &Envelope) -> Result<Option<Envelope>, (u16, &'static str)> {
+    let Some(ext) = map.get("card_ext") else {
+        return Ok(None);
+    };
+    let Value::Object(ext) = ext else {
+        return Err((400, "invalid_request"));
+    };
+    let exact = ext.len() == 3
+        && ["key_id", "nonce", "ciphertext"]
+            .iter()
+            .all(|key| ext.contains_key(*key));
+    let Some(ext) = exact.then(|| envelope_fields(ext)).flatten() else {
+        return Err((400, "invalid_request"));
+    };
+    if ext.key_id != card.key_id || ext.nonce == card.nonce {
+        return Err((400, "invalid_request"));
+    }
+    Ok(Some(ext))
 }
 
 /// `POST /v1/questions`.
@@ -2072,11 +2144,25 @@ fn post_question(
         "nonce",
         "ciphertext",
     ];
-    let Some(map) = exact_object(request, &keys) else {
+    // Body v2 has `card_ext` too, only on a relay with team schema 9.
+    let keys_v2 = [&keys[..], &["card_ext"][..]].concat();
+    let Some(map) = exact_object(request, &keys).or_else(|| {
+        (!relay.no_card_ext)
+            .then(|| exact_object(request, &keys_v2))
+            .flatten()
+    }) else {
         return fail(400, "invalid_request");
     };
-    let Some(card) = envelope(&map) else {
+    let v = if map.contains_key("card_ext") { 2 } else { 1 };
+    if map["v"].as_u64() != Some(v) {
         return fail(400, "invalid_request");
+    }
+    let Some(card) = envelope_fields(&map) else {
+        return fail(400, "invalid_request");
+    };
+    let card_ext = match card_ext_of(&map, &card) {
+        Ok(ext) => ext,
+        Err((status, code)) => return fail(status, code),
     };
     let at = now();
     let (Some(qid), Some(to), Some(expires_at)) = (
@@ -2090,7 +2176,11 @@ fn post_question(
     ) else {
         return fail(400, "invalid_request");
     };
-    if card.size > CARD_BYTES {
+    if card.size > CARD_BYTES
+        || card_ext
+            .as_ref()
+            .is_some_and(|ext| ext.size > CARD_EXT_BYTES)
+    {
         return fail(413, "payload_too_large");
     }
     // Questions to the approvers wait for shared vaults: the relay refuses them.
@@ -2132,6 +2222,7 @@ fn post_question(
         settled_at: None,
         settle: None,
         answers: Vec::new(),
+        card_ext: card_ext.map(|ext| (ext.nonce, ext.ciphertext)),
     });
     changed.notify_all();
     ok(json!({"qid": qid, "seq": seq, "created_at": at, "expires_at": expires_at}))
@@ -2172,11 +2263,14 @@ fn list_questions<'a>(
     if wait > 0 && !relay.polls_at_once {
         let (guard, _) = changed
             .wait_timeout_while(relay, Duration::from_secs(wait), |relay| {
-                !relay.stopped && no_new_question(relay, team_id, device_id, since)
+                !relay.stopped
+                    && !relay.polls_at_once
+                    && no_new_question(relay, team_id, device_id, since)
             })
             .unwrap_or_else(PoisonError::into_inner);
         relay = guard;
     }
+    let no_card_ext = relay.no_card_ext;
     let team = relay.teams.get_mut(team_id).expect("team");
     expire_due(team);
     let mut list: Vec<&FakeQuestion> = team
@@ -2185,12 +2279,21 @@ fn list_questions<'a>(
         .filter(|question| question.device_id != device_id && question.seq > since)
         .collect();
     list.sort_by_key(|question| question.seq);
-    let questions: Vec<Value> = list
+    let mut questions: Vec<Value> = list
         .iter()
         .take(100)
         .map(|question| question_view(team, question))
         .collect();
-    ok(json!({"seq": team.question_seq, "questions": questions}))
+    if no_card_ext {
+        // An older relay keeps no extension, returns none, and has no capability.
+        for view in &mut questions {
+            if let Some(view) = view.as_object_mut() {
+                view.remove("card_ext");
+            }
+        }
+        return ok(json!({"seq": team.question_seq, "questions": questions}));
+    }
+    ok(json!({"seq": team.question_seq, "card_ext_v": 1, "questions": questions}))
 }
 
 /// `POST /v1/questions/{qid}/answers`, with the codes in the order of section 10.2.

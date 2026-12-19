@@ -1199,6 +1199,44 @@ fn connect_mode_backs_up_plain_files_and_refuses_the_keyed_rollbacks() {
     }
     assert_eq!(fingerprint(&config.data_dir), before);
     assert!(is_plain(&config.team_path(&store_id)));
+    // `downgrade-schema-8` is the way back in place from schema 9 in this mode too
+    // (docs/SPEC.md section 25.13): each plain file of version 9 goes to 8, and the
+    // check of the schema 8 image (a plain file opens at exactly version 8) passes.
+    let path = config.team_path(&store_id);
+    assert_eq!(
+        Store::open_plain(&path, &config)
+            .unwrap()
+            .user_version()
+            .unwrap(),
+        9
+    );
+    let teams = rollback::downgrade_to_8(&config).unwrap();
+    assert!(teams.iter().any(|team| team.team == store_id), "{teams:?}");
+    for team in &teams {
+        assert!(team.error.is_none(), "{teams:?}");
+        assert_eq!((team.from, team.to), (Some(9), Some(8)), "{teams:?}");
+    }
+    assert!(is_plain(&path));
+    assert_eq!(
+        Store::open_plain(&path, &config)
+            .unwrap()
+            .user_version()
+            .unwrap(),
+        8
+    );
+    // A second run leaves the files at 8.
+    for team in rollback::downgrade_to_8(&config).unwrap() {
+        assert_eq!((team.from, team.to, team.error), (Some(8), Some(8), None));
+    }
+    // A later start of schema 9 moves the file to 9 again, with a plain `.pre-v9` copy
+    // of the file of version 8.
+    let at_8 = std::fs::read(&path).unwrap();
+    let again = Store::open_team_plain(&path, &config).unwrap();
+    assert_eq!(again.user_version().unwrap(), 9);
+    drop(again);
+    let copy = path.with_extension("db.pre-v9");
+    assert!(is_plain(&copy));
+    assert_eq!(std::fs::read(&copy).unwrap(), at_8);
     drop(dir);
 }
 
@@ -1922,7 +1960,7 @@ fn the_backup_and_the_cutover_cover_every_file_and_leave_no_keyed_copy_of_a_stor
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let heads: i64 = conn
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
         .unwrap();

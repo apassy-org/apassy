@@ -1749,9 +1749,12 @@ fn unix_now() -> u64 {
 }
 
 /// The questions that another device answered through the relay in the last minutes,
-/// newest first: "AGENT: Answered on DEVICE".
+/// newest first: "AGENT: Answered on DEVICE". Then the questions of other Macs that
+/// ended with a checked settle (relay-questions-v1 section 22.7): "AGENT: Answered on
+/// DEVICE", or "AGENT: Not confirmed. Check on MAC." when the settle did not verify.
 pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -> Vec<String> {
-    view.answered
+    let own = view
+        .answered
         .iter()
         .rev()
         .filter(|answered| answered.at.saturating_add(ANSWERED_SHOWN_FOR) >= now)
@@ -1759,8 +1762,18 @@ pub(super) fn answered_lines(view: &crate::questions::QuestionsView, now: u64) -
             let agent = shown_path(&answered.agent, 40);
             let device = shown_path(&answered.device_name, 40);
             format!("{agent}: Answered on {device}")
-        })
-        .collect()
+        });
+    let others = view
+        .remote_settled
+        .iter()
+        .rev()
+        .filter(|settled| settled.at.saturating_add(ANSWERED_SHOWN_FOR) >= now)
+        .map(|settled| {
+            let agent = shown_path(&settled.agent, 40);
+            let line = shown_path(&settled.line(), 80);
+            format!("{agent}: {line}")
+        });
+    own.chain(others).collect()
 }
 
 /// The questions that ended with no answer since the owner last looked at Decisions
@@ -2479,9 +2492,15 @@ pub(super) fn question_headline(question: &QuestionInfo) -> &str {
 /// How long a question like this keeps asking, when no answer can change it (ADR 0046).
 /// Only the owner's window says it: it is not part of the why text. A production
 /// credential, a folder outside a project, and a run without a task already say it in
-/// their why text, so the question does not repeat it (History does).
+/// their why text, so the question does not repeat it (History does). A capture
+/// question, and any question that offers "Allow This Program", never says it: the
+/// capture asks by its own rules, its flags feed only the watch policy, and that
+/// answer ends its questions.
 pub(super) fn asks_every_time(question: &QuestionInfo) -> Option<&'static str> {
     use crate::broker::route_diagnostics::ReasonKind;
+    if question.capture || offers_program(question) {
+        return None;
+    }
     if question.flags.is_empty()
         && matches!(
             question.reason,
@@ -3853,6 +3872,44 @@ mod answered_tests {
             answered(2, "Test iPhone", 0).line(),
             "Answered on Test iPhone"
         );
+    }
+
+    /// A question of another Mac that ended shows the device of its checked settle, a
+    /// watch with "(Apple Watch)", and "Not confirmed" when the settle did not verify
+    /// (relay-questions-v1 section 22.7).
+    #[test]
+    fn a_checked_settle_of_another_mac_names_the_watch_or_stays_not_confirmed() {
+        use crate::questions::RemoteSettled;
+        let settled = |qid: &str, outcome: Option<&str>, name: Option<&str>, kind: Option<&str>| {
+            RemoteSettled {
+                qid: qid.to_owned(),
+                agent: "claude-code".to_owned(),
+                asker: "Synthetic Mac mini".to_owned(),
+                outcome: outcome.map(str::to_owned),
+                device_name: name.map(str::to_owned),
+                device_kind: kind.map(str::to_owned),
+                at: 2_000,
+            }
+        };
+        let view = QuestionsView {
+            remote_settled: vec![
+                settled("a", Some("approved"), Some("Test Watch"), Some("watch")),
+                settled("b", None, None, None),
+                settled("c", Some("denied"), Some("Test iPhone"), Some("iphone")),
+                settled("d", Some("timed_out"), None, None),
+            ],
+            ..QuestionsView::default()
+        };
+        assert_eq!(
+            answered_lines(&view, 2_100),
+            [
+                "claude-code: Expired",
+                "claude-code: Answered on Test iPhone",
+                "claude-code: Not confirmed. Check on Synthetic Mac mini.",
+                "claude-code: Answered on Test Watch (Apple Watch)",
+            ]
+        );
+        assert!(answered_lines(&view, 2_000 + ANSWERED_SHOWN_FOR + 1).is_empty());
     }
 
     #[test]

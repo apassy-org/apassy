@@ -1,7 +1,9 @@
-//! The Apple Watch core (ADR 0039, contract ios-core-v1 section 5.13) through the JSON
-//! calls, against the in-process fake relay: the role refuses every call but its own,
-//! and a watch connects with a Connect code, answers access requests, and forgets its
-//! replica. The asking Mac is played by the test. Synthetic keys only; no Keychain.
+//! The Apple Watch core (ADR 0039, ADR 0051, contract ios-core-v1 section 5.13) through
+//! the JSON calls, against the in-process fake relay: the role refuses every call but its
+//! own, and a watch connects with a Connect code, answers access requests and run
+//! questions, and forgets its replica. The asking Mac is played by the test, with the
+//! Mac's own code of the run policy, the extension, answer v2, and settle v2. Synthetic
+//! keys only; no Keychain.
 
 #[path = "common/questions_relay.rs"]
 mod questions_relay;
@@ -9,26 +11,39 @@ mod questions_relay;
 #[path = "common/questions_fixture.rs"]
 mod questions_fixture;
 
-use std::path::Path;
-use std::sync::Arc;
+#[path = "common/watch_run_fixture.rs"]
+mod watch_run_fixture;
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use apassy::broker::action_kind::ActionKind;
+use apassy::broker::approvals::AnswerKind;
 use apassy::questions::access_request as access;
+use apassy::questions::watch_run::{RunPolicy, SettleOutcome, WatchAnswerKind, WatchPolicy};
 use apassy::relay::{membership::register_linked_device, pairing::PairingChannel};
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
-use apassy::vault::{TrustedDeviceKind, Vault};
+use apassy::vault::{TrustedDevice, TrustedDeviceKind, Vault};
 use apassy_core::Core;
 use questions_fixture::*;
 use questions_relay::{FakeGateway, QuestionsRelay, now};
 use serde_json::{Value, json};
+use watch_run_fixture::*;
 
 const WATCH_PASS: &str = "synthetic-watch-replica-pass";
 
-const WATCH_OPS: [&str; 5] = [
+const WATCH_OPS: [&str; 10] = [
     "watch_connect_start",
     "watch_connect_poll",
     "watch_connect_cancel",
     "watch_status",
     "watch_forget",
+    "watch_runs_list",
+    "watch_run_open",
+    "watch_run_prepare",
+    "watch_run_answer",
+    "watch_run_cancel_prepared",
 ];
 
 fn watch_core(data: &Path, keys: Arc<SyntheticHistoryKeys>) -> Core {
@@ -145,6 +160,9 @@ fn a_watch_core_refuses_every_call_but_its_own() {
         fails(&watch, json!({"op": "questions_wait", "timeout": 1})),
         "no_vault"
     );
+    // The run calls of the watch need its replica.
+    assert_eq!(fails(&watch, json!({"op": "watch_runs_list"})), "no_vault");
+    call(&watch, json!({"op": "watch_run_cancel_prepared"}));
     assert_eq!(
         fails(&watch, json!({"op": "watch_connect_poll"})),
         "invalid_input"
@@ -160,11 +178,9 @@ fn a_watch_core_refuses_every_call_but_its_own() {
         std::fs::create_dir_all(&dir).unwrap();
         let other = core(&dir, role);
         for op in WATCH_OPS {
-            assert_eq!(
-                fails(&other, json!({"op": op})),
-                "not_allowed",
-                "{role} {op}"
-            );
+            let (code, message) = failure(&other, json!({"op": op}));
+            assert_eq!(code, "not_allowed", "{role} {op}");
+            assert_eq!(message, "This call is for Apple Watch only.", "{role} {op}");
         }
     }
 }
@@ -517,7 +533,7 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
     call(&watch, json!({"op": "push_token_clear"}));
     assert!(mac.relay.push_handle().is_none());
     mac.relay.set_gateway_mode(false);
-    // A run question never shows on the watch; an access request does.
+    // A run question is not an access request: only the two access requests list here.
     post(&mac.relay, &QUESTION_KEY, QID, CARD, now() + 300);
     let allow_qid = encode_b64u(&[0x11; 16]);
     let deny_qid = encode_b64u(&[0x22; 16]);
@@ -626,4 +642,807 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
         call(&watch, json!({"op": "watch_status"}))["state"],
         "unpaired"
     );
+}
+
+// ---- Run questions on the watch (ADR 0051, ios-core-v1 section 5.13). ----
+
+/// A watch paired with the Mac through a real Connect code and handoff.
+struct Paired {
+    _root: tempfile::TempDir,
+    data: PathBuf,
+    keys: Arc<SyntheticHistoryKeys>,
+    watch: Core,
+    vault_id: String,
+    /// The `watch` row that the Mac wrote.
+    row: TrustedDevice,
+    device_id: u64,
+}
+
+fn pair(mac: &mut Mac) -> Paired {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("Watch");
+    let keys = Arc::new(SyntheticHistoryKeys::default());
+    let watch = watch_core(&data, Arc::clone(&keys));
+    let (raw, _) = mac.relay.link();
+    let channel = PairingChannel::generate(&raw).unwrap();
+    let link = channel.link(&raw);
+    call(
+        &watch,
+        json!({"op": "watch_connect_start", "link": link.as_str(), "name": "Test Watch",
+               "answer_key": ANSWER_PUBLIC, "passphrase": WATCH_PASS}),
+    );
+    mac.relay.confirm_links();
+    let (device_id, name, public) = mac.relay.confirmed().pop().unwrap();
+    let row = register_linked_device(&mut mac.vault, TEAM, device_id, &name, &public)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.kind, TrustedDeviceKind::Watch);
+    let sealed = channel.seal(&mac.vault, TEAM, &public).unwrap();
+    mac.relay.post_question(
+        channel.qid(),
+        &sealed.key_id,
+        &sealed.nonce,
+        &sealed.ciphertext,
+        now() + 600,
+    );
+    assert_eq!(
+        call(&watch, json!({"op": "watch_connect_poll"}))["state"],
+        "attached"
+    );
+    let vault_id = mac.vault.sync_identity().unwrap().vault_id;
+    Paired {
+        _root: root,
+        data,
+        keys,
+        watch,
+        vault_id,
+        row,
+        device_id,
+    }
+}
+
+fn answer_key() -> DeviceKey {
+    DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap()
+}
+
+fn qid_of(byte: u8) -> String {
+    encode_b64u(&[byte; 16])
+}
+
+/// The runs of `watch_runs_list`, by `qid`.
+fn runs(watch: &Core) -> std::collections::BTreeMap<String, Value> {
+    let listed = call(watch, json!({"op": "watch_runs_list"}));
+    assert_eq!(listed["protocol"], "apassy-watch-run");
+    assert_eq!(listed["version"], 1);
+    listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| (run["qid"].as_str().unwrap().to_owned(), run.clone()))
+        .collect()
+}
+
+/// A request of a run call for `posted`.
+fn run_request(op: &str, p: &Paired, posted: &Posted, kind: &str) -> Value {
+    json!({"op": op, "vault_id": p.vault_id, "qid": posted.qid, "digest": posted.digest,
+           "policy_hash": posted.hash.map(|hash| apassy::questions::watch_run::hex(&hash))
+               .unwrap_or_else(|| "0".repeat(64)),
+           "kind": kind})
+}
+
+fn prepare(p: &Paired, posted: &Posted, kind: &str) -> Value {
+    call(&p.watch, run_request("watch_run_prepare", p, posted, kind))
+}
+
+fn answer_request(p: &Paired, posted: &Posted, kind: &str, prepared: &Value) -> Value {
+    let mut request = run_request("watch_run_answer", p, posted, kind);
+    request["time"] = prepared["time"].clone();
+    request
+}
+
+/// Allow Once: the bytes of the preparation, signed by the answer key (Swift does this
+/// with the Secure Enclave after the wrist check).
+fn approve_request(p: &Paired, posted: &Posted, prepared: &Value) -> Value {
+    let bytes = decode_b64u(prepared["bytes"].as_str().unwrap()).unwrap();
+    let mut request = answer_request(p, posted, "approve", prepared);
+    request["signature"] = json!(encode_b64u(&answer_key().sign(&bytes).unwrap()));
+    request
+}
+
+#[test]
+fn a_paired_watch_answers_run_questions_under_a_signed_policy() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    // Allow Once: a known flag of the serious row and an unclear command.
+    let allow = post_run(
+        &mac.relay,
+        &qid_of(0x31),
+        &run_with(|question| {
+            question.flags = vec!["secret_output".to_owned()];
+            question.action_known = false;
+        }),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    // Deny-only: an unconfirmed item with `correct_environment`.
+    let deny_only = post_run(
+        &mac.relay,
+        &qid_of(0x32),
+        &run_with(|question| {
+            question.items[0].unconfirmed = true;
+            question.valid_answers.push(AnswerKind::CorrectEnvironment);
+        }),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    // Deny-only: a deleting run.
+    let delete = post_run(
+        &mac.relay,
+        &qid_of(0x33),
+        &run_with(|question| {
+            question.action = ActionKind::Delete;
+            question.flags = vec!["data_loss".to_owned()];
+        }),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    // An access request is never a run of the watch.
+    publish(&mac, &qid_of(0x34));
+    let listed = runs(&p.watch);
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let run = &listed[&allow.qid];
+    assert_eq!(run["vault_id"], p.vault_id.as_str());
+    assert_eq!(run["state"], "open");
+    assert_eq!(run["asker_name"], "MacBook Pro");
+    assert_eq!(run["expires_at"], allow.expires_at);
+    assert_eq!(run["digest"], allow.digest.as_str());
+    assert_eq!(run["agent"], "claude-code");
+    assert_eq!(run["action"], "deploy");
+    assert_eq!(run["production"], false);
+    assert_eq!(run["problem"], Value::Null);
+    assert_eq!(run["receipt"], Value::Null);
+    assert_eq!(
+        run["policy"],
+        json!({"watch_policy": "allow_once", "policy_hash": allow.hash_hex(),
+               "action_known": false, "flags": ["secret_output"], "second_tap": true,
+               "warnings": ["The command could print the secret.",
+                            "Apassy can't tell what this command does."]})
+    );
+    let run = &listed[&deny_only.qid];
+    assert_eq!(run["policy"]["watch_policy"], "deny_only");
+    assert_eq!(run["policy"]["second_tap"], false);
+    assert_eq!(run["policy"]["warnings"], json!([]));
+    let run = &listed[&delete.qid];
+    assert_eq!(run["action"], "delete");
+    assert_eq!(run["policy"]["watch_policy"], "deny_only");
+    assert_eq!(
+        run["policy"]["warnings"],
+        json!(["The command could delete data."])
+    );
+    assert_eq!(
+        call(&p.watch, json!({"op": "access_requests_list"}))["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // The display card: the argv with its boundaries, the folder, the project, the items,
+    // and the texts of the agent and of the hook.
+    let opened = call(
+        &p.watch,
+        json!({"op": "watch_run_open", "vault_id": p.vault_id, "qid": allow.qid}),
+    );
+    assert_eq!(opened["policy"]["watch_policy"], "allow_once");
+    let card = &opened["card"];
+    assert_eq!(
+        card["run"]["command"],
+        json!(["npm", "run", "deploy -- --force"])
+    );
+    assert_eq!(card["run"]["cwd"], "/tmp/synthetic-shop");
+    assert_eq!(card["run"]["env_names"], json!(["DATABASE_URL"]));
+    assert_eq!(card["run"]["purpose"], "Ship the release.");
+    assert_eq!(card["run"]["risk"], "credential of a deploy");
+    assert_eq!(card["run"]["user_request"], "Deploy the shop.");
+    assert_eq!(card["run"]["request_source"], "from the host hook");
+    assert_eq!(card["run"]["agent_request"], "Run the deploy script.");
+    assert_eq!(card["question"]["why"], "A credential goes to a deploy.");
+    assert_eq!(card["question"]["project"]["label"], "synthetic-shop");
+    assert_eq!(card["question"]["items"][0]["name"], "Shop database");
+    assert_eq!(card["question"]["items"][0]["production"], false);
+    assert_eq!(card["digest"], allow.digest.as_str());
+    // The watch never makes answer v1.
+    assert_eq!(
+        fails(
+            &p.watch,
+            json!({"op": "question_answer_string", "qid": allow.qid, "kind": "approve_once"})
+        ),
+        "not_allowed"
+    );
+    // No Allow Once on a Deny-only card, also when the request asks for it.
+    for posted in [&deny_only, &delete] {
+        assert_eq!(
+            fails(
+                &p.watch,
+                run_request("watch_run_prepare", &p, posted, "approve")
+            ),
+            "run_unavailable"
+        );
+    }
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &allow, "approve_once")
+        ),
+        "run_unavailable"
+    );
+
+    // Allow Once, signed by the answer key over the exact bytes.
+    let prepared = prepare(&p, &allow, "approve");
+    assert_eq!(prepared["needs_answer_key"], true);
+    assert_eq!(prepared["digest"], allow.digest.as_str());
+    assert_eq!(prepared["policy_hash"], allow.hash_hex());
+    let time = prepared["time"].as_u64().unwrap();
+    assert_eq!(prepared["retry_before"], (time + 50).min(allow.expires_at));
+    let sent = call(&p.watch, approve_request(&p, &allow, &prepared));
+    assert_eq!(sent, json!({"sent": true, "receipt": null}));
+    let stored = mac.relay.answers();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].device_id, p.device_id);
+    let answer = watch_answer(&stored[0]);
+    assert_eq!(answer.kind, WatchAnswerKind::Approve);
+    assert_eq!(answer.by, p.row.uuid);
+    assert_eq!(answer.watch_policy, WatchPolicy::AllowOnce);
+    assert_eq!(answer.time, time);
+    // The Mac rebuilds exactly the bytes that the watch signed.
+    assert_eq!(
+        rebuilt_answer_message(&allow, &answer),
+        decode_b64u(prepared["bytes"].as_str().unwrap()).unwrap()
+    );
+    let answer_public = p.row.answer_key.clone().unwrap();
+    assert!(answer_verifies(&allow, &answer, &answer_public));
+    assert!(!answer_verifies(&allow, &answer, &p.row.sign_key));
+    // The answer is single use: no second send, no new preparation.
+    assert_eq!(
+        fails(&p.watch, approve_request(&p, &allow, &prepared)),
+        "run_unavailable"
+    );
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &allow, "deny")
+        ),
+        "already_answered"
+    );
+    assert_eq!(mac.relay.answers().len(), 1);
+
+    // Deny, signed by the relay key of the watch in the core, on a Deny-only card.
+    let prepared = prepare(&p, &deny_only, "deny");
+    assert_eq!(prepared["needs_answer_key"], false);
+    let mut with_signature = answer_request(&p, &deny_only, "deny", &prepared);
+    with_signature["signature"] = json!(encode_b64u(&[0x30, 0x06]));
+    assert_eq!(fails(&p.watch, with_signature), "invalid_input");
+    call(&p.watch, answer_request(&p, &deny_only, "deny", &prepared));
+    let stored = mac.relay.answers();
+    assert_eq!(stored.len(), 2);
+    let answer = watch_answer(&stored[1]);
+    assert_eq!(answer.kind, WatchAnswerKind::Deny);
+    assert_eq!(answer.watch_policy, WatchPolicy::DenyOnly);
+    assert!(answer_verifies(
+        &deny_only,
+        &answer,
+        &mac.relay.device_key(p.device_id)
+    ));
+    assert!(!answer_verifies(&deny_only, &answer, &answer_public));
+
+    // Only a verified settle v2 is a receipt.
+    settle_v2(
+        &mac.relay,
+        &allow,
+        &mac.key,
+        SettleOutcome::Approved,
+        &p.row.uuid,
+        "approve",
+        allow.hash,
+    );
+    settle_v1(&mac.relay, &deny_only.qid, &p.row.uuid);
+    let listed = runs(&p.watch);
+    let run = &listed[&allow.qid];
+    assert_eq!(run["state"], "settled");
+    assert_eq!(
+        run["receipt"],
+        json!({"outcome": "approved", "device_name": "Test Watch", "device_kind": "watch",
+               "kind": "approve", "at": run["receipt"]["at"], "replaced_by": null,
+               "by_this_device": true})
+    );
+    assert_eq!(listed[&deny_only.qid]["receipt"], Value::Null);
+    // The reserved null hash, another hash, and another signer are not confirmed.
+    let other = DeviceKey::generate().unwrap();
+    for (signer, hash) in [
+        (&mac.key, None),
+        (&mac.key, allow.hash),
+        (&other, deny_only.hash),
+    ] {
+        settle_v2(
+            &mac.relay,
+            &deny_only,
+            signer,
+            SettleOutcome::Denied,
+            &p.row.uuid,
+            "deny",
+            hash,
+        );
+        assert_eq!(runs(&p.watch)[&deny_only.qid]["receipt"], Value::Null);
+    }
+    // Answered by another device: `by_this_device` compares the signed `answered_by`
+    // with the row of this watch, not the device kind.
+    settle_v2(
+        &mac.relay,
+        &deny_only,
+        &mac.key,
+        SettleOutcome::Denied,
+        "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d",
+        "deny",
+        deny_only.hash,
+    );
+    let receipt = &runs(&p.watch)[&deny_only.qid]["receipt"];
+    assert_eq!(receipt["outcome"], "denied");
+    assert_eq!(receipt["device_kind"], "watch");
+    assert_eq!(receipt["by_this_device"], false);
+    // A settled run takes no answer.
+    let (code, message) = failure(
+        &p.watch,
+        run_request("watch_run_prepare", &p, &allow, "deny"),
+    );
+    assert_eq!(code, "already_answered");
+    assert_eq!(message, "Already answered on another device.");
+}
+
+#[test]
+fn second_tap_follows_production_and_the_flag_groups() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let cases: [(u8, Vec<&str>, bool, bool); 6] = [
+        // No flag, nothing production: one tap.
+        (0x41, vec![], false, false),
+        // A production item.
+        (0x42, vec![], true, true),
+        // Warning only, one tap.
+        (
+            0x43,
+            vec!["ask_owner", "hook_unverified", "injection_phrase"],
+            false,
+            false,
+        ),
+        // A serious flag.
+        (
+            0x44,
+            vec!["db_host_from_command", "foreign_host"],
+            false,
+            true,
+        ),
+        // A flag that this watch does not know.
+        (0x45, vec!["zz_new_rule"], false, true),
+        // Every serious flag.
+        (
+            0x46,
+            vec![
+                "foreign_host",
+                "hook_channel",
+                "new_dependency",
+                "privilege",
+                "production",
+                "real_recipient",
+                "remote_access",
+                "remote_code",
+                "secret_output",
+                "system_change",
+            ],
+            false,
+            true,
+        ),
+    ];
+    let mut posted = Vec::new();
+    for (byte, flags, production, _) in &cases {
+        let run = run_with(|question| {
+            question.flags = flags.iter().map(|flag| (*flag).to_owned()).collect();
+            question.items[0].production = *production;
+        });
+        posted.push(post_run(
+            &mac.relay,
+            &qid_of(*byte),
+            &run,
+            now() + 300,
+            Ext::Signed(&mac.key),
+        ));
+    }
+    let listed = runs(&p.watch);
+    for ((byte, flags, production, tap), posted) in cases.iter().zip(&posted) {
+        let run = &listed[&posted.qid];
+        assert_eq!(run["policy"]["watch_policy"], "allow_once", "{byte:x}");
+        assert_eq!(run["production"], *production, "{byte:x}");
+        assert_eq!(run["policy"]["second_tap"], *tap, "{byte:x}");
+        assert_eq!(
+            run["policy"]["warnings"].as_array().unwrap().len(),
+            flags.len(),
+            "{byte:x}"
+        );
+    }
+    assert_eq!(
+        listed[&posted[4].qid]["policy"]["warnings"],
+        json!(["Another warning: zz_new_rule"])
+    );
+    assert_eq!(
+        listed[&posted[2].qid]["policy"]["warnings"],
+        json!([
+            "A rule asks you about this command.",
+            "Apassy could not confirm your prompt.",
+            "The request text mentions the bouncer or an approval."
+        ])
+    );
+}
+
+#[test]
+fn a_tampered_foreign_or_missing_extension_offers_open_on_iphone_only() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let other = DeviceKey::generate().unwrap();
+    let flagged = || {
+        run_with(|question| {
+            question.flags = vec!["secret_output".to_owned()];
+        })
+    };
+    let cases = [
+        // An old Mac: body v1.
+        post_run(
+            &mac.relay,
+            &qid_of(0x51),
+            &flagged(),
+            now() + 300,
+            Ext::None,
+        ),
+        // Signed by a key that is not the asking Mac's.
+        post_run(
+            &mac.relay,
+            &qid_of(0x52),
+            &flagged(),
+            now() + 300,
+            Ext::Signed(&other),
+        ),
+        // Flags changed after the signature.
+        post_run(
+            &mac.relay,
+            &qid_of(0x53),
+            &flagged(),
+            now() + 300,
+            Ext::Edited(&mac.key, |extension| extension.flags.clear()),
+        ),
+        // `allow_once` written over a signed `deny_only`.
+        post_run(
+            &mac.relay,
+            &qid_of(0x54),
+            &run_with(|question| question.valid_answers = vec![AnswerKind::NeverForAgent]),
+            now() + 300,
+            Ext::Edited(&mac.key, |extension| {
+                extension.watch_policy = WatchPolicy::AllowOnce;
+            }),
+        ),
+        // Another digest.
+        post_run(
+            &mac.relay,
+            &qid_of(0x55),
+            &flagged(),
+            now() + 300,
+            Ext::Edited(&mac.key, |extension| extension.digest = "ab".repeat(32)),
+        ),
+        // The nonce of the card.
+        post_run(
+            &mac.relay,
+            &qid_of(0x56),
+            &flagged(),
+            now() + 300,
+            Ext::SameNonce(&mac.key),
+        ),
+        // A changed byte of the seal.
+        post_run(
+            &mac.relay,
+            &qid_of(0x57),
+            &flagged(),
+            now() + 300,
+            Ext::Corrupt(&mac.key),
+        ),
+        // Unsorted flags (a reader refuses them even when signed).
+        post_run(
+            &mac.relay,
+            &qid_of(0x58),
+            &flagged(),
+            now() + 300,
+            Ext::Policy(
+                RunPolicy {
+                    watch_policy: WatchPolicy::AllowOnce,
+                    action_known: true,
+                    flags: vec!["secret_output".to_owned(), "ask_owner".to_owned()],
+                },
+                &mac.key,
+            ),
+        ),
+    ];
+    let listed = runs(&p.watch);
+    assert_eq!(listed.len(), cases.len());
+    for posted in &cases {
+        let run = &listed[&posted.qid];
+        assert_eq!(run["problem"], Value::Null, "{}", posted.qid);
+        assert_eq!(run["digest"], posted.digest.as_str());
+        assert_eq!(run["policy"], Value::Null, "{}", posted.qid);
+        let opened = call(
+            &p.watch,
+            json!({"op": "watch_run_open", "vault_id": p.vault_id, "qid": posted.qid}),
+        );
+        assert_eq!(opened["policy"], Value::Null);
+        assert_eq!(opened["card"]["digest"], posted.digest.as_str());
+        assert_eq!(
+            fails(
+                &p.watch,
+                run_request("watch_run_prepare", &p, posted, "deny")
+            ),
+            "run_unavailable",
+            "{}",
+            posted.qid
+        );
+    }
+    assert!(mac.relay.answers().is_empty());
+    // An Allow Once policy that the card itself refuses (check 5) reads as Deny-only.
+    let refused = post_run(
+        &mac.relay,
+        &qid_of(0x59),
+        &run_with(|question| question.items[0].unconfirmed = true),
+        now() + 300,
+        Ext::Policy(
+            RunPolicy {
+                watch_policy: WatchPolicy::AllowOnce,
+                action_known: true,
+                flags: Vec::new(),
+            },
+            &mac.key,
+        ),
+    );
+    assert_eq!(
+        runs(&p.watch)[&refused.qid]["policy"]["watch_policy"],
+        "deny_only"
+    );
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &refused, "approve")
+        ),
+        "run_unavailable"
+    );
+    // Deny still works there, with the signed policy in the bytes.
+    let prepared = prepare(&p, &refused, "deny");
+    call(&p.watch, answer_request(&p, &refused, "deny", &prepared));
+    let answer = watch_answer(&mac.relay.answers()[0]);
+    assert_eq!(answer.watch_policy, WatchPolicy::AllowOnce);
+    assert!(answer_verifies(
+        &refused,
+        &answer,
+        &mac.relay.device_key(p.device_id)
+    ));
+}
+
+#[test]
+fn an_old_or_downgraded_relay_lists_no_policy_and_a_verified_settle_still_counts() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let posted = post_run(
+        &mac.relay,
+        &qid_of(0x61),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    mac.relay.strip_card_ext(true);
+    let run = &runs(&p.watch)[&posted.qid];
+    assert_eq!(run["policy"], Value::Null);
+    assert_eq!(run["problem"], Value::Null);
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &posted, "deny")
+        ),
+        "run_unavailable"
+    );
+    // The Mac still signs settle v2 with the published hash; without the extension the
+    // watch does not check the hash.
+    settle_v2(
+        &mac.relay,
+        &posted,
+        &mac.key,
+        SettleOutcome::Approved,
+        &p.row.uuid,
+        "approve",
+        posted.hash,
+    );
+    assert_eq!(
+        runs(&p.watch)[&posted.qid]["receipt"]["outcome"],
+        "approved"
+    );
+    // An unsigned settle v1 is never a receipt of the watch.
+    settle_v1(&mac.relay, &posted.qid, &p.row.uuid);
+    assert_eq!(runs(&p.watch)[&posted.qid]["receipt"], Value::Null);
+}
+
+#[test]
+fn the_watch_posts_a_run_answer_at_most_three_times_and_keeps_the_guard() {
+    let mut mac = mac();
+    let mut p = pair(&mut mac);
+    let posted = post_run(
+        &mac.relay,
+        &qid_of(0x71),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    // Without guard storage nothing is prepared or sent.
+    p.keys.set_unavailable(true);
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &posted, "deny")
+        ),
+        "history_storage_unavailable"
+    );
+    p.keys.set_unavailable(false);
+    let prepared = prepare(&p, &posted, "deny");
+    let send = answer_request(&p, &posted, "deny", &prepared);
+    mac.relay.lose_answer_replies(3);
+    for _ in 0..3 {
+        assert_eq!(fails(&p.watch, send.clone()), "relay_unreachable");
+    }
+    assert_eq!(fails(&p.watch, send.clone()), "too_many_answers");
+    assert_eq!(mac.relay.answer_post_attempts(), 3);
+    // Each retry sent the same signed answer in a new envelope.
+    let stored = mac.relay.answers();
+    let answers: Vec<_> = stored.iter().map(watch_answer).collect();
+    assert!(answers.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(stored.windows(2).all(|pair| pair[0].nonce != pair[1].nonce));
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &posted, "approve")
+        ),
+        "too_many_answers"
+    );
+    // The guard is in the encrypted file of the watch, and survives a restart.
+    let file = p
+        .data
+        .join("request-history")
+        .join(format!("watch-run-guards-v1-{}.json", p.vault_id));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains(&posted.qid) && !text.contains(&posted.digest));
+    call(&p.watch, json!({"op": "lock"}));
+    p.watch = watch_core(&p.data, Arc::clone(&p.keys));
+    call(&p.watch, json!({"op": "unlock", "passphrase": WATCH_PASS}));
+    assert_eq!(
+        fails(
+            &p.watch,
+            run_request("watch_run_prepare", &p, &posted, "deny")
+        ),
+        "too_many_answers"
+    );
+    assert_eq!(mac.relay.answer_post_attempts(), 3);
+    // Forget removes the guard file with the replica.
+    call(&p.watch, json!({"op": "watch_forget"}));
+    assert!(!file.exists());
+}
+
+#[test]
+fn an_answer_that_the_relay_took_is_sent_when_its_guard_cannot_be_marked() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let posted = post_run(
+        &mac.relay,
+        &qid_of(0x75),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    let prepared = prepare(&p, &posted, "deny");
+    let send = answer_request(&p, &posted, "deny", &prepared).to_string();
+    mac.relay.hold_answer_replies(true);
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| p.watch.call(&send));
+        mac.relay.wait_for_accepted_answer();
+        // The guard storage fails after the relay took the POST.
+        p.keys.set_unavailable(true);
+        mac.relay.hold_answer_replies(false);
+        let answer: Value = serde_json::from_str(&pending.join().unwrap()).unwrap();
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["result"], json!({"sent": true, "receipt": null}));
+    });
+    p.keys.set_unavailable(false);
+    assert_eq!(mac.relay.answer_post_attempts(), 1);
+    assert_eq!(mac.relay.answers().len(), 1);
+}
+
+#[test]
+fn cancellation_a_lock_another_choice_and_expiry_end_a_preparation() {
+    let mut mac = mac();
+    let p = pair(&mut mac);
+    let posted = post_run(
+        &mac.relay,
+        &qid_of(0x81),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&mac.key),
+    );
+    // Cancelled: the answer of that preparation is refused.
+    let prepared = prepare(&p, &posted, "approve");
+    call(&p.watch, json!({"op": "watch_run_cancel_prepared"}));
+    assert_eq!(
+        fails(&p.watch, approve_request(&p, &posted, &prepared)),
+        "run_unavailable"
+    );
+    // A lock in between.
+    let prepared = prepare(&p, &posted, "approve");
+    call(&p.watch, json!({"op": "lock"}));
+    call(&p.watch, json!({"op": "unlock", "passphrase": WATCH_PASS}));
+    assert_eq!(
+        fails(&p.watch, approve_request(&p, &posted, &prepared)),
+        "run_unavailable"
+    );
+    // A new preparation replaces the last: the earlier bytes no longer count, and an
+    // answer that does not match ends the preparation that waits.
+    let first = prepare(&p, &posted, "approve");
+    let second = prepare(&p, &posted, "deny");
+    assert_eq!(
+        fails(&p.watch, approve_request(&p, &posted, &first)),
+        "run_unavailable"
+    );
+    assert_eq!(
+        fails(&p.watch, answer_request(&p, &posted, "deny", &second)),
+        "run_unavailable"
+    );
+    // Another time than the preparation's ends it.
+    let third = prepare(&p, &posted, "deny");
+    let mut late = answer_request(&p, &posted, "deny", &third);
+    late["time"] = json!(third["time"].as_u64().unwrap() + 1);
+    assert_eq!(fails(&p.watch, late), "run_unavailable");
+    assert_eq!(
+        fails(&p.watch, answer_request(&p, &posted, "deny", &third)),
+        "run_unavailable"
+    );
+    // Another policy hash or digest than the verified ones.
+    let mut wrong = run_request("watch_run_prepare", &p, &posted, "deny");
+    wrong["policy_hash"] = json!("ab".repeat(32));
+    assert_eq!(fails(&p.watch, wrong), "run_unavailable");
+    let mut wrong = run_request("watch_run_prepare", &p, &posted, "deny");
+    wrong["digest"] = json!("ab".repeat(32));
+    assert_eq!(fails(&p.watch, wrong), "run_unavailable");
+    // A signature of another key than the answer key of this watch.
+    let prepared = prepare(&p, &posted, "approve");
+    let bytes = decode_b64u(prepared["bytes"].as_str().unwrap()).unwrap();
+    let mut forged = answer_request(&p, &posted, "approve", &prepared);
+    forged["signature"] = json!(encode_b64u(
+        &DeviceKey::generate().unwrap().sign(&bytes).unwrap()
+    ));
+    assert_eq!(fails(&p.watch, forged), "answer_key_changed");
+    assert!(mac.relay.answers().is_empty());
+    // Expiry: the run ends before the answer.
+    let short = post_run(
+        &mac.relay,
+        &qid_of(0x82),
+        &run_with(|_| {}),
+        now() + 2,
+        Ext::Signed(&mac.key),
+    );
+    let prepared = prepare(&p, &short, "deny");
+    assert!(prepared["retry_before"].as_u64().unwrap() <= short.expires_at);
+    while now() < short.expires_at {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        fails(&p.watch, answer_request(&p, &short, "deny", &prepared)),
+        "expired"
+    );
+    assert_eq!(runs(&p.watch)[&short.qid]["state"], "expired");
+    assert!(mac.relay.answers().is_empty());
 }

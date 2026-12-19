@@ -313,6 +313,9 @@ fn contract_run() -> PendingRun {
         question: QuestionInfo {
             reason: Default::default(),
             flags: Vec::new(),
+            action_known: false,
+            mail: false,
+            capture: false,
             id: 123_456_789_012_345,
             item_ids: vec![7, 9],
             project: Some(Project {

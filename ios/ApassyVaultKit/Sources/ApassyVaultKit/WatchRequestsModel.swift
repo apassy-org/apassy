@@ -19,8 +19,38 @@ public struct WatchListNotice: Equatable, Sendable {
         title: "Can't read this request", message: "Update Apassy to read this request.")
 }
 
+/// One row of the inbox of the watch: an access request (ADR 0039) or a run question (ADR 0051).
+public enum WatchInboxRow: Identifiable, Equatable, Sendable {
+    case access(RelayAccessRequest)
+    case run(WatchRun)
+
+    public var id: String {
+        switch self {
+        case .access(let request): request.id
+        case .run(let run): run.id
+        }
+    }
+
+    /// When the row expires (seconds since 1970).
+    var expiresAt: UInt64 {
+        switch self {
+        case .access(let request): request.card.expires_at
+        case .run(let run): run.expiresAt
+        }
+    }
+
+    /// The row can still be answered.
+    func isWaiting(at date: Date) -> Bool {
+        switch self {
+        case .access(let request): WatchRequestRules.isActionable(request, at: date)
+        case .run(let run): WatchRunRules.isActionable(run, at: date)
+        }
+    }
+}
+
 /// The access requests of the watch and its answers (screens A1 to A4, ADR 0033 section 7 as
-/// changed by ADR 0039 section 3). The rules are in `WatchRequestRules`.
+/// changed by ADR 0039 section 3). The rules are in `WatchRequestRules`. The run questions of the
+/// same inbox have their own state machine (`runs`, ADR 0051).
 ///
 /// Allow once signs with the answer key of this watch after a check of the wrist; Deny is signed by
 /// the core with the relay key and needs no check. An answer goes out at most three times with the
@@ -58,16 +88,43 @@ public final class WatchRequestsModel {
     @ObservationIgnored private var submitted: Set<String> = []
     @ObservationIgnored private var lastList: Date?
     @ObservationIgnored private let retryDelays: [Duration]
+    /// The run questions of the inbox, with their own answers.
+    public let runs: WatchRunsModel
 
     public init(
         service: any WatchService, keys: any WatchAnswerKeys, progress: [String: WatchAnswerProgress] = [:],
-        retryDelays: [Duration] = [.seconds(2), .seconds(4)]
+        runProgress: [String: WatchRunProgress] = [:], retryDelays: [Duration] = [.seconds(2), .seconds(4)]
     ) {
         self.service = service
         self.keys = keys
         self.progress = progress
         self.retryDelays = retryDelays
+        self.runs = WatchRunsModel(service: service, keys: keys, progress: runProgress, retryDelays: retryDelays)
+        runs.otherSigning = { [weak self] in self?.isSigning ?? false }
     }
+
+    /// One inbox: the requests and the runs that wait first, then the ended ones; each group by
+    /// the latest expiry first. A run has no creation time in the list of the core.
+    public var inbox: [WatchInboxRow] { inbox(at: .now) }
+
+    public func inbox(at date: Date) -> [WatchInboxRow] {
+        let all = rows.map(WatchInboxRow.access) + runs.rows.map(WatchInboxRow.run)
+        return all.enumerated().sorted { a, b in
+            let (left, right) = (a.element, b.element)
+            if left.isWaiting(at: date) != right.isWaiting(at: date) { return left.isWaiting(at: date) }
+            if left.expiresAt != right.expiresAt { return left.expiresAt > right.expiresAt }
+            return a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// A notice of the access requests, else of the runs.
+    public var inboxNotice: WatchListNotice? { notice ?? runs.notice }
+
+    /// A check of the wrist runs for an access request.
+    public var isSigning: Bool { busyID.map { progress[$0] == .checkingWrist } ?? false }
+
+    /// The questions team of the replica, for the runs (their answer key and Open on iPhone).
+    func setTeam(_ team: String?) { runs.setTeam(team) }
 
     public func request(_ id: String) -> RelayAccessRequest? { rows.first { $0.id == id } }
 
@@ -106,13 +163,16 @@ public final class WatchRequestsModel {
         return dates.sorted()
     }
 
-    /// The expiry of every row (the row status changes from "Until" to "Expired").
+    /// The expiry of every row of the inbox (the row status changes from "Until" to "Expired").
     public var expiries: [Date] {
-        rows.map { Date(timeIntervalSince1970: TimeInterval($0.card.expires_at)) }.sorted()
+        (rows.map { Date(timeIntervalSince1970: TimeInterval($0.card.expires_at)) } + runs.expiries).sorted()
     }
 
-    /// The state of the row of this watch: Allow once is off for every request with `message`.
-    func setAllowOffReason(_ message: String?) { allowOffReason = message }
+    /// The state of the row of this watch: Allow once is off for every request and run with `message`.
+    func setAllowOffReason(_ message: String?) {
+        allowOffReason = message
+        runs.setAllowOffReason(message)
+    }
 
     // MARK: - The keys
 
@@ -127,6 +187,7 @@ public final class WatchRequestsModel {
         let state = await Self.readKeys(keys, teams: Set(rows.map { $0.card.team_id }))
         guard current == listGeneration else { return }
         apply(state)
+        await runs.refreshKeyState()
     }
 
     private func apply(_ state: KeyState) {
@@ -148,10 +209,17 @@ public final class WatchRequestsModel {
 
     // MARK: - The list
 
-    /// Read the list. A membership problem (the watch was removed, the replica is locked) is
-    /// returned for `WatchAppModel`; every other failure is shown here.
+    /// Read the access requests, then the run questions. A membership problem (the watch was
+    /// removed, the replica is locked) is returned for `WatchAppModel`; every other failure is
+    /// shown here.
     @discardableResult
     public func refresh() async -> VaultError? {
+        if let problem = await refreshAccess() { return problem }
+        return await runs.refresh()
+    }
+
+    /// Read the access requests.
+    private func refreshAccess() async -> VaultError? {
         let current = listGeneration
         do {
             let snapshot = try await service.accessRequestsList()
@@ -207,6 +275,7 @@ public final class WatchRequestsModel {
     /// watch was removed, or it locked (ADR 0033 section 7, "States"). Sent answers stay known.
     public func clearSensitive() {
         cancelSigning()
+        runs.clearSensitive()
         listGeneration += 1
         rows = []
         signable = []
@@ -225,6 +294,7 @@ public final class WatchRequestsModel {
         progress = [:]
         submitted = []
         allowOffReason = nil
+        runs.reset()
     }
 
     // MARK: - Answers
@@ -235,6 +305,8 @@ public final class WatchRequestsModel {
             // Deny on another request: the wrist check of the first one ends; nothing of it was sent.
             cancelSigning()
         }
+        // One check of the wrist at a time: a run may be checking it.
+        if choice == .allow_once, runs.isSigning { return }
         guard busyID == nil, let request = self.request(id), canStart(request, choice: choice, at: .now) else { return }
         generation += 1
         let mine = generation

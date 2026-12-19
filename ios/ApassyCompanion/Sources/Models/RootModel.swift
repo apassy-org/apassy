@@ -415,6 +415,15 @@ final class RootModel {
             }
             registrar.onOpen = { [weak self] in self?.questionsRequested = true }
         }
+        // Open on iPhone of a run question from the watch (ADR 0051): Requests finds its vault and
+        // offers the question that this iPhone's core verified. Never in the demo, as in Devices.
+        if !isDemo {
+            AppleWatchLink.shared.setRunHandler { [weak self, weak model] locator in
+                model?.openFromWatch(locator)
+                self?.questionsRequested = true
+            }
+            AppleWatchLink.shared.activate()
+        }
         // The removals of exceptions sign with the answer key of the row in each vault's team.
         let agents = AgentsModel(
             service: vault.service, signers: answerSigners,

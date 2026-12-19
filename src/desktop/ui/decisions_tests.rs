@@ -243,6 +243,9 @@ fn question(items: Vec<QuestionItem>, extra: &[AnswerKind]) -> QuestionInfo {
     QuestionInfo {
         reason: Default::default(),
         flags: Vec::new(),
+        action_known: false,
+        mail: false,
+        capture: false,
         id: 0,
         item_ids: items.iter().map(|item| item.item_id).collect(),
         project: Some(project("acme-billing")),
@@ -467,6 +470,51 @@ fn allow_this_program_shows_only_when_the_question_offers_it() {
         app.owner.check.is_some(),
         "Allow This Program needs the owner check"
     );
+    queue.deny(pending.id);
+    waiter.join().expect("waiter").expect("denied");
+}
+
+/// A capture question carries the rule flags of its argv for the watch policy, but the
+/// owner's window never says that a command like it asks every time: the capture asks by
+/// its own rules, and "Allow This Program" ends its questions. A run with the same flag
+/// still says it.
+#[test]
+fn a_flagged_capture_never_says_that_it_asks_every_time() {
+    const EVERY: &str = "A command like this asks every time.";
+    let flagged = |capture: bool, answers: Vec<AnswerKind>| {
+        let mut question = question(Vec::new(), &[]);
+        question.flags = vec!["secret_output".to_owned()];
+        question.why = "It runs outside the sandbox of the agent.".to_owned();
+        question.capture = capture;
+        question.valid_answers = answers;
+        question
+    };
+    let run_question = flagged(false, vec![AnswerKind::Once]);
+    assert_eq!(decisions::asks_every_time(&run_question), Some(EVERY));
+    let capture = flagged(true, vec![AnswerKind::Once]);
+    assert_eq!(decisions::asks_every_time(&capture), None);
+    let kept = flagged(true, vec![AnswerKind::Once, AnswerKind::AllowProgram]);
+    assert_eq!(decisions::asks_every_time(&kept), None);
+    // Any question that offers "Allow This Program" leaves it out.
+    let offered = flagged(false, vec![AnswerKind::Once, AnswerKind::AllowProgram]);
+    assert_eq!(decisions::asks_every_time(&offered), None);
+    // The flags stay for the watch policy.
+    assert_eq!(kept.flags, vec!["secret_output".to_owned()]);
+
+    // Drawn: the run says it, the capture with "Allow This Program" does not.
+    let dir = TempDir::new().expect("dir");
+    let (mut app, _) = unlocked_app_with_item(&dir);
+    let queue = queue_of(&mut app, &dir);
+    app.place = Place::Decisions;
+    let (waiter, pending) = ask(&app, &queue, 1, run("Claude Code", run_question));
+    let (text, _) = frames(&mut app, WIDE, 3);
+    assert!(text.contains(EVERY), "{text}");
+    queue.deny(pending.id);
+    waiter.join().expect("waiter").expect("denied");
+    let (waiter, pending) = ask(&app, &queue, 1, run("Claude Code", kept));
+    let (text, _) = frames(&mut app, WIDE, 3);
+    assert!(text.contains("Allow This Program"), "{text}");
+    assert!(!text.contains(EVERY), "{text}");
     queue.deny(pending.id);
     waiter.join().expect("waiter").expect("denied");
 }
@@ -2184,6 +2232,7 @@ pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQue
             state: "open".to_owned(),
             settled_at: None,
             settle: None,
+            card_ext: None,
         },
         card,
         run,
@@ -2198,6 +2247,7 @@ pub(super) fn remote_opened(pending: &PendingRun) -> crate::questions::OpenedQue
             updated_at: 0,
             updated_by: String::new(),
         },
+        extension: None,
     }
 }
 

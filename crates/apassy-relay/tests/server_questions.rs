@@ -18,7 +18,7 @@ use apassy_relay::secret::SecretString;
 use apassy_relay::server::directory::TeamLimitsUpdate;
 use apassy_relay::server::operator::Command;
 use apassy_relay::server::questions;
-use relay::{TestRelay, start, start_with, team_of};
+use relay::{TestRelay, open_team_file, start, start_with, team_of};
 use serde_json::{Value, json};
 
 // The test vectors of `docs/contracts/relay-questions-v1.md` (core), section 20.
@@ -121,6 +121,11 @@ fn personal_team(relay: &mut TestRelay) -> Device {
 
 /// Another device of the same member through a confirmed device link.
 fn add_device(relay: &TestRelay, first: &Device, name: &str) -> Device {
+    add_device_with_key(relay, first, name).0
+}
+
+/// `add_device`, with the key of the new device (to sign in again after a restart).
+fn add_device_with_key(relay: &TestRelay, first: &Device, name: &str) -> (Device, DeviceKey) {
     let key = DeviceKey::generate().unwrap();
     let team = team_of(&first.token);
     let made = relay.ok("POST", "/v1/devices/links", &first.token, None);
@@ -139,7 +144,7 @@ fn add_device(relay: &TestRelay, first: &Device, name: &str) -> Device {
         Some(&json!({"safety": words})),
     );
     let token = relay.sign_in(&team, &key);
-    device_of(relay, token)
+    (device_of(relay, token), key)
 }
 
 /// A new member of the current team with one device.
@@ -247,11 +252,11 @@ fn the_vector_envelopes_go_through_post_list_answer_and_settle() {
 
     // The asker does not list its own question; the two other devices do.
     let own = list(&relay, &mac, 0);
-    assert_eq!(own, json!({"seq": 1, "questions": []}));
+    assert_eq!(own, json!({"seq": 1, "card_ext_v": 1, "questions": []}));
     for device in [&mini, &phone] {
         assert_eq!(
             list(&relay, device, 0),
-            json!({"seq": 1, "questions": [{
+            json!({"seq": 1, "card_ext_v": 1, "questions": [{
                 "qid": QID, "seq": 1, "to": "member", "from_device_id": mac.id,
                 "from_device_name": "Owner device", "key_id": KEY_ID, "nonce": CARD_NONCE,
                 "ciphertext": card_ct, "created_at": created_at, "expires_at": expires_at,
@@ -610,7 +615,10 @@ fn limits_sizes_and_forms() {
         &encode_b64(&vec![1; 32_785]),
     ));
     assert_eq!((status, code(&value)), (413, "payload_too_large"));
-    assert_eq!(list(&relay, &phone, 0), json!({"seq": 0, "questions": []}));
+    assert_eq!(
+        list(&relay, &phone, 0),
+        json!({"seq": 0, "card_ext_v": 1, "questions": []})
+    );
     relay.ok(
         "POST",
         "/v1/questions",
@@ -832,7 +840,10 @@ fn questions_expire_with_a_new_seq_and_go_after_a_day() {
         now_unix() - questions::RETENTION_SECS
     ));
     questions::maintenance(&core, now_unix()).unwrap();
-    assert_eq!(list(&relay, &phone, 0), json!({"seq": 5, "questions": []}));
+    assert_eq!(
+        list(&relay, &phone, 0),
+        json!({"seq": 5, "card_ext_v": 1, "questions": []})
+    );
     relay.fails(
         "GET",
         &format!("/v1/questions/{first}/answers"),
@@ -1338,7 +1349,10 @@ fn a_team_sees_nothing_of_another_team() {
 
     // Team B's devices get nothing of it.
     for device in [&b, &b_phone] {
-        assert_eq!(list(&relay, device, 0), json!({"seq": 0, "questions": []}));
+        assert_eq!(
+            list(&relay, device, 0),
+            json!({"seq": 0, "card_ext_v": 1, "questions": []})
+        );
         let (status, value) = answer(&relay, device, QID);
         assert_eq!((status, code(&value)), (404, "not_found"));
     }
@@ -1408,7 +1422,10 @@ fn approvers_questions_wait_for_shared_vaults() {
         )),
     );
     assert_eq!((status, code(&value)), (403, "not_routed"));
-    assert_eq!(list(&relay, &phone, 0), json!({"seq": 0, "questions": []}));
+    assert_eq!(
+        list(&relay, &phone, 0),
+        json!({"seq": 0, "card_ext_v": 1, "questions": []})
+    );
     assert_eq!(
         rows(&audit(&relay), "question_refused"),
         vec![&json!({"reason": "not_routed", "device_id": mac.id})]
@@ -1552,7 +1569,7 @@ fn question_storage_has_a_budget_and_ended_questions_lose_their_ciphertext() {
     let seq = list(&relay, &phone, 0)["seq"].as_u64().unwrap();
     assert_eq!(
         list(&relay, &phone, 0),
-        json!({"seq": seq, "questions": []})
+        json!({"seq": seq, "card_ext_v": 1, "questions": []})
     );
     let read = relay.ok(
         "GET",
@@ -1968,4 +1985,411 @@ fn answered_unsettled_and_expired_questions_are_not_replayed_after_restart() {
         0
     );
     assert_eq!(worker.calls.lock().unwrap().len(), 2);
+}
+
+// Team schema 9 (SPEC 25.13, relay-questions-v1 section 22.2): the card extension.
+const EXT_NONCE: &str = "MDEyMzQ1Njc4OTo7";
+
+/// Body v2: the card of `card` and its extension of `ext_len` bytes.
+fn card_v2(qid: &str, expires_at: u64, ext_len: usize) -> Value {
+    let mut body = card(qid, "member", expires_at, &encode_b64(&[9; 40]));
+    body["v"] = json!(2);
+    body["card_ext"] =
+        json!({"key_id": KEY_ID, "nonce": EXT_NONCE, "ciphertext": encode_b64(&vec![4; ext_len])});
+    body
+}
+
+/// The extension columns of a question, read from the file.
+fn ext_columns(relay: &TestRelay, qid: &str) -> (Vec<u8>, Vec<u8>) {
+    relay.vault_rows(&format!(
+        "SELECT ext_nonce, ext_ciphertext FROM question WHERE qid = '{qid}'"
+    ))[0]
+        .clone()
+}
+
+/// The bytes of ciphertext that `question_bytes` counts: cards, extensions, settles,
+/// and answers.
+fn stored_with_ext(relay: &TestRelay) -> u64 {
+    let (bytes, _) = &relay.vault_rows(
+        "SELECT (SELECT coalesce(sum(length(ciphertext) + coalesce(length(settle_ciphertext), 0) \
+         + coalesce(length(ext_ciphertext), 0)), 0) FROM question) \
+         + (SELECT coalesce(sum(length(ciphertext)), 0) FROM question_answer), 0",
+    )[0];
+    String::from_utf8_lossy(bytes).parse().unwrap()
+}
+
+#[test]
+fn a_v2_post_stores_and_lists_its_card_extension_beside_v1_posts() {
+    let mut relay = start(UpstreamOptions::default());
+    let mac = personal_team(&mut relay);
+    let phone = add_device(&relay, &mac, "iPhone");
+    // The capability is in every list result, also an empty one.
+    assert_eq!(list(&relay, &phone, 0)["card_ext_v"], 1);
+    let expires_at = now_unix() + 300;
+    let ext = encode_b64(&vec![4; questions::MAX_CARD_EXT_BYTES]);
+    let posted = relay.ok(
+        "POST",
+        "/v1/questions",
+        &mac.token,
+        Some(&card_v2(&qid(1), expires_at, questions::MAX_CARD_EXT_BYTES)),
+    );
+    // The answer is the one of body v1.
+    let mut keys: Vec<&str> = posted
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["created_at", "expires_at", "qid", "seq"]);
+    // Mixed: a v1 post after the v2 one, and another v2 one.
+    ask(&relay, &mac, &qid(2), "member");
+    relay.ok(
+        "POST",
+        "/v1/questions",
+        &mac.token,
+        Some(&card_v2(&qid(3), expires_at, 17)),
+    );
+    let listed = list(&relay, &phone, 0);
+    assert_eq!(listed["card_ext_v"], 1);
+    assert_eq!(qids(&listed), vec![qid(1), qid(2), qid(3)]);
+    let records = listed["questions"].as_array().unwrap();
+    // Byte for byte, with the question's key_id.
+    assert_eq!(
+        records[0]["card_ext"],
+        json!({"key_id": KEY_ID, "nonce": EXT_NONCE, "ciphertext": ext})
+    );
+    assert_eq!(records[0]["nonce"], CARD_NONCE);
+    assert_eq!(records[0]["ciphertext"], encode_b64(&[9; 40]));
+    // A v1 question has no field at all: a record reads as before schema 9.
+    assert!(records[1].get("card_ext").is_none(), "{}", records[1]);
+    assert_eq!(records[2]["card_ext"]["ciphertext"], encode_b64(&[4; 17]));
+    // The list parses into the relay's own types, and a v1 record serializes to the
+    // fields of an old reader only.
+    let typed: apassy_relay::api::QuestionList = serde_json::from_value(listed.clone()).unwrap();
+    assert_eq!(typed.card_ext_v, Some(1));
+    assert!(typed.questions[1].card_ext.is_none());
+    let old_fields = [
+        "ciphertext",
+        "created_at",
+        "expires_at",
+        "from_device_id",
+        "from_device_name",
+        "key_id",
+        "nonce",
+        "qid",
+        "seq",
+        "state",
+        "to",
+    ];
+    let mut fields: Vec<&str> = records[1]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(fields, old_fields);
+    // The file holds the extension in its two columns, NULL for the v1 question.
+    assert_eq!(
+        ext_columns(&relay, &qid(1)),
+        (
+            (0x30..0x3c).collect::<Vec<u8>>(),
+            vec![4; questions::MAX_CARD_EXT_BYTES]
+        )
+    );
+    assert_eq!(ext_columns(&relay, &qid(2)), (Vec::new(), Vec::new()));
+    // The asker does not list its own questions, with or without an extension.
+    assert_eq!(qids(&list(&relay, &mac, 0)), Vec::<String>::new());
+    // A retry of the v2 post that landed is a conflict, as for v1.
+    relay.fails(
+        "POST",
+        "/v1/questions",
+        Some(&mac.token),
+        Some(&card_v2(&qid(1), expires_at, 17)),
+        409,
+        "conflict",
+    );
+    // A settled question keeps its extension in the list until the purge.
+    relay.ok(
+        "POST",
+        &format!("/v1/questions/{}/settle", qid(1)),
+        &mac.token,
+        Some(&sealed(SETTLE_NONCE, &encode_b64(&[3; 30]))),
+    );
+    let settled = list(&relay, &phone, 3);
+    assert_eq!(settled["questions"][0]["state"], "settled");
+    assert_eq!(settled["questions"][0]["card_ext"]["nonce"], EXT_NONCE);
+    // No audit row holds the extension, its nonce, or its size; `question_posted` is the
+    // row of v1.
+    let rows_now = audit(&relay);
+    assert_eq!(
+        rows(&rows_now, "question_posted")[0],
+        &json!({"device_id": mac.id, "to_approvers": false, "routed": 1})
+    );
+    let text = serde_json::to_string(&rows_now).unwrap();
+    for secret in [EXT_NONCE, ext.as_str(), "card_ext"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+}
+
+#[test]
+fn v2_forms_and_sizes_are_refused_at_their_exact_bounds() {
+    let mut relay = start(UpstreamOptions::default());
+    let mac = personal_team(&mut relay);
+    let expires_at = now_unix() + 300;
+    let post = |body: &Value| relay.call("POST", "/v1/questions", Some(&mac.token), Some(body));
+    let refused = |body: Value, status: u16, code_text: &str| {
+        let (got, value) = post(&body);
+        assert_eq!((got, code(&value)), (status, code_text), "{body}");
+    };
+    let good = card_v2(&qid(1), expires_at, 17);
+    // `v: 2` without `card_ext`, and `v: 1` with it.
+    let mut without = good.clone();
+    without.as_object_mut().unwrap().remove("card_ext");
+    refused(without, 400, "invalid_request");
+    let mut v1_with = good.clone();
+    v1_with["v"] = json!(1);
+    refused(v1_with, 400, "invalid_request");
+    for v in [0, 3] {
+        let mut other = good.clone();
+        other["v"] = json!(v);
+        refused(other, 400, "invalid_request");
+    }
+    // Another key_id, the card's nonce, a nonce out of its form, an empty or bad
+    // ciphertext, a missing field, and an unknown field in `card_ext`.
+    for (field, value) in [
+        ("key_id", json!("0000000000000000")),
+        ("key_id", json!("630DCD2966C43366")),
+        ("nonce", json!(CARD_NONCE)),
+        ("nonce", json!("MDEyMzQ1Njc4OTo")),
+        ("ciphertext", json!("")),
+        ("ciphertext", json!("a+b")),
+    ] {
+        let mut bad = good.clone();
+        bad["card_ext"][field] = value;
+        refused(bad, 400, "invalid_request");
+    }
+    let mut missing = good.clone();
+    missing["card_ext"].as_object_mut().unwrap().remove("nonce");
+    refused(missing, 400, "invalid_request");
+    let mut unknown = good.clone();
+    unknown["card_ext"]["extra"] = json!(1);
+    refused(unknown, 400, "invalid_request");
+    let mut not_object = good.clone();
+    not_object["card_ext"] = json!("x");
+    refused(not_object, 400, "invalid_request");
+    // An extension of 1041 bytes is 413; 1040 passes.
+    refused(
+        card_v2(&qid(2), expires_at, questions::MAX_CARD_EXT_BYTES + 1),
+        413,
+        "payload_too_large",
+    );
+    // A card over its size in body v2 is 413 too; a form error of the extension comes
+    // before any size (400 first).
+    let mut big_card = good.clone();
+    big_card["ciphertext"] = json!(encode_b64(&vec![1; questions::MAX_CARD_BYTES + 1]));
+    refused(big_card.clone(), 413, "payload_too_large");
+    big_card["card_ext"]["key_id"] = json!("0000000000000000");
+    refused(big_card, 400, "invalid_request");
+    let mut both_big = card_v2(&qid(3), expires_at, questions::MAX_CARD_EXT_BYTES + 1);
+    both_big["card_ext"]["nonce"] = json!(CARD_NONCE);
+    refused(both_big, 400, "invalid_request");
+    // Nothing of a refused post was stored.
+    assert_eq!(
+        relay.vault_rows("SELECT count(*), 0 FROM question")[0].0,
+        b"0".to_vec()
+    );
+    // The exact bounds pass: a full card with a full extension.
+    let mut full = card_v2(&qid(4), expires_at, questions::MAX_CARD_EXT_BYTES);
+    full["ciphertext"] = json!(encode_b64(&vec![1; questions::MAX_CARD_BYTES]));
+    assert_eq!(post(&full).0, 200);
+    assert_eq!(
+        stored_with_ext(&relay),
+        (questions::MAX_CARD_BYTES + questions::MAX_CARD_EXT_BYTES) as u64
+    );
+}
+
+#[test]
+fn question_bytes_count_the_extension_and_the_purge_clears_it() {
+    let mut relay = start(UpstreamOptions::default());
+    let mac = personal_team(&mut relay);
+    let phone = add_device(&relay, &mac, "iPhone");
+    let team = team_of(&mac.token);
+    let core = relay.hub().team(&team).unwrap();
+    relay
+        .operator(Command::Limits {
+            team: team.clone(),
+            set: Some(TeamLimitsUpdate {
+                question_bytes: Some(1_048_576),
+                open_questions: Some(1000),
+                member_open_questions: Some(1000),
+                device_open_questions: Some(1000),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    let full = |n: u8| {
+        let mut body = card_v2(&qid(n), now_unix() + 300, questions::MAX_CARD_EXT_BYTES);
+        body["ciphertext"] = json!(encode_b64(&vec![1; questions::MAX_CARD_BYTES]));
+        body
+    };
+    // 31 full cards with full extensions are 31 * 33824 = 1048544 bytes: 32 bytes of
+    // the budget are left, so a 32nd full card does not fit.
+    for n in 1..=31 {
+        relay.ok("POST", "/v1/questions", &mac.token, Some(&full(n)));
+    }
+    assert_eq!(stored_with_ext(&relay), 31 * 33_824);
+    let (status, value) = relay.call(
+        "POST",
+        "/v1/questions",
+        Some(&mac.token),
+        Some(&card(
+            &qid(32),
+            "member",
+            now_unix() + 300,
+            &encode_b64(&vec![1; questions::MAX_CARD_BYTES]),
+        )),
+    );
+    assert_eq!((status, code(&value)), (403, "too_many_questions"));
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("question_bytes")
+    );
+    // At the bound: 1048576 - 1048544 = 32 bytes left. A v2 post of a 1-byte card
+    // with a 31-byte extension fits exactly; one byte more does not.
+    let small = |n: u8, card_len: usize, ext_len: usize| {
+        let mut body = card_v2(&qid(n), now_unix() + 300, ext_len);
+        body["ciphertext"] = json!(encode_b64(&vec![1; card_len]));
+        body
+    };
+    let (status, value) = relay.call(
+        "POST",
+        "/v1/questions",
+        Some(&mac.token),
+        Some(&small(33, 1, 32)),
+    );
+    assert_eq!((status, code(&value)), (403, "too_many_questions"));
+    relay.ok("POST", "/v1/questions", &mac.token, Some(&small(34, 1, 31)));
+    assert_eq!(stored_with_ext(&relay), 1_048_576);
+
+    // Ended questions keep their extension for ten minutes, in the file and the list.
+    relay.ok(
+        "POST",
+        &format!("/v1/questions/{}/settle", qid(1)),
+        &mac.token,
+        Some(&sealed(SETTLE_NONCE, &encode_b64(&[3; 30]))),
+    );
+    let now = now_unix();
+    questions::maintenance(&core, now + 301).unwrap();
+    let ended = list(&relay, &phone, 0);
+    assert_eq!(ended["questions"].as_array().unwrap().len(), 32);
+    assert_eq!(ended["questions"][1]["state"], "expired");
+    assert_eq!(ended["questions"][1]["card_ext"]["nonce"], EXT_NONCE);
+    assert_eq!(
+        ext_columns(&relay, &qid(2)).1.len(),
+        questions::MAX_CARD_EXT_BYTES
+    );
+    // Then the purge clears the card, the settle, and the extension together.
+    questions::maintenance(&core, now + 901).unwrap();
+    assert_eq!(stored_with_ext(&relay), 0);
+    assert_eq!(
+        relay.vault_rows(
+            "SELECT count(*), 0 FROM question WHERE ext_nonce IS NOT NULL OR ext_ciphertext IS NOT NULL"
+        )[0]
+            .0,
+        b"0".to_vec()
+    );
+    assert_eq!(list(&relay, &phone, 0)["questions"], json!([]));
+    // A repost of a purged qid is still a conflict, and the budget is free again.
+    relay.fails(
+        "POST",
+        "/v1/questions",
+        Some(&mac.token),
+        Some(&full(2)),
+        409,
+        "conflict",
+    );
+    relay.ok("POST", "/v1/questions", &mac.token, Some(&full(35)));
+}
+
+/// A question that an image of schema 8 purged keeps its extension columns: that image
+/// does not know them. Back at schema 9, the list shows no extension for it ("not
+/// purged" keys on the card), and the next purge clears the columns (SPEC 25.13).
+#[test]
+fn an_extension_left_by_a_schema_8_purge_is_never_listed_and_is_cleared() {
+    let mut relay = start(UpstreamOptions::default());
+    let mac = personal_team(&mut relay);
+    let phone = add_device(&relay, &mac, "iPhone");
+    let core = relay.hub().team(&team_of(&mac.token)).unwrap();
+    relay.ok(
+        "POST",
+        "/v1/questions",
+        &mac.token,
+        Some(&card_v2(&qid(1), now_unix() + 300, 17)),
+    );
+    // What the purge of schema 8 does: the card goes, the extension stays.
+    relay.edit_vault_live(&format!(
+        "UPDATE question SET ciphertext = x'', expires_at = {} WHERE qid = '{}'",
+        now_unix() - 700,
+        qid(1)
+    ));
+    assert_eq!(list(&relay, &phone, 0)["questions"], json!([]));
+    assert_eq!(ext_columns(&relay, &qid(1)).1, vec![4; 17]);
+    questions::maintenance(&core, now_unix()).unwrap();
+    assert_eq!(ext_columns(&relay, &qid(1)), (Vec::new(), Vec::new()));
+}
+
+/// `downgrade-schema-8` with the relay stopped: the file goes to 8 with its extension,
+/// a start of schema 9 moves it up again, and the open question lists its extension.
+#[test]
+fn the_downgrade_to_schema_8_keeps_the_extension_for_the_way_up() {
+    let mut relay = start(UpstreamOptions::default());
+    let mac = personal_team(&mut relay);
+    let team = team_of(&mac.token);
+    let (_, phone_key) = add_device_with_key(&relay, &mac, "iPhone");
+    relay.ok(
+        "POST",
+        "/v1/questions",
+        &mac.token,
+        Some(&card_v2(&qid(1), now_unix() + 300, 17)),
+    );
+    relay.edit_offline(|config| {
+        let teams = apassy_relay::server::rollback::downgrade_to_8(config).unwrap();
+        let answer = serde_json::to_value(&teams).unwrap();
+        assert_eq!(answer[0]["from"], 9);
+        assert_eq!(answer[0]["to"], 8);
+        assert!(answer[0].get("error").is_none(), "{answer}");
+        // A second run leaves the file as it is.
+        let again = apassy_relay::server::rollback::downgrade_to_8(config).unwrap();
+        let again = serde_json::to_value(&again).unwrap();
+        assert_eq!(
+            (again[0]["from"].clone(), again[0]["to"].clone()),
+            (json!(8), json!(8))
+        );
+        let conn = open_team_file(config, &team);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let kept: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM question WHERE ext_ciphertext IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+    });
+    // The start above moved the file to 9 again; the open question has its extension.
+    assert_eq!(
+        relay.vault_rows("SELECT user_version, '' FROM pragma_user_version")[0].0,
+        b"9"
+    );
+    let token = relay.sign_in(&team, &phone_key);
+    let listed = relay.ok("GET", "/v1/questions?since=0", &token, None);
+    assert_eq!(listed["card_ext_v"], 1);
+    assert_eq!(listed["questions"][0]["card_ext"]["nonce"], EXT_NONCE);
 }

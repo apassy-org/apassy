@@ -277,6 +277,11 @@ pub(super) fn authorize(
                 }],
                 valid_answers: vec![AnswerKind::Once],
                 flags: analysis.flags.clone(),
+                // Mail has a declared action and is certain of it; the watch policy adds
+                // `real_recipient` for it (relay-questions-v1 section 22.4).
+                action_known: true,
+                mail: true,
+                capture: false,
             },
         };
         let wait = lock(&ctx.vault)

@@ -1078,6 +1078,23 @@ pub struct QuestionPost {
     pub nonce: String,
     /// base64url, not empty.
     pub ciphertext: String,
+    /// The card extension of body `v: 2` (docs/SPEC.md section 25.13): a second sealed
+    /// envelope under the question's key, which the relay stores, counts, returns, and
+    /// purges with the card, and never opens. Present exactly when `v` is 2.
+    #[serde(default)]
+    pub card_ext: Option<CardExtPost>,
+}
+
+/// `card_ext` of `POST /v1/questions` body `v: 2` (docs/SPEC.md section 25.13).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardExtPost {
+    /// Equal to the question's `key_id`.
+    pub key_id: String,
+    /// 12 bytes, base64url, not equal to the card's nonce.
+    pub nonce: String,
+    /// base64url, not empty, at most 1040 bytes decoded.
+    pub ciphertext: String,
 }
 
 /// `POST /v1/questions/{qid}/answers` and `POST /v1/questions/{qid}/settle`: one sealed
@@ -1133,6 +1150,10 @@ pub struct QuestionView {
     pub settled_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle: Option<SealedView>,
+    /// The card extension, when the question was posted with one (body `v: 2`) and is
+    /// not purged (docs/SPEC.md section 25.13). Older apps ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_ext: Option<SealedView>,
 }
 
 /// `GET /v1/questions?since=N&wait=S`.
@@ -1141,6 +1162,10 @@ pub struct QuestionList {
     /// The team's question sequence now. Below the caller's `since`: the relay was
     /// restored from a backup, read again from 0.
     pub seq: u64,
+    /// The capability of the card extension: `1` on a relay with team schema 9
+    /// (docs/SPEC.md section 25.13), absent before it (read as `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_ext_v: Option<u64>,
     pub questions: Vec<QuestionView>,
 }
 

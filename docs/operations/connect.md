@@ -188,7 +188,7 @@ If that is not enough (for example, the master key may have leaked, or no cipher
 
 A restore into an empty volume starts with an empty `links.db`: the live links and the earlier `link_id_used` ids go with it, and since no backup holds a link, no revoked link can come back.
 
-`relay.db` in `connect` mode refuses every in-place downgrade (`downgrade-*`, `rollback-check`): the way back is only the stopped backup and the previous image.
+`relay.db` in `connect` mode refuses every in-place downgrade (`downgrade-*`, `rollback-check`): the way back is only the stopped backup and the previous image. The one exception is `downgrade-schema-8`, which takes the plain team files from schema 9 back to 8 for a Connect image of schema 8 (crates/apassy-relay/docs/OPERATIONS.md section 31.2); it does not leave Connect.
 
 ## 11. What Connect stores, and what it never holds
 

@@ -23,6 +23,9 @@ use crate::sync::{
 };
 use crate::vault::{RelayMembership, VaultErrorKind};
 
+/// `v` of `POST /v1/questions` with a card extension (relay-questions-v1 section 22.2).
+pub const CARD_EXT_BODY_VERSION: u64 = 2;
+
 /// The longest long poll that the relay holds (section 10.4).
 pub const MAX_WAIT: Duration = Duration::from_secs(25);
 /// A link code works this long after the relay made it (relay-sync-v1 section 7.1).
@@ -142,6 +145,11 @@ pub struct QuestionRecord {
     pub settled_at: Option<u64>,
     #[serde(default)]
     pub settle: Option<WireSealed>,
+    /// The sealed card extension of the asking Mac (relay-questions-v1 section 22.2),
+    /// when the question was posted with body v2 and is not purged. A reader that does
+    /// not verify it reads the record as one without it.
+    #[serde(default)]
+    pub card_ext: Option<WireSealed>,
 }
 
 impl QuestionRecord {
@@ -160,6 +168,10 @@ impl QuestionRecord {
 pub struct QuestionList {
     /// The team's current question sequence.
     pub seq: u64,
+    /// The relay's capability of the card extension (relay-questions-v1 section 22.2):
+    /// `1` on a relay with team schema 9; absent on an older relay, read as `0`.
+    #[serde(default)]
+    pub card_ext_v: u64,
     pub questions: Vec<QuestionRecord>,
 }
 
@@ -283,6 +295,34 @@ impl QuestionsClient {
             "key_id": card.key_id,
             "nonce": card.nonce,
             "ciphertext": card.ciphertext,
+        });
+        self.call("POST", "/v1/questions", Some(&body), Duration::ZERO, None)
+    }
+
+    /// `POST /v1/questions` body v2 (relay-questions-v1 section 22.2): the sealed card and
+    /// its sealed card extension, under the same question key. Only for a relay that
+    /// announced `card_ext_v: 1`; a relay without it answers `400`.
+    pub fn post_question_with_ext(
+        &self,
+        qid: &str,
+        to: &str,
+        expires_at: u64,
+        card: &Sealed,
+        card_ext: &Sealed,
+    ) -> Result<Posted, QuestionsError> {
+        let body = serde_json::json!({
+            "v": CARD_EXT_BODY_VERSION,
+            "qid": qid,
+            "to": to,
+            "expires_at": expires_at,
+            "key_id": card.key_id,
+            "nonce": card.nonce,
+            "ciphertext": card.ciphertext,
+            "card_ext": {
+                "key_id": card_ext.key_id,
+                "nonce": card_ext.nonce,
+                "ciphertext": card_ext.ciphertext,
+            },
         });
         self.call("POST", "/v1/questions", Some(&body), Duration::ZERO, None)
     }
@@ -768,4 +808,46 @@ fn feed_action_path(action_id: &str, rest: &str) -> Result<String, QuestionsErro
         )));
     }
     Ok(format!("/v1/feed/actions/{action_id}{rest}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A list of a relay before team schema 9 reads as `card_ext_v` 0 with no extension;
+    /// a list of team schema 9 carries both (relay-questions-v1 section 22.2). Unknown
+    /// fields of a newer relay are ignored, as section 17 asks.
+    #[test]
+    fn a_list_reads_the_card_extension_and_its_capability_when_present() {
+        let record = serde_json::json!({
+            "qid": "oKGio6SlpqeoqaqrrK2urw", "seq": 42, "to": "member",
+            "from_device_id": 2, "from_device_name": "MacBook Pro",
+            "key_id": "630dcd2966c43366", "nonce": "AAECAwQFBgcICQoL", "ciphertext": "AAAA",
+            "created_at": 1790000001, "expires_at": 1790000300, "state": "open",
+        });
+        let old: QuestionList =
+            serde_json::from_value(serde_json::json!({"seq": 42, "questions": [record]})).unwrap();
+        assert_eq!(old.card_ext_v, 0);
+        assert!(old.questions[0].card_ext.is_none());
+        let mut with_ext = record.clone();
+        with_ext["card_ext"] = serde_json::json!({
+            "key_id": "630dcd2966c43366", "nonce": "MDEyMzQ1Njc4OTo7", "ciphertext": "BBBB",
+        });
+        let new: QuestionList = serde_json::from_value(serde_json::json!({
+            "seq": 42, "card_ext_v": 1, "questions": [with_ext, record], "later": true,
+        }))
+        .unwrap();
+        assert_eq!(new.card_ext_v, 1);
+        assert_eq!(
+            new.questions[0].card_ext.as_ref().map(WireSealed::sealed),
+            Some(Sealed {
+                key_id: "630dcd2966c43366".to_owned(),
+                nonce: "MDEyMzQ1Njc4OTo7".to_owned(),
+                ciphertext: "BBBB".to_owned(),
+            })
+        );
+        assert!(new.questions[1].card_ext.is_none());
+        // The card is the same with or without an extension.
+        assert_eq!(new.questions[0].card(), old.questions[0].card());
+    }
 }

@@ -22,33 +22,6 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     private let accountKeyStore: KeychainAccountKeyStore?
     private let queue = DispatchQueue(label: "com.wydrox.apassy.core", qos: .userInitiated, attributes: .concurrent)
 
-    private static let historyKeyProvider: apassy_history_key_provider = { context, vaultID, mayCreate, output in
-        guard let context else { return 2 }
-        // Bound the C-string read and validate before it can become a Keychain account.
-        var idBytes: [UInt8] = []
-        for index in 0...64 {
-            let byte = vaultID[index]
-            if byte == 0 { break }
-            guard index < 64, byte == 45 || (48...57).contains(byte) || (97...102).contains(byte) else {
-                return 2
-            }
-            idBytes.append(UInt8(byte))
-        }
-        let id = String(decoding: idBytes, as: UTF8.self)
-        guard KeychainHistoryKeyStore.isValidVaultID(id) else { return 2 }
-        let store = Unmanaged<KeychainHistoryKeyStore>.fromOpaque(context).takeUnretainedValue()
-        switch store.key(vaultID: id, mayCreate: mayCreate) {
-        case .key(let key):
-            guard key.count == 32 else { return 2 }
-            key.copyBytes(to: output, count: 32)
-            return 0
-        case .missing:
-            return 1
-        case .unavailable:
-            return 2
-        }
-    }
-
     private static let accountKeyRead: apassy_account_key_read = { context, output, capacity, length in
         guard let context else { return 2 }
         let store = Unmanaged<KeychainAccountKeyStore>.fromOpaque(context).takeUnretainedValue()
@@ -140,7 +113,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
         let pointer = text.withCString { config in
             if let keyStore {
                 return apassy_core_new_with_history_key_provider(
-                    config, Self.historyKeyProvider, Unmanaged.passUnretained(keyStore).toOpaque())
+                    config, CoreWire.historyKeyProvider, Unmanaged.passUnretained(keyStore).toOpaque())
             }
             return apassy_core_new(config)
         }

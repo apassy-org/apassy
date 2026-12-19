@@ -12,10 +12,16 @@ use super::envelope::{
     AnswerBody, Card, CardError, Choice, RemoteEnvironment, Sealed, SettleBody, VERSION,
     answer_aad, answer_string, card_aad, settle_aad,
 };
+use super::watch_run::{
+    EXTENSION_CIPHERTEXT_BYTES, ExtensionPlaintext, PostedQuestion, RunPolicy, SettleV2, ext_aad,
+    hash_of_hex, hex, policy_hash, policy_message, settle_message,
+};
 use crate::broker::approvals::{OwnerAction, OwnerProof, PendingRun};
+use crate::companion::crypto::verify_ecdsa;
 use crate::companion::digest::question_digest_v2_hex;
+use crate::sync::decode_b64u;
 use crate::vault::answers::AnswerDuration;
-use crate::vault::{QuestionKey, TrustedDevice};
+use crate::vault::{QuestionKey, TrustedDevice, TrustedDeviceKind};
 
 /// Why a card is not shown (section 7.3). Each offers no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +58,98 @@ pub struct OpenedQuestion {
     pub run: PendingRun,
     /// The trusted device of the asking Mac.
     pub asker: TrustedDevice,
+    /// The card extension of the record, when it opened and verified (relay-questions-v1
+    /// sections 22.3 and 22.7): the watch policy that the asking Mac signed. `None` for
+    /// a record without one, or with one that failed a check: it then reads as a record
+    /// without an extension. A reader never drops an extension that it verified once.
+    pub extension: Option<VerifiedExtension>,
+}
+
+/// A card extension that opened, parsed, matched the card and the record, and whose
+/// signature verified with the `sign_key` of the asking Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedExtension {
+    pub policy: RunPolicy,
+    /// The policy hash `H` of section 22.3.
+    pub hash: [u8; 32],
+}
+
+/// The live `mac` row of `asker` whose device number in `team_id` is `from_device_id`
+/// (sections 22.7 and 22.8 step 2).
+fn asking_mac<'a>(
+    devices: &'a [TrustedDevice],
+    team_id: &str,
+    asker: &str,
+    from_device_id: u64,
+) -> Option<&'a TrustedDevice> {
+    devices.iter().find(|device| {
+        device.uuid == asker
+            && device.kind == TrustedDeviceKind::Mac
+            && device.relay_devices.get(team_id) == Some(&from_device_id)
+    })
+}
+
+/// The values of `record` and its card that an extension and a settle v2 bind.
+fn posted_of<'a>(
+    record: &'a QuestionRecord,
+    team_id: &'a str,
+    card: &'a Card,
+    digest: &'a [u8; 32],
+) -> PostedQuestion<'a> {
+    PostedQuestion {
+        team_id,
+        qid: &record.qid,
+        key_id: &record.key_id,
+        to: &record.to,
+        asker: &card.asker.device,
+        digest,
+        expires_at: record.expires_at,
+    }
+}
+
+/// Open and verify the card extension of `record` (section 22.3, and the checks of
+/// section 22.8 that a Mac can make): the same `key_id` as the card, 1040 bytes sealed,
+/// the AAD of an extension, exactly the fields of the plaintext, the `qid`, the asker,
+/// the digest, and `expires_at` of the card and the record, the asker as the live `mac`
+/// row of the record's `from_device_id`, and the signature of its `sign_key` over
+/// `policy_message`. `None` for any failure.
+pub fn open_extension(
+    record: &QuestionRecord,
+    team_id: &str,
+    keys: &[QuestionKey],
+    card: &Card,
+    devices: &[TrustedDevice],
+) -> Option<VerifiedExtension> {
+    let sealed = record.card_ext.as_ref()?.sealed();
+    if sealed.key_id != record.key_id
+        || sealed.nonce == record.nonce
+        || sealed.ciphertext_len() != EXTENSION_CIPHERTEXT_BYTES
+    {
+        return None;
+    }
+    let key = key_named(keys, &sealed.key_id)?;
+    let aad = ext_aad(
+        team_id,
+        &record.qid,
+        &record.key_id,
+        &record.to,
+        record.expires_at,
+    );
+    let plaintext = sealed.open(key, &aad)?;
+    let extension = ExtensionPlaintext::parse_padded(&plaintext).ok()?;
+    let digest = hash_of_hex(&card.digest)?;
+    let posted = posted_of(record, team_id, card, &digest);
+    if !extension.matches(&posted) {
+        return None;
+    }
+    let asker = asking_mac(devices, team_id, &card.asker.device, record.from_device_id)?;
+    let policy = extension.policy();
+    let message = policy_message(&posted, &policy);
+    let signature = decode_b64u(&extension.signature)?;
+    verify_ecdsa(&asker.sign_key, &message, &signature).then(|| VerifiedExtension {
+        hash: policy_hash(&message),
+        policy,
+    })
 }
 
 /// The key of `keys` named `key_id`.
@@ -118,12 +216,14 @@ pub fn open_question(
     if record.expires_at <= now {
         return Err(Unreadable::Expired);
     }
+    let extension = open_extension(record, team_id, keys, &card, devices);
     Ok(OpenedQuestion {
         team_id: team_id.to_owned(),
         record: record.clone(),
         card,
         run,
         asker,
+        extension,
     })
 }
 
@@ -138,6 +238,117 @@ pub fn open_settle(
     let key = key_named(keys, &settle.key_id)?;
     let plaintext = settle.open(key, &settle_aad(team_id, &record.qid, &settle.key_id))?;
     SettleBody::parse(&plaintext).filter(|body| body.qid == record.qid)
+}
+
+/// What a reader on another device may show of a settled question (sections 9.4 and
+/// 22.7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleReading {
+    /// The unsigned settle v1 of a question that this reader received without an
+    /// extension: display only, as before the watch.
+    Unsigned(SettleBody),
+    /// A settle v2 whose signature verified against the asking Mac.
+    Signed(SettleV2),
+    /// "Not confirmed": no settle, one that does not open, a settle v1 of a question
+    /// received with a valid extension, or a settle v2 that does not verify.
+    NotConfirmed,
+}
+
+/// Read the settle of `record`, a question that this device opened as `opened`
+/// (section 22.7). A settle v2 counts only when the asker is the live `mac` row of the
+/// record's `from_device_id`, its signature verifies with that row's `sign_key` over the
+/// rebuilt `settle_message`, and its `qid`, digest, and `expires_at` are those of the
+/// card and the record. On a question received with a valid extension, its
+/// `policy_hash` must be the hash of that extension, and a settle v1 is not confirmed;
+/// on one without, the hash is not checked (`null` or not), and a settle v1 reads as
+/// before.
+pub fn read_settle(
+    opened: &OpenedQuestion,
+    record: &QuestionRecord,
+    keys: &[QuestionKey],
+    devices: &[TrustedDevice],
+) -> SettleReading {
+    let Some(sealed) = record
+        .settle
+        .as_ref()
+        .map(super::client::WireSealed::sealed)
+    else {
+        return SettleReading::NotConfirmed;
+    };
+    if record.qid != opened.record.qid
+        || sealed.key_id != record.key_id
+        || sealed.ciphertext_len() > super::watch_run::MAX_SETTLE_BYTES + 16
+    {
+        return SettleReading::NotConfirmed;
+    }
+    let Some(plaintext) = key_named(keys, &sealed.key_id).and_then(|key| {
+        sealed.open(
+            key,
+            &settle_aad(&opened.team_id, &record.qid, &sealed.key_id),
+        )
+    }) else {
+        return SettleReading::NotConfirmed;
+    };
+    if let Ok(settle) = SettleV2::parse(&plaintext) {
+        return if signed_settle_verifies(opened, record, devices, &settle) {
+            SettleReading::Signed(settle)
+        } else {
+            SettleReading::NotConfirmed
+        };
+    }
+    match SettleBody::parse(&plaintext) {
+        // A reader never downgrades a question that it received with an extension.
+        Some(body) if body.qid == record.qid && opened.extension.is_none() => {
+            SettleReading::Unsigned(body)
+        }
+        _ => SettleReading::NotConfirmed,
+    }
+}
+
+fn signed_settle_verifies(
+    opened: &OpenedQuestion,
+    record: &QuestionRecord,
+    devices: &[TrustedDevice],
+    settle: &SettleV2,
+) -> bool {
+    let card = &opened.card;
+    let Some(digest) = hash_of_hex(&card.digest) else {
+        return false;
+    };
+    if settle.qid != record.qid
+        || settle.asker != card.asker.device
+        || settle.digest != card.digest
+        || settle.expires_at != record.expires_at
+        || record.expires_at != opened.record.expires_at
+    {
+        return false;
+    }
+    // With a verified extension the hash must be its hash; without one it is not
+    // checked (a relay downgraded after the post lists the record without it).
+    if let Some(extension) = &opened.extension
+        && settle.policy_hash.as_deref() != Some(hex(&extension.hash).as_str())
+    {
+        return false;
+    }
+    let hash = match settle.policy_hash.as_deref().map(hash_of_hex) {
+        None => None,
+        Some(Some(hash)) => Some(hash),
+        Some(None) => return false,
+    };
+    let Some(asker) = asking_mac(
+        devices,
+        &opened.team_id,
+        &card.asker.device,
+        record.from_device_id,
+    ) else {
+        return false;
+    };
+    let Some(signature) = decode_b64u(&settle.signature) else {
+        return false;
+    };
+    let posted = posted_of(record, &opened.team_id, card, &digest);
+    let message = settle_message(&posted, &settle.signed(hash.as_ref()));
+    verify_ecdsa(&asker.sign_key, &message, &signature)
 }
 
 /// Why an answer was not sent.

@@ -2,8 +2,9 @@ import Foundation
 import Security
 
 /// A local journal key independent of the vault's rotating question key.
-/// There is deliberately no update or delete operation: unreadable keys must not
-/// silently replace the key that protects an existing journal.
+/// There is deliberately no update operation: unreadable keys must not silently
+/// replace the key that protects an existing journal. Only the Apple Watch deletes its
+/// keys, on `watch_forget`, after the core deleted the guards and the history they protect.
 public final class KeychainHistoryKeyStore: Sendable {
     public enum ReadResult: Equatable, Sendable {
         case value(Data)
@@ -29,21 +30,35 @@ public final class KeychainHistoryKeyStore: Sendable {
         public let read: @Sendable (String) -> ReadResult
         public let add: @Sendable (String, Data) -> AddResult
         public let randomKey: @Sendable () -> Data?
+        /// Deletes every key of the store. Nil: the store never deletes (the iPhone).
+        public let deleteAll: (@Sendable () -> Void)?
 
         public init(read: @escaping @Sendable (String) -> ReadResult,
                     add: @escaping @Sendable (String, Data) -> AddResult,
-                    randomKey: @escaping @Sendable () -> Data?) {
+                    randomKey: @escaping @Sendable () -> Data?,
+                    deleteAll: (@Sendable () -> Void)? = nil) {
             self.read = read
             self.add = add
             self.randomKey = randomKey
+            self.deleteAll = deleteAll
         }
     }
 
     private let backend: Backend
 
     public init(backend: Backend? = nil) {
-        self.backend = backend ?? Self.keychainBackend
+        self.backend = backend ?? Self.keychainBackend(watch: false)
     }
+
+    /// The keys of the Apple Watch (ADR 0039, ADR 0051): the guards of its access and run
+    /// answers. In the first keychain access group of the watch app, this device only, and only
+    /// while a passcode is set (`WatchKeychain.protection`), as its replica passphrase.
+    public static func forThisWatch() -> KeychainHistoryKeyStore {
+        KeychainHistoryKeyStore(backend: keychainBackend(watch: true))
+    }
+
+    /// Deletes every key of a store that may delete (the watch, on `watch_forget`).
+    public func deleteAll() { backend.deleteAll?() }
 
     public static func isValidVaultID(_ vaultID: String) -> Bool {
         (16...64).contains(vaultID.utf8.count) && vaultID.utf8.allSatisfy {
@@ -77,18 +92,22 @@ public final class KeychainHistoryKeyStore: Sendable {
         }
     }
 
-    private static func query(vaultID: String) -> [String: Any] {
-        [
+    private static func query(vaultID: String?) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.wydrox.apassy.request-history-key",
-            kSecAttrAccount as String: vaultID,
             kSecAttrSynchronizable as String: false,
             kSecUseDataProtectionKeychain as String: true,
         ]
+        if let vaultID { query[kSecAttrAccount as String] = vaultID }
+        return query
     }
 
-    private static var keychainBackend: Backend {
-        Backend(read: { vaultID in
+    private static func keychainBackend(watch: Bool) -> Backend {
+        // Every account of the service: the watch holds the keys of its one replica only.
+        let deleteAll: (@Sendable () -> Void)? =
+            watch ? { @Sendable in _ = SecItemDelete(query(vaultID: nil) as CFDictionary) } : nil
+        return Backend(read: { vaultID in
             var request = query(vaultID: vaultID)
             request[kSecReturnData as String] = true
             request[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -104,7 +123,8 @@ public final class KeychainHistoryKeyStore: Sendable {
             }
         }, add: { vaultID, key in
             var request = query(vaultID: vaultID)
-            request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            request[kSecAttrAccessible as String] =
+                watch ? WatchKeychain.protection : kSecAttrAccessibleWhenUnlockedThisDeviceOnly
             request[kSecValueData as String] = key
             switch SecItemAdd(request as CFDictionary, nil) {
             case errSecSuccess: return .added
@@ -118,6 +138,6 @@ public final class KeychainHistoryKeyStore: Sendable {
                 return SecRandomCopyBytes(kSecRandomDefault, bytes.count, base)
             }
             return status == errSecSuccess ? key : nil
-        })
+        }, deleteAll: deleteAll)
     }
 }

@@ -20,8 +20,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::api::{
-    AnswerList, AnswerView, EnvelopePost, PushTokenPut, QuestionList, QuestionPost, QuestionView,
-    Role, SealedView,
+    AnswerList, AnswerView, CardExtPost, EnvelopePost, PushTokenPut, QuestionList, QuestionPost,
+    QuestionView, Role, SealedView,
 };
 use crate::error::{RelayError, RelayResult, codes};
 use crate::hostkeys::{decode_b64, encode_b64};
@@ -36,6 +36,12 @@ use crate::server::store::{db, to_i, to_u};
 pub const MAX_CARD_BYTES: usize = 32_784;
 pub const MAX_ANSWER_BYTES: usize = 8_208;
 pub const MAX_SETTLE_BYTES: usize = 1_040;
+/// The largest ciphertext of a card extension (docs/SPEC.md section 25.13): its plaintext
+/// is padded to exactly 1024 bytes, so every extension of the core is 1040 bytes.
+pub const MAX_CARD_EXT_BYTES: usize = 1_040;
+/// The capability of the card extension that `GET /v1/questions` announces
+/// (`card_ext_v`, team schema 9).
+pub const CARD_EXT_V: u64 = 1;
 /// Answers of one device to one question.
 pub const MAX_ANSWERS_PER_DEVICE: u64 = 3;
 /// Answers of all devices to one question.
@@ -123,19 +129,31 @@ pub(crate) fn nonce(text: &str) -> RelayResult<Vec<u8>> {
 
 /// A ciphertext: base64url, not empty (400), at most `max` bytes (413).
 pub(crate) fn ciphertext(text: &str, max: usize) -> RelayResult<Vec<u8>> {
+    let bytes = ciphertext_form(text)?;
+    check_size(&bytes, max)?;
+    Ok(bytes)
+}
+
+/// The form of a ciphertext only: base64url, not empty (400). Its size is checked
+/// apart (`check_size`), so every 400 of a body comes before its 413.
+fn ciphertext_form(text: &str) -> RelayResult<Vec<u8>> {
     // Decoded up to the size of the largest body (a feed), so a text over `max` is 413
-    // below, not 400.
-    let bytes = decode_b64(text, crate::api::MAX_FEED_BODY)
+    // in `check_size`, not 400.
+    decode_b64(text, crate::api::MAX_FEED_BODY)
         .ok()
         .filter(|bytes| !bytes.is_empty())
-        .ok_or_else(|| RelayError::invalid("The ciphertext is base64url and not empty."))?;
+        .ok_or_else(|| RelayError::invalid("The ciphertext is base64url and not empty."))
+}
+
+/// 413 when `bytes` is larger than `max`.
+fn check_size(bytes: &[u8], max: usize) -> RelayResult<()> {
     if bytes.len() > max {
         return Err(RelayError::new(
             codes::PAYLOAD_TOO_LARGE,
             format!("The ciphertext is larger than {max} bytes."),
         ));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// The sealed envelope of an answer or a settle, checked: 400, then 413.
@@ -216,11 +234,16 @@ struct QuestionRow {
     settled_at: Option<u64>,
     settle_nonce: Option<Vec<u8>>,
     settle_ciphertext: Option<Vec<u8>>,
+    /// The card extension (team schema 9), NULL for a question posted with body v1.
+    ext_nonce: Option<Vec<u8>>,
+    ext_ciphertext: Option<Vec<u8>>,
 }
 
 const QUESTION_COLUMNS: &str = "q.qid, q.device_id, q.member_id, q.to_approvers, q.key_id, \
     q.nonce, q.ciphertext, q.seq, q.created_at, q.expires_at, q.state, q.settled_at, \
-    q.settle_nonce, q.settle_ciphertext";
+    q.settle_nonce, q.settle_ciphertext, q.ext_nonce, q.ext_ciphertext";
+/// The columns of `QUESTION_COLUMNS`: a column after them has this index.
+const QUESTION_COLUMN_COUNT: usize = 16;
 
 fn question_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuestionRow> {
     Ok(QuestionRow {
@@ -238,6 +261,8 @@ fn question_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuestionRow> {
         settled_at: row.get::<_, Option<i64>>(11)?.map(to_u),
         settle_nonce: row.get(12)?,
         settle_ciphertext: row.get(13)?,
+        ext_nonce: row.get(14)?,
+        ext_ciphertext: row.get(15)?,
     })
 }
 
@@ -299,10 +324,59 @@ struct NewQuestion {
     to_approvers: bool,
     nonce: Vec<u8>,
     ciphertext: Vec<u8>,
+    /// The card extension of body v2: its nonce and ciphertext.
+    ext: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl NewQuestion {
+    /// The bytes of ciphertext that this question adds to `question_bytes`: the card
+    /// and its extension.
+    fn bytes(&self) -> u64 {
+        let ext = self
+            .ext
+            .as_ref()
+            .map_or(0, |(_, ciphertext)| ciphertext.len());
+        (self.ciphertext.len() + ext) as u64
+    }
+}
+
+/// The forms of `card_ext` (400): its `key_id` equals the question's, its nonce is 12
+/// bytes and not the card's, and its ciphertext is base64url and not empty.
+fn checked_ext(
+    ext: &CardExtPost,
+    key_id: &str,
+    card_nonce: &[u8],
+) -> RelayResult<(Vec<u8>, Vec<u8>)> {
+    if ext.key_id != key_id {
+        return Err(RelayError::invalid(
+            "The key_id of card_ext is the key_id of the question.",
+        ));
+    }
+    let ext_nonce = nonce(&ext.nonce)?;
+    if ext_nonce == card_nonce {
+        return Err(RelayError::invalid(
+            "The nonce of card_ext is not the nonce of the card.",
+        ));
+    }
+    Ok((ext_nonce, ciphertext_form(&ext.ciphertext)?))
 }
 
 fn checked_post(request: &QuestionPost, now: u64) -> RelayResult<NewQuestion> {
-    check_v(request.v)?;
+    // Body v1, or body v2 with the card extension (team schema 9, section 25.13).
+    match (request.v, request.card_ext.is_some()) {
+        (1, false) | (2, true) => {}
+        (2, false) => {
+            return Err(RelayError::invalid("Body v2 carries card_ext."));
+        }
+        (1, true) => {
+            return Err(RelayError::invalid("card_ext needs body v2 (`v`: 2)."));
+        }
+        _ => {
+            return Err(RelayError::invalid(
+                "This relay takes questions of version 1 and 2 (`v`).",
+            ));
+        }
+    }
     let qid = Qid::parse(&request.qid).ok_or_else(invalid_qid)?;
     let to_approvers = match request.to.as_str() {
         "member" => false,
@@ -318,12 +392,23 @@ fn checked_post(request: &QuestionPost, now: u64) -> RelayResult<NewQuestion> {
     }
     check_key_id(&request.key_id)?;
     let nonce = nonce(&request.nonce)?;
-    let ciphertext = ciphertext(&request.ciphertext, MAX_CARD_BYTES)?;
+    let ciphertext = ciphertext_form(&request.ciphertext)?;
+    let ext = request
+        .card_ext
+        .as_ref()
+        .map(|ext| checked_ext(ext, &request.key_id, &nonce))
+        .transpose()?;
+    // Every form first (400), then the sizes (413).
+    check_size(&ciphertext, MAX_CARD_BYTES)?;
+    if let Some((_, ext_ciphertext)) = &ext {
+        check_size(ext_ciphertext, MAX_CARD_EXT_BYTES)?;
+    }
     Ok(NewQuestion {
         qid,
         to_approvers,
         nonce,
         ciphertext,
+        ext,
     })
 }
 
@@ -342,12 +427,13 @@ fn too_many_questions(
     ))
 }
 
-/// The bytes of ciphertext that the team's file holds now: cards, settles, and
-/// answers (the `question_bytes` limit).
+/// The bytes of ciphertext that the team's file holds now: cards, their extensions,
+/// settles, and answers (the `question_bytes` limit).
 fn stored_bytes(conn: &Connection) -> RelayResult<u64> {
     conn.query_row(
-        "SELECT (SELECT coalesce(sum(length(ciphertext) + coalesce(length(settle_ciphertext), 0)), 0) \
-         FROM question) + (SELECT coalesce(sum(length(ciphertext)), 0) FROM question_answer)",
+        "SELECT (SELECT coalesce(sum(length(ciphertext) + coalesce(length(settle_ciphertext), 0) \
+         + coalesce(length(ext_ciphertext), 0)), 0) FROM question) \
+         + (SELECT coalesce(sum(length(ciphertext)), 0) FROM question_answer)",
         [],
         |row| row.get::<_, i64>(0),
     )
@@ -514,15 +600,20 @@ pub fn post_with_summary(
                 return Ok(Err(too_many_questions(core, tx, now, kind)?));
             }
         }
-        let bytes = stored_bytes(tx)?.saturating_add(new.ciphertext.len() as u64);
+        let bytes = stored_bytes(tx)?.saturating_add(new.bytes());
         if bytes > limits.question_bytes {
             return Ok(Err(too_many_questions(core, tx, now, "question_bytes")?));
         }
         let seq = next_seq(tx)?;
+        let (ext_nonce, ext_ciphertext) = match &new.ext {
+            Some((nonce, ciphertext)) => (Some(nonce), Some(ciphertext)),
+            None => (None, None),
+        };
+        // The card and its extension in the same row, in the same transaction.
         tx.execute(
             "INSERT INTO question (qid, device_id, member_id, to_approvers, key_id, nonce, \
-             ciphertext, seq, created_at, expires_at, state) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open')",
+             ciphertext, seq, created_at, expires_at, state, ext_nonce, ext_ciphertext) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open', ?11, ?12)",
             params![
                 new.qid.as_str(),
                 to_i(device.0),
@@ -534,6 +625,8 @@ pub fn post_with_summary(
                 to_i(seq),
                 to_i(now),
                 to_i(request.expires_at),
+                ext_nonce,
+                ext_ciphertext,
             ],
         )
         .map_err(db)?;
@@ -576,6 +669,16 @@ fn question_view(row: QuestionRow, device_name: String, now: u64) -> QuestionVie
         }),
         _ => None,
     };
+    // "Not purged" keys on the card, never on the extension columns: a question that an
+    // image of schema 8 purged keeps its extension until the next purge here (25.13).
+    let card_ext = match (&row.ext_nonce, &row.ext_ciphertext) {
+        (Some(nonce), Some(ciphertext)) if !row.ciphertext.is_empty() => Some(SealedView {
+            key_id: row.key_id.clone(),
+            nonce: encode_b64(nonce),
+            ciphertext: encode_b64(ciphertext),
+        }),
+        _ => None,
+    };
     QuestionView {
         qid: row.qid,
         seq: row.seq,
@@ -595,6 +698,7 @@ fn question_view(row: QuestionRow, device_name: String, now: u64) -> QuestionVie
         settled_at: row.settled_at.filter(|_| state == "settled"),
         state,
         settle,
+        card_ext,
     }
 }
 
@@ -625,14 +729,23 @@ fn list_now(
                 is_approver(by.role),
                 to_i(MAX_LIST)
             ],
-            |row| Ok((question_row(row)?, row.get::<_, String>(14)?)),
+            |row| {
+                Ok((
+                    question_row(row)?,
+                    row.get::<_, String>(QUESTION_COLUMN_COUNT)?,
+                ))
+            },
         )
         .map_err(db)?;
     let questions = rows
         .map(|row| row.map(|(row, name)| question_view(row, name, now)))
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db)?;
-    Ok(QuestionList { seq, questions })
+    Ok(QuestionList {
+        seq,
+        card_ext_v: Some(CARD_EXT_V),
+        questions,
+    })
 }
 
 /// `GET /v1/questions?since=N&wait=S`. While no question is routed to the caller after
@@ -1094,7 +1207,10 @@ pub fn maintenance(core: &Core, now: u64) -> RelayResult<()> {
     // even when the expiry rows below no longer fit.
     let deleted = core.store.tx(|tx| {
         // Ten minutes after a question ended, only its metadata stays: the answers go,
-        // and so do the card and the settle (an empty card marks the question purged).
+        // and so do the card, its extension, and the settle (an empty card marks the
+        // question purged). A question that an image of schema 8 purged keeps its
+        // extension (that image does not know it): the time selects it here again, so
+        // this pass clears it too (section 25.13).
         let ended = "(state = 'settled' AND settled_at <= ?1) OR (state <> 'settled' AND expires_at <= ?1)";
         let purge = to_i(now.saturating_sub(PURGE_AFTER_SECS));
         tx.execute(
@@ -1107,7 +1223,9 @@ pub fn maintenance(core: &Core, now: u64) -> RelayResult<()> {
         tx.execute(
             &format!(
                 "UPDATE question SET ciphertext = x'', settle_nonce = NULL, \
-                 settle_ciphertext = NULL WHERE length(ciphertext) > 0 AND ({ended})"
+                 settle_ciphertext = NULL, ext_nonce = NULL, ext_ciphertext = NULL \
+                 WHERE (length(ciphertext) > 0 OR ext_nonce IS NOT NULL \
+                 OR ext_ciphertext IS NOT NULL) AND ({ended})"
             ),
             params![purge],
         )
@@ -1271,6 +1389,7 @@ mod tests {
             key_id: "630dcd2966c43366".into(),
             nonce: "AAECAwQFBgcICQoL".into(),
             ciphertext: encode_b64(&[1; 17]),
+            card_ext: None,
         };
         assert!(checked_post(&post(now + 10), now).is_err());
         assert!(checked_post(&post(now + 11), now).is_ok());
@@ -1302,5 +1421,66 @@ mod tests {
             crate::sync_head::hex(aad.as_bytes()),
             "6170617373792d7175657374696f6e2d7631006361726400745f376b326d357134783363006f4b47696f36536c7071656f71617172724b327572770036333064636432393636633433333636006d656d6265720031373930303030333030"
         );
+    }
+
+    /// Body v2 (section 25.13): the forms of `card_ext` (400) come before every size
+    /// (413), and the extension counts in `question_bytes` with the card.
+    #[test]
+    fn a_v2_post_checks_its_extension_forms_then_sizes() {
+        let now = 1_790_000_000;
+        let post = |card_len: usize, ext_len: usize| QuestionPost {
+            v: 2,
+            qid: "oKGio6SlpqeoqaqrrK2urw".into(),
+            to: "member".into(),
+            expires_at: now + 300,
+            key_id: "630dcd2966c43366".into(),
+            nonce: "AAECAwQFBgcICQoL".into(),
+            ciphertext: encode_b64(&vec![1; card_len]),
+            card_ext: Some(CardExtPost {
+                key_id: "630dcd2966c43366".into(),
+                nonce: "MDEyMzQ1Njc4OTo7".into(),
+                ciphertext: encode_b64(&vec![2; ext_len]),
+            }),
+        };
+        let new = checked_post(&post(17, MAX_CARD_EXT_BYTES), now).unwrap();
+        assert_eq!(new.bytes(), (17 + MAX_CARD_EXT_BYTES) as u64);
+        let (ext_nonce, ext) = new.ext.unwrap();
+        assert_eq!(ext_nonce, (0x30..0x3c).collect::<Vec<u8>>());
+        assert_eq!(ext.len(), MAX_CARD_EXT_BYTES);
+        let code = |request: &QuestionPost| checked_post(request, now).err().unwrap().code;
+        assert_eq!(
+            code(&post(17, MAX_CARD_EXT_BYTES + 1)),
+            codes::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            code(&post(MAX_CARD_BYTES + 1, 17)),
+            codes::PAYLOAD_TOO_LARGE
+        );
+        let mut both = post(MAX_CARD_BYTES + 1, MAX_CARD_EXT_BYTES + 1);
+        assert_eq!(code(&both), codes::PAYLOAD_TOO_LARGE);
+        both.card_ext.as_mut().unwrap().key_id = "0000000000000000".into();
+        assert_eq!(code(&both), codes::INVALID_REQUEST);
+        let mut same_nonce = post(17, 17);
+        same_nonce.card_ext.as_mut().unwrap().nonce = "AAECAwQFBgcICQoL".into();
+        assert_eq!(code(&same_nonce), codes::INVALID_REQUEST);
+        let mut empty = post(17, 17);
+        empty.card_ext.as_mut().unwrap().ciphertext = String::new();
+        assert_eq!(code(&empty), codes::INVALID_REQUEST);
+        let mut without = post(17, 17);
+        without.card_ext = None;
+        assert_eq!(code(&without), codes::INVALID_REQUEST);
+        let mut v1_with = post(17, 17);
+        v1_with.v = 1;
+        assert_eq!(code(&v1_with), codes::INVALID_REQUEST);
+        let mut v3 = post(17, 17);
+        v3.v = 3;
+        assert_eq!(code(&v3), codes::INVALID_REQUEST);
+        // Body v1 has no extension and counts its card only.
+        let mut v1 = post(40, 17);
+        v1.v = 1;
+        v1.card_ext = None;
+        let new = checked_post(&v1, now).unwrap();
+        assert!(new.ext.is_none());
+        assert_eq!(new.bytes(), 40);
     }
 }

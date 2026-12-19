@@ -936,7 +936,7 @@ impl OwnerRequest {
             Self::ConfirmSyncDevice { device_name, .. } => match crate::questions::device_link::split_linked_device_name(device_name) {
                 // The kind is visible before Touch ID (ADR 0039 §2).
                 (name, Some((crate::questions::device_link::LinkedDeviceKind::Watch, _))) => format!(
-                    "Connect Apple Watch “{name}” to the sync of this vault. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It still needs the passphrase to open the vault."
+                    "Connect Apple Watch “{name}” to the sync of this vault. This watch can allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access. It still needs the passphrase to open the vault."
                 ),
                 _ => format!(
                     "Add the device \"{device_name}\" to the sync of this vault. It gets the encrypted copy and can send changes. It still needs the passphrase to open the vault."
@@ -947,7 +947,7 @@ impl OwnerRequest {
                     crate::questions::device_link::split_linked_device_name(device_name);
                 if let Some((crate::questions::device_link::LinkedDeviceKind::Watch, _)) = found {
                     format!(
-                        "Connect Apple Watch “{name}” to the questions of this vault. This watch can allow an access request once while it is unlocked on a wrist. It cannot approve runs or change access. It gets no vault and no secret value this way."
+                        "Connect Apple Watch “{name}” to the questions of this vault. This watch can allow one run or one access request at a time while it is unlocked on a wrist, including production. It cannot delete, remember an answer, or change access. It gets no vault and no secret value this way."
                     )
                 } else if found.is_some() {
                     format!(

@@ -316,7 +316,7 @@ impl OwnerSession {
                 Ok::<(), super::super::model::ModelError>(())
             })
             .ok_or_else(no_longer_waiting)??;
-        if !queue.classify_and_approve(run, environment, item_id, proof) {
+        if !queue.classify_and_approve(run, environment, item_id, proof, None) {
             return Err(no_longer_waiting());
         }
         Ok(())

@@ -10,6 +10,9 @@ mod questions_relay;
 #[path = "common/questions_fixture.rs"]
 mod questions_fixture;
 
+#[path = "common/watch_run_fixture.rs"]
+mod watch_run_fixture;
+
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, verify_signature};
 use apassy::vault::TrustedDeviceKind;
 use questions_fixture::*;
@@ -1146,4 +1149,126 @@ fn summary_key_of(question_key: &[u8]) -> String {
     let mut out = [0u8; 32];
     prk.expand(&info, Len32).unwrap().fill(&mut out).unwrap();
     encode_b64u(&out)
+}
+
+/// ios-core-v1 section 5.10, settle v2 (ADR 0051): a run that the Mac posted with a card
+/// extension is confirmed on the iPhone, in the list and in the request history, only by
+/// a settle v2 that verifies against the asking Mac. Without an extension a settle v1
+/// counts as before, and a verified settle v2 counts too (a downgraded relay).
+#[test]
+fn an_iphone_confirms_a_run_with_an_extension_only_from_a_verified_settle_v2() {
+    use apassy::questions::watch_run::SettleOutcome;
+    use watch_run_fixture::{Ext, post_run, run_with, settle_v1, settle_v2};
+
+    let setup = setup_with_history(true);
+    attach(&setup);
+    let watch = "9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d";
+    let with_ext = post_run(
+        &setup.relay,
+        &encode_b64u(&[0x91; 16]),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::Signed(&setup.mac_key),
+    );
+    let without = post_run(
+        &setup.relay,
+        &encode_b64u(&[0x92; 16]),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::None,
+    );
+    let settle_of = |qid: &str| {
+        let list = call(&setup.core, json!({"op": "questions_list"}));
+        let question = list["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|question| question["qid"] == qid)
+            .unwrap()
+            .clone();
+        assert_eq!(question["problem"], Value::Null);
+        assert!(question["card"].is_object());
+        question["settle"].clone()
+    };
+    let outcome_in_history = |qid: &str| {
+        let history = call(&setup.core, json!({"op": "request_history"}));
+        history["vaults"][0]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["qid"] == qid)
+            .unwrap()["outcome"]
+            .clone()
+    };
+    assert_eq!(settle_of(&with_ext.qid), Value::Null);
+    // A record with a valid extension never takes a settle v1, the reserved null hash,
+    // another hash, or another signer.
+    settle_v1(&setup.relay, &with_ext.qid, watch);
+    assert_eq!(settle_of(&with_ext.qid), Value::Null);
+    assert_eq!(outcome_in_history(&with_ext.qid), Value::Null);
+    let other = DeviceKey::generate().unwrap();
+    for (signer, hash) in [
+        (&setup.mac_key, None),
+        (&setup.mac_key, Some([7u8; 32])),
+        (&other, with_ext.hash),
+    ] {
+        settle_v2(
+            &setup.relay,
+            &with_ext,
+            signer,
+            SettleOutcome::Approved,
+            watch,
+            "approve",
+            hash,
+        );
+        assert_eq!(settle_of(&with_ext.qid), Value::Null);
+        assert_eq!(outcome_in_history(&with_ext.qid), Value::Null);
+    }
+    settle_v2(
+        &setup.relay,
+        &with_ext,
+        &setup.mac_key,
+        SettleOutcome::Approved,
+        watch,
+        "approve",
+        with_ext.hash,
+    );
+    let settle = settle_of(&with_ext.qid);
+    assert_eq!(settle["outcome"], "approved");
+    assert_eq!(settle["device_kind"], "watch");
+    assert_eq!(settle["kind"], "approve");
+    assert_eq!(settle["device_name"], "Test Watch");
+    assert_eq!(outcome_in_history(&with_ext.qid), "approved");
+    // Without an extension: a settle v2 that does not verify is not confirmed, one that
+    // verifies is (also with a non-null hash), and a settle v1 counts as before.
+    settle_v2(
+        &setup.relay,
+        &without,
+        &other,
+        SettleOutcome::Denied,
+        watch,
+        "deny",
+        Some([7u8; 32]),
+    );
+    assert_eq!(settle_of(&without.qid), Value::Null);
+    settle_v2(
+        &setup.relay,
+        &without,
+        &setup.mac_key,
+        SettleOutcome::Denied,
+        watch,
+        "deny",
+        Some([7u8; 32]),
+    );
+    assert_eq!(settle_of(&without.qid)["outcome"], "denied");
+    assert_eq!(outcome_in_history(&without.qid), "denied");
+    let third = post_run(
+        &setup.relay,
+        &encode_b64u(&[0x93; 16]),
+        &run_with(|_| {}),
+        now() + 300,
+        Ext::None,
+    );
+    settle_v1(&setup.relay, &third.qid, watch);
+    assert_eq!(settle_of(&third.qid)["outcome"], "approved");
 }
