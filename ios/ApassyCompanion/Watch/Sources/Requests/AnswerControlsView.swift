@@ -96,12 +96,13 @@ struct RunAnswerControlsView: View {
     let run: WatchRun
     let phase: WatchRunPhase
     let handoff: WatchRunHandoffState?
+    /// The facts are hidden (the scene is not active, or Always On): the buttons are off too, with
+    /// the one condition of `RunDetailView`, so nothing is answered without its facts.
+    let hidden: Bool
     let onDeny: () -> Void
     let onAllowOnce: () -> Void
     let onOpenOnIPhone: () -> Void
     let onDone: () -> Void
-    /// Wrist down (Always On): the buttons look unavailable.
-    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -113,10 +114,10 @@ struct RunAnswerControlsView: View {
                     .font(.footnote)
             case .openOnIPhoneOnly(let notes):
                 notesView(notes)
-                openOnIPhoneButton(enabled: !isLuminanceReduced)
+                openOnIPhoneButton(enabled: !hidden)
             case .decide(let allowOnce, let notes):
                 notesView(notes)
-                buttons(allowOnce: allowOnce, enabled: !isLuminanceReduced)
+                buttons(allowOnce: allowOnce, enabled: !hidden)
                 if allowOnce { footnote }
             case .confirm:
                 // The confirmation screen takes the place of the card (`RunDetailView`).
@@ -139,7 +140,7 @@ struct RunAnswerControlsView: View {
             case .answerElsewhere(let message):
                 Text(verbatim: message)
                     .font(.footnote)
-                openOnIPhoneButton(enabled: !isLuminanceReduced)
+                openOnIPhoneButton(enabled: !hidden)
             case .ended:
                 Text(verbatim: WatchRunText.ended(run))
                     .privacySensitive()

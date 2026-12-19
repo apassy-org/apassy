@@ -56,7 +56,7 @@ struct RequestDetailView: View {
     }
 }
 
-/// A run question (ADR 0051, "The watch card"): the agent, the Mac and the time left, the
+/// A run question (ADR 0051, "The watch card"): the agent, the Mac and the time when it expires, the
 /// Production badge and the warnings, then the facts, then the answers. The card opens when the
 /// screen appears; there is no answer before its facts. While the app is inactive or in Always On,
 /// the command, the folder and the items are hidden.
@@ -115,7 +115,7 @@ struct RunDetailView: View {
                             .font(.footnote)
                     }
                     RunAnswerControlsView(
-                        run: run, phase: phase, handoff: runs.handoff[id],
+                        run: run, phase: phase, handoff: runs.handoff[id], hidden: isHidden,
                         onDeny: { runs.deny(id) },
                         onAllowOnce: { runs.allowOnce(id) },
                         onOpenOnIPhone: { Task { await runs.openOnIPhone(id) } },

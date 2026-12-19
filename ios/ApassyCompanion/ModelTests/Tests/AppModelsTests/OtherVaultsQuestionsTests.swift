@@ -284,6 +284,31 @@ struct OtherVaultsQuestionsTests {
         #expect(fixture.questions.lockedVaults.map(\.id) == [Self.work.id])
     }
 
+    @Test("Open on iPhone asks no Face ID; the question opens once the owner unlocks its vault")
+    func watchOpenWaitsForTheOwnersUnlock() async throws {
+        let fixture = try await Fixture()
+        try fixture.storeFaceID(Self.work.id)
+        try fixture.storeFaceID(Self.family.id)
+        await fixture.unlock()
+        let card = try #require(fixture.workQuestion.card)
+        let locator = WatchRunLocator(
+            team: Self.work.team, asker: card.askerDevice, qid: fixture.workQuestion.qid, digest: card.digest)
+        fixture.questions.openFromWatch(locator)
+        #expect(await fixture.questions.takeWatchOpen() == nil)
+        // No Face ID by itself, and no vault opened: the row of the locked vaults stays.
+        #expect(fixture.store.prompts.isEmpty)
+        #expect(await fixture.service.questionsUnlocks().isEmpty)
+        #expect(fixture.questions.faceIDLocked.count == 2)
+        #expect(fixture.questions.notice == QuestionsModel.watchOpenMissingText)
+        #expect(fixture.questions.waitsForWatchOpen)
+        // The owner taps "Unlock with Face ID": the question of the locator's team opens.
+        await fixture.questions.unlockFaceIDTapped()
+        let identity = fixture.questions.pendingWatchOpen()
+        #expect(identity != nil)
+        #expect(identity == fixture.questions.questions.first { $0.qid == fixture.workQuestion.qid }?.requestIdentity)
+        #expect(!fixture.questions.waitsForWatchOpen)
+    }
+
     @Test("a lock shows every other vault as locked, and drops every question")
     func lockShowsEveryVaultLocked() async throws {
         let fixture = try await Fixture()

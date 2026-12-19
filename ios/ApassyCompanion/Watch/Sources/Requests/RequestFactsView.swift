@@ -54,8 +54,9 @@ struct RequestFactsView: View {
     }
 }
 
-/// The top of a run (ADR 0051, "The watch card"): the agent, the asking Mac and the time left, the
-/// Production badge, and one warning line for each entry of the policy, in the words of the core.
+/// The top of a run (ADR 0051, "The watch card"): the agent, the asking Mac and the time when it
+/// expires, the Production badge, and one warning line for each entry of the policy, in the words of
+/// the core.
 struct RunHeaderView: View {
     let run: WatchRun
 
@@ -110,23 +111,40 @@ struct RunWarningsView: View {
 /// the agent's own text. Hidden while the watch is inactive or in Always On.
 struct RunFactsView: View {
     let card: QuestionCard
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            RunCommandView(command: card.run.command)
+            RunPlaceView(card: card)
+            RunReasonsView(card: card)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .privacySensitive()
+    }
+}
+
+/// The real command, one numbered row per argument, so that a wrapped argument never looks like
+/// two. A long command shows its first arguments, each in at most three lines, with "Show the whole
+/// command"; an argument is never cut without that button.
+struct RunCommandView: View {
+    let command: [String]
     /// The arguments that show before "Show the whole command".
     private static let shortCount = 6
+    /// An argument longer than this may not fit in three lines.
+    private static let shortLength = 60
     @State private var expanded = false
 
     var body: some View {
-        let run = card.run
-        let question = card.question
+        let long = isLong
+        let shown = expanded || !long ? command : Array(command.prefix(Self.shortCount))
         VStack(alignment: .leading, spacing: 8) {
             FactView(name: "Command") {
-                let shown = expanded ? run.command : Array(run.command.prefix(Self.shortCount))
                 ForEach(shown.indices, id: \.self) { index in
-                    Text(verbatim: WatchRequestText.escaped(shown[index]))
-                        .font(.footnote.monospaced())
-                        .lineLimit(expanded ? nil : 3)
+                    RunArgumentRow(number: index + 1, text: WatchRequestText.escaped(shown[index]),
+                                   limited: long && !expanded)
                 }
             }
-            if isLong {
+            if long {
                 Button {
                     expanded.toggle()
                 } label: {
@@ -134,6 +152,46 @@ struct RunFactsView: View {
                 }
                 .font(.footnote)
             }
+        }
+    }
+
+    /// Many arguments, or one that may not fit in three lines (after escaping).
+    private var isLong: Bool {
+        command.count > Self.shortCount
+            || command.contains { WatchRequestText.escaped($0).count > Self.shortLength }
+    }
+}
+
+/// One argument of the command with its number before it.
+struct RunArgumentRow: View {
+    let number: Int
+    let text: String
+    /// At most three lines; only while "Show the whole command" is offered.
+    let limited: Bool
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(verbatim: "\(number)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text(verbatim: text)
+                .font(.footnote.monospaced())
+                .lineLimit(limited ? 3 : nil)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: "Argument \(number): \(text)"))
+    }
+}
+
+/// Where the run happens: the folder, the project, the credentials with their environment, and
+/// the environment variables.
+struct RunPlaceView: View {
+    let card: QuestionCard
+
+    var body: some View {
+        let run = card.run
+        let question = card.question
+        VStack(alignment: .leading, spacing: 8) {
             FactView(name: "Folder") {
                 Text(verbatim: run.cwd.isEmpty ? WatchRequestText.notSpecified : WatchRequestText.escaped(run.cwd))
                     .font(.footnote.monospaced())
@@ -157,6 +215,19 @@ struct RunFactsView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Why Apassy asks: the action, the question's `why`, the run's `risk`, the owner's request with
+/// where it came from, and the agent's own words.
+struct RunReasonsView: View {
+    let card: QuestionCard
+
+    var body: some View {
+        let run = card.run
+        let question = card.question
+        VStack(alignment: .leading, spacing: 8) {
             FactView(name: "Action", value: question.action.label)
             if !question.why.isEmpty {
                 FactView(name: "Why Apassy asks", value: WatchRequestText.escaped(question.why))
@@ -174,13 +245,6 @@ struct RunFactsView: View {
                 FactView(name: "The agent asks", value: WatchRequestText.escaped(run.agentRequest))
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .privacySensitive()
-    }
-
-    /// Many arguments, or one that does not fit in three lines.
-    private var isLong: Bool {
-        card.run.command.count > Self.shortCount || card.run.command.contains { $0.count > 60 }
     }
 
     /// "Your request", with where the text came from.

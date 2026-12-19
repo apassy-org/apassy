@@ -49,6 +49,9 @@ struct DecisionsView: View {
     @State private var heldRunDates: [String: Date] = [:]
     @State private var runReceipts: [String: RequestsLocalReceipt] = [:]
     @State private var accessReceipts: [String: RequestsLocalReceipt] = [:]
+    /// The question that the watch asked for (Open on iPhone), found while the owner looks at
+    /// another screen: a banner offers it, and only a tap opens it.
+    @State private var watchOpenOffer: String?
 
     private enum Destination: String, CaseIterable, Identifiable {
         case waiting = "Waiting", history = "History"
@@ -127,6 +130,8 @@ struct DecisionsView: View {
                 }
             }
         }
+        // Over the list and every pushed screen of Requests.
+        .safeAreaInset(edge: .bottom, spacing: 0) { watchOpenBanner }
         .sheet(isPresented: $showsConnect, onDismiss: {
             localSheetPresented = false
             connectCode = nil
@@ -187,20 +192,21 @@ struct DecisionsView: View {
         // verified, with the same team, Mac, `qid` and digest; never a guess.
         .onChange(of: questions?.watchOpenRequests ?? 0, initial: true) { _, requests in
             guard requests > 0, let questions, questions.waitsForWatchOpen else { return }
-            path = []
-            destination = .waiting
             Task {
-                if let identity = await questions.takeWatchOpen() { path = [.question(identity)] }
+                if let identity = await questions.takeWatchOpen() { offerWatchOpen(identity) }
             }
         }
         // A locked vault opened later: the question shows once the list has it.
-        .onChange(of: questions?.questions.map(\.requestIdentity) ?? [], initial: true) { _, _ in
+        .onChange(of: questions?.questions.map(\.requestIdentity) ?? [], initial: true) { _, identities in
+            if let offer = watchOpenOffer, !identities.contains(offer) { watchOpenOffer = nil }
             guard let identity = questions?.pendingWatchOpen() else { return }
-            destination = .waiting
-            path = [.question(identity)]
+            offerWatchOpen(identity)
         }
         .onChange(of: questions?.phase) { _, phase in
-            if phase == .locked { historyQuery = "" }
+            if phase == .locked {
+                historyQuery = ""
+                watchOpenOffer = nil
+            }
         }
         .onChange(of: session?.requestSourceID) { _, _ in
             path = []
@@ -219,6 +225,51 @@ struct DecisionsView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(session?.actionError ?? "")
+        }
+    }
+
+    /// The question from the watch opens by itself only on the Waiting list, with nothing on top
+    /// of it. Elsewhere the screen stays, and a banner offers it: the owner may be reading another
+    /// question.
+    private func offerWatchOpen(_ identity: String) {
+        if requestsListVisible {
+            watchOpenOffer = nil
+            path = [.question(identity)]
+        } else {
+            watchOpenOffer = identity
+        }
+    }
+
+    /// "A request from your watch", with Open, under every screen of Requests.
+    @ViewBuilder
+    private var watchOpenBanner: some View {
+        if let identity = watchOpenOffer {
+            HStack(spacing: 12) {
+                Image(systemName: "applewatch")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text("A request from your watch")
+                    .font(.subheadline)
+                Spacer(minLength: 8)
+                Button("Open") {
+                    watchOpenOffer = nil
+                    destination = .waiting
+                    path = [.question(identity)]
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("requests.watchOpen.open")
+                Button {
+                    watchOpenOffer = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Dismiss")
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+            .accessibilityElement(children: .contain)
         }
     }
 

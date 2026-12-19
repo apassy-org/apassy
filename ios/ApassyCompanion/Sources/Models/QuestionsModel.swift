@@ -1093,19 +1093,15 @@ final class QuestionsModel {
         return question.requestIdentity
     }
 
-    /// Open on iPhone: read the list, open the locked vaults whose passphrase Face ID keeps (the
-    /// owner asked for this question on the watch), then find the question. Nil while it is not
-    /// there: it waits for an unlock until it expires, with a line under the list. The question
-    /// stays open on the Mac.
+    /// Open on iPhone: read the list, then find the question. It never asks Face ID by itself: when
+    /// the vault of the question is locked, the rows of the locked vaults stay ("Unlock with Face
+    /// ID"), with a line under the list, and the question shows once the owner unlocks its vault
+    /// (`pendingWatchOpen` matches the team of the locator only). Nil while it is not there; it
+    /// waits until it expires. The question stays open on the Mac.
     func takeWatchOpen() async -> String? {
         guard watchOpen != nil else { return nil }
         await refresh()
         if let identity = pendingWatchOpen() { return identity }
-        guard watchOpen != nil else { return nil }
-        if !faceIDLocked.isEmpty {
-            await unlockFaceIDTapped()
-            if let identity = pendingWatchOpen() { return identity }
-        }
         if watchOpen != nil, phase == .ready { notice = Self.watchOpenMissingText }
         return nil
     }
