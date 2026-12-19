@@ -150,7 +150,7 @@ struct ApprovalCardView: View {
         return card.rows.contains { $0.kind != .detail && $0.kind.isTarget } ? .row : .none
     }
 
-    /// Allow and the automatic Touch ID wait until the last target was visible once.
+    /// Allow waits until the last target was visible once. The automatic Touch ID starts at once.
     private func updateTargetsSeen() {
         guard !targetsSeen, !card.readOnly, factsHeight > 0 else { return }
         let fits = factsHeight <= maxFactsHeight + 0.5

@@ -316,6 +316,67 @@ import Synchronization
         try await waitFor { model.ownerCheck?.question == next.id }
     }
 
+    @Test @MainActor func aCardThatFollowsAnOwnerCheckWaits() async throws {
+        let fake = FakeTransport(questions: .queue)
+        let model = QuestionsModel(
+            core: MacCore(transport: fake), resultHold: .milliseconds(5), automaticDelay: .milliseconds(400)
+        )
+        model.start()
+        defer { model.stop() }
+        await model.load()
+        await model.panelDidShow()
+        try await waitFor { model.ownerCheck != nil }
+        let first = try #require(model.ownerCheck)
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        card.priority = true
+        await fake.showCards([card])
+        let answers = Mutex(0)
+        await fake.register(op: "card_answer") { _, _ in
+            answers.withLock { $0 += 1 }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.finishTouch(first.checkID, outcome: .passed)
+        try await waitFor { model.question?.id == card.id }
+        let next = try #require(model.question)
+        let visible = Task { await model.panelDidShow(for: next) }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(answers.withLock { $0 } == 0)
+        await visible.value
+        #expect(answers.withLock { $0 } == 1)
+    }
+
+    @Test @MainActor func theFirstCheckAfterAVaultUnlockWaits() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(400))
+        var card = CardRequest.fixture(.browser)
+        card.autoStart = true
+        await fake.showCards([card])
+        let vault = Mutex(Session.State.locked)
+        await fake.register(op: "questions") { _, _ in
+            let snapshot = QuestionSnapshot(
+                broker: true, vault: vault.withLock { $0 }, questions: [], closed: [], attempt: nil
+            )
+            return #"{"ok":true,"result":"# + String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self) + "}"
+        }
+        let answers = Mutex(0)
+        await fake.register(op: "card_answer") { _, _ in
+            answers.withLock { $0 += 1 }
+            return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.load()
+        #expect(model.question == nil)
+        // A Touch ID unlock happened just now: the card waits like a request after a check.
+        vault.withLock { $0 = .unlocked }
+        await model.load()
+        #expect(model.question?.id == card.id)
+        let visible = Task { await model.panelDidShow() }
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(answers.withLock { $0 } == 0)
+        await visible.value
+        #expect(answers.withLock { $0 } == 1)
+    }
+
     @MainActor private func cardsReply(
         _ cards: [CardRequest], run: UInt64?, generation: UInt64?
     ) throws -> String {
@@ -324,12 +385,44 @@ import Synchronization
         return #"{"ok":true,"result":"# + String(decoding: try JSONEncoder().encode(snapshot), as: UTF8.self) + "}"
     }
 
-    @Test(arguments: [false, true])
-    @MainActor func hiddenTargetsHoldAllowAndTheAutomaticCheck(seenLater: Bool) async throws {
+    @Test @MainActor func hiddenTargetsHoldAllowButNotTheAutomaticCheck() async throws {
         let fake = FakeTransport(state: .unlocked)
-        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .zero)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .seconds(5))
         var card = CardRequest.fixture(.browser)
         card.autoStart = true
+        await fake.showCards([card])
+        let answers = Mutex<[CardAnswerRequest]>([])
+        await fake.register(op: "card_answer") { _, data in
+            let request = try JSONDecoder().decode(CardAnswerRequest.self, from: data)
+            answers.withLock { $0.append(request) }
+            // A busy automatic start leaves the answers in the tray.
+            return request.auto
+                ? #"{"ok":false,"error":{"code":"busy","message":"A check is active."}}"#
+                : #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
+        }
+        await model.load()
+        #expect(model.question?.id == card.id)
+        model.setTargetsSeen(false, for: card.id)
+        #expect(model.unseenTargets == [card.id])
+        let clock = ContinuousClock()
+        let begin = clock.now
+        await model.panelDidShow()
+        // The first request has no pause, and the hidden target does not hold the check.
+        #expect(clock.now - begin < .seconds(1))
+        #expect(answers.withLock { $0.map(\.auto) } == [true])
+
+        await model.answer(.once)
+        #expect(answers.withLock { $0.count } == 1)
+        model.setTargetsSeen(true, for: card.id)
+        #expect(model.unseenTargets.isEmpty)
+        await model.answer(.once)
+        #expect(answers.withLock { $0.map(\.auto) } == [true, false])
+    }
+
+    @Test @MainActor func hiddenTargetsNeverHoldDeny() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .seconds(5))
+        let card = CardRequest.fixture(.browser)
         await fake.showCards([card])
         let answers = Mutex<[CardAnswerRequest]>([])
         await fake.register(op: "card_answer") { _, data in
@@ -338,24 +431,32 @@ import Synchronization
             return #"{"ok":true,"result":{"state":"checking","attempt":1}}"#
         }
         await model.load()
-        #expect(model.question?.id == card.id)
         model.setTargetsSeen(false, for: card.id)
         #expect(model.unseenTargets == [card.id])
         await model.panelDidShow()
-        await model.answer(.once)
-        #expect(answers.withLock { $0.isEmpty })
+        await model.answer(.deny)
+        try await waitFor { answers.withLock { $0.count } == 1 }
+        #expect(answers.withLock { $0[0].auto } == false)
+    }
 
-        if seenLater {
-            model.setTargetsSeen(true, for: card.id)
-            #expect(model.unseenTargets.isEmpty)
-            try await waitFor { answers.withLock { $0.count } == 1 }
-            #expect(answers.withLock { $0[0].auto })
-        } else {
-            // Deny is never gated.
-            await model.answer(.deny)
-            try await waitFor { answers.withLock { $0.count } == 1 }
-            #expect(answers.withLock { $0[0].auto } == false)
-        }
+    @Test @MainActor func aPriorityCardTakesThePlaceOfAnInterruptedRemoteCard() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        let model = QuestionsModel(core: MacCore(transport: fake))
+        var browser = CardRequest.fixture(.browser)
+        let remote = CardRequest(
+            id: browser.id + 1, title: "Test agent requests execution", source: .remote, facts: [],
+            secondsLeft: 120, readOnly: false, canAllow: true, device: "Office Mac", notificationKey: 1234
+        )
+        await fake.showCards([remote])
+        await model.load()
+        #expect(model.question?.id == remote.id)
+        // A browser fill ends the automatic check of the remote card (ADR 0030, 2026-12-18).
+        browser.priority = true
+        let reply = try cardsReply([remote, browser], run: remote.id, generation: 1)
+        await fake.register(op: "cards") { _, _ in reply }
+        await model.load()
+        #expect(model.question?.id == browser.id)
+        #expect(model.waiting.map(\.id).contains(remote.id))
     }
 
     @Test @MainActor func aCardThatFitsStartsItsCheckAtOnce() async throws {
@@ -514,10 +615,10 @@ import Synchronization
         #expect(model.question == nil)
     }
 
-    @Test @MainActor func automaticCheckWaitsForVisibilityAndDoesNotRetryWhenBusy() async throws {
+    @Test @MainActor func automaticCheckWaitsForThePanelAndDoesNotRetryWhenBusy() async throws {
         let calls = Mutex(0)
         let fake = FakeTransport(state: .unlocked)
-        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .milliseconds(80))
+        let model = QuestionsModel(core: MacCore(transport: fake), automaticDelay: .seconds(5))
         var card = CardRequest.fixture(.browser)
         card.autoStart = true
         await fake.showCards([card])
@@ -528,10 +629,12 @@ import Synchronization
             return #"{"ok":false,"error":{"code":"busy","message":"A check is active."}}"#
         }
         await model.load()
-        let shown = Task { await model.panelDidShow() }
-        try await Task.sleep(for: .milliseconds(20))
         #expect(calls.withLock { $0 } == 0)
-        await shown.value
+        let clock = ContinuousClock()
+        let begin = clock.now
+        await model.panelDidShow()
+        #expect(clock.now - begin < .seconds(1))
+        #expect(calls.withLock { $0 } == 1)
         await model.load()
         await model.panelDidShow()
         #expect(calls.withLock { $0 } == 1)

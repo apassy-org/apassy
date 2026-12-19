@@ -20,6 +20,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private var cardSnapshot: CardSnapshot?
     @ObservationIgnored private var handledInterruption = Interruption()
     @ObservationIgnored private var hasSeenCheck = false
+    /// The vault state of the last snapshot, and when this model saw the vault unlock. A Touch ID
+    /// unlock counts as an earlier owner check for the pause before the next automatic check.
+    @ObservationIgnored private var vaultLocked: Bool?
+    @ObservationIgnored private var unlockedAt: ContinuousClock.Instant?
     // A run that the owner opened from the menu or a notification. A priority card does not take its place.
     @ObservationIgnored private var ownerChoice: UInt64?
     /// Cards whose body does not fit and whose last target row was not yet visible.
@@ -112,17 +116,21 @@ public final class QuestionsModel: OwnerCheckHandling {
         await startAutomaticCheck()?.value
     }
 
+    /// The automatic check starts as soon as the panel shows the request, also when a card hides
+    /// a target below its scroll area (owner decision 2026-12-18). Only a request that follows an
+    /// earlier owner check or a vault unlock waits `automaticDelay`, so one touch cannot answer
+    /// two of them.
     @discardableResult
     private func startAutomaticCheck() -> Task<Void, Never>? {
         guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
               let question, question.answers.once else { return nil }
         if question.kind != .run {
-            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2,
-                  !unseenTargets.contains(question.id) else { return nil }
+            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
         }
         autoStarted = true
-        let delay = (question.kind == .card || hasSeenCheck) ? automaticDelay : .zero
+        let afterUnlock = unlockedAt.map { ContinuousClock.now - $0 < automaticDelay } ?? false
+        let delay = hasSeenCheck || afterUnlock ? automaticDelay : .zero
         automaticDelayPending = delay > .zero
         let task = Task {
             defer {
@@ -136,11 +144,6 @@ public final class QuestionsModel: OwnerCheckHandling {
             automaticDelayPending = false
             if delay > .zero { hasSeenCheck = false }
             guard panelShown else { return }
-            if question.kind == .card, unseenTargets.contains(question.id) {
-                // The owner scrolled back or the body changed: wait until every target was visible.
-                autoStarted = false
-                return
-            }
             await send(.once, question: question, scope: nil, automatic: true)
         }
         automaticSend = task
@@ -344,11 +347,10 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     /// The card view reports whether the last target row of a card was visible.
-    /// Allow and the automatic Touch ID wait while a card that does not fit hides a target.
+    /// Allow waits while a card that does not fit hides a target. The automatic Touch ID does not wait.
     public func setTargetsSeen(_ seen: Bool, for id: UInt64) {
         if seen {
-            guard unseenTargets.remove(id) != nil else { return }
-            if question?.id == id { startAutomaticCheck() }
+            unseenTargets.remove(id)
         } else if !unseenTargets.contains(id) {
             unseenTargets.insert(id)
         }
@@ -543,6 +545,9 @@ public final class QuestionsModel: OwnerCheckHandling {
     }
 
     private func apply(_ value: QuestionSnapshot) {
+        let locked = value.vault != .unlocked
+        if vaultLocked == true, !locked { unlockedAt = .now }
+        vaultLocked = locked
         let previousIDs = Set(waiting.map(\.id))
         let cards = (cardSnapshot?.questions ?? []).map { Question(card: $0) }
         let priority = cards.filter { $0.card?.priority == true }
@@ -567,7 +572,8 @@ public final class QuestionsModel: OwnerCheckHandling {
         )
         if interruption != handledInterruption {
             handledInterruption = interruption
-            if let shown = question, shown.kind == .run, shown.id == interruption.run,
+            // A run, or a card of another computer whose automatic check a service card ended.
+            if let shown = question, shown.kind == .run || shown.kind == .card, shown.id == interruption.run,
                shown.id != ownerChoice, !isSending, !tray.hasOwnerAnswer,
                let next = waiting.first(where: { $0.card?.priority == true && !hidden.contains($0.id) }) {
                 show(next)

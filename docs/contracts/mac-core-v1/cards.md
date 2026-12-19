@@ -24,7 +24,10 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   `once` in the attempt.
 - `interrupted_run`. The run ID whose automatic check ended or was blocked
   before it started for a service card, or null. Cards with `priority: true` go in front of this run. The run stays
-  in the queue.
+  in the queue. It can also be the ID of a card of another computer whose
+  automatic check a browser, AutoFill or platform card ended: Rust ends that
+  prompt, so a touch meant for the new card cannot answer the other computer's
+  request, and the panel moves to the new card as it does for a run.
 - `interruption`. A number that grows each time Rust records an interruption, or
   null when `interrupted_run` is null. Two interruptions of the same run have
   different numbers, so the panel acts on each one once. The panel does not
@@ -34,9 +37,9 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 The first row of a group of target rows (`destinations`, `origin`, `recipient`,
 or `target`) has the label; the next rows of the group have an empty label. The
 panel shows the count in the label, for example "Destinations (10)". If the card
-body does not fit, Allow and the automatic check wait until the last target
-value, including the last untyped fact, was visible. Deny, Later, and Close do
-not wait.
+body does not fit, Allow waits until the last target value, including the last
+untyped fact, was visible. The automatic check does not wait (owner decision
+2026-12-18). Deny, Later, and Close do not wait.
 
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
 The reply contains `state: "checking"` and the numeric `attempt` ID. The
@@ -65,8 +68,11 @@ card that fits this count. If a target value exceeds the display limit of 2,000
 characters, `can_allow` is false and Rust refuses Allow. An untyped service
 fact can contain a target, so the same limit applies to every service fact.
 
-The panel sends `auto: true` only for an eligible service card at the front
-of the queue. Browser debugging, cards with several accounts, and cards with
+The panel sends `auto: true` only for an eligible card at the front of the
+queue: a service card, or the execution card of a run from another computer
+that is not a cloud run (ADR 0030, amendment of 2026-12-18), once for each
+asking computer and run digest in a vault session. Other local cards (access,
+mail, connect, credential requests) keep their buttons. Browser debugging, cards with several accounts, and cards with
 more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
@@ -74,8 +80,11 @@ existing browser gesture, AutoFill, browser debugging, or local owner policy
 to the exact action. A successful fresh card check can open the owner window
 under the existing policy. Mail task approvals always need a fresh check.
 
-The panel waits about one second after a service card becomes visible before
-it requests an automatic check. It does not retry `busy`. An accepted automatic
+The panel requests the automatic check as soon as a card with `auto_start`
+becomes visible. Only a request that follows an earlier owner check in the panel, or a
+vault unlock, waits about one second first, so one touch cannot answer two
+requests. It does not
+retry `busy`. An accepted automatic
 start can only occur once for each card, including if the owner opens it again
 after Later. A busy reply before a check starts does not use this one start.
 

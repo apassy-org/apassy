@@ -208,8 +208,13 @@ pub struct CloudContext {
     pub stop: Arc<AtomicBool>,
 }
 
+/// How the folder line of a cloud card starts (`CloudContext::card_cwd`). Another computer
+/// tells a cloud run by it: the folder of a local run is a path, or empty.
+pub const CLOUD_CARD_CWD_START: &str = "(the cloud agent, not on this ";
+
 impl CloudContext {
-    /// The folder line of the card: a fixed label, never `agent_cwd`.
+    /// The folder line of the card: a fixed label, never `agent_cwd`. It starts with
+    /// [`CLOUD_CARD_CWD_START`].
     fn card_cwd(&self) -> String {
         concat!("(the cloud agent, not on this ", crate::computer!(), ")").to_owned()
     }
