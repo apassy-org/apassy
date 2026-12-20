@@ -299,6 +299,34 @@ struct ApprovalCardView: View {
         }
     }
 
+    /// The automatic Touch ID check that waits for a finger. A touch allows, so the tray hides
+    /// Allow while it waits. Allow comes back when the owner cancels the check or it fails.
+    private var waitingTouch: OwnerCheck? {
+        guard !card.readOnly, card.credentialFields.isEmpty else { return nil }
+        return model.tray.automaticTouch
+    }
+
+    private var allowButton: some View {
+        Button(!card.credentialFields.isEmpty ? "Send Credential"
+               : (card.source == .access && !needsChoice ? "Allow Once" : "Allow")) {
+            let choice = selectedChoice
+            if card.credentialFields.isEmpty {
+                Task { await model.answer(.once, choice: choice, for: question) }
+            } else {
+                let inputs = credentialValues.map(SecretInput.init)
+                credentialValues = Array(repeating: "", count: card.credentialFields.count)
+                Task { await model.answerRemoteCredential(question, values: inputs) }
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(
+            model.isSending || !card.canAllow || !credentialReady || (needsChoice && selectedChoice == nil) ||
+            model.unseenTargets.contains(question.id) ||
+            (card.source == .mail && !mailReview.endWasVisible)
+        )
+        .help(card.source == .mail ? "Read the full task before you allow it." : "")
+    }
+
     @ViewBuilder private var tray: some View {
         switch model.tray.state {
         case .answers:
@@ -315,6 +343,12 @@ struct ApprovalCardView: View {
                     if let check = model.tray.check, check.method == .touchID {
                         TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulatedTouchID)
                     }
+                    if let touch = waitingTouch {
+                        TouchToAllow(
+                            check: touch, model: model,
+                            title: card.source == .access && !needsChoice ? "Touch ID to allow once" : "Touch ID to allow"
+                        )
+                    }
                     Spacer()
                     if card.readOnly {
                         if let device = card.device, card.source != .access {
@@ -325,24 +359,7 @@ struct ApprovalCardView: View {
                     } else {
                         Button("Deny") { Task { await model.answer(.deny, for: question) } }
                             .disabled(model.isSending)
-                        Button(!card.credentialFields.isEmpty ? "Send Credential"
-                               : (card.source == .access && !needsChoice ? "Allow Once" : "Allow")) {
-                            let choice = selectedChoice
-                            if card.credentialFields.isEmpty {
-                                Task { await model.answer(.once, choice: choice, for: question) }
-                            } else {
-                                let inputs = credentialValues.map(SecretInput.init)
-                                credentialValues = Array(repeating: "", count: card.credentialFields.count)
-                                Task { await model.answerRemoteCredential(question, values: inputs) }
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(
-                            model.isSending || !card.canAllow || !credentialReady || (needsChoice && selectedChoice == nil) ||
-                            model.unseenTargets.contains(question.id) ||
-                            (card.source == .mail && !mailReview.endWasVisible)
-                        )
-                        .help(card.source == .mail ? "Read the full task before you allow it." : "")
+                        if waitingTouch == nil { allowButton }
                     }
                 }
             }

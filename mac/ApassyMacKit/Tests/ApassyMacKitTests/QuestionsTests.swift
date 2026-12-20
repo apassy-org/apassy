@@ -74,6 +74,61 @@ private func check(
     #expect(tray.state == .success(.once))
 }
 
+@Test func onlyAWaitingAutomaticTouchTakesThePlaceOfAllow() throws {
+    let question = try fixture()
+    let retry = try check(["check_id": "22222222222222222222222222222222", "error": "touch_id_failed"])
+    let check = try check()
+    let passphrase = OwnerCheck(
+        checkID: "33333333333333333333333333333333", attempt: check.attempt, question: question.id,
+        method: .passphrase, title: check.title, reason: check.reason, fresh: true,
+        allowPassphrase: false, error: nil
+    )
+    var automatic = TrayMachine()
+    automatic.show(question)
+    automatic.begin(.once, automatic: true)
+    automatic.bind(check.attempt)
+    #expect(automatic.automaticTouch == nil)
+    automatic.handle(.check(check))
+    #expect(automatic.state == .answers)
+    #expect(automatic.automaticTouch == check)
+    automatic.finish(check.checkID, outcome: .passed)
+    #expect(automatic.automaticTouch == nil)
+
+    // A failed or cancelled automatic check gives Allow back.
+    automatic.show(question)
+    automatic.begin(.once, automatic: true)
+    automatic.bind(check.attempt)
+    automatic.handle(.check(check))
+    automatic.finish(check.checkID, outcome: .cancelled)
+    automatic.update(QuestionAttempt(id: check.attempt, question: question.id, answer: .once, state: .failed, message: nil))
+    #expect(automatic.state == .answers)
+    #expect(automatic.automaticTouch == nil)
+
+    // A retry after a Touch ID error shows the owner check strip, not the answers.
+    automatic.begin(.once, automatic: true)
+    automatic.bind(retry.attempt)
+    automatic.handle(.check(retry))
+    #expect(automatic.state == .touch(retry))
+    #expect(automatic.automaticTouch == nil)
+
+    // An explicit Allow shows the strip.
+    var explicit = TrayMachine()
+    explicit.show(question)
+    explicit.begin(.once, automatic: false)
+    explicit.bind(check.attempt)
+    explicit.handle(.check(check))
+    #expect(explicit.state == .touch(check))
+    #expect(explicit.automaticTouch == nil)
+
+    // An automatic passphrase check is not a touch.
+    var typed = TrayMachine()
+    typed.show(question)
+    typed.begin(.once, automatic: true)
+    typed.bind(passphrase.attempt)
+    typed.handle(.check(passphrase))
+    #expect(typed.automaticTouch == nil)
+}
+
 @Test func trayShowsTouchErrorThenPassphraseAndCancel() throws {
     let question = try fixture()
     let retry = try check(["check_id": "22222222222222222222222222222222", "error": "touch_id_failed"])

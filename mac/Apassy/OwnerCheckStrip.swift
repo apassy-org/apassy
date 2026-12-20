@@ -32,6 +32,28 @@ struct OwnerCheckStrip: View {
     }
 }
 
+/// The text beside the glyph while an automatic Touch ID check waits in the answer tray. A touch
+/// answers, so the tray shows this in place of the Allow button.
+struct TouchToAllow: View {
+    let check: OwnerCheck
+    let model: any OwnerCheckHandling
+    let title: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.s0_5) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+            if check.allowPassphrase {
+                Button("Use Passphrase") { Task { await model.usePassphrase(checkID: check.checkID) } }
+                    .buttonStyle(.link)
+                    .font(.callout)
+            }
+        }
+        .fixedSize()
+    }
+}
+
 extension OwnerCheck.Failure {
     var message: String {
         switch self {
