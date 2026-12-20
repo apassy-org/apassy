@@ -4,6 +4,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.27] - 2026-12-20
+
 ### Changed
 
 - **Touch ID at once for requests from another Mac:** an execution request from another Mac asks for your fingerprint as soon as its card shows. You no longer scroll to the end of the card and click **Allow** first, and **Deny** stays available. Only a request of a cloud agent still needs a click on **Allow**. Browser and AutoFill cards also ask at once. A request that comes right after another Touch ID or an unlock waits about a second, so one touch cannot answer two of them. If you start a browser fill while Touch ID waits for a request from another Mac, the browser request goes first.
