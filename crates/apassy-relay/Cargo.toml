@@ -1,6 +1,6 @@
 [package]
 name = "apassy-relay"
-version = "0.5.27"
+version = "0.5.28"
 edition = "2024"
 rust-version = "1.97"
 publish = false
