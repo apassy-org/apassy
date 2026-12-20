@@ -21,6 +21,13 @@ public struct TrayMachine: Equatable, Sendable {
 
     var hasOwnerAnswer: Bool { answer != nil && !automatic }
 
+    /// The automatic Touch ID check that waits for a finger while the answers stay in the tray.
+    /// A touch allows once, so the tray shows "Touch ID to allow" in place of the Allow button.
+    public var automaticTouch: OwnerCheck? {
+        guard state == .answers, let check, check.method == .touchID else { return nil }
+        return check
+    }
+
     mutating func engagePassphrase(_ id: String) -> Bool {
         guard automatic, check?.checkID == id, check?.method == .passphrase else { return false }
         automatic = false

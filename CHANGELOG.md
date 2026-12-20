@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed
+
+- **One touch answers a request on the Mac:** while Touch ID waits for your finger, the request panel shows **Touch ID to allow** beside the fingerprint and hides **Allow**. Before, the panel still showed **Allow**, and a click on it started Touch ID again, so a request took two steps. **Deny** stays, and **Allow** comes back if you cancel Touch ID or it fails.
+
 ## [0.5.27] - 2026-12-20
 
 ### Changed

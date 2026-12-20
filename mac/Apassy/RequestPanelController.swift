@@ -234,7 +234,9 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
                 return question.kind == .run && host.openProjectMenu()
             }
             if modifiers.isEmpty {
-                if question.allowsReturn { submitAnswer(.once, for: question) }
+                // Return belongs to Allow Once, which the tray hides while the automatic Touch ID
+                // waits. A Return then would only start Touch ID again.
+                if question.allowsReturn, model.tray.automaticTouch == nil { submitAnswer(.once, for: question) }
                 return true
             }
         }

@@ -362,6 +362,10 @@ private struct RequestCard: View {
                 OwnerCheckStrip(check: check, model: model, title: touchTitle)
                     .padding(.leading, DS.s1)
             } else {
+                if let touch = model.tray.automaticTouch {
+                    TouchToAllow(check: touch, model: model, title: "Touch ID to allow once")
+                        .padding(.leading, DS.s1)
+                }
                 VStack(alignment: .trailing, spacing: 0) {
                     if let message = model.message {
                         Text(message).font(.system(size: 11)).foregroundStyle(Color.warningText)
@@ -395,11 +399,14 @@ private struct RequestCard: View {
                 )
                 .fixedSize()
             }
-            Button("Allow Once") { submitAnswer(.once) }
-                .buttonStyle(.borderedProminent)
-                .fixedSize()
-                .help(allowOnceHint)
-                .disabled(!question.answers.once || model.isSending)
+            // While the automatic Touch ID waits, a touch allows once (shown beside the glyph).
+            if model.tray.automaticTouch == nil {
+                Button("Allow Once") { submitAnswer(.once) }
+                    .buttonStyle(.borderedProminent)
+                    .fixedSize()
+                    .help(allowOnceHint)
+                    .disabled(!question.answers.once || model.isSending)
+            }
         }
     }
 

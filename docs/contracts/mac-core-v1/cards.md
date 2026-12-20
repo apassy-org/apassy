@@ -41,6 +41,11 @@ body does not fit, Allow waits until the last target value, including the last
 untyped fact, was visible. The automatic check does not wait (owner decision
 2026-12-18). Deny, Later, and Close do not wait.
 
+While an automatic Touch ID check waits for a finger, the tray shows "Touch ID
+to allow" beside the glyph in place of Allow, because a touch allows (owner
+decision 2026-12-20). Allow comes back when the owner cancels the check or it
+fails. The run panel does the same with Allow Once and ignores Return.
+
 `{"op":"card_answer","id":9007199254740993,"answer":"allow"}` starts an attempt.
 The reply contains `state: "checking"` and the numeric `attempt` ID. The
 `deny` answer also returns an attempt because some requests need a service reply.
