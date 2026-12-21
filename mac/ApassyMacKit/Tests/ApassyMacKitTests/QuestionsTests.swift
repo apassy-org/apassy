@@ -129,6 +129,49 @@ private func check(
     #expect(typed.automaticTouch == nil)
 }
 
+@Test func requestPanelTakesKeyFocusOnceForTheShownAutomaticTouch() throws {
+    let question = try fixture()
+    let first = try check()
+    let next = try check(["check_id": "22222222222222222222222222222222"])
+    let retry = try check(["check_id": "33333333333333333333333333333333", "error": "touch_id_failed"])
+    let passphrase = OwnerCheck(
+        checkID: "44444444444444444444444444444444", attempt: first.attempt, question: question.id,
+        method: .passphrase, title: first.title, reason: first.reason, fresh: true,
+        allowPassphrase: false, error: nil
+    )
+    var focus = RequestPanelTouchFocus()
+
+    // Keep the mutating call outside the #expect macro.
+    func takesFocus(_ check: OwnerCheck?, visible: Bool = true, isKey: Bool = false) -> Bool {
+        focus.shouldFocus(check, shown: question.id, current: question.id, visible: visible, isKey: isKey)
+    }
+
+    // No check, a hidden panel, or a check for another or a replaced request takes no focus.
+    #expect(!takesFocus(nil))
+    #expect(!takesFocus(first, visible: false))
+    #expect(!takesFocus(passphrase))
+    #expect(!takesFocus(retry))
+    let other = question.id + 1
+    let wrong = focus.shouldFocus(first, shown: other, current: other, visible: true, isKey: false)
+    let stale = focus.shouldFocus(first, shown: question.id, current: other, visible: true, isKey: false)
+    let hidden = focus.shouldFocus(first, shown: nil, current: question.id, visible: true, isKey: false)
+    #expect(!wrong)
+    #expect(!stale)
+    #expect(!hidden)
+
+    // Moving to another app must not cause the same check to take focus again.
+    #expect(takesFocus(first))
+    #expect(!takesFocus(first))
+
+    // A panel that is already key needs no focus, and does not take it later for the same check.
+    #expect(!takesFocus(next, isKey: true))
+    #expect(!takesFocus(next))
+
+    // After the controller stops, the same check can take focus again.
+    focus.reset()
+    #expect(takesFocus(next))
+}
+
 @Test func trayShowsTouchErrorThenPassphraseAndCancel() throws {
     let question = try fixture()
     let retry = try check(["check_id": "22222222222222222222222222222222", "error": "touch_id_failed"])

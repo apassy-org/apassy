@@ -12,7 +12,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     }
 
     private final class HostingView: NSHostingView<RequestPanelView> {
-        // A click in the panel gives it keyboard control without activating Apassy.
+        // A click gives the panel keyboard control without bringing the main window forward.
         override var needsPanelToBecomeKey: Bool { true }
     }
 
@@ -38,6 +38,8 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     private var preferredSize = CGSize(width: DS.panel, height: 160)
     private var keyMonitor: Any?
     private var isRunning = false
+    private var touchFocus = RequestPanelTouchFocus()
+    private var focusedForTouchOnly = false
 
     init(
         model: QuestionsModel, session: SessionModel, simulatedTouchID: Bool,
@@ -74,7 +76,8 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         isRunning = true
         CardsRoot.panel = self
         observe()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        observeTouch()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
             let handled = MainActor.assumeIsolated { self?.keyEvent(event) == true }
             return handled ? nil : event
         }
@@ -83,6 +86,8 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     func stop() {
         isRunning = false
         entryAnimation = nil
+        touchFocus.reset()
+        focusedForTouchOnly = false
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
         panel.orderOut(nil)
@@ -94,6 +99,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         if let question = model.question {
             update(question)
             // Summon is an explicit keyboard or menu action.
+            focusedForTouchOnly = false
             panel.makeKey()
         }
     }
@@ -105,8 +111,13 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     func summon(activation: RequestActivation) async -> Bool {
         guard await model.summon(activation: activation), let question = model.question else { return false }
         update(question)
+        focusedForTouchOnly = false
         panel.makeKey()
         return true
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        focusedForTouchOnly = false
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -126,6 +137,28 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             Task { @MainActor in self?.observe() }
         }
         update(question)
+    }
+
+    private func observeTouch() {
+        guard isRunning else { return }
+        withObservationTracking {
+            _ = model.tray.automaticTouch
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeTouch() }
+        }
+        focusAutomaticTouch()
+    }
+
+    /// Ordering the panel front leaves embedded Touch ID waiting for a click. Make the visible
+    /// panel key once per automatic check without bringing the main window forward.
+    private func focusAutomaticTouch() {
+        let visible = panel.isVisible && panel.alphaValue == 1 && entryAnimation == nil
+        guard isRunning, touchFocus.shouldFocus(
+            model.tray.automaticTouch, shown: presentation?.id, current: model.question?.id,
+            visible: visible, isKey: panel.isKeyWindow
+        ) else { return }
+        focusedForTouchOnly = true
+        panel.makeKey()
     }
 
     private func update(_ question: Question?) {
@@ -186,6 +219,7 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
     private func startVisibleQuestion() {
         guard isRunning, panel.isVisible, panel.alphaValue == 1,
               let question = model.question, Presentation(question) == presentation else { return }
+        focusAutomaticTouch()
         Task { await model.panelDidShow(for: question) }
     }
 
@@ -212,8 +246,16 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
 
     private func keyEvent(_ event: NSEvent) -> Bool {
         guard event.window === panel, let question = model.question else { return false }
+        if event.type == .leftMouseDown {
+            focusedForTouchOnly = false
+            return false
+        }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        // A shortcut typed in the previous app must not answer or dismiss a request.
+        // A click, keyboard navigation or an explicit summon gives the owner the shortcuts.
+        if event.keyCode == 48, modifiers.isEmpty || modifiers == .shift { focusedForTouchOnly = false }
         if event.keyCode == 53, modifiers.isEmpty { // Escape
+            if focusedForTouchOnly, model.tray.state == .answers { return true }
             switch model.tray.state {
             case .answers, .locked, .touch, .passphrase, .unlockPassphrase:
                 Task { await model.escape(for: question) }
@@ -223,13 +265,15 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         }
         guard model.tray.state == .answers, !model.isSending, question.kind != .unknown else { return false }
         if event.keyCode == 51, modifiers == .command { // Delete
+            if focusedForTouchOnly { return true }
             if question.card?.readOnly == true { return false }
             if question.kind == .credential, panel.firstResponder is NSText { return false }
             submitAnswer(.deny, for: question)
             return true
         }
-        if question.kind == .card { return false }
         if event.keyCode == 36 || event.keyCode == 76 { // Return or keypad Enter
+            if focusedForTouchOnly, modifiers.isEmpty || modifiers == .command { return true }
+            if question.kind == .card { return false }
             if modifiers == .command {
                 return question.kind == .run && host.openProjectMenu()
             }
