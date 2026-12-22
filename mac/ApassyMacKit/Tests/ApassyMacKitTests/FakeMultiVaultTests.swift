@@ -279,7 +279,7 @@ private extension MacCore {
     _ = try await core.multiVaultUnlock("fake-Family", passphrase: fixturePassphrase())
     let status = try await core.activateNow(work)
     // The other additional vault stays open too.
-    #expect(status.vaults.allSatisfy(\.isUnlocked))
+    #expect(status.vaults.allSatisfy { $0.isUnlocked })
     let released = status.vaults.first { $0.id == personal }?.unlockID
     let promoted = status.vaults.first { $0.id == work }?.unlockID
 
