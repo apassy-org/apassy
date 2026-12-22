@@ -169,6 +169,10 @@ public final class VaultTransferService: OwnerCheckHandling {
     @ObservationIgnored private var touchLease: TouchCheckLease?
     /// Changes when a caller must not use an earlier answer any more.
     @ObservationIgnored private var generation = 0
+    /// Who prepared the current attempt.
+    @ObservationIgnored private weak var owner: AnyObject?
+    /// The cancel of the confirmed attempt. The attempt goes on until the core answers `confirm`.
+    @ObservationIgnored private var stopping: Task<Void, Never>?
 
     public convenience init(core: MacCore) {
         self.init(core: core) { try? await Task.sleep(for: .milliseconds(150)) }
@@ -193,9 +197,14 @@ public final class VaultTransferService: OwnerCheckHandling {
     }
 
     /// Read who has access now and check the transfer. Nothing is written. It asks Apassy Connect
-    /// when one of the vaults is shared. A preview that nobody confirmed ends.
-    public func prepare(_ request: VaultTransferRequest) async throws(VaultTransferError) -> VaultTransferPreview {
+    /// when one of the vaults is shared. A preview that nobody confirmed ends. Only `owner` can end this
+    /// attempt with `stop(for:)`.
+    public func prepare(
+        _ request: VaultTransferRequest, for owner: AnyObject? = nil
+    ) async throws(VaultTransferError) -> VaultTransferPreview {
         guard phase == .idle || phase == .ready else { throw .core(.busy) }
+        self.owner = owner
+        stopping = nil
         generation += 1
         let current = generation
         phase = .preparing
@@ -215,12 +224,14 @@ public final class VaultTransferService: OwnerCheckHandling {
             number = attempt.attempt
             while attempt.state == .preparing {
                 await pause()
-                if Task.isCancelled { stop(attempt.attempt) }
+                guard current == generation else { throw VaultTransferError.cancelled }
                 do {
                     let call = NumberCall(op: "multi_vault_transfer_attempt", attempt: attempt.attempt)
                     attempt = try await core.send(call)
                 } catch {
-                    // Also a preview that this app cannot describe.
+                    // `cancel` already stopped the attempt.
+                    guard current == generation else { throw VaultTransferError.cancelled }
+                    // Also a cancelled task, and a preview that this app cannot describe.
                     stop(attempt.attempt)
                     throw Self.wrap(error)
                 }
@@ -248,7 +259,7 @@ public final class VaultTransferService: OwnerCheckHandling {
         let result = await withTaskCancellationHandler {
             await work.value
         } onCancel: {
-            Task { await self.cancel() }
+            Task { await self.cancel(generation: current) }
         }
         if current == generation { reset() }
         return try result.get()
@@ -256,17 +267,44 @@ public final class VaultTransferService: OwnerCheckHandling {
 
     /// Stop the transfer. After the commit started this does nothing: wait for `confirm`.
     public func cancel() async {
-        guard canCancel else { return }
-        guard let number else {
-            // The core did not name the attempt yet. `prepare` stops it.
+        await stopCurrent()?.value
+    }
+
+    /// Stop the transfer that `owner` prepared, and no other. It takes effect before it returns, so it can
+    /// never reach a later attempt. The task ends when the core answered. Nil: there is nothing to tell the core.
+    @discardableResult
+    public func stop(for owner: AnyObject) -> Task<Void, Never>? {
+        self.owner === owner ? stopCurrent() : nil
+    }
+
+    /// A cancelled `confirm` can ask late, when another attempt already runs.
+    private func cancel(generation expected: Int) async {
+        guard expected == generation else { return }
+        await cancel()
+    }
+
+    /// The state changes before the first suspension, so each attempt gets one cancel.
+    private func stopCurrent() -> Task<Void, Never>? {
+        guard canCancel else { return nil }
+        if let stopping { return stopping }
+        let current = generation
+        guard phase == .checking || phase == .verifying, let number else {
+            // Nobody confirmed. Without a number `prepare` stops the attempt when the core names it.
+            let named = self.number
             generation += 1
             reset()
-            return
+            guard let named else { return nil }
+            let sent = stop(named)
+            return Task { _ = await sent.value }
         }
-        let wasReady = phase == .ready
-        // `prepare` and `confirm` read the state after it.
-        let _: Attempt? = try? await core.send(NumberCall(op: "multi_vault_transfer_cancel", attempt: number))
-        if wasReady, self.number == number, phase == .ready { reset() }
+        // The commit can start before the cancel arrives. `confirm` reads the result and resets.
+        let sent = stop(number)
+        let task = Task {
+            // The core did not get it: the owner can try again.
+            if await !sent.value, current == self.generation { self.stopping = nil }
+        }
+        stopping = task
+        return task
     }
 
     /// The credentials that an interrupted transfer from `source` left in both vaults.
@@ -290,7 +328,7 @@ public final class VaultTransferService: OwnerCheckHandling {
         do {
             attempt = try await core.send(ConfirmCall(attempt: number, digest: digest))
         } catch let error as CoreError where error.provesNoCommit {
-            stop(number)
+            if stopping == nil { stop(number) }
             return .failure(Self.wrap(error))
         } catch {
             // The request may have arrived. Ask for the state below.
@@ -309,7 +347,7 @@ public final class VaultTransferService: OwnerCheckHandling {
                 return .failure(reason)
             // A confirmation that did not arrive leaves the preview unused.
             case .ready, .preparing:
-                stop(number)
+                if stopping == nil { stop(number) }
                 return .failure(.core(.unavailable))
             case .unknown:
                 syncs.record(number, .unknown)
@@ -325,7 +363,7 @@ public final class VaultTransferService: OwnerCheckHandling {
             } catch {
                 misses += 1
                 if misses == 3 {
-                    stop(number)
+                    if stopping == nil { stop(number) }
                     syncs.record(number, .unknown)
                     return .failure(.unconfirmed)
                 }
@@ -339,9 +377,16 @@ public final class VaultTransferService: OwnerCheckHandling {
         if next != .checking { setCheck(nil) }
     }
 
-    private func stop(_ number: UInt64) {
+    /// Its own task: a cancelled caller must still reach the core. False: no answer.
+    @discardableResult
+    private func stop(_ number: UInt64) -> Task<Bool, Never> {
         Task { [core] in
-            let _: Attempt? = try? await core.send(NumberCall(op: "multi_vault_transfer_cancel", attempt: number))
+            do {
+                let _: Attempt = try await core.send(NumberCall(op: "multi_vault_transfer_cancel", attempt: number))
+                return true
+            } catch {
+                return false
+            }
         }
     }
 
@@ -349,6 +394,7 @@ public final class VaultTransferService: OwnerCheckHandling {
         phase = .idle
         expiresAt = nil
         number = nil
+        stopping = nil
         setCheck(nil)
     }
 

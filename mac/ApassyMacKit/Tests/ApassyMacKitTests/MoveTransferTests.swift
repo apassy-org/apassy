@@ -123,7 +123,7 @@ struct MoveTransferTests {
     @Test func anExpiredPreviewNeedsANewOne() async throws {
         let f = try await fixture(TransferDesk(expiresIn: 0))
         try await review(f)
-        try await until { f.model.transferPreview == nil }
+        try await until("the preview is gone", f.model.transferPreview == nil, is: true)
         #expect(f.model.transferError == .expired)
         #expect(await f.model.commit(undoManager: nil) == false)
         #expect(f.desk.confirmed.isEmpty)
@@ -135,8 +135,45 @@ struct MoveTransferTests {
         try await review(f)
         f.model.cancel()
         #expect(f.model.transferPreview == nil)
-        try await until { f.desk.cancelled == 1 }
-        try await until { f.sharing.transfer.phase == .idle }
+        // The service stops before `cancel` returns, so nothing can send a second cancel.
+        #expect(f.sharing.transfer.phase == .idle)
+        f.model.cancel()
+        await f.sharing.transfer.cancel()
+        try await until("the cancelled attempts", f.desk.stopped, is: [1])
+        try await until("the phase of the transfer", f.sharing.transfer.phase, is: .idle)
+        #expect(f.desk.cancelled == 1)
+    }
+
+    @Test func closingADialogDoesNotStopTheTransferOfTheNextOne() async throws {
+        let f = try await fixture()
+        try await review(f)
+        f.model.cancel()
+
+        let next = MoveItemModel(sharing: f.sharing, item: 12, vault: f.session.multiVault.activeVault)
+        await next.load()
+        await next.choose(vault: try await f.status(work))
+        await next.review()
+        #expect(next.step == .review)
+        // The first dialog disappears late.
+        f.model.cancel()
+        #expect(f.sharing.transfer.phase == .ready)
+        #expect(await next.commit(undoManager: nil))
+        #expect(next.step == .moved)
+        try await until("the cancelled attempts", f.desk.stopped, is: [1])
+    }
+
+    @Test func aDialogWhosePreviewWasReplacedDoesNotStopTheNewOne() async throws {
+        let f = try await fixture()
+        try await review(f)
+        let next = MoveItemModel(sharing: f.sharing, item: 12, vault: f.session.multiVault.activeVault)
+        await next.load()
+        await next.choose(vault: try await f.status(work))
+        await next.review()
+        #expect(f.model.transferPreview != nil)
+        f.model.cancel()
+        #expect(f.sharing.transfer.phase == .ready)
+        #expect(await next.commit(undoManager: nil))
+        #expect(f.desk.stopped.isEmpty)
     }
 
     @Test func aLockOfTheOtherVaultEndsTheReview() async throws {
@@ -170,12 +207,16 @@ struct MoveTransferTests {
         #expect(other.error != nil)
     }
 
-    private func until(_ condition: () -> Bool) async throws {
+    /// Wait for a value. A timeout names the value, and says what came instead.
+    private func until<Value: Equatable>(
+        _ name: String, _ value: @autoclosure () -> Value, is expected: Value,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
         for _ in 0..<500 {
-            if condition() { return }
+            if value() == expected { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        Issue.record("The state did not come")
+        Issue.record("Timeout: \(name): expected \(expected), got \(value())", sourceLocation: sourceLocation)
     }
 }
 
@@ -197,12 +238,13 @@ private final class TransferDesk: Sendable {
     }
 
     private struct Confirm: Decodable { let digest: String }
+    private struct Cancel: Decodable { let attempt: UInt64 }
 
     private struct State {
         var results: [Result]
         var prepared: [Prepare] = []
         var confirmed: [String] = []
-        var cancelled = 0
+        var stopped: [UInt64] = []
         var finishes = false
     }
 
@@ -225,7 +267,9 @@ private final class TransferDesk: Sendable {
 
     var prepared: [Prepare] { state.withLock { $0.prepared } }
     var confirmed: [String] { state.withLock { $0.confirmed } }
-    var cancelled: Int { state.withLock { $0.cancelled } }
+    /// The attempt of each cancel that arrived.
+    var stopped: [UInt64] { state.withLock { $0.stopped } }
+    var cancelled: Int { stopped.count }
 
     func install(in transport: FakeTransport) async {
         await transport.register(op: "multi_vault_transfer_prepare") { [self] _, data in
@@ -252,9 +296,10 @@ private final class TransferDesk: Sendable {
                 }
             }
         }
-        await transport.register(op: "multi_vault_transfer_cancel") { [self] _, _ in
-            state.withLock { state in
-                state.cancelled += 1
+        await transport.register(op: "multi_vault_transfer_cancel") { [self] _, data in
+            let request = try JSONDecoder().decode(Cancel.self, from: data)
+            return state.withLock { state in
+                state.stopped.append(request.attempt)
                 return reply(state, #""state":"failed","error":{"code":"cancelled","message":"Stopped."}"#)
             }
         }
