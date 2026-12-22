@@ -70,6 +70,17 @@ private func raceVault(
     return (model, log)
 }
 
+/// The owner locks the vault and unlocks it again while a write of an import runs. The hook of the
+/// write runs in the task of the import, which the lock cancels. The owner's own actions run in
+/// another task, as in the app: in the cancelled one the unlock of the preview would fail.
+@MainActor
+private func lockAndUnlockByOwner(_ vault: VaultModel) async {
+    await Task {
+        await vault.lock()
+        await vault.unlock(passphrase: PreviewVaultService.passphrase)
+    }.value
+}
+
 /// A field of the preview vault.
 private func previewField(_ id: UInt64, _ name: String) async throws -> FieldView {
     let detail = try await PreviewVaultService(unlocked: true).item(id: id)
@@ -442,8 +453,7 @@ private struct ExchangeRaceCases {
         // In the foreground: no background event, a lock and an unlock during the first write.
         await spy.setSaveHook {
             guard await once.first() else { return }
-            await vault.lock()
-            await vault.unlock(passphrase: PreviewVaultService.passphrase)
+            await lockAndUnlockByOwner(vault)
         }
         model.receive(token: UUID())
         await model.importNow()
@@ -511,10 +521,7 @@ private struct ExchangeRaceCases {
     func importStopsInsideAnEntry() async throws {
         let (model, vault, spy, fake) = await setUp()
         fake.data = Self.loginWithPasskey()
-        await spy.setPasskeyImportHook {
-            await vault.lock()
-            await vault.unlock(passphrase: PreviewVaultService.passphrase)
-        }
+        await spy.setPasskeyImportHook { await lockAndUnlockByOwner(vault) }
         model.receive(token: UUID())
         await model.importNow()
         #expect(vault.isUnlocked)

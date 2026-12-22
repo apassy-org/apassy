@@ -286,7 +286,7 @@ public final class MoveItemModel {
         do {
             let request = try await transferRequest(current)
             guard current == read else { return }
-            let next = try await transfer.prepare(request)
+            let next = try await transfer.prepare(request, for: self)
             guard current == read else { return }
             transferPreview = next
             step = .review
@@ -367,7 +367,7 @@ public final class MoveItemModel {
     /// the core confirmed that. It comes too late when the move already writes.
     public func stopTransfer() async {
         guard isCommitting else { return }
-        await transfer.cancel()
+        await transfer.stop(for: self)?.value
     }
 
     private func commitTransfer(_ confirmed: VaultTransferPreview) async -> Bool {
@@ -473,11 +473,12 @@ public final class MoveItemModel {
         if current == read { isWorking = false }
     }
 
-    /// Also stops a transfer whose preview is still being made.
+    /// Also stops a transfer whose preview is still being made. `stop` acts at once and only on the attempt
+    /// of this dialog, so `dropPreview` after it sends no second cancel.
     private func stopReading() {
         read += 1
         isWorking = false
-        if otherVault != nil { Task { [transfer] in await transfer.cancel() } }
+        if otherVault != nil { transfer.stop(for: self) }
     }
 
     private func dropPreview() {
@@ -486,7 +487,7 @@ public final class MoveItemModel {
         expiry = nil
         guard transferPreview != nil else { return }
         transferPreview = nil
-        if !isCommitting { Task { [transfer] in await transfer.cancel() } }
+        if !isCommitting { transfer.stop(for: self) }
     }
 
     private func resetChoice() {
