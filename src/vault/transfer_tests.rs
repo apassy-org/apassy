@@ -54,6 +54,13 @@ fn unlocked(dir: &TempDir, name: &str) -> Vault {
     vault
 }
 
+/// A connected agent that sees all credentials. Registration alone gives no access.
+fn seeing_agent(vault: &mut Vault, name: &str) -> u64 {
+    let (agent, _) = vault.register_agent(name).unwrap();
+    vault.set_agent_sees_all(agent.id, true).unwrap();
+    agent.id
+}
+
 /// Two vaults, and one login in the source.
 fn world() -> World {
     let dir = TempDir::new().unwrap();
@@ -230,7 +237,7 @@ fn a_transfer_without_a_folder_ends_at_the_top_level() {
 fn an_archived_credential_stays_archived() {
     let mut world = world();
     world.source.set_archived(world.item, true).unwrap();
-    let (_, _token) = world.destination.register_agent("Reader").unwrap();
+    seeing_agent(&mut world.destination, "Reader");
     let transfer = world.approved(None);
     assert_eq!(
         transfer.preview().access.gains[0].access,
@@ -307,14 +314,16 @@ fn a_passkey_moves_and_a_second_one_is_refused() {
 #[test]
 fn the_preview_names_who_gains_and_who_loses() {
     let mut world = world();
-    world.source.register_agent("Old Agent").unwrap();
-    world.destination.register_agent("New Agent").unwrap();
+    let old_agent = seeing_agent(&mut world.source, "Old Agent");
+    let new_agent = seeing_agent(&mut world.destination, "New Agent");
+    // The same number in two vaults is not the same agent.
+    assert_eq!(old_agent, new_agent);
     // An agent with a list of its own does not see a new credential.
-    let (listed, _) = world.destination.register_agent("Listed Agent").unwrap();
+    let listed = seeing_agent(&mut world.destination, "Listed Agent");
     let other = world.destination.add(draft("Other")).unwrap().id;
     world
         .destination
-        .add_agent_exception(listed.id, other, ExceptionKind::Only)
+        .add_agent_exception(listed, other, ExceptionKind::Only)
         .unwrap();
     for (vault, id, name) in [
         (&world.source, "d1", "Old Laptop"),
@@ -399,11 +408,152 @@ fn the_preview_names_who_gains_and_who_loses() {
 }
 
 #[test]
+fn only_agents_that_see_the_credential_are_named() {
+    let mut world = world();
+    let item = world.item;
+    let other = world.source.add(draft("Other")).unwrap().id;
+    // In the source: one agent lists the credential, one lists another, one is refused
+    // it, and one was only registered.
+    for (name, listed, kind) in [
+        ("Lists it", item, ExceptionKind::Only),
+        ("Lists another", other, ExceptionKind::Only),
+        ("Refused", item, ExceptionKind::Never),
+    ] {
+        let agent = seeing_agent(&mut world.source, name);
+        world
+            .source
+            .add_agent_exception(agent, listed, kind)
+            .unwrap();
+    }
+    world.source.register_agent("Registered").unwrap();
+    let (quiet, _) = world.destination.register_agent("Quiet").unwrap();
+
+    let transfer = world.approved(None);
+    let access = &transfer.preview().access;
+    assert!(access.gains.is_empty() && access.keeps.is_empty());
+    assert_eq!(access.loses.len(), 1);
+    assert_eq!(access.loses[0].name, "Lists it");
+    assert_eq!(access.loses[0].access, PartyAccess::BouncerDecides);
+
+    // The registered agent gets access after the owner check: nothing moves.
+    world
+        .destination
+        .set_agent_sees_all(quiet.id, true)
+        .unwrap();
+    assert!(matches!(
+        world.commit(&transfer),
+        Err(TransferError::Changed)
+    ));
+    world.assert_untouched();
+    let plan = world.prepare(None).unwrap();
+    assert_eq!(plan.preview().access.gains.len(), 1);
+    assert_eq!(plan.preview().access.gains[0].name, "Quiet");
+}
+
+#[test]
+fn people_and_devices_in_both_vaults_keep_access_and_agents_never_do() {
+    let mut world = world();
+    let agents = [
+        seeing_agent(&mut world.source, "Agent"),
+        seeing_agent(&mut world.destination, "Agent"),
+    ];
+    assert_eq!(agents[0], agents[1]);
+    for vault in [&world.source, &world.destination] {
+        let conn = vault.conn_ref().unwrap();
+        conn.execute(
+            "INSERT INTO sync_peer (device_id, name, seen_at) VALUES ('d1', 'Laptop', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trusted_device (uuid, name, kind, sign_key, created_at, updated_at,
+                 updated_by)
+             VALUES ('p1', 'Phone', 'iphone', x'04', 1, 1, 'synthetic-device')",
+            [],
+        )
+        .unwrap();
+    }
+    // An ID of another kind is another party.
+    world
+        .destination
+        .conn_ref()
+        .unwrap()
+        .execute(
+            "INSERT INTO sync_peer (device_id, name, seen_at) VALUES ('p1', 'Tablet', 1)",
+            [],
+        )
+        .unwrap();
+    let audience = |role| VaultAudience {
+        team_id: None,
+        people: vec![VaultPerson {
+            account_id: "a1".to_owned(),
+            name: "Adele".to_owned(),
+            role,
+        }],
+    };
+    let plan = TransferPlan::prepare(
+        &world.source,
+        &world.destination,
+        world.request(None),
+        &TransferAudiences {
+            source: audience(PersonRole::Invited),
+            destination: audience(PersonRole::Member),
+        },
+    )
+    .unwrap();
+    let parties = |parties: &[Party]| {
+        parties
+            .iter()
+            .map(|party| (party.kind, party.name.clone(), party.access))
+            .collect::<Vec<_>>()
+    };
+    let agent = (
+        PartyKind::Agent,
+        "Agent".to_owned(),
+        PartyAccess::BouncerDecides,
+    );
+    let access = &plan.preview().access;
+    assert_eq!(
+        parties(&access.gains),
+        [
+            (
+                PartyKind::Device,
+                "Tablet".to_owned(),
+                PartyAccess::ReadsVault
+            ),
+            agent.clone(),
+        ]
+    );
+    // With the access of the destination vault.
+    assert_eq!(
+        parties(&access.keeps),
+        [
+            (
+                PartyKind::Person,
+                "Adele".to_owned(),
+                PartyAccess::ReadsVault
+            ),
+            (
+                PartyKind::Device,
+                "Laptop".to_owned(),
+                PartyAccess::ReadsVault
+            ),
+            (
+                PartyKind::ApprovalDevice,
+                "Phone".to_owned(),
+                PartyAccess::AnswersRequests
+            ),
+        ]
+    );
+    assert_eq!(parties(&access.loses), [agent]);
+}
+
+#[test]
 fn a_change_after_the_preview_moves_nothing() {
     // A new agent in the destination.
     let mut one = world();
     let transfer = one.approved(None);
-    one.destination.register_agent("Late Agent").unwrap();
+    seeing_agent(&mut one.destination, "Late Agent");
     assert!(matches!(one.commit(&transfer), Err(TransferError::Changed)));
     one.assert_untouched();
 
