@@ -197,14 +197,18 @@ func vaultSwitchNotice(state: Session.State, waiting: Int, expected: String?) {
 }
 
 private actor RecordingMenuTransport: CoreTransport {
+    /// Only `op`: the type of the other fields depends on the operation.
+    private struct Operation: Decodable {
+        let op: String
+    }
+
     let events = AsyncStream<String> { $0.finish() }
     let fake = FakeTransport(state: .unlocked)
     private(set) var operations: [String] = []
 
     func call(_ bytes: CoreRequestBytes) async throws -> String {
         let data = try bytes.consume { Data($0.dropLast()) }
-        let request = try JSONDecoder().decode(CoreRequest.self, from: data)
-        operations.append(request.op)
+        operations.append(try JSONDecoder().decode(Operation.self, from: data).op)
         return try await fake.call(CoreRequestBytes(Array(data) + [0]))
     }
 }
