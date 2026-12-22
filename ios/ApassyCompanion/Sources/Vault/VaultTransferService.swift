@@ -250,8 +250,8 @@ final class VaultTransferService {
         expiry?.cancel()
         expiry = nil
         state = .moving(review)
-        let end = hooks.beginBackgroundWork("Move the item")
-        defer { end() }
+        let endBackgroundWork = hooks.beginBackgroundWork("Move the item")
+        defer { endBackgroundWork() }
         let result: Result<VaultTransferOutcome, Problem>
         do {
             let answer: CommitAnswer = try await core.vaultTransferCommit(digest: review.preview.digest)

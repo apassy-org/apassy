@@ -7,7 +7,7 @@ private let workItem = VaultItemID(vault: "work-id", item: 1)
 
 @MainActor
 @Test func theCombinedListReadsNothingBeforeItsStart() async {
-    let transport = TwoVaultTransport()
+    let transport = TwoVaultTransport(third: false)
     let model = SessionModel(core: MacCore(transport: transport))
     await model.load()
     #expect(model.selection == 1)
