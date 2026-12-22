@@ -51,6 +51,8 @@ private final class FakeSharing: Sendable {
             "items", "folders", "folder_create", "folder_rename", "folder_move", "folder_delete",
             "item_folders", "folder_items_change", "folder_undo", "links", "links_refresh",
             "link_create", "link_retry", "link_cancel", "link_revoke", "link_attempt", "link_copy",
+            "people", "people_refresh", "people_share", "people_stop", "people_accept", "people_join",
+            "people_confirm", "people_cancel", "people_code_copy",
         ]
         let handle: FakeTransport.Handler = { [self] fake, data in try respond(fake, data) }
         return Dictionary(uniqueKeysWithValues: ops.map { ($0, handle) })
@@ -204,6 +206,17 @@ private final class FakeSharing: Sendable {
                     return try fake.failure("not_found", "This link is gone.")
                 }
                 return try fake.success(LinkCopied(clearIn: 120))
+            case "people":
+                // The fixture vault has no other people. A preview or a test registers its own reply.
+                return try fake.success(VaultPeople(
+                    account: .open, scope: .own, checkedAt: Self.now, refreshing: false, error: nil,
+                    people: [VaultPerson(
+                        accountID: "you", name: "You", hint: "", you: true, role: .owner, state: .joined, canStop: false
+                    )],
+                    invite: [], offers: [], step: nil
+                ))
+            case "people_refresh":
+                return try fake.success(EmptyResult())
             default: return try fake.failure("not_found", "This link step is gone.")
             }
         }

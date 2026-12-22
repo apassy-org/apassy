@@ -13,6 +13,8 @@ struct AgentEntry: Equatable, Identifiable {
     /// The row has an answer key: it can send the removals that need Face ID.
     let answerKey: Bool
     let mac: FeedMac
+    /// The Mac as the screens name it (`AgentSection.macLabel`). An action signs `mac.name`.
+    let macLabel: String
     let agent: FeedAgent
 
     var id: String { Self.id(vaultID: vaultID, mac: mac.device, agent: agent.id) }
@@ -25,11 +27,65 @@ struct AgentSection: Equatable, Identifiable {
     let vaultID: String
     let vaultName: String
     let mac: FeedMac
+    /// "Mac mini", or "Mac mini (device 5)" when the vault has two Macs of that name.
+    let macLabel: String
     /// "Mac mini", or "Work · Mac mini" when the list has the Macs of two vaults or more.
     let title: String
     let agents: [AgentEntry]
 
     var id: String { "\(vaultID)/\(mac.device)" }
+}
+
+/// The reports of the Macs of one vault. Each Mac counts its own decisions, at its own time, so
+/// nothing here adds the numbers of two reports.
+struct AgentVaultReports: Equatable, Identifiable {
+    let vaultID: String
+    let vaultName: String
+    /// Why this iPhone could not look for newer reports of this vault. It is about the way from
+    /// this iPhone to the relay now, and says nothing about a Mac or the age of its report.
+    let problem: String?
+    let macs: [AgentSection]
+
+    var id: String { vaultID }
+}
+
+/// The report of a Mac by the time the Mac made it (`generated_at`). It is not whether the Mac is
+/// online: the feed has no signal for that.
+enum AgentReportState: Equatable {
+    /// No report of this Mac opened on this iPhone: there are no numbers, not zeros.
+    case missing
+    /// A report without its time.
+    case undated
+    case current(Date)
+    /// More than 24 hours old: read only.
+    case outdated(Date)
+
+    static let outdatedAfter: TimeInterval = 24 * 60 * 60
+
+    /// `stale` is from the last read of the list. A report also gets old while the list shows, so
+    /// its age counts too.
+    init(_ mac: FeedMac, now: Date) {
+        guard let at = mac.generatedAt else {
+            self = mac.seq == nil ? .missing : .undated
+            return
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(at))
+        let old = mac.stale || now.timeIntervalSince(date) > Self.outdatedAfter
+        self = old ? .outdated(date) : .current(date)
+    }
+
+    var isOutdated: Bool {
+        if case .outdated = self { return true }
+        return false
+    }
+
+    /// When the Mac made the report.
+    var date: Date? {
+        switch self {
+        case .missing, .undated: nil
+        case .current(let date), .outdated(let date): date
+        }
+    }
 }
 
 /// What reading the keys of a vault that is not selected again gave (`AgentKeys.read`).
@@ -109,6 +165,8 @@ final class AgentsModel {
     @ObservationIgnored private var generation = 0
     /// The service has no feed calls (an older core): the tab stays on `AgentsReach`.
     @ObservationIgnored private var unsupported = false
+    /// A screen follows the feeds now (`watch`).
+    @ObservationIgnored private var isWatching = false
     /// The exceptions that a Mac applied a removal of, with the `seq` of the feed that showed them:
     /// hidden until that Mac sends another feed.
     @ObservationIgnored private var hidden: [FeedRemoval: UInt64?] = [:]
@@ -158,18 +216,33 @@ final class AgentsModel {
         let names = namesVaults
         return vaults.flatMap { vault in
             vault.macs.map { mac in
-                AgentSection(
-                    vaultID: vault.vaultID, vaultName: vault.vaultName, mac: mac,
-                    title: names ? "\(vault.vaultName) · \(mac.name)" : mac.name,
+                let label = AgentsText.macLabel(mac, among: vault.macs)
+                return AgentSection(
+                    vaultID: vault.vaultID, vaultName: vault.vaultName, mac: mac, macLabel: label,
+                    title: names ? "\(vault.vaultName) · \(label)" : label,
                     agents: mac.agents.map { agent in
                         AgentEntry(
                             vaultID: vault.vaultID, vaultName: vault.vaultName, teamID: vault.teamID,
                             registered: vault.registered, answerKey: vault.answerKey, mac: mac,
-                            agent: visible(agent, vaultID: vault.vaultID, mac: mac))
+                            macLabel: label, agent: visible(agent, vaultID: vault.vaultID, mac: mac))
                     })
             }
         }
     }
+
+    /// The Macs by vault, in the order of the core. A vault without a Mac stays in the list: its
+    /// reports are missing, or this iPhone could not read them.
+    var reports: [AgentVaultReports] {
+        let all = sections
+        return vaults.map { vault in
+            AgentVaultReports(
+                vaultID: vault.vaultID, vaultName: vault.vaultName, problem: AgentsText.vaultProblem(vault),
+                macs: all.filter { $0.vaultID == vault.vaultID })
+        }
+    }
+
+    /// The Mac with this ID (`AgentSection.id`), as the list shows it now.
+    func section(_ id: String) -> AgentSection? { sections.first { $0.id == id } }
 
     /// The agent with this ID (`AgentEntry.id`), as the list shows it now.
     func entry(_ id: String) -> AgentEntry? {
@@ -247,7 +320,17 @@ final class AgentsModel {
 
     /// Read the list, then follow it with the long poll while the task runs: the Agents tab or an
     /// agent page is on the screen (contract section 5.12).
+    ///
+    /// One long poll serves every screen of this model: Agent Access in Settings can open over the
+    /// Agents tab, and a poll of a screen that closed can still run. A later call waits for its turn
+    /// and asks the relay nothing until then; the list that the first one reads shows on both.
     func watch() async {
+        while isWatching {
+            try? await Task.sleep(for: retryInterval)
+            if Task.isCancelled { return }
+        }
+        isWatching = true
+        defer { isWatching = false }
         await refresh()
         var early: Duration?
         while !Task.isCancelled {
@@ -340,7 +423,9 @@ final class AgentsModel {
     /// Why `exception` offers no "Remove" now, or nil when it does.
     func removalBlock(of exception: FeedException, in entry: AgentEntry) -> String? {
         if exception.item == nil { return "The credential was deleted on the Mac." }
-        if entry.mac.stale { return "Remove it when \(entry.mac.name) reports again." }
+        if entry.mac.stale || AgentReportState(entry.mac, now: now()).isOutdated {
+            return "Remove it when \(entry.mac.name) reports again."
+        }
         if entry.agent.revoked { return "This agent is disconnected." }
         // Apassy on that Mac is older than the names in an action (0.5.2): it takes no removal
         // that gives authority back from this iPhone.
@@ -609,8 +694,218 @@ enum AgentsText {
 
     /// The second line of a row: "Mac mini · 54 uses this week".
     static func subtitle(_ entry: AgentEntry) -> String {
-        if entry.agent.revoked { return "\(entry.mac.name) · Disconnected" }
-        return "\(entry.mac.name) · \(uses(entry.agent.usesThisWeek))"
+        if entry.agent.revoked { return "\(entry.macLabel) · Disconnected" }
+        return "\(entry.macLabel) · \(uses(entry.agent.usesThisWeek))"
+    }
+
+    // MARK: The report of a Mac
+
+    /// The name of a Mac, with its device number when another Mac of the vault has the same name.
+    static func macLabel(_ mac: FeedMac, among macs: [FeedMac]) -> String {
+        guard macs.filter({ $0.name == mac.name }).count > 1, let number = mac.relayDeviceID else { return mac.name }
+        return "\(mac.name) (device \(number))"
+    }
+
+    /// "Report created today, 09:39", or why there is no report. A report that came and did not
+    /// open is not "not received".
+    static func created(_ mac: FeedMac, now: Date, calendar: Calendar = .current) -> String {
+        let state = AgentReportState(mac, now: now)
+        guard let date = state.date else {
+            if state == .undated { return "Report date unknown" }
+            return mac.problem == nil ? "No report received" : "Report could not be opened"
+        }
+        return "Report created \(moment(date, now: now, calendar: calendar))"
+    }
+
+    /// "today, 09:39", "yesterday, 17:14", "18 Dec, 17:14". A time ahead of this iPhone's clock is now.
+    static func moment(_ date: Date, now: Date, calendar: Calendar = .current) -> String {
+        let date = min(date, now)
+        let time = date.formatted(
+            Date.FormatStyle(
+                date: .omitted, time: .shortened, locale: calendar.locale ?? .current, calendar: calendar,
+                timeZone: calendar.timeZone))
+        return "\(dayName(date, now: now, calendar: calendar)), \(time)"
+    }
+
+    private static func dayName(_ date: Date, now: Date, calendar: Calendar) -> String {
+        if calendar.isDate(date, inSameDayAs: now) { return "today" }
+        if let before = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: before) {
+            return "yesterday"
+        }
+        return day(date, now: now, calendar: calendar)
+    }
+
+    /// "18 Dec", with the year when it is not this year.
+    private static func day(_ date: Date, now: Date, calendar: Calendar) -> String {
+        let style = Date.FormatStyle(
+            locale: calendar.locale ?? .current, calendar: calendar, timeZone: calendar.timeZone
+        ).day().month(.abbreviated)
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        return date.formatted(sameYear ? style : style.year())
+    }
+
+    /// The full time of a report with its time zone, for VoiceOver.
+    static func spokenDate(_ date: Date) -> String {
+        date.formatted(.dateTime.weekday(.wide).day().month(.wide).year().hour().minute().timeZone())
+    }
+
+    /// The 7 days that the numbers of a report cover: they end when the Mac made it.
+    static func period(_ state: AgentReportState, now: Date, calendar: Calendar = .current) -> String {
+        switch state {
+        case .missing: "No report"
+        case .undated: "7 days before the report"
+        case .current: "Last 7 days"
+        case .outdated(let date): "7 days to \(day(date, now: now, calendar: calendar))"
+        }
+    }
+
+    /// "4 agents". A report that was cut to fit can leave agents out.
+    static func agents(_ mac: FeedMac) -> String {
+        let count = mac.agents.count
+        let words = count == 1 ? "1 agent" : "\(count) agents"
+        return mac.truncated ? "At least \(words)" : words
+    }
+
+    /// "1 run", "50 runs".
+    static func runs(_ count: UInt64) -> String { count == 1 ? "1 run" : "\(count) runs" }
+
+    /// "5 asked you · 2 not allowed": parts of the runs that can overlap, so they are no sum.
+    static func runParts(_ day: FeedAgentDay) -> String {
+        let asked = "\(day.asked) asked you"
+        return day.notAllowed == 0 ? asked : "\(asked) · \(day.notAllowed) not allowed"
+    }
+
+    /// The count at the end of an agent's row: its runs, or its uses when the report has no runs of
+    /// it. The unit is always named. Nil for a disconnected agent without a run.
+    static func rowCount(_ agent: FeedAgent) -> String? {
+        if let totals = agent.runTotals, totals.runs > 0 { return runs(totals.runs) }
+        return agent.revoked ? nil : shortUses(agent.usesThisWeek)
+    }
+
+    /// Whether the report has neither a use nor a run of the agent.
+    static func isUnused(_ agent: FeedAgent) -> Bool {
+        agent.usesThisWeek == 0 && (agent.runTotals?.runs ?? 0) == 0
+    }
+
+    static func exceptions(_ count: Int) -> String { count == 1 ? "1 exception" : "\(count) exceptions" }
+
+    /// "54 uses", or a dash for an agent that the Mac reports without a use.
+    static func shortUses(_ count: UInt64) -> String {
+        switch count {
+        case 0: "—"
+        case 1: "1 use"
+        default: "\(count) uses"
+        }
+    }
+
+    /// An agent for VoiceOver. The uses of an old report are not "this week".
+    static func rowLabel(_ entry: AgentEntry, now: Date, calendar: Calendar = .current) -> String {
+        let agent = entry.agent
+        let state = AgentReportState(entry.mac, now: now)
+        var parts = [agent.name]
+        if state.isOutdated, !agent.revoked {
+            let uses = agent.usesThisWeek == 0 ? "No uses" : shortUses(agent.usesThisWeek)
+            parts.append("\(entry.macLabel) · \(uses) in the \(period(state, now: now, calendar: calendar))")
+        } else {
+            parts.append(subtitle(entry))
+        }
+        if let totals = agent.runTotals, totals.runs > 0 {
+            parts.append("\(runs(totals.runs)), \(totals.asked) asked you, \(totals.notAllowed) not allowed")
+        }
+        if !agent.projects.isEmpty { parts.append(agent.projects.joined(separator: ", ")) }
+        if !agent.exceptions.isEmpty { parts.append(exceptions(agent.exceptions.count)) }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Why this iPhone could not look for newer reports of `vault` (the codes of contract section
+    /// 5.12), or nil after a read that worked.
+    static func vaultProblem(_ vault: FeedVault) -> String? {
+        if vault.relayEnded { return relayEnded }
+        guard let error = vault.error else { return nil }
+        switch VaultError.Code(rawValue: error) {
+        case .relayUnreachable:
+            return "This iPhone cannot reach the relay, so newer reports may be missing."
+        case .feedUnavailable: return "The relay of this vault does not carry reports."
+        case .feedRate, .rateLimited: return "The relay asks this iPhone to wait a minute before it looks for new reports."
+        case .removed: return "This iPhone was removed from this vault on a Mac."
+        case .relayEnded: return relayEnded
+        default: return "This iPhone could not look for new reports."
+        }
+    }
+
+    private static let relayEnded =
+        "New reports of this vault no longer arrive. Pair this iPhone again from Apassy on your Mac."
+
+    /// Under every report: its time is not a connection.
+    static let snapshotNote =
+        "Each report shows what its Mac sent at that time. It does not show whether the Mac is online now."
+
+    /// Under the two counts. They count different things, so the app shows no sum and no share.
+    static let countsNote =
+        "Automatic: allowed without asking you, by the bouncer, a remembered command, or an earlier answer. The report does not say how many of these the bouncer decided itself. By you: your answers, checks, and corrections."
+
+    /// Under the days of a report.
+    static let daysNote =
+        "Runs that agents asked for, allowed or not, by the calendar days of the Mac. Asked you: those that waited for your answer."
+
+    /// Under the runs of one agent.
+    static let agentRunsNote =
+        "By the calendar days of the Mac. Not allowed: denied by you or by a rule, or not answered. Some of these also asked you. The report does not say which runs the bouncer decided itself."
+
+    /// In place of the days that a report does not have. No days are not zero runs.
+    static let noDays = "This report has no runs by day."
+    static let noAgentDays = "This report has no run counts for this agent."
+
+    /// Under the uses of an agent, which have another unit than its runs.
+    static let usesNote = "Each credential counts as one use, so one run can have several uses."
+
+    /// Under the agents of a report that was cut to fit (relay-feed-v1 section 7.3): uses and agents
+    /// can be left out, the days never.
+    static func shortened(_ mac: FeedMac, label: String) -> String? {
+        guard mac.truncated else { return nil }
+        let text = "This report was shortened. Some uses or agents may be on \(label) only."
+        return mac.week?.runTotals == nil ? text : "\(text) The runs by day still count every agent."
+    }
+
+    /// The same for the page of one agent.
+    static func shortened(_ entry: AgentEntry) -> String? {
+        guard entry.mac.truncated else { return nil }
+        let text = "Some older uses are on the Mac only."
+        return entry.agent.runTotals == nil ? text : "\(text) The runs by day are complete."
+    }
+
+    /// A day of `FeedWeek.days`, from the day of the report back. The feed does not name the time
+    /// zone of the Mac, so a date of this iPhone could be the wrong one.
+    static func reportDay(_ index: Int) -> String {
+        switch index {
+        case 0: "Report day"
+        case 1: "1 day before"
+        default: "\(index) days before"
+        }
+    }
+
+    /// A day for VoiceOver: "Report day, 5 runs, 2 asked you".
+    static func spokenDay(_ day: FeedDay, index: Int) -> String {
+        "\(reportDay(index)), \(runs(day.runs)), \(day.asked) asked you"
+    }
+
+    /// A day of one agent for VoiceOver: "Report day, 5 runs, 2 asked you, 1 not allowed".
+    static func spokenDay(_ day: FeedAgentDay, index: Int) -> String {
+        "\(reportDay(index)), \(runs(day.runs)), \(day.asked) asked you, \(day.notAllowed) not allowed"
+    }
+
+    /// "42s", "3m 5s", "2h 10m": the median time of the owner's answers.
+    static func answerTime(_ seconds: UInt64) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return seconds % 60 == 0 ? "\(seconds / 60)m" : "\(seconds / 60)m \(seconds % 60)s" }
+        let minutes = seconds % 3600 / 60
+        return minutes == 0 ? "\(seconds / 3600)h" : "\(seconds / 3600)h \(minutes)m"
+    }
+
+    /// The median for VoiceOver, with whole words.
+    static func spokenAnswerTime(_ seconds: UInt64) -> String {
+        Duration.seconds(Int64(clamping: seconds)).formatted(
+            .units(allowed: [.hours, .minutes, .seconds], width: .wide, maximumUnitCount: 2))
     }
 
     /// A short age: "now", "5m", "2h", "3d". A time ahead of this iPhone's clock is "now".

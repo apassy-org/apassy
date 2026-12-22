@@ -27,6 +27,20 @@ final class ItemDetailModel {
         }
     }
 
+    /// The file of the item on the screen, after its owner check.
+    struct FilePreview: Identifiable, Equatable {
+        let id = UUID()
+        let title: String
+        let kind: ItemDetailFile.Kind
+        let contents: Data
+    }
+
+    /// What the last action on the file did. It never has a value of the item in it.
+    struct FileNotice: Equatable {
+        let text: String
+        let isProblem: Bool
+    }
+
     let id: UInt64
     private(set) var detail: ItemDetail?
     private(set) var loadError: String?
@@ -37,6 +51,8 @@ final class ItemDetailModel {
     /// One-time codes on the screen by field name.
     private(set) var codes: [String: ShownCode] = [:]
     private(set) var largeType: LargeType?
+    private(set) var filePreview: FilePreview?
+    private(set) var fileNotice: FileNotice?
     private(set) var history: [ItemEvent]?
     /// Fields whose owner check or call runs.
     private(set) var working: Set<String> = []
@@ -98,7 +114,7 @@ final class ItemDetailModel {
 
     /// Show a secret after the owner check, for 30 s.
     func reveal(_ field: FieldView) async {
-        guard field.secret, !working.contains(field.name) else { return }
+        guard field.secret, !isFileContents(field), !working.contains(field.name) else { return }
         working.insert(field.name)
         defer { working.remove(field.name) }
         let reason = "Show the \(VaultText.phrase(field.label)) of “\(title)”"
@@ -116,7 +132,7 @@ final class ItemDetailModel {
     }
 
     func copy(_ field: FieldView) async {
-        guard !working.contains(field.name) else { return }
+        guard !isFileContents(field), !working.contains(field.name) else { return }
         working.insert(field.name)
         defer { working.remove(field.name) }
         await vault.copy(field, of: title, itemID: id)
@@ -206,7 +222,7 @@ final class ItemDetailModel {
 
     /// Show a value in large type. A secret one after the owner check, for 30 s.
     func showLargeType(_ field: FieldView) async {
-        guard !working.contains(field.name) else { return }
+        guard !isFileContents(field), !working.contains(field.name) else { return }
         if !field.secret {
             largeType = LargeType(label: field.label, value: field.value ?? "", secret: false)
             return
@@ -227,6 +243,88 @@ final class ItemDetailModel {
         expiryTasks["largeType"] = nil
     }
 
+    // MARK: The file of an item
+
+    /// The contents of a file item. They are stored as Base64: no action shows or copies that text.
+    private var fileField: FieldView? {
+        guard let detail, detail.template == .file else { return nil }
+        return detail.fields.first { !$0.custom && $0.name == R9Template.file.mainName }
+    }
+
+    private func isFileContents(_ field: FieldView) -> Bool { field.name == fileField?.name }
+
+    /// The format of the file, as the item says it. It is plain, so it needs no owner check.
+    private var fileFormat: String { detail?.templateValue(R9TemplateFile.formatLabel) ?? "" }
+
+    /// How this screen can show the file; nil for a format without a preview.
+    var filePreviewKind: ItemDetailFile.Kind? {
+        fileField == nil ? nil : ItemDetailFile.Kind(format: fileFormat)
+    }
+
+    /// An owner check or an export of the file runs.
+    var isFileBusy: Bool { fileField.map { working.contains($0.name) } ?? false }
+
+    /// Show the file after the owner check, for 30 s. The contents stay in memory.
+    func previewFile() async {
+        guard let kind = filePreviewKind else { return }
+        await withFile(reason: "Show the file of “\(title)”") { file in
+            guard kind.matches(file.contents) else {
+                return FileNotice(text: "The contents do not match the format of the file.", isProblem: true)
+            }
+            filePreview = FilePreview(title: title, kind: kind, contents: file.contents)
+            expire(Self.filePreviewKey) { model in model.filePreview = nil }
+            return nil
+        }
+    }
+
+    func closeFilePreview() {
+        filePreview = nil
+        expiryTasks[Self.filePreviewKey]?.cancel()
+        expiryTasks[Self.filePreviewKey] = nil
+    }
+
+    /// Write a copy of the file into the folder that the owner chose, after the owner check. The
+    /// folder comes first, so no contents wait in memory or in a temporary file for the choice.
+    func exportFile(to folder: URL) async {
+        await withFile(reason: "Export the file of “\(title)”") { file in
+            do {
+                try await Task.detached { try ItemDetailFile.write(file, into: folder) }.value
+                return FileNotice(text: "Exported to “\(folder.lastPathComponent)”.", isProblem: false)
+            } catch {
+                return FileNotice(text: error.localizedDescription, isProblem: true)
+            }
+        }
+    }
+
+    func exportFailed() {
+        fileNotice = FileNotice(text: "Apassy could not open the folder.", isProblem: true)
+    }
+
+    /// Read the contents after their own owner check and hand them to `use`. The hidden name of the
+    /// file is another field with its own check: it is not read, so the file gets the item's title.
+    private func withFile(reason: String, _ use: (R9TemplateFile) async -> FileNotice?) async {
+        guard let field = fileField, !working.contains(field.name) else { return }
+        working.insert(field.name)
+        defer { working.remove(field.name) }
+        fileNotice = nil
+        let name = ItemDetailFile.exportName(title: title, format: fileFormat)
+        let asked = stamp
+        guard let encoded = await vault.releaseSecret(itemID: id, field: field.name, reason: reason), asked == stamp
+        else {
+            if asked != stamp {
+                fileNotice = FileNotice(text: "The action stopped because the screen changed. Try again.", isProblem: true)
+            }
+            return
+        }
+        guard let file = try? R9TemplateFile(name: name, encoded: encoded) else {
+            fileNotice = FileNotice(text: "Apassy could not read the stored file.", isProblem: true)
+            return
+        }
+        fileNotice = await use(file)
+    }
+
+    private static let filePreviewKey = "file:preview"
+
     // MARK: Dropping secrets
 
     /// Forget every revealed value and code: the app left the screen, or the vault locked.
@@ -234,6 +332,7 @@ final class ItemDetailModel {
         drops += 1
         revealed = [:]
         codes = [:]
+        filePreview = nil
         if largeType?.secret == true { largeType = nil }
         for task in expiryTasks.values { task.cancel() }
         expiryTasks = [:]
@@ -333,5 +432,180 @@ final class ItemDetailModel {
         let deleted = await vault.delete(row)
         if !deleted { await load() }
         return deleted
+    }
+}
+
+// MARK: - Structured items
+
+/// A field as the screen names and formats it. `field` keeps the stored name and value, so every
+/// action still goes to that one field.
+struct ItemDetailRow: Identifiable, Equatable {
+    var field: FieldView
+    /// The field of the structured type, or nil for any other field.
+    var part: R9TemplateField?
+    /// A second plain value in the row: the network next to the issuer of a card.
+    var aside: String?
+
+    var id: String { field.id }
+
+    /// A stored value for the screen.
+    func display(_ value: String) -> String { part?.display(value) ?? value }
+
+    /// The value has paragraphs to read, not a code to compare.
+    var isProse: Bool { part?.format == .paragraph }
+
+    /// The validity of the item, when this field is its last month or day.
+    func expiry(now: Date = Date()) -> R9TemplateExpiry? {
+        switch part?.format {
+        case .month, .expiry: R9TemplateExpiry(field.value, now: now)
+        default: nil
+        }
+    }
+}
+
+extension ItemDetail {
+    /// The rows of the fields. A structured item has the names and the order of its type, then every
+    /// other field in the stored order; its marker is in the header, and the contents of a file have
+    /// actions and no row. Any other item has its fields as they are.
+    var detailRows: [ItemDetailRow] {
+        guard let template else { return fields.map { ItemDetailRow(field: $0) } }
+        var rest = fields.filter { !($0.name == "service" && !$0.custom && !$0.secret) }
+        var main: ItemDetailRow?
+        if let index = rest.firstIndex(where: { !$0.custom && $0.name == template.mainName }) {
+            var field = rest.remove(at: index)
+            field.label = templateLabel(field)
+            main = ItemDetailRow(field: field, part: template.main)
+        }
+        var parts: [ItemDetailRow] = []
+        for part in template.fields {
+            // As in the editor: a detail with another protection is not the field of the type.
+            guard
+                let index = rest.firstIndex(where: {
+                    $0.custom && $0.label == part.label && $0.secret == part.hidden
+                })
+            else { continue }
+            parts.append(ItemDetailRow(field: rest.remove(at: index), part: part))
+        }
+        var rows: [ItemDetailRow] = []
+        if template == .card, let index = parts.firstIndex(where: { $0.field.label == "Issuer" }) {
+            var issuer = parts.remove(at: index)
+            if let network = parts.firstIndex(where: { $0.field.label == "Network" }) {
+                issuer.aside = parts.remove(at: network).field.value
+            }
+            rows.append(issuer)
+        }
+        if template != .file, let main { rows.append(main) }
+        return rows + parts + rest.map { ItemDetailRow(field: $0) }
+    }
+}
+
+/// Rules of a stored file that need no UI: which contents are safe to show, and how a copy is
+/// written.
+enum ItemDetailFile {
+    /// What the app draws itself. Nothing here runs, loads, or opens anything: a web page, an
+    /// office document, or an unknown format has no preview.
+    enum Kind: Equatable, Sendable {
+        case image, pdf, text
+
+        /// The kind of a stored `Format`, such as `PDF`.
+        init?(format: String) {
+            switch format.uppercased() {
+            case "PNG", "JPG", "JPEG", "GIF", "HEIC", "WEBP": self = .image
+            case "PDF": self = .pdf
+            case "TXT", "TEXT", "MD", "LOG", "CSV", "TSV", "JSON", "YAML", "YML", "TOML", "INI", "CONF", "ENV",
+                "PEM", "CRT", "KEY", "PUB":
+                self = .text
+            default: return nil
+            }
+        }
+
+        /// The contents are of this kind. The format is only a label that a member of a shared vault
+        /// can set, so the first bytes decide.
+        func matches(_ contents: Data) -> Bool {
+            let head = [UInt8](contents.prefix(12))
+            switch self {
+            case .pdf: return head.starts(with: Array("%PDF-".utf8))
+            case .text: return ItemDetailFile.text(contents) != nil
+            case .image:
+                if head.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return true }
+                if head.starts(with: [0xFF, 0xD8, 0xFF]) || head.starts(with: Array("GIF8".utf8)) { return true }
+                guard head.count == 12 else { return false }
+                let brand = String(decoding: head[8...], as: UTF8.self)
+                switch String(decoding: head[4..<8], as: UTF8.self) {
+                case "ftyp": return ["heic", "heix", "heim", "heis", "mif1"].contains(brand)
+                default: return head.starts(with: Array("RIFF".utf8)) && brand == "WEBP"
+                }
+            }
+        }
+    }
+
+    /// Limit text layout to the same 128 KiB as the Mac. Export accepts the full file.
+    static func text(_ contents: Data) -> String? {
+        guard contents.count <= 128 * 1024, var text = String(data: contents, encoding: .utf8) else { return nil }
+        if text.unicodeScalars.first == "\u{FEFF}" { text.unicodeScalars.removeFirst() }
+        let isPlain = text.unicodeScalars.allSatisfy {
+            $0.properties.generalCategory != .control || $0 == "\n" || $0 == "\r" || $0 == "\t"
+        }
+        return isPlain ? text : nil
+    }
+
+    /// The name of an exported copy: the title of the item with the extension of the format.
+    static func exportName(title: String, format: String) -> String {
+        let name = String(title.map { (character: Character) -> Character in
+            "/\\:".contains(character) ? "-" : character
+        })
+        let isExtension =
+            format != "File" && (1...12).contains(format.utf8.count)
+            && format.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) }
+        guard isExtension else { return name }
+        let suffix = "." + format.lowercased()
+        if name.lowercased().hasSuffix(suffix) { return name }
+        return (name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "File" : name) + suffix
+    }
+
+    /// Write a new file into `folder`, straight to its place. It never replaces a file: a taken name
+    /// gets a number. It waits for the provider of the folder, so do not call it on the main actor.
+    static func write(_ file: R9TemplateFile, into folder: URL) throws(R9TemplateError) {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+        let name = file.name as NSString
+        let suffix = name.pathExtension.isEmpty ? "" : "." + name.pathExtension
+        for number in 1...100 {
+            let candidate = number == 1 ? file.name : "\(name.deletingPathExtension) \(number)\(suffix)"
+            let target = folder.appendingPathComponent(candidate, isDirectory: false)
+            if FileManager.default.fileExists(atPath: target.path) { continue }
+            var outcome = Outcome.failed
+            var failure: NSError?
+            NSFileCoordinator().coordinate(writingItemAt: target, options: [], error: &failure) { place in
+                outcome = create(file.contents, at: place)
+            }
+            switch outcome {
+            case .written: return
+            case .taken: continue
+            case .failed: throw R9TemplateError("Apassy could not write to this folder. Choose another one.")
+            }
+        }
+        throw R9TemplateError("This folder has too many files with the same name. Choose another one.")
+    }
+
+    private enum Outcome { case written, taken, failed }
+
+    /// `O_EXCL` creates the file or fails, so a file that appeared meanwhile, or a link, stays as it
+    /// is. A copy that was not written completely is removed.
+    private static func create(_ contents: Data, at place: URL) -> Outcome {
+        let descriptor = place.withUnsafeFileSystemRepresentation { path in
+            path.map { open($0, O_WRONLY | O_CREAT | O_EXCL, 0o600) } ?? -1
+        }
+        guard descriptor >= 0 else { return errno == EEXIST ? .taken : .failed }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: contents)
+            try handle.close()
+            return .written
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: place)
+            return .failed
+        }
     }
 }

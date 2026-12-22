@@ -28,12 +28,19 @@ public final class SessionModel {
     public var folder: FolderFilter?
 
     @ObservationIgnored public let core: MacCore
+    /// The combined list of all unlocked vaults. It reads nothing before `multiVault.start()`.
+    /// After that it owns the selection, and `selection` here has only an item of the active vault.
+    @ObservationIgnored public let multiVault: MultiVaultModel
     // Each counter invalidates older replies from the same type of read.
     @ObservationIgnored private var sessionRead = 0
     @ObservationIgnored private var vaultsRead = 0
     @ObservationIgnored private var itemsRead = 0
     @ObservationIgnored private var detailRead = 0
     @ObservationIgnored private var pendingSessionEvent = false
+    /// A switch between two unlocked vaults runs. Unlike other session changes, it can end unlocked
+    /// after the owner asked for a lock, so `lock()` leaves its request in `locksAfterActivation`.
+    @ObservationIgnored private var isActivating = false
+    @ObservationIgnored private var locksAfterActivation = false
     @ObservationIgnored private var eventReader: Task<Void, Never>?
     @ObservationIgnored private let eventReload = CoreEventReload()
     @ObservationIgnored private(set) var queryTask: Task<Void, Never>?
@@ -43,6 +50,8 @@ public final class SessionModel {
 
     public init(core: MacCore) {
         self.core = core
+        multiVault = MultiVaultModel(core: core)
+        multiVault.session = self
     }
 
     public func load() async {
@@ -55,6 +64,7 @@ public final class SessionModel {
             apply(session)
             await loadVaults(read: read)
             if read == sessionRead, !Task.isCancelled { await search() }
+            if read == sessionRead, !Task.isCancelled { await multiVault.reload() }
         } catch {
             if read == sessionRead, !Task.isCancelled, (error as? CoreError) != .cancelled {
                 clearDetail()
@@ -79,8 +89,24 @@ public final class SessionModel {
         await changeSession(touchIDUnlock: true) { try await core.unlockTouchID() }
     }
 
+    /// Lock every vault. During a switch between two unlocked vaults, the data hides at once and the
+    /// lock runs as soon as the switch ends.
     public func lock() async {
+        if isActivating {
+            locksAfterActivation = true
+            isLocking = true
+            hideVault()
+            return
+        }
         await changeSession(locking: true) { try await core.lock() }
+    }
+
+    /// Make an additional vault the active one while both stay unlocked. `unlockID` names the unlock
+    /// that the owner saw. The core ends the session of the earlier vault as a lock does: its waiting
+    /// requests, owner checks, and temporary access end.
+    func activate(_ vault: String, unlockID: String) async {
+        guard session?.state == .unlocked else { return }
+        await changeSession(activating: true) { try await core.multiVaultActivate(vault, unlockID: unlockID) }
     }
 
     public func noteActivity() {
@@ -123,9 +149,12 @@ public final class SessionModel {
             let results = try await core.items(query: query, kind: kind, folder: folder, generation: generation)
             guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
             if items != results { items = results }
-            let current = results.first { $0.id == selection } ?? results.first
+            let selected = results.first { $0.id == selection }
+            // The combined list selects its first row itself, in any vault.
+            if multiVault.isStarted, selected == nil { return }
+            let current = selected ?? results.first
             if selectedItem?.id != current?.id || selectedItem?.revision != current?.revision || selection != current?.id {
-                await select(current?.id)
+                await selectItem(current?.id)
             }
         } catch {
             guard read == itemsRead, self.query == query, self.kind == kind, self.folder == folder, !Task.isCancelled else { return }
@@ -133,7 +162,16 @@ public final class SessionModel {
         }
     }
 
+    /// Select an item of the active vault. For an item of any vault use `multiVault.select(_:)`.
     public func select(_ id: Int64?) async {
+        if multiVault.isStarted {
+            await multiVault.selectActive(id)
+        } else {
+            await selectItem(id)
+        }
+    }
+
+    func selectItem(_ id: Int64?) async {
         guard session?.state == .unlocked, !isWorking else { return }
         selection = id
         guard let id else {
@@ -198,6 +236,7 @@ public final class SessionModel {
         pendingSessionEvent = false
         eventReload.cancel()
         cancelQuery()
+        multiVault.invalidateReads()
     }
 
     @discardableResult
@@ -232,6 +271,7 @@ public final class SessionModel {
             }
             if event.topics.contains("items") {
                 await search()
+                await multiVault.reload()
             }
         }
     }
@@ -244,19 +284,18 @@ public final class SessionModel {
     private func changeSession(
         touchIDUnlock: Bool = false,
         locking: Bool = false,
+        activating: Bool = false,
         _ operation: () async throws -> Session
     ) async {
         guard !isWorking else { return }
         isWorking = true
         isLocking = locking
+        isActivating = activating
         clearError()
         sessionRead += 1
         let read = sessionRead
-        if locking, let current = session, current.state == .unlocked {
-            query = ""
-            kind = nil
-            folder = nil
-            apply(Session(state: .locked, vault: current.vault, touchIDUnlock: current.touchIDUnlock))
+        if locking, session?.state == .unlocked {
+            hideVault()
         } else {
             invalidateCredentialReads()
             clearDetail()
@@ -270,13 +309,13 @@ public final class SessionModel {
         if read == sessionRead {
             switch result {
             case .success(let value):
-                apply(value)
+                applyResult(value)
             case .failure(let error):
-                if locking {
-                    // Read the state again if the lock failed after it started.
+                if locking || activating {
+                    // Read the state again if the change failed after it started.
                     let real = await Task { [core] in try? await core.session() }.value
                     if read == sessionRead {
-                        apply(real ?? Session(state: .unknown, vault: nil, touchIDUnlock: false))
+                        applyResult(real ?? Session(state: .unknown, vault: nil, touchIDUnlock: false))
                     }
                 }
                 if read == sessionRead {
@@ -285,8 +324,16 @@ public final class SessionModel {
                 }
             }
         }
+        let locksNow = locksAfterActivation
+        locksAfterActivation = false
+        isActivating = false
         isWorking = false
         isLocking = false
+        if locksNow {
+            // It starts before any other session change can, also when the caller was cancelled.
+            await changeSession(locking: true) { try await Task { [core] in try await core.lock() }.value }
+            return
+        }
         guard read == sessionRead else { return }
 
         // Complete the refresh after a mutation even if its caller was cancelled.
@@ -304,6 +351,7 @@ public final class SessionModel {
         } else {
             await loadVaults(read: read)
             if read == sessionRead, !Task.isCancelled { await search() }
+            if read == sessionRead, !Task.isCancelled { await multiVault.reload() }
         }
     }
 
@@ -321,6 +369,20 @@ public final class SessionModel {
         }
     }
 
+    /// Remove the data of the open vault before the core replies to a lock.
+    private func hideVault() {
+        guard let current = session, current.state == .unlocked else { return }
+        query = ""
+        kind = nil
+        folder = nil
+        apply(current.locked)
+    }
+
+    /// The end of a session change. A vault that is about to lock does not show again.
+    private func applyResult(_ value: Session) {
+        apply(locksAfterActivation && value.state == .unlocked ? value.locked : value)
+    }
+
     private func apply(_ value: Session) {
         if value.state == .unknown {
             // Keep the last metadata visible. Discard replies that are still in flight.
@@ -334,16 +396,18 @@ public final class SessionModel {
             folder = nil
         }
         if value.state != .unlocked || value.vault != session?.vault {
-            resetCredentials()
+            // After a switch between two unlocked vaults, the owner still looks at the same vaults.
+            resetCredentials(keepsVaultFilter: isActivating && value.state == .unlocked)
         }
         session = value
     }
 
-    private func resetCredentials() {
+    private func resetCredentials(keepsVaultFilter: Bool = false) {
         invalidateCredentialReads()
         items = []
         selection = nil
         clearDetail()
+        multiVault.reset(keepsVaultFilter: keepsVaultFilter)
     }
 
     private func invalidateCredentialReads() {
@@ -351,6 +415,7 @@ public final class SessionModel {
         itemsRead += 1
         detailRead += 1
         isLoadingItems = false
+        multiVault.invalidateReads()
     }
 
     private func cancelQuery() {
@@ -383,4 +448,8 @@ public final class SessionModel {
         let coreError = error as? CoreError ?? .internal("The core operation failed.")
         if coreError != .cancelled { self.error = coreError }
     }
+}
+
+private extension Session {
+    var locked: Session { Session(state: .locked, vault: vault, touchIDUnlock: touchIDUnlock) }
 }

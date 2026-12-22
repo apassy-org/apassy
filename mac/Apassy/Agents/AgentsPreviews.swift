@@ -56,7 +56,7 @@ private struct AgentsPreview: View {
             AgentPreviewScene(state: state)
                 .id(state)
         }
-        .frame(width: 720, height: 610)
+        .frame(width: 1080, height: 690)
     }
 }
 
@@ -91,7 +91,7 @@ private struct AgentPreviewScene: View {
                 }
                 model.choose(host)
                 if state != .choosing { await model.startSetup() }
-            } else {
+            } else if state != .list {
                 await model.select(model.agents.first?.id)
             }
             for await event in core.events {

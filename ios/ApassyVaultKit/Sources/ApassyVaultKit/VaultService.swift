@@ -64,7 +64,8 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case pushGatewayUnreachable = "push_gateway_unreachable"
         /// The Mac of a node team does not use the push gateway that this iPhone names.
         case pushGatewayRefused = "push_gateway_refused"
-        /// The `vault_id` of an answer is not the vault of its question.
+        /// The `vault_id` of an answer is not the vault of its question, or a call for the active
+        /// vault names another one (`VaultService.bound`).
         case wrongVault = "wrong_vault"
         // The agents of the Macs (section 5.12).
         /// The relay does not carry the feeds yet.
@@ -139,6 +140,29 @@ public protocol VaultService: Sendable {
     func openICloudVault(url: URL, name: String, passphrase: String) async throws -> VaultEntry
     /// Connect an unlocked vault to its iCloud file after an identity check.
     func reconnectICloudVault(url: URL, vaultID: String) async throws
+
+    // Several open vaults (`MultiVault.swift`). The app only. An item ID is a number of its vault,
+    // so with more than one open vault every item call goes through `bound(to:)`.
+    /// The home vault, the active one, and every open one.
+    func openVaults() async throws -> OpenVaults
+    /// Open a vault beside the active one, with its own passphrase. The core keeps no passphrase of
+    /// it: a lock or a suspend closes it, and `resume` does not open it again. For a vault that is
+    /// open already it only checks the passphrase. `locked` when no vault is open, or when a lock
+    /// or a suspend came first.
+    func openAdditionalVault(id: String, passphrase: String) async throws
+    /// Make an open vault the active one. The others stay open, and the home vault stays the one of
+    /// AutoFill. `locked` when the vault is not open.
+    func activateVault(id: String) async throws
+    /// Close one additional vault, or every one (nil). The home vault is active after it when the
+    /// active one closed; the home vault itself closes with `lock` only.
+    func closeAdditionalVaults(id: String?) async throws
+    /// Sync an open vault that is not the active one through its relay.
+    func syncOpenVault(id: String) async throws -> OpenVaultSync
+    /// This service for one vault. Its item and folder calls run on that vault, active or not, and
+    /// fail with `locked` when it is closed: they never reach another vault. Its calls for the
+    /// active vault (sync, the devices) fail with `wrongVault` when another one is active. The
+    /// calls that need no open vault, or name one, are the same.
+    func bound(to vaultID: String) -> any VaultService
 
     // 5.2 Joining a vault
     /// `deviceName`: the name that the Mac shows for this iPhone.

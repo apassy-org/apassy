@@ -14,12 +14,19 @@ struct SharingRequest: Encodable, Sendable {
     var emails: [String]?
     var attempt: UInt64?
     var linkID: String?
+    var accountID: String?
+    var teamID: String?
+    var owner: String?
+    var code: String?
+    var matches: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case op, uuid, parent, name, id, changes, undo, target, emails, attempt
+        case op, uuid, parent, name, id, changes, undo, target, emails, attempt, owner, code, matches
         case expiresIn = "expires_in"
         case oneTime = "one_time"
         case linkID = "link_id"
+        case accountID = "account_id"
+        case teamID = "team_id"
     }
 }
 
@@ -96,6 +103,46 @@ extension MacCore {
 
     public func copyLink(_ uuid: String) async throws -> LinkCopied {
         try await sharingCall(SharingRequest(op: "link_copy", uuid: uuid))
+    }
+
+    /// Who has synced access to the open vault, from what this Mac holds. It asks Connect nothing.
+    public func people() async throws -> VaultPeople {
+        try await sharingCall(SharingRequest(op: "people"))
+    }
+
+    /// Read the lists of the people at Connect. A `connect` event follows.
+    public func refreshPeople() async throws {
+        let _: EmptyResult = try await sharingCall(SharingRequest(op: "people_refresh"))
+    }
+
+    public func shareVault(with accountID: String) async throws -> PeopleStep {
+        try await sharingCall(SharingRequest(op: "people_share", accountID: accountID))
+    }
+
+    public func stopSharingVault(with accountID: String) async throws -> PeopleStep {
+        try await sharingCall(SharingRequest(op: "people_stop", accountID: accountID))
+    }
+
+    public func acceptShareCode(_ code: String) async throws -> PeopleStep {
+        try await sharingCall(SharingRequest(op: "people_accept", code: code))
+    }
+
+    public func joinVault(_ offer: VaultOffer) async throws -> PeopleStep {
+        try await sharingCall(SharingRequest(op: "people_join", teamID: offer.teamID, owner: offer.owner))
+    }
+
+    public func confirmWords(_ attempt: UInt64, matches: Bool) async throws {
+        let _: EmptyResult = try await sharingCall(
+            SharingRequest(op: "people_confirm", attempt: attempt, matches: matches)
+        )
+    }
+
+    public func cancelPeopleStep(_ attempt: UInt64) async throws {
+        let _: EmptyResult = try await sharingCall(SharingRequest(op: "people_cancel", attempt: attempt))
+    }
+
+    public func copyShareCode(_ attempt: UInt64) async throws -> LinkCopied {
+        try await sharingCall(SharingRequest(op: "people_code_copy", attempt: attempt))
     }
 
     func items(query: String, kind: CredentialKind?, folder: FolderFilter?, generation: UInt64) async throws -> [ItemSummary] {

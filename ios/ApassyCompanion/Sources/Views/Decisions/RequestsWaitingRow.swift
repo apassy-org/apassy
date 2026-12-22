@@ -25,109 +25,29 @@ struct RequestsWaitingRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        R9Card {
             RequestsRowLink(route: .question(question.requestIdentity)) {
                 RequestsRowSummary(
+                    tile: .credential(question.credentialTitle),
                     title: question.credentialTitle,
                     requester: question.card.map { AgentName.display($0.run.agent) },
                     project: question.card?.question.project?.label,
-                    vault: question.vaultName ?? "Not reported",
-                    device: question.askerName
+                    vault: question.vaultName,
+                    device: question.askerName,
+                    deadline: hasReceipt ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
                 ) {
                     if let card = question.card {
-                        Text("\(card.question.action.label) · \(Decisions.environment(card.question.items))")
-                            .font(.subheadline.weight(.medium))
-                        if card.question.items.contains(where: { $0.production && !$0.unconfirmed }) {
-                            DecisionTag(text: "Production", tint: .red)
-                        }
-                        if card.question.items.count > 1 {
-                            Text(card.question.items.map(\.name).joined(separator: ", "))
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        // The agent's reason and the owner's own words come before the command, so
-                        // the owner can tell what the request is for without reading shell code.
-                        // The full command stays on the row: the reason is the agent's claim, the
-                        // command is what runs.
-                        if !card.run.purpose.isEmpty {
-                            Text(verbatim: "Purpose: \(card.run.purpose)")
-                                .font(.body).lineLimit(4)
-                        }
-                        if !card.run.userRequest.isEmpty {
-                            Text(verbatim: "You asked: \(card.run.userRequest)")
-                                .font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
-                        }
-                        if actions.canAllowOnce { Text("Access: This request only").font(.subheadline) }
-                        Text(CommandDisplay.line(card.run.command))
-                            .font(.footnote.monospaced()).fixedSize(horizontal: false, vertical: true)
+                        facts(card)
                     } else {
                         Label("This question could not be read", systemImage: "lock.trianglebadge.exclamationmark")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    if !hasReceipt {
-                        Text("\(Decisions.clock(question.secondsLeft(now: now))) left")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            .accessibilityLabel("Expires at \(Date(timeIntervalSince1970: TimeInterval(question.expiresAt)).formatted(date: .omitted, time: .shortened))")
+                            .font(.subheadline).foregroundStyle(R9.mut)
                     }
                 }
             }
-            if hasReceipt {
-                VStack(alignment: .leading, spacing: 6) {
-                    if isSending {
-                        ProgressView("Sending answer…")
-                    } else if let status {
-                        Label(status, systemImage: receiptSymbol).font(.subheadline.weight(.medium))
-                    }
-                    if question.settle != nil {
-                        Text("Execution: Not reported").font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                RequestsCardButtons {
-                    if model.needsConfirmation(for: question) {
-                        Button(action: refresh) { Text("Check Again") }
-                            .decisionButton(.secondary)
-                    }
-                    Button(action: dismissReceipt) { Text("Done") }
-                        .decisionButton(.secondary)
-                        .disabled(isSending)
-                }
-            } else {
-                if case .failed(let message) = delivery {
-                    Text(message).font(.footnote).foregroundStyle(.secondary)
-                }
-                // Each button has a style of its own: in a list row, a button with the automatic
-                // style takes the tap of the whole row, so a tap meant to open the page answered.
-                RequestsCardButtons {
-                    Button(role: .destructive, action: deny) { Text("Dismiss") }
-                        .decisionButton(.deny)
-                        .disabled(!actions.canDeny)
-                        .accessibilityLabel("Dismiss \(question.credentialTitle)")
-                    if let card = question.card {
-                        let bar = AnswerBar.make(for: card)
-                        ForEach([bar.primary, bar.secondaryApproval].compactMap { $0 }) { choice in
-                            Button { send(choice) } label: { Text(choice.label) }
-                                .decisionButton(.primary)
-                                .disabled(!actions.canDeny)
-                                .accessibilityLabel("\(choice.label) \(question.credentialTitle)")
-                        }
-                    }
-                }
-                if let card = question.card, let note = AnswerBar.make(for: card).labelNote {
-                    Text(note).font(.footnote).foregroundStyle(.secondary)
-                }
-                Button(role: .destructive) {
-                    guard tapGuard.accepts(now: .now), actions.canDeny else { return }
-                    commentQuestion = question
-                } label: {
-                    Text("Dismiss with comment")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.borderless)
-                .disabled(!actions.canDeny)
-                .accessibilityLabel("Dismiss \(question.credentialTitle) with comment")
+            RequestsCardFooter {
+                if hasReceipt { receipt } else { answers }
             }
         }
-        .padding(.vertical, 4)
         .onAppear { tapGuard.arm(now: .now) }
         .onChange(of: question.card) { _, _ in tapGuard.arm(now: .now) }
         .onChange(of: status) { _, value in announce(value) }
@@ -138,11 +58,121 @@ struct RequestsWaitingRow: View {
         }
     }
 
-    private var receiptSymbol: String {
-        switch model.outcome(for: question)?.tone {
-        case .allowed: "checkmark.circle"
-        case .denied: "xmark.circle"
-        default: "clock"
+    /// The agent's reason and the owner's own words come before the command, so the owner can tell
+    /// what the request is for without reading shell code. The full command stays on the card: the
+    /// reason is the agent's claim, the command is what runs.
+    @ViewBuilder
+    private func facts(_ card: QuestionCard) -> some View {
+        DecisionSubtitle(
+            detail: card.question.action.label, environment: Decisions.environment(card.question.items))
+            .font(.subheadline.weight(.medium))
+        if card.question.items.count > 1 {
+            Text(verbatim: card.question.items.map(\.name).joined(separator: ", "))
+                .font(.subheadline).foregroundStyle(R9.mut)
+        }
+        if !card.run.risk.isEmpty {
+            Label {
+                Text(verbatim: card.run.risk).foregroundStyle(R9.fg)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(R9.warn)
+                    .accessibilityLabel("Warning")
+            }
+            .font(.subheadline)
+        }
+        if !card.run.purpose.isEmpty {
+            Text(verbatim: "Purpose: \(card.run.purpose)")
+                .font(.body).foregroundStyle(R9.fg).lineLimit(4)
+        }
+        if !card.run.userRequest.isEmpty {
+            Text(verbatim: "You asked: \(card.run.userRequest)")
+                .font(.subheadline).foregroundStyle(R9.mut).lineLimit(3)
+        }
+        Text(verbatim: CommandDisplay.line(card.run.command))
+            .font(.footnote.monospaced()).foregroundStyle(R9.fg)
+    }
+
+    // MARK: Answers
+
+    @ViewBuilder
+    private var answers: some View {
+        if case .failed(let message) = delivery {
+            Text(verbatim: message).font(.footnote).foregroundStyle(R9.bad)
+        }
+        if let card = question.card {
+            let bar = AnswerBar.make(for: card)
+            let approvals = [bar.primary, bar.secondaryApproval].compactMap { $0 }
+            if let note = bar.labelNote { DecisionNote(text: note) }
+            if approvals.count > 1 {
+                // "Allow as dev" and "Allow as prod" are two different statements, so neither is
+                // the main one, and the denials get a row of their own.
+                DecisionButtonRow {
+                    ForEach(approvals) { choice in approveButton(choice, card).buttonStyle(R9SecondaryButtonStyle()) }
+                }
+                DecisionButtonRow {
+                    denyButton(bar.deny, card).buttonStyle(DecisionTextButtonStyle())
+                    denyWithComment.buttonStyle(DecisionTextButtonStyle())
+                }
+            } else {
+                DecisionButtonRow {
+                    denyButton(bar.deny, card).buttonStyle(R9SecondaryButtonStyle())
+                    ForEach(approvals) { choice in approveButton(choice, card).buttonStyle(R9PrimaryButtonStyle()) }
+                }
+                denyWithComment.buttonStyle(DecisionTextButtonStyle())
+            }
+        } else {
+            DecisionNote(text: "Answer it on \(question.askerName).")
+        }
+    }
+
+    // The identifiers are the names that the UI tests look for; VoiceOver reads the labels.
+    private func approveButton(_ choice: AnswerBar.Choice, _ card: QuestionCard) -> some View {
+        let label = DecisionWords.label(choice, card: card, short: true)
+        return Button { send(choice) } label: {
+            Label(label, systemImage: OwnerCheckName.current.symbol)
+        }
+        .disabled(!actions.canDeny)
+        .accessibilityLabel("\(label), \(question.credentialTitle)")
+        .accessibilityHint(
+            QuestionsModel.asksEveryTime(card) ? "Asks for \(OwnerCheckName.current.name)" : "")
+        .accessibilityIdentifier("\(choice.label) \(question.credentialTitle)")
+    }
+
+    private func denyButton(_ choice: AnswerBar.Choice, _ card: QuestionCard) -> some View {
+        Button(role: .destructive, action: deny) { Text(DecisionWords.label(choice, card: card)) }
+            .disabled(!actions.canDeny)
+            .accessibilityLabel("Deny, \(question.credentialTitle)")
+            .accessibilityIdentifier("\(choice.label) \(question.credentialTitle)")
+    }
+
+    private var denyWithComment: some View {
+        Button {
+            guard tapGuard.accepts(now: .now), actions.canDeny else { return }
+            commentQuestion = question
+        } label: {
+            Text("Deny with comment")
+        }
+        .disabled(!actions.canDeny)
+        .accessibilityLabel("Deny with comment, \(question.credentialTitle)")
+    }
+
+    // MARK: Receipt
+
+    @ViewBuilder
+    private var receipt: some View {
+        if isSending {
+            ProgressView("Sending answer…").font(.subheadline).frame(minHeight: 44)
+        } else if let status {
+            DecisionOutcomeLabel(
+                outcome: model.outcome(for: question) ?? QuestionOutcome(text: status, tone: .neutral))
+        }
+        if question.settle != nil {
+            Text("Execution: Not reported").font(.footnote).foregroundStyle(R9.mut)
+        }
+        DecisionButtonRow {
+            if model.needsConfirmation(for: question) { CheckAgainButton(model: model) }
+            Button("Done") { model.dismissReceipt(for: question) }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .disabled(isSending)
         }
     }
 
@@ -156,8 +186,6 @@ struct RequestsWaitingRow: View {
         Task { await model.send(choice, for: question) }
     }
 
-    private func refresh() { Task { await model.refresh() } }
-    private func dismissReceipt() { model.dismissReceipt(for: question) }
     private func announce(_ value: String?) {
         if let value { AccessibilityNotification.Announcement(value).post() }
     }
@@ -186,69 +214,73 @@ struct ConnectRequestRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        R9Card {
             RequestsRowLink(route: .question(question.requestIdentity)) {
                 RequestsRowSummary(
+                    tile: .symbol("link"),
                     title: question.credentialTitle, requester: nil, project: nil,
-                    vault: question.vaultName ?? "Not reported", device: connect.macName
+                    vault: question.vaultName, device: connect.macName,
+                    deadline: hasReceipt ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
                 ) {
-                    LabeledContent("Code") {
-                        Text(connect.code).font(.body.monospaced()).tracking(2)
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text("Code").font(.subheadline).foregroundStyle(R9.mut)
+                        Text(verbatim: connect.code).font(.body.monospaced()).tracking(2).foregroundStyle(R9.fg)
+                    }
+                    Label {
+                        Text(verbatim: QuestionsModel.connectCodeWarning(code: connect.code)).foregroundStyle(R9.fg)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(R9.warn)
+                            .accessibilityLabel("Warning")
                     }
                     .font(.subheadline)
-                    if !hasReceipt {
-                        Text("\(Decisions.clock(question.secondsLeft(now: now))) left")
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    // A program on a computer gets the code: that warning must not wait for the page.
+                    if connect.localRedirect, let returnsTo = connect.returnsTo {
+                        Text(verbatim: returnsTo).font(.subheadline).foregroundStyle(R9.warn)
                     }
                 }
             }
-            if hasReceipt {
-                if isSending {
-                    ProgressView("Sending answer…")
-                } else if let status {
-                    Label(status, systemImage: "clock").font(.subheadline.weight(.medium))
+            RequestsCardFooter {
+                if hasReceipt {
+                    if isSending {
+                        ProgressView("Sending answer…").font(.subheadline).frame(minHeight: 44)
+                    } else if let status {
+                        DecisionOutcomeLabel(
+                            outcome: model.outcome(for: question) ?? QuestionOutcome(text: status, tone: .neutral))
+                    }
+                    DecisionButtonRow {
+                        if model.needsConfirmation(for: question) { CheckAgainButton(model: model) }
+                        Button("Done") { model.dismissReceipt(for: question) }
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .disabled(isSending)
+                    }
+                } else {
+                    if case .failed(let message) = delivery {
+                        Text(verbatim: message).font(.footnote).foregroundStyle(R9.bad)
+                    }
+                    DecisionButtonRow {
+                        Button("Deny", role: .destructive) { answer(allow: false) }
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .accessibilityLabel("Deny \(connect.clientName)")
+                        Button { answer(allow: true) } label: {
+                            Label("Allow", systemImage: OwnerCheckName.current.symbol)
+                        }
+                        .buttonStyle(R9PrimaryButtonStyle())
+                        .accessibilityLabel("Allow \(connect.clientName) with \(OwnerCheckName.current.name)")
+                    }
+                    .disabled(!model.canAnswerConnect(question, now: now))
                 }
-                Button { model.dismissReceipt(for: question) } label: { Text("Done") }
-                    .decisionButton(.secondary).disabled(isSending)
-            } else {
-                if case .failed(let message) = delivery {
-                    Text(message).font(.footnote).foregroundStyle(.secondary)
-                }
-                let enabled = model.canAnswerConnect(question, now: now)
-                RequestsCardButtons {
-                    Button(role: .destructive) { answer(allow: false) } label: { Text("Deny") }
-                        .decisionButton(.deny)
-                        .accessibilityLabel("Deny \(connect.clientName)")
-                    Button { answer(allow: true) } label: { Label("Allow", systemImage: "faceid") }
-                        .decisionButton(.primary)
-                        .accessibilityLabel("Allow \(connect.clientName) with Face ID")
-                }
-                .disabled(!enabled)
             }
         }
-        .padding(.vertical, 4)
         .onAppear { tapGuard.arm(now: .now) }
         .onChange(of: question.connect) { _, _ in tapGuard.arm(now: .now) }
+        .onChange(of: status) { _, value in
+            if let value { AccessibilityNotification.Announcement(value).post() }
+        }
         .accessibilityIdentifier("connect.request.\(connect.id)")
     }
 
     private func answer(allow: Bool) {
         guard tapGuard.accepts(now: .now), model.canAnswerConnect(question, now: .now) else { return }
         Task { await model.answerConnect(allow: allow, for: question) }
-    }
-}
-
-/// The answer buttons of a request card: side by side over the width of the card, 50 points high
-/// as on the question page (`decisionButton`), and one under the other at the accessibility sizes.
-struct RequestsCardButtons<Content: View>: View {
-    @ViewBuilder let content: Content
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    var body: some View {
-        let layout =
-            typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        layout { content }
-            .buttonBorderShape(.capsule)
     }
 }

@@ -32,36 +32,30 @@ struct ForgotPassphraseSheet: View {
     }
 
     private var help: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: DS.s3) {
-                Tile(icon: "lock", size: DS.lead)
-                VStack(alignment: .leading, spacing: DS.s2) {
-                    Text("Forgot the passphrase?").font(.system(size: 15, weight: .semibold))
-                    Text("No one, including Apassy, can recover it. Without it, \(vault) stays locked and no one can read its credentials.")
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("If you have a backup and remember its passphrase, restore it. If you cannot restore a backup, create a new vault and replace the credentials at their providers.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        SettingsSheetFrame(icon: "lock", title: "Forgot the passphrase?", subtitle: vault) {
+            VStack(alignment: .leading, spacing: DS.s3) {
+                Text("No one, including Apassy, can recover it. Without it, \(vault) stays locked and no one can read its credentials.")
+                Text("If you have a backup and remember its passphrase, restore it. If you cannot restore a backup, create a new vault and replace the credentials at their providers.")
+                    .foregroundStyle(R9.mut)
             }
-            .padding(DS.s5)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(R9.inset)
+        } tray: {
             HStack(spacing: DS.s2) {
                 Button("Restore Backup…") {
                     (currentSettings ?? recoverySettings).clearFeedback()
                     page = .restore
                 }
-                Button("Create New Vault…") {
+                .buttonStyle(R9SecondaryButtonStyle())
+                Button("New Vault…") {
                     session.clearError()
                     page = .create
                 }
-                Spacer()
-                PrimaryButton(title: "Try Again") { dismiss() }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .accessibilityLabel("Create New Vault")
+                Spacer(minLength: 0)
+                SettingsPrimaryButton(title: "Try Again") { dismiss() }
             }
-            .padding(.horizontal, DS.s5)
-            .frame(height: DS.tray)
-            .background(.quaternary.opacity(0.6))
         }
-        .frame(width: DS.sheet)
     }
 }

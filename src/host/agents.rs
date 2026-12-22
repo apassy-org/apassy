@@ -27,8 +27,8 @@ use crate::decision_log::{self, DecisionOutcome};
 use crate::native::AuthCancel;
 use crate::owner::{owner_store::OwnerSession, wire::SecretText};
 use crate::vault::{
-    AgentSummary, Declaration, Environment, Field, ItemDraft, Reversibility, RiskLevel, Scope,
-    SecretValue, Vault, VaultError, VaultErrorKind, stats,
+    AgentSummary, Declaration, Environment, Field, ItemDraft, MAX_DECISION_ROWS, Reversibility,
+    RiskLevel, Scope, SecretValue, Vault, VaultError, VaultErrorKind, stats,
 };
 
 const SANDBOX: &str = "apassy-sandbox";
@@ -38,6 +38,8 @@ const SANDBOX_ENV: &str = "SANDBOX_TEST_TOKEN";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TOKEN_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The most local days in one [`AgentDesk::report`].
+const REPORT_DAYS: usize = 31;
 
 type Result<T> = std::result::Result<T, AgentError>;
 
@@ -195,6 +197,57 @@ pub struct AgentDetail {
     prompt: String,
     projects: Vec<ProjectRow>,
     exceptions: Vec<ExceptionRow>,
+}
+
+/// Where an agent of a report belongs. The report counts every run that this Mac decided,
+/// so the owner shell can keep remote agents apart from the agents of this Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReportSource {
+    /// An active agent of [`AgentDesk::list`].
+    Local,
+    /// A cloud agent, also one that the owner removed.
+    Remote,
+    /// An agent of this Mac that the owner removed.
+    Removed,
+}
+
+#[derive(Serialize)]
+struct ReportAgent {
+    id: u64,
+    name: String,
+    source: ReportSource,
+    runs: u64,
+    asked: u64,
+    denied: u64,
+    allowed_without_asking: u64,
+}
+
+/// The decisions about runs in `[since, until)`. They are decisions, not uses: a final
+/// access check can still refuse a run that was allowed.
+#[derive(Serialize)]
+struct ReportPeriod {
+    since: u64,
+    until: u64,
+    /// False when the vault has removed old decisions, so the figures can be too low.
+    complete: bool,
+    runs: u64,
+    /// The runs that asked the owner.
+    asked: u64,
+    /// Denied by the owner, by a rule, or without an answer.
+    denied: u64,
+    allowed_without_asking: u64,
+    /// The median time to an answer of the owner. `None`: no such answer.
+    median_answer_ms: Option<u64>,
+    owner_answers: u64,
+    agents: Vec<ReportAgent>,
+}
+
+#[derive(Serialize)]
+pub struct AgentReport {
+    total: ReportPeriod,
+    /// One entry for each requested local day, in the order of the request.
+    days: Vec<ReportPeriod>,
 }
 
 struct Snapshot {
@@ -528,6 +581,12 @@ impl AgentDesk {
             projects,
             exceptions,
         })
+    }
+
+    /// The Bouncer figures of this Mac. `days` has the start of each local day, oldest
+    /// first; the last day ends at `until`. The caller knows the time zone.
+    pub fn report(&self, days: &[u64], until: u64) -> Result<AgentReport> {
+        read_report(&self.vault, days, until)
     }
 
     pub fn remove(&self, id: u64) -> Result<Removed> {
@@ -1077,6 +1136,94 @@ fn state(agent: &AgentSummary, checklist: &[Check]) -> AgentState {
     } else {
         AgentState::SettingUp
     }
+}
+
+fn read_report(vault: &SharedVault, days: &[u64], until: u64) -> Result<AgentReport> {
+    let mut ends = days.iter().skip(1).copied().chain([until]);
+    let (Some(&since), true) = (
+        days.first(),
+        days.len() <= REPORT_DAYS
+            && i64::try_from(until).is_ok()
+            && days
+                .iter()
+                .all(|start| ends.next().is_some_and(|end| *start < end)),
+    ) else {
+        return Err(AgentError::new("invalid_input", "The request is invalid."));
+    };
+    let (epoch, local, remote, pruned) = with_vault(vault, |vault| {
+        let local: BTreeSet<_> = local_agents(vault)?.iter().map(|agent| agent.id).collect();
+        // The vault keeps the newest decisions. The identifiers grow by one, so no
+        // decision is gone while the newest identifier is within the limit.
+        let pruned = vault
+            .bouncer_log(None, 1, None)?
+            .first()
+            .is_some_and(|row| row.decision_log_id > MAX_DECISION_ROWS as u64)
+            // An allowed run from before the report means that all newer ones are kept. The
+            // vault keeps denials of the owner longer, so they show nothing here.
+            && !vault
+                .bouncer_stats(0, since, None)
+                .is_ok_and(|stats| stats.runs > stats.denied);
+        Ok((vault.epoch(), local, vault.cloud_agent_ids()?, pruned))
+    })?;
+    let read = |since: u64, until: u64| -> Result<ReportPeriod> {
+        // Release the vault between the days: a request of an agent must not wait for all.
+        let stats = with_vault(vault, |vault| {
+            if vault.epoch() != epoch {
+                return Err(AgentError::new("cancelled", "The open vault changed."));
+            }
+            Ok(vault.bouncer_stats(since, until, None)?)
+        })?;
+        Ok(ReportPeriod {
+            since,
+            until,
+            complete: true,
+            runs: stats.runs,
+            asked: stats.asked,
+            denied: stats.denied,
+            allowed_without_asking: stats.allowed_by_bouncer,
+            median_answer_ms: stats.answer_p50_ms,
+            owner_answers: stats.owner_answers,
+            agents: stats
+                .agents
+                .into_iter()
+                .map(|agent| ReportAgent {
+                    source: if local.contains(&agent.agent_id) {
+                        ReportSource::Local
+                    } else if remote.contains(&agent.agent_id) {
+                        ReportSource::Remote
+                    } else {
+                        ReportSource::Removed
+                    },
+                    id: agent.agent_id,
+                    name: agent.name,
+                    runs: agent.runs,
+                    asked: agent.asked,
+                    denied: agent.not_allowed,
+                    allowed_without_asking: agent.allowed_by_bouncer,
+                })
+                .collect(),
+        })
+    };
+    let ends = days.iter().skip(1).copied().chain([until]);
+    let mut periods = days
+        .iter()
+        .zip(ends)
+        .map(|(start, end)| read(*start, end))
+        .collect::<Result<Vec<_>>>()?;
+    let mut total = read(since, until)?;
+    if pruned {
+        total.complete = false;
+        // The day of the oldest allowed run can have lost its first decisions.
+        let oldest = periods.iter().position(|day| day.runs > day.denied);
+        let partial = oldest.map_or(periods.len(), |day| day + 1);
+        for day in &mut periods[..partial] {
+            day.complete = false;
+        }
+    }
+    Ok(AgentReport {
+        total,
+        days: periods,
+    })
 }
 
 fn local_agents(vault: &Vault) -> Result<Vec<AgentSummary>> {
@@ -1654,6 +1801,10 @@ fn program_directory() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contracts::CredentialKind;
+    use crate::vault::{
+        DecidedBy, DecisionEntry, DecisionMeta, LoggedDecision, RequestKind, RequestSource,
+    };
 
     #[test]
     #[should_panic(expected = "Agent setup tests cannot use the real home.")]
@@ -1715,6 +1866,150 @@ mod tests {
                 .all(|agent| agent.revoked)))
             .unwrap()
         );
+    }
+
+    const NOON: u64 = 1_800_014_400;
+    const DAY: u64 = 86_400;
+
+    fn decide(vault: &mut Vault, agent: u64, at: u64, asked: Option<u64>, allow: bool) {
+        vault
+            .record_decision_with(
+                &DecisionEntry {
+                    at,
+                    agent_id: agent,
+                    agent_name: format!("Agent {agent}"),
+                    project_dir: String::new(),
+                    cwd_rel: String::new(),
+                    items: Vec::new(),
+                    user_request: String::new(),
+                    user_request_source: RequestSource::None,
+                    command: vec!["true".into()],
+                    purpose: "synthetic".into(),
+                    env_names: Vec::new(),
+                    declarations: Vec::new(),
+                    rule_flags: Vec::new(),
+                    known_safe: false,
+                    model_facts: Vec::new(),
+                    pattern: String::new(),
+                    grant_asks: false,
+                    asked: asked.is_some(),
+                    decision: if allow {
+                        LoggedDecision::Allow
+                    } else {
+                        LoggedDecision::Deny
+                    },
+                    decided_by: match (asked, allow) {
+                        (Some(_), _) => DecidedBy::Owner,
+                        (None, true) => DecidedBy::Model,
+                        (None, false) => DecidedBy::Rule,
+                    },
+                    remembered: false,
+                    policy: String::new(),
+                    note: String::new(),
+                    instruction: String::new(),
+                },
+                &DecisionMeta {
+                    request: RequestKind::Run,
+                    wait_ms: asked,
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn report_counts_decisions_by_day_and_names_the_source_of_each_agent() {
+        const PASSPHRASE: &str = "synthetic passphrase";
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&directory.path().join("test.apassy"), PASSPHRASE).unwrap();
+        vault.unlock(PASSPHRASE).unwrap();
+        let (local, _) = vault.register_agent("local").unwrap();
+        let (removed, _) = vault.register_agent("removed").unwrap();
+        let item = vault
+            .add(ItemDraft {
+                title: "Synthetic".into(),
+                kind: CredentialKind::ApiKey,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![Field {
+                    name: "token".into(),
+                    value: SecretValue::new("synthetic-report-value".into()),
+                    secret: true,
+                }],
+            })
+            .unwrap()
+            .id;
+        let remote = vault
+            .add_cloud_agent("remote", &[item], 1, NOON + DAY)
+            .unwrap();
+        vault.revoke_agent(removed.id).unwrap();
+        decide(&mut vault, local.id, NOON - DAY - 1, None, true); // Before the report.
+        decide(&mut vault, local.id, NOON - DAY, None, true);
+        decide(&mut vault, local.id, NOON - 1, Some(4_000), true);
+        decide(&mut vault, local.id, NOON, Some(10_000), false);
+        decide(&mut vault, removed.id, NOON + 1, None, false);
+        decide(&mut vault, remote, NOON + 2, None, true);
+        decide(&mut vault, local.id, NOON + 60, None, true); // The end is open.
+        let vault = Arc::new(Mutex::new(Some(vault)));
+
+        let report = read_report(&vault, &[NOON - DAY, NOON], NOON + 60).unwrap();
+        let figures = |period: &ReportPeriod| {
+            (
+                period.runs,
+                period.asked,
+                period.denied,
+                period.allowed_without_asking,
+                period.median_answer_ms,
+            )
+        };
+        assert_eq!(figures(&report.total), (5, 2, 2, 2, Some(7_000)));
+        assert_eq!(figures(&report.days[0]), (2, 1, 0, 1, Some(4_000)));
+        assert_eq!(figures(&report.days[1]), (3, 1, 2, 1, Some(10_000)));
+        assert!(report.total.complete && report.days.iter().all(|day| day.complete));
+        assert_eq!(
+            (report.days[0].until, report.days[1].until),
+            (NOON, NOON + 60)
+        );
+        let sources: BTreeMap<_, _> = report
+            .total
+            .agents
+            .iter()
+            .map(|agent| (agent.id, (agent.source, agent.runs)))
+            .collect();
+        assert_eq!(sources[&local.id], (ReportSource::Local, 3));
+        assert_eq!(sources[&removed.id], (ReportSource::Removed, 1));
+        assert_eq!(sources[&remote], (ReportSource::Remote, 1));
+
+        // A day without runs has true zeros and no median.
+        let empty = read_report(&vault, &[NOON + DAY], NOON + 2 * DAY).unwrap();
+        assert_eq!(figures(&empty.total), (0, 0, 0, 0, None));
+        assert!(empty.total.complete);
+    }
+
+    #[test]
+    fn report_refuses_invalid_days_and_a_locked_vault() {
+        const PASSPHRASE: &str = "synthetic passphrase";
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&directory.path().join("test.apassy"), PASSPHRASE).unwrap();
+        vault.unlock(PASSPHRASE).unwrap();
+        let vault = Arc::new(Mutex::new(Some(vault)));
+        let many: Vec<_> = (0..=REPORT_DAYS as u64).collect();
+        for (days, until) in [
+            (&[][..], NOON),
+            (&[NOON][..], NOON),
+            (&[NOON, NOON][..], NOON + 1),
+            (&[NOON, NOON - 1][..], NOON + 1),
+            (&[NOON][..], u64::MAX),
+            (&many[..], NOON),
+        ] {
+            let error = read_report(&vault, days, until).err().unwrap();
+            assert_eq!(error.code, "invalid_input");
+        }
+        lock(&vault).as_mut().unwrap().lock().unwrap();
+        let error = read_report(&vault, &[NOON], NOON + 1).err().unwrap();
+        assert_eq!(error.code, "locked");
+        *lock(&vault) = None;
+        let error = read_report(&vault, &[NOON], NOON + 1).err().unwrap();
+        assert_eq!(error.code, "no_vault");
     }
 
     fn agent(name: &str, expires_at: u64) -> AgentSummary {

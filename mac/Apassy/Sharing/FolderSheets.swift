@@ -30,7 +30,7 @@ struct FolderSheet: View {
     let model: SharingModel
     let session: SessionModel
     let action: Action
-    var undoManager: UndoManager?
+    let undoManager: UndoManager?
 
     @Environment(\.dismiss) private var dismiss
     @FocusState private var nameFocused: Bool
@@ -38,6 +38,16 @@ struct FolderSheet: View {
     @State private var parent: String?
     @State private var working = false
     @State private var error: String?
+    /// The unlock of the vault that showed the folder or the item when the sheet opened.
+    @State private var unlockID: String?
+
+    init(model: SharingModel, session: SessionModel, action: Action, undoManager: UndoManager? = nil) {
+        self.model = model
+        self.session = session
+        self.action = action
+        self.undoManager = undoManager
+        _unlockID = State(initialValue: model.unlockID)
+    }
 
     private var valid: Bool {
         switch action {
@@ -52,42 +62,32 @@ struct FolderSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    fields
-                    if let error {
-                        Text(error).foregroundStyle(Color.productionText)
-                    }
-                } header: {
-                    Label {
-                        Text(action.title).font(.system(size: 16, weight: .semibold))
-                    } icon: {
-                        Tile(icon: action.icon, size: DS.lead)
-                    }
-                    .textCase(nil)
-                }
+        SharingPanel(title: action.title, height: 260, canClose: !working, close: { dismiss() }) {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                fields
+                if let error { SharingNote(error, kind: .error) }
             }
-            .formStyle(.grouped)
+            .padding(.top, DS.s4)
             .disabled(working)
-
-            HStack {
+        } footer: {
+            HStack(spacing: DS.s2) {
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .buttonStyle(R9SecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .disabled(working)
                 if case .delete = action {
                     Button("Delete Folder", role: .destructive, action: submit)
+                        .buttonStyle(R9PrimaryButtonStyle())
                         .disabled(working)
                 } else {
-                    PrimaryButton(title: action.title, enabled: valid && !working, action: submit)
+                    Button(action.title, action: submit)
+                        .buttonStyle(R9PrimaryButtonStyle())
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!valid || working)
                 }
             }
-            .padding(.horizontal, DS.s5)
-            .frame(height: DS.tray)
-            .background(.background)
         }
-        .frame(width: DS.sheet, height: 245)
         .interactiveDismissDisabled(working)
         .onAppear {
             switch action {
@@ -108,7 +108,9 @@ struct FolderSheet: View {
     @ViewBuilder private var fields: some View {
         switch action {
         case .create, .rename:
+            R9SectionHeader("Folder name")
             TextField("Folder name", text: $name)
+                .textFieldStyle(.roundedBorder)
                 .focused($nameFocused)
         case .move, .moveItem, .addItem:
             Picker("Folder", selection: $parent) {
@@ -125,6 +127,8 @@ struct FolderSheet: View {
         case .delete(let folder):
             let parent = folder.parent.flatMap { uuid in model.tree?.folders.first { $0.uuid == uuid }?.name }
             Text("Delete \(folder.name)? Its credentials move to \(parent ?? "the top level").")
+                .foregroundStyle(R9.fg)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -148,26 +152,38 @@ struct FolderSheet: View {
         guard valid, !working else { return }
         working = true
         error = nil
+        let unlock = unlockID
         Task {
             defer { working = false }
             do {
                 switch action {
                 case .create:
-                    _ = try await model.createFolder(name: name, parent: parent)
+                    _ = try await model.createFolder(name: name, parent: parent, in: unlock)
                 case .rename(let folder):
-                    try await model.renameFolder(folder.uuid, name: name)
+                    try await model.renameFolder(folder.uuid, name: name, in: unlock)
                 case .move(let folder):
-                    try await model.moveFolder(folder.uuid, to: parent)
+                    try await model.moveFolder(folder.uuid, to: parent, in: unlock)
                 case .delete(let folder):
                     let parent = model.tree?.folders.first { $0.uuid == folder.parent }
                     let selected = session.folder?.uuid == folder.uuid
-                    try await model.deleteFolder(folder.uuid)
+                    try await model.deleteFolder(folder.uuid, in: unlock)
                     if selected { session.folder = parent?.filter }
                 case .moveItem(let id, let from):
-                    try await model.applyFolderChanges([.move(id: id, from: from, to: parent)], undoManager: undoManager)
+                    // `MoveItemSheet` moves items. Without a source, a move would empty every folder.
+                    if let from {
+                        try await model.applyFolderChanges(
+                            [.move(id: id, from: from, to: parent)], undoManager: undoManager, in: unlock
+                        )
+                    } else if let parent {
+                        try await model.applyFolderChanges(
+                            [.add(id: id, to: parent)], undoManager: undoManager, in: unlock
+                        )
+                    }
                 case .addItem(let id):
                     if let parent {
-                        try await model.applyFolderChanges([.add(id: id, to: parent)], undoManager: undoManager)
+                        try await model.applyFolderChanges(
+                            [.add(id: id, to: parent)], undoManager: undoManager, in: unlock
+                        )
                     }
                 }
                 dismiss()

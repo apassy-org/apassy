@@ -626,6 +626,7 @@ fn audit(
     // untrusted model error reaches the optional plaintext diagnostics file.
     super::run::log_decision(
         ctx,
+        scope.binding.vault_epoch,
         &[],
         decision_log::Line {
             at: entry.at,

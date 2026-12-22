@@ -57,6 +57,9 @@ public struct ItemForm: Codable, Equatable, Sendable {
     public let draft: ItemDraft
     public let secrets: StoredSecrets
     public let environment: ItemEnvironment
+    /// The unlock that this form was read in. It is not a part of the reply. A save keeps it, so the form
+    /// never saves to another vault that has the same item number and revision.
+    public internal(set) var unlockID: String?
 
     public struct StoredSecrets: Codable, Equatable, Sendable {
         let token: Bool

@@ -107,7 +107,7 @@ struct PromptTrackingKeys: CompanionKeys {
 struct PrivacyCoverView: View {
     var body: some View {
         ZStack {
-            Color(uiColor: .systemBackground)
+            R9.bg
             Image("CoverIcon")
                 .resizable()
                 .scaledToFit()

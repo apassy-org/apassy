@@ -216,13 +216,13 @@ private func check(
     let left = RequestPanelPosition.Screen(
         frame: CGRect(x: -1280, y: 60, width: 1280, height: 800), menuBarBottom: 836
     )
-    let panel = CGSize(width: 440, height: 160)
+    let panel = CGSize(width: DS.panel, height: 160)
     #expect(RequestPanelPosition.origin(
         panel: panel, pointer: CGPoint(x: -10, y: 400), screens: [main, left], fallback: main
-    ) == CGPoint(x: -860, y: 660))
+    ) == CGPoint(x: -890, y: 660))
     #expect(RequestPanelPosition.origin(
         panel: panel, pointer: CGPoint(x: -10, y: 0), screens: [main, left], fallback: main
-    ) == CGPoint(x: 500, y: 700))
+    ) == CGPoint(x: 470, y: 700))
 }
 
 @MainActor

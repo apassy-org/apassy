@@ -9,48 +9,65 @@ struct RequestHistoryDetailView: View {
     var body: some View {
         Group {
             if let entry = model.history.first(where: { $0.id == entryID }) {
-                List {
-                    Section {
-                        Text(entry.title).font(.title2.bold())
-                        Label(RequestHistoryPresentation.status(entry), systemImage: RequestHistoryPresentation.symbol(entry))
-                        LabeledContent("Execution", value: "Not reported")
-                    }
-                    Section("Request") {
-                        LabeledContent("Requester", value: AgentName.display(entry.agent))
-                        LabeledContent("Project", value: entry.project ?? "Not reported")
-                        LabeledContent("Vault", value: model.historyVaults.first { $0.vaultID == entry.vaultID }?.vaultName ?? "Not available")
-                        LabeledContent("Device", value: entry.deviceName)
-                        LabeledContent("Action", value: entry.action.capitalized)
-                    }
-                    Section("Answer and confirmation") {
-                        if let selectedKind = entry.selectedKind {
-                            LabeledContent("Selected scope", value: RequestHistoryPresentation.scope(selectedKind))
-                        }
-                        if let confirmedKind = entry.confirmedKind {
-                            LabeledContent("Confirmed scope", value: RequestHistoryPresentation.scope(confirmedKind))
-                        }
-                        LabeledContent("Confirmation", value: entry.confirmedAt == nil ? "Not reported" : "Confirmed by \(entry.confirmedBy ?? entry.deviceName)")
-                        if let confirmed = entry.confirmedAt {
-                            LabeledContent("Confirmed at", value: Date(timeIntervalSince1970: TimeInterval(confirmed)).formatted(date: .abbreviated, time: .shortened))
-                        }
-                        if let sent = entry.sentAt {
-                            LabeledContent("Answer sent", value: Date(timeIntervalSince1970: TimeInterval(sent)).formatted(date: .abbreviated, time: .shortened))
-                        } else if let attempted = entry.attemptedAt {
-                            LabeledContent("Answer attempted", value: Date(timeIntervalSince1970: TimeInterval(attempted)).formatted(date: .abbreviated, time: .shortened))
-                        }
-                    }
-                    Section {
-                        LabeledContent("First seen", value: Date(timeIntervalSince1970: TimeInterval(entry.firstSeenAt)).formatted(date: .abbreviated, time: .shortened))
-                        LabeledContent("Last seen", value: Date(timeIntervalSince1970: TimeInterval(entry.lastSeenAt)).formatted(date: .abbreviated, time: .shortened))
-                    } footer: {
-                        Text("Commands and request text are not saved. An authorization result does not report whether a command ran.")
-                    }
+                DecisionPage(title: "Request history", showsActions: false) {
+                    content(entry)
+                } actions: {
+                    EmptyView()
                 }
             } else {
                 ContentUnavailableView("History unavailable", systemImage: "lock", description: Text("The vault may be locked or this local record was removed."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(R9.bg)
             }
         }
         .navigationTitle("Request history")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func content(_ entry: RequestHistoryEntry) -> some View {
+        let agent = AgentName.display(entry.agent)
+        DecisionHeader(
+            agent: agent, tile: .credential(entry.title), sentence: "\(agent) asked to use \(entry.title)",
+            detail: entry.action.capitalized, environment: entry.production ? "Production" : nil)
+        DecisionOutcomeLabel(
+            outcome: QuestionOutcome(
+                text: RequestHistoryPresentation.status(entry), tone: RequestHistoryPresentation.tone(entry)))
+        VStack(spacing: 0) {
+            DecisionDivider()
+            DecisionFact("Execution", "Not reported")
+            DecisionFact("Project", entry.project ?? "Not reported")
+            DecisionFact("Vault", model.historyVaults.first { $0.vaultID == entry.vaultID }?.vaultName ?? "Not available")
+            DecisionFact("Device", entry.deviceName)
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            R9SectionHeader("Answer and confirmation")
+            VStack(spacing: 0) {
+                DecisionDivider()
+                if let selectedKind = entry.selectedKind {
+                    DecisionFact("Selected scope", RequestHistoryPresentation.scope(selectedKind))
+                }
+                if let confirmedKind = entry.confirmedKind {
+                    DecisionFact("Confirmed scope", RequestHistoryPresentation.scope(confirmedKind))
+                }
+                DecisionFact(
+                    "Confirmation",
+                    entry.confirmedAt == nil ? "Not reported" : "Confirmed by \(entry.confirmedBy ?? entry.deviceName)")
+                if let confirmed = entry.confirmedAt { DecisionFact("Confirmed at", time(confirmed)) }
+                if let sent = entry.sentAt {
+                    DecisionFact("Answer sent", time(sent))
+                } else if let attempted = entry.attemptedAt {
+                    DecisionFact("Answer attempted", time(attempted))
+                }
+                DecisionFact("First seen", time(entry.firstSeenAt))
+                DecisionFact("Last seen", time(entry.lastSeenAt))
+            }
+        }
+        DecisionNote(
+            text: "Commands and request text are not saved. An authorization result does not report whether a command ran.")
+    }
+
+    private func time(_ seconds: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(date: .abbreviated, time: .shortened)
     }
 }

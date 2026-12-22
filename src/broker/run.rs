@@ -1861,7 +1861,7 @@ fn run_inner(
         decision_id = record_decision_locked(ctx, &checked, &entry, &meta, pattern.as_ref());
         "allowed".clone_into(&mut debug_line.outcome);
         debug_line.millis = millis(started);
-        log_decision(ctx, &items, debug_line.clone());
+        log_decision(ctx, checked.epoch, &items, debug_line.clone());
         if let Some(call) = shadow_call.take() {
             call.finish(RealOutcome::Run, OwnerLabel::None);
         }
@@ -1869,9 +1869,10 @@ fn run_inner(
     if needs_approval {
         // Goal item N3: a durable record of the wait. A crash leaves it, and the next
         // unlock gives the run its final entry.
+        // The slot can hold another unlocked vault by now. Its log gets no run of this one.
         let wait = lock(&ctx.vault)
             .as_mut()
-            .filter(|vault| !vault.is_locked())
+            .filter(|vault| !vault.is_locked() && vault.epoch() == checked.epoch)
             .and_then(|vault| {
                 vault
                     .start_wait(&NewActivity {
@@ -2013,7 +2014,7 @@ fn run_inner(
                 .to_owned();
                 codes::QUESTION_WAITING.clone_into(&mut debug_line.code);
                 debug_line.millis = millis(started);
-                log_decision(ctx, &items, debug_line.clone());
+                log_decision(ctx, checked.epoch, &items, debug_line.clone());
                 if own_entry {
                     let mut guard = lock(&ctx.vault);
                     if let Some(vault) = guard
@@ -2074,7 +2075,7 @@ fn run_inner(
         approval_text(outcome).clone_into(&mut debug_line.outcome);
         debug_line.answered_on.clone_from(&answered_on);
         debug_line.millis = millis(started);
-        log_decision(ctx, &items, debug_line.clone());
+        log_decision(ctx, checked.epoch, &items, debug_line.clone());
         if !attached {
             let mut guard = lock(&ctx.vault);
             if let Some(vault) = guard
@@ -3409,23 +3410,40 @@ fn decision_meta(browser_fill: bool, wait_ms: Option<u64>) -> DecisionMeta {
 }
 
 /// Append `line` to the decision log file, with the secret values of `items` masked in
-/// its reason. Without an unlocked vault the reason stays out.
-pub(super) fn log_decision(ctx: &BrokerContext, items: &[u64], mut line: decision_log::Line) {
+/// its reason. `epoch` is the vault session of the decision. When that session ended, the
+/// reason stays out.
+pub(super) fn log_decision(
+    ctx: &BrokerContext,
+    epoch: [u8; 32],
+    items: &[u64],
+    mut line: decision_log::Line,
+) {
     if !decision_log::enabled() {
         return;
     }
     let why = std::mem::take(&mut line.why);
     if !why.is_empty() {
-        let guard = lock(&ctx.vault);
-        if let Some(mask) = guard
-            .as_ref()
-            .filter(|vault| !vault.is_locked())
-            .and_then(|vault| vault.command_mask(items).ok())
-        {
-            line.why = mask.summary(&why, decision_log::MAX_TEXT);
-        }
+        line.why = masked_reason(&ctx.vault, epoch, items, &why).unwrap_or_default();
     }
     decision_log::append(&line);
+}
+
+/// `why` with the secret values of `items` masked. `None` outside the vault session
+/// `epoch`: the slot can hold another unlocked vault, where the same item numbers have
+/// other values, so its mask would leave a value of the first vault readable.
+fn masked_reason(
+    vault: &super::SharedVault,
+    epoch: [u8; 32],
+    items: &[u64],
+    why: &str,
+) -> Option<String> {
+    let guard = lock(vault);
+    let mask = guard
+        .as_ref()
+        .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)?
+        .command_mask(items)
+        .ok()?;
+    Some(mask.summary(why, decision_log::MAX_TEXT))
 }
 
 /// The answers of the bouncer brain for the decision log file: the facts, the model

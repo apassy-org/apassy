@@ -1,11 +1,12 @@
 # Agents
 
-These operations use the open local vault. They exclude cloud agents and revoked agents. Agent identifiers are stable in one vault. Owner shells use the identifiers for selection and requests.
+These operations use the open local vault. They exclude cloud agents and revoked agents, except in [`agent_report`](#bouncer-report). Agent identifiers are stable in one vault. Owner shells use the identifiers for selection and requests.
 
 | Operation | Request fields | Result fields |
 | --- | --- | --- |
 | `agents` | None | `agents`, `hosts` |
 | `agent` | `id`, optional `since` | Agent detail |
+| `agent_report` | `days`, `until` | `total`, `days` |
 | `agent_add` | `host`, optional `name`, optional `replace` | `setup`, `state` |
 | `agent_setup` | `setup` | `state`, `agent_id`, `error`, `token`, `mcp_command` |
 | `agent_setup_finish` | `setup` | Empty object |
@@ -18,6 +19,34 @@ Each list entry has `id`, `name`, `host`, `state`, and `last_request_at`. Agent 
 Each checklist entry has `step`, `state`, `reason`, and `at`. The available steps are `mcp_server`, `prompt_hook`, `token`, and `first_request`. Their states are `done`, `waiting`, `seen`, and `failed`. Known reasons are `mcp_missing`, `hook_missing`, `hook_untrusted`, and `hooks_disabled`. The earliest allowed run completes `first_request`. A denied or expired run gives `seen` until an allowed run occurs. The `first_request` object has `at`, `credential`, `outcome`, and `log_at`. Its outcome is `allowed`, `denied`, or `expired`. A non-null `log_at` indicates a matching file log record. The Mac app opens History with the `agent=<id>` filter.
 
 Each project has `label`, `requests_today`, and `last_at`. Pass local midnight as Unix seconds in `since` to count requests for the local calendar day. The default is UTC midnight. The count includes requests at `since`. Each exception has `credential` and `rule`. The rule is `never` or `always_ask`.
+
+## Bouncer report
+
+`agent_report` counts the decisions of this Mac about runs in the open vault. A browser fill is not a run. A decision is not a use: a final access check can still refuse a run that was allowed. The reply has figures and agent names only. It has no command, reason, project, or credential.
+
+Send `{"op":"agent_report","days":[1799884800,1799971200],"until":1799971300}`. `days` has the start of each local day in Unix seconds, oldest first. The app calculates the days, because a day can have 23 or 25 hours. Each day ends at the start of the next one, and the last day ends at `until`. The end is not part of a period. Send 1 to 31 days, each before the next one and the last before `until`. Other values return `invalid_input`. Without an unlocked vault, the result is `locked` or `no_vault`. If the vault session changes during the read, the result is `cancelled`.
+
+The result has `total` for the complete range and one entry in `days` for each requested day, in the same order. Each period has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `since`, `until` | The period, in Unix seconds |
+| `complete` | `false` if the vault has removed old decisions, so the figures can be too low. This is not the same as a period without runs. |
+| `runs` | Runs with a decision |
+| `asked` | Runs that asked the owner |
+| `denied` | Runs denied by the owner, by a rule, or without an answer |
+| `allowed_without_asking` | Runs that Bouncer allowed without a question |
+| `median_answer_ms` | The median time to an answer of the owner, `null` without such an answer |
+| `owner_answers` | The number of owner answers with a known waiting time, which the median uses |
+| `agents` | One entry for each agent with a run, most runs first: `id`, `name`, `source`, `runs`, `asked`, `denied`, and `allowed_without_asking` |
+
+`asked` and `denied` can count the same run, so the figures do not add up to `runs`. An agent without a run in the period has no entry. `source` is `local` for an agent of the `agents` list, `remote` for a cloud agent (also a removed one), and `removed` for a local agent that the owner removed. Show an unknown source as unknown. The report has no generation time. The app keeps the time of its request.
+
+For example, one day with one run that the owner allowed gives this entry:
+
+```json
+{"since":1799971200,"until":1799971300,"complete":true,"runs":1,"asked":1,"denied":0,"allowed_without_asking":0,"median_answer_ms":8000,"owner_answers":1,"agents":[{"id":7,"name":"Codex","source":"local","runs":1,"asked":1,"denied":0,"allowed_without_asking":0}]}
+```
 
 ## Setup and removal
 

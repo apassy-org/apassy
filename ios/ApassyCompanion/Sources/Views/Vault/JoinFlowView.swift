@@ -10,6 +10,7 @@ struct JoinFlowView: View {
     /// The owner answered the notification question of the last step.
     @State private var notificationsAnswered = false
     @FocusState private var focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -27,7 +28,10 @@ struct JoinFlowView: View {
             case .connectDone(let confirmer): connectDone(confirmer)
             }
         }
-        .animation(.snappy, value: model.step)
+        .animation(reduceMotion ? nil : .snappy, value: model.step)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(R9.bg)
+        .tint(R9.link)
         #if targetEnvironment(simulator)
             .task { await startFromLaunchArgument() }
             .task(id: model.step) { await finishFromLaunchArgument() }
@@ -62,7 +66,7 @@ struct JoinFlowView: View {
             } label: {
                 Label("Scan the QR code", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             .accessibilityIdentifier("join.scan")
             paste
             if model.purpose == .approvals {
@@ -71,7 +75,7 @@ struct JoinFlowView: View {
                 } label: {
                     Label("Vault in iCloud Drive", systemImage: "icloud").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(R9SecondaryButtonStyle())
             }
             cancelButton
         }
@@ -97,7 +101,7 @@ struct JoinFlowView: View {
             } label: {
                 Text("Back").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 
@@ -116,7 +120,7 @@ struct JoinFlowView: View {
                     if let problem = model.deviceNameProblem {
                         Text(problem)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(R9.bad)
                     } else {
                         Text("iOS may give apps a generic name such as “iPhone”. Change it if you have more than one.")
                             .font(.footnote)
@@ -130,7 +134,7 @@ struct JoinFlowView: View {
             } label: {
                 Text("Continue").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             .disabled(model.deviceNameProblem != nil)
             cancelButton
         }
@@ -164,7 +168,7 @@ struct JoinFlowView: View {
                     VStack(spacing: 4) {
                         Label(route, systemImage: "point.3.connected.trianglepath.dotted")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(R9.ok)
                         if let line = model.nodeLine {
                             Text(line)
                                 .font(.footnote)
@@ -224,7 +228,7 @@ struct JoinFlowView: View {
                     if let message = model.passphraseMessage {
                         Text(message)
                             .font(.footnote)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(R9.bad)
                     }
                 }
             }
@@ -235,7 +239,7 @@ struct JoinFlowView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             .disabled(model.isWorking || passphrase.isEmpty)
             cancelButton
         }
@@ -255,13 +259,13 @@ struct JoinFlowView: View {
                 Label("Unlock with \(model.biometry.name)", systemImage: model.biometry.symbol)
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             Button {
                 model.notNow()
             } label: {
                 Text("Not now").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 
@@ -282,7 +286,7 @@ struct JoinFlowView: View {
         PairingScreen {
             VStack(spacing: 20) {
                 PairingHero(
-                    symbol: "checkmark.seal.fill", tint: .green, title: "“\(vault.name)” is on this iPhone",
+                    symbol: "checkmark.seal.fill", tint: R9.ok, title: "“\(vault.name)” is on this iPhone",
                     message: model.syncLine(for: vault))
                 if let words = model.nodeWordsLine {
                     Text(words)
@@ -301,7 +305,7 @@ struct JoinFlowView: View {
             } label: {
                 Text("Continue").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
         }
         .sensoryFeedback(.success, trigger: vault.id)
     }
@@ -349,9 +353,9 @@ struct JoinFlowView: View {
     private func connectDone(_ confirmer: String) -> some View {
         PairingScreen {
             PairingHero(
-                symbol: "checkmark.seal.fill", tint: .green, title: "This iPhone is on Apassy Connect",
+                symbol: "checkmark.seal.fill", tint: R9.ok, title: "This iPhone is on Apassy Connect",
                 message:
-                    "\(confirmer) added this iPhone to its Apassy Connect account. Settings > General shows the plan of the account; it is managed in Apassy on your Mac."
+                    "\(confirmer) added this iPhone to its Apassy Connect account. Settings > Apassy Connect shows the account; its plan is managed in Apassy on your Mac."
             )
         } actions: {
             Button {
@@ -359,7 +363,7 @@ struct JoinFlowView: View {
             } label: {
                 Text("Continue").frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
         }
         .sensoryFeedback(.success, trigger: confirmer)
     }
@@ -368,7 +372,7 @@ struct JoinFlowView: View {
         PairingScreen {
             PairingHero(
                 symbol: model.offersICloud ? "icloud" : "exclamationmark.triangle.fill",
-                tint: model.offersICloud ? .accentColor : .orange, title: title, message: message)
+                tint: model.offersICloud ? .accentColor : R9.warn, title: title, message: message)
         } actions: {
             if model.offersICloud {
                 Button {
@@ -379,26 +383,30 @@ struct JoinFlowView: View {
                 } label: {
                     Label("Vault in iCloud Drive", systemImage: "icloud").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(R9PrimaryButtonStyle())
                 .accessibilityIdentifier("join.icloud")
             }
-            Button {
-                model.startAgain()
-            } label: {
-                Text("Scan a new code").frame(maxWidth: .infinity)
+            if model.offersICloud {
+                scanAgain.buttonStyle(R9SecondaryButtonStyle())
+            } else {
+                scanAgain.buttonStyle(R9PrimaryButtonStyle())
             }
-            .buttonStyle(model.offersICloud ? AnyPrimitiveButtonStyle(.glass) : AnyPrimitiveButtonStyle(.glassProminent))
             cancelButton
         }
     }
 
     // MARK: Parts
 
+    private var scanAgain: some View {
+        Button("Scan a new code") { model.startAgain() }
+    }
+
     private var paste: some View {
         PasteButton(payloadType: String.self) { strings in
             model.handleCode(strings.first ?? "")
         }
-        .buttonBorderShape(.capsule)
+        .buttonBorderShape(.roundedRectangle(radius: 9))
+        .tint(R9.blue)
         .labelStyle(.titleAndIcon)
         .accessibilityHint("Pastes the link that the Mac shows under the QR code")
     }
@@ -409,7 +417,7 @@ struct JoinFlowView: View {
         } label: {
             Text("Cancel").frame(maxWidth: .infinity)
         }
-        .buttonStyle(.glass)
+        .buttonStyle(R9SecondaryButtonStyle())
     }
 
     private func finish() {
@@ -459,7 +467,7 @@ struct SafetyWords: View {
         }
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity)
-        .background(.tint.opacity(0.12), in: .rect(cornerRadius: 24, style: .continuous))
+        .background(R9.selection, in: .rect(cornerRadius: R9.radius, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("The words: \(words.joined(separator: ", "))")
     }

@@ -20,6 +20,10 @@ final class RequestsUITests: XCTestCase {
         XCTAssertTrue(production.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Dismiss Stripe live"].exists)
         XCTAssertFalse(app.buttons["Review Stripe live"].exists)
+        // The identifiers keep the names of the answers; these are the words that VoiceOver reads.
+        XCTAssertEqual(production.label, "Allow once, Stripe live")
+        XCTAssertEqual(app.buttons["Dismiss Stripe live"].label, "Deny, Stripe live")
+        XCTAssertTrue(app.buttons["Deny with comment, Stripe live"].exists)
         let allow = app.buttons["Allow OpenAI API"]
         for _ in 0..<4 where !allow.isHittable { app.swipeUp() }
         XCTAssertTrue(allow.isHittable)
@@ -50,8 +54,11 @@ final class RequestsUITests: XCTestCase {
         app.buttons["Allowed"].tap()
         XCTAssertTrue(approved.exists)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Deploy token")).firstMatch.exists)
+        let activeFilter = app.buttons["Remove filter Allowed"]
+        XCTAssertTrue(activeFilter.waitForExistence(timeout: 5), "An active filter stays visible")
         app.buttons["History options"].tap()
         app.buttons["All"].tap()
+        XCTAssertTrue(activeFilter.waitForNonExistence(timeout: 5))
         openHistorySearch(app)
         let search = app.searchFields.firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -74,6 +81,40 @@ final class RequestsUITests: XCTestCase {
         clear.tap()
         XCTAssertTrue(unknown.waitForNonExistence(timeout: 5))
         XCTAssertFalse(approved.exists)
+    }
+
+    /// A vault filter changes what shows, never what waits: the list says how many requests are outside
+    /// it and brings them back.
+    func testVaultFilterNeverHidesThatOtherRequestsWait() {
+        let app = launch(["-ApassyPreviewDecisions", "vaults"])
+        let personal = app.buttons["Allow Stripe live"]
+        let work = app.buttons["Allow Cloudflare API"]
+        XCTAssertTrue(personal.waitForExistence(timeout: 10))
+        XCTAssertTrue(work.waitForExistence(timeout: 10))
+        app.buttons["Request options"].tap()
+        // The Vault tab has the same first word as the submenu.
+        let tabs = app.tabBars.firstMatch.frame
+        let matches = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Vault"))
+        var submenu: XCUIElement?
+        for _ in 0..<10 where submenu == nil {
+            submenu = matches.allElementsBoundByIndex.first { $0.isHittable && !$0.frame.intersects(tabs) }
+            if submenu == nil { _ = app.buttons["requests.never"].waitForExistence(timeout: 0.5) }
+        }
+        guard let vaults = submenu else { return XCTFail("Request options must offer the vault filter") }
+        vaults.tap()
+        let choice = app.buttons["Work"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        choice.tap()
+        XCTAssertTrue(app.buttons["Remove filter Work"].waitForExistence(timeout: 5))
+        XCTAssertTrue(work.exists)
+        XCTAssertFalse(personal.exists)
+        XCTAssertTrue(app.staticTexts["2 more requests outside this filter"].exists)
+        attach(app, "requests-vault-filter")
+        let showAll = app.buttons["Show All"]
+        app.scroll(to: showAll)
+        showAll.tap()
+        XCTAssertTrue(personal.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Remove filter Work"].exists)
     }
 
     func testHistoryRetainsSearchWhenSwitchingDestinations() {
@@ -126,7 +167,8 @@ final class RequestsUITests: XCTestCase {
         // A full-screen fling can skip both stacked actions at accessibility sizes.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
-        for _ in 0..<14 where !allow.isHittable {
+        // The request with the shortest time left is first, so this card is the second one.
+        for _ in 0..<30 where !allow.isHittable {
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         attach(app, "native-accessibility-text")
@@ -155,9 +197,8 @@ final class RequestsUITests: XCTestCase {
         for _ in 0..<5 where !app.staticTexts["api.example.test:8443"].isHittable {app.swipeUp()}
         XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)
         XCTAssertTrue(app.staticTexts["xn--bcher-kva.example"].exists)
-        // What the agent says follows the hosts; with the Variables row it is below the first screen.
+        // What the agent says is above the hosts.
         let says=app.staticTexts["The agent says"]
-        for _ in 0..<5 where !says.exists {app.swipeUp()}
         XCTAssertTrue(says.exists)
         accessActions(app)
         XCTAssertGreaterThanOrEqual(app.buttons["access.deny"].frame.height,44)
@@ -201,12 +242,7 @@ final class RequestsUITests: XCTestCase {
         attach(app,"iphone-access-expired-accessibility-dark")
     }
 
-    private func attach(_ app: XCUIApplication, _ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
+    private func attach(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }
 
     private func openHistorySearch(_ app: XCUIApplication) {
         app.buttons["History options"].tap()

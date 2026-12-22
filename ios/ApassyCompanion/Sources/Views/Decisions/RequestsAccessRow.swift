@@ -1,55 +1,49 @@
 import ApassyCompanionKit
 import SwiftUI
 
+/// An access request of the Mac on Wi-Fi: this iPhone can only deny it.
 struct RequestsAccessRow: View {
     let session: SessionModel
     let request: AccessRequest
     let hold: () -> Void
     let dismissReceipt: () -> Void
     @Binding var receipt: RequestsLocalReceipt
-
-    private var sending: Bool { receipt == .sending }
-    private var denied: Bool { receipt == .denied }
-    private var error: String? {
-        if case .failed(let message) = receipt { return message }
-        return nil
-    }
     @State private var tapGuard = AnswerGuard()
 
+    private var agent: String { AgentName.display(request.agent) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        R9Card {
             RequestsRowSummary(
+                tile: .credential(request.itemName),
                 title: request.itemName,
-                requester: AgentName.display(request.agent),
+                requester: agent,
                 project: CommandDisplay.folderTail(request.cwd),
                 vault: nil,
-                device: session.macName
+                device: session.macName,
+                opens: false
             ) {
                 if !request.reason.isEmpty {
-                    Text("The agent says: \(request.reason)").font(.callout).foregroundStyle(.secondary)
+                    Text(verbatim: "The agent says: \(request.reason)").font(.body).foregroundStyle(R9.fg)
                 }
-                Label("Review access on Mac", systemImage: "desktopcomputer").font(.subheadline)
+                Label("Review access on Mac", systemImage: "desktopcomputer")
+                    .font(.subheadline).foregroundStyle(R9.mut)
             }
-            if sending {
-                ProgressView("Sending denial…")
-            } else if denied {
-                Label("Denied · Confirmed by \(session.macName)", systemImage: "xmark.circle")
-                    .font(.subheadline.weight(.medium))
-                Button("Done", action: dismissReceipt).buttonStyle(.bordered).frame(minHeight: 44)
-            } else {
-                if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
-                Button("Deny", role: .destructive, action: deny)
-                    .buttonStyle(.bordered).frame(minWidth: 44, minHeight: 44)
-                    .disabled(!session.canDenyAccessFromList(request, now: .now))
-                    .accessibilityLabel("Deny access to \(request.itemName) for \(AgentName.display(request.agent))")
+            RequestsCardFooter {
+                RequestsDenialFooter(receipt: receipt, macName: session.macName, done: dismissReceipt) {
+                    Button("Deny", role: .destructive, action: deny)
+                        .buttonStyle(R9SecondaryButtonStyle())
+                        .disabled(!session.canDenyAccessFromList(request, now: .now))
+                        .accessibilityLabel("Deny access to \(request.itemName) for \(agent)")
+                }
             }
         }
-        .padding(.vertical, 4)
         .onAppear { tapGuard.arm(now: .now) }
     }
 
     private func deny() {
-        guard tapGuard.accepts(now: .now), session.canDenyAccessFromList(request, now: .now), !sending else { return }
+        guard tapGuard.accepts(now: .now), session.canDenyAccessFromList(request, now: .now), receipt != .sending
+        else { return }
         hold()
         receipt = .sending
         Task {

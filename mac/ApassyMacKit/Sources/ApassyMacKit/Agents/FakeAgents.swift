@@ -61,6 +61,8 @@ extension FakeTransport {
 private final class FakeAgentState: Sendable {
     private struct State {
         var agents: [UInt64: AgentDetails]
+        /// The names of the removed agents that had a run. The report keeps their figures.
+        var removed: [UInt64: String] = [:]
         var pending: AgentHost?
         var setup: String?
         var phase: SetupStatus.State = .cancelled
@@ -102,7 +104,75 @@ private final class FakeAgentState: Sendable {
             }
             result[op] = handler
         }
+        result["agent_report"] = { transport, data in
+            guard let request = try? JSONDecoder().decode(AgentReportRequest.self, from: data),
+                  Self.isValid(request) else {
+                return try transport.failure("invalid_input", "The request is invalid.")
+            }
+            switch transport.session.state {
+            case .unlocked: break
+            case .noVault: return try transport.failure("no_vault", "No vault is open.")
+            case .locked, .unknown: return try transport.failure("locked", "Unlock the vault first.")
+            }
+            return try transport.success(self.report(request))
+        }
         return result
+    }
+
+    /// The rules of the core: 1 to 31 days, each before the next one, and the last before `until`.
+    private static func isValid(_ request: AgentReportRequest) -> Bool {
+        let ends = request.days.dropFirst() + [request.until]
+        return (1...31).contains(request.days.count) && request.until <= UInt64(Int64.max)
+            && zip(request.days, ends).allSatisfy { $0 < $1 }
+    }
+
+    /// Synthetic figures. Only an agent with a request has runs, and the days add up to the total.
+    private func report(_ request: AgentReportRequest) -> AgentReport {
+        typealias Reported = (id: UInt64, name: String, source: AgentReport.Source)
+        var active = state.withLock { state -> [Reported] in
+            let local: [Reported] = state.agents.values.filter { $0.firstRequest != nil }
+                .map { (id: $0.id, name: $0.name, source: .local) }
+            let removed: [Reported] = state.removed.map {
+                (id: $0.key, name: $0.value, source: .removed)
+            }
+            return (local + removed).sorted { $0.id < $1.id }
+        }
+        if scenario == .list { active.append((id: 90, name: "Remote agent", source: .remote)) }
+        let days = request.days.enumerated().map { index, since in
+            let agents = active.enumerated().map { place, agent in
+                let runs = agent.source == .remote ? 2 : 6 + (index * 5 + place * 3) % 14
+                let asked = runs / 5
+                let denied = index % 3 == 0 ? 1 : 0
+                return AgentReport.Agent(
+                    id: agent.id, name: agent.name, source: agent.source, runs: runs, asked: asked,
+                    denied: denied, allowedWithoutAsking: runs - asked - denied
+                )
+            }
+            let next = index + 1 < request.days.count ? request.days[index + 1] : request.until
+            return Self.period(since: since, until: next, agents: agents)
+        }
+        let agents = active.map { agent in
+            let parts = days.flatMap(\.agents).filter { $0.id == agent.id }
+            return AgentReport.Agent(
+                id: agent.id, name: agent.name, source: agent.source,
+                runs: parts.reduce(0) { $0 + $1.runs }, asked: parts.reduce(0) { $0 + $1.asked },
+                denied: parts.reduce(0) { $0 + $1.denied },
+                allowedWithoutAsking: parts.reduce(0) { $0 + $1.allowedWithoutAsking }
+            )
+        }
+        return AgentReport(
+            total: Self.period(since: request.days[0], until: request.until, agents: agents), days: days
+        )
+    }
+
+    private static func period(since: UInt64, until: UInt64, agents: [AgentReport.Agent]) -> AgentReport.Period {
+        let asked = agents.reduce(0) { $0 + $1.asked }
+        return AgentReport.Period(
+            since: since, until: until, complete: true, runs: agents.reduce(0) { $0 + $1.runs }, asked: asked,
+            denied: agents.reduce(0) { $0 + $1.denied },
+            allowedWithoutAsking: agents.reduce(0) { $0 + $1.allowedWithoutAsking },
+            medianAnswerMs: asked > 0 ? 8_000 : nil, ownerAnswers: asked, agents: agents
+        )
     }
 
     func removeException(agent: UInt64, item: UInt64, kind: String) -> Bool {
@@ -173,9 +243,10 @@ private final class FakeAgentState: Sendable {
                 }
                 return try transport.success(EmptyResult())
             case "agent_remove":
-                guard let id = request.id, state.agents.removeValue(forKey: id) != nil else {
+                guard let id = request.id, let agent = state.agents.removeValue(forKey: id) else {
                     return try transport.failure("not_found", "The agent is no longer available.")
                 }
+                if agent.firstRequest != nil { state.removed[id] = agent.name }
                 transport.emit(topics: ["agents"])
                 return try transport.success(AgentRemoval(removed: id, denied: 0))
             default: return try transport.failure("invalid_input", "Unknown operation.")

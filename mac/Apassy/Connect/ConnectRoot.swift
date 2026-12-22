@@ -16,6 +16,8 @@ struct ConnectRoot: View, AppDomain {
                 router.showMain()
             } syncAgain: {
                 router.openSettings(section: "vault")
+            } manageDevices: {
+                router.openSettings(section: "devices")
             }
             .task { await account.showPane() }
             .onDisappear { account.hidePane() }
@@ -88,6 +90,7 @@ struct AccountPane: View {
     let model: ConnectModel
     let unlock: () -> Void
     let syncAgain: () -> Void
+    let manageDevices: () -> Void
 
     var body: some View {
         Form {
@@ -110,7 +113,7 @@ struct AccountPane: View {
                 Section {
                     HStack(spacing: DS.s2) {
                         ProgressView().controlSize(.small)
-                        Text("Opening your account…").foregroundStyle(.secondary)
+                        Text("Opening your account…").foregroundStyle(R9.mut)
                     }
                     .accessibilityElement(children: .combine)
                 }
@@ -120,37 +123,51 @@ struct AccountPane: View {
         .disabled(model.isDeviceFlowActive)
     }
 
+    @ViewBuilder
     private func setup(_ snapshot: AccountSnapshot) -> some View {
         Section {
-            Text("An account syncs your vaults through Apassy Connect and keeps your devices in one list. You do not need one for iCloud Drive.")
-                .fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: DS.s2) {
-                PrimaryButton(title: "Create Account…") { show(.create) }
-                Button("Add This Mac to an Account…") { show(.join) }
-                Button("Recover an Account…") { show(.recover) }
-                    .buttonStyle(.link)
-                    .disabled(!snapshot.canRecover)
-                if !snapshot.canRecover {
-                    Text("Open a vault first.").font(.callout).foregroundStyle(.secondary)
-                }
+            R9Identity(
+                symbol: "user-round", title: "Sync your vaults across devices",
+                subtitle: "An account syncs your vaults and keeps your devices in one list. You do not need one for iCloud Drive."
+            )
+        } footer: {
+            Text(privacy)
+        }
+        Section("Get started") {
+            LabeledContent {
+                Button("Create Account…") { show(.create) }.buttonStyle(.borderedProminent)
+            } label: {
+                Text("New to Apassy Connect")
+                Text("Start with this Mac.")
             }
-            .padding(.vertical, DS.s1)
+            LabeledContent {
+                Button("Add This Mac to an Account…") { show(.join) }
+            } label: {
+                Text("Already have an account")
+                Text("Use a code from another device.")
+            }
+            LabeledContent {
+                Button("Recover an Account…") { show(.recover) }
+                    .disabled(!snapshot.canRecover)
+            } label: {
+                Text("Lost every device")
+                Text(snapshot.canRecover ? "Use your account ID and recovery code." : "Open a vault first.")
+            }
         }
     }
 
     @ViewBuilder
     private func account(_ snapshot: AccountSnapshot, editable: Bool) -> some View {
-        Section("Account") {
-            if let name = snapshot.name {
-                LabeledContent("Name", value: AccountText.plain(name))
-            }
+        Section {
+            identity(snapshot)
             if let id = snapshot.accountId {
                 LabeledContent {
                     Button {
                         AccountClipboard.copy(id)
                     } label: {
-                        Icon(name: "copy")
+                        Icon(name: "copy").frame(width: DS.iconButton, height: DS.iconButton)
                     }
+                    .buttonStyle(.borderless)
                     .help("Copy Account ID")
                     .accessibilityLabel("Copy Account ID")
                 } label: {
@@ -158,16 +175,8 @@ struct AccountPane: View {
                     Text(AccountText.plain(id)).font(.system(.callout, design: .monospaced))
                 }
             }
-            if let checked = snapshot.checkedAt {
-                let date = Date(timeIntervalSince1970: Double(checked))
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    Text("Checked \(date.formatted(.relative(presentation: .named, unitsStyle: .wide)))")
-                        .foregroundStyle(.secondary)
-                        .id(context.date)
-                }
-            }
             if let group = snapshot.group {
-                Text(AccountText.plain(group)).foregroundStyle(.secondary)
+                Text(AccountText.plain(group)).foregroundStyle(R9.mut)
             }
             if let notice = snapshot.stateNotice ?? snapshot.recoveryNotice {
                 noticeRow(notice)
@@ -178,35 +187,77 @@ struct AccountPane: View {
             } else if model.sheet == nil, model.errorCode != nil {
                 noticeRow(AccountFailure.panelNotice(code: model.errorCode, text: model.errorText))
             }
+        } footer: {
+            Text(privacy)
         }
         if editable {
             Section("Plan") {
                 if let plan = snapshot.plan {
-                    if plan.status != "none" { Text(AccountText.plain(plan.name)) }
+                    if plan.status != "none" { LabeledContent("Current plan", value: AccountText.plain(plan.name)) }
                     if let notice = model.notice(for: plan) { noticeRow(notice) }
                 } else {
                     noticeRow(.init(text: "Choose a plan to sync through Apassy Connect.", action: .choosePlan))
                 }
             }
-            Section("Security") {
-                LabeledContent("Recovery code") {
-                    Button("Make a New Recovery Code…") { show(.newCode) }
+        }
+        Section("Devices") {
+            LabeledContent {
+                Button("Manage Devices…") { manageDevices() }
+            } label: {
+                let count = snapshot.devices.count
+                // An account that cannot be reached may have no list: no "0 devices".
+                Text(count == 0 ? "Devices of this account" : count == 1 ? "1 device" : "\(count) devices")
+                Text("Add a device to the account, or remove one.")
+            }
+        }
+        if editable {
+            Section("Account security") {
+                LabeledContent {
+                    Button("Make a New Code…") { show(.newCode) }
+                        .accessibilityLabel("Make a New Recovery Code")
+                } label: {
+                    Text("Recovery code")
+                    Text("For access if you lose every device.")
                 }
             }
-            Section("This Mac") {
-                LabeledContent("Sign out of this Mac") {
+            Section("Leave the account") {
+                LabeledContent {
                     Button("Sign Out…") { show(.signOut) }
+                } label: {
+                    Text("Sign out of this Mac")
+                    Text("Vaults stay on this Mac. Those on Apassy Connect stop syncing here.")
                 }
                 LabeledContent {
                     Button("Delete Account…", role: .destructive) { show(.delete) }
+                        .foregroundStyle(snapshot.sharedVaults > 0 ? R9.mut : R9.bad)
                         .disabled(snapshot.sharedVaults > 0)
                 } label: {
                     Text("Delete this account")
-                    if snapshot.sharedVaults > 0 {
-                        Text("Other people use a vault of this account. Remove the other people first.")
-                    }
+                    Text(snapshot.sharedVaults > 0
+                         ? "Other people use a vault of this account. Remove the other people first."
+                         : "The copies at Apassy Connect are deleted and the plan ends.")
                 }
             }
+        }
+    }
+
+    private var privacy: String { "Apassy Connect keeps only encrypted copies of your vaults." }
+
+    @ViewBuilder
+    private func identity(_ snapshot: AccountSnapshot) -> some View {
+        let name = snapshot.name.map(AccountText.plain) ?? "Your account"
+        if let checked = snapshot.checkedAt {
+            let date = Date(timeIntervalSince1970: Double(checked))
+            // Each minute, so the relative time stays correct.
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                R9Identity(
+                    symbol: "user-round", title: name,
+                    subtitle: "Checked \(date.formatted(.relative(presentation: .named, unitsStyle: .wide)))"
+                )
+                .id(context.date)
+            }
+        } else {
+            R9Identity(symbol: "user-round", title: name, subtitle: "")
         }
     }
 
@@ -233,7 +284,7 @@ struct AccountPane: View {
         VStack(alignment: .leading, spacing: DS.s1) {
             Text(notice.text)
             if let instruction = notice.instruction {
-                Text(instruction).foregroundStyle(.secondary).font(.callout)
+                Text(instruction).foregroundStyle(R9.mut).font(.callout)
             }
         }
         .fixedSize(horizontal: false, vertical: true)

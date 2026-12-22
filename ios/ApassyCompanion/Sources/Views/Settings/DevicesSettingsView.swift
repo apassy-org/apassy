@@ -4,7 +4,8 @@ import SwiftUI
 
 /// Settings > Devices: the sync of the vault (its state, "Sync now", the devices of the team, a new
 /// passphrase, the relay copy), the questions through the relay, the Mac on Wi-Fi (the
-/// companion), and Add Apple Watch (ADR 0039) when a watch with Apassy is paired.
+/// companion), and Add Apple Watch (ADR 0039) when a watch with Apassy is paired. The account and
+/// its devices are in Settings > Apassy Connect (`ConnectSettingsView`).
 ///
 /// Each route uses the words of `docs/design/devices-settings-mockup.html`: "via your Mac" for a
 /// node on the tailnet (a pinned relay), "via Apassy Connect" or "via your own server", and "Wi-Fi".
@@ -33,12 +34,6 @@ struct DevicesSettingsView: View {
                     }
                     .accessibilityIdentifier("devices.connect")
                 }
-                if root.isDemo {
-                    // The demo pairs nothing: no watch, no relay.
-                    Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
-                } else {
-                    AppleWatchRow()
-                }
                 if let ui {
                     Button("Open Requests", systemImage: "checkmark.circle") {
                         ui.tab = .decisions
@@ -54,7 +49,22 @@ struct DevicesSettingsView: View {
                         : DevicesFooter.text(wifiPaired: root.companionIsPaired)
                 )
             }
-            if !root.isDemo, ConnectDevicesText.shows(connect) {
+            if root.isDemo {
+                Section {
+                    // The demo pairs nothing: no watch, no relay.
+                    Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
+                } header: {
+                    Text("Apple Watch")
+                }
+            } else if AppleWatchLink.shared.isSupported {
+                Section {
+                    AppleWatchRow()
+                } header: {
+                    Text("Apple Watch")
+                }
+            }
+            // The line of a removal or an old account file names this page: its control is here too.
+            if !root.isDemo, ConnectDevicesText.stateLine(connect) != nil {
                 ConnectAccountSection(status: connect) { await loadConnect() }
             }
         }
@@ -84,7 +94,8 @@ struct DevicesSettingsView: View {
     }
 }
 
-/// "Apassy Connect" of Settings > Devices (plan s7 unit I3), only while this iPhone is a device of an
+/// Leaving Apassy Connect (plan s7 unit I3), in Settings > Apassy Connect, and in Settings > Devices
+/// while a removal or an old account file needs it. It shows only while this iPhone is a device of an
 /// account (also one that removed it, or one whose account file is from an earlier version of Apassy,
 /// which this iPhone must join again): the line of that state, one quiet line for the devices that
 /// this iPhone could not verify (or, when the signed device list itself did not verify, the line that
@@ -94,6 +105,7 @@ struct DevicesSettingsView: View {
 /// again.
 struct ConnectAccountSection: View {
     let status: ConnectStatus?
+    var header = ConnectDevicesText.header
     /// Reads `connect_status` again.
     let reload: () async -> Void
     @Environment(RootModel.self) private var root
@@ -121,10 +133,10 @@ struct ConnectAccountSection: View {
                 .disabled(working)
                 .accessibilityIdentifier("devices.connectForget")
             if let failure {
-                Text(verbatim: failure).font(.footnote).foregroundStyle(.red)
+                Text(verbatim: failure).font(.footnote).foregroundStyle(R9.bad)
             }
         } header: {
-            Text(verbatim: ConnectDevicesText.header)
+            Text(verbatim: header)
         } footer: {
             Text(verbatim: ConnectDevicesText.footer)
         }
@@ -258,7 +270,7 @@ struct AppleWatchRow: View {
 
     var body: some View {
         if watch.isSupported {
-            LabeledContent("Apple Watch", value: state)
+            LabeledContent("Status", value: state)
             if watch.isPaired, !watch.isWatchAppInstalled {
                 Text(verbatim: AppleWatchLink.installHint)
                     .font(.footnote)
@@ -401,7 +413,7 @@ private struct SyncSettingsSections: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     if let message = reconnectModel?.message {
-                        Text(message).font(.footnote).foregroundStyle(.red)
+                        Text(message).font(.footnote).foregroundStyle(R9.bad)
                     }
                 }
             } else {
@@ -446,7 +458,7 @@ private struct SyncSettingsSections: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 if let passphraseError {
-                    Text(passphraseError).font(.footnote).foregroundStyle(.red)
+                    Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
                 }
                 Button("Use the new passphrase") { takeNewPassphrase() }
                     .disabled(newPassphrase.isEmpty || working)
@@ -463,7 +475,7 @@ private struct SyncSettingsSections: View {
                 Button("Use the relay copy") { confirmingRelayCopy = true }
                     .disabled(working)
                 if let passphraseError {
-                    Text(passphraseError).font(.footnote).foregroundStyle(.red)
+                    Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
                 }
             } header: {
                 Text("The relay copy differs")

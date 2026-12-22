@@ -4,6 +4,18 @@ public struct CoreEvent: Codable, Sendable {
     public let topics: [String]
 }
 
+/// The unlock of the active vault that a request is made for (`unlock_id` of `session`).
+///
+/// A request can wait in a queue while the active vault changes, and another vault can have a
+/// credential with the same ID and revision. The transport reads this value before it queues the
+/// request, and the core refuses a write with `changed` after that unlock ended.
+///
+/// `MacCore` sets it to the last unlock that it read. A view that stays open during a switch, such
+/// as an editor, keeps `MacCore.activeUnlockID` from the time it read its record and sets it around the save.
+public enum VaultFence {
+    @TaskLocal public static var unlockID: String?
+}
+
 public protocol CoreTransport: Sendable {
     /// One consumer reads this stream. The C callback must copy the string,
     /// yield the copy to the continuation, and return immediately.
@@ -214,6 +226,14 @@ struct CoreEnvelope<Result> {
 extension CoreEnvelope: Encodable where Result: Encodable {}
 extension CoreEnvelope: Decodable where Result: Decodable {}
 
+private struct SessionUnlock: Decodable {
+    let unlockID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case unlockID = "unlock_id"
+    }
+}
+
 struct EmptyResult: Codable {}
 struct ItemList: Codable {
     let items: [ItemSummary]
@@ -222,6 +242,11 @@ struct ItemList: Codable {
 public actor MacCore {
     private let transport: any CoreTransport
     private let ownerCheckBroadcast: OwnerCheckBroadcast
+    /// The unlock of the active vault in the last session reply. It stays after a lock and during a
+    /// switch, so a write from before is refused instead of sent without a fence.
+    public private(set) var activeUnlockID: String?
+    private var lastSend: UInt64 = 0
+    private var lastSessionRead: UInt64 = 0
 
     public nonisolated var events: AsyncStream<String> { transport.events }
     public nonisolated var ownerChecks: AsyncStream<String> { ownerCheckBroadcast.subscribe() }
@@ -342,7 +367,7 @@ public actor MacCore {
         )
     }
 
-    private func send<Request: Encodable, Result: Decodable>(
+    func send<Request: Encodable, Result: Decodable>(
         _ request: Request, passphrase: VaultPassphrase?, changesSession: Bool, ownerCheck: Bool
     ) async throws -> Result {
         let encoder = JSONEncoder()
@@ -350,6 +375,8 @@ public actor MacCore {
         let data = try encoder.encode(request)
         if Task.isCancelled { throw CoreError.cancelled }
         let bytes = try passphrase?.append(to: data) ?? CoreRequestBytes(Array(data) + [0])
+        lastSend += 1
+        let started = lastSend
         let reply = try await exchange(bytes, changesSession: changesSession, ownerCheck: ownerCheck)
 
         let envelope: CoreEnvelope<Result>
@@ -358,9 +385,23 @@ public actor MacCore {
         } catch {
             throw CoreError.internal("Invalid core response.")
         }
-        if envelope.ok, let result = envelope.result { return result }
+        if envelope.ok, let result = envelope.result {
+            if Result.self == Session.self {
+                noteSession(reply, started: started, changesSession: changesSession)
+            }
+            return result
+        }
         if !envelope.ok, let error = envelope.error { throw error.error }
         throw CoreError.internal("Incomplete core response.")
+    }
+
+    /// Replies can arrive in another order than their requests. A read that started before the last
+    /// accepted one is old. A change is always newer than the reads that started before it ended.
+    private func noteSession(_ reply: String, started: UInt64, changesSession: Bool) {
+        guard changesSession || started > lastSessionRead else { return }
+        lastSessionRead = changesSession ? lastSend : started
+        let session = try? JSONDecoder().decode(CoreEnvelope<SessionUnlock>.self, from: Data(reply.utf8))
+        if let unlockID = session?.result?.unlockID { activeUnlockID = unlockID }
     }
 
     private func exchange(
@@ -372,7 +413,9 @@ public actor MacCore {
             if ownerCheck {
                 reply = try await transport.finishOwnerCheck(request)
             } else {
-                reply = try await transport.call(request)
+                reply = try await VaultFence.$unlockID.withValue(VaultFence.unlockID ?? activeUnlockID) {
+                    try await transport.call(request)
+                }
             }
             if !changesSession { try Task.checkCancellation() }
         } catch is CancellationError {

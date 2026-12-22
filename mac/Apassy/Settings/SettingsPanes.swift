@@ -9,23 +9,27 @@ struct GeneralPane: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Notifications") {
-                    Text(notifications.text).foregroundStyle(.secondary)
+                LabeledContent("Status") {
+                    Text(notifications.text).foregroundStyle(R9.mut)
                 }
                 if notifications.canAllow || notifications.canOpen || notifications.canRefresh {
-                    HStack {
-                        if notifications.canAllow {
-                            Button("Allow…") { Task { await model.notifications(.allow) } }
-                        }
-                        if notifications.canOpen {
-                            Button("Open System Settings…") { Task { await model.notifications(.open) } }
-                        }
-                        if notifications.canRefresh {
-                            Button("Check Again") { Task { await model.notifications(.refresh) } }
+                    LabeledContent("Permission") {
+                        HStack(spacing: DS.s2) {
+                            if notifications.canAllow {
+                                Button("Allow…") { Task { await model.notifications(.allow) } }
+                            }
+                            if notifications.canOpen {
+                                Button("Open System Settings…") { Task { await model.notifications(.open) } }
+                            }
+                            if notifications.canRefresh {
+                                Button("Check Again") { Task { await model.notifications(.refresh) } }
+                            }
                         }
                     }
                     .disabled(model.action != nil)
                 }
+            } header: {
+                Text("Notifications")
             } footer: {
                 if let detail = notifications.detail { Text(detail) }
             }
@@ -66,7 +70,7 @@ struct SecurityPane: View {
                 }
                 .disabled(model.action != nil || !security.lockAfter.storable)
             }
-            Section("Answers") {
+            Section("Owner checks") {
                 Picker(selection: Binding(
                     get: { security.askTouchID.value },
                     set: { value in Task { await model.setAskTouchID(value) } }
@@ -85,13 +89,17 @@ struct SecurityPane: View {
                 if !security.askTouchID.storable {
                     Text("Apassy cannot save this setting. Every time is active.")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
             }
-            Section {
-                LabeledContent("Passphrase") {
+            Section("Vault passphrase") {
+                LabeledContent {
                     Button("Change…") { present(.changePassphrase) }
+                        .accessibilityLabel("Change Passphrase")
                         .disabled(model.action != nil || !unlocked)
+                } label: {
+                    Text("Passphrase")
+                    Text("No one, including Apassy, can recover it.")
                 }
             }
         }
@@ -107,26 +115,36 @@ struct ApprovalsPane: View {
 
     var body: some View {
         Form {
-            Section {
-                HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Apassy decides")
-                        Text("Apassy can allow known requests without an owner check.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+            Section("Automatic decisions") {
+                LabeledContent {
+                    HStack(spacing: DS.s2) {
+                        Tag(text: approvals.text, tone: approvals.state == .ready ? .success : .neutral)
+                        if approvals.canStop {
+                            Button("Stop…") { confirmStop = true }
+                                .accessibilityLabel("Stop Automatic Decisions")
+                                .disabled(model.action != nil)
+                        } else if approvals.canStart {
+                            Button("Start") { Task { await model.setBouncer(true) } }
+                                .accessibilityLabel("Start Automatic Decisions")
+                                .disabled(model.action != nil)
+                        }
                     }
-                    .accessibilityElement(children: .combine)
-                    Spacer(minLength: DS.s2)
-                    Tag(text: approvals.text, tone: approvals.state == .ready ? .success : .neutral)
-                    if approvals.canStop {
-                        Button("Stop…") { confirmStop = true }
-                            .disabled(model.action != nil)
-                    } else if approvals.canStart {
-                        Button("Start") { Task { await model.setBouncer(true) } }
-                            .disabled(model.action != nil)
+                } label: {
+                    Text("Apassy decides")
+                    Text("Apassy can allow known requests without an owner check.")
+                }
+                LabeledContent {
+                    Text("Always asks").foregroundStyle(R9.mut)
+                } label: {
+                    Text("Production changes and deleting")
+                    Text(approvals.alwaysAsks)
+                }
+                if let learning = approvals.learning {
+                    LabeledContent("Learning") {
+                        Text("\(learning.active) active · \(learning.learning) need more answers")
+                            .foregroundStyle(R9.mut)
                     }
                 }
-                .accessibilityElement(children: .contain)
             }
             ModelInstallSection(progress: approvals.install, model: model)
             if let today = approvals.today {
@@ -134,10 +152,11 @@ struct ApprovalsPane: View {
                     metric("Decided by Apassy", today.byApassy)
                     metric("Asked you", today.asked)
                     metric("Failed", today.failed)
+                    LabeledContent("All decisions") {
+                        Button("Open History") { router.openHistory() }
+                    }
                 } header: {
                     Text("Today")
-                } footer: {
-                    Button("Open History") { router.openHistory() }.buttonStyle(.link)
                 }
             }
             if let reasons = approvals.reasons, !reasons.isEmpty {
@@ -145,22 +164,6 @@ struct ApprovalsPane: View {
                     ForEach(reasons.indices, id: \.self) { index in
                         metric(reasons[index].text, reasons[index].count)
                     }
-                }
-            }
-            if let learning = approvals.learning {
-                Section {
-                    LabeledContent("Learning") {
-                        Text("\(learning.active) active · \(learning.learning) need more answers")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            Section {
-                LabeledContent {
-                    Text("Always asks").foregroundStyle(.secondary)
-                } label: {
-                    Text("Production changes and deleting")
-                    Text(approvals.alwaysAsks)
                 }
             }
         }
@@ -174,7 +177,7 @@ struct ApprovalsPane: View {
 
     private func metric(_ label: String, _ count: Int) -> some View {
         LabeledContent(label) {
-            Text(count.formatted()).monospacedDigit().foregroundStyle(.secondary)
+            Text(count.formatted()).monospacedDigit().foregroundStyle(R9.mut)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
@@ -189,26 +192,33 @@ struct VaultPane: View {
 
     var body: some View {
         Form {
-            Section {
-                if let vault {
-                    LabeledContent("Vault", value: vault.name)
+            if let vault {
+                Section("Open vault") {
+                    LabeledContent("Name", value: vault.name)
+                    LabeledContent("Passphrase") {
+                        Button("Change…") { present(.changePassphrase) }
+                            .accessibilityLabel("Change Passphrase")
+                            .disabled(model.action != nil)
+                    }
                 }
-                LabeledContent("Backup") {
-                    Button("Backup…") { selectBackupDestination() }
-                        .disabled(model.action != nil || vault?.canBackUp != true)
-                }
-                LabeledContent("Restore") {
-                    Button("Restore…") { present(.restore) }
-                        .disabled(model.action != nil)
-                }
-                LabeledContent("Passphrase") {
-                    Button("Change Passphrase…") { present(.changePassphrase) }
-                        .disabled(model.action != nil || vault == nil)
-                }
-            } footer: {
-                Text("The vault locks after a backup.")
             }
             SyncSection()
+            Section("Backup") {
+                LabeledContent {
+                    Button("Back Up…") { selectBackupDestination() }
+                        .disabled(model.action != nil || vault?.canBackUp != true)
+                } label: {
+                    Text("Back up this vault")
+                    Text("The vault locks after a backup.")
+                }
+                LabeledContent {
+                    Button("Restore…") { present(.restore) }
+                        .disabled(model.action != nil)
+                } label: {
+                    Text("Restore a backup")
+                    Text("Apassy adds it as a new vault. Your open vault does not change.")
+                }
+            }
         }
         .formStyle(.grouped)
     }

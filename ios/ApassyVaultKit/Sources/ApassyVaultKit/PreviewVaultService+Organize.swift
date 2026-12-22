@@ -33,6 +33,8 @@ public struct PreviewOrganize: Sendable {
     /// The folders; `count` is computed when they are read.
     var folders: [Folder] = []
     var options: [UInt64: Options] = [:]
+    /// The public links and the people (`SharingPreview.swift`).
+    var sharing = PreviewSharing()
 
     public init() {}
 }
@@ -48,21 +50,21 @@ extension PreviewVaultService {
 
     // MARK: Helpers
 
-    private func requireFolder(_ uuid: String) throws {
+    func requireFolder(_ uuid: String) throws {
         guard organizeState.folders.contains(where: { $0.uuid == uuid }) else {
             throw VaultError(.notFound, "The folder is gone. Another device may have deleted it.")
         }
     }
 
     /// Put a credential in `folders`, the first folder first, as the core keeps `folder` and `folders`.
-    private func placeItem(_ id: UInt64, in folders: [String]) {
+    func placeItem(_ id: UInt64, in folders: [String]) {
         items[id]?.row.folders = folders
         items[id]?.row.folder = folders.first
     }
 
     private func depth(_ uuid: String?) -> Int { organizeState.folders.path(to: uuid).count }
 
-    private func subtree(_ uuid: String) -> Set<String> {
+    func subtree(_ uuid: String) -> Set<String> {
         var found: Set<String> = [uuid]
         var grew = true
         while grew {

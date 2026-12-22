@@ -64,7 +64,7 @@ struct DevicesPane: View {
                         }
                     }
                 } header: {
-                    Text(account?.snapshot == nil ? "Devices that can answer" : "Devices")
+                    R9SectionHeader(account?.snapshot == nil ? "Devices that can answer" : "Devices")
                 } footer: {
                     Text("Requests reach every connected device. The first answer wins.")
                 }
@@ -113,6 +113,8 @@ struct DevicesPane: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(R9.bg)
         } else if let failure = model.devicesFailure {
             ContentUnavailableView {
                 Text(failure.message)
@@ -121,9 +123,11 @@ struct DevicesPane: View {
                     model.clearDevicesFeedback()
                     Task { await model.loadDevices() }
                 }
+                .buttonStyle(R9SecondaryButtonStyle())
             }
+            .background(R9.bg)
         } else {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).background(R9.bg)
         }
     }
 
@@ -161,10 +165,10 @@ struct DevicesPane: View {
             }
         } label: {
             HStack(spacing: DS.s3) {
-                Tile(icon: (hostRow?.kind ?? .mac).settingsIcon, size: DS.s6)
+                Tile(icon: (hostRow?.kind ?? .mac).settingsIcon, size: 28, tint: R9.mut)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     Text(deviceDisplayText(device.name))
-                    Text("Syncs vaults").font(.callout).foregroundStyle(.secondary)
+                    Text("Syncs vaults").font(.callout).foregroundStyle(R9.mut)
                 }
             }
         }
@@ -228,11 +232,11 @@ private struct SettingsDeviceRow: View {
             }
         } label: {
             HStack(spacing: DS.s3) {
-                Tile(icon: row.kind.settingsIcon, size: DS.s6)
+                Tile(icon: row.kind.settingsIcon, size: 28, tint: R9.mut)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     Text(deviceDisplayText(row.name))
                     if !detail.isEmpty {
-                        Text(deviceDisplayText(detail)).font(.callout).foregroundStyle(.secondary)
+                        Text(deviceDisplayText(detail)).font(.callout).foregroundStyle(R9.mut)
                     }
                 }
             }
@@ -259,11 +263,15 @@ struct DeviceFeedback: View {
     let text: String
 
     var body: some View {
-        Text(text)
-            .font(.callout)
-            .foregroundStyle(Color.productionText)
-            .onAppear { AccessibilityNotification.Announcement(text).post() }
-            .id(text)
+        HStack(alignment: .top, spacing: DS.s1_5) {
+            Icon(name: "circle-alert", size: DS.signifier)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.callout)
+        .foregroundStyle(R9.bad)
+        .accessibilityElement(children: .combine)
+        .onAppear { AccessibilityNotification.Announcement(text).post() }
+        .id(text)
     }
 }
 
@@ -278,6 +286,8 @@ private struct DeviceRemoval: Identifiable {
         all ? "Remove all these devices?" : "Remove \(deviceDisplayText(rows.first?.name ?? "this device"))?"
     }
 
+    var icon: String { all ? "trash-2" : (rows.first?.kind.settingsIcon ?? "trash-2") }
+
     var consequence: String {
         if onlyThisMac { return "Only this Mac can answer afterwards." }
         return all ? "These devices can no longer answer requests." : "This device can no longer answer requests."
@@ -291,8 +301,7 @@ private struct RemoveDeviceSheet: View {
     @State private var selected: Set<String> = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s3) {
-            Text(removal.title).font(.headline)
+        DeviceFlowSheet(title: removal.title, icon: removal.icon) {
             Text(removal.consequence)
             ForEach(removal.watches) { watch in
                 Toggle("Also remove \(deviceDisplayText(watch.name))", isOn: Binding(
@@ -300,18 +309,16 @@ private struct RemoveDeviceSheet: View {
                     set: { if $0 { selected.insert(watch.id) } else { selected.remove(watch.id) } }
                 ))
             }
-            HStack {
-                Spacer()
+        } tray: {
+            HStack(spacing: DS.s2) {
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button(removal.all ? "Remove All" : "Remove", role: .destructive) {
                     remove(removal.watches.filter { selected.contains($0.id) })
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(R9PrimaryButtonStyle())
             }
         }
-        .padding(DS.s5)
-        .frame(width: DS.sheet)
     }
 }
 

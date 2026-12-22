@@ -6,62 +6,68 @@ struct RequestsRunRow: View {
     let session: SessionModel
     let run: PendingRun
     let now: Date
+    /// When the Mac ends the run, or nil when it did not say.
+    var deadline: Date?
     let hold: () -> Void
     let dismissReceipt: () -> Void
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var receipt: RequestsLocalReceipt
-
-    private var sending: Bool { receipt == .sending }
-    private var denied: Bool { receipt == .denied }
-    private var error: String? {
-        if case .failed(let message) = receipt { return message }
-        return nil
-    }
     @State private var tapGuard = AnswerGuard()
 
+    private var agent: String { AgentName.display(run.agent) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        R9Card {
             RequestsRowLink(route: .run(sourceID: session.requestSourceID, run: run)) {
                 RequestsRowSummary(
+                    tile: .symbol("terminal"),
                     title: run.envNames.isEmpty ? "Command request" : run.envNames.joined(separator: ", "),
-                    requester: AgentName.display(run.agent),
+                    requester: agent,
                     project: CommandDisplay.folderTail(run.cwd),
                     vault: nil,
-                    device: session.macName
+                    device: session.macName,
+                    deadline: receipt == .idle ? deadline : nil
                 ) {
-                    Text(CommandDisplay.line(run.command)).font(.callout.monospaced())
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !run.risk.isEmpty {
+                        Label {
+                            Text(verbatim: run.risk).foregroundStyle(R9.fg)
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(R9.warn)
+                                .accessibilityLabel("Warning")
+                        }
+                        .font(.subheadline)
+                    }
+                    if !run.purpose.isEmpty {
+                        Text(verbatim: "Purpose: \(run.purpose)")
+                            .font(.body).foregroundStyle(R9.fg).lineLimit(4)
+                    }
+                    Text(verbatim: CommandDisplay.line(run.command))
+                        .font(.footnote.monospaced()).foregroundStyle(R9.fg)
                 }
             }
-            if sending {
-                ProgressView("Sending denial…")
-            } else if denied {
-                Label("Denied · Confirmed by \(session.macName)", systemImage: "xmark.circle")
-                    .font(.subheadline.weight(.medium))
-                Text("Execution: Not reported").font(.footnote).foregroundStyle(.secondary)
-                Button("Done", action: dismissReceipt).buttonStyle(.bordered).frame(minHeight: 44)
-            } else {
-                if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
-                layout {
-                    Button("Deny", role: .destructive, action: deny)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .disabled(!session.canDenyFromList(run: run, now: now))
-                        .accessibilityLabel("Deny command requested by \(AgentName.display(run.agent))")
-                    NavigationLink("Review", value: DecisionRoute.run(sourceID: session.requestSourceID, run: run))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .accessibilityLabel("Review command requested by \(AgentName.display(run.agent))")
+            RequestsCardFooter {
+                RequestsDenialFooter(
+                    receipt: receipt, macName: session.macName, note: "Execution: Not reported",
+                    done: dismissReceipt
+                ) {
+                    DecisionButtonRow {
+                        Button("Deny", role: .destructive, action: deny)
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .disabled(!session.canDenyFromList(run: run, now: now))
+                            .accessibilityLabel("Deny command requested by \(agent)")
+                        NavigationLink("Review", value: DecisionRoute.run(sourceID: session.requestSourceID, run: run))
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .accessibilityLabel("Review command requested by \(agent)")
+                    }
                 }
-                .buttonStyle(.bordered)
             }
         }
-        .padding(.vertical, 4)
         .onAppear { tapGuard.arm(now: .now) }
         .onChange(of: run.digest) { _, _ in tapGuard.arm(now: .now) }
     }
 
     private func deny() {
-        guard tapGuard.accepts(now: .now), session.canDenyFromList(run: run, now: .now), !sending else { return }
+        guard tapGuard.accepts(now: .now), session.canDenyFromList(run: run, now: .now), receipt != .sending
+        else { return }
         hold()
         receipt = .sending
         Task {
@@ -73,6 +79,33 @@ struct RequestsRunRow: View {
                 receipt = .failed(error.localizedDescription)
                 AccessibilityNotification.Announcement(error.localizedDescription).post()
             }
+        }
+    }
+}
+
+/// The footer of a card that this iPhone can only deny over Wi-Fi: its answers, then the receipt.
+struct RequestsDenialFooter<Answers: View>: View {
+    let receipt: RequestsLocalReceipt
+    let macName: String
+    var note: String?
+    let done: () -> Void
+    @ViewBuilder let answers: () -> Answers
+
+    var body: some View {
+        switch receipt {
+        case .sending:
+            ProgressView("Sending denial…").font(.subheadline).frame(minHeight: 44)
+        case .denied:
+            DecisionOutcomeLabel(outcome: QuestionOutcome(text: "Denied · Confirmed by \(macName)", tone: .denied))
+            if let note { Text(verbatim: note).font(.footnote).foregroundStyle(R9.mut) }
+            Button("Done", action: done).buttonStyle(R9SecondaryButtonStyle())
+        case .failed(let message):
+            Text(verbatim: message).font(.footnote).foregroundStyle(R9.bad)
+            answers()
+            // The request can be gone on the Mac: without this the held card could never leave.
+            Button("Close", action: done).buttonStyle(DecisionTextButtonStyle())
+        case .idle:
+            answers()
         }
     }
 }

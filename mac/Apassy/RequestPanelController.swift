@@ -251,6 +251,11 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
             return false
         }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        // A held shortcut must not answer the next request or reach its default button.
+        if event.isARepeat {
+            if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53 { return true }
+            if event.keyCode == 51, modifiers == .command, !(panel.firstResponder is NSText) { return true }
+        }
         // A shortcut typed in the previous app must not answer or dismiss a request.
         // A click, keyboard navigation or an explicit summon gives the owner the shortcuts.
         if event.keyCode == 48, modifiers.isEmpty || modifiers == .shift { focusedForTouchOnly = false }

@@ -1,17 +1,27 @@
+import ApassyVaultKit
+import LocalAuthentication
 import SwiftUI
 
-/// The round tile of an agent: its first letter on its color, as in the mockup.
+// The parts of a decision card in design system 0.9 (screens 15 and 16): the Mac and the time left
+// in the navigation bar, the agent and the credential, a warning when there is one, the facts, and
+// the answers at a fixed place. Every request of an agent uses them, so each card reads the same.
+
+// MARK: Identity
+
+/// The tile of an agent: its first letter on its color.
 struct AgentAvatar: View {
     /// The name as the owner knows it (`AgentName.display`).
     let agent: String
     var large = false
 
+    @ScaledMetric(relativeTo: .headline) private var tileSize: CGFloat = 40
+
     private static let known: [String: Color] = [
         "Claude Code": Color(red: 0.85, green: 0.47, blue: 0.34),
         "Codex": Color(red: 0.06, green: 0.64, blue: 0.50),
-        "T3 Code": Color(red: 0.43, green: 0.35, blue: 0.90),
+        "T3 Code": R9.blue,
     ]
-    private static let palette: [Color] = [.indigo, .teal, .orange, .pink, .brown, .cyan]
+    private static let palette: [Color] = [R9.blue, .teal, .orange, .brown, .cyan]
 
     private var color: Color {
         if let color = Self.known[agent] { return color }
@@ -20,182 +30,483 @@ struct AgentAvatar: View {
     }
 
     var body: some View {
-        let side: CGFloat = large ? 72 : 38
-        Text(agent.first.map { String($0).uppercased() } ?? "?")
+        let side: CGFloat = large ? 72 : min(tileSize, 64)
+        Text(verbatim: agent.first.map { String($0).uppercased() } ?? "?")
             .font(.system(size: side * 0.42, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: side, height: side)
-            .background(color, in: .circle)
+            .background(color, in: .rect(cornerRadius: side / 4, style: .continuous))
             .accessibilityHidden(true)
     }
 }
 
-/// The top of a decision: the agent, the question in one sentence, the project and the time left.
-struct DecisionHeader: View {
-    let agent: String
-    let sentence: String
-    let detail: String?
-    /// When the answer is too late; nil hides the timer.
-    let deadline: Date?
+/// What the 40 pt tile of a request shows.
+enum DecisionTile {
+    /// A credential by its name: the artwork of a known service, else a key. The name says nothing
+    /// about the kind of the credential, so the tile does not claim one.
+    case credential(String)
+    /// A request about something else: a command, a connection.
+    case symbol(String)
+}
+
+struct DecisionTileView: View {
+    let tile: DecisionTile
+    @ScaledMetric(relativeTo: .headline) private var tileSize: CGFloat = 40
 
     var body: some View {
-        VStack(spacing: 8) {
-            AgentAvatar(agent: agent, large: true)
-            Text(sentence)
-                .font(.title2.bold())
-                .multilineTextAlignment(.center)
-            if detail != nil || deadline != nil {
-                HStack(spacing: 4) {
-                    if let detail { Text(detail) }
-                    if detail != nil, deadline != nil { Text("·") }
-                    if let deadline {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            Text("\(Decisions.clock(Decisions.secondsLeft(until: deadline, now: context.date))) left")
-                                .monospacedDigit()
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        switch tile {
+        case .credential(let name):
+            let style = ProviderTileStyle.of(provider: nil, title: name, kind: .custom)
+            if case .kind = style.mark {
+                symbol("key.horizontal.fill")
+            } else {
+                // `ProviderTile` is 38 pt and grows with the text itself.
+                ProviderTile(style: style, scale: 40 / 38)
             }
+        case .symbol(let name):
+            symbol(name)
         }
-        .frame(maxWidth: .infinity)
+    }
+
+    private func symbol(_ name: String) -> some View {
+        let side = min(tileSize, 64)
+        return Image(systemName: name)
+            .font(.system(size: side * 0.45, weight: .medium))
+            .foregroundStyle(R9.mut)
+            .frame(width: side, height: side)
+            .background(R9.raised, in: .rect(cornerRadius: side / 4, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// The top of a decision: the agent and what it asks for, the question in one sentence, and the
+/// environment. Production is a word in the warning color, never the color alone.
+struct DecisionHeader: View {
+    let agent: String
+    let tile: DecisionTile
+    let sentence: String
+    var detail: String?
+    var environment: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 16) {
+                AgentAvatar(agent: agent)
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(R9.mut)
+                    .accessibilityHidden(true)
+                DecisionTileView(tile: tile)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: sentence)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(R9.fg)
+                if detail != nil || environment != nil {
+                    DecisionSubtitle(detail: detail, environment: environment)
+                        .font(.callout)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
 }
 
-/// A small tag: "Production" in red, or a quiet one.
-struct DecisionTag: View {
-    let text: String
-    var tint: Color?
+/// "Read · Production": the description of a request, with the environment last.
+struct DecisionSubtitle: View {
+    var detail: String?
+    var environment: String?
+
+    /// "Production", and "Production?" while the owner did not confirm it.
+    static func isProduction(_ environment: String) -> Bool {
+        environment.localizedCaseInsensitiveContains("production")
+    }
 
     var body: some View {
-        Text(text)
-            .font(.caption.bold())
-            .foregroundStyle(tint ?? .secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background((tint ?? .secondary).opacity(0.12), in: .rect(cornerRadius: 7))
+        let first = Text(verbatim: detail ?? "").foregroundStyle(R9.mut)
+        if let environment {
+            let last = Text(verbatim: environment)
+                .foregroundStyle(Self.isProduction(environment) ? R9.warn : R9.mut)
+            if detail == nil { last } else { Text("\(first) · \(last)").foregroundStyle(R9.mut) }
+        } else {
+            first
+        }
     }
 }
 
-/// A command in a gray box, in the monospaced font, as `CommandDisplay` writes it.
+/// The time left. The digits change each second; VoiceOver reads the time of the end, so it does
+/// not speak a clock.
+struct DecisionClock: View {
+    let deadline: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let left = Decisions.secondsLeft(until: deadline, now: context.date)
+            HStack(spacing: 4) {
+                Image(systemName: "clock")
+                Text(verbatim: Decisions.clock(left)).monospacedDigit()
+            }
+            .font(.subheadline)
+            .foregroundStyle(left <= 30 ? R9.warn : R9.mut)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Expires at \(deadline.formatted(date: .omitted, time: .shortened))")
+    }
+}
+
+// MARK: Content
+
+/// A thin line between groups.
+struct DecisionDivider: View {
+    var body: some View {
+        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+    }
+}
+
+/// A message on its own background: a risk, a failure, or a state. The symbol and the words carry
+/// the meaning, not only the color.
+struct DecisionNotice: View {
+    enum Tone {
+        case warning
+        case failure
+        case plain
+    }
+
+    let tone: Tone
+    let title: String
+    var text: String?
+
+    private var ink: Color {
+        switch tone {
+        case .warning: R9.warn
+        case .failure: R9.bad
+        case .plain: R9.fg
+        }
+    }
+
+    private var fill: Color {
+        switch tone {
+        case .warning: R9.warningBg
+        case .failure: R9.dangerBg
+        case .plain: R9.raised
+        }
+    }
+
+    private var symbol: String {
+        switch tone {
+        case .warning: "exclamationmark.triangle"
+        case .failure: "xmark.octagon"
+        case .plain: "info.circle"
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Image(systemName: symbol)
+                .foregroundStyle(ink)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title).font(.callout.weight(.semibold)).foregroundStyle(ink)
+                if let text, !text.isEmpty {
+                    Text(verbatim: text).font(.subheadline).foregroundStyle(R9.fg)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(fill, in: .rect(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// One fact: its name on the left and its value on the right, or one under the other when the text
+/// is large. The value is never cut.
+struct DecisionFact: View {
+    let label: String
+    let value: String
+    var monospaced = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    init(_ label: String, _ value: String, monospaced: Bool = false) {
+        self.label = label
+        self.value = value
+        self.monospaced = monospaced
+    }
+
+    var body: some View {
+        let large = typeSize.isAccessibilitySize
+        let layout = large
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 16))
+        VStack(spacing: 0) {
+            layout {
+                Text(verbatim: label).foregroundStyle(R9.mut)
+                Text(verbatim: value)
+                    .font(monospaced ? .callout.monospaced() : .body)
+                    .foregroundStyle(R9.fg)
+                    .multilineTextAlignment(large ? .leading : .trailing)
+                    .frame(maxWidth: .infinity, alignment: large ? .leading : .trailing)
+                    .textSelection(.enabled)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
+            DecisionDivider()
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A named text of the agent or the owner, over the width of the card.
+struct DecisionText: View {
+    let label: String
+    let value: String
+
+    init(_ label: String, _ value: String) {
+        self.label = label
+        self.value = value
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            R9SectionHeader(label)
+            Text(verbatim: value)
+                .font(.body)
+                .foregroundStyle(R9.fg)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The whole command as `CommandDisplay` writes it, and the folder where it runs.
 struct DecisionCommand: View {
     let line: String
+    var folder: String?
 
     var body: some View {
-        Text(line)
-            .font(.callout.monospaced())
-            .textSelection(.enabled)
+        VStack(alignment: .leading, spacing: 12) {
+            row("terminal", line, "Command", R9.fg)
+            if let folder, !folder.isEmpty { row("folder", folder, "Folder", R9.mut) }
+        }
+    }
+
+    private func row(_ symbol: String, _ text: String, _ name: String, _ ink: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Image(systemName: symbol)
+                .foregroundStyle(R9.mut)
+                .frame(minWidth: 20)
+                .accessibilityLabel(name)
+            Text(verbatim: text)
+                .font(.callout.monospaced())
+                .foregroundStyle(ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: The page and its answers
+
+/// A decision as a full screen: the asking Mac and the time left in the bar, the content on one
+/// surface, and the answers at a fixed place at the bottom. At the accessibility text sizes the
+/// answers follow the content, so they do not cover the request.
+struct DecisionPage<Content: View, Actions: View>: View {
+    /// The name of the page for VoiceOver and the back button.
+    let title: String
+    /// The Mac that asks, as the visible title; nil shows `title`.
+    var device: String?
+    /// When the answer is too late; nil hides the time.
+    var deadline: Date?
+    var showsActions = true
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let actions: () -> Actions
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let inline = typeSize.isAccessibilitySize
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                content()
+                if showsActions, inline { DecisionBar(content: actions) }
+            }
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(.fill.tertiary, in: .rect(cornerRadius: 12))
+        }
+        .background(R9.bg)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if showsActions, !inline {
+                DecisionBar(content: actions)
+                    .padding(.horizontal, R9.inset)
+                    .padding(.bottom, 8)
+                    .background(R9.bg)
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let device {
+                ToolbarItem(placement: .principal) {
+                    Text(verbatim: device)
+                        .font(.headline)
+                        .foregroundStyle(R9.fg)
+                        .lineLimit(1)
+                        .accessibilityLabel("\(title), \(device)")
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+            if let deadline {
+                ToolbarItem(placement: .topBarTrailing) { DecisionClock(deadline: deadline) }
+                    .sharedBackgroundVisibility(.hidden)
+            }
+        }
     }
 }
 
-/// The fixed glass bar at the bottom of a decision (mockup screen 6): the main answer, then Deny
-/// and Allow Once, then a note.
+/// The answers of a decision under a thin line: the main answer first, then the denials.
 struct DecisionBar<Content: View>: View {
-    @ViewBuilder let content: Content
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(spacing: 8) { content }
-            .controlSize(.large)
-            .buttonBorderShape(.capsule)
-            .padding(12)
-            .glassEffect(.regular, in: .rect(cornerRadius: 32))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 4)
+        VStack(spacing: 8) {
+            DecisionDivider().padding(.bottom, 4)
+            content()
+        }
     }
 }
 
-/// The place of the bar once the owner cannot answer: how the decision ended.
-struct DecisionOutcomeBar: View {
+/// The denials, next to each other, or one under the other when the text is large.
+struct DecisionButtonRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        layout { content() }
+    }
+}
+
+/// An answer without a surface, as "Deny" under the main answer: red with the `.destructive` role.
+struct DecisionTextButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
+
+    private struct Label: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .font(.body)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(configuration.role == .destructive ? R9.bad : R9.mut)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: R9.buttonHeight)
+                .contentShape(.rect)
+                .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
+        }
+    }
+}
+
+/// How a decision ended, in words, with a symbol and a color.
+struct DecisionOutcomeLabel: View {
     let outcome: QuestionOutcome
 
     private var symbol: String {
         switch outcome.tone {
-        case .allowed: "checkmark.circle.fill"
-        case .denied: "xmark.circle.fill"
+        case .allowed: "checkmark.circle"
+        case .denied: "xmark.circle"
         case .neutral: "clock"
         }
     }
 
-    private var tint: Color {
+    private var ink: Color {
         switch outcome.tone {
-        case .allowed: .green
-        case .denied: .red
-        case .neutral: .clear
+        case .allowed: R9.ok
+        case .denied: R9.bad
+        case .neutral: R9.fg
         }
     }
 
     var body: some View {
-        Label(outcome.text, systemImage: symbol)
-            .font(.headline)
+        Label {
+            Text(verbatim: outcome.text)
+        } icon: {
+            Image(systemName: symbol)
+        }
+        .font(.callout.weight(.semibold))
+        .foregroundStyle(ink)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The outcome at the place of the answers, once the owner cannot answer.
+struct DecisionOutcomeBar: View {
+    let outcome: QuestionOutcome
+
+    private var fill: Color {
+        switch outcome.tone {
+        case .allowed: R9.successBg
+        case .denied: R9.dangerBg
+        case .neutral: R9.raised
+        }
+    }
+
+    var body: some View {
+        DecisionOutcomeLabel(outcome: outcome)
             .multilineTextAlignment(.center)
-            .padding(.horizontal, 24)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity)
-            .glassEffect(.regular.tint(tint.opacity(0.3)), in: .rect(cornerRadius: 32))
-            .padding(.horizontal, 12)
-            .padding(.bottom, 4)
-    }
-}
-
-extension View {
-    /// The look of a button of the bar: `.primary` filled, `.production` filled red, `.deny` red,
-    /// `.secondary` gray.
-    func decisionButton(_ role: DecisionButtonRole) -> some View {
-        buttonStyle(DecisionButtonStyle(role: role))
-    }
-}
-
-enum DecisionButtonRole {
-    case primary
-    /// The main answer that remembers a production credential.
-    case production
-    case deny
-    case secondary
-}
-
-/// A capsule of 50 pt with its own fill, so it shows on the glass of the bar as in the mockup:
-/// the accent (or red, for production) with white text, a light red with red text, or a light gray
-/// with the accent text.
-private struct DecisionButtonStyle: ButtonStyle {
-    let role: DecisionButtonRole
-    @Environment(\.isEnabled) private var isEnabled
-    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 50
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.body.weight(.semibold))
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .foregroundStyle(foreground)
             .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: height)
-            .background(background, in: .capsule)
-            .contentShape(.capsule)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.4)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: R9.buttonHeight)
+            .background(fill, in: .rect(cornerRadius: 12, style: .continuous))
     }
+}
 
-    private var foreground: Color {
-        switch role {
-        case .primary, .production: .white
-        case .deny: .red
-        case .secondary: .accentColor
+// MARK: Words of the answers
+
+/// The owner check of this iPhone, for the words on a button. It only names the check: the answer
+/// key asks for it, and it has no passcode fallback.
+enum OwnerCheckName {
+    static let current: (name: String, symbol: String) = {
+        let context = LAContext()
+        defer { context.invalidate() }
+        // The type is known only after this call, also when nothing is enrolled.
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.biometryType == .touchID ? ("Touch ID", "touchid") : ("Face ID", "faceid")
+    }()
+}
+
+/// The words of the answers to a question. The answer that goes out is `AnswerBar.Choice.answer`;
+/// only the label differs from the model's.
+@MainActor
+enum DecisionWords {
+    /// "Allow once with Face ID" only when the check always comes: with "Ask for Face ID" set to a
+    /// time in Settings, an answer to a routine request can use an earlier check.
+    static func label(_ choice: AnswerBar.Choice, card: QuestionCard, short: Bool = false) -> String {
+        switch choice.answer.kind {
+        case .approve, .approveOnce:
+            !short && QuestionsModel.asksEveryTime(card)
+                ? "Allow once with \(OwnerCheckName.current.name)" : "Allow once"
+        case .deny: "Deny"
+        case .denyWithComment: "Deny with comment"
+        default: choice.label
         }
     }
 
-    private var background: Color {
-        switch role {
-        case .primary: .accentColor
-        case .production: .red
-        case .deny: .red.opacity(0.12)
-        case .secondary: Color(.tertiarySystemFill)
-        }
+    /// The items that are production only because nobody said what they are.
+    static func unconfirmedNotice(_ card: QuestionCard) -> String? {
+        let names = card.question.items.filter(\.unconfirmed).map(\.name)
+        guard let first = names.first else { return nil }
+        return names.count == 1
+            ? "Apassy treats \(first) as production until you say what it is."
+            : "Apassy treats these as production until you say what they are: \(names.joined(separator: ", "))."
     }
 }

@@ -103,6 +103,12 @@ struct CompanionOnlyView: View {
                     .buttonStyle(.glass)
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
+                    .padding(.bottom, 8)
+                    // Opaque, so the page does not show through between the buttons.
+                    .background(R9.bg)
+                    .overlay(alignment: .bottom) {
+                        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+                    }
                 }
             }
             .companionPolling(root.companion)

@@ -35,10 +35,10 @@ struct SyncSection: View {
     var body: some View {
         if let model {
             let controls = model.syncControls
-            Section("Sync") {
+            Section {
                 if let snapshot = model.sync {
                     if snapshot.vaults.isEmpty {
-                        Text("No vaults").foregroundStyle(.secondary)
+                        Text("No vaults").foregroundStyle(R9.mut)
                     }
                     ForEach(snapshot.vaults) { row in
                         syncRow(row, model: model)
@@ -68,6 +68,8 @@ struct SyncSection: View {
                         }
                     }
                 }
+            } header: {
+                R9SectionHeader("Sync")
             }
             .task { await model.showSync() }
             .onDisappear {
@@ -135,6 +137,7 @@ struct SyncSection: View {
                 if options.shared {
                     Label { Text("This vault is shared. You cannot change this here yet.") } icon: { Icon(name: "users") }
                         .font(.callout)
+                        .foregroundStyle(R9.mut)
                 }
                 placePicker(row, model: model, options: options)
                 if controls.busy, entry == nil {
@@ -415,7 +418,7 @@ struct SyncDecisionSheet: View {
                     }
                     .keyboardShortcut(.cancelAction)
                     .disabled(controls.cancelling)
-                    if !controls.busy { confirmation }
+                    if !controls.busy { confirmation.buttonStyle(R9PrimaryButtonStyle()) }
                 }
             }
         }
@@ -463,7 +466,7 @@ struct SyncDecisionSheet: View {
 
     @ViewBuilder private func reviewContent(_ choice: SyncChoice) -> some View {
         Text(reviewSentence(choice))
-        if let at = choice.at { Text(syncDate(at)).font(.callout).foregroundStyle(.secondary) }
+        if let at = choice.at { Text(syncDate(at)).font(.callout).foregroundStyle(R9.mut) }
         if case .changed = review {
             Text("The copy changed. Review it again.").foregroundStyle(Color.warningText)
         } else if controls.failure?.code == "changed" {
@@ -478,11 +481,12 @@ struct SyncDecisionSheet: View {
                            role: option == "replace" ? .destructive : nil) {
                         resolve(option, choice: choice)
                     }
+                    .buttonStyle(R9SecondaryButtonStyle())
                     .disabled(controls.busy)
                     Text(option == "merge"
                          ? "Adds its changes. Conflicting versions are kept as copies."
                          : "Replaces the copy. Changes that exist only in the copy are lost.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(R9.mut)
                 }
             }
         }

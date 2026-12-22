@@ -38,6 +38,7 @@ impl State {
 pub(super) const OPS: &[&str] = &[
     "agents",
     "agent",
+    "agent_report",
     "agent_add",
     "agent_setup",
     "agent_setup_finish",
@@ -53,6 +54,14 @@ struct AgentId {
 struct AgentDetail {
     id: u64,
     since: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AgentReport {
+    /// The start of each local day, oldest first.
+    days: Vec<u64>,
+    /// The end of the last day. It is not part of the report.
+    until: u64,
 }
 
 #[derive(Deserialize)]
@@ -92,6 +101,10 @@ pub(super) fn call(state: &State, _host: &Mutex<Host>, op: &str, input: &str) ->
         "agent" => {
             let request: AgentDetail = parse(input)?;
             json!(desk.detail(request.id, request.since)?)
+        }
+        "agent_report" => {
+            let request: AgentReport = parse(input)?;
+            json!(desk.report(&request.days, request.until)?)
         }
         "agent_add" => {
             let add: AddAgent = parse(input)?;

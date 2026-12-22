@@ -6,27 +6,47 @@ struct LockedView: View {
     var automaticUnlock: Binding<AutomaticUnlock>?
 
     var body: some View {
-        ContentUnavailableView {
-            Label {
+        GeometryReader { window in
+            // The card is in the middle of the window, and scrolls when the window is too low for it.
+            ScrollView {
+                card
+                    .frame(maxWidth: 380)
+                    .padding(R9.inset)
+                    .frame(maxWidth: .infinity, minHeight: window.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .background(R9.bg)
+        .navigationTitle("All credentials")
+    }
+
+    private var card: some View {
+        R9Card {
+            HStack(spacing: DS.s3) {
+                R9Identity(symbol: "lock", title: title, subtitle: subtitle)
+                    .accessibilityAddTraits(.isHeader)
                 if model.isLocking {
-                    Text("Locking… Sending the last changes.")
-                } else {
-                    Text("\(model.session?.vault?.name ?? "Vault") is locked")
+                    Spacer(minLength: 0)
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityHidden(true)
                 }
-            } icon: {
-                Icon(name: "lock", size: 28)
             }
-        } description: {
+            .padding(.horizontal, R9.inset)
             if !model.isLocking {
-                Text("Agents’ requests wait until you unlock.")
-            }
-        } actions: {
-            if !model.isLocking {
+                Rectangle().fill(R9.stroke).frame(height: 1)
                 UnlockView(model: model, offersSyncedVaults: true, automaticUnlock: automaticUnlock)
+                    .padding(R9.inset)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .navigationTitle("All credentials")
+    }
+
+    private var title: String {
+        model.isLocking ? "Locking…" : "\(model.session?.vault?.name ?? "Vault") is locked"
+    }
+
+    private var subtitle: String {
+        model.isLocking ? "Sending the last changes." : "Agents’ requests wait until you unlock."
     }
 }
 

@@ -1,8 +1,8 @@
 import ApassyCompanionKit
 import SwiftUI
 
-/// The runs that wait, then the open access requests. `CompanionView` puts it under the
-/// floating status capsule.
+/// The runs that wait, then the open access requests, as the cards of Requests. `CompanionView`
+/// puts it under the floating status capsule.
 struct InboxView: View {
     let session: SessionModel
     /// The run in the sheet. It is a copy of the run as the owner opened it.
@@ -10,6 +10,8 @@ struct InboxView: View {
 
     var body: some View {
         content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(R9.bg)
             .sheet(item: $opened) { run in
                 RunDetailView(session: session, run: run)
             }
@@ -34,22 +36,22 @@ struct InboxView: View {
     }
 
     private var list: some View {
-        List {
+        RequestsList {
             if !session.runs.isEmpty {
-                Section(header("Waiting for you")) {
-                    ForEach(session.runs) { run in
-                        Button {
-                            opened = run
-                        } label: {
+                R9SectionHeader(header("Waiting for you"))
+                ForEach(session.runs) { run in
+                    R9Card {
+                        Button { opened = run } label: {
                             RunRow(run: run, timeout: session.approvalTimeout, fetchedAt: session.fetchedAt)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(RequestsRowButtonStyle())
                     }
                 }
             }
             if !session.accessRequests.isEmpty {
-                Section(header("Access requests")) {
-                    ForEach(session.accessRequests) { request in
+                R9SectionHeader(header("Access requests"))
+                ForEach(session.accessRequests) { request in
+                    R9Card {
                         AccessRequestRow(request: request, isDenying: session.denying.contains(request.id)) {
                             Task { await session.deny(request) }
                         }
@@ -88,7 +90,6 @@ struct ConnectionUnavailableView: View {
         }
     }
 
-    /// The buttons are in the content, not in a floating bar, so they are not glass.
     private func unavailable(
         _ title: String, _ symbol: String, _ message: String?, showsSettings: Bool = false,
         showsForget: Bool = false
@@ -99,16 +100,16 @@ struct ConnectionUnavailableView: View {
             Text(message ?? "")
         } actions: {
             Button("Try again") { Task { await session.refresh() } }
-                .buttonStyle(.bordered)
+                .buttonStyle(RequestsLinkButtonStyle())
             if showsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(RequestsLinkButtonStyle())
             }
             if showsForget {
                 ForgetMacButton(session: session)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(RequestsLinkButtonStyle())
             }
         }
     }

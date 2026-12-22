@@ -21,6 +21,18 @@ All requests include `op`. The table shows the other fields. Unknown fields fail
 | `link_revoke` | `{"uuid":"l1"}` or `{"link_id":"<32 lowercase hex>"}` | Link attempt. |
 | `link_attempt` | `{"attempt":4}` | Link attempt. |
 | `link_copy` | `{"uuid":"l1"}` | `{"clear_in":120}` |
+| `people` | None | See [People of a vault](#people-of-a-vault). |
+| `people_refresh` | None | `{}`. The read runs in the background. |
+| `people_share` | `{"account_id":"…"}` | Step |
+| `people_stop` | `{"account_id":"…"}` | Step |
+| `people_accept` | `{"code":"…"}` | Step |
+| `people_join` | `{"team_id":"…","owner":"<account ID>"}` | Step |
+| `people_confirm` | `{"attempt":4,"matches":true}` | `{}` |
+| `people_cancel` | `{"attempt":4}` | `{}` |
+| `people_code_copy` | `{"attempt":4}` | `{"clear_in":120}` |
+
+All operations here use the active vault. For a credential of an additional vault, first call
+[`multi_vault_activate`](session.md#change-the-active-vault).
 
 Folders can contain other folders. Counts include credentials in subfolders and archived
 credentials, as the native credential list does. Each credential counts once. A null parent means the top level. For a credential move, null `from` replaces
@@ -59,6 +71,46 @@ directly to the pasteboard. Rust clears the pasteboard after 120 seconds or on a
 session change if it still contains that copy. The `items` event contains only
 topics. It signals folder changes and link updates.
 
+## People of a vault
+
+A person gets synced access to the whole vault through Apassy Connect
+([contract](../connect-account-v1.md), section 16). There is no synced access to one folder or one
+credential. A public link is a copy, not synced access.
+
+`people` does no network call. It returns:
+
+| Field | Value |
+| --- | --- |
+| `account` | As in `links`. |
+| `scope` | `none` (the vault does not sync with this account), `own` (this account shares it), or `joined` (another account shares it with this one). |
+| `checked_at`, `refreshing`, `error` | The time of the last read (`null` before the first one), whether a read runs, and why the last one failed. After a failed read the earlier rows stay: show `error` with them. |
+| `people` | Rows with `account_id`, `name` (from the verified device list, can be empty), `hint` (the name at Connect, not verified), `you`, `role` (`owner` or `member`), `state`, and `can_stop`. |
+| `invite` | The other people of the family or team: `account_id`, `name`, and `known` (no code is necessary). `null` means not known, or not a vault of this account. |
+| `offers` | Vaults that other accounts offer: `team_id`, `owner`, `owner_name`, and nullable `vault_name`. |
+| `step` | The current step, or `null`. |
+
+The `state` of a person is `joined`, `not_joined`, `not_accepted`, `reset` (the account changed its
+keys and must be verified again), or `unknown` (no read yet).
+
+A step has `attempt`, `action` (`share`, `stop`, `accept`, or `join`), `person`, `state`, and the
+nullable `expires_at`, `words`, `device`, `code` (an error code), and `message`.
+
+| `state` | Meaning |
+| --- | --- |
+| `working` | The core asks Connect. |
+| `code` | `share` only. The other person must enter the share code. No reply has the code: `people_code_copy` copies it. |
+| `words` | Both people compare `words`. Answer with `people_confirm`. |
+| `checking` | The owner check is open. |
+| `sending` | The step is sent. `people_cancel` returns `busy`. |
+| `done`, `failed` | The end. `failed` has `code` and `message`. |
+
+`share` with a `known` person, `stop`, and `join` have no code and no words. **Each of the four
+actions needs a fresh owner check** with subject `sharing` for its exact action. `matches: true` is
+not that check: the check comes after it. `matches: false` ends the step with `words_mismatch`, and
+nothing is shared. A `join` gives access only; the owner then opens the copy of the vault from
+Connect. The end of the vault session cancels the step. One people step or link attempt runs at a
+time. People changes send the `connect` event, not `items`.
+
 ## Errors
 
 General errors are `invalid_input`, `no_vault`, `locked`, `not_found`,
@@ -68,3 +120,15 @@ General errors are `invalid_input`, `no_vault`, `locked`, `not_found`,
 `create_limit`, `mail_unavailable`, `no_links`, `not_saved`, `not_made`,
 `not_maker`, `not_confirmed`, `no_account`, `signed_out`, `offline` and
 `connect`. An invalid expiry returns `invalid_input`.
+
+The people operations and the `code` of a step use the same codes, and also:
+
+| Code | Cause |
+| --- | --- |
+| `not_synced` | The vault does not sync with this account. |
+| `not_owner` | Another account shares this vault, so only that account can change its people. |
+| `not_found` | The person has no access, or the attempt is not in the necessary state. |
+| `expired` | The code or the words expired. Start again. |
+| `invalid_code` | The code or the offer cannot be used. |
+| `words_mismatch` | The words did not match. |
+| `plan_required`, `not_in_group` | Connect refused the share. |

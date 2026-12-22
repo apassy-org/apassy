@@ -123,11 +123,43 @@ pub fn field_role(name: &str, secret: bool) -> &'static str {
     }
 }
 
+/// The marker in `service` and the secret field of a file (the vault's
+/// `types/file_item.rs`).
+const FILE_MARKER: &str = "File";
+const FILE_CONTENTS_FIELD: &str = "file_data";
+
+/// Whether `field` holds the contents of a file: the secret `file_data` of a custom item
+/// whose plain `service` is exactly the marker. The same field of another item is an
+/// ordinary secret. It reads the short marker only, never the contents.
+fn is_file_contents(
+    vault: &Vault,
+    details: &ItemDetails,
+    field: &FieldSummary,
+) -> CoreResult<bool> {
+    if details.summary.kind != CredentialKind::Custom
+        || !field.secret
+        || field.name != FILE_CONTENTS_FIELD
+        || !details
+            .fields
+            .iter()
+            .any(|field| field.name == "service" && !field.secret)
+    {
+        return Ok(false);
+    }
+    Ok(plain(vault, details.summary.id, "service")? == FILE_MARKER)
+}
+
 /// An imported field can keep a custom title. An explicit TOTP URI still gives it
-/// the code role. The setup value stays in the core's erasing buffer.
-fn stored_field_role(vault: &Vault, id: u64, field: &FieldSummary) -> CoreResult<&'static str> {
+/// the code role. The setup value stays in the core's erasing buffer. The contents of a
+/// file are never a setup value, and they can have megabytes, so a list does not read them.
+fn stored_field_role(
+    vault: &Vault,
+    details: &ItemDetails,
+    field: &FieldSummary,
+) -> CoreResult<&'static str> {
     let role = field_role(&field.name, field.secret);
-    if field.secret && role == "other" {
+    if field.secret && role == "other" && !is_file_contents(vault, details, field)? {
+        let id = details.summary.id;
         let value = vault.reveal(id, &field.name)?;
         if is_totp_uri(value.expose()) {
             return Ok("totp");
@@ -141,7 +173,7 @@ fn stored_field_role(vault: &Vault, id: u64, field: &FieldSummary) -> CoreResult
 pub fn totp_fields(vault: &Vault, details: &ItemDetails) -> CoreResult<Vec<String>> {
     let mut names = Vec::new();
     for field in ordered(details) {
-        if stored_field_role(vault, details.summary.id, field)? == "totp" {
+        if stored_field_role(vault, details, field)? == "totp" {
             names.push(field.name.clone());
         }
     }
@@ -334,7 +366,7 @@ fn row_of(vault: &Vault, context: &Context, details: &ItemDetails) -> CoreResult
     }
     let mut has_totp = false;
     for field in &details.fields {
-        if stored_field_role(vault, id, field)? == "totp" {
+        if stored_field_role(vault, details, field)? == "totp" {
             has_totp = true;
             break;
         }
@@ -424,7 +456,7 @@ pub fn detail(vault: &Vault, id: u64) -> CoreResult<Detail> {
             } else {
                 Some(plain(vault, id, &field.name)?)
             },
-            role: stored_field_role(vault, id, field)?,
+            role: stored_field_role(vault, &details, field)?,
             custom: custom_detail_label(&field.name).is_some(),
         });
     }

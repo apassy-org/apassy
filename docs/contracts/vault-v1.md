@@ -165,6 +165,7 @@ Draft title: 1 to 128 bytes after trim. Notes: at most 8192 bytes.
 At most 32 tags, each 1 to 64 bytes. At most 64 uniquely named fields.
 Field names: 1 to 64 bytes, ASCII letters, digits, and underscores. Field values: at most 65536 bytes.
 A stored payload must not exceed 1048576 bytes. Reject excessive input, do not truncate it.
+The contents of a file are the one exception. See "File contents".
 
 Required fields are case-sensitive:
 
@@ -183,6 +184,48 @@ Search returns at most 1000 summaries. If the matching result exceeds that limit
 Invalid draft changes leave the previous item intact. Update and delete require the current revision.
 An update cannot change the item category. A different category returns `InvalidInput` without a stored change.
 IDs are positive and are not reused after deletion. Revisions increase on item edits, not reveals or searches.
+
+## File contents
+
+The apps store a file (design R9) as a Custom item. The vault adds no kind, column, table, or schema version for it.
+One value can be longer than 65536 bytes when all of these are true (`src/vault/types/file_item.rs`):
+
+- The kind is Custom, and the item has no passkey fields.
+- The field `service` is not secret, and its value is exactly `File`.
+- The value is in the field `file_data`, and that field is secret.
+- The value is canonical standard Base64 with padding and without line breaks, of at most 2097152 decoded bytes (2796204 characters).
+
+Each other field of the item keeps the limit of 65536 bytes. The item without its contents keeps the limit of 1048576 bytes.
+A `file_data` value of at most 65536 bytes is an ordinary value: the vault does not check its Base64.
+`add`, `add_in_folder`, `update`, and a transfer between vaults accept long contents. An update that drops the marker while the contents stay long returns `InvalidInput`, and the stored item does not change.
+`add_detected`, `add_detected_all`, and the answers to agent requests refuse them, also with the marker. Imports and the values that an agent writes keep their own limits of at most 65536 bytes.
+The contents are a secret field: search, details, history, and Debug never have them. The file name is a hidden detail for the same reason.
+The contents of a file never go to a process variable, at any length. `set_env_binding` and `set_env_binding_with` return `InvalidInput` for `file_data` of an item with the marker. A stored binding to it, from an older version or a synced copy, gives no variable.
+
+### File budget
+
+The files of one vault have at most 25165824 bytes (24 MiB) of contents together, counted as stored Base64. That is 18 MiB of decoded files, for example 8 files of exactly 2 MiB.
+Each Custom item with the marker and a secret `file_data` counts, also a small file, an archived item, and a conflict copy.
+`add`, `add_in_folder`, `update`, and the destination of a transfer check the budget in their write transaction (`check_file_budget`). A write that goes over it returns `InvalidInput` and changes nothing.
+A transfer checks the budget of the destination before the owner approves it, and again in the commit. Without room it is refused with `files_full` ([transfer values](vault-transfer.md#failure)), and both vaults stay as they are. The check in the write transaction remains as a backstop. A transfer that finishes an earlier one writes no contents, so the budget never stops it. A storage error stays a storage error.
+Contents that do not grow always pass, also in a vault over the budget. So the owner can rename, edit, and shrink each file, and can delete it.
+The check asks SQLite for the stored sizes and does not read the contents.
+
+Sync sends the whole vault as one encrypted SQLite file, and the relay and the apps refuse a copy over 64 MiB. Then no change of the vault syncs until the owner deletes items.
+The copy has the Base64 as it is, without a second encoding. With the page overhead of SQLCipher (4012 of 4096 bytes hold contents), a full budget takes about 24.5 MiB.
+Two devices that each fill the budget before they sync merge into about 49 MiB. That leaves about 15 MiB for all other data.
+
+A merge never checks the budget: a refused merge would stop the sync. The budget changes no table, schema version, or copy format, so other versions read and write the same copies.
+
+Limits that remain:
+
+- The budget is not a guarantee of the 64 MiB. Three or more devices that fill it before they sync, conflict copies, versions without the budget, or many large ordinary items can still go over it.
+- `add_detected` and answers to agent requests accept at most 65536 bytes per value and do not check the aggregate budget. Merging duplicates checks the budget before replacing the retained item.
+- `InvalidInput` covers multiple causes. The file editors mention the aggregate limit as a possible cause.
+- A transfer checks the budget at the commit. The preview does not show the refusal.
+- A relay can have a smaller `sync_bytes` than 64 MiB. The vault does not know that value.
+- A merge holds the values of both copies in memory, and it accepts a copy without a check of the value sizes.
+- Versions up to 0.5.28 keep, sync, and show a file with long contents, but they refuse each edit of that item with `InvalidInput`.
 
 ## Storage and lifecycle
 

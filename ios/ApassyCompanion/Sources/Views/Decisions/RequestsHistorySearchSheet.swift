@@ -6,12 +6,13 @@ struct RequestsHistorySearchSheet: View {
     let model: QuestionsModel
     @Binding var query: String
     @Binding var filter: RequestHistoryPresentation.Filter
+    var scope: RequestsVaultScope?
 
     var body: some View {
         NavigationStack {
-            RequestsHistoryList(model: model, query: query, filter: filter)
+            RequestsHistoryList(model: model, query: query, filter: filter, scope: scope)
                 .accessibilityIdentifier("requests.history.searchResults")
-                .navigationTitle("Search History")
+                .navigationTitle(scope.map { "Search \($0.name) History" } ?? "Search History")
                 .navigationBarTitleDisplayMode(.inline)
                 .searchable(text: $query, prompt: "Search history")
                 .searchPresentationToolbarBehavior(.avoidHidingContent)
@@ -28,8 +29,14 @@ struct RequestsHistorySearchSheet: View {
                     }
                 }
                 .navigationDestination(for: DecisionRoute.self) { route in
-                    if case .history(let id) = route {
+                    switch route {
+                    case .history(let id):
                         RequestHistoryDetailView(model: model, entryID: id)
+                    case .access(let identity, history: true):
+                        AccessRequestDetailView(model: model.access, identity: identity, history: true)
+                    default:
+                        // History links to nothing that can be answered.
+                        ContentUnavailableView("Request unavailable", systemImage: "clock")
                     }
                 }
         }

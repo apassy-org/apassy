@@ -1,12 +1,13 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Settings: General, Devices, Security, and Advanced, the four groups of the Mac Settings window
-/// (ADR 0026 §3 and §8). Each group is a page of its own; the root shows the groups and the state
-/// of the devices.
+/// Settings: Apassy Connect first, then the groups of the Mac Settings window (ADR 0026 §3 and §8).
+/// Each group is a page of its own; the root shows the groups and the state of the connections.
 struct SettingsView: View {
     /// A group page of Settings.
     enum Page: String, Hashable {
+        /// The Apassy Connect account of this iPhone: join, plan, devices, and leave.
+        case connect
         case general
         case agents
         case devices
@@ -29,30 +30,34 @@ struct SettingsView: View {
         NavigationStack(path: $path) {
             Form {
                 Section {
+                    NavigationLink(value: Page.connect) {
+                        SettingsGroupRow(
+                            title: "Apassy Connect", detail: "Account, plan, and devices",
+                            symbol: "person.crop.circle", ink: R9.link, fill: R9.selection)
+                    }
+                    .accessibilityIdentifier("settings.connect")
+                }
+                Section {
                     NavigationLink(value: Page.general) {
                         SettingsGroupRow(
-                            title: "General", detail: "Vault, import, AutoFill", symbol: "gearshape.fill",
-                            tint: .gray)
-                    }
-                    NavigationLink(value: Page.agents) {
-                        SettingsGroupRow(
-                            title: "Agent Access", detail: "Permissions and exceptions", symbol: "cpu",
-                            tint: .indigo)
-                    }
-                    NavigationLink(value: Page.devices) {
-                        SettingsGroupRow(
-                            title: "Devices", detail: "Questions go to every device", symbol: "laptopcomputer",
-                            tint: .blue)
+                            title: "General", detail: "Notifications, vault, AutoFill", symbol: "gearshape")
                     }
                     NavigationLink(value: Page.security) {
                         SettingsGroupRow(
-                            title: "Security", detail: "Face ID, auto-lock, clipboard", symbol: "lock.fill",
-                            tint: .green)
+                            title: "Security", detail: "Face ID, auto-lock, clipboard", symbol: "lock",
+                            ink: R9.ok, fill: R9.successBg)
+                    }
+                    NavigationLink(value: Page.devices) {
+                        SettingsGroupRow(
+                            title: "Devices", detail: "Sync, approvals, Apple Watch", symbol: "laptopcomputer.and.iphone")
+                    }
+                    NavigationLink(value: Page.agents) {
+                        SettingsGroupRow(
+                            title: "Agent Access", detail: "Permissions and exceptions", symbol: "cpu")
                     }
                     NavigationLink(value: Page.advanced) {
                         SettingsGroupRow(
-                            title: "Advanced", detail: "Version, licenses, demo", symbol: "slider.horizontal.3",
-                            tint: .indigo)
+                            title: "Advanced", detail: "Version, licenses, demo", symbol: "slider.horizontal.3")
                     }
                 }
                 Section {
@@ -65,7 +70,7 @@ struct SettingsView: View {
                     MacPairingRow()
                     QuestionsStateRow()
                 } header: {
-                    Text("Devices")
+                    Text("Status")
                 }
             }
             .navigationTitle("Settings")
@@ -77,6 +82,7 @@ struct SettingsView: View {
             }
             .navigationDestination(for: Page.self) { group in
                 switch group {
+                case .connect: ConnectSettingsView(close: dismiss)
                 case .general: GeneralSettingsView(close: dismiss)
                 case .agents:
                     AgentsView(
@@ -89,6 +95,7 @@ struct SettingsView: View {
                 }
             }
         }
+        .tint(R9.link)
         // Own the feed for the whole access flow, including a pushed agent detail.
         .task(id: path.contains(.agents) && CoverPolicy.polls(in: AppPhase(scenePhase))) {
             if path.contains(.agents), CoverPolicy.polls(in: AppPhase(scenePhase)),
@@ -100,7 +107,7 @@ struct SettingsView: View {
         .task { if LaunchRoutes.enabled(isDemo: root.isDemo) { openFromLaunchArgument() } }
     }
 
-    /// `-ApassyOpen settings:general|devices|security|advanced`: a group page of Settings (the
+    /// `-ApassyOpen settings:connect|general|devices|security|advanced`: a group page of Settings (the
     /// Simulator, and the demo of any build).
     private func openFromLaunchArgument() {
         guard let route = UserDefaults.standard.string(forKey: "ApassyOpen"),
@@ -111,29 +118,146 @@ struct SettingsView: View {
     }
 }
 
-/// A group on the Settings root: its symbol in a colored square, its name, and what it holds.
+/// Settings > Apassy Connect: the account of this iPhone in one place. It joins the account of the
+/// Mac with a code, shows the plan as text (`ConnectPlanSection`), names the devices, and leaves the
+/// account (`ConnectAccountSection`). An iPhone never creates an account and never leads to a
+/// purchase (plan s7 section 6): both stay in Apassy on the Mac.
+struct ConnectSettingsView: View {
+    /// Closes the Settings sheet (`dismiss` here would only go back to the root).
+    let close: DismissAction
+    @Environment(RootModel.self) private var root
+    @State private var status: ConnectStatus?
+    @State private var failed = false
+
+    var body: some View {
+        Form {
+            Section {
+                R9Identity(symbol: "person.crop.circle", title: title, subtitle: subtitle)
+                if canJoin {
+                    Button("Join with a Code from Your Mac", systemImage: "qrcode.viewfinder") { join() }
+                        .accessibilityIdentifier("connect.join")
+                }
+                if status == nil, failed {
+                    Button("Try Again", systemImage: "arrow.clockwise") { Task { await load() } }
+                }
+            } footer: {
+                Text(
+                    canJoin
+                        ? "On your Mac, open Apassy › Settings › Devices › Add Device… › Mac or Linux Computer. That code adds this iPhone to the account too. Apassy Connect keeps only encrypted copies of your vaults."
+                        : "Apassy Connect keeps only encrypted copies of your vaults.")
+            }
+            if isMember {
+                ConnectPlanSection(status: status, failed: failed)
+            }
+            Section {
+                ForEach(verifiedDevices, id: \.deviceID) { device in
+                    LabeledContent {
+                        if device.isThisDevice { Text("This iPhone") }
+                    } label: {
+                        Label(device.name, systemImage: Self.symbol(device.platform))
+                    }
+                }
+                NavigationLink(value: SettingsView.Page.devices) {
+                    Label("Sync and Approvals", systemImage: "arrow.triangle.2.circlepath")
+                }
+            } header: {
+                Text("Devices")
+            } footer: {
+                if isMember { Text("To remove another device, use Apassy on your Mac.") }
+            }
+            if ConnectDevicesText.shows(status) {
+                ConnectAccountSection(status: status, header: "Leave the account") { await load() }
+            }
+        }
+        .navigationTitle("Apassy Connect")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    /// This iPhone is a device of the account now: not removed, and with no old account file.
+    private var isMember: Bool {
+        status.map { $0.state == .account && !$0.removed && !$0.joinAgain } ?? false
+    }
+
+    /// A join works only without an account file; after a removal the owner forgets the account first.
+    private var canJoin: Bool { status?.state == ConnectStatus.State.none }
+
+    /// Only the devices of the signed list. `ConnectAccountSection` counts the others and names none.
+    private var verifiedDevices: [ConnectDevice] {
+        isMember ? (status?.devices ?? []).filter(\.verified) : []
+    }
+
+    private var title: String {
+        if isMember { return "Connected on this iPhone" }
+        if canJoin { return "Not connected" }
+        if status != nil { return "Join the account again" }
+        return failed ? "Not available" : "Checking your account"
+    }
+
+    private var subtitle: String {
+        if isMember { return status?.deviceName.map { "Listed as “\($0)”" } ?? "" }
+        if canJoin { return "Join the account of your Mac to sync through Apassy Connect." }
+        if status != nil { return "Forget this iPhone below, then use a new code from your Mac." }
+        return failed ? "Apassy could not read the account of this iPhone." : ""
+    }
+
+    private static func symbol(_ platform: String) -> String {
+        switch platform {
+        case "iphone": "iphone"
+        case "mac": "laptopcomputer"
+        default: "desktopcomputer"
+        }
+    }
+
+    /// The one join flow of the app: it reads the code, and the six words confirm the account.
+    private func join() {
+        guard !root.isDemo else { return root.showNotAvailableInDemo() }
+        close()
+        root.addVault()
+        root.joinTeam()
+    }
+
+    private func load() async {
+        // The demo has no account: the page says so and asks nothing.
+        guard !root.isDemo, let service = root.vault?.service else {
+            status = ConnectStatus(state: .none)
+            return
+        }
+        do {
+            status = try await service.connectStatus()
+            failed = false
+        } catch {
+            failed = true
+        }
+    }
+}
+
+/// A group on the Settings root: its symbol in a quiet tile, its name, and what it holds.
 private struct SettingsGroupRow: View {
     let title: String
     let detail: String
     let symbol: String
-    let tint: Color
-    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 30
+    var ink = R9.fg
+    var fill = R9.raised
+    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: side * 0.52, weight: .medium))
-                .foregroundStyle(.white)
+                .font(.system(size: side * 0.5, weight: .medium))
+                .foregroundStyle(ink)
                 .frame(width: side, height: side)
-                .background(tint.gradient, in: .rect(cornerRadius: side * 0.27, style: .continuous))
+                .background(fill, in: .rect(cornerRadius: side / 4, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
+                Text(title).foregroundStyle(R9.fg)
                 Text(detail)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
         }
+        .frame(minHeight: R9.rowHeight)
         .accessibilityElement(children: .combine)
     }
 }

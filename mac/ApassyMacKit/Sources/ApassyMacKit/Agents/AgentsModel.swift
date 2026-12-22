@@ -13,6 +13,13 @@ public final class AgentsModel: OwnerCheckHandling {
     public private(set) var add = AddAgentMachine()
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
+    /// The Bouncer figures of `reportRange`. Nil until they load, and after a failure.
+    public private(set) var report: AgentReport?
+    public private(set) var reportRange = AgentReportRange.week
+    public private(set) var reportUpdatedAt: Date?
+    public private(set) var reportFailed = false
+    /// The start of the day that the owner selected in the report.
+    public private(set) var reportDay: UInt64?
     public let simulated: Bool
     public let exceptionEditor: ItemEditModel
 
@@ -26,6 +33,8 @@ public final class AgentsModel: OwnerCheckHandling {
     @ObservationIgnored private var pollAgain = false
     @ObservationIgnored private var reloadNumber = 0
     @ObservationIgnored private let eventReload = CoreEventReload()
+    @ObservationIgnored private var reportVisible = false
+    @ObservationIgnored private var reportNumber = 0
 
     public init(core: MacCore, simulated: Bool = false) {
         self.core = core
@@ -59,6 +68,8 @@ public final class AgentsModel: OwnerCheckHandling {
 
     @discardableResult
     public func receive(_ event: CoreEvent) async -> Task<Void, Never>? {
+        // The figures belong to one unlocked vault. Do not show them after the session changes.
+        if event.topics.contains("session") { clearReport() }
         let editorReload = await exceptionEditor.receive(event)
         guard event.topics.contains("session") || event.topics.contains("agents") else { return editorReload }
         return eventReload.schedule(event) { [weak self] in await self?.reloadForEvent($0) }
@@ -71,6 +82,7 @@ public final class AgentsModel: OwnerCheckHandling {
                 agents = []
                 detail = nil
                 selection = nil
+                clearReport()
             }
         }
         if event.topics.contains("agents") { await pollSetup() }
@@ -92,9 +104,12 @@ public final class AgentsModel: OwnerCheckHandling {
                 detail = nil
             }
             if let selection { await loadDetail(selection) }
+            guard number == reloadNumber else { return }
+            await loadReport()
         } catch {
             guard number == reloadNumber, !Task.isCancelled else { return }
             loaded = true
+            clearReport()
             agents = []
             hosts = []
             detail = nil
@@ -105,6 +120,80 @@ public final class AgentsModel: OwnerCheckHandling {
             }
             message = messageFor(error)
         }
+    }
+
+    /// The figures of the selected day, or else of the whole range.
+    public var reportPeriod: AgentReport.Period? {
+        guard let report else { return nil }
+        return report.days.first { $0.since == reportDay } ?? report.total
+    }
+
+    /// The agents of this Mac that match the filter and all words of the query.
+    public func rows(filter: AgentFilter = .all, query: String = "") -> [AgentTableRow] {
+        let period = reportPeriod
+        let words = query.split(whereSeparator: \.isWhitespace)
+        return agents
+            .map { AgentTableRow(agent: $0, period: period) }
+            .filter { $0.matches(filter) && $0.matches(words: words) }
+    }
+
+    /// Only a visible page reads the report. The next `reload` loads it.
+    public func setReportVisible(_ visible: Bool) {
+        reportVisible = visible
+        if !visible { reportNumber += 1 }
+    }
+
+    public func setReportRange(_ range: AgentReportRange) async {
+        guard reportRange != range else { return }
+        reportRange = range
+        // The old figures must not appear under the name of the new range.
+        clearReport()
+        await loadReport()
+    }
+
+    /// Show one day of the report. The same day again, or nil, shows the whole range.
+    public func selectReportDay(_ since: UInt64?) {
+        guard let since, since != reportDay, report?.days.contains(where: { $0.since == since }) == true else {
+            reportDay = nil
+            return
+        }
+        reportDay = since
+    }
+
+    public func reloadReport() async {
+        await loadReport()
+    }
+
+    private func loadReport() async {
+        guard reportVisible else { return }
+        reportNumber += 1
+        let number = reportNumber
+        let now = Date.now
+        do {
+            let next = try await core.agentReport(
+                days: reportRange.dayStarts(now: now, calendar: .current),
+                // The end is not part of the report, so this includes the current second.
+                until: UInt64(max(0, now.timeIntervalSince1970)) + 1
+            )
+            guard number == reportNumber, !Task.isCancelled else { return }
+            report = next
+            reportUpdatedAt = now
+            reportFailed = false
+            if !next.days.contains(where: { $0.since == reportDay }) { reportDay = nil }
+        } catch {
+            guard number == reportNumber, !Task.isCancelled else { return }
+            clearReport()
+            let error = error as? CoreError
+            reportFailed = error != .locked && error != .noVault
+        }
+    }
+
+    private func clearReport() {
+        reportNumber += 1
+        report = nil
+        reportUpdatedAt = nil
+        reportDay = nil
+        reportFailed = false
     }
 
     public func select(_ id: UInt64?) async {

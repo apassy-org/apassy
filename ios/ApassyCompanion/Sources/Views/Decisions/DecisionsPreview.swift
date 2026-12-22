@@ -82,7 +82,8 @@ import SwiftUI
             /// opens the newest as a notification would; `vaults` adds a second vault, "Work", with
             /// its own questions team, as a core that keeps every unlocked vault lists it; `locked`
             /// adds a third vault on this iPhone too, "Family", whose questions are not open: its row
-            /// has Unlock, and the passphrase of the preview opens it.
+            /// has Unlock, and the passphrase of the preview opens it. The vault itself opens beside
+            /// "Personal" from the vault picker, with items of its own under the same IDs.
             func decisionsPreviewSeed(_ model: QuestionsModel?) -> some View {
                 modifier(DecisionsPreviewSeed(model: model))
             }
@@ -123,6 +124,7 @@ import SwiftUI
                             id: family.id, name: family.name, team: family.team,
                             questions: DecisionsPreview.familyQuestions(),
                             answerKey: try? signers?.joinKey(team: family.team), onPhone: true, open: false)
+                        await service.seedFamilyItems(vaultID: family.id)
                         await vault?.refreshInfo()
                     }
                     if let info = try? await service.info(), let id = info.selected {

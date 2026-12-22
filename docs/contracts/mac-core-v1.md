@@ -17,7 +17,9 @@ the data directory. When `data_dir` is null, it uses that path under the normal 
 The first core to enable the log sets its path for the process. Use a fresh process to test a log
 path. Set `log_decisions` to `false` on temporary cores that share a process and do not need a log.
 
-A call takes `{"op":"…",…}`. It returns `{"ok":true,"result":{…}}` or
+A call takes `{"op":"…",…}`, optionally preceded by the
+[active unlock header](mac-core-v1/README.md#additional-vaults-and-scopes).
+A stale unlock can return `changed`. The response is `{"ok":true,"result":{…}}` or
 `{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,
 `no_vault`, `locked`, `wrong_passphrase`, `not_found`, `exists`, `cancelled`, `unavailable`,
 and `internal`. Touch ID can also return `needs_passphrase`. See [Questions](mac-core-v1/questions.md) for question errors.

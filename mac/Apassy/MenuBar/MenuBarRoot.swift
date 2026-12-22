@@ -14,6 +14,7 @@ struct MenuBarRoot: View, AppDomain {
     static func start(_ context: DomainContext) {
         let model = MenuModel(core: context.core)
         menu = model
+        context.router.currentScope = { [weak session = context.session] in session?.vaultScope }
         let quick = QuickAccessController(session: context.session, core: context.core, router: context.router) {
             MenuMainWindow.open?()
         }
@@ -82,7 +83,7 @@ struct MenuBarRoot: View, AppDomain {
         MenuWindowView(
             session: session, questions: questions, menu: menu,
             openMain: openMainWindow, openSettings: showSettings, settingsAvailable: SettingsRoot.isAvailable,
-            summon: summonQuestion, openDecision: openDecision,
+            summon: summonQuestion, openDecision: { openDecision($0, in: $1) },
             showQuickAccess: showQuickAccess, quickAccessShortcut: Self.quickHotKey == nil ? nil : "⌘⇧Space",
             quit: { requestQuit() }
         )
@@ -106,9 +107,9 @@ struct MenuBarRoot: View, AppDomain {
         Task { Self.quickAccess?.show() }
     }
 
-    private func openDecision(_ id: UInt64) {
+    private func openDecision(_ id: UInt64, in scope: VaultScope) {
         dismiss()
-        router?.openHistory("entry=\(id)")
+        router?.openHistory("entry=\(id)", in: scope)
     }
 
     private func showSettings() {

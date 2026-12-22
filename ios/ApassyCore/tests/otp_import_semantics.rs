@@ -75,3 +75,50 @@ fn a_custom_title_keeps_totp_controls_without_releasing_the_setup_key() {
     );
     assert!(!code.to_string().contains(seed));
 }
+
+/// A setup link in the contents field shows whether the core read the value: a list must
+/// not read the contents of a file, and the same field of another item keeps its code.
+#[test]
+fn the_contents_of_a_file_are_not_read_for_a_setup_key() {
+    let root = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        &json!({
+            "data_dir": root.path(), "device_name": "Synthetic phone", "role": "app"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    call(
+        &core,
+        json!({"op": "create_local_vault", "name": "Synthetic", "passphrase": "synthetic-test-passphrase"}),
+    );
+    let uri = "otpauth://totp/Test?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    for (service, has_totp) in [("File", false), ("Files", true)] {
+        let item = call(
+            &core,
+            json!({"op": "save", "item": {
+                "title": service, "kind": "custom", "fields": [
+                    {"name": "service", "value": service, "secret": false},
+                    {"name": "file_data", "value": uri, "secret": true}
+                ]
+            }}),
+        );
+        let rows = call(&core, json!({"op": "items"}));
+        let row = rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == item["id"])
+            .unwrap();
+        assert_eq!(row["has_totp"], has_totp, "{service}");
+        let detail = call(&core, json!({"op": "item", "id": item["id"]}));
+        let contents = detail["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["name"] == "file_data")
+            .unwrap();
+        assert_eq!(contents["role"], if has_totp { "totp" } else { "other" });
+        assert!(contents["value"].is_null());
+    }
+}

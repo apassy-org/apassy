@@ -66,7 +66,10 @@ struct QuickResult {
     username: Option<String>,
     production: bool,
     revision: u64,
-    copy_label: &'static str,
+    /// The action that copies the one secret of the item. A file has none: the owner opens
+    /// it in the app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_label: Option<&'static str>,
 }
 
 impl Host {
@@ -157,6 +160,8 @@ impl Host {
                     } else {
                         None
                     };
+                    let file = row.kind == CredentialKind::Custom
+                        && vault.is_file_item(row.id).map_err(|_| read_failure())?;
                     results.push(QuickResult {
                         id: row.id,
                         name: row.name,
@@ -171,11 +176,11 @@ impl Host {
                             .map_err(|_| read_failure())?
                             .is_some_and(|declaration| declaration.is_production()),
                         revision: row.revision,
-                        copy_label: if login {
+                        copy_label: (!file).then_some(if login {
                             "Copy Password"
                         } else {
                             "Copy Secret"
-                        },
+                        }),
                     });
                     if results.len() == limit {
                         break;

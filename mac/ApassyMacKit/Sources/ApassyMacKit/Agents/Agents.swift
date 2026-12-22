@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-private func decodeAgentValue<T: RawRepresentable>(
+func decodeAgentValue<T: RawRepresentable>(
     _ decoder: any Decoder, fallback: T
 ) throws -> T where T.RawValue == String {
     T(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? fallback

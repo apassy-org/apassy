@@ -5,9 +5,27 @@ struct RequestsHistoryView: View {
     let model: QuestionsModel
     @Binding var query: String
     @Binding var filter: RequestHistoryPresentation.Filter
+    /// The vaults that the list can be narrowed to; Waiting uses the same choice.
+    let scopes: [RequestsVaultScope]
+    @Binding var scopeID: String?
     @State private var clearVaultID: String?
     @State private var showsClearConfirmation = false
     @State private var showsSearch = false
+
+    private var scope: RequestsVaultScope? { scopes.first { $0.id == scopeID } }
+    private var isFiltered: Bool { !query.isEmpty || filter != .all || scope != nil }
+
+    private var filters: [RequestsFilterStrip.Filter] {
+        var active: [RequestsFilterStrip.Filter] = []
+        if let scope { active.append(.init(name: scope.name) { scopeID = nil }) }
+        if filter != .all { active.append(.init(name: filter.rawValue) { filter = .all }) }
+        if !query.isEmpty { active.append(.init(name: "“\(query)”") { query = "" }) }
+        return active
+    }
+
+    private var filterText: String {
+        isFiltered ? "Filtered: " + filters.map(\.name).joined(separator: ", ") : "All requests"
+    }
 
     private var clearableVaults: [RequestHistoryVault] {
         guard !model.historyLoading, model.historyError == nil else { return [] }
@@ -25,14 +43,14 @@ struct RequestsHistoryView: View {
     }
 
     var body: some View {
-        RequestsHistoryList(model: model, query: query, filter: filter)
+        RequestsHistoryList(model: model, query: query, filter: filter, scope: scope, filters: filters)
         .task { await model.refreshHistory() }
         .onChange(of: model.historyVaults.filter { $0.availability == .available }.map(\.vaultID)) { old, current in
             if !Set(old).isSubset(of: Set(current)) { query = "" }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu("History options", systemImage: query.isEmpty && filter == .all ? "ellipsis" : "line.3.horizontal.decrease") {
+                Menu("History options", systemImage: isFiltered ? "line.3.horizontal.decrease" : "ellipsis") {
                     Button("Search History", systemImage: "magnifyingglass") { showsSearch = true }
                     if !query.isEmpty {
                         Button("Clear Search", systemImage: "xmark.circle") { query = "" }
@@ -40,6 +58,7 @@ struct RequestsHistoryView: View {
                     Picker("History filter", selection: $filter) {
                         ForEach(RequestHistoryPresentation.Filter.allCases) { Text($0.rawValue).tag($0) }
                     }
+                    RequestsScopePicker(scopes: scopes, scopeID: $scopeID)
                     if !clearableVaults.isEmpty {
                         Section {
                             ForEach(clearableVaults, id: \.vaultID) { vault in
@@ -51,11 +70,11 @@ struct RequestsHistoryView: View {
                         }
                     }
                 }
-                .accessibilityValue(filter == .all ? (query.isEmpty ? "All requests" : "Search active") : "\(filter.rawValue) requests")
+                .accessibilityValue(filterText)
             }
         }
         .sheet(isPresented: $showsSearch) {
-            RequestsHistorySearchSheet(model: model, query: $query, filter: $filter)
+            RequestsHistorySearchSheet(model: model, query: $query, filter: $filter, scope: scope)
         }
         .confirmationDialog("Clear \(clearVaultName) history on this iPhone?", isPresented: $showsClearConfirmation, titleVisibility: .visible) {
             Button("Clear History", role: .destructive, action: clearHistory)
@@ -73,5 +92,21 @@ struct RequestsHistoryView: View {
         }
         Task { await model.clearLocalHistory(vaultID: clearVaultID) }
         self.clearVaultID = nil
+    }
+}
+
+/// The vault filter of both menus: a submenu, and nothing while there is one vault.
+struct RequestsScopePicker: View {
+    let scopes: [RequestsVaultScope]
+    @Binding var scopeID: String?
+
+    var body: some View {
+        if scopes.count > 1 {
+            Picker("Vault", systemImage: "square.stack", selection: $scopeID) {
+                Text("All vaults").tag(String?.none)
+                ForEach(scopes) { Text(verbatim: $0.name).tag(String?.some($0.id)) }
+            }
+            .pickerStyle(.menu)
+        }
     }
 }

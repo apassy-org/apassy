@@ -13,20 +13,36 @@ struct ItemEditSheet: View {
     @State private var saved: ItemSaved?
     @State private var isSaving = false
     @State private var environmentPending = false
+    /// The owner check for the stored note runs.
+    @State private var isLoadingNote = false
+    @State private var hideNote: Task<Void, Never>?
     @State private var error: String?
+    /// The unlock of the vault that showed the item when the sheet opened. The form keeps it.
+    @State private var unlockID: String?
+
+    init(model: ItemEditModel, id: Int64) {
+        self.model = model
+        self.id = id
+        _unlockID = State(initialValue: model.unlockID)
+    }
+
+    private var isLocked: Bool { isSaving || environmentPending || isLoadingNote || saved != nil }
 
     var body: some View {
         VStack(spacing: 0) {
             if let form {
                 Form {
-                    ItemDraftFields(editor: $editor, stored: form.secrets)
-                        .disabled(isSaving || environmentPending || saved != nil)
+                    ItemDraftFields(editor: $editor, stored: form.secrets, showNote: showNote)
+                        .disabled(isLocked)
+                    if isLoadingNote, let check = model.ownerCheck, check.item.flatMap(Int64.init(exactly:)) == id {
+                        Section { ItemOwnerCheck(check: check, model: model) }
+                    }
                     Section {
                         Picker("Production", selection: $production) {
                             Text("Off").tag(false)
                             Text("On").tag(true)
                         }
-                        .disabled(isSaving || environmentPending || saved != nil)
+                        .disabled(isLocked)
                     }
                     if let saved {
                         Section {
@@ -40,6 +56,7 @@ struct ItemEditSheet: View {
                             }
                         }
                     }
+                    if saved == nil { ItemDraftProblems(editor: editor) }
                     if let error {
                         Text(error).font(.callout).foregroundStyle(Color.warningText)
                     }
@@ -55,7 +72,7 @@ struct ItemEditSheet: View {
                 Spacer()
                 Button("Cancel") {
                     Task {
-                        if environmentPending { await model.cancel(checkID: nil) }
+                        if environmentPending || isLoadingNote { await model.cancel(checkID: nil) }
                         dismiss()
                     }
                 }
@@ -63,25 +80,32 @@ struct ItemEditSheet: View {
                 .disabled(isSaving)
                 Button(saved == nil ? "Save" : "Confirm Production Change", action: save)
                     .buttonStyle(.borderedProminent)
-                    .disabled(form == nil || editor.draft.name.isEmpty || isSaving || environmentPending)
+                    .disabled(
+                        form == nil || isSaving || environmentPending || isLoadingNote
+                            || (saved == nil && !editor.canSave)
+                    )
             }
             .padding(DS.s4)
             .background(.background)
         }
         .frame(width: DS.sheet, height: min(560, contentHeight))
         .navigationTitle("Edit Credential")
-        .interactiveDismissDisabled(isSaving || environmentPending)
+        .interactiveDismissDisabled(isSaving || environmentPending || isLoadingNote)
         .task {
             do {
-                let form = try await model.form(id: id)
+                let form = try await model.form(id: id, in: unlockID)
                 self.form = form
-                editor = ItemEditorDraft(form.draft)
+                editor = ItemEditorDraft(form)
                 production = form.environment == .production
             } catch {
                 if !Task.isCancelled { self.error = ItemEditModel.displayMessage(error) }
             }
         }
         .onChange(of: model.status) { _, status in
+            if isLoadingNote {
+                finishNote(status)
+                return
+            }
             guard environmentPending else { return }
             switch status {
             case .done(let attempt) where attempt.id == id && attempt.outcome == .saved:
@@ -96,93 +120,118 @@ struct ItemEditSheet: View {
             }
         }
         .onDisappear {
+            hideNote?.cancel()
             editor.wipeInputs()
-            if environmentPending, model.isWorking {
+            if environmentPending || isLoadingNote, model.isWorking {
                 Task { await model.cancel(checkID: nil) }
             }
         }
     }
 
     private func save() {
-        guard let form, !isSaving, !environmentPending else { return }
+        guard let form, !isSaving, !environmentPending, !isLoadingNote else { return }
         error = nil
         if let saved {
-            setEnvironment(after: saved)
+            setEnvironment(after: saved, of: form)
+            return
+        }
+        let input: ItemEditorDraft.Submission
+        do throws(R9TemplateError) {
+            input = try editor.submission()
+        } catch {
+            self.error = error.message
             return
         }
         isSaving = true
-        let input = editor.consume()
         Task {
             defer { isSaving = false }
             do {
                 let saved = try await model.save(
                     input.draft, original: form, secrets: input.secrets, detailSecrets: input.details
                 )
+                // Only a saved form drops what the owner typed. A refused one keeps it.
+                editor.wipeInputs()
                 if production == (form.environment == .production) {
                     dismiss()
                 } else {
                     self.saved = saved
-                    setEnvironment(after: saved)
+                    setEnvironment(after: saved, of: form)
                 }
             } catch {
-                self.error = ItemEditModel.displayMessage(error)
+                self.error = editor.refusal(error)
             }
         }
     }
 
-    private func setEnvironment(after saved: ItemSaved) {
+    /// `form` comes from the click. The state of a closed sheet can be gone when the save ends.
+    private func setEnvironment(after saved: ItemSaved, of form: ItemForm) {
         environmentPending = true
         Task {
-            await model.changeEnvironment(id: saved.id, revision: saved.revision, to: production ? .production : .development)
+            await model.changeEnvironment(
+                id: saved.id, revision: saved.revision, to: production ? .production : .development,
+                in: form.unlockID
+            )
             if !model.isWorking, case .idle = model.status { environmentPending = false }
         }
     }
-}
 
-struct ItemEditorDraft {
-    struct CustomDetail: Identifiable {
-        let id = UUID()
-        var draft: ItemDraftDetail
-        var secret = ""
+    // MARK: The stored note
+
+    /// Put the stored text of a note in the editor, after the owner check of a reveal. The reveal has
+    /// only this field, so no other secret of the item is read.
+    private func showNote() {
+        guard let form, !isLocked, editor.template?.template == .note else { return }
+        error = nil
+        isLoadingNote = true
+        Task {
+            await model.reveal(
+                id: id, revision: form.revision, field: R9Template.note.mainName, in: form.unlockID
+            )
+            if !model.isWorking, case .idle = model.status { isLoadingNote = false }
+        }
     }
 
-    var draft: ItemDraft
-    var secrets: [ItemSecretField: String] = [:]
-    var details: [CustomDetail]
-
-    init(_ draft: ItemDraft = ItemDraft()) {
-        self.draft = draft
-        details = draft.details.map { CustomDetail(draft: $0) }
-    }
-
-    mutating func consume() -> (draft: ItemDraft, secrets: [ItemSecretField: SecretInput], details: [SecretInput?]) {
-        let saved = secrets.filter { !$0.value.isEmpty }.mapValues(SecretInput.init)
-        let hidden = details.map { row in row.secret.isEmpty ? nil : SecretInput(row.secret) }
-        draft.details = details.map(\.draft)
-        wipeInputs()
-        return (draft, saved, hidden)
-    }
-
-    mutating func wipeInputs() {
-        secrets.removeAll()
-        for index in details.indices { details[index].secret.removeAll() }
+    private func finishNote(_ status: ItemEditModel.Status) {
+        switch status {
+        case .done(let attempt) where attempt.id == id && attempt.outcome == .revealed:
+            isLoadingNote = false
+            guard let revealed = model.revealed,
+                  let text = revealed.withValue(R9Template.note.mainName, { String(decoding: $0, as: UTF8.self) })
+            else { return }
+            let seconds = revealed.seconds
+            model.hide()
+            editor.load(main: text)
+            // The time of a reveal. Text that the owner changed is a draft and stays.
+            hideNote?.cancel()
+            hideNote = Task {
+                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                editor.hideLoadedMain()
+            }
+        case .failed(let reason):
+            isLoadingNote = false
+            error = reason
+        case .idle, .done:
+            isLoadingNote = false
+        case .starting, .checking:
+            break
+        }
     }
 }
 
 struct ItemDraftFields: View {
     @Binding var editor: ItemEditorDraft
     let stored: ItemForm.StoredSecrets?
+    /// Show the stored text of a note to edit it.
+    var showNote: (() -> Void)?
+
+    @FocusState private var nameFocused: Bool
 
     var body: some View {
         Section {
-            if stored == nil {
-                Picker("Category", selection: $editor.draft.kind) {
-                    ForEach(CredentialKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
-                }
-                .onChange(of: editor.draft.kind) { editor.secrets.removeAll() }
-            }
             TextField("Name", text: $editor.draft.name)
-            switch editor.draft.kind {
+                .focused($nameFocused)
+                .onAppear { if stored == nil { nameFocused = true } }
+            switch editor.type {
             case .apiKey:
                 secretField("Token", field: .token)
             case .login:
@@ -198,19 +247,32 @@ struct ItemDraftFields: View {
                 TextField("Database", text: $editor.draft.databaseName)
                 TextField("Username", text: $editor.draft.username)
                 secretField("Password", field: .password)
-            case .custom:
+            case .other:
                 TextField("Field name", text: $editor.draft.fieldName)
                 secretField("Secret value", field: .customValue)
+            case .template:
+                R9TemplateFields(editor: $editor, showNote: showNote)
             }
         } header: {
-            Text(stored == nil ? "New Credential" : "Edit Credential")
-                .font(.headline)
-                .textCase(nil)
+            if stored != nil {
+                Text("Edit Credential")
+                    .font(.headline)
+                    .textCase(nil)
+            }
         }
-        Section("Details") {
-            TextField("Service", text: $editor.draft.service)
+        Section {
+            // The service of a structured item is the marker of its type.
+            if editor.template == nil {
+                TextField("Service", text: $editor.draft.service)
+            }
             TextField("Project", text: $editor.draft.project)
             TextField("Notes", text: $editor.draft.notes, axis: .vertical)
+        } header: {
+            Text("Details")
+        } footer: {
+            if editor.template != nil {
+                Text("Search finds the project and the notes. Do not put protected text there.")
+            }
         }
         Section("Custom Details") {
             ForEach($editor.details) { $row in
@@ -222,7 +284,7 @@ struct ItemDraftFields: View {
             Button("Add Custom Detail") {
                 editor.details.append(.init(draft: ItemDraftDetail()))
             }
-            .disabled(editor.details.count >= 10)
+            .disabled(!editor.canAddDetail)
         }
     }
 
@@ -232,6 +294,22 @@ struct ItemDraftFields: View {
         } set: { value in
             editor.secrets[field] = value
         }, prompt: stored?[field] == true ? Text("Unchanged") : nil)
+    }
+}
+
+/// What a structured item still needs, below its fields.
+struct ItemDraftProblems: View {
+    let editor: ItemEditorDraft
+
+    var body: some View {
+        let problems = editor.problems
+        if !problems.isEmpty {
+            Section("Still Needed") {
+                ForEach(problems, id: \.self) { problem in
+                    Text(verbatim: problem).font(.callout).foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 }
 

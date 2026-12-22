@@ -107,6 +107,8 @@ pub(crate) mod task;
 #[cfg(feature = "vault")]
 pub mod tools;
 #[cfg(feature = "vault")]
+pub mod transfer;
+#[cfg(feature = "vault")]
 pub mod unlock;
 #[cfg(feature = "vault")]
 pub mod update;

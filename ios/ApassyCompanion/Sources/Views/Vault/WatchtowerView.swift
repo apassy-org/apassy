@@ -9,6 +9,8 @@ struct WatchtowerView: View {
 
     var body: some View {
         content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(R9.bg)
             .navigationTitle("Watchtower")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await vault.refreshWatchtower() }
@@ -20,7 +22,11 @@ struct WatchtowerView: View {
         if let report = vault.watchtower {
             if report.issueCount == 0 {
                 ContentUnavailableView {
-                    Label("All clear", systemImage: "checkmark.shield.fill")
+                    Label {
+                        Text("All clear")
+                    } icon: {
+                        Image(systemName: "checkmark.shield.fill").foregroundStyle(R9.ok)
+                    }
                 } description: {
                     Text(
                         "No weak, reused, or old passwords, and no conflict copies. \(checked(report))."
@@ -41,20 +47,11 @@ struct WatchtowerView: View {
     private func list(_ report: WatchtowerReport) -> some View {
         List {
             Section {
-                HStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(report.issueCount == 1 ? "1 item needs a look" : "\(report.issueCount) items need a look")
-                            .font(.headline)
-                        Text(checked(report))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityElement(children: .combine)
+                R9Identity(
+                    symbol: "exclamationmark.shield.fill",
+                    title: report.issueCount == 1 ? "1 item needs a look" : "\(report.issueCount) items need a look",
+                    subtitle: checked(report))
+                    .listRowBackground(R9.panel)
             }
             rows("Weak passwords", report.weak, footer: "Short or easy to guess. Change them on the website, then here.")
             ForEach(Array(report.reused.enumerated()), id: \.offset) { index, group in
@@ -67,6 +64,8 @@ struct WatchtowerView: View {
                 "Conflict copies", report.conflicts,
                 footer: "A sync kept both versions of an item. Keep the one you need and archive the other.")
         }
+        .environment(\.defaultMinListRowHeight, R9.rowHeight)
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
@@ -77,10 +76,12 @@ struct WatchtowerView: View {
                 ForEach(items) { item in
                     ItemListRow(item: item)
                 }
+                .listRowBackground(R9.panel)
+                .listRowSeparatorTint(R9.stroke)
             } header: {
-                if let title { Text(title) }
+                if let title { R9SectionHeader(title).textCase(nil) }
             } footer: {
-                Text(footer)
+                Text(footer).foregroundStyle(R9.mut)
             }
         }
     }

@@ -10,6 +10,56 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use super::types::{VaultErrorKind, VaultResult, err};
 use super::{Vault, agents, to_sql_id};
+use crate::contracts::CredentialKind;
+
+/// The structured types of the apps that start with "Always ask" on: the marker in the
+/// plain field `service`, and the secret main field. They are the storage format of
+/// `R9Template.swift` (`marker`, `mainName`, `asksEveryTime`) and never translated. Wi-Fi
+/// is not here: its password stays under the rules of the bouncer.
+const ASKING_TEMPLATES: [(&str, &str); 5] = [
+    ("Payment card", "card_number"),
+    ("Bank account", "account_number"),
+    ("Secure note", "note"),
+    ("File", "file_data"),
+    ("Identity document", "document_number"),
+];
+
+/// Turn "Always ask" on for a credential.
+const ALWAYS_ASK_ON_SQL: &str = "INSERT INTO item_policy (item_id, always_ask) VALUES (?1, 1)
+     ON CONFLICT(item_id) DO UPDATE SET always_ask = 1";
+
+/// Whether the draft is a structured type of [`ASKING_TEMPLATES`]: the kind Custom, the
+/// exact plain marker, and the main field as a secret. One of them alone decides nothing.
+fn asks_from_the_start(draft: &super::ItemDraft) -> bool {
+    let has = |name: &str, secret: bool, value: Option<&str>| {
+        draft.fields.iter().any(|field| {
+            field.name == name
+                && field.secret == secret
+                && value.is_none_or(|value| field.value.expose() == value)
+        })
+    };
+    draft.kind == CredentialKind::Custom
+        && ASKING_TEMPLATES
+            .iter()
+            .any(|&(marker, main)| has("service", false, Some(marker)) && has(main, true, None))
+}
+
+/// Turn "Always ask" on for a new structured item, in the transaction that adds it, so no
+/// agent can use the item before the setting is there. Other drafts change nothing.
+///
+/// Only for a new item: an edit, a merge, and a transfer keep the stored setting, which
+/// the owner may have turned off.
+pub(super) fn protect_new_template(
+    tx: &rusqlite::Transaction<'_>,
+    item: i64,
+    draft: &super::ItemDraft,
+) -> VaultResult<()> {
+    if asks_from_the_start(draft) {
+        tx.execute(ALWAYS_ASK_ON_SQL, [item])
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+    }
+    Ok(())
+}
 
 /// Where a declaration value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +200,7 @@ impl Vault {
             .map_err(|_| err(VaultErrorKind::Storage))?;
         agents::require_item(&tx, item)?;
         if on {
-            tx.execute(
-                "INSERT INTO item_policy (item_id, always_ask) VALUES (?1, 1)
-                 ON CONFLICT(item_id) DO UPDATE SET always_ask = 1",
-                [item],
-            )
+            tx.execute(ALWAYS_ASK_ON_SQL, [item])
         } else {
             tx.execute("DELETE FROM item_policy WHERE item_id = ?1", [item])
         }
@@ -409,7 +455,6 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contracts::CredentialKind;
     use crate::vault::{Field, ItemDraft, SecretValue, SyncScope};
 
     const PASS: &str = "synthetic-policy-pass";
@@ -458,6 +503,159 @@ mod tests {
             vault.set_always_ask(999, true).unwrap_err().kind(),
             VaultErrorKind::NotFound
         );
+    }
+
+    fn custom(fields: &[(&str, &str, bool)]) -> ItemDraft {
+        ItemDraft {
+            title: "Synthetic".to_owned(),
+            kind: CredentialKind::Custom,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: fields
+                .iter()
+                .map(|(name, value, secret)| Field {
+                    name: (*name).to_owned(),
+                    value: SecretValue::new((*value).to_owned()),
+                    secret: *secret,
+                })
+                .collect(),
+        }
+    }
+
+    fn item_count(vault: &Vault) -> i64 {
+        vault
+            .conn_ref()
+            .unwrap()
+            .query_row("SELECT count(*) FROM item", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_new_structured_item_asks_from_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, _) = vault_with_item(&dir);
+        // Written out, so a change of the storage format fails here.
+        for (marker, main) in [
+            ("Payment card", "card_number"),
+            ("Bank account", "account_number"),
+            ("Secure note", "note"),
+            ("File", "file_data"),
+            ("Identity document", "document_number"),
+        ] {
+            let draft = custom(&[("service", marker, false), (main, "c3ludGg=", true)]);
+            let id = vault.add(draft).unwrap().id;
+            assert!(vault.always_ask(id).unwrap(), "{marker}");
+        }
+    }
+
+    /// The item and its setting are one write: without the setting there is no item.
+    #[test]
+    fn a_structured_item_is_not_added_without_its_setting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, _) = vault_with_item(&dir);
+        let before = item_count(&vault);
+        let note = custom(&[("service", "Secure note", false), ("note", "SYNTH", true)]);
+        vault
+            .conn_mut()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_policy BEFORE INSERT ON item_policy
+                 BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            vault.add(note.clone()).unwrap_err().kind(),
+            VaultErrorKind::Storage
+        );
+        assert_eq!(item_count(&vault), before);
+        vault
+            .conn_mut()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_policy")
+            .unwrap();
+        let id = vault.add(note).unwrap().id;
+        assert!(vault.always_ask(id).unwrap());
+    }
+
+    #[test]
+    fn wifi_other_kinds_and_lookalikes_keep_the_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, api_key) = vault_with_item(&dir);
+        assert!(!vault.always_ask(api_key).unwrap());
+        let mut other_kind = custom(&[
+            ("service", "Secure note", false),
+            ("note", "SYNTH", true),
+            ("token", "SYNTH", true),
+        ]);
+        other_kind.kind = CredentialKind::ApiKey;
+        for (case, draft) in [
+            (
+                "Wi-Fi",
+                custom(&[
+                    ("service", "Wi-Fi", false),
+                    ("wifi_password", "SYNTH", true),
+                ]),
+            ),
+            (
+                "a free item",
+                custom(&[
+                    ("service", "Warehouse", false),
+                    ("api_secret", "SYNTH", true),
+                ]),
+            ),
+            ("no marker", custom(&[("note", "SYNTH", true)])),
+            (
+                "the marker alone",
+                custom(&[
+                    ("service", "Secure note", false),
+                    ("api_secret", "SYNTH", true),
+                ]),
+            ),
+            (
+                "the main field of another type",
+                custom(&[("service", "Payment card", false), ("note", "SYNTH", true)]),
+            ),
+            (
+                "another case of the marker",
+                custom(&[("service", "secure note", false), ("note", "SYNTH", true)]),
+            ),
+            (
+                "a secret marker",
+                custom(&[("service", "Secure note", true), ("note", "SYNTH", true)]),
+            ),
+            (
+                "a plain main field",
+                custom(&[("service", "Secure note", false), ("note", "SYNTH", false)]),
+            ),
+            ("another kind", other_kind),
+        ] {
+            let id = vault.add(draft).unwrap().id;
+            assert!(!vault.always_ask(id).unwrap(), "{case}");
+        }
+    }
+
+    #[test]
+    fn an_edit_keeps_the_choice_of_the_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, _) = vault_with_item(&dir);
+        let note = |text| custom(&[("service", "Secure note", false), ("note", text, true)]);
+        let added = vault.add(note("SYNTH-first")).unwrap();
+        // An edit keeps the setting on.
+        let edited = vault
+            .update(added.id, added.revision, note("SYNTH-second"))
+            .unwrap();
+        assert!(vault.always_ask(added.id).unwrap());
+        // The owner turned it off: the next edit does not turn it on again.
+        vault.set_always_ask(added.id, false).unwrap();
+        vault
+            .update(added.id, edited.revision, note("SYNTH-third"))
+            .unwrap();
+        assert!(!vault.always_ask(added.id).unwrap());
+
+        // An item that becomes a structured type in an edit keeps its setting too.
+        let free = vault.add(custom(&[("note", "SYNTH", true)])).unwrap();
+        vault.update(free.id, free.revision, note("SYNTH")).unwrap();
+        assert!(!vault.always_ask(free.id).unwrap());
     }
 
     #[test]
