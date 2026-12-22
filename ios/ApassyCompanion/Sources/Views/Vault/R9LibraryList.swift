@@ -1,10 +1,10 @@
 import ApassyVaultKit
 import SwiftUI
+import UIKit
 
 /// The folders and items of the library as one list: the Vault root, "All credentials", and a
-/// folder. The system search field is hidden above the first row: a short pull shows it, a longer
-/// pull refreshes. Neither changes the filter. The buttons for Refresh and the Search tab do the
-/// same without a gesture.
+/// folder. A short pull at the top shows the search field above the list, a longer pull also
+/// refreshes. Neither changes the filter. The Refresh button and the Search tab need no gesture.
 struct R9LibraryList: View {
     let library: VaultLibrary
     var scope = LibraryScope.all
@@ -14,7 +14,10 @@ struct R9LibraryList: View {
     var footer: String?
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var filter = LibraryFilter()
+    @State private var showsSearch = false
+    @State private var isEditingSearch = false
     @State private var expanded: Set<LibraryID> = []
 
     private var options: LibraryOptions {
@@ -23,11 +26,48 @@ struct R9LibraryList: View {
         return options
     }
 
+    /// How far past its edge the list must be, when the finger lifts, to show or hide the field.
+    private static let searchPull: CGFloat = 24
+
     private var showsFolderRows: Bool { options.showsFolders || scope != .all }
 
     var body: some View {
-        @Bindable var ui = ui
         let entries = library.entries(in: scope, filter: filter, options: options, expanded: expanded)
+        // A stack, not an inset or the drawer of the navigation bar: the field changes neither the
+        // height of the bar nor the insets of the list, so the list settles at its first row.
+        VStack(spacing: 0) {
+            header(count: entries.count)
+            list(entries)
+        }
+        .background(R9.bg)
+        .onChange(of: showsFolderRows) { _, shows in filter = filter.resolved(showsFolders: shows) }
+        // Other vaults: the field hides again, but never while it holds a search.
+        .onChange(of: library.vaults.map(\.id)) { hideSearchIfUnused() }
+    }
+
+    private func header(count: Int) -> some View {
+        @Bindable var ui = ui
+        return VStack(spacing: 0) {
+            if showsSearch {
+                R9LibrarySearchBar(
+                    text: $filter.text, isEditing: $isEditingSearch,
+                    prompt: showsFolderRows ? "Search items and folders" : "Search items",
+                    onCancel: { setShowsSearch(false) }
+                )
+                .fixedSize(horizontal: false, vertical: true)
+                // The system bar has a margin of 8 points around its field.
+                .padding(.horizontal, R9.inset - 8)
+                .transition(.opacity)
+            }
+            R9LibraryFilterBar(
+                filter: $filter, sort: $ui.libraryOptions.sort, tags: library.tags, offersFolders: showsFolderRows,
+                count: count,
+                onOptions: scope == .all && offersFolders ? { ui.sheet = .libraryOptions } : nil,
+                onSearch: { setShowsSearch(true) })
+        }
+    }
+
+    private func list(_ entries: [LibraryEntry]) -> some View {
         List {
             if showsSyncProblem {
                 SyncCapsule()
@@ -56,21 +96,28 @@ struct R9LibraryList: View {
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, R9.rowHeight)
         .scrollContentBackground(.hidden)
-        .background(R9.bg)
-        // An inset, not a stack: the list stays the scroll view of the navigation bar, which shows
-        // and hides the search field with it.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            R9LibraryFilterBar(
-                filter: $filter, sort: $ui.libraryOptions.sort, tags: library.tags, offersFolders: showsFolderRows,
-                count: entries.count,
-                onOptions: scope == .all && offersFolders ? { ui.sheet = .libraryOptions } : nil)
-        }
-        .searchable(
-            text: $filter.text, placement: .navigationBarDrawer(displayMode: .automatic),
-            prompt: showsFolderRows ? "Search items and folders" : "Search items"
-        )
+        .scrollDismissesKeyboard(.immediately)
         .refreshable { await vault.refreshLibrary() }
-        .onChange(of: showsFolderRows) { _, shows in filter = filter.resolved(showsFolders: shows) }
+        // When the finger lifts, not during the pull: the way to the refresh stays that of the system.
+        .onScrollPhaseChange { old, new, context in
+            guard old == .interacting, new != .interacting else { return }
+            let offset = context.geometry.contentOffset.y + context.geometry.contentInsets.top
+            if offset < -Self.searchPull {
+                setShowsSearch(true)
+            } else if offset > Self.searchPull {
+                hideSearchIfUnused()
+            }
+        }
+    }
+
+    private func hideSearchIfUnused() {
+        guard filter.text.isEmpty, !isEditingSearch else { return }
+        setShowsSearch(false)
+    }
+
+    private func setShowsSearch(_ shows: Bool) {
+        guard showsSearch != shows else { return }
+        withAnimation(reduceMotion ? nil : .snappy) { showsSearch = shows }
     }
 
     private var isSearch: Bool { !VaultQuery.words(filter.text).isEmpty }
@@ -127,6 +174,62 @@ struct R9LibraryList: View {
     }
 }
 
+/// The system search bar above a library list. It never takes the keyboard by itself.
+private struct R9LibrarySearchBar: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isEditing: Bool
+    let prompt: String
+    /// Cancel cleared the text and closed the keyboard.
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UISearchBar {
+        let bar = UISearchBar()
+        bar.searchBarStyle = .minimal
+        bar.delegate = context.coordinator
+        return bar
+    }
+
+    func updateUIView(_ bar: UISearchBar, context: Context) {
+        context.coordinator.parent = self
+        if bar.text != text { bar.text = text }
+        if bar.placeholder != prompt { bar.placeholder = prompt }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UISearchBarDelegate {
+        var parent: R9LibrarySearchBar
+
+        init(_ parent: R9LibrarySearchBar) { self.parent = parent }
+
+        func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+            parent.text = searchText
+        }
+
+        func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
+            parent.isEditing = true
+            searchBar.setShowsCancelButton(true, animated: true)
+        }
+
+        func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+            parent.isEditing = false
+            searchBar.setShowsCancelButton(false, animated: true)
+        }
+
+        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+            searchBar.resignFirstResponder()
+        }
+
+        func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
+            searchBar.text = ""
+            parent.text = ""
+            searchBar.resignFirstResponder()
+            parent.onCancel()
+        }
+    }
+}
+
 /// The type, the order, and the view options of a list, above its first row.
 private struct R9LibraryFilterBar: View {
     @Binding var filter: LibraryFilter
@@ -136,6 +239,8 @@ private struct R9LibraryFilterBar: View {
     let count: Int
     /// nil: this list has no view options.
     let onOptions: (() -> Void)?
+    /// Show the search field without the pull, for assistive technologies.
+    let onSearch: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -150,8 +255,6 @@ private struct R9LibraryFilterBar: View {
                 .frame(height: 1)
                 .padding(.horizontal, R9.inset)
         }
-        // Up to the top edge: rows do not show between the bar and the navigation bar.
-        .background(R9.bg, ignoresSafeAreaEdges: .top)
     }
 
     private var controls: some View {
@@ -211,6 +314,7 @@ private struct R9LibraryFilterBar: View {
         }
         .accessibilityLabel("Type")
         .accessibilityValue("\(typeLabel), \(count == 1 ? "1 result" : "\(count) results")")
+        .accessibilityAction(named: "Show search field", onSearch)
         .accessibilityIdentifier("library.type")
     }
 
