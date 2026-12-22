@@ -139,7 +139,8 @@ fn every_person_of_an_own_and_of_a_joined_vault_is_named() {
 
 #[test]
 fn an_incomplete_list_names_nobody() {
-    let changes: [(&str, fn(&mut Lists)); 12] = [
+    type Change = fn(&mut Lists);
+    let changes: [(&str, Change); 12] = [
         ("an old own list", |l| {
             l.asked += Duration::from_secs(1);
         }),
