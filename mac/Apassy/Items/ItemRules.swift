@@ -5,22 +5,39 @@ struct ItemAnswersSection: View {
     let actions: ApassyMacKit.ItemActions
     let model: ItemEditModel
 
+    @Environment(ItemSheetState.self) private var presentation: ItemSheetState?
+
     var body: some View {
-        Section("Answers") {
-            Toggle("Always ask me", isOn: Binding(
+        VStack(alignment: .leading, spacing: DS.s3) {
+            Toggle(isOn: Binding(
                 get: { actions.alwaysAsk },
                 set: { on in
+                    presentation?.origin = .agentAccess
                     Task { await model.setAlwaysAsk(id: actions.id, revision: actions.revision, on: on) }
                 }
-            ))
+            )) {
+                Text("Always ask me").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
             .disabled(model.isWorking)
 
+            R9SectionHeader("Saved answers")
             if actions.answers.isEmpty {
-                Text("No saved answers.").foregroundStyle(.secondary)
+                Text("No saved answers.").foregroundStyle(R9.mut)
             }
             ForEach(actions.answers) { answer in
-                LabeledContent {
+                HStack(spacing: DS.s3) {
+                    VStack(alignment: .leading, spacing: DS.s0_5) {
+                        Text(description(answer)).foregroundStyle(R9.fg)
+                        Text(answer.scope == "production" ? "Production · \(answer.duration.title)" : answer.duration.title)
+                            .font(.system(size: 13))
+                            .foregroundStyle(R9.mut)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: DS.s3)
                     Button("Remove") {
+                        presentation?.origin = .agentAccess
                         Task {
                             await model.removeAnswer(id: actions.id, revision: actions.revision, answer: answer.id)
                         }
@@ -28,12 +45,10 @@ struct ItemAnswersSection: View {
                     .accessibilityLabel("Remove answer. \(description(answer))")
                     .disabled(model.isWorking)
                     .fixedSize()
-                } label: {
-                    Text(description(answer))
-                    Text(answer.scope == "production" ? "Production · \(answer.duration.title)" : answer.duration.title)
                 }
             }
         }
+        .font(.system(size: 14))
     }
 
     private func description(_ answer: ItemAnswer) -> String {
@@ -48,46 +63,63 @@ struct ItemAnswersSection: View {
     }
 }
 
+/// The settings that came back with a restored vault. Agents wait until the owner confirms them.
 struct ItemReviewSection: View {
+    /// The owner check of the review. The list that scrolls the card can scroll to this identity.
     static let checkAnchor = "review-owner-check"
     let actions: ApassyMacKit.ItemActions
     let settings: ItemReviewSettings
     let model: ItemEditModel
 
     var body: some View {
-        Section {
-            VStack(alignment: .leading, spacing: DS.s2) {
-                Label {
-                    Text("Review after restore").font(.headline)
-                } icon: {
-                    Icon(name: "circle-alert").foregroundStyle(Color.warningText)
+        VStack(alignment: .leading, spacing: 0) {
+            R9DetailRow {
+                HStack(alignment: .top, spacing: DS.s3) {
+                    Icon(name: "circle-alert").foregroundStyle(R9.warn)
+                    VStack(alignment: .leading, spacing: DS.s0_5) {
+                        Text("Review after restore")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(R9.fg)
+                            .accessibilityAddTraits(.isHeader)
+                        Text("Agents cannot use this credential before you confirm it.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(R9.mut)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Agents cannot use this credential before you confirm it.")
-                    .foregroundStyle(.secondary)
             }
-            LabeledContent("Declaration", value: settings.declaration ?? "None")
-            LabeledContent("Environment variable") {
-                VStack(alignment: .trailing, spacing: DS.s0_5) {
-                    Text(settings.variable ?? "None")
-                    if let field = settings.variableField {
-                        Text(field).font(.callout).foregroundStyle(.secondary)
+            R9DetailValueRow(label: "Declaration", value: settings.declaration ?? "None")
+            R9DetailValueRow(
+                label: "Environment variable", value: settings.variable ?? "None", mono: settings.variable != nil
+            )
+            if let field = settings.variableField {
+                R9DetailValueRow(label: "Variable value", value: field)
+            }
+            R9DetailValueRow(label: "Connector", value: settings.connector ?? "None")
+            R9DetailRow {
+                VStack(alignment: .leading, spacing: DS.s2) {
+                    if let message = model.reviewMessage {
+                        Text(message)
+                            .font(.system(size: 14))
+                            .foregroundStyle(R9.warn)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if model.isConfirmingReview, let check = model.ownerCheck,
+                       check.item.flatMap(Int64.init(exactly:)) == actions.id {
+                        ItemOwnerCheck(check: check, model: model)
+                            .id(Self.checkAnchor)
+                    } else {
+                        Button("Confirm") {
+                            Task {
+                                await model.confirmReview(
+                                    id: actions.id, revision: actions.revision, digest: settings.digest
+                                )
+                            }
+                        }
+                        .buttonStyle(R9PrimaryButtonStyle())
+                        .disabled(model.isWorking)
                     }
                 }
-            }
-            LabeledContent("Connector", value: settings.connector ?? "None")
-            if let message = model.reviewMessage {
-                Text(message).foregroundStyle(Color.warningText)
-            }
-            if model.isConfirmingReview, let check = model.ownerCheck,
-               check.item.flatMap(Int64.init(exactly:)) == actions.id {
-                ItemOwnerCheck(check: check, model: model)
-                    .id(Self.checkAnchor)
-            } else {
-                Button("Confirm") {
-                    Task { await model.confirmReview(id: actions.id, revision: actions.revision, digest: settings.digest) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isWorking)
             }
         }
     }

@@ -8,8 +8,8 @@
 use apassy::contracts::CredentialKind;
 use apassy::vault::detect::{Detected, detect};
 use apassy::vault::{
-    DeclarationSource, EnvDelivery, Environment, ItemEventKind, ItemOrigin, OriginTool,
-    Reversibility, RiskLevel, Scope, Vault, VaultErrorKind,
+    DeclarationSource, EnvDelivery, Environment, Field, ItemEventKind, ItemOrigin, OriginTool,
+    Reversibility, RiskLevel, Scope, SecretValue, Vault, VaultErrorKind,
 };
 use tempfile::TempDir;
 
@@ -786,4 +786,39 @@ fn stopping_temporary_credentials_gives_the_static_variables() {
     assert_eq!(extra[0].env_name, "AWS_ACCESS_KEY_ID");
     assert_eq!(extra[0].field, "access_key_id");
     assert!(vault.run_extra_bindings(google).unwrap().is_empty());
+}
+
+/// Only a draft of the owner can hold a file with long contents (`file_item`). A detected
+/// item with the marker of a file keeps the ordinary limit, also from an agent.
+#[test]
+fn a_detected_item_with_the_marker_of_a_file_keeps_the_ordinary_limit() {
+    let dir = TempDir::new().unwrap();
+    let mut vault = vault(&dir);
+    let file = |contents: String| {
+        let field = |name: &str, value: String, secret| Field {
+            name: name.to_owned(),
+            value: SecretValue::new(value),
+            secret,
+        };
+        let mut detected = one(&fake("sk-ant-api03-", 40));
+        detected.kind = CredentialKind::Custom;
+        detected.provider = None;
+        detected.env_name = None;
+        detected.env_field = None;
+        detected.hosts.clear();
+        detected.fields = vec![
+            field("service", "File".to_owned(), false),
+            field("file_data", contents, true),
+        ];
+        detected
+    };
+    // Valid Base64: 64 KiB exactly, and four characters more.
+    let refused = vault
+        .add_detected(&file("QUJD".repeat(16_385)), None, None)
+        .unwrap_err();
+    assert_eq!(refused.kind(), VaultErrorKind::InvalidInput);
+    assert!(vault.search("").unwrap().is_empty());
+    vault
+        .add_detected(&file("QUJD".repeat(16_384)), None, None)
+        .expect("an ordinary value");
 }

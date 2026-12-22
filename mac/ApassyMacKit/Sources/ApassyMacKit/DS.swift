@@ -8,7 +8,7 @@ public enum DS {
 
     public static let lead: CGFloat = 40, text: CGFloat = s4 + lead + s3
     public static let iconButton: CGFloat = 28, tray: CGFloat = 64
-    public static let panel: CGFloat = 440, sheet: CGFloat = 480, quickAccess: CGFloat = 600
+    public static let panel: CGFloat = 500, sheet: CGFloat = 480, quickAccess: CGFloat = 600
     public static let menuBar: CGFloat = 320, switcher: CGFloat = 280
     public static let quickSearch: CGFloat = 52, quickFooter: CGFloat = 32
     public static let sidebar: CGFloat = 196, list: CGFloat = 258
@@ -32,8 +32,8 @@ public func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
 }
 
 public extension Color {
-    static let productionText = dynamic(0xc10007, 0xff6467)
-    static let successText = dynamic(0x007a55, 0x00d492)
-    static let warningText = dynamic(0xbb4d00, 0xffb900)
-    static let productionSurface = dynamic(0xfff0f0, 0x432527)
+    static let productionText = R9.bad
+    static let successText = R9.ok
+    static let warningText = R9.warn
+    static let productionSurface = R9.dangerBg
 }

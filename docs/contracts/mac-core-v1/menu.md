@@ -5,7 +5,7 @@ See [request and response examples](fixtures/menu.json).
 ## `menu`
 
 Send `{"op":"menu","since":1764802800}`. Set `since` to local midnight in Unix
-seconds.
+seconds. The optional `scope` flag adds the [vault scope](#vault-scope).
 
 The result has `vault`, `credentials`, and `today` fields. The vault has a
 `name` and a `state` (`locked` or `unlocked`). If there is no vault, `vault`
@@ -20,13 +20,15 @@ numeric History `id`, `at` in Unix seconds, `agent`, `credentials`, `outcome`,
 ## `quick_search`
 
 Send `{"op":"quick_search","query":"stri","limit":8}`. The limit can be 1 to 20
-and defaults to 8. An empty query returns the first matching active credentials
+and defaults to 8. The optional `scope` flag adds the [vault scope](#vault-scope).
+An empty query returns the first matching active credentials
 in library order. Archived credentials are excluded.
 
 The result includes the vault name, an opaque `session` identifier, and
 `results`. Each result has `id`, `name`, `kind`, `revision`, `production`,
-`copy_label`, `variable`, and `username`. The variable and username can be
-`null`. Only a login with a visible username includes that value. The result
+`variable`, and `username`. The variable and username can be
+`null`. The result includes `copy_label` unless the item is a structured file.
+Open a file in the app for preview or export. Only a login with a visible username includes that value. The result
 contains no secret values.
 If the clipboard helper is unavailable, the result also includes a
 `clipboard_note`. The app shows the note and disables secret copy.
@@ -39,6 +41,26 @@ checks that the selected result is current.
 
 Quick search returns `locked` or `no_vault` if an unlocked vault is unavailable.
 Invalid requests and extra fields return `invalid_input`.
+
+## Vault scope
+
+Send `"scope":true` with `menu` or `quick_search` to get the vault and the unlock that
+the rows came from:
+
+```json
+{"scope":{"path":"/…/Personal.apassy","unlock_id":"3f…"}}
+```
+
+The field is in `result`, beside the other fields. Its `path` and `unlock_id` are those of
+[`session`](session.md), read in the same step as the rows. In `menu`, `scope` is `null` while
+no vault is unlocked. `quick_search` returns its usual error then. The flag defaults to `false`,
+and a reply without it has no `scope` field.
+
+Credential IDs, History IDs, and vault names repeat between vaults. Keep the scope with each row
+that can open in the main window. Before the app opens the row, it reads the scope again and
+compares both fields. A lock, an unlock, or a change of the vault gives another scope, and the
+row must not open. The scope covers the active vault only. For additional vaults, see
+[session operations](session.md#additional-vaults).
 
 ## `panel_presence`
 

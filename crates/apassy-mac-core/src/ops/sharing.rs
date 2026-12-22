@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::lock_host;
 
-use super::{Context, Error, Reply, Result, parse};
+use super::{Context, Error, Passphrase, Reply, Result, parse};
 
 pub(super) struct State(SharingDesk);
 
@@ -49,6 +49,15 @@ pub(super) const OPS: &[&str] = &[
     "link_revoke",
     "link_attempt",
     "link_copy",
+    "people",
+    "people_refresh",
+    "people_share",
+    "people_stop",
+    "people_accept",
+    "people_join",
+    "people_confirm",
+    "people_cancel",
+    "people_code_copy",
 ];
 
 #[derive(Deserialize)]
@@ -222,6 +231,40 @@ struct Revoke {
     link_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Account {
+    #[serde(rename = "op")]
+    _op: IgnoredAny,
+    account_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptCode {
+    #[serde(rename = "op")]
+    _op: IgnoredAny,
+    code: Passphrase,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinVault {
+    #[serde(rename = "op")]
+    _op: IgnoredAny,
+    team_id: String,
+    owner: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmWords {
+    #[serde(rename = "op")]
+    _op: IgnoredAny,
+    attempt: u64,
+    matches: bool,
+}
+
 pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> Result<Reply> {
     let mut host = lock_host(host)?;
     let desk = &state.0;
@@ -316,6 +359,50 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         "link_copy" => {
             let request: Uuid = parse(input)?;
             let clear_in = desk.copy(&host, &request.uuid).map_err(map_error)?;
+            json!({"clear_in": clear_in})
+        }
+        "people" => {
+            parse::<Empty>(input)?;
+            encode(desk.people(&host))?
+        }
+        "people_refresh" => {
+            parse::<Empty>(input)?;
+            desk.people_refresh(&host).map_err(map_error)?;
+            json!({})
+        }
+        "people_share" => {
+            let request: Account = parse(input)?;
+            encode(desk.people_share(&host, &request.account_id))?
+        }
+        "people_stop" => {
+            let request: Account = parse(input)?;
+            encode(desk.people_stop(&host, &request.account_id))?
+        }
+        "people_accept" => {
+            let request: AcceptCode = parse(input)?;
+            encode(desk.people_accept(&host, request.code.0))?
+        }
+        "people_join" => {
+            let request: JoinVault = parse(input)?;
+            encode(desk.people_join(&host, &request.team_id, &request.owner))?
+        }
+        "people_confirm" => {
+            let request: ConfirmWords = parse(input)?;
+            desk.people_confirm(&host, request.attempt, request.matches)
+                .map_err(map_error)?;
+            json!({})
+        }
+        "people_cancel" => {
+            let request: Attempt = parse(input)?;
+            desk.people_cancel(&host, request.attempt)
+                .map_err(map_error)?;
+            json!({})
+        }
+        "people_code_copy" => {
+            let request: Attempt = parse(input)?;
+            let clear_in = desk
+                .people_copy_code(&host, request.attempt)
+                .map_err(map_error)?;
             json!({"clear_in": clear_in})
         }
         _ => return Err(Error::invalid_input()),

@@ -439,6 +439,52 @@ fn quick_search_returns_only_active_metadata() {
 }
 
 #[test]
+fn quick_search_offers_no_copy_and_no_variable_for_a_file() {
+    let dir = test_directory();
+    let path = dir.path().join("Personal.vault");
+    let mut vault = Vault::create(&path, PASS).unwrap();
+    vault.unlock(PASS).unwrap();
+    for (title, service) in [("A file", "File"), ("B other", "Files")] {
+        let field = |name: &str, value: &str, secret| Field {
+            name: name.into(),
+            value: SecretValue::new(value.into()),
+            secret,
+        };
+        vault
+            .add(ItemDraft {
+                title: title.into(),
+                kind: CredentialKind::Custom,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![
+                    field("service", service, false),
+                    field("file_data", "c3ludGhldGlj", true),
+                ],
+            })
+            .unwrap();
+    }
+    drop(vault);
+
+    let client = Client::new(dir.path(), false);
+    client.ok(json!({"op":"vault_open","path":path}));
+    client.ok(json!({"op":"unlock","passphrase":PASS}));
+    let results = client.ok(json!({"op":"quick_search","query":""}));
+    let row = |name: &str| {
+        results["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+    };
+    let file = row("A file");
+    assert!(file.get("copy_label").is_none());
+    assert_eq!(file["variable"], Value::Null);
+    assert_eq!(row("B other")["copy_label"], "Copy Secret");
+    assert!(!results.to_string().contains("c3ludGhldGlj"));
+}
+
+#[test]
 fn switching_an_unlocked_vault_ends_the_question_and_clears_closed_history() {
     let fixture = Fixture::new();
     let client = &fixture.client;

@@ -46,7 +46,7 @@ struct ConnectQuestionsView: View {
                             .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     } footer: {
                         if case .failed(let message) = model.attach {
-                            Text(message).foregroundStyle(.red)
+                            Text(message).foregroundStyle(R9.bad)
                         } else {
                             Text("\(ApassyCode.macPlace) After a reinstall, remove the old iPhone there first.")
                         }
@@ -66,7 +66,7 @@ struct ConnectQuestionsView: View {
                         Text("Your Mac shows these words")
                     } footer: {
                         Text("Confirm on the Mac only when it shows all the same words. Keep that screen open while Apassy transfers the connection keys.")
-                        if let notice = model.attachNotice { Text(notice).foregroundStyle(.orange) }
+                        if let notice = model.attachNotice { Text(notice).foregroundStyle(R9.warn) }
                     }
                 case .attached:
                     Section {
@@ -81,6 +81,8 @@ struct ConnectQuestionsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(R9.bg)
             .navigationTitle("Connect this iPhone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -177,15 +179,13 @@ struct NotificationsAskScreen: View {
                     answered()
                 }
             } label: {
-                Text(NotificationsAsk.turnOn).frame(maxWidth: .infinity)
+                Text(NotificationsAsk.turnOn)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             .disabled(working)
-            Button(action: answered) {
-                Text(NotificationsAsk.notNow).frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .disabled(working)
+            Button(NotificationsAsk.notNow, action: answered)
+                .buttonStyle(R9SecondaryButtonStyle())
+                .disabled(working)
         }
     }
 }
@@ -200,7 +200,7 @@ struct NotificationsAskSection: View {
         Section {
             VStack(alignment: .leading, spacing: 4) {
                 Text(NotificationsAsk.title).font(.headline)
-                Text(NotificationsAsk.why).foregroundStyle(.secondary)
+                Text(NotificationsAsk.why).foregroundStyle(R9.mut)
             }
             .accessibilityElement(children: .combine)
             Button(NotificationsAsk.turnOn) {
@@ -237,7 +237,7 @@ struct RequestsNotificationSettings: View {
                 }))
             Text(model.notificationSettingsMessage)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
             if model.notificationNeedsSettings {
                 Button("Open Settings") {
@@ -248,7 +248,7 @@ struct RequestsNotificationSettings: View {
                 Button("Retry Registration") { Task { await model.retryNotifications() } }
             }
             if let pending = model.notificationsPendingText {
-                Text(pending).font(.footnote).foregroundStyle(.secondary)
+                Text(pending).font(.footnote).foregroundStyle(R9.mut)
             }
         } header: {
             Text("Notifications")

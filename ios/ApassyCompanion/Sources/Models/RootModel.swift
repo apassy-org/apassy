@@ -50,6 +50,8 @@ final class RootModel {
     private(set) var connectRequest: ConnectRequest?
     /// Imports from and exports to another app (Apple's credential exchange).
     private(set) var exchange: CredentialExchangeModel?
+    /// Moves an item to another open vault. Nil without the vault core: the demo and the previews.
+    private(set) var transfer: VaultTransferService?
     /// An import token that arrived before the vault model existed (a cold start).
     @ObservationIgnored private var earlyImportToken: UUID?
     /// Where Cancel of the join flow goes back to.
@@ -121,6 +123,7 @@ final class RootModel {
                 let made = try makeVault()
                 vault = made
                 exchange = CredentialExchangeModel(vault: made, system: Self.exchangeSystem())
+                transfer = makeTransfer(vault: made)
                 makeQuestions(vault: made)
                 if let token = earlyImportToken {
                     earlyImportToken = nil
@@ -467,6 +470,30 @@ final class RootModel {
             passphraseStore: PromptTrackingPassphraseStore(inner: world.keychainPassphraseStore()), hooks: hooks)
     }
 
+    /// One service for the app: the core keeps one preview, and the result of a move that a lock
+    /// covered is still there when the owner opens the move again.
+    private func makeTransfer(vault: VaultModel) -> VaultTransferService? {
+        guard let core = vault.service as? any VaultTransferCore else { return nil }
+        let world = world
+        let gone = VaultError(.locked, "The vault is locked.")
+        return VaultTransferService(
+            core: core, gate: vault.gate,
+            hooks: .over(
+                vault,
+                endFaceIDWindow: { world.endFaceIDWindow() },
+                beginBackgroundWork: { BackgroundWork.begin($0) },
+                pauseSync: { [weak vault] in
+                    guard let vault else { throw gone }
+                    try await vault.beginTransferSyncPause()
+                    return { vault.endTransferSyncPause() }
+                },
+                sync: { [weak vault] vaultID in
+                    guard let vault else { throw gone }
+                    try await vault.syncForTransfer(vaultID)
+                },
+                reload: { [weak vault] in await vault?.reloadAfterTransfer() }))
+    }
+
     private func makeService() throws -> any VaultService {
         #if targetEnvironment(simulator)
             // Development aids of the Simulator: a vault of synthetic data in memory. The AutoFill
@@ -483,6 +510,9 @@ final class RootModel {
         return try world.makeCoreService(deviceName: settings.deviceName)
     }
 }
+
+/// The calls are in `CoreVaultService+Transfer.swift`; the types of their answers are in the app.
+extension CoreVaultService: VaultTransferCore {}
 
 /// "Connect this iPhone" asked from another flow, for Requests to open.
 struct ConnectRequest: Equatable {

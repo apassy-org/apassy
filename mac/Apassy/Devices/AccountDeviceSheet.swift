@@ -102,7 +102,7 @@ struct AccountDeviceSheet: View {
         if model.paymentWait != nil {
             Text("A payment page is open. Apassy stops waiting for it before this action.")
             Text("If you still pay on that page, your plan appears later.")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(R9.mut)
         } else {
             actionContent(expired: expired)
         }
@@ -131,7 +131,7 @@ struct AccountDeviceSheet: View {
                         }
                         if let expiresAt = flow.expiresAt {
                             Text("Code expires at \(Date(timeIntervalSince1970: Double(expiresAt)).formatted(date: .omitted, time: .shortened)).")
-                                .font(.callout).foregroundStyle(.secondary)
+                                .font(.callout).foregroundStyle(R9.mut)
                         }
                     }
                 case "compare":
@@ -142,10 +142,7 @@ struct AccountDeviceSheet: View {
                                 ForEach(Array(stride(from: 0, to: words.count, by: 3)), id: \.self) { start in
                                     GridRow {
                                         ForEach(start..<min(start + 3, words.count), id: \.self) { index in
-                                            Text(deviceDisplayText(words[index]))
-                                                .font(.system(.callout, design: .monospaced))
-                                                .padding(DS.s2)
-                                                .background(.quaternary, in: RoundedRectangle(cornerRadius: DS.rLg))
+                                            DeviceSafetyWord(word: deviceDisplayText(words[index]))
                                         }
                                     }
                                 }
@@ -170,7 +167,7 @@ struct AccountDeviceSheet: View {
         case .remove:
             Text("It no longer gets updates. The vaults that are already on it stay there.")
             Text("If you lost it, change the passphrase and the important credentials.")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(R9.mut)
             if let flow, flow.step == "done" {
                 Text("The device was removed.")
             } else if model.busy || (flow != nil && flow?.step != "failed") {
@@ -186,11 +183,11 @@ struct AccountDeviceSheet: View {
                 if case .add = kind { dismiss() }
             }
             .keyboardShortcut(.cancelAction)
-            PrimaryButton(title: "Stop Waiting for the Payment") {
+            DevicePrimaryButton(title: "Stop Waiting for the Payment") {
                 Task { await model.closePaymentAndContinue(using: account) }
             }
         } else if flow?.step == "done" {
-            PrimaryButton(title: "Done") { dismiss() }
+            DevicePrimaryButton(title: "Done") { dismiss() }
         } else {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
             switch kind {
@@ -201,12 +198,13 @@ struct AccountDeviceSheet: View {
                         model.close()
                         model.startLink(using: account)
                     }
+                    .buttonStyle(R9PrimaryButtonStyle())
                 } else if let flow, flow.step == "compare", let join = flow.join, flow.words?.count == 6 {
                     Button("Refuse") {
                         clearCode()
                         Task { await account.refuseLink(attempt: flow.attempt, join: join.id) }
                     }
-                    PrimaryButton(title: "Words Match") {
+                    DevicePrimaryButton(title: "Words Match") {
                         clearCode()
                         approvedName = deviceDisplayText(join.device)
                         Task { await account.confirmLink(attempt: flow.attempt, join: join.id) }
@@ -220,6 +218,7 @@ struct AccountDeviceSheet: View {
                         model.close()
                         model.startRemoval(device, using: account)
                     }
+                    .buttonStyle(R9PrimaryButtonStyle())
                     .disabled(account.snapshot?.state != "open")
                 }
             }

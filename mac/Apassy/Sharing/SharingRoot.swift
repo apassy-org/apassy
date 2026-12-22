@@ -29,7 +29,7 @@ struct SharingRoot: View, AppDomain {
 
     private static func sharingModel(for context: DomainContext) -> SharingModel {
         if let model { return model }
-        let sharing = SharingModel(core: context.core)
+        let sharing = SharingModel(core: context.core, session: context.session)
         model = sharing
         return sharing
     }
@@ -49,11 +49,18 @@ final class SharingPresentation {
 
     enum Sheet: Identifiable {
         case share(Subject)
+        /// Everyone with synced access to the open vault.
+        case vault
+        /// Answer a share code, or join a vault that another account offers.
+        case joinVault
+        /// `FolderSheet.Action.moveItem` opens the same dialog.
         case folder(FolderSheet.Action)
 
         var id: String {
             switch self {
             case .share(let subject): "share-\(subject.id)"
+            case .vault: "share-vault"
+            case .joinVault: "join-vault"
             case .folder(let action): action.title
             }
         }
@@ -82,12 +89,24 @@ struct SharingSheets: ViewModifier {
         if let model, let presentation {
             @Bindable var presentation = presentation
             content
+                .safeAreaInset(edge: .bottom, spacing: 0) { TransferSyncBanner(syncs: model.transfer.syncs) }
+                // It ends with the window and after a limited time. The Move dialog shows the same state.
+                .task(id: model.transfer.syncs.round) { await model.transfer.syncs.follow() }
                 .sheet(item: $presentation.sheet, onDismiss: {
                     if model.target != nil { model.closeSheet() }
+                    model.closePeople()
                 }) { sheet in
                     switch sheet {
                     case .share(let subject):
                         ShareSheet(model: model, subject: subject, vaultName: session.session?.vault?.name ?? "Personal")
+                    case .vault:
+                        VaultShareSheet(model: model, vaultName: session.session?.vault?.name ?? "Personal")
+                    case .joinVault:
+                        JoinVaultSheet(model: model)
+                    case .folder(.moveItem(let id, let source)):
+                        MoveItemSheet(
+                            sharing: model, session: session, item: id, from: source, undoManager: undoManager
+                        )
                     case .folder(let action):
                         FolderSheet(model: model, session: session, action: action, undoManager: undoManager)
                     }
@@ -97,9 +116,15 @@ struct SharingSheets: ViewModifier {
                         presentation.sheet = nil
                     }
                 }
-                .onChange(of: model.tree) { _, tree in
-                    guard let folder = session.folder, let tree else { return }
-                    session.folder = tree.folders.first { $0.uuid == folder.uuid }?.filter
+                .onChange(of: model.tree) { previous, tree in
+                    // The tree is that of the active vault. When its open folder is gone, show the parent.
+                    let list = session.multiVault
+                    guard let tree, let folder = list.filter.folder, folder.vault == list.activeVault?.id,
+                          !tree.folders.contains(where: { $0.uuid == folder.uuid }) else { return }
+                    let parent = previous?.path(to: folder.uuid).dropLast().last { row in
+                        tree.folders.contains { $0.uuid == row.uuid }
+                    }
+                    list.filter.folder = parent.map { VaultFolderID(vault: folder.vault, uuid: $0.uuid) }
                 }
                 .alert("Sharing", isPresented: Binding(
                     get: { model.error != nil },
@@ -107,7 +132,10 @@ struct SharingSheets: ViewModifier {
                 )) {
                     Button("Dismiss", role: .cancel) { model.clearError() }
                     if model.attempt?.retry == true {
-                        Button("Try Again") { Task { await model.retry() } }
+                        Button("Try Again") {
+                            let unlock = model.unlockID
+                            Task { await model.retry(in: unlock) }
+                        }
                     }
                 } message: {
                     Text(model.error ?? "")
@@ -127,8 +155,9 @@ struct SharingPreview<Content: View>: View {
 
     init(@ViewBuilder content: @escaping (SessionModel, SharingModel) -> Content) {
         let core = MacCore(transport: FakeTransport(state: .unlocked))
-        _session = State(initialValue: SessionModel(core: core))
-        _sharing = State(initialValue: SharingModel(core: core))
+        let session = SessionModel(core: core)
+        _session = State(initialValue: session)
+        _sharing = State(initialValue: SharingModel(core: core, session: session))
         self.content = content
     }
 

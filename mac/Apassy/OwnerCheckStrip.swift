@@ -13,21 +13,26 @@ struct OwnerCheckStrip: View {
         HStack(spacing: DS.s3) {
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(check.error == .touchIDFailed ? "Touch ID didn’t match" : title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(R9.fg)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: DS.s1) {
                     if let message = check.error?.message {
-                        Text(message).foregroundStyle(Color.productionText)
+                        Text(message).foregroundStyle(R9.bad)
                     }
                     if check.allowPassphrase {
                         Button("Use Passphrase") { Task { await model.usePassphrase(checkID: check.checkID) } }
                             .buttonStyle(.link)
+                            .foregroundStyle(R9.link)
                     }
                 }
-                .font(.callout)
+                .font(.system(size: 13))
             }
             Spacer(minLength: DS.s2)
-            Button("Cancel") { Task { await model.cancel(checkID: check.checkID) } }.fixedSize()
+            Button("Cancel") { Task { await model.cancel(checkID: check.checkID) } }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .fixedSize()
         }
     }
 }
@@ -42,12 +47,14 @@ struct TouchToAllow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s0_5) {
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(R9.fg)
                 .lineLimit(1)
             if check.allowPassphrase {
                 Button("Use Passphrase") { Task { await model.usePassphrase(checkID: check.checkID) } }
                     .buttonStyle(.link)
-                    .font(.callout)
+                    .foregroundStyle(R9.link)
+                    .font(.system(size: 13))
             }
         }
         .fixedSize()
@@ -76,7 +83,7 @@ struct TouchIDGlyph: View {
                 Button {
                     Task { await model.finishTouch(check.checkID, outcome: .passed) }
                 } label: {
-                    Image(systemName: "touchid").font(.system(size: 24))
+                    Image(systemName: "touchid").font(.system(size: 30)).foregroundStyle(R9.link)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(label)
@@ -161,6 +168,8 @@ struct PassphraseRow: View {
     let submit: (VaultPassphrase) -> Void
     let cancel: () -> Void
     var firstInput: (() -> Void)? = nil
+    /// Puts the buttons below the field. The request panel is too narrow for one row.
+    var stacked = false
     @State private var enteredText = false
     // As in the unlock view, SwiftUI binds the field to a @State String.
     // Clear it on send and on disappear. VaultPassphrase converts it to UTF-8 bytes before the core call.
@@ -168,36 +177,67 @@ struct PassphraseRow: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        HStack(spacing: DS.s3) {
-            Tile(icon: "lock", size: DS.lead)
-            HStack(alignment: .lastTextBaseline, spacing: DS.s2) {
-                VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text("Passphrase").font(.system(size: 11, weight: .semibold))
-                    SecureField("Passphrase", text: $passphrase)
-                        .textFieldStyle(.roundedBorder)
-                        .labelsHidden()
-                        .focused($focused)
-                        .onSubmit(send)
-                        .onChange(of: passphrase.isEmpty) { _, isEmpty in
-                            guard !isEmpty, !enteredText else { return }
-                            enteredText = true
-                            firstInput?()
-                        }
-                        .disabled(isWorking)
-                    if let error {
-                        Text(error).font(.system(size: 11)).foregroundStyle(Color.productionText).lineLimit(2)
+        Group {
+            if stacked {
+                VStack(alignment: .leading, spacing: DS.s3) {
+                    entry
+                    HStack(spacing: DS.s2) {
+                        cancelButton
+                        Spacer(minLength: DS.s2)
+                        sendButton
                     }
                 }
-                .layoutPriority(1)
-                Button("Cancel", action: cancel).fixedSize().disabled(isWorking)
-                Button(action, action: send)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(passphrase.isEmpty || isWorking)
-                    .fixedSize()
+            } else {
+                HStack(spacing: DS.s3) {
+                    Tile(icon: "lock", size: DS.lead)
+                    HStack(alignment: .lastTextBaseline, spacing: DS.s2) {
+                        entry.layoutPriority(1)
+                        cancelButton
+                        sendButton
+                    }
+                }
             }
         }
         .onAppear { focused = true }
         .onDisappear { passphrase = "" }
+    }
+
+    private var entry: some View {
+        VStack(alignment: .leading, spacing: DS.s1) {
+            Text("Passphrase").font(.system(size: 12, weight: .medium)).foregroundStyle(R9.mut)
+            SecureField("Passphrase", text: $passphrase)
+                .textFieldStyle(.roundedBorder)
+                .labelsHidden()
+                .focused($focused)
+                .onSubmit(send)
+                .onChange(of: passphrase.isEmpty) { _, isEmpty in
+                    guard !isEmpty, !enteredText else { return }
+                    enteredText = true
+                    firstInput?()
+                }
+                .disabled(isWorking)
+            if let error {
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(R9.bad)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel", action: cancel)
+            .buttonStyle(R9SecondaryButtonStyle())
+            .disabled(isWorking)
+            .fixedSize()
+    }
+
+    private var sendButton: some View {
+        Button(action, action: send)
+            .buttonStyle(R9PrimaryButtonStyle())
+            .disabled(passphrase.isEmpty || isWorking)
+            .fixedSize()
     }
 
     private func send() {
@@ -209,14 +249,17 @@ struct PassphraseRow: View {
 }
 
 extension PassphraseRow {
-    init(action: String, check: OwnerCheck, model: any OwnerCheckHandling, firstInput: (() -> Void)? = nil) {
+    init(
+        action: String, check: OwnerCheck, model: any OwnerCheckHandling, stacked: Bool = false,
+        firstInput: (() -> Void)? = nil
+    ) {
         self.init(
             action: action, error: check.error?.message ?? model.message, isWorking: model.isSending,
             submit: { passphrase in
                 Task { await model.submitOwnerCheck(passphrase: passphrase, checkID: check.checkID) }
             },
             cancel: { Task { await model.cancel(checkID: check.checkID) } },
-            firstInput: firstInput
+            firstInput: firstInput, stacked: stacked
         )
     }
 }

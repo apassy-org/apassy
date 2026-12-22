@@ -44,6 +44,8 @@ struct DecisionsView: View {
     @State private var destination = Destination.waiting
     @State private var historyQuery = ""
     @State private var historyFilter = RequestHistoryPresentation.Filter.all
+    /// The vault that Waiting and History are narrowed to; nil shows all.
+    @State private var scopeID: String?
     @State private var heldRuns: [String: PendingRun] = [:]
     @State private var heldAccess: [String: AccessRequest] = [:]
     @State private var heldRunDates: [String: Date] = [:]
@@ -58,6 +60,20 @@ struct DecisionsView: View {
     private var session: SessionModel? {
         if case .paired(let session) = companion.phase { return session }
         return nil
+    }
+
+    /// The vaults that a filter can name: those of Waiting, then those that only History knows.
+    private var scopes: [RequestsVaultScope] {
+        guard let questions else { return [] }
+        return RequestsVaultScope.options(
+            questions.contexts.map { (id: $0.vaultID, name: $0.vaultName) }
+                + questions.historyVaults.map { (id: $0.vaultID, name: $0.vaultName) })
+    }
+
+    /// The chosen vault while it is still in the list, so a vault that left never hides requests.
+    private var scope: RequestsVaultScope? {
+        let scopes = self.scopes
+        return scopes.count > 1 ? scopes.first { $0.id == scopeID } : nil
     }
 
     /// "Connect this iPhone": the scanner of a Connect code, except in the demo.
@@ -97,14 +113,18 @@ struct DecisionsView: View {
                         list(now: context.date)
                     }
                 } else if let questions {
-                    RequestsHistoryView(model: questions, query: $historyQuery, filter: $historyFilter)
+                    RequestsHistoryView(
+                        model: questions, query: $historyQuery, filter: $historyFilter, scopes: scopes,
+                        scopeID: Binding(get: { scope?.id }, set: { scopeID = $0 }))
                 } else {
                     RequestsList {
                         ContentUnavailableView("History unavailable", systemImage: "lock")
-                            .listRowBackground(Color.clear)
+                            .padding(.vertical, 48)
                     }
                 }
             }
+            .background(R9.bg)
+            // The tab says "Requests"; the bar does not say it again.
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
@@ -181,10 +201,15 @@ struct DecisionsView: View {
             guard requests > 0, let questions else { return }
             path = []
             destination = .waiting
+            // The alert can be about any vault.
+            scopeID = nil
             Task { _ = await questions.takeFocus(stillFree: { true }) }
         }
         .onChange(of: questions?.phase) { _, phase in
-            if phase == .locked { historyQuery = "" }
+            if phase == .locked {
+                historyQuery = ""
+                scopeID = nil
+            }
         }
         .onChange(of: session?.requestSourceID) { _, _ in
             path = []
@@ -229,131 +254,59 @@ struct DecisionsView: View {
     // MARK: The list
 
     private func list(now: Date) -> some View {
-        let waiting = waitingRows(now: now)
-        let access = accessRows
-        let relayAccess = questions?.access.requests ?? []
-        let credentialRequests = questions?.credentials.requests ?? []
+        let all = queue(now: now)
+        let shown = all.filter { scope == nil || $0.vaultID == scope?.id }
+        let hidden = all.count - shown.count
         // A node that does not answer is no unavailable vault: one quiet line says it (`notices`).
         let hasUnavailableVaults = questions.map { model in
             model.contexts.contains { $0.error != nil && !model.isUnreachableNode($0) }
         } ?? false
         return RequestsList {
             notificationsOffRow
-            if waiting.isEmpty && access.isEmpty && relayAccess.isEmpty && credentialRequests.isEmpty
-                && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults
-            {
-                emptyWaiting
-                    .listRowBackground(Color.clear)
+            if let scope {
+                RequestsFilterStrip(filters: [.init(name: scope.name) { scopeID = nil }])
             }
-            if !credentialRequests.isEmpty, let questions {
-                Section("Credential requests") {
-                    ForEach(credentialRequests) { request in
-                        NavigationLink(value: DecisionRoute.credential(request.id)) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: AccessText.escaped(request.card.name)).font(.headline)
-                                Text(verbatim: "\(AccessText.escaped(request.card.agent.name)) · \(AccessText.escaped(request.card.asker.name))")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                if let status = questions.credentials.statusText(request, at: now) {
-                                    Text(verbatim: status).font(.footnote).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .accessibilityIdentifier("credential.request.\(request.card.request_id)")
-                    }
-                }
+            if all.isEmpty && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults {
+                emptyWaiting.padding(.vertical, 48)
+            } else if shown.isEmpty, let scope {
+                ContentUnavailableView("No requests waiting in \(scope.name)", systemImage: "checkmark.circle")
+                    .padding(.vertical, 24)
             }
-            if !relayAccess.isEmpty {
-                Section("Access requests") {
-                    ForEach(relayAccess) { request in
-                        NavigationLink(value: DecisionRoute.access(request.id, history: false)) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(request.card.item.name).font(.headline)
-                                // The agent by its name, with the Mac it runs on: two agents of the same name on
-                                // two Macs stay apart. The numeric id is for Exact identities only.
-                                Text(verbatim: "\(AccessText.escaped(request.card.agent.name)) · \(AccessText.escaped(request.card.asker.name))")
-                                    .font(.subheadline).foregroundStyle(.secondary)
-                                if let receipt = request.receipt { Text("Answered on \(receipt.device_name ?? request.card.asker.name)") }
-                            }
-                        }
-                        .accessibilityIdentifier("access.request.\(request.card.request_id)")
-                    }
+            ForEach(shown) { entry in card(entry, now: now) }
+            // A filter changes what shows, never what waits: an agent is blocked until the answer.
+            if hidden > 0 {
+                RequestsStatusCard(
+                    symbol: "line.3.horizontal.decrease",
+                    title: hidden == 1 ? "1 more request outside this filter" : "\(hidden) more requests outside this filter"
+                ) {
+                    Button("Show All") { scopeID = nil }.buttonStyle(RequestsLinkButtonStyle())
                 }
+                .accessibilityIdentifier("requests.hiddenByFilter")
             }
-            Section {
-                ForEach(waiting) { decision in
-                    switch decision.source {
-                    case .question(let question):
-                        if let questions {
-                            if let connect = question.connect {
-                                ConnectRequestRow(model: questions, question: question, connect: connect, now: now)
-                            } else {
-                                RequestsWaitingRow(model: questions, question: question, now: now)
-                            }
-                        }
-                    case .run(let run):
-                        if let session {
-                            let receiptKey = "\(session.requestSourceID):run:\(run.id):\(run.digest)"
-                            RequestsRunRow(session: session, run: run, now: now,
-                                hold: {
-                                    heldRuns[run.id] = run
-                                    heldRunDates[run.id] = decision.createdAt
-                                },
-                                dismissReceipt: {
-                                    heldRuns[run.id] = nil
-                                    heldRunDates[run.id] = nil
-                                    runReceipts[receiptKey] = nil
-                                },
-                                receipt: Binding(get: { runReceipts[receiptKey] ?? .idle },
-                                    set: { value in
-                                        guard self.session?.requestSourceID == session.requestSourceID else { return }
-                                        runReceipts[receiptKey] = value
-                                    }))
-                                .id("\(session.requestSourceID):\(run.id):\(run.digest)")
-                        }
+            if let questions, questions.phase != .locked {
+                let stored = questions.faceIDLocked
+                if !stored.isEmpty {
+                    FaceIDLockedRow(vaults: stored,
+                        opening: stored.contains { questions.opening.contains($0.id) }) {
+                        Task { await questions.unlockFaceIDTapped() }
                     }
                 }
-                if let session {
-                    ForEach(access) { request in
-                        let receiptKey = "\(session.requestSourceID):access:\(request.id)"
-                        RequestsAccessRow(session: session, request: request,
-                            hold: { heldAccess[request.id] = request },
-                            dismissReceipt: {
-                                heldAccess[request.id] = nil
-                                accessReceipts[receiptKey] = nil
-                            },
-                            receipt: Binding(get: { accessReceipts[receiptKey] ?? .idle },
-                                set: { value in
-                                    guard self.session?.requestSourceID == session.requestSourceID else { return }
-                                    accessReceipts[receiptKey] = value
-                                }))
-                            .id("\(session.requestSourceID):access:\(request.id)")
-                    }
-                }
-                if let questions, questions.phase != .locked {
-                    let stored = questions.faceIDLocked
-                    if !stored.isEmpty {
-                        FaceIDLockedRow(vaults: stored,
-                            opening: stored.contains { questions.opening.contains($0.id) }) {
-                            Task { await questions.unlockFaceIDTapped() }
-                        }
-                    }
-                    ForEach(questions.passphraseLocked) { locked in
-                        LockedVaultRow(locked: locked, opening: questions.opening.contains(locked.id)) {
-                            Task { await questions.unlockTapped(locked) }
-                        }
+                ForEach(questions.passphraseLocked) { locked in
+                    LockedVaultRow(locked: locked, opening: questions.opening.contains(locked.id)) {
+                        Task { await questions.unlockTapped(locked) }
                     }
                 }
             }
             // ADR 0028 stage 1: the state of the Mac on Wi-Fi shows only in Settings › Devices.
-            if let questions, let error = questions.refreshError, !waiting.isEmpty, questions.unreachableNodes.isEmpty {
-                Section {
-                    Label("Couldn’t refresh", systemImage: "exclamationmark.triangle")
-                    Text(error).font(.subheadline).foregroundStyle(.secondary)
-                    if let updated = questions.lastUpdated {
-                        Text("Last updated \(updated.formatted(date: .omitted, time: .shortened))")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Button("Retry") { Task { await questions.refresh() } }.frame(minHeight: 44)
+            if let questions, let error = questions.refreshError, !all.isEmpty, questions.unreachableNodes.isEmpty {
+                RequestsStatusCard(
+                    symbol: "exclamationmark.triangle", title: "Couldn’t refresh",
+                    text: [
+                        error,
+                        questions.lastUpdated.map { "Last updated \($0.formatted(date: .omitted, time: .shortened))" },
+                    ].compactMap { $0 }.joined(separator: "\n")
+                ) {
+                    Button("Retry") { Task { await questions.refresh() } }.buttonStyle(RequestsLinkButtonStyle())
                 }
             }
             notices
@@ -364,7 +317,201 @@ struct DecisionsView: View {
         }
     }
 
-    /// Keep a submitted row in its chronological slot until its explicit Done action.
+    // MARK: The queue
+
+    /// One request that waits, from any source, for one list.
+    private struct QueueEntry: Identifiable {
+        enum Source {
+            case decision(WaitingDecision)
+            case access(RelayAccessRequest)
+            case credential(RelayCredentialRequest)
+            /// An access request of the Mac on Wi-Fi.
+            case wifiAccess(AccessRequest)
+        }
+
+        let id: String
+        let source: Source
+        /// The vault on this iPhone; nil for a request of the Mac on Wi-Fi, which names none.
+        let vaultID: String?
+        let deadline: Date?
+        /// It ended, or this iPhone answered it on its page: after everything that waits.
+        var ended = false
+    }
+
+    /// Everything that waits, the shortest time first. A request that the Mac gave no time goes
+    /// after the others, and one that ended goes last. A card that this iPhone answered in the
+    /// queue keeps its place until Done.
+    private func queue(now: Date) -> [QueueEntry] {
+        var rows = waitingRows(now: now).map { decision in
+            var vaultID: String?
+            if case .question(let question) = decision.source { vaultID = question.vaultID }
+            return QueueEntry(
+                id: "decision:\(decision.id)", source: .decision(decision), vaultID: vaultID,
+                deadline: decision.deadline)
+        }
+        rows += (questions?.access.requests ?? []).map { request in
+            let deadline = Date(timeIntervalSince1970: TimeInterval(request.card.expires_at))
+            return QueueEntry(
+                id: "access:\(request.id)", source: .access(request), vaultID: request.vault_id, deadline: deadline,
+                ended: request.receipt != nil || request.state != "open" || deadline <= now)
+        }
+        rows += (questions?.credentials.requests ?? []).map { request in
+            let deadline = Date(timeIntervalSince1970: TimeInterval(request.card.expires_at))
+            return QueueEntry(
+                id: "credential:\(request.id)", source: .credential(request), vaultID: request.vault_id,
+                deadline: deadline, ended: request.receipt != nil || request.state != "open" || deadline <= now)
+        }
+        rows += accessRows.map { request in
+            QueueEntry(id: "wifi:\(request.id)", source: .wifiAccess(request), vaultID: nil, deadline: nil)
+        }
+        // The Mac reports the time of a run in whole seconds at each poll, so its deadline moves by
+        // a second. Steps of five seconds keep two cards from changing places under a finger.
+        let step = { (entry: QueueEntry) -> Double in
+            entry.deadline.map { ($0.timeIntervalSince1970 / 5).rounded() } ?? .infinity
+        }
+        return rows.sorted {
+            if $0.ended != $1.ended { return !$0.ended }
+            let lhs = step($0)
+            let rhs = step($1)
+            return lhs == rhs ? $0.id < $1.id : lhs < rhs
+        }
+    }
+
+    @ViewBuilder
+    private func card(_ entry: QueueEntry, now: Date) -> some View {
+        switch entry.source {
+        case .decision(let decision): decisionCard(decision, now: now)
+        case .access(let request): accessCard(request, ended: entry.ended)
+        case .credential(let request): credentialCard(request, ended: entry.ended, now: now)
+        case .wifiAccess(let request): wifiAccessCard(request)
+        }
+    }
+
+    @ViewBuilder
+    private func decisionCard(_ decision: WaitingDecision, now: Date) -> some View {
+        switch decision.source {
+        case .question(let question):
+            if let questions {
+                if let connect = question.connect {
+                    ConnectRequestRow(model: questions, question: question, connect: connect, now: now)
+                } else {
+                    RequestsWaitingRow(model: questions, question: question, now: now)
+                }
+            }
+        case .run(let run):
+            if let session {
+                let receiptKey = "\(session.requestSourceID):run:\(run.id):\(run.digest)"
+                RequestsRunRow(session: session, run: run, now: now, deadline: decision.deadline,
+                    hold: {
+                        heldRuns[run.id] = run
+                        heldRunDates[run.id] = decision.createdAt
+                    },
+                    dismissReceipt: {
+                        heldRuns[run.id] = nil
+                        heldRunDates[run.id] = nil
+                        runReceipts[receiptKey] = nil
+                    },
+                    receipt: Binding(get: { runReceipts[receiptKey] ?? .idle },
+                        set: { value in
+                            guard self.session?.requestSourceID == session.requestSourceID else { return }
+                            runReceipts[receiptKey] = value
+                        }))
+                    .id("\(session.requestSourceID):\(run.id):\(run.digest)")
+            }
+        }
+    }
+
+    /// An access request through the relay. The hosts and the rules of its answers do not fit a
+    /// card, so the answers are on its page.
+    private func accessCard(_ request: RelayAccessRequest, ended: Bool) -> some View {
+        let c = request.card
+        return R9Card {
+            RequestsRowLink(route: .access(request.id, history: false)) {
+                // The agent by its name, with the Mac it runs on: two agents of the same name on
+                // two Macs stay apart. The numeric id is for Exact identities only.
+                RequestsRowSummary(
+                    tile: .credential(AccessText.escaped(c.item.name)),
+                    title: AccessText.escaped(c.item.name),
+                    requester: AccessText.escaped(c.agent.name),
+                    project: c.project.map { AccessText.escaped($0.label) },
+                    vault: AccessText.escaped(c.vault_name),
+                    device: AccessText.escaped(c.asker.name),
+                    deadline: ended ? nil : Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                ) {
+                    DecisionSubtitle(
+                        detail: "Access · \(c.action.map { AccessText.escaped($0).capitalized } ?? "Action not reported")",
+                        environment: AccessText.escaped(c.item.environment).capitalized)
+                        .font(.subheadline.weight(.medium))
+                    if !c.reason.isEmpty {
+                        Text(verbatim: "The agent says: \(AccessText.escaped(c.reason))")
+                            .font(.body).foregroundStyle(R9.fg).lineLimit(4)
+                    }
+                    if let receipt = request.receipt {
+                        DecisionOutcomeLabel(
+                            outcome: QuestionOutcome(
+                                text: AccessRequestPresentation.outcome(receipt),
+                                tone: RequestHistoryPresentation.tone(receipt)))
+                        if let device = AccessRequestPresentation.answerDevice(receipt) {
+                            Text(verbatim: "Answered on \(AccessText.escaped(device))")
+                                .font(.footnote).foregroundStyle(R9.mut)
+                        }
+                    } else if ended {
+                        DecisionOutcomeLabel(outcome: QuestionOutcome(text: "Access expired", tone: .neutral))
+                    }
+                }
+            }
+            .accessibilityIdentifier("access.request.\(c.request_id)")
+        }
+    }
+
+    private func credentialCard(_ request: RelayCredentialRequest, ended: Bool, now: Date) -> some View {
+        let c = request.card
+        return R9Card {
+            RequestsRowLink(route: .credential(request.id)) {
+                RequestsRowSummary(
+                    tile: .credential(AccessText.escaped(c.name)),
+                    title: AccessText.escaped(c.name),
+                    requester: AccessText.escaped(c.agent.name),
+                    project: c.project.isEmpty ? nil : AccessText.escaped(c.project),
+                    vault: AccessText.escaped(c.vault_name),
+                    device: AccessText.escaped(c.asker.name),
+                    deadline: ended ? nil : Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                ) {
+                    Text("Asks you for this credential")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(R9.mut)
+                    if !c.purpose.isEmpty {
+                        Text(verbatim: "The agent says: \(AccessText.escaped(c.purpose))")
+                            .font(.body).foregroundStyle(R9.fg).lineLimit(4)
+                    }
+                    if let status = questions?.credentials.statusText(request, at: now) {
+                        Text(verbatim: status).font(.subheadline).foregroundStyle(R9.fg)
+                    }
+                }
+            }
+            .accessibilityIdentifier("credential.request.\(c.request_id)")
+        }
+    }
+
+    @ViewBuilder
+    private func wifiAccessCard(_ request: AccessRequest) -> some View {
+        if let session {
+            let receiptKey = "\(session.requestSourceID):access:\(request.id)"
+            RequestsAccessRow(session: session, request: request,
+                hold: { heldAccess[request.id] = request },
+                dismissReceipt: {
+                    heldAccess[request.id] = nil
+                    accessReceipts[receiptKey] = nil
+                },
+                receipt: Binding(get: { accessReceipts[receiptKey] ?? .idle },
+                    set: { value in
+                        guard self.session?.requestSourceID == session.requestSourceID else { return }
+                        accessReceipts[receiptKey] = value
+                    }))
+                .id("\(session.requestSourceID):access:\(request.id)")
+        }
+    }
+
+    /// The questions and the runs, with the rows that this iPhone answered until their Done.
     private func waitingRows(now: Date) -> [WaitingDecision] {
         let receipts = questions?.receiptQuestions ?? []
         let receiptIDs = Set(receipts.map(\.requestIdentity))
@@ -380,14 +527,14 @@ struct DecisionsView: View {
                 createdAt: Date(timeIntervalSince1970: TimeInterval(question.createdAt)),
                 deadline: Date(timeIntervalSince1970: TimeInterval(question.expiresAt)), vault: question.vaultLine)
         }
+        let timeout = TimeInterval(session?.approvalTimeout ?? SessionModel.defaultApprovalTimeout)
         rows += heldRuns.values.map { run in
-            WaitingDecision(source: .run(run), createdAt: heldRunDates[run.id], deadline: nil)
+            // The same identity as before the answer, so the card stays where it was.
+            WaitingDecision(source: .run(run), createdAt: heldRunDates[run.id],
+                deadline: heldRunDates[run.id]?.addingTimeInterval(timeout),
+                pairedDeviceID: session?.requestSourceID)
         }
-        return rows.sorted {
-            let lhs = $0.createdAt ?? .distantPast
-            let rhs = $1.createdAt ?? .distantPast
-            return lhs == rhs ? $0.id < $1.id : lhs > rhs
-        }
+        return rows
     }
 
     private var accessRows: [AccessRequest] {
@@ -408,19 +555,19 @@ struct DecisionsView: View {
                 Label("Couldn’t refresh", systemImage: "exclamationmark.triangle")
             } description: { Text(message) } actions: {
                 Button("Retry") { Task { await questions?.refresh() } }
-                    .buttonStyle(.bordered).frame(minHeight: 44)
+                    .buttonStyle(RequestsLinkButtonStyle())
             }
         case .off where session == nil && (questions?.lockedVaults.isEmpty ?? true):
             ContentUnavailableView {
                 Label("Connect a Mac", systemImage: "desktopcomputer")
             } description: { Text("Approve requests on this iPhone.") } actions: {
-                Button("Connect this iPhone") { connect() }.buttonStyle(.bordered).frame(minHeight: 44)
+                Button("Connect this iPhone") { connect() }.buttonStyle(RequestsLinkButtonStyle())
             }
         default:
             ContentUnavailableView {
                 Label("No requests waiting", systemImage: "checkmark.circle")
             } actions: {
-                Button("View History") { destination = .history }.buttonStyle(.bordered).frame(minHeight: 44)
+                Button("View History") { destination = .history }.buttonStyle(RequestsLinkButtonStyle())
             }
         }
     }
@@ -431,86 +578,69 @@ struct DecisionsView: View {
     private var notificationsOffRow: some View {
         if let questions, root?.isDemo != true, questions.phase == .ready || questions.phase == .locked {
             if !questions.notificationsOn {
-                Section {
-                    Button {
-                        Task { await questions.setNotifications(true) }
-                    } label: {
-                        notificationsOffLabel(action: "Turn On")
-                    }
-                    .accessibilityIdentifier("requests.notificationsOff")
+                notificationsOffCard(action: "Turn On") {
+                    Task { await questions.setNotifications(true) }
                 }
             } else if questions.notificationStatus == .denied {
-                Section {
-                    Button {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-                    } label: {
-                        notificationsOffLabel(action: "Open Settings")
-                    }
-                    .accessibilityIdentifier("requests.notificationsOff")
+                notificationsOffCard(action: "Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             }
         }
     }
 
-    private func notificationsOffLabel(action: String) -> some View {
-        HStack {
-            Label("Notifications are off", systemImage: "bell.slash")
-                .foregroundStyle(.primary)
-            Spacer(minLength: 8)
-            Text(action).foregroundStyle(.tint)
+    private func notificationsOffCard(action: String, perform: @escaping () -> Void) -> some View {
+        R9Card {
+            Button(action: perform) {
+                HStack(spacing: 12) {
+                    Image(systemName: "bell.slash").foregroundStyle(R9.mut).frame(minWidth: 24)
+                    Text("Notifications are off").foregroundStyle(R9.fg)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(action).fontWeight(.medium).foregroundStyle(R9.link)
+                }
+                .font(.callout)
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, R9.inset)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(RequestsRowButtonStyle())
+            .accessibilityIdentifier("requests.notificationsOff")
         }
-        .frame(minHeight: 44)
-        .contentShape(.rect)
     }
 
     @ViewBuilder
     private var notices: some View {
         if let questions {
-            if let notice = questions.notice {
-                Section { Text(notice).font(.footnote).foregroundStyle(.secondary) }
-            }
-            if let pending = questions.notificationsPendingText {
-                Section { Text(pending).font(.footnote).foregroundStyle(.secondary) }
-            }
+            if let notice = questions.notice { DecisionNote(text: notice) }
+            if let pending = questions.notificationsPendingText { DecisionNote(text: pending) }
             // ADR 0028 stage 1: one quiet line for each vault whose requests do not come through
             // the relay. Runs and access requests of the Mac on Wi-Fi still show above.
             ForEach(questions.wifiOnlyVaultNames, id: \.self) { name in
-                Section {
-                    Text(Decisions.wifiOnlyLine(vault: name))
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("requests.wifiOnly")
-                }
+                DecisionNote(text: Decisions.wifiOnlyLine(vault: name))
+                    .accessibilityIdentifier("requests.wifiOnly")
             }
             ForEach(questions.contexts.filter { $0.error != nil && !questions.isUnreachableNode($0) }) { vault in
-                Section {
-                    Label("\(vault.vaultName) is unavailable", systemImage: "exclamationmark.triangle")
-                    if let error = vault.error {
-                        Text(error).font(.footnote).foregroundStyle(.secondary)
-                    }
+                RequestsStatusCard(
+                    symbol: "exclamationmark.triangle", title: "\(vault.vaultName) is unavailable", text: vault.error
+                ) {
                     Button("Retry") { Task { await questions.refresh() } }
-                        .frame(minHeight: 44)
+                        .buttonStyle(RequestsLinkButtonStyle())
                         .accessibilityLabel("Retry \(vault.vaultName) requests")
                 }
             }
             // Plan S2–S3 unit N6: a node on the tailnet that does not answer (Tailscale is off on this
             // iPhone) is one quiet footer line, never a card.
             if let line = questions.tailscaleOffLine {
-                Section {
-                    Text(line)
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .accessibilityIdentifier("requests.tailscaleOff")
-                }
+                DecisionNote(text: line).accessibilityIdentifier("requests.tailscaleOff")
             }
             if questions.phase == .ready {
                 ForEach(questions.contexts.filter { $0.error == nil && $0.status.enabled && !$0.status.hasKey }) { vault in
-                    Section {
-                        Text(
-                            questions.namesVaults
-                                ? "\(vault.vaultName) has no question key yet. Sync it with your Mac to read its questions."
-                                : "This vault has no question key yet. Sync it with your Mac to read its questions."
-                        )
-                        .font(.footnote).foregroundStyle(.secondary)
-                    }
+                    DecisionNote(
+                        text: questions.namesVaults
+                            ? "\(vault.vaultName) has no question key yet. Sync it with your Mac to read its questions."
+                            : "This vault has no question key yet. Sync it with your Mac to read its questions.")
                 }
             }
         }
@@ -528,8 +658,8 @@ struct DecisionsView: View {
             }
         }
         // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Mac on Wi-Fi" shows only while one
-        // is paired, and the menu only when it has an item.
-        if destination == .waiting, questions?.canConnect == true || session != nil {
+        // is paired, and the menu only when it has an item. Two vaults or more add the filter.
+        if destination == .waiting, questions?.canConnect == true || session != nil || scopes.count > 1 {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     if let questions, questions.canConnect {
@@ -538,9 +668,11 @@ struct DecisionsView: View {
                     if let session {
                         Button("\(session.macName) on Wi-Fi", systemImage: "wifi") { showsMac = true }
                     }
+                    RequestsScopePicker(scopes: scopes, scopeID: Binding(get: { scope?.id }, set: { scopeID = $0 }))
                 } label: {
-                    Label("Devices", systemImage: "ellipsis")
+                    Label("Request options", systemImage: scope == nil ? "ellipsis" : "line.3.horizontal.decrease")
                 }
+                .accessibilityValue(scope.map { "Only \($0.name)" } ?? "")
             }
         }
     }
@@ -554,24 +686,16 @@ private struct LockedVaultRow: View {
     let unlock: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "lock.fill")
-                .foregroundStyle(.secondary)
-                .frame(width: 36)
-                .accessibilityHidden(true)
-            Text(locked.text)
-                .font(.subheadline)
-            Spacer(minLength: 8)
+        RequestsStatusCard(symbol: "lock", title: locked.text) {
             if opening {
                 ProgressView()
                     .accessibilityLabel("Opening \(locked.name)")
             } else {
                 Button("Unlock", action: unlock)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(RequestsLinkButtonStyle())
                     .accessibilityLabel("Unlock \(locked.name)")
             }
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -583,24 +707,16 @@ private struct FaceIDLockedRow: View {
     let unlock: () -> Void
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "faceid")
-                .foregroundStyle(.secondary)
-                .frame(width: 36)
-                .accessibilityHidden(true)
-            Text(LockedVault.faceIDText(vaults))
-                .font(.subheadline)
-            Spacer(minLength: 8)
+        RequestsStatusCard(symbol: "faceid", title: LockedVault.faceIDText(vaults)) {
             if opening {
                 ProgressView()
                     .accessibilityLabel("Opening the locked vaults")
             } else {
                 Button("Unlock", action: unlock)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(RequestsLinkButtonStyle())
                     .accessibilityLabel("Unlock with Face ID")
             }
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -633,12 +749,14 @@ struct QuestionsUnlockSheet: View {
                     Text("Passphrase of “\(locked.name)”")
                 } footer: {
                     if let message {
-                        Text(message).foregroundStyle(.red)
+                        Text(message).foregroundStyle(R9.bad)
                     } else {
                         Text("Apassy opens the questions of “\(locked.name)” only. The vault on screen stays as it is.")
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(R9.bg)
             .navigationTitle("Unlock “\(locked.name)”")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -2,8 +2,8 @@ import ApassyVaultKit
 import AuthenticationServices
 import SwiftUI
 
-/// Settings > General: the vault and the other vaults, removing the vault from this iPhone, import
-/// and export, AutoFill, and the plan of Apassy Connect (text only).
+/// Settings > General: notifications, the vault and the other vaults, AutoFill, import and export,
+/// and removing the vault from this iPhone. The plan of Apassy Connect shows on its own page.
 struct GeneralSettingsView: View {
     /// Closes the Settings sheet (`dismiss` here would only go back to the root).
     let close: DismissAction
@@ -13,6 +13,7 @@ struct GeneralSettingsView: View {
         Form {
             if let questions = root.questions {
                 RequestsNotificationSettings(model: questions)
+                    .tint(R9.blue)
             }
             if let vault = root.vault, vault.hasVault, vault.isUnlocked {
                 GeneralVaultSections(vault: vault, close: close)
@@ -27,7 +28,6 @@ struct GeneralSettingsView: View {
                     Text("Vault")
                 }
             }
-            ConnectPlanSection()
         }
         .navigationTitle("General")
         .navigationBarTitleDisplayMode(.inline)
@@ -39,41 +39,29 @@ struct GeneralSettingsView: View {
 // NavigationLink, menu, gesture, URL, price, or currency; `ConnectPlanRowTests` reads this block of
 // the source and fails on any of them. The texts come from `ConnectPlanRow` (VaultText.swift).
 
-/// The row "Apassy Connect": the plan of the account of this iPhone ("Connect Personal · renews
-/// 3 Dec 2026", "Not on Connect", …) and "Managed in Apassy on your Mac", as text.
+/// The plan of Settings > Apassy Connect: the plan of the account of this iPhone ("Connect Personal ·
+/// renews 3 Dec 2026", …) and "Managed in Apassy on your Mac", as text.
 struct ConnectPlanSection: View {
-    @Environment(RootModel.self) private var root
-    @State private var status: ConnectStatus?
-    @State private var failed = false
+    /// The Connect status of this iPhone (`connect_status`), nil until it is known.
+    let status: ConnectStatus?
+    /// The last `connect_status` failed.
+    let failed: Bool
 
     var body: some View {
         let content = ConnectPlanRow.content(status, failed: failed)
         Section {
             VStack(alignment: .leading, spacing: 4) {
-                LabeledContent(content.title, value: content.value)
+                Text(verbatim: content.value)
                 ForEach(content.lines, id: \.self) { line in
                     Text(verbatim: line)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("general.connect")
-        }
-        .task { await load() }
-    }
-
-    private func load() async {
-        // The demo has no account: the row says so and asks nothing.
-        guard !root.isDemo, let service = root.vault?.service else {
-            status = ConnectStatus(state: .none)
-            return
-        }
-        do {
-            status = try await service.connectStatus()
-            failed = false
-        } catch {
-            failed = true
+            .accessibilityIdentifier("connect.plan")
+        } header: {
+            Text("Plan")
         }
     }
 }
@@ -115,18 +103,10 @@ private struct GeneralVaultSections: View {
                     close()
                     root.addVault()
                 }
-                Button("Remove “\(vault.vault?.name ?? "")” from this iPhone", role: .destructive) {
-                    if root.isDemo { root.showNotAvailableInDemo() } else { confirmingRemove = true }
-                }
-                .disabled(working)
             } header: {
                 Text("Vault")
-            } footer: {
-                Text(
-                    vault.vault?.isICloud == true
-                        ? "This removes the local vault and stored passphrase. The file in iCloud Drive stays."
-                        : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
             }
+            if root.isDemo { demoAutoFill } else { autoFill }
             Section {
                 if let exchange = root.exchange {
                     NavigationLink {
@@ -156,7 +136,19 @@ private struct GeneralVaultSections: View {
                         : "Logins, one-time passwords, and passkeys move between Apassy and another app through iOS, after Face ID. To import, start the export in the other app and pick Apassy. Find duplicates merges items that hold the same credential; the others go to the archive."
                 )
             }
-            if root.isDemo { demoAutoFill } else { autoFill }
+            Section {
+                Button("Remove “\(vault.vault?.name ?? "")” from this iPhone", role: .destructive) {
+                    if root.isDemo { root.showNotAvailableInDemo() } else { confirmingRemove = true }
+                }
+                .disabled(working)
+            } header: {
+                Text("Remove vault")
+            } footer: {
+                Text(
+                    vault.vault?.isICloud == true
+                        ? "This removes the local vault and stored passphrase. The file in iCloud Drive stays."
+                        : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
+            }
         }
         .confirmationDialog(
             "Remove “\(vault.vault?.name ?? "")” from this iPhone?", isPresented: $confirmingRemove,

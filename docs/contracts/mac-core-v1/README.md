@@ -108,7 +108,14 @@ service PRs. Leave shared routing, event, and lifecycle files with the scaffold.
 
 Put names for short, read-only operations in `readOperations` in the domain's
 `*Domain.swift` file in ApassyMacKit. The transport uses those lists for the
-interactive queue. Other new operations use the work queue. Updates, Tools and
+interactive queue. Other new operations use the work queue. `MultiVaultDomain` has
+`multi_vault_status`, `multi_vault_items`, `multi_vault_item`, and `multi_vault_lock`.
+The lock is there because it must run while an unlock works. `multi_vault_unlock` derives a
+key, so it uses the work queue. `multi_vault_activate` changes the session and also uses the work
+queue. `VaultTransferDomain` has `multi_vault_transfer_attempt`, `multi_vault_transfer_cancel`
+and `multi_vault_transfer_sync`.
+`agent_report`, `people`, `people_confirm`, and `people_cancel` are in the base list of
+`FFITransport`. Updates, Tools and
 Connect also set their Settings availability in those files. S10-07 sets
 `UpdatesDomain.startForInstalledApp` when updates are ready. Temporary and
 explicit data directories keep updates off.
@@ -116,6 +123,38 @@ explicit data directories keep updates off.
 Replace the refusal in the service's own `service_tick` when its handler is ready.
 Until then, it drops the request payload and sends the existing `stopped` error.
 The egui window owns a separate reader selected when each service starts.
+
+## Additional vaults and scopes
+
+The host keeps one active vault. Services, cards, and owner checks use only that vault.
+`ops/multi_vault.rs` holds the [additional vaults](session.md#additional-vaults) for reading, and
+no service can get them. An operation that locks or replaces the active vault must be in its
+`LOCK_ALL_BEFORE` list. All other ends of the session reach its `tick`. The one exception is
+[`multi_vault_activate`](session.md#change-the-active-vault): the host ends the session of the
+earlier vault, and that vault goes on as an additional one.
+
+`ops/multi_vault/transfer.rs` holds the [transfer](session.md#transfer-to-another-vault) between two
+of these vaults, and `src/host/transfer.rs` reads the people and does the owner check. The state is
+not in the `domains!` list, because its workers need the additional vaults. At shutdown it stops
+first, so a commit that runs ends before its vaults lock.
+
+Item, folder, and decision IDs repeat between vaults. A row that can come from more than one vault
+needs the vault ID. A row that can open after a change of the vault needs the
+[scope](menu.md#vault-scope) of its list.
+
+The Swift work queue can prefix a request with `{"in_vault":"<unlock_id>"}` immediately before
+the operation object. This is a separate header in the C string. The value is the opaque hex
+ID of the expected active unlock. It cannot grant access or choose another vault. Rust removes
+the header before decoding the operation. For the writes and secret actions listed in `FENCED`
+in `ops/multi_vault.rs`, the core checks that unlock before starting the action and returns
+`changed` on a mismatch. A switch to an unlocked vault waits for those calls to return.
+Locking and the separate owner check queue remain available. A transfer supplies its own
+pair of unlock IDs. Requests from callers without the header retain the earlier behavior.
+
+`FakeTransport` answers the `multi_vault_*` and `agent_report` operations with synthetic data.
+Use `FakeMultiVault.transport(_:)` or `configureMultiVault(_:)` for a second vault with equal item
+IDs and folder names. The default vaults of the fake do not change. The fake supports
+`multi_vault_activate` and refuses the `multi_vault_transfer_*` operations.
 
 Use ApassyMacKit's `requestQuit()` for any quit that code starts. It calls AppKit
 from the main run loop, so the app can process the deferred termination reply

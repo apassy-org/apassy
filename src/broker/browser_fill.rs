@@ -329,13 +329,13 @@ pub(super) fn run(
     cwd: &str,
     host_session: Option<&str>,
 ) -> WireResponse {
-    let agent = {
+    let (agent, vault_file) = {
         let mut guard = lock(&ctx.vault);
         let Some(vault) = guard.as_mut().filter(|v| !v.is_locked()) else {
             return super::decide::locked_response();
         };
         match super::decide::authenticate(vault, token, "agent browser fill") {
-            Ok(a) => a,
+            Ok(a) => (a, vault.path().to_path_buf()),
             Err(e) => return e,
         }
     };
@@ -350,13 +350,28 @@ pub(super) fn run(
         cwd,
         host_session,
     );
-    let mut guard = lock(&ctx.vault);
-    if let Some(vault) = guard.as_mut().filter(|v| !v.is_locked()) {
-        let status = result
-            .result
-            .as_ref()
-            .and_then(|r| r["status"].as_str())
-            .unwrap_or("refused");
+    let status = result
+        .result
+        .as_ref()
+        .and_then(|r| r["status"].as_str())
+        .unwrap_or("refused");
+    record_fill(&ctx.vault, &vault_file, agent, status);
+    result
+}
+
+/// The activity entry of a fill goes to the vault of its agent only. The slot can hold
+/// another unlocked vault when the fill ends.
+fn record_fill(
+    vault: &super::SharedVault,
+    vault_file: &std::path::Path,
+    agent: crate::vault::AgentSummary,
+    status: &str,
+) {
+    let mut guard = lock(vault);
+    if let Some(vault) = guard
+        .as_mut()
+        .filter(|v| !v.is_locked() && v.path() == vault_file)
+    {
         let _ = vault.record_activity(&crate::vault::NewActivity {
             agent_id: Some(agent.id),
             agent_name: agent.name,
@@ -370,7 +385,6 @@ pub(super) fn run(
             reason: format!("Browser fill {status}. No credential values returned to the agent."),
         });
     }
-    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,6 +754,36 @@ mod tests {
         );
         assert_ne!(next, document);
         targets.remove(instance);
+    }
+    #[test]
+    fn a_fill_that_ends_after_a_vault_switch_is_not_in_the_log_of_the_other_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let mut vault =
+                crate::vault::Vault::create(&dir.path().join(name), "synthetic-fill-pass").unwrap();
+            vault.unlock("synthetic-fill-pass").unwrap();
+            vault
+        };
+        let mut first = open("first.db");
+        let second = open("second.db");
+        let (agent, _) = first.register_agent("Synthetic fill agent").unwrap();
+        let first_file = first.path().to_path_buf();
+        let recorded = |shared: &super::super::SharedVault| {
+            let guard = lock(shared);
+            let rows = guard.as_ref().unwrap().recent_activity(20).unwrap();
+            rows.iter()
+                .filter(|row| row.operation == "agent browser fill")
+                .count()
+        };
+
+        let shared: super::super::SharedVault =
+            std::sync::Arc::new(std::sync::Mutex::new(Some(second)));
+        record_fill(&shared, &first_file, agent.clone(), "refused");
+        assert_eq!(recorded(&shared), 0);
+
+        *lock(&shared) = Some(first);
+        record_fill(&shared, &first_file, agent, "refused");
+        assert_eq!(recorded(&shared), 1);
     }
     #[test]
     fn binding_and_debugging() {

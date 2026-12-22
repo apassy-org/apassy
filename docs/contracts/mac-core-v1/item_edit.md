@@ -12,6 +12,7 @@ the active vault session.
 | `item_update` | `id`, `revision`, `draft`, optional `secrets` and `detail_secrets` | `id`, `revision` |
 | `item_environment` | `id`, `revision`, `environment` | Attempt |
 | `item_reveal` | `id`, `revision` | Owner-check attempt |
+| `item_reveal_field` | `id`, `revision`, `field` | Owner-check attempt |
 | `item_revealed` | `attempt` | `id`, `seconds`, `values` |
 | `item_copy` | `id`, `revision`, `field`, optional `session` | Owner-check attempt |
 | `item_code_copy` | `id`, `field` | Owner-check attempt |
@@ -57,8 +58,19 @@ existing `owner_check_finish` operation to answer a check. After an
 and null otherwise. A failure includes a `message`. A copy includes the
 number of seconds before the scheduled clipboard clear in `clear_in`.
 
+`item_reveal` shows all secret fields of the credential. It accepts no
+`field`: a request with one returns `invalid_input`. `item_reveal_field`
+shows one secret field. Its `field` is a name from `copyable`. A request
+without a `field` or a `revision` returns `invalid_input` and never becomes
+a reveal of all fields. An empty or unknown name, a visible field, and a
+one-time password setup key return `not_offered` without an owner check. An
+old revision returns `conflict`. The attempt keeps the field of its owner
+check, reads no other secret, and has the action `reveal`. A later request
+cannot change the field. Use this operation when the client needs one value,
+such as the text of a note or the contents of a file.
+
 `item_revealed` returns the fields once per successful reveal, for up to
-30 seconds. Each entry contains `field`, `label`, and `hex`. Only this
+30 seconds. After `item_reveal_field`, `values` has only the requested field. Each entry contains `field`, `label`, and `hex`. Only this
 operation can return secret values. Read the reply with `callSecret`.
 The core discards the reveal after the take. The client clears its display
 when the time expires, the item changes, or the vault session ends.

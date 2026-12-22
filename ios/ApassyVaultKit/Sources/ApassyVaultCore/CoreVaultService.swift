@@ -13,14 +13,18 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     public enum Role: String, Sendable { case app, autofill }
 
     private let role: Role
-    private let cloudSession = ICloudSession()
+    /// The vault that every call is for (`bound(to:)`); nil: the active one.
+    private let vaultID: String?
+    /// The service that `bound(to:)` made this one from. It owns the core.
+    private let owner: CoreVaultService?
+    private let cloudSession: ICloudSession
     private let cloud: ICloudVaultTransfer
     private let core: CorePointer
     // Owns the callback's unretained context until core_free has returned.
     private let historyKeyStore: KeychainHistoryKeyStore?
     // The Connect account key (section 5.14); the same lifetime rule.
     private let accountKeyStore: KeychainAccountKeyStore?
-    private let queue = DispatchQueue(label: "com.wydrox.apassy.core", qos: .userInitiated, attributes: .concurrent)
+    private let queue: DispatchQueue
 
     private static let historyKeyProvider: apassy_history_key_provider = { context, vaultID, mayCreate, output in
         guard let context else { return 2 }
@@ -92,8 +96,13 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
                 historyKeyStore: KeychainHistoryKeyStore? = nil,
                 accountKeyStore: KeychainAccountKeyStore? = nil) throws {
         self.role = role
+        vaultID = nil
+        owner = nil
+        queue = DispatchQueue(label: "com.wydrox.apassy.core", qos: .userInitiated, attributes: .concurrent)
         let accountKeys = role == .app ? (accountKeyStore ?? KeychainAccountKeyStore()) : nil
         self.accountKeyStore = accountKeys
+        let cloudSession = ICloudSession()
+        self.cloudSession = cloudSession
         self.cloud = ICloudVaultTransfer(directory: dataDirectory, files: iCloudFiles, session: cloudSession)
         let keyStore = role == .app ? (historyKeyStore ?? KeychainHistoryKeyStore()) : nil
         self.historyKeyStore = keyStore
@@ -155,7 +164,21 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
         self.core = CorePointer(raw: core)
     }
 
+    /// The service of one vault over the core of `owner`.
+    private init(_ owner: CoreVaultService, vaultID: String) {
+        role = owner.role
+        self.vaultID = vaultID
+        self.owner = owner
+        cloudSession = owner.cloudSession
+        cloud = owner.cloud
+        core = owner.core
+        historyKeyStore = owner.historyKeyStore
+        accountKeyStore = owner.accountKeyStore
+        queue = owner.queue
+    }
+
     deinit {
+        guard owner == nil else { return }
         withExtendedLifetime((historyKeyStore, accountKeyStore)) {
             apassy_core_free(core.raw)
         }
@@ -169,7 +192,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     func call<R: Decodable & Sendable>(
         _ op: String, _ params: [String: Any] = [:], as: R.Type = R.self
     ) async throws -> R {
-        try await CoreWire.call(core, on: queue, op, params)
+        try await CoreWire.call(core, on: queue, in: vaultID, op, params)
     }
 
     func call(_ op: String, _ params: [String: Any] = [:]) async throws {
@@ -201,6 +224,45 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     public func suspend() async throws {
         cloudSession.invalidate()
         try await call("suspend")
+    }
+
+    // MARK: - Several open vaults
+
+    public func openVaults() async throws -> OpenVaults { try await call("multi_vault_status") }
+
+    public func openAdditionalVault(id: String, passphrase: String) async throws {
+        try await call("multi_vault_unlock", ["vault_id": id, "passphrase": passphrase])
+    }
+
+    public func activateVault(id: String) async throws {
+        // A transfer to iCloud Drive belongs to the vault that is active now.
+        cloudSession.invalidate()
+        try await call("multi_vault_activate", ["vault_id": id])
+    }
+
+    public func closeAdditionalVaults(id: String?) async throws {
+        // With an ID the active vault may be another one, and its transfer goes on.
+        let closesActive = if let id { try await info().selected == id } else { true }
+        if closesActive { cloudSession.invalidate() }
+        try await call("multi_vault_lock", ["vault_id": id.map { $0 as Any } ?? NSNull()])
+    }
+
+    public func syncOpenVault(id: String) async throws -> OpenVaultSync {
+        try requireApp()
+        return try await call("multi_vault_sync", ["vault_id": id])
+    }
+
+    public func bound(to vaultID: String) -> any VaultService {
+        CoreVaultService(owner ?? self, vaultID: vaultID)
+    }
+
+    /// `info` for a call on the active vault. The service of another vault is refused.
+    private func activeInfo() async throws -> CoreInfo {
+        let current = try await info()
+        if let vaultID, current.selected != vaultID {
+            throw VaultError(.wrongVault, "Another vault is active now. Try again.")
+        }
+        return current
     }
 
     private struct Resumed: Decodable, Sendable { var unlocked: Bool }
@@ -363,7 +425,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     public func sync() async throws -> SyncStatus {
         try requireApp()
         let epoch = cloudSession.capture()
-        let current = try await info()
+        let current = try await activeInfo()
         try cloudSession.check(epoch)
         if let vault = current.selectedVault, vault.isICloud {
             guard current.unlocked else { throw VaultError(.locked, "The vault is locked.") }
@@ -374,7 +436,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     }
 
     public func syncStatus() async throws -> SyncStatus {
-        let current = try await info()
+        let current = try await activeInfo()
         if let vault = current.selectedVault, vault.isICloud {
             if role == .autofill {
                 return SyncStatus(enabled: false, state: .off, message: "", version: 0,
@@ -390,7 +452,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     public func syncWait(timeout: Int) async throws -> Bool {
         try requireApp()
         let epoch = cloudSession.capture()
-        let current = try await info()
+        let current = try await activeInfo()
         try cloudSession.check(epoch)
         if let vault = current.selectedVault, vault.isICloud {
             guard current.unlocked else { throw VaultError(.locked, "The vault is locked.") }
@@ -402,7 +464,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     public func takeNewPassphrase(_ passphrase: String) async throws -> PassphraseChange {
         try requireApp()
         let epoch = cloudSession.capture()
-        let current = try await info()
+        let current = try await activeInfo()
         try cloudSession.check(epoch)
         if let vault = current.selectedVault, vault.isICloud {
             guard current.unlocked else { throw VaultError(.locked, "The vault is locked.") }
@@ -413,7 +475,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     }
 
     public func useRelayCopy() async throws -> SyncStatus {
-        guard try await info().selectedVault?.isICloud != true else {
+        guard try await activeInfo().selectedVault?.isICloud != true else {
             throw VaultError(.notAllowed, "This vault uses iCloud Drive.")
         }
         return try await call("use_relay_copy", as: StatusAnswer.self).status
@@ -422,7 +484,7 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     private struct Devices: Decodable, Sendable { var devices: [RelayDevice] }
 
     public func devices() async throws -> [RelayDevice] {
-        guard try await info().selectedVault?.isICloud != true else { return [] }
+        guard try await activeInfo().selectedVault?.isICloud != true else { return [] }
         return try await call("devices", as: Devices.self).devices
     }
 

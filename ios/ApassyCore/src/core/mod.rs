@@ -12,6 +12,9 @@
 //! `suspend`, and `remove_vault` drop them all. The agent feeds of the Macs (section
 //! 5.12, `feed.rs`) live in the same contexts.
 //!
+//! The app can open more vaults beside the selected one (`multi_vault.rs`): the vault in
+//! the slot is the active one, an item call names its vault, and every close closes all.
+//!
 //! Every relay call of the questions, the feed, the access requests, the joins, and relay
 //! sync goes through one transport (`transport.rs`, section 5.15): the tailnet route of a
 //! pinned node first, and its Apassy Connect dial second, with the same pinned TLS.
@@ -36,11 +39,13 @@ mod generate;
 mod icloud;
 mod items;
 mod join;
+mod multi_vault;
 mod organize;
 mod otp;
 mod passkey;
 mod questions;
 mod request_history;
+mod sharing;
 mod sync;
 mod transport;
 mod watchtower;
@@ -49,7 +54,7 @@ mod wire;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -137,8 +142,19 @@ pub struct Core {
     device_name: String,
     role: Role,
     list: Mutex<PhoneList>,
-    /// The selected vault while it is unlocked; None while it is locked.
+    /// The active vault while it is unlocked; None while it is locked. It is the selected
+    /// one of `list`, which differs from the one in `phone.json` only while an additional
+    /// vault is active.
     vault: Mutex<Option<Vault>>,
+    /// The other open vaults (`multi_vault.rs`), and the home vault of `phone.json`.
+    beside: Mutex<multi_vault::Beside>,
+    /// The checked move of one credential between two open vaults that waits for the owner
+    /// (`multi_vault/transfer.rs`). Set and taken under the vault mutex; every close of a
+    /// vault drops it.
+    transfer: Mutex<Option<multi_vault::transfer::Pending>>,
+    /// Read by a sync call while it needs the active vault to stay the same, written while
+    /// another open vault gets active. A close never takes it.
+    switching: RwLock<()>,
     /// The passphrase of the unlocked vault when the app asked to keep it (`unlock`
     /// with `keep`), for `resume` after `suspend`. `lock` erases it.
     kept: Mutex<Option<Zeroizing<String>>>,
@@ -201,6 +217,9 @@ pub(crate) fn now() -> u64 {
 #[derive(Deserialize)]
 struct Op {
     op: String,
+    /// The vault that the call is for (`multi_vault.rs`); the active one when absent.
+    #[serde(default)]
+    in_vault: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -348,6 +367,9 @@ impl Core {
             role,
             list: Mutex::new(list),
             vault: Mutex::new(None),
+            beside: Mutex::new(multi_vault::Beside::default()),
+            transfer: Mutex::new(None),
+            switching: RwLock::new(()),
             kept: Mutex::new(None),
             closes: AtomicU64::new(0),
             relay: Mutex::new(None),
@@ -438,10 +460,14 @@ impl Core {
     }
 
     fn dispatch(&self, request: &str) -> CoreResult<String> {
-        let Op { op } = params(request)?;
+        let Op { op, in_vault } = params(request)?;
         if self.role == Role::Watch && !WATCH_OPS.contains(&op.as_str()) {
             return Err(CoreError::not_on_watch());
         }
+        // Both last until the end of the call. First the hold, so that the check of
+        // `in_vault` stays true.
+        let _active = multi_vault::holds_active(&op).then(|| self.hold_active());
+        let _route = self.enter_vault(&op, in_vault.as_deref())?;
         match op.as_str() {
             // 5.1
             "info" => self.info(),
@@ -472,7 +498,7 @@ impl Core {
             }
             "check_passphrase" => {
                 let Passphrase { passphrase, .. } = params(request)?;
-                let entry = self.selected()?;
+                let entry = self.named_vault(in_vault.as_deref())?;
                 let ok_now = match Vault::verify_passphrase_at(
                     &self.paths.vault_file(&entry.id),
                     passphrase.expose(),
@@ -510,12 +536,30 @@ impl Core {
                     force: bool,
                 }
                 let Remove { vault_id, force } = params(request)?;
-                self.remove_vault(&vault_id, force)
+                self.remove_any_vault(&vault_id, force)
+            }
+            // Several open vaults: the app only.
+            "multi_vault_status"
+            | "multi_vault_unlock"
+            | "multi_vault_activate"
+            | "multi_vault_lock"
+            | "multi_vault_sync" => self.multi_vault_call(&op, request),
+            // A move between two open vaults: the app only. The request names both vaults.
+            "vault_transfer_preview" | "vault_transfer_commit" | "vault_transfer_cancel" => {
+                self.require_app()?;
+                self.vault_transfer_call(&op, request)
             }
             // 5.2
             "icloud_import" | "icloud_sync_prepare" | "icloud_sync_complete" => {
                 self.require_app()?;
-                self.icloud_call(&op, request)
+                let answer = self.icloud_call(&op, request)?;
+                if op == "icloud_import" {
+                    // The new vault took the place of the active one. It opens alone, as
+                    // after a join.
+                    let _slot = guard(&self.vault);
+                    self.close_beside();
+                }
+                Ok(answer)
             }
             "join_start" | "join_poll" | "join_cancel" | "join_finish" => {
                 self.require_app()?;
@@ -712,6 +756,11 @@ impl Core {
             "folders" | "folder_create" | "folder_rename" | "folder_move" | "folder_delete"
             | "item_folder_set" | "item_folder_move" | "item_folder_add" | "item_folder_remove"
             | "detect" | "add_pasted" | "item_options_set" => self.organize_call(&op, request),
+            // Who can use a vault, its links, and the reviewed move between folders: the app
+            // only (`sharing.rs`).
+            "sharing" | "link_revoke" | "item_move_review" | "item_move_apply" => {
+                self.sharing_call(&op, request)
+            }
             "access_requests_list"
             | "access_requests_history"
             | "access_request_prepare"
@@ -739,12 +788,16 @@ impl Core {
                 self.require_watch()?;
                 self.watch_call(&op, request)
             }
-            // 5.10 Questions through the relay: the app only.
+            // 5.10 Questions through the relay: the app only. An additional vault that is
+            // open holds its file, which this call reads.
+            "questions_unlock" => {
+                self.require_app()?;
+                self.questions_unlock_any(request)
+            }
             "questions_list"
             | "request_history"
             | "clear_request_history"
             | "questions_wait"
-            | "questions_unlock"
             | "question_open"
             | "question_answer_string"
             | "question_answer"
@@ -840,7 +893,12 @@ impl Core {
         }))
     }
 
+    /// The vault of the call, open or not: the one that an item call names (`in_vault`), else
+    /// the active one.
     fn selected(&self) -> CoreResult<VaultEntry> {
+        if let Some(id) = multi_vault::route() {
+            return self.named_vault(Some(&id));
+        }
         guard(&self.list)
             .selected_entry()
             .cloned()
@@ -850,17 +908,22 @@ impl Core {
     /// The relay sync of the selected vault, made again after a selection.
     fn select_relay(&self) -> CoreResult<()> {
         let entry = guard(&self.list).selected_entry().cloned();
-        // A node relay keeps its pin, its alternatives, and its Connect route
-        // (node-pairing-v1 sections 7a and 9), dialled by the transport of this core.
         let relay = match entry {
-            Some(entry) => entry
-                .relay_config(&self.paths.data_dir, &self.paths.vault_file(&entry.id))?
-                .map(|config| RelaySync::new(self.transport.config(config))),
+            Some(entry) => self.relay_of(&entry)?,
             None => None,
         };
         *guard(&self.relay) = relay;
         *guard(&self.status) = sync::Memory::default();
         Ok(())
+    }
+
+    /// The relay sync of a vault; None without a relay. A node relay keeps its pin, its
+    /// alternatives, and its Connect route (node-pairing-v1 sections 7a and 9), dialled by
+    /// the transport of this core.
+    fn relay_of(&self, entry: &VaultEntry) -> CoreResult<Option<RelaySync>> {
+        Ok(entry
+            .relay_config(&self.paths.data_dir, &self.paths.vault_file(&entry.id))?
+            .map(|config| RelaySync::new(self.transport.config(config))))
     }
 
     fn select(&self, id: &str) -> CoreResult<()> {
@@ -875,6 +938,13 @@ impl Core {
         }
         self.close(Closing::Switch);
         {
+            // An unlock of the earlier vault that still runs, or just ended, must not leave
+            // that vault open under the new selection.
+            let mut slot = guard(&self.vault);
+            self.closes.fetch_add(1, Ordering::SeqCst);
+            if let Some(mut vault) = slot.take() {
+                let _ = vault.lock();
+            }
             let mut list = guard(&self.list);
             list.selected = Some(id.to_owned());
             // The extension never writes the list.
@@ -886,8 +956,9 @@ impl Core {
     }
 
     fn unlock(&self, passphrase: &str, keep: bool) -> CoreResult<()> {
-        let entry = self.selected()?;
+        // First the close: when an additional vault was active, it selects the home vault.
         self.close(Closing::Switch);
+        let entry = self.selected()?;
         // A lock or a suspend waits for the key derivation, then closes this vault.
         let _opening = guard(&self.opening);
         let closes = self.closes.load(Ordering::SeqCst);
@@ -910,11 +981,12 @@ impl Core {
         Ok(())
     }
 
-    /// Close the vault and end its relay sync calls (see [`Closing`]).
+    /// Close every open vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
         if let Some(relay) = guard(&self.relay).as_ref() {
             relay.forget();
         }
+        self.forget_beside();
         // A lock and a suspend wait for a vault file that opens for a key derivation
         // (`unlock`, `questions_unlock`): at most one derivation. A switch comes from the
         // call that opens the vault next.
@@ -942,6 +1014,8 @@ impl Core {
         if let Some(mut vault) = slot.take() {
             let _ = vault.lock();
         }
+        // Before the kept passphrase goes: it can come back with the home vault.
+        self.close_beside();
         if closing != Closing::Suspend {
             *guard(&self.kept) = None;
         }
@@ -968,7 +1042,11 @@ impl Core {
         }
     }
 
+    /// Run `run` on the vault that the call names (`in_vault`), else on the active one.
     fn with_vault<T>(&self, run: impl FnOnce(&Vault) -> CoreResult<T>) -> CoreResult<T> {
+        if let Some(id) = multi_vault::route() {
+            return self.with_open(&id, |vault| run(vault));
+        }
         let slot = guard(&self.vault);
         match slot.as_ref() {
             Some(vault) if !vault.is_locked() => run(vault),
@@ -977,7 +1055,11 @@ impl Core {
         }
     }
 
+    /// [`Self::with_vault`], for a change.
     fn with_vault_mut<T>(&self, run: impl FnOnce(&mut Vault) -> CoreResult<T>) -> CoreResult<T> {
+        if let Some(id) = multi_vault::route() {
+            return self.with_open(&id, run);
+        }
         let mut slot = guard(&self.vault);
         match slot.as_mut() {
             Some(vault) if !vault.is_locked() => run(vault),

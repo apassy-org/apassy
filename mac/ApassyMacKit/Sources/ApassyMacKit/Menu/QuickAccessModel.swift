@@ -40,6 +40,8 @@ public final class QuickAccessModel {
     public var vault: String? { snapshot?.vault }
     public var results: [QuickResult] { snapshot?.results ?? [] }
     public var activeResult: QuickResult? { results.indices.contains(activeIndex) ? results[activeIndex] : nil }
+    /// The vault and the unlock that `results` came from.
+    public var scope: VaultScope? { snapshot?.scope }
     public var clipboardNote: String? { snapshot?.clipboardNote }
 
     public var isCopying: Bool {
@@ -111,9 +113,35 @@ public final class QuickAccessModel {
         guard let result = activeResult, let snapshot, clipboardNote == nil,
               baseState != .searching, !isCopying else { return }
         clearCopyStatus()
+        guard result.copyLabel != nil else {
+            baseState = .failed(Self.fileNotCopied)
+            return
+        }
         let id = UUID()
         copyID = id
         baseState = .copying(nil)
+        if result.kind == .custom {
+            // The search result of an older core offers a copy for a file too.
+            do {
+                let details = try await core.item(id: result.id)
+                guard copyID == id else { return }
+                guard details.id == result.id, details.revision == result.revision else {
+                    copyID = nil
+                    baseState = .failed(.changed)
+                    return
+                }
+                if details.isStoredFile {
+                    copyID = nil
+                    baseState = .failed(Self.fileNotCopied)
+                    return
+                }
+            } catch {
+                guard copyID == id else { return }
+                copyID = nil
+                apply(error)
+                return
+            }
+        }
         await itemEdit.select(id: result.id, revision: result.revision)
         guard copyID == id else { return }
         if let note = itemEdit.actions?.clipboardNote {
@@ -140,7 +168,7 @@ public final class QuickAccessModel {
         copyID = id
         baseState = .copying(nil)
         do {
-            let current = try await core.quickSearch(query: query)
+            let current = try await core.scopedQuickSearch(query: query)
             guard copyID == id else { return }
             copyID = nil
             guard current.session == snapshot.session,
@@ -157,6 +185,9 @@ public final class QuickAccessModel {
         }
     }
 
+    private static let fileNotCopied = CoreError.notOffered
+        .reported("Open the file in Apassy. Quick Access cannot copy it.")
+
     private func search(refreshSession: Bool = false) {
         if !refreshSession {
             resetCopy()
@@ -169,7 +200,7 @@ public final class QuickAccessModel {
         searchTask = Task { [weak self, core] in
             do {
                 try Task.checkCancellation()
-                let result = try await core.quickSearch(query: query)
+                let result = try await core.scopedQuickSearch(query: query)
                 guard let self, searchID == id, !Task.isCancelled else { return }
                 let sameSession = snapshot?.session == result.session
                 let selected = sameSession ? activeResult?.id : nil
@@ -218,6 +249,16 @@ public final class QuickAccessModel {
     private func resetCopy() {
         copyID = nil
         itemEdit.deselect()
+    }
+}
+
+private extension ItemDetails {
+    /// Whether the item holds a file. The marker and the secret contents must both be there: a free
+    /// item with only one of them stays copyable. Unlike `template`, the order of the fields does not
+    /// matter, so another secret before the contents is not copied in their place.
+    var isStoredFile: Bool {
+        R9Template.inList(isCustom: kind == .custom, service: service) == .file
+            && secretFields.contains { $0.name == R9Template.file.mainName }
     }
 }
 

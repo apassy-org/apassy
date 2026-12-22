@@ -22,6 +22,7 @@ mod history;
 mod item_edit;
 mod items;
 mod menu;
+mod multi_vault;
 mod notices;
 mod questions;
 mod remote;
@@ -133,19 +134,27 @@ struct Domain {
 macro_rules! domains {
     ($($name:ident),+ $(,)?) => {
         pub(super) struct State {
+            /// Not in the list of domains: its workers need the additional vaults.
+            vault_transfer: multi_vault::transfer::State,
             $($name: $name::State),+
         }
 
         impl State {
             pub(super) fn new(context: &Context<'_>) -> Self {
-                Self { $($name: $name::State::new(context)),+ }
+                Self {
+                    vault_transfer: multi_vault::transfer::State::new(context),
+                    $($name: $name::State::new(context)),+
+                }
             }
 
             pub(super) fn tick(&self, host: &Host) {
                 $(self.$name.tick(host);)+
+                self.vault_transfer.tick(host, &self.multi_vault);
             }
 
             pub(super) fn shutdown(&self) {
+                // A commit that runs ends before its vaults lock.
+                self.vault_transfer.shutdown();
                 $(self.$name.shutdown();)+
             }
 
@@ -155,6 +164,8 @@ macro_rules! domains {
                 self.cards.cancel();
                 self.notices.shutdown();
                 self.session.shutdown();
+                self.vault_transfer.cancel();
+                self.multi_vault.stop();
                 self.connect.cancel();
                 self.devices.cancel();
             }
@@ -171,20 +182,44 @@ macro_rules! domains {
 
 // Shut down the card desk first, then the question desk and the other domains.
 domains!(
-    cards, questions, agents, devices, history, item_edit, items, menu, session, settings, sharing,
-    connect, notices, remote, review, tools, updates,
+    cards,
+    questions,
+    agents,
+    devices,
+    history,
+    item_edit,
+    items,
+    menu,
+    session,
+    multi_vault,
+    settings,
+    sharing,
+    connect,
+    notices,
+    remote,
+    review,
+    tools,
+    updates,
 );
 
 pub(super) fn call(core: &MacCore, input: &str) -> Result<Reply> {
+    let (unlock, input) = multi_vault::split_fence(input)?;
     let OperationName { op } = parse(input)?;
     if op == "prepare_shutdown" {
         core.prepare_shutdown();
         return Ok(Reply::Json(json!({})));
     }
+    if multi_vault::transfer::OPS.contains(&op.as_str()) {
+        return multi_vault::transfer::call(&core.domains, &core.host, &op, input);
+    }
     let domain = DOMAINS
         .iter()
         .find(|domain| domain.ops.contains(&op.as_str()))
         .ok_or_else(Error::invalid_input)?;
+    if multi_vault::LOCK_ALL_BEFORE.contains(&op.as_str()) {
+        core.domains.multi_vault.lock_all();
+    }
+    let _admission = core.domains.multi_vault.admit(&core.host, &op, unlock)?;
     // The domain gets the complete input, including op. With deny_unknown_fields,
     // declare op in its request type, for example as serde::de::IgnoredAny.
     (domain.call)(core, &op, input)

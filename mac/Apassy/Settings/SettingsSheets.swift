@@ -2,6 +2,51 @@ import AppKit
 import ApassyMacKit
 import SwiftUI
 
+/// The frame of a settings or account sheet: what it is about, its content, then the actions.
+struct SettingsSheetFrame<Content: View, Tray: View>: View {
+    let icon: String
+    let title: String
+    var subtitle = ""
+    @ViewBuilder let content: Content
+    @ViewBuilder let tray: Tray
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            R9Identity(symbol: icon, title: title, subtitle: subtitle)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, R9.inset)
+            divider
+            content
+            divider
+            tray
+                .padding(.horizontal, R9.inset)
+                .padding(.vertical, DS.s3)
+                .frame(maxWidth: .infinity, minHeight: DS.tray, alignment: .trailing)
+        }
+        .frame(width: DS.sheet)
+        .background(R9.panel)
+        .tint(R9.blue)
+    }
+
+    private var divider: some View {
+        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+    }
+}
+
+/// The main action of a sheet: Return selects it.
+struct SettingsPrimaryButton: View {
+    let title: String
+    var enabled = true
+    let action: () -> Void
+
+    var body: some View {
+        Button(title, action: action)
+            .buttonStyle(R9PrimaryButtonStyle())
+            .keyboardShortcut(.defaultAction)
+            .disabled(!enabled)
+    }
+}
+
 struct BackupSheet: View {
     let model: SettingsModel
     let session: SessionModel
@@ -12,31 +57,29 @@ struct BackupSheet: View {
     @State private var finished = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s3) {
-            Label {
-                Text("Backup").font(.headline)
-            } icon: {
-                Icon(name: "hard-drive")
+        SettingsSheetFrame(
+            icon: "hard-drive", title: "Back Up Vault", subtitle: URL(fileURLWithPath: path).lastPathComponent
+        ) {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                Text("Use the vault passphrase from the time of this backup to restore it.")
+                    .fixedSize(horizontal: false, vertical: true)
+                if finished { SettingsFeedback(model: model) }
             }
-            Text(URL(fileURLWithPath: path).lastPathComponent)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text("Use the vault passphrase from the time of this backup to restore it.")
-                .font(.callout)
+            .padding(R9.inset)
+        } tray: {
             if let check = model.ownerCheck, model.action == .backup {
                 SettingsOwnerCheck(check: check, model: model)
             } else if finished {
-                SettingsFeedback(model: model)
-                HStack {
-                    Spacer()
-                    Button("Close") { dismiss() }.keyboardShortcut(.defaultAction)
-                }
+                SettingsPrimaryButton(title: "Close") { dismiss() }
             } else {
-                ProgressView().controlSize(.small)
+                HStack(spacing: DS.s2) {
+                    ProgressView().controlSize(.small)
+                    Text("Backing up…").foregroundStyle(R9.mut)
+                    Spacer(minLength: 0)
+                }
+                .accessibilityElement(children: .combine)
             }
         }
-        .padding(DS.s5)
-        .frame(width: DS.sheet)
         .interactiveDismissDisabled(!finished)
         .task {
             guard !started else { return }
@@ -236,34 +279,24 @@ private struct SettingsFormSheet<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    Label {
-                        Text(title).font(.headline)
-                    } icon: {
-                        Tile(icon: icon, size: DS.lead)
-                    }
-                }
-                content()
-            }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .fixedSize(horizontal: false, vertical: true)
-            .disabled(working)
+        SettingsSheetFrame(icon: icon, title: title) {
+            Form { content() }
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
+                .scrollDisabled(true)
+                .fixedSize(horizontal: false, vertical: true)
+                .disabled(working)
+        } tray: {
             HStack(spacing: DS.s2) {
                 if working { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancel", role: .cancel, action: cancel)
+                    .buttonStyle(R9SecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .disabled(working)
-                PrimaryButton(title: action, enabled: enabled && !working, action: submit)
+                SettingsPrimaryButton(title: action, enabled: enabled && !working, action: submit)
             }
-            .padding(.horizontal, DS.s5)
-            .frame(height: DS.tray)
-            .background(.background)
         }
-        .frame(width: DS.sheet)
         .interactiveDismissDisabled(working)
     }
 }

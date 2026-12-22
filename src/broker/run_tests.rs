@@ -1743,3 +1743,41 @@ fn development_keeps_its_route_and_levels() {
         Route::Model
     );
 }
+
+/// The slot goes from one unlocked vault to another in one step when the owner makes an
+/// additional vault active. The item numbers of the two vaults repeat.
+#[test]
+fn a_reason_is_never_masked_with_the_values_of_another_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, secret: &str| {
+        let mut vault = Vault::create(&dir.path().join(name), "synthetic-mask-pass").unwrap();
+        vault.unlock("synthetic-mask-pass").unwrap();
+        let item = vault
+            .add(ItemDraft {
+                title: "Synthetic key".into(),
+                kind: CredentialKind::ApiKey,
+                notes: String::new(),
+                tags: vec![],
+                fields: vec![Field {
+                    name: "token".into(),
+                    value: SecretValue::new(secret.into()),
+                    secret: true,
+                }],
+            })
+            .unwrap()
+            .id;
+        (vault, item)
+    };
+    let (first, item) = open("first.db", "FAKE-first-secret-012345");
+    let (second, other) = open("second.db", "FAKE-second-secret-67890");
+    assert_eq!(item, other, "both vaults use the same item number");
+    let epoch = first.epoch();
+    let why = "Sends FAKE-first-secret-012345 to a new host.";
+
+    let shared: super::super::SharedVault = Arc::new(std::sync::Mutex::new(Some(first)));
+    let masked = masked_reason(&shared, epoch, &[item], why).unwrap();
+    assert!(!masked.contains("FAKE-first-secret-012345"), "{masked}");
+
+    *lock(&shared) = Some(second);
+    assert_eq!(masked_reason(&shared, epoch, &[item], why), None);
+}

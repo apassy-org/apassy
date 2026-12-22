@@ -22,89 +22,56 @@ struct CreateVaultSheet: View {
             && passphrase.utf8.elementsEqual(repeatedPassphrase.utf8) && !model.isWorking
     }
 
+    private var passphrasesDiffer: Bool {
+        !repeatedPassphrase.isEmpty && !passphrase.utf8.elementsEqual(repeatedPassphrase.utf8)
+    }
+
+    /// An error of the vault or the file. A repeated passphrase that differs shows at its field.
     private var errorText: String? {
-        if let fileError { return fileError }
-        if let error = model.error { return error.userMessage }
-        if !repeatedPassphrase.isEmpty && !passphrase.utf8.elementsEqual(repeatedPassphrase.utf8) {
-            return "The passphrases do not match."
-        }
-        return nil
+        fileError ?? model.error?.userMessage
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    TextField("Name", text: $name)
-                    SecureField("Passphrase", text: $passphrase)
-                    Text("Use at least \(VaultPassphrase.minimumBytes) characters.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    SecureField("Repeat passphrase", text: $repeatedPassphrase)
-                } header: {
-                    HStack(spacing: DS.s3) {
-                        Tile(icon: "shield-check", size: DS.lead)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Create a vault").font(.system(size: 15, weight: .semibold)).foregroundStyle(.primary)
-                            Text("Your credentials, encrypted on this Mac.").font(.callout).foregroundStyle(.secondary)
-                        }
-                    }
-                    .textCase(nil)
-                    .padding(.bottom, DS.s2)
-                } footer: {
-                    Text("No one, including Apassy, can recover a lost passphrase. Write it down somewhere safe.")
-                        .font(.callout)
-                        .foregroundStyle(Color.productionText)
-                }
-                if model.touchIDAvailable {
-                    Section {
-                        Toggle(isOn: $touchID) {
-                            Text("Unlock with Touch ID")
-                            Text("Touch ID unlocks the vault. The passphrase still works.")
-                        }
-                    }
-                }
-                if model.session?.state == .noVault {
-                    OpenVaultEntry(disabled: model.isWorking)
-                }
-                if let errorText {
-                    Text(errorText).font(.callout).foregroundStyle(Color.productionText)
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            R9Identity(
+                symbol: "shield-check", title: "Create a vault", subtitle: "Your credentials, encrypted on this Mac."
+            )
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, R9.inset)
+            divider
+            VStack(alignment: .leading, spacing: DS.s4) {
+                fields
+                message(
+                    "No one, including Apassy, can recover a lost passphrase. Write it down somewhere safe.",
+                    symbol: "exclamationmark.triangle", color: R9.warn
+                )
             }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .fixedSize(horizontal: false, vertical: true)
+            .padding(R9.inset)
             .disabled(model.isWorking)
-            HStack(spacing: DS.s2) {
-                Button("Open Vault File…") {
-                    fileError = nil
-                    model.clearError()
-                    showImporter = true
-                }
-                .disabled(model.isWorking)
-                Spacer()
-                if let cancel {
-                    Button("Cancel", role: .cancel, action: cancel)
-                        .keyboardShortcut(.cancelAction)
-                        .disabled(model.isWorking)
-                }
-                PrimaryButton(title: "Create Vault", enabled: canCreate) {
-                    guard canCreate else { return }
-                    let input = VaultPassphrase(passphrase)
-                    let name = vaultName
-                    let enableTouchID = model.touchIDAvailable && touchID
-                    passphrase = ""
-                    repeatedPassphrase = ""
-                    fileError = nil
-                    Task { await model.create(name: name, passphrase: input, touchID: enableTouchID) }
-                }
+            if model.touchIDAvailable {
+                divider
+                touchIDRow
             }
-            .padding(.horizontal, DS.s5)
-            .frame(maxWidth: .infinity)
-            .frame(height: DS.tray)
-            .background(.background)
+            if model.session?.state == .noVault {
+                OpenVaultEntry(disabled: model.isWorking)
+                    .buttonStyle(.link)
+                    .padding(.horizontal, R9.inset)
+                    .padding(.bottom, DS.s4)
+            }
+            if let errorText {
+                message(errorText, symbol: "exclamationmark.circle", color: R9.bad)
+                    .padding(.horizontal, R9.inset)
+                    .padding(.bottom, DS.s4)
+            }
+            divider
+            actions
         }
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: DS.sheet)
+        .background(R9.panel)
+        .onChange(of: errorText) {
+            if let errorText { AccessibilityNotification.Announcement(errorText).post() }
+        }
         .modifier(OpenVaultPresentation(
             session: model, insideCreateSheet: true, hasEdits: !passphrase.isEmpty || !repeatedPassphrase.isEmpty
         ))
@@ -124,6 +91,119 @@ struct CreateVaultSheet: View {
                 fileError = "Apassy could not open the vault file."
             }
         }
+    }
+
+    private var divider: some View {
+        Rectangle().fill(R9.stroke).frame(height: 1)
+    }
+
+    /// The names and the fields in two columns. Each field has its own accessibility label, so
+    /// VoiceOver skips the name beside it.
+    private var fields: some View {
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: DS.s4, verticalSpacing: DS.s3) {
+            GridRow {
+                fieldName("Name")
+                TextField("Name", text: $name, prompt: Text(verbatim: ""))
+                    .accessibilityLabel("Name")
+            }
+            GridRow {
+                fieldName("Passphrase")
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    SecureField("Passphrase", text: $passphrase, prompt: Text(verbatim: ""))
+                        .accessibilityLabel("Passphrase")
+                    Text("Use at least \(VaultPassphrase.minimumBytes) characters.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(R9.mut)
+                }
+            }
+            GridRow {
+                fieldName("Repeat passphrase")
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    SecureField("Repeat passphrase", text: $repeatedPassphrase, prompt: Text(verbatim: ""))
+                        .accessibilityLabel("Repeat passphrase")
+                    if passphrasesDiffer {
+                        message("The passphrases do not match.", symbol: "exclamationmark.circle", color: R9.bad)
+                    }
+                }
+            }
+        }
+        .labelsHidden()
+        .textFieldStyle(.roundedBorder)
+        .controlSize(.large)
+    }
+
+    private func fieldName(_ name: String) -> some View {
+        Text(name)
+            .font(.system(size: 13))
+            .foregroundStyle(R9.mut)
+            .accessibilityHidden(true)
+    }
+
+    private func message(_ text: String, symbol: String, color: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DS.s1_5) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(color)
+    }
+
+    private var touchIDRow: some View {
+        Toggle(isOn: $touchID) {
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text("Unlock with Touch ID")
+                    .font(.system(size: 14))
+                    .foregroundStyle(R9.fg)
+                Text("Touch ID unlocks the vault. The passphrase still works.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(R9.mut)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch)
+        .tint(R9.blue)
+        .disabled(model.isWorking)
+        .padding(.horizontal, R9.inset)
+        .padding(.vertical, DS.s3)
+        .frame(minHeight: R9.rowHeight)
+    }
+
+    private var actions: some View {
+        HStack(spacing: DS.s2) {
+            Button("Open Vault File…") {
+                fileError = nil
+                model.clearError()
+                showImporter = true
+            }
+            .buttonStyle(R9SecondaryButtonStyle())
+            .disabled(model.isWorking)
+            Spacer()
+            if let cancel {
+                Button("Cancel", role: .cancel, action: cancel)
+                    .buttonStyle(R9SecondaryButtonStyle())
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(model.isWorking)
+            }
+            Button("Create Vault", action: create)
+                .buttonStyle(R9PrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canCreate)
+        }
+        .padding(.horizontal, R9.inset)
+        .padding(.vertical, DS.s3)
+        .frame(minHeight: DS.tray)
+    }
+
+    private func create() {
+        guard canCreate else { return }
+        let input = VaultPassphrase(passphrase)
+        let name = vaultName
+        let enableTouchID = model.touchIDAvailable && touchID
+        passphrase = ""
+        repeatedPassphrase = ""
+        fileError = nil
+        Task { await model.create(name: name, passphrase: input, touchID: enableTouchID) }
     }
 }
 

@@ -9,6 +9,7 @@ struct RequestPanelView: View {
     var resize: ((CGSize) -> Void)?
     var credentialPickerInitiallyOpen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var displayedID: UInt64?
 
     var body: some View {
@@ -33,8 +34,13 @@ struct RequestPanelView: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { resize?($0) }
         .animation(displayedID == nil ? nil : .easeOut(duration: 0.15), value: model.question?.id)
         .onChange(of: model.question?.id, initial: true) { _, id in displayedID = id }
-        .background(.background)
-        .clipShape(RoundedRectangle(cornerRadius: DS.rWindow))
+        .background(R9.panel)
+        .clipShape(RoundedRectangle(cornerRadius: R9.radius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: R9.radius, style: .continuous)
+                .strokeBorder(contrast == .increased ? R9.mut : R9.edge)
+                .allowsHitTesting(false)
+        }
     }
 
     private var nextTransition: AnyTransition {
@@ -49,7 +55,6 @@ private struct RequestCard: View {
     let vault: String
     let simulatedTouchID: Bool
     let credentialPickerInitiallyOpen: Bool
-    @State private var commandOpen = false
     @State private var values: [Int: String] = [:]
     @State private var pickingCredential = false
     @State private var selectedCredential: QuestionItem?
@@ -58,47 +63,24 @@ private struct RequestCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: DS.s3) {
-                Tile(icon: question.kind == .credential ? "key-round" : "terminal", size: DS.lead)
-                VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(question.kind == .unknown ? "Update Apassy" : question.panelTitle)
-                        .font(.system(size: 15, weight: .semibold))
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: DS.s1_5) { metadata.fixedSize(); productionTag }
-                        VStack(alignment: .leading, spacing: DS.s1) {
-                            metadata.fixedSize(horizontal: false, vertical: true)
-                            productionTag
-                        }
-                    }
-                    if let deadline = model.deadline(for: question.id), !isFinal {
-                        RequestCountdown(deadline: deadline, showsDot: true)
-                    }
-                }
-                .padding(.top, 1)
-                Spacer(minLength: DS.s2)
-                if showsLater {
-                    IconButton(icon: "x", label: "Later (Esc)") { Task { await model.later(for: question) } }
-                        .padding(.top, -2)
-                }
+            R9RequestPanelHeader(
+                device: nil, queue: isFinal ? nil : question.queueLabel,
+                deadline: isFinal ? nil : model.deadline(for: question.id),
+                later: showsLater ? { Task { await model.later(for: question) } } : nil
+            )
+            VStack(alignment: .leading, spacing: DS.s4) {
+                R9RequestSubject(
+                    icon: "bot", target: question.kind == .unknown ? nil : "key-round", title: title,
+                    facts: facts, production: question.production,
+                    help: question.hosts.joined(separator: "\n")
+                )
+                questionBody
             }
-            .padding(.top, DS.s4)
-            .padding(.leading, DS.s4)
-            .padding(.trailing, showsLater ? DS.s2 : DS.s4)
-
-            questionBody
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, DS.text)
-                .padding(.trailing, DS.s4)
-                .padding(.top, DS.s2)
-                .padding(.bottom, DS.s4)
-
-            tray
-                .padding(.horizontal, DS.s4)
-                .frame(maxWidth: .infinity)
-                .frame(height: DS.tray)
-                .background(.quaternary.opacity(0.6))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, DS.s4)
+            if showsProjectAccess { projectAccess }
+            R9RequestActionBar { tray }
         }
         .onAppear {
             pickingCredential = credentialPickerInitiallyOpen && question.kind == .credential
@@ -121,14 +103,21 @@ private struct RequestCard: View {
         }
     }
 
-    private var metadata: some View {
-        Text(([question.projectText, question.action] + Array(question.hosts.prefix(2)))
-            .filter { !$0.isEmpty }.joined(separator: " · "))
-            .font(.callout).foregroundStyle(.secondary).lineLimit(2)
+    private var title: String {
+        switch question.kind {
+        case .unknown: "Update Apassy"
+        case .run where !question.waitingForUnlock && !question.credentials.isEmpty:
+            "Allow \(question.agent) to use \(question.credentials.joined(separator: ", "))?"
+        default: question.panelTitle
+        }
     }
 
-    @ViewBuilder private var productionTag: some View {
-        if question.production { Tag(text: "Production", tone: .production) }
+    private var facts: [String] {
+        var facts = [question.projectText, question.action.capitalized]
+        facts.append(contentsOf: question.hosts.prefix(2))
+        let hidden = question.hosts.count - 2
+        if hidden > 0 { facts.append(hidden == 1 ? "1 more host" : "\(hidden) more hosts") }
+        return facts
     }
 
     private var productionEffect: String {
@@ -154,46 +143,74 @@ private struct RequestCard: View {
                 }
             }
         case .unknown, .card:
-            Text("Update Apassy to answer this request.").font(.callout)
+            Text("Update Apassy to answer this request.").font(.system(size: 14)).foregroundStyle(R9.fg)
         }
     }
 
-    private var reasonBody: some View {
-        VStack(alignment: .leading, spacing: DS.s2) {
-            if !question.title.isEmpty, question.title != question.panelTitle {
-                Text(verbatim: question.title).lineLimit(4).fixedSize(horizontal: false, vertical: true)
-            }
-            if !question.why.isEmpty, question.why != question.title {
-                Text(verbatim: question.why).lineLimit(5).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if question.production {
-                HStack(alignment: .top, spacing: DS.s2) {
-                    Icon(name: "circle-alert").foregroundStyle(Color.productionText)
-                    Text(productionEffect).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, DS.s3)
-                .padding(.vertical, DS.s2)
-                .background(Color.productionSurface, in: RoundedRectangle(cornerRadius: DS.rLg))
-            }
-            if let command = question.command, !command.isEmpty {
-                DisclosureGroup("Command", isExpanded: $commandOpen) {
-                    ScrollView {
-                        Text(command)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(DS.s2)
-                    }
-                    .defaultScrollAnchor(.top)
-                    .frame(maxHeight: 132)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: DS.rLg))
-                    .padding(.top, DS.s1_5)
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            }
+    @ViewBuilder private var reasonBody: some View {
+        let foreign = question.isForeignProject
+        if foreign {
+            R9RequestAlarm(
+                title: "Project mismatch",
+                text: question.title.isEmpty ? "This credential belongs to another project." : question.title
+            )
         }
+        if question.production {
+            R9RequestAlarm(title: "Production", text: productionEffect, isDanger: question.isDelete)
+        }
+        let showsTitle = !foreign && !question.title.isEmpty && question.title != question.panelTitle
+        let showsWhy = !question.why.isEmpty && question.why != question.title
+        let command = question.command.flatMap { $0.isEmpty ? nil : $0 }
+        if showsTitle || showsWhy || command != nil {
+            if !foreign, !question.production { R9RequestDivider() }
+            VStack(alignment: .leading, spacing: DS.s2) {
+                if showsTitle {
+                    Text(verbatim: question.title)
+                        .lineLimit(4).foregroundStyle(R9.fg).fixedSize(horizontal: false, vertical: true)
+                        .help(question.title)
+                }
+                if showsWhy {
+                    Text(verbatim: question.why)
+                        .lineLimit(5).foregroundStyle(showsTitle ? R9.mut : R9.fg)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(question.why)
+                }
+                if let command { R9RequestCommand(command: command) }
+            }
+            .font(.system(size: 14))
+        }
+    }
+
+    /// The row stays while an answer is checked, so the panel keeps its height.
+    private var showsProjectAccess: Bool {
+        guard question.kind == .run, question.isDelete || !model.scopes.isEmpty else { return false }
+        return switch model.tray.state {
+        case .answers, .waitingCore, .touch, .passphrase: true
+        case .locked, .unlockPassphrase, .success, .closed: false
+        }
+    }
+
+    /// The menu has its own row. Opening it ends the automatic check and changes the action bar, and
+    /// the control must not move or go away while its menu is open.
+    private var projectAccess: some View {
+        HStack(spacing: DS.s3) {
+            Text("Project access").font(.system(size: 14)).foregroundStyle(R9.mut)
+            Spacer(minLength: DS.s2)
+            PullDown(
+                project: question.project?.label ?? "Project",
+                scopes: model.scopes,
+                production: question.answers.inProject?.production == true,
+                isEnabled: model.tray.state == .answers && !question.isDelete
+                    && !model.scopes.isEmpty && !model.isSending,
+                open: { model.projectMenuDidOpen(for: question) },
+                dismiss: { Task { await model.projectMenuDidClose(for: question) } },
+                select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
+            )
+            .fixedSize()
+        }
+        .padding(.horizontal, R9.inset)
+        .frame(minHeight: R9.rowHeight)
+        .overlay(alignment: .top) { R9RequestDivider(inset: R9.inset) }
     }
 
     @ViewBuilder private var tray: some View {
@@ -206,6 +223,7 @@ private struct RequestCard: View {
                 HStack {
                     Spacer()
                     Button("Later") { Task { await model.later(for: question) } }
+                        .buttonStyle(R9SecondaryButtonStyle())
                 }
             }
         case .locked:
@@ -223,7 +241,8 @@ private struct RequestCard: View {
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small).frame(width: DS.lead)
                 Text(model.message ?? (model.tray.answer == .save ? "Apassy saves the credential." : "Apassy checks the answer."))
-                    .font(.callout)
+                    .font(.system(size: 14))
+                    .foregroundStyle(R9.fg)
                 Spacer()
             }
         case .success(let answer):
@@ -234,7 +253,7 @@ private struct RequestCard: View {
                     icon: answer == .deny ? "x" : "check",
                     title: answer == .deny ? "Denied" : (answer == .once ? "Allowed once" : "Allowed in project"),
                     subtitle: answer == .deny ? "The command will not run." : "The command can run now.",
-                    tint: answer == .deny ? nil : .successText
+                    tint: answer == .deny ? nil : R9.ok
                 )
             }
         case .closed(let closed):
@@ -260,39 +279,33 @@ private struct RequestCard: View {
                 OwnerCheckStrip(check: check, model: model, title: "Touch ID to use this credential")
             }
         } else {
-            VStack(alignment: .trailing, spacing: DS.s0_5) {
-                if let message = model.message {
-                    Text(message).font(.caption).foregroundStyle(Color.warningText)
-                }
-                if pickingCredential {
-                    HStack(spacing: DS.s2) {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                if let message = model.message { trayMessage(message) }
+                HStack(spacing: DS.s2) {
+                    if pickingCredential {
                         Button("Back") {
                             pickingCredential = false
                             selectedCredential = nil
                         }
+                        .buttonStyle(R9SecondaryButtonStyle())
                         Spacer(minLength: 0)
                         Button("Use This Credential") {
                             guard let item = selectedCredential else { return }
                             Task { await model.useExisting(question, item: item.id) }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(R9PrimaryButtonStyle())
                         .disabled(selectedCredential == nil || model.isSending)
-                    }
-                } else {
-                    HStack(spacing: DS.s2) {
-                        if let queue = question.queueLabel {
-                            Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                        }
+                    } else {
+                        denyButton
                         Spacer(minLength: 0)
-                        Button("Deny") { submitAnswer(.deny) }
-                            .help("Deny (⌘⌫)")
-                            .disabled(model.isSending)
                         Button("Use Existing…") { pickingCredential = true }
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .fixedSize()
                             .disabled(question.answers.useExisting != true || model.isSending)
                         Button("Save to \(question.saveTo ?? vault)") { saveCredential() }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(R9PrimaryButtonStyle())
                             .keyboardShortcut(.return, modifiers: .command)
-                            .help("Save (⌘↩)")
+                            .help("Save to \(question.saveTo ?? vault) (⌘↩)")
                             .lineLimit(1)
                             .disabled(!canSave)
                     }
@@ -321,13 +334,13 @@ private struct RequestCard: View {
         case .save:
             return announcedResult(
                 icon: "circle-check", title: "Saved to \(question.saveTo ?? vault) · Apassy decides each use.",
-                tint: .successText
+                tint: R9.ok
             )
         case .useExisting:
             let name = selectedCredential?.name ?? "this credential"
             return announcedResult(
                 icon: "circle-check", title: "Credential chosen",
-                subtitle: "\(question.agent) can use \(name)\(project). Apassy decides each use.", tint: .successText
+                subtitle: "\(question.agent) can use \(name)\(project). Apassy decides each use.", tint: R9.ok
             )
         default:
             return announcedResult(icon: "x", title: "Denied", subtitle: "\(question.agent) was told you declined.")
@@ -335,7 +348,7 @@ private struct RequestCard: View {
     }
 
     private func announcedResult(icon: String, title: String, subtitle: String? = nil, tint: Color? = nil) -> some View {
-        result(icon: icon, title: title, subtitle: subtitle, tint: tint)
+        R9RequestResult(icon: icon, title: title, subtitle: subtitle, tint: tint)
             .onAppear {
                 guard let panel = NSApp.windows.first(where: { $0.identifier == RequestPanelController.windowID })
                 else { return }
@@ -350,64 +363,61 @@ private struct RequestCard: View {
         let touchTitle = model.tray.answer == .inProject
             ? "Touch ID to allow in \(question.project?.label ?? "Project")"
             : "Touch ID to allow once"
-        return HStack(spacing: DS.s2) {
-            if let check = model.tray.check, check.method == .touchID {
-                TouchIDGlyph(
-                    check: check, model: model,
-                    label: model.tray.state == .answers ? "Touch ID allows once" : touchTitle,
-                    simulated: simulatedTouchID
-                )
-            }
-            if case .touch(let check) = model.tray.state {
-                OwnerCheckStrip(check: check, model: model, title: touchTitle)
-                    .padding(.leading, DS.s1)
-            } else {
-                if let touch = model.tray.automaticTouch {
-                    TouchToAllow(check: touch, model: model, title: "Touch ID to allow once")
-                        .padding(.leading, DS.s1)
+        // The glyph keeps its place in this stack for every state: a new Touch ID view would end the
+        // check that waits.
+        return VStack(alignment: .leading, spacing: DS.s2) {
+            if model.tray.state == .answers, let message = model.message { trayMessage(message) }
+            HStack(spacing: DS.s3) {
+                if let check = model.tray.check, check.method == .touchID {
+                    TouchIDGlyph(
+                        check: check, model: model,
+                        label: model.tray.state == .answers ? "Touch ID allows once" : touchTitle,
+                        simulated: simulatedTouchID
+                    )
                 }
-                VStack(alignment: .trailing, spacing: 0) {
-                    if let message = model.message {
-                        Text(message).font(.system(size: 11)).foregroundStyle(Color.warningText)
-                            .lineLimit(1)
-                    }
-                    answers
+                if case .touch(let check) = model.tray.state {
+                    OwnerCheckStrip(check: check, model: model, title: touchTitle)
+                } else if let touch = model.tray.automaticTouch {
+                    // While the automatic Touch ID waits, a touch allows once.
+                    TouchToAllow(check: touch, model: model, title: "Touch ID to allow once")
+                    Spacer(minLength: DS.s2)
+                    denyButton
+                } else {
+                    denyButton
+                    Spacer(minLength: DS.s2)
+                    allowButton
                 }
             }
         }
     }
 
-    private var answers: some View {
-        HStack(spacing: DS.s2) {
-            if let queue = question.queueLabel {
-                Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-            }
-            Spacer(minLength: 0)
-            Button("Deny") { submitAnswer(.deny) }
-                .fixedSize()
-                .help("Deny (⌘⌫)")
-                .disabled(model.isSending)
-            if question.isDelete || !model.scopes.isEmpty {
-                PullDown(
-                    project: question.project?.label ?? "Project",
-                    scopes: model.scopes,
-                    production: question.answers.inProject?.production == true,
-                    isEnabled: !question.isDelete && !model.scopes.isEmpty && !model.isSending,
-                    open: { model.projectMenuDidOpen(for: question) },
-                    dismiss: { Task { await model.projectMenuDidClose(for: question) } },
-                    select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
-                )
-                .fixedSize()
-            }
-            // While the automatic Touch ID waits, a touch allows once (shown beside the glyph).
-            if model.tray.automaticTouch == nil {
-                Button("Allow Once") { submitAnswer(.once) }
-                    .buttonStyle(.borderedProminent)
-                    .fixedSize()
-                    .help(allowOnceHint)
-                    .disabled(!question.answers.once || model.isSending)
+    private func trayMessage(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 13))
+            .foregroundStyle(R9.warn)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var denyButton: some View {
+        Button("Deny") { submitAnswer(.deny) }
+            .buttonStyle(R9SecondaryButtonStyle())
+            .fixedSize()
+            .help("Deny (⌘⌫)")
+            .disabled(model.isSending)
+    }
+
+    private var allowButton: some View {
+        Button { submitAnswer(.once) } label: {
+            HStack(spacing: DS.s1_5) {
+                if question.fresh { Image(systemName: "touchid").accessibilityHidden(true) }
+                Text("Allow Once")
             }
         }
+        .buttonStyle(R9PrimaryButtonStyle())
+        .fixedSize()
+        .help(allowOnceHint)
+        .disabled(!question.answers.once || model.isSending)
+        .modifier(R9RequestAllowGuard())
     }
 
     private var allowOnceHint: String {
@@ -426,20 +436,24 @@ private struct RequestCard: View {
                 if model.hasInlineTouchIDUnlock {
                     Button("Touch ID to unlock \(vault)") { Task { await model.unlockTouchID() } }
                         .buttonStyle(.link)
+                        .foregroundStyle(R9.link)
                         .disabled(model.isSending)
                 } else {
-                    Text("Unlock \(vault)").font(.system(size: 13, weight: .semibold))
+                    Text("Unlock \(vault)").font(.system(size: 14, weight: .semibold)).foregroundStyle(R9.fg)
                 }
                 HStack(spacing: DS.s1) {
-                    Text(model.message ?? "The request waits.").foregroundStyle(.secondary)
+                    Text(model.message ?? "The request waits.").foregroundStyle(R9.mut)
                     Button("Use Passphrase") { Task { await model.usePassphrase() } }
                         .buttonStyle(.link)
+                        .foregroundStyle(R9.link)
                         .disabled(model.isSending)
                 }
-                .font(.callout)
+                .font(.system(size: 13))
             }
             Spacer(minLength: DS.s2)
-            Button("Later") { Task { await model.later(for: question) } }.fixedSize()
+            Button("Later") { Task { await model.later(for: question) } }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .fixedSize()
         }
     }
 
@@ -450,23 +464,14 @@ private struct RequestCard: View {
                 Task { await model.submit(passphrase: passphrase, questionID: question.id, checkID: checkID) }
             },
             cancel: { Task { await model.cancel(checkID: checkID) } },
-            firstInput: { if let checkID { model.engagePassphrase(checkID: checkID) } }
+            firstInput: { if let checkID { model.engagePassphrase(checkID: checkID) } },
+            stacked: true
         )
         .id(checkID)
     }
 
     private func result(icon: String, title: String, subtitle: String?, tint: Color? = nil) -> some View {
-        HStack(spacing: DS.s3) {
-            Tile(icon: icon, size: DS.lead, tint: tint)
-            VStack(alignment: .leading, spacing: DS.s0_5) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                if let subtitle {
-                    Text(subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .accessibilityElement(children: .combine)
+        R9RequestResult(icon: icon, title: title, subtitle: subtitle, tint: tint)
     }
 
     private func closedStrip(_ closed: ClosedQuestion) -> some View {

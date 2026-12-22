@@ -4,6 +4,17 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- On Mac and iPhone, browse folders and credentials from several unlocked vaults together. Hide folders, expand them in the list, or open them separately.
+- Move one folder assignment within a vault, or move an entire credential and all its secrets between unlocked vaults when Apassy can identify everyone with access. Review who gains, keeps or loses access before confirming. Revoke active public links to the credential first. Direct shares stay behind.
+- Save payment cards, bank accounts, identity documents, secure notes, Wi-Fi passwords and files. New cards, bank accounts, documents, notes and files require approval for every agent use by default.
+
+### Changed
+
+- Vault, Requests and Agents now share the same navigation and controls. On iPhone, pull down at the top of the list to reveal search and pull further to refresh. Apassy Connect has its own page in Settings.
+- Agents shows decisions and requests by computer, with the time of each report. A missing report is shown separately from a day without requests.
+
 ## [0.5.28] - 2026-12-20
 
 ### Fixed

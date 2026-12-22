@@ -70,6 +70,11 @@ Use `correct horse battery` to unlock it with a passphrase.
 APASSY_FAKE_STATE=unlocked "$apassy_app/Contents/MacOS/apassy" -ApassyFakeCore YES
 ```
 
+Set `APASSY_FAKE_MULTI_VAULT=1` alongside `APASSY_FAKE_STATE=unlocked` to open Work and
+Personal together. Both have a GitHub item with the same number and a folder named Shared.
+Use these fixtures to exercise search, filters and switching. Moves between vaults require
+the real core and two temporary vaults.
+
 Quit the app when the check is complete. Remove the temporary build directory after the app and build tools stop.
 
 To show a sample request, set `APASSY_FAKE_QUESTION` with the fake core.

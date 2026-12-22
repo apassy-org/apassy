@@ -109,9 +109,11 @@ final class QuickAccessController: NSObject, NSWindowDelegate {
     }
 
     private func openItem() {
-        guard !model.isCopying, let result = model.activeResult, let id = UInt64(exactly: result.id) else { return }
+        // The scope and the result come from one search, so a switch cannot pair them wrongly.
+        guard !model.isCopying, let result = model.activeResult, let scope = model.scope,
+              let id = UInt64(exactly: result.id) else { return }
         close()
-        router.openItem(id)
+        router.openItem(id, in: scope)
     }
 
     static func writeUsername(_ username: String) -> Bool {

@@ -66,6 +66,10 @@ mod suggestions;
 mod sync;
 #[cfg(feature = "insecure-test-kdf")]
 pub mod test_kdf;
+pub mod transfer;
+mod transfer_record;
+#[cfg(test)]
+mod transfer_tests;
 mod trusted_device;
 mod types;
 pub mod usage;
@@ -422,6 +426,42 @@ impl Vault {
         epoch_result.map(|_| ())
     }
 
+    /// End the session as a lock does and start another one on the open connection, for a
+    /// vault that stops being the active one and stays unlocked. The caller ends the
+    /// recorded waits first ([`Self::end_waits`]).
+    ///
+    /// Nothing of the earlier session works in the new one: no epoch (owner proofs,
+    /// workers, open requests), no delivery that a run already prepared, and no answer or
+    /// access grant "until the vault locks". The access time of the earlier session does
+    /// not go on either. After an error, the vault is locked.
+    #[cfg(all(feature = "host", any(target_os = "macos", test)))]
+    pub(crate) fn renew_session(&mut self) -> VaultResult<()> {
+        let renewed = self.start_next_session();
+        if renewed.is_err() {
+            // A failed close also drops the connection with its key.
+            let _ = self.lock();
+        }
+        renewed
+    }
+
+    #[cfg(all(feature = "host", any(target_os = "macos", test)))]
+    fn start_next_session(&mut self) -> VaultResult<()> {
+        // Also a session whose access time ended: a new one must not extend it.
+        if self.is_locked() {
+            return Err(err(VaultErrorKind::Locked));
+        }
+        self.end_delivery();
+        self.instance = Default::default();
+        self.access_once = Default::default();
+        self.access_expiry = None;
+        self.epoch = fresh_epoch()?;
+        let conn = self.conn_mut()?;
+        answers::delete_answers_on_unlock(conn)?;
+        access_once::expire_grants_on_unlock(conn)?;
+        self.delivery = std::sync::Arc::new(std::sync::RwLock::new(true));
+        Ok(())
+    }
+
     pub fn is_locked(&self) -> bool {
         self.conn.is_none() || self.access_expired()
     }
@@ -445,6 +485,12 @@ impl Vault {
         expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) {
         self.access_expiry = expiry;
+    }
+
+    /// The end of the access time, for the vault that takes the place of this one.
+    #[cfg(all(feature = "host", target_os = "macos"))]
+    pub(crate) fn access_expiry(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.access_expiry.clone()
     }
 
     /// Register memory-only session state to erase on lock, rekey, or drop.
@@ -496,6 +542,7 @@ impl Vault {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| err(VaultErrorKind::Storage))?;
+        types::check_file_budget(&tx, &draft, None)?;
         tx.execute(
             "INSERT INTO item (title, kind, notes, revision) VALUES (?1, ?2, ?3, 1)",
             (
@@ -507,6 +554,7 @@ impl Vault {
         .map_err(|_| err(VaultErrorKind::Storage))?;
         let id = tx.last_insert_rowid();
         insert_tags_and_fields(&tx, id, &draft)?;
+        policy::protect_new_template(&tx, id, &draft)?;
         history::record(&tx, id, ItemEventKind::Created, "")?;
         if let Some(place) = place {
             add::place_item(&tx, id, &place)?;
@@ -540,6 +588,7 @@ impl Vault {
         if current_revision != expected {
             return Err(err(VaultErrorKind::Conflict));
         }
+        types::check_file_budget(&tx, &draft, Some(sql_id))?;
         let next = expected
             .checked_add(1)
             .ok_or_else(|| err(VaultErrorKind::Storage))?;
@@ -2295,6 +2344,135 @@ mod tests {
             delivery.deliver::<()>(|| panic!("expired secret delivered")),
             None
         );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_renewed_session_keeps_the_vault_open_and_ends_everything_of_the_earlier_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = TempDir::new().unwrap();
+        let mut vault = unlocked(&dir, PASS);
+        let item = vault.add(draft("Synthetic")).unwrap();
+        let epoch = vault.epoch();
+        let instance = std::sync::Arc::clone(vault.instance());
+        let delivery = vault.delivery_fence();
+        assert_eq!(delivery.deliver(|| 1), Some(1));
+        let ended = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = ended.clone();
+        vault.on_session_end(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        vault.set_access_expiry(Some(std::sync::Arc::new(|| false)));
+
+        vault.renew_session().unwrap();
+        assert!(!vault.is_locked());
+        assert_eq!(vault.details(item.id).unwrap().summary.title, "Synthetic");
+        assert_ne!(vault.epoch(), epoch);
+        assert!(!std::sync::Arc::ptr_eq(vault.instance(), &instance));
+        assert_eq!(delivery.deliver(|| 1), None, "a prepared delivery ends");
+        assert_eq!(vault.delivery_fence().deliver(|| 1), Some(1));
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert!(vault.access_expiry.is_none());
+
+        // The memory of the earlier session is erased once, not again at the lock.
+        vault.lock().unwrap();
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            vault.renew_session().unwrap_err().kind(),
+            VaultErrorKind::Locked
+        );
+        assert!(vault.is_locked());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_session_whose_access_time_ended_locks_instead_of_a_renewal() {
+        let dir = TempDir::new().unwrap();
+        let mut vault = unlocked(&dir, PASS);
+        vault.set_access_expiry(Some(std::sync::Arc::new(|| true)));
+        assert_eq!(
+            vault.renew_session().unwrap_err().kind(),
+            VaultErrorKind::Locked
+        );
+        assert!(vault.conn.is_none(), "the connection is closed too");
+        assert!(vault.is_locked());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_renewed_session_ends_the_access_that_lasts_until_the_vault_locks() {
+        use super::answers::{AnswerDuration, AnswerScope, ProjectRef};
+        use crate::broker::action_kind::ActionKind;
+        let dir = TempDir::new().unwrap();
+        let mut vault = unlocked(&dir, PASS);
+        let item = vault.add(draft("Synthetic")).unwrap();
+        let project = ProjectRef {
+            key: "/tmp/synthetic/.git".into(),
+            label: "synthetic".into(),
+        };
+        for (action, duration) in [
+            (ActionKind::Read, AnswerDuration::UntilLock),
+            (ActionKind::Deploy, AnswerDuration::Always),
+        ] {
+            vault
+                .store_answer(
+                    item.id,
+                    &project,
+                    action,
+                    AnswerScope::Project,
+                    "test",
+                    &[],
+                    false,
+                    true,
+                    duration,
+                )
+                .unwrap();
+        }
+        // The grants of two scoped requests, by the columns that access_once.rs reads.
+        let conn = vault.conn_mut().unwrap();
+        for (id, kind) in [(41, "until_lock"), (42, "always")] {
+            let receipt = format!(r#"{{"kind":"{kind}"}}"#).into_bytes();
+            conn.execute(
+                "INSERT INTO access_request_v1 (id, epoch, card, digest, receipt)
+                 VALUES (?1, x'00', x'7b7d', 'synthetic', ?2)",
+                rusqlite::params![id, receipt],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO scoped_access_grant (id, expires_at) VALUES (?1, NULL)",
+                [id],
+            )
+            .unwrap();
+        }
+
+        vault.renew_session().unwrap();
+        let answers = vault.answers_for_item(item.id).unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].action, ActionKind::Deploy);
+        let conn = vault.conn_ref().unwrap();
+        let grants: Vec<i64> = conn
+            .prepare("SELECT id FROM scoped_access_grant ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(grants, [42]);
+    }
+
+    #[cfg(feature = "host")]
+    fn draft(title: &str) -> ItemDraft {
+        ItemDraft {
+            title: title.into(),
+            kind: CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: vec![Field {
+                name: "token".into(),
+                value: SecretValue::new("SYNTH-renew-0033".into()),
+                secret: true,
+            }],
+        }
     }
 
     fn compile_options(conn: &Connection) -> Vec<String> {

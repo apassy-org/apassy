@@ -1,0 +1,121 @@
+import XCTest
+
+/// The vaults of `-ApassyPreviewVault -ApassyPreviewDecisions locked`: Personal is the home vault, and
+/// Family is on this iPhone too, locked. Both have an item 100, "GitHub", in a folder "Acme".
+enum PreviewVaultID {
+    static let personal = "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c"
+    static let family = "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    static let personalUsername = "octocat"
+    static let familyUsername = "household@example.invalid"
+    static let passphrase = "preview passphrase"
+}
+
+/// What the suites share to find the R9 rows. A row of a list is one button whose label starts with
+/// its name; its place, its type, and its marks follow.
+@MainActor
+extension XCUIApplication {
+    /// The library as a new install shows it. The app keeps these options between launches, so a test
+    /// that changes them must not change the next one. A later argument of the same name wins.
+    static let libraryDefaults = [
+        "-library.hidesFolders", "NO", "-library.expandsFolders", "NO", "-library.sort", "changed",
+    ]
+
+    /// The first button whose label has every one of `parts`.
+    func button(containing parts: String...) -> XCUIElement {
+        buttons.matching(Self.contains(parts)).firstMatch
+    }
+
+    /// The row of an item or a folder.
+    func row(_ name: String) -> XCUIElement {
+        buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+    }
+
+    /// Any element whose label has every one of `parts`.
+    func anything(containing parts: String...) -> XCUIElement {
+        descendants(matching: .any).matching(Self.contains(parts)).firstMatch
+    }
+
+    /// The identity of the item on the item screen: its name, then its vault and its type.
+    func itemHeader(_ title: String) -> XCUIElement {
+        descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+    }
+
+    /// A search field that the owner can use now. The field of a list stays hidden above its first
+    /// row until a pull, and can be in the element tree all that time.
+    var showsSearchField: Bool {
+        searchFields.allElementsBoundByIndex.contains { $0.isHittable }
+    }
+
+    /// A slow pull of a list by `distance` points, from the middle of the screen. A short one shows
+    /// the search field; a long one refreshes.
+    func pullDown(by distance: CGFloat) {
+        let start = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        start.press(
+            forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: distance)),
+            withVelocity: .slow, thenHoldForDuration: 0.1)
+    }
+
+    /// Scroll down, then back up, until `element` can be tapped.
+    func scroll(to element: XCUIElement, swipes: Int = 6) {
+        for _ in 0..<swipes where !element.isHittable { swipeUp() }
+        for _ in 0..<(2 * swipes) where !element.isHittable { swipeDown() }
+    }
+
+    // MARK: The vault picker
+
+    func openVaultPicker() {
+        let selector = buttons["vault.selector"]
+        XCTAssertTrue(selector.waitForExistence(timeout: 15))
+        selector.tap()
+        XCTAssertTrue(navigationBars["Vaults"].waitForExistence(timeout: 5))
+    }
+
+    /// A control of the picker. Only up: a swipe down can close the sheet.
+    func pickerButton(_ identifier: String) -> XCUIElement {
+        let button = buttons[identifier]
+        _ = button.waitForExistence(timeout: 5)
+        for _ in 0..<4 where !(button.exists && button.isHittable) { swipeUp() }
+        XCTAssertTrue(button.exists, identifier)
+        return button
+    }
+
+    /// Type a passphrase in the picker's screen for one more vault.
+    func typeVaultPassphrase(_ passphrase: String) {
+        let field = secureTextFields["Passphrase"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(passphrase + "\n")
+    }
+
+    /// Unlock Family beside Personal. The picker stays on the screen.
+    func openFamilyVault() {
+        openVaultPicker()
+        pickerButton("vault.unlock.\(PreviewVaultID.family)").tap()
+        typeVaultPassphrase(PreviewVaultID.passphrase)
+        XCTAssertTrue(buttons["vault.lock.\(PreviewVaultID.family)"].waitForExistence(timeout: 10))
+    }
+
+    /// The plain username field of the item screen, one button that copies its value.
+    func usernameField(_ username: String) -> XCUIElement {
+        buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Username", username)).firstMatch
+    }
+
+    func goBack() {
+        let back = navigationBars.buttons["BackButton"]
+        if back.exists { back.tap() } else { navigationBars.buttons.firstMatch.tap() }
+    }
+
+    private static func contains(_ parts: [String]) -> NSPredicate {
+        NSCompoundPredicate(andPredicateWithSubpredicates: parts.map { NSPredicate(format: "label CONTAINS %@", $0) })
+    }
+}
+
+extension XCTestCase {
+    @MainActor
+    func keepScreenshot(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

@@ -11,14 +11,15 @@ struct MenuRow<Label: View>: View {
     var body: some View {
         Button(action: action) {
             label()
+                .foregroundStyle(R9.fg)
                 .padding(.horizontal, DS.s2)
                 .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .background(
-            hovered && isEnabled ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
-            in: RoundedRectangle(cornerRadius: DS.rLg)
+            hovered && isEnabled ? R9.raised : .clear,
+            in: RoundedRectangle(cornerRadius: DS.rLg, style: .continuous)
         )
         .onHover { hovered = $0 }
     }

@@ -1,0 +1,282 @@
+{
+  "name": "Apassy · Quick Access",
+  "version": "0.9-design",
+  "color": {
+    "dark": {
+      "bg": "#0A0A0A",
+      "panel": "#111111",
+      "fg": "#F5F5F5",
+      "mut": "#A3A3A3",
+      "stroke": "#282828",
+      "raised": "#1B1B1B",
+      "edge": "#393939",
+      "blue": "#346BF1",
+      "link": "#85B0FF",
+      "selection": "#121D32",
+      "outline": "#33558C",
+      "ok": "#43D7A0",
+      "warn": "#FFB34C",
+      "bad": "#FF737B",
+      "warningBg": "#312108",
+      "dangerBg": "#301214",
+      "successBg": "#0A2A21",
+      "shade": "#00000094",
+      "cast": "#0000006B",
+      "track": "#3A3A3A"
+    },
+    "light": {
+      "bg": "#FCFCFC",
+      "panel": "#FFFFFF",
+      "fg": "#27272A",
+      "mut": "#64646C",
+      "stroke": "#E4E4E7",
+      "raised": "#F3F3F5",
+      "edge": "#D1D1D6",
+      "blue": "#1B4ED8",
+      "link": "#1B4ED8",
+      "selection": "#ECF3FF",
+      "outline": "#97B9FA",
+      "ok": "#007555",
+      "warn": "#945000",
+      "bad": "#B91E29",
+      "warningBg": "#FCF1DF",
+      "dangerBg": "#FCEBEC",
+      "successBg": "#DFF6ED",
+      "shade": "#11151F4D",
+      "cast": "#141B2D29",
+      "track": "#B0B0B5"
+    }
+  },
+  "reference": {
+    "source": "T3 Code · HTML preview, sRGB",
+    "shared": [
+      "bg",
+      "panel",
+      "fg",
+      "blue"
+    ],
+    "adapted": "Muted text, accent text, status colors, selected rows, strokes and elevated surfaces are tuned for Apassy."
+  },
+  "contrast": {
+    "dark": {
+      "fg / bg": 18.16,
+      "mut / bg": 7.85,
+      "mut / panel": 7.49,
+      "mut / selection": 6.67,
+      "#FFFFFF / blue": 4.65,
+      "link / selection": 7.74,
+      "warn / warningBg": 8.73,
+      "bad / dangerBg": 6.54,
+      "ok / successBg": 8.39
+    },
+    "light": {
+      "fg / bg": 14.52,
+      "mut / bg": 5.72,
+      "mut / panel": 5.86,
+      "mut / selection": 5.26,
+      "#FFFFFF / blue": 6.71,
+      "link / selection": 6.02,
+      "warn / warningBg": 5.51,
+      "bad / dangerBg": 5.56,
+      "ok / successBg": 5.04
+    }
+  },
+  "space": [
+    4,
+    8,
+    12,
+    16,
+    20,
+    24,
+    32
+  ],
+  "radius": {
+    "button": 9,
+    "row": 12,
+    "group": 16,
+    "sheet": 22
+  },
+  "type": {
+    "macOS": {
+      "body": 14,
+      "label": 13,
+      "headline": 24,
+      "search": 22,
+      "column": 13,
+      "credential": 16
+    },
+    "iOS": {
+      "body": 17,
+      "label": 15,
+      "headline": 30,
+      "largeTitle": 34
+    }
+  },
+  "minControl": {
+    "iOS": 44,
+    "macOS": 28
+  },
+  "font": {
+    "body": "SF Pro / system",
+    "command": "SF Mono / system monospaced"
+  },
+  "gesture": {
+    "direction": "down",
+    "origin": "top of the unified list",
+    "boundary": "above first row",
+    "unit": "pt",
+    "search": "reveal without focus",
+    "refresh": "pull further and release",
+    "commit": "refresh on release",
+    "alternatives": [
+      "Search",
+      "Refresh"
+    ],
+    "platform": "iOS",
+    "focus": "tap field",
+    "prototypeDistancesPt": {
+      "reveal": 32,
+      "refresh": 104
+    },
+    "feedback": [
+      "field",
+      "spinner"
+    ]
+  },
+  "component": {
+    "list": {
+      "macOS": {
+        "inset": 24,
+        "headerHeight": 34,
+        "minRowHeight": 48,
+        "columns": [
+          "Name",
+          "Type",
+          "Vault",
+          "Folder",
+          "Details",
+          "Last used"
+        ],
+        "search": "persistent"
+      },
+      "iOS": {
+        "inset": 20,
+        "minRowHeight": 65,
+        "search": "pull down at top or tap Search"
+      }
+    },
+    "secret": {
+      "macOS": {
+        "minRowHeight": 58,
+        "indent": 56
+      },
+      "iOS": {
+        "minRowHeight": 112
+      }
+    },
+    "report": {
+      "boundaryHours": 24,
+      "source": [
+        "vaultID",
+        "device"
+      ]
+    },
+    "item": {
+      "categories": [
+        "All",
+        "Folders",
+        "Logins",
+        "Payments",
+        "Notes",
+        "Files",
+        "IDs",
+        "SSH keys",
+        "API keys",
+        "Databases",
+        "Wi-Fi"
+      ],
+      "minimumFieldHeight": {
+        "macOS": 42,
+        "iOS": 60
+      },
+      "maskOnExit": true
+    },
+    "sharing": {
+      "scope": [
+        "vault",
+        "folder",
+        "item"
+      ],
+      "origin": [
+        "direct",
+        "viaFolder",
+        "viaVault"
+      ],
+      "mode": [
+        "syncedVault",
+        "person",
+        "snapshot"
+      ],
+      "roles": [
+        "read",
+        "edit"
+      ]
+    },
+    "vaultScope": {
+      "default": "all unlocked",
+      "vaultSelection": "filter only",
+      "rowIdentity": [
+        "vaultID",
+        "kind",
+        "recordID"
+      ],
+      "newRecord": "explicit destination",
+      "folderIsListRow": true
+    },
+    "card": {
+      "slots": [
+        "header",
+        "identity",
+        "rows",
+        "impact",
+        "actions"
+      ],
+      "variants": [
+        "inline",
+        "detail",
+        "sheet",
+        "approval"
+      ],
+      "colors": {
+        "surface": "panel",
+        "border": "edge",
+        "divider": "stroke",
+        "title": "fg",
+        "secondary": "mut",
+        "primary": "blue",
+        "action": "link",
+        "loss": "bad",
+        "gain": "ok"
+      },
+      "inset": 20,
+      "headerMin": 56,
+      "title": 17,
+      "icon": 40,
+      "iconGap": 12,
+      "avatar": 32,
+      "macOS": {
+        "sheetWidth": 500,
+        "radius": 16,
+        "rowMin": 44,
+        "button": 34,
+        "caption": 13
+      },
+      "iOS": {
+        "sheetRadius": 24,
+        "rowMin": 56,
+        "button": 48,
+        "caption": 14
+      }
+    }
+  }
+}

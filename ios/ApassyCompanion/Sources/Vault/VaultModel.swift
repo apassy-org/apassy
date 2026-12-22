@@ -5,6 +5,12 @@ import Observation
 /// The vault on this iPhone: which vault is selected, the lock, the items, the relay sync, and the
 /// actions on items. Everything goes through `VaultService`; secrets are never kept here, only
 /// the rows (titles, usernames, websites) while the vault is unlocked.
+///
+/// More vaults can be open beside the active one (`openVault`), each with its own passphrase or
+/// Face ID. `vault`, `items`, and `folders` are of the active vault, `others` holds the rest, and
+/// `activateVault` changes places. An item ID is a number of its vault, so every call that waits
+/// keeps the vault that it was made for (`Target`, `Reading`, `Session`). A lock, the background,
+/// and the auto-lock close all of them; only the home vault opens again by itself.
 @MainActor
 @Observable
 final class VaultModel {
@@ -74,6 +80,44 @@ final class VaultModel {
     /// try ended without opening the vault; true again when the app comes back, after an unlock,
     /// and for another vault.
     private(set) var triesFaceIDFirst = true
+    // The other open vaults.
+    /// The home vault while another open one is active; nil while the home vault is active.
+    private var awayFrom: String?
+    /// The open vaults beside the active one, by ID: rows and folders only.
+    private(set) var others: [String: LibraryVault] = [:]
+    /// Which open vaults the library lists. It opens, closes, and activates nothing.
+    var vaultFilter = VaultFilter.all
+    /// The vaults that open now (`openVault`).
+    private(set) var openingVaults: Set<String> = []
+    /// Why the last sync of an open vault beside the active one failed, by vault ID.
+    private(set) var otherSyncErrors: [String: String] = [:]
+    /// The switch of the active vault that runs now.
+    private var activation: Task<Bool, Never>?
+    /// A credential moves between two vaults (`beginTransferSyncPause`): no automatic sync runs now.
+    private(set) var isSyncPaused = false
+    /// The source vaults that must not sync until the destination of their transfer did
+    /// (`holdTransferSource`). In memory only, with vault IDs: a lock and the background keep them,
+    /// the end of the app does not.
+    private var transferHolds: [TransferHold] = []
+    /// The source of a transfer did not sync after its destination did. The next sync tries again.
+    private var sourceSyncFailure: TransferSyncFailure?
+    /// `retryTransferSync` runs.
+    private(set) var isRetryingTransferSync = false
+    /// The stored passphrase of these vaults did not open them: the next typed one is stored.
+    @ObservationIgnored private var storedPassphraseFailed: Set<String> = []
+    /// The core may hold vaults open that the model dropped when the app left (`dropOtherVaults`).
+    @ObservationIgnored private var mustCloseOthers = false
+    /// Bumped when the open vaults close: a lock, the background, a removal. `sessionEpoch` also
+    /// ends with a switch of the active vault, which closes none.
+    @ObservationIgnored private var openEpoch = 0
+    /// Bumped when rows that were read before must not show any more.
+    @ObservationIgnored private var contentEpoch = 0
+    @ObservationIgnored private var syncsInFlight = 0
+    @ObservationIgnored private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The open vaults that the pause of a transfer is for (`openEpoch`).
+    @ObservationIgnored private var transferEpoch = 0
+    @ObservationIgnored private var nextTransferHold = 0
+
     /// Another vault is being selected: no Face ID try until it is the selected one.
     private(set) var isSelecting = false
     @ObservationIgnored private var isTryingFaceID = false
@@ -118,7 +162,8 @@ final class VaultModel {
 
     let settings: VaultSettings
     let gate: OwnerGate
-    let service: any VaultService
+    /// The service without a vault: the start, the lock, and which vaults are open.
+    @ObservationIgnored private let base: any VaultService
     @ObservationIgnored let passphraseStore: any PassphraseStore
     @ObservationIgnored private let hooks: Hooks
     @ObservationIgnored private let timing: Timing
@@ -144,7 +189,7 @@ final class VaultModel {
         service: any VaultService, settings: VaultSettings, gate: OwnerGate, passphraseStore: any PassphraseStore,
         hooks: Hooks = Hooks(), timing: Timing = Timing()
     ) {
-        self.service = service
+        base = service
         self.settings = settings
         self.gate = gate
         self.passphraseStore = passphraseStore
@@ -153,7 +198,20 @@ final class VaultModel {
     }
 
     var vaults: [VaultEntry] { info?.vaults ?? [] }
+    /// The active vault: the home vault until `activateVault` makes another open one active.
     var vault: VaultEntry? { info?.selectedVault }
+    /// The vault of the lock screen and of AutoFill.
+    var homeVaultID: String? { awayFrom ?? vault?.id }
+    /// The active vault changes now: no secret is read and no sync starts until it is done.
+    var isActivating: Bool { activation != nil }
+
+    /// The service of the active vault. It stays with that vault: a call through a service that was
+    /// taken before a switch never reaches the vault that is active then.
+    var service: any VaultService {
+        guard let vault else { return base }
+        return base.bound(to: vault.id)
+    }
+
     var hasVault: Bool { !vaults.isEmpty }
     var activeItems: [ItemRow] { VaultQuery.active(items) }
     var folderTree: FolderTree { FolderTree(folders) }
@@ -164,11 +222,21 @@ final class VaultModel {
 
     /// Read which vaults are on this iPhone. Selects the first one when none is selected.
     func start() async {
+        while let activation { _ = await activation.value }
         do {
-            var fresh = try await service.info()
+            var fresh = try await base.info()
             if fresh.selected == nil, let first = fresh.vaults.first {
-                try await service.select(vaultID: first.id)
-                fresh = try await service.info()
+                try await base.select(vaultID: first.id)
+                fresh = try await base.info()
+            }
+            dropOtherVaults()
+            if mustCloseOthers {
+                // A start shows one vault: the home vault.
+                if fresh.unlocked {
+                    try await base.closeAdditionalVaults(id: nil)
+                    fresh = try await base.info()
+                }
+                mustCloseOthers = false
             }
             info = fresh
             startError = nil
@@ -184,7 +252,15 @@ final class VaultModel {
 
     /// Read `info` again, for example after a join or a removal.
     func refreshInfo() async {
-        if let fresh = try? await service.info() { info = fresh }
+        guard var fresh = try? await base.info() else { return }
+        // The answer can be from before or during a switch, or from before the core closed the
+        // other vaults. The model says which of the open vaults is active.
+        if isUnlocked, awayFrom != nil || !others.isEmpty || mustCloseOthers, let active = vault?.id,
+            fresh.vaults.contains(where: { $0.id == active })
+        {
+            fresh.selected = active
+        }
+        info = fresh
     }
 
     /// Whether the lock screen offers Face ID for the selected vault.
@@ -245,7 +321,7 @@ final class VaultModel {
         do {
             // The core keeps the passphrase in memory only when the vault may stay unlocked while
             // the app is away; then `resume` opens it again on return.
-            try await service.unlock(passphrase: passphrase, keep: settings.lockAfter != .immediately)
+            try await base.unlock(passphrase: passphrase, keep: settings.lockAfter != .immediately)
         } catch let error as VaultError where error.code == .locked {
             // The app went away during the key derivation and the core closed the vault first.
             unlockMessage = nil
@@ -283,7 +359,7 @@ final class VaultModel {
             return
         }
         do {
-            try await service.suspend()
+            try await base.suspend()
             isUnlocked = true
             isSuspended = true
             leftAt = timing.now()
@@ -350,15 +426,21 @@ final class VaultModel {
         pendingReads = nil
     }
 
+    /// Make `vaultID` the home vault: a lock, then its lock screen. An open vault that is the active
+    /// one for now locks too, and becomes the home vault.
     func select(vaultID: String) async {
-        guard vaultID != vault?.id else { return }
+        guard vaultID != homeVaultID else {
+            // The home vault already: only the active one can be another.
+            if vaultID != vault?.id { await activateVault(vaultID) }
+            return
+        }
         // The new vault tries Face ID first too, once it is the selected one.
         isSelecting = true
         triesFaceIDFirst = true
         defer { isSelecting = false }
         await lock()
         do {
-            try await service.select(vaultID: vaultID)
+            try await base.select(vaultID: vaultID)
         } catch {
             alert = error.localizedDescription
         }
@@ -393,6 +475,11 @@ final class VaultModel {
         gate.cancel()
         revealEpoch += 1
         endSession()
+        // Before the first await, so the lock screen is that of the home vault at once.
+        dropOtherVaults()
+        contentEpoch += 1
+        vaultFilter = .all
+        forgetTransferMessages()
         isUnlocked = false
         isSuspended = false
         leftAt = nil
@@ -400,7 +487,8 @@ final class VaultModel {
         watchtower = nil
         folders = []
         itemsVersion += 1
-        try? await service.lock()
+        try? await base.lock()
+        mustCloseOthers = false
         await refreshInfo()
     }
 
@@ -423,6 +511,7 @@ final class VaultModel {
         stopSync()
         debounceTask?.cancel()
         debounceTask = nil
+        dropOtherVaults()
         let previous = transition
         transition = Task { [weak self] in
             await previous?.value
@@ -469,7 +558,7 @@ final class VaultModel {
         let end = hooks.beginBackgroundWork("Close the vault")
         defer { end() }
         guard isUnlocked else {
-            try? await service.lock()
+            try? await base.lock()
             return
         }
         leftAt = timing.now()
@@ -478,8 +567,9 @@ final class VaultModel {
             return
         }
         do {
-            try await service.suspend()
+            try await base.suspend()
             isSuspended = true
+            mustCloseOthers = false
         } catch {
             await lock()
         }
@@ -490,6 +580,21 @@ final class VaultModel {
     private func reopen() async {
         guard !isInBackground, isUnlocked else { return }
         guard isSuspended else {
+            if mustCloseOthers {
+                // Back before the background closed anything: the other vaults close all the same.
+                do {
+                    try await base.closeAdditionalVaults(id: nil)
+                } catch {
+                    await lock()
+                    return
+                }
+                guard !isInBackground, isUnlocked else { return }
+                mustCloseOthers = false
+                questions?.vaultDidOpen()
+                agents?.vaultDidOpen()
+                await readSyncStatus()
+                await reload()
+            }
             startSync()
             return
         }
@@ -497,7 +602,7 @@ final class VaultModel {
             await lock()
             return
         }
-        guard (try? await service.resume()) == true else {
+        guard (try? await base.resume()) == true else {
             await lock()
             return
         }
@@ -513,8 +618,17 @@ final class VaultModel {
         // others wait in Decisions for the owner's Face ID: none is asked here.
         questions?.vaultDidOpen()
         agents?.vaultDidOpen()
+        await readSyncStatus()
         await reload()
         startSync()
+    }
+
+    /// The sync state of the active vault, when a switch or the background dropped it.
+    private func readSyncStatus() async {
+        guard syncStatus == nil, let vault else { return }
+        let epoch = sessionEpoch
+        let status = try? await base.bound(to: vault.id).syncStatus()
+        if syncStatus == nil, isCurrentSession(vaultID: vault.id, epoch: epoch) { syncStatus = status }
     }
 
     /// The app left the screen for a moment (inactive): revealed values go.
@@ -533,6 +647,418 @@ final class VaultModel {
         dropRevealed()
     }
 
+    // MARK: Several open vaults
+
+    /// No lock, no background, and no removal since `epoch`: what was read may still show.
+    private func isStillOpen(_ epoch: Int) -> Bool {
+        openEpoch == epoch && isUnlocked && !isSuspended && !isInBackground
+    }
+
+    /// The vaults beside the home vault close, or closed: drop what was read from them, and show the
+    /// home vault. Synchronous, before anything awaits. The core closes them with its lock, its
+    /// suspend, or `closeAdditionalVaults` (`mustCloseOthers`).
+    private func dropOtherVaults() {
+        otherSyncErrors = [:]
+        guard awayFrom != nil || !others.isEmpty || !openingVaults.isEmpty else { return }
+        forgetTransferMessages(keeping: homeVaultID)
+        mustCloseOthers = true
+        openEpoch += 1
+        contentEpoch += 1
+        others = [:]
+        if let home = awayFrom {
+            awayFrom = nil
+            info?.selected = home
+            items = []
+            folders = []
+            watchtower = nil
+            syncStatus = nil
+            itemsVersion += 1
+        }
+        dropStaleFilter()
+    }
+
+    private func dropStaleFilter() {
+        if case .vault(let id) = vaultFilter, id != vault?.id, others[id] == nil { vaultFilter = .all }
+    }
+
+    /// Unlock another vault beside the open ones. With a passphrase that one is used. Without one
+    /// Face ID reads the stored passphrase, and `needsPassphrase` says that there is none that
+    /// opens the vault. The passphrase goes to the core and is not kept. The active vault, the
+    /// filter, and AutoFill stay as they are.
+    func openVault(_ vaultID: String, passphrase: String? = nil) async -> VaultOpening {
+        guard isStillOpen(openEpoch) else { return .cancelled }
+        guard let entry = vaults.first(where: { $0.id == vaultID }) else {
+            return .failed("This vault is not on this iPhone.")
+        }
+        guard !isVaultOpen(vaultID) else { return .opened }
+        guard openingVaults.insert(vaultID).inserted else { return .cancelled }
+        defer { openingVaults.remove(vaultID) }
+        let epoch = openEpoch
+        if let passphrase {
+            guard !passphrase.isEmpty else { return .failed("Type the passphrase.") }
+            switch await open(entry, passphrase: passphrase, epoch: epoch) {
+            case .opened:
+                storeForFaceID(passphrase, vaultID: vaultID)
+                return .opened
+            case .needsPassphrase: return .failed("The passphrase does not open this vault.")
+            case let other: return other
+            }
+        }
+        guard settings.faceIDUnlock(vaultID: vaultID), gate.biometry != .none,
+            passphraseStore.hasPassphrase(vaultID: vaultID)
+        else { return .needsPassphrase }
+        let stored: String
+        do {
+            stored = try await passphraseStore.read(vaultID: vaultID, reason: "Unlock “\(entry.name)”")
+        } catch let error as VaultError where error.code == .cancelled {
+            return .cancelled
+        } catch let error as VaultError where error.code == .locked {
+            storedPassphraseFailed.insert(vaultID)
+            return .needsPassphrase
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+        guard isStillOpen(epoch) else { return .cancelled }
+        let opening = await open(entry, passphrase: stored, epoch: epoch)
+        // The passphrase changed on another device: the owner types the new one, which is stored.
+        if opening == .needsPassphrase { storedPassphraseFailed.insert(vaultID) }
+        return opening
+    }
+
+    /// Open a vault in the core and read its rows. It counts as open only with its rows: when they
+    /// cannot be read it closes again. `needsPassphrase`: this passphrase does not open it.
+    private func open(_ entry: VaultEntry, passphrase: String, epoch: Int) async -> VaultOpening {
+        let end = hooks.beginBackgroundWork("Open the vault")
+        defer { end() }
+        do {
+            try await base.openAdditionalVault(id: entry.id, passphrase: passphrase)
+        } catch {
+            guard isStillOpen(epoch) else { return .cancelled }
+            switch (error as? VaultError)?.code {
+            case .locked:
+                // The core closed the active vault without the model.
+                await closedByCore()
+                return .cancelled
+            case .wrongPassphrase: return .needsPassphrase
+            default: return .failed(error.localizedDescription)
+            }
+        }
+        // After a lock or the background the core closes it with the others.
+        guard isStillOpen(epoch) else { return .cancelled }
+        let service = base.bound(to: entry.id)
+        do {
+            let rows = try await service.items(archived: .all)
+            var folders: [Folder] = []
+            do {
+                folders = try await service.folders()
+            } catch let error as VaultError where Self.lacksFolders(error) {}
+            guard isStillOpen(epoch) else { return .cancelled }
+            others[entry.id] = LibraryVault(id: entry.id, name: entry.name, items: rows, folders: folders)
+        } catch {
+            guard isStillOpen(epoch) else { return .cancelled }
+            do {
+                try await base.closeAdditionalVaults(id: entry.id)
+            } catch {
+                // It may still be open, and nothing shows it: close everything.
+                await lock()
+            }
+            return .failed(error.localizedDescription)
+        }
+        // The unlock opened its questions and the feed of its Macs too.
+        if let questions { Task { await questions.refresh() } }
+        agents?.vaultDidOpen()
+        Task { [weak self] in await self?.syncOther(entry.id) }
+        return .opened
+    }
+
+    /// "Unlock with Face ID" is on for the vault, and its stored passphrase is gone or did not open
+    /// it: store the one that did.
+    private func storeForFaceID(_ passphrase: String, vaultID: String) {
+        guard settings.faceIDUnlock(vaultID: vaultID), gate.biometry != .none,
+            storedPassphraseFailed.contains(vaultID) || !passphraseStore.hasPassphrase(vaultID: vaultID)
+        else { return }
+        try? passphraseStore.save(passphrase, vaultID: vaultID)
+        storedPassphraseFailed.remove(vaultID)
+    }
+
+    /// Make an open vault the active one: the vault of `items`, of the owner check, of the sync, and
+    /// of the calls without a vault ID. Every open vault stays open, and AutoFill keeps the home
+    /// vault. True when it is the active one. False when it is closed, while an owner check runs,
+    /// while a credential moves, and when the core refused; the message is reported then.
+    @discardableResult
+    func activateVault(_ vaultID: String) async -> Bool {
+        while let activation { _ = await activation.value }
+        guard isStillOpen(openEpoch) else { return false }
+        guard vault?.id != vaultID else { return true }
+        guard others[vaultID] != nil, !gate.isChecking, !isSyncPaused else { return false }
+        let task = Task { await switchActive(to: vaultID) }
+        activation = task
+        return await task.value
+    }
+
+    private func switchActive(to vaultID: String) async -> Bool {
+        guard let leaving = vault else {
+            activation = nil
+            return false
+        }
+        // The session ends first: no secret of the vault that leaves arrives after this, and no
+        // passphrase is checked against the wrong vault.
+        hooks.endFaceIDWindow()
+        let hasUnsent = debounceTask != nil || isSyncing
+        stopSync()
+        debounceTask?.cancel()
+        debounceTask = nil
+        gate.cancel()
+        revealEpoch += 1
+        endSession(closes: false)
+        let epoch = openEpoch
+        var failure: (any Error)?
+        do {
+            try await base.activateVault(id: vaultID)
+        } catch {
+            failure = error
+        }
+        // No await from here to the end of the switch.
+        activation = nil
+        guard isStillOpen(epoch) else { return false }
+        if let failure {
+            report(failure)
+            startSync()
+            if hasUnsent { scheduleSync() }
+            return false
+        }
+        guard let next = others[vaultID] else { return false }
+        let home = homeVaultID
+        others[vaultID] = nil
+        others[leaving.id] = LibraryVault(id: leaving.id, name: leaving.name, items: items, folders: folders)
+        info?.selected = vaultID
+        awayFrom = home == vaultID ? nil : home
+        items = next.items
+        folders = next.folders
+        watchtower = nil
+        syncStatus = nil
+        otherSyncErrors[vaultID] = nil
+        itemsVersion += 1
+        // The core ended a prepared answer with the switch.
+        questions?.vaultDidOpen()
+        agents?.vaultDidOpen()
+        startSync()
+        Task { [weak self] in
+            await self?.readSyncStatus()
+            await self?.reload()
+            if hasUnsent { await self?.syncOther(leaving.id) }
+        }
+        return true
+    }
+
+    /// Lock one vault and leave the others open. The home vault closes with `lock` only
+    /// (`canCloseVault`); it gets active when the vault that closes was.
+    func closeVault(_ vaultID: String) async {
+        while let activation { _ = await activation.value }
+        guard canCloseVault(vaultID), !isSyncPaused else { return }
+        if vault?.id == vaultID {
+            guard let home = homeVaultID, await activateVault(home) else { return }
+        }
+        guard others[vaultID] != nil else { return }
+        others[vaultID] = nil
+        otherSyncErrors[vaultID] = nil
+        dropStaleFilter()
+        let epoch = openEpoch
+        do {
+            try await base.closeAdditionalVaults(id: vaultID)
+        } catch {
+            // It may still be open, and nothing shows it: close everything.
+            if isStillOpen(epoch) { await lock() }
+        }
+    }
+
+    // MARK: The sync around a transfer
+
+    /// Stop the automatic sync while a credential moves to another vault, so that the copy reaches
+    /// the other devices before the delete of the source. Waits for a switch of the active vault and
+    /// for each sync that runs, and refuses a switch until the pause ends. Throws `locked` when the
+    /// vaults closed and `busy` while another transfer is not done; the caller has no pause then.
+    /// After it returned, call `endTransferSyncPause` in every case.
+    func beginTransferSyncPause() async throws {
+        while let activation { _ = await activation.value }
+        guard !isSyncPaused else {
+            throw VaultError(.busy, "Another credential is moving now. Try again in a moment.")
+        }
+        guard isStillOpen(openEpoch) else { throw VaultError(.locked, "Unlock the vault first.") }
+        let epoch = openEpoch
+        isSyncPaused = true
+        transferEpoch = epoch
+        // First the syncs that run, with their rows; the pause lets no new one start.
+        await syncsToEnd()
+        debounceTask?.cancel()
+        debounceTask = nil
+        stopSync()
+        guard isStillOpen(epoch) else {
+            endTransferSyncPause()
+            throw VaultError(.locked, "Apassy locked meanwhile. Unlock it, then try again.")
+        }
+    }
+
+    /// Whether `syncForTransfer` can sync the vault now: a vault in iCloud Drive syncs only while it
+    /// is the active one. True for a vault that does not sync. Ask before the transfer.
+    func canSyncForTransfer(_ vaultID: String) -> Bool {
+        guard isVaultOpen(vaultID), let entry = vaults.first(where: { $0.id == vaultID }) else { return false }
+        return !entry.isICloud || vaultID == vault?.id
+    }
+
+    /// Sync one open vault during the pause: first the destination, then the source. Returns once
+    /// its changes are on the relay or in iCloud Drive, or at once for a vault on this iPhone only.
+    /// Throws in every other case, with the vault and the reason in the message
+    /// (`transferSyncFailure`). A held source throws `busy`: its delete never goes ahead of a copy
+    /// that did not leave this iPhone.
+    func syncForTransfer(_ vaultID: String) async throws {
+        guard isSyncPaused else { throw VaultError(.internal, "The sync is not paused.") }
+        guard syncsInFlight == 0 else { throw VaultError(.busy, "The other vault still syncs.") }
+        // Also after a lock and a new unlock: this transfer knows nothing of the vaults that are open now.
+        guard isStillOpen(transferEpoch), isVaultOpen(vaultID),
+            let entry = vaults.first(where: { $0.id == vaultID })
+        else { throw VaultError(.locked, "Apassy locked meanwhile. Unlock both vaults to sync them.") }
+        if isSyncHeld(vaultID) {
+            throw VaultError(.busy, "“\(entry.name)” waits: the destination of its move is not synced yet.")
+        }
+        try await transferSync(entry)
+    }
+
+    /// Hold the source before the move is written: it does not sync until the destination did, also
+    /// after the pause, a lock, or the background. Every other vault syncs as always. Call it in the
+    /// pause. Call the answer when the move changed nothing; else the sync of the destination ends
+    /// the hold (`didSync`). A destination that does not sync has nothing to wait for.
+    ///
+    /// Throws `busy` when an earlier move still waits in the other direction, or in a chain: two
+    /// vaults must never wait for each other.
+    func holdTransferSource(_ sourceID: String, until destinationID: String) throws -> @MainActor () -> Void {
+        guard isSyncPaused else { throw VaultError(.internal, "The sync is not paused.") }
+        guard isStillOpen(transferEpoch), isVaultOpen(sourceID), isVaultOpen(destinationID),
+            let destination = vaults.first(where: { $0.id == destinationID })
+        else { throw VaultError(.locked, "Apassy locked meanwhile. Unlock both vaults, then try again.") }
+        guard !transferHolds.contains(where: { $0.destinationID == sourceID || $0.sourceID == destinationID }) else {
+            throw VaultError(.busy, "An earlier move of these vaults is not synced yet. Sync it, then try again.")
+        }
+        guard destination.syncs else { return {} }
+        nextTransferHold += 1
+        let number = nextTransferHold
+        transferHolds.append(TransferHold(number: number, sourceID: sourceID, destinationID: destinationID))
+        return { [weak self] in self?.transferHolds.removeAll { $0.number == number } }
+    }
+
+    /// The vault is the source of a transfer whose destination is not synced yet.
+    func isSyncHeld(_ vaultID: String) -> Bool {
+        transferHolds.contains { $0.sourceID == vaultID }
+    }
+
+    /// End the pause: every open vault syncs as always, but not a held source. Nothing happens
+    /// without a pause.
+    func endTransferSyncPause() {
+        guard isSyncPaused else { return }
+        isSyncPaused = false
+        startSync()
+        for id in others.keys.sorted() {
+            Task { [weak self] in await self?.syncOther(id) }
+        }
+    }
+
+    /// The vault of a transfer that is not synced since; nil once it syncs, and while Apassy is
+    /// locked. A held source stays held through a lock, so this shows again after the unlock.
+    var transferSyncFailure: TransferSyncFailure? {
+        guard isUnlocked else { return nil }
+        for hold in transferHolds where !isSyncPaused || hold.reason != nil {
+            guard let entry = vaults.first(where: { $0.id == hold.destinationID }) else { continue }
+            return syncFailure(of: entry, reason: otherSyncErrors[entry.id] ?? hold.reason)
+        }
+        guard let failure = sourceSyncFailure, let entry = vaults.first(where: { $0.id == failure.vaultID }) else {
+            return nil
+        }
+        // The source can have closed since.
+        return syncFailure(of: entry, reason: failure.reason)
+    }
+
+    private func syncFailure(of entry: VaultEntry, reason: String?) -> TransferSyncFailure {
+        let sources = transferHolds.filter { $0.destinationID == entry.id }.map(\.sourceID)
+        return TransferSyncFailure(
+            vaultID: entry.id, vaultName: entry.name,
+            waitingVaultName: vaults.first { sources.contains($0.id) && $0.syncs }?.name,
+            needsUnlock: !isVaultOpen(entry.id), reason: reason)
+    }
+
+    /// The owner tries the vault of `transferSyncFailure` again. The source follows once it synced.
+    func retryTransferSync() async {
+        while let activation { _ = await activation.value }
+        guard !isRetryingTransferSync, !isSyncPaused, isStillOpen(openEpoch), let failure = transferSyncFailure,
+            isVaultOpen(failure.vaultID), let entry = vaults.first(where: { $0.id == failure.vaultID })
+        else { return }
+        isRetryingTransferSync = true
+        defer { isRetryingTransferSync = false }
+        // `transferSyncFailure` has the result.
+        try? await transferSync(entry)
+    }
+
+    /// Drop what a sync said about a vault that closed. The holds stay.
+    private func forgetTransferMessages(keeping vaultID: String? = nil) {
+        if sourceSyncFailure?.vaultID != vaultID { sourceSyncFailure = nil }
+        for index in transferHolds.indices where transferHolds[index].destinationID != vaultID {
+            transferHolds[index].reason = nil
+        }
+    }
+
+    /// Sync a vault of a transfer, active or not, and keep why it did not sync.
+    private func transferSync(_ entry: VaultEntry) async throws {
+        guard entry.syncs else { return }
+        let epoch = openEpoch
+        do {
+            if entry.id == vault?.id {
+                guard let status = try await runSync(forTransfer: true) else {
+                    throw VaultError(.io, "The sync did not finish.")
+                }
+                guard status.state == .ok else {
+                    throw VaultError(.io, status.message.isEmpty ? "The sync did not finish." : status.message)
+                }
+            } else {
+                try await transferSyncOther(entry)
+            }
+        } catch {
+            let reason = error.localizedDescription
+            let failure = syncFailure(of: entry, reason: reason)
+            // A lock drops the messages: a late answer does not bring one back.
+            if isStillOpen(epoch) {
+                let held = transferHolds.indices.filter { transferHolds[$0].destinationID == entry.id }
+                for index in held { transferHolds[index].reason = reason }
+                if held.isEmpty { sourceSyncFailure = failure }
+            }
+            throw VaultError((error as? VaultError)?.code ?? .io, failure.message)
+        }
+    }
+
+    private func transferSyncOther(_ entry: VaultEntry) async throws {
+        let epoch = openEpoch
+        let end = hooks.beginBackgroundWork("Sync the vault")
+        syncsInFlight += 1
+        defer {
+            syncDidEnd()
+            end()
+        }
+        let result = try await base.syncOpenVault(id: entry.id)
+        guard result.synced else {
+            throw VaultError(.unsupported, "It syncs with iCloud Drive only while it is the active vault.")
+        }
+        guard isStillOpen(epoch) else { return }
+        didSync(entry.id)
+        guard result.changed else { return }
+        await reloadOther(entry.id)
+        if entry.id == homeVaultID { await publishIdentities() }
+    }
+
+    /// Read every open vault again after a transfer, and give iOS the logins of the home vault.
+    func reloadAfterTransfer() async {
+        await reload()
+        for id in others.keys.sorted() { await reloadOther(id) }
+        await publishIdentities()
+    }
+
     // MARK: The open session
 
     /// One open vault session at a moment: the vault, the session, and the reveals. Work that
@@ -545,7 +1071,7 @@ final class VaultModel {
 
     /// The session now, when the vault is open in the foreground.
     var currentSession: Session? {
-        guard let vault, isUnlocked, !isSuspended, !isInBackground else { return nil }
+        guard let vault, isUnlocked, !isSuspended, !isInBackground, !isActivating else { return nil }
         return Session(vaultID: vault.id, epoch: sessionEpoch, reveal: revealEpoch)
     }
 
@@ -563,7 +1089,8 @@ final class VaultModel {
     @ObservationIgnored private var sessionWork: [Int: @MainActor () -> Void] = [:]
     @ObservationIgnored private var nextSessionWork = 0
 
-    /// Run `cancel` when `session` ends: a lock, the background, or a removal. It runs at once
+    /// Run `cancel` when `session` ends: a lock, the background, a removal, or a switch to another
+    /// open vault. It runs at once
     /// when the session is over already, and then nil is returned. Hand the answer to
     /// `endSessionWork` when the work ends first.
     @discardableResult
@@ -584,9 +1111,10 @@ final class VaultModel {
     }
 
     /// The open session ends. Synchronous, before anything awaits: a check of `isOpen` after this
-    /// fails, and the work bound to the session is cancelled.
-    private func endSession() {
+    /// fails, and the work bound to the session is cancelled. `closes`: the open vaults close too.
+    private func endSession(closes: Bool = true) {
         sessionEpoch += 1
+        if closes { openEpoch += 1 }
         let work = sessionWork
         sessionWork = [:]
         for cancel in work.values { cancel() }
@@ -594,32 +1122,87 @@ final class VaultModel {
 
     // MARK: Items
 
+    /// A read of rows, with the vault that it is for. Its answer belongs to that vault, also when
+    /// another one is active by then, and to nothing after a lock.
+    private struct Reading {
+        let vaultID: String?
+        let epoch: Int
+        let service: any VaultService
+    }
+
+    private func reading(_ vaultID: String?) -> Reading {
+        Reading(vaultID: vaultID, epoch: contentEpoch, service: vaultID.map { base.bound(to: $0) } ?? base)
+    }
+
+    private func isCurrent(_ reading: Reading) -> Bool {
+        guard isUnlocked, contentEpoch == reading.epoch else { return false }
+        return reading.vaultID == vault?.id || reading.vaultID.map { others[$0] != nil } == true
+    }
+
+    private func store(items rows: [ItemRow], of vaultID: String?) {
+        if vaultID == vault?.id {
+            items = rows
+        } else if let vaultID, let other = others[vaultID] {
+            others[vaultID] = LibraryVault(id: other.id, name: other.name, items: rows, folders: other.folders)
+        }
+        itemsVersion += 1
+    }
+
+    private func store(folders fresh: [Folder], of vaultID: String?) {
+        if vaultID == vault?.id {
+            folders = fresh
+        } else if let vaultID, let other = others[vaultID] {
+            others[vaultID] = LibraryVault(id: other.id, name: other.name, items: other.items, folders: fresh)
+        }
+    }
+
     /// Read the rows and the folders again, then Watchtower.
     func reload() async {
         guard isUnlocked else { return }
+        guard await reload(reading(vault?.id)) else { return }
+        await refreshWatchtower()
+    }
+
+    /// Read the rows and the folders of one vault again. False when the vault closed.
+    private func reload(_ reading: Reading) async -> Bool {
         do {
-            items = try await service.items(archived: .all)
-            itemsVersion += 1
+            let rows = try await reading.service.items(archived: .all)
+            guard isCurrent(reading) else { return false }
+            store(items: rows, of: reading.vaultID)
         } catch let error as VaultError where error.code == .locked {
-            await closedByCore()
-            return
+            if isCurrent(reading) { await closedByCore() }
+            return false
         } catch {
+            guard isCurrent(reading) else { return false }
             report(error)
         }
-        await reloadFolders()
-        await refreshWatchtower()
+        await reloadFolders(reading)
+        return isCurrent(reading)
     }
 
     /// Read the folders again. An older core has none; another error keeps what is shown.
     func reloadFolders() async {
         guard isUnlocked else { return }
+        await reloadFolders(reading(vault?.id))
+    }
+
+    private func reloadFolders(_ reading: Reading) async {
         do {
-            folders = try await service.folders()
+            let fresh = try await reading.service.folders()
+            guard isCurrent(reading) else { return }
+            store(folders: fresh, of: reading.vaultID)
             hasFolders = true
         } catch let error as VaultError where Self.lacksFolders(error) {
-            folders = []
+            guard isCurrent(reading) else { return }
+            store(folders: [], of: reading.vaultID)
             hasFolders = false
         } catch {}
+    }
+
+    /// Read an open vault that is not the active one again.
+    private func reloadOther(_ vaultID: String) async {
+        guard isUnlocked, others[vaultID] != nil else { return }
+        _ = await reload(reading(vaultID))
     }
 
     /// The answer of a core or a service without the folder calls (contract section 5.11).
@@ -633,150 +1216,212 @@ final class VaultModel {
         await publishIdentities()
     }
 
-    /// Give iOS the identities of the open vault. A lock, the background, a removal, or another
-    /// vault during the read drops them: a removed vault must never come back in QuickType.
+    /// Give iOS the identities of the home vault, the one that AutoFill opens, also while another
+    /// open vault is active. A lock, the background, a removal, or another home vault during the
+    /// read drops them: a removed vault must never come back in QuickType.
     private func publishIdentities() async {
-        guard isUnlocked, !isSuspended, let vault else { return }
-        let vaultID = vault.id
-        let epoch = sessionEpoch
-        guard let identities = try? await service.identitySet(),
-            self.vault?.id == vaultID, sessionEpoch == epoch, isUnlocked, !isSuspended
+        guard isUnlocked, !isSuspended, let home = homeVaultID else { return }
+        let epoch = openEpoch
+        guard let identities = try? await base.bound(to: home).identitySet(),
+            homeVaultID == home, openEpoch == epoch, isUnlocked, !isSuspended
         else { return }
-        await hooks.replaceIdentities(identities, vaultID)
+        await hooks.replaceIdentities(identities, home)
     }
 
     func refreshWatchtower() async {
         guard isUnlocked else { return }
-        if let report = try? await service.watchtower() { watchtower = report }
+        let reading = reading(vault?.id)
+        guard let report = try? await reading.service.watchtower() else { return }
+        if isCurrent(reading), reading.vaultID == vault?.id { watchtower = report }
+    }
+
+    /// The vault of a change, fixed before anything waits. The change, the reload, and the sync are
+    /// of this vault, whichever one is active by then.
+    private struct Target {
+        let vaultID: String?
+        let service: any VaultService
+    }
+
+    /// `vaultID`, else the active vault. Throws for a vault that is not open: the caller's screen is
+    /// out of date, and the open vaults stay open.
+    private func target(_ vaultID: String?) throws -> Target {
+        guard let vaultID else { return Target(vaultID: vault?.id, service: service) }
+        guard isVaultOpen(vaultID) else {
+            throw VaultError(.wrongVault, "This vault is locked. Unlock it, then try again.")
+        }
+        return Target(vaultID: vaultID, service: base.bound(to: vaultID))
+    }
+
+    /// `target` for the calls that show their message themselves.
+    private func reportedTarget(_ vaultID: String?) -> Target? {
+        do {
+            return try target(vaultID)
+        } catch {
+            report(error)
+            return nil
+        }
+    }
+
+    private func reload(_ target: Target) async {
+        if target.vaultID == vault?.id { await reload() } else if let id = target.vaultID { await reloadOther(id) }
     }
 
     /// Save a new or an edited item, then reload, publish, and sync in 2 s. Throws the core's
-    /// message (a validation, a conflict).
+    /// message (a validation, a conflict). `vaultID`: an open vault; nil: the active one. An edit
+    /// names the vault that the item was read from.
     @discardableResult
-    func save(id: UInt64?, revision: UInt64?, draft: ItemDraft) async throws -> SavedItem {
+    func save(id: UInt64?, revision: UInt64?, draft: ItemDraft, in vaultID: String? = nil) async throws -> SavedItem {
+        let target = try target(vaultID)
         let end = hooks.beginBackgroundWork("Save the item")
         defer { end() }
-        let saved = try await service.save(id: id, revision: revision, draft: draft)
-        await didChangeItems()
+        let saved = try await target.service.save(id: id, revision: revision, draft: draft)
+        await didChangeItems(target)
         return saved
     }
 
-    func setArchived(_ item: ItemRow, _ archived: Bool) async {
+    func setArchived(_ item: ItemRow, _ archived: Bool, in vaultID: String? = nil) async {
+        guard let target = reportedTarget(vaultID) else { return }
         let end = hooks.beginBackgroundWork("Archive the item")
         defer { end() }
         do {
-            try await service.archive(id: item.id, archived: archived)
+            try await target.service.archive(id: item.id, archived: archived)
         } catch {
             report(error)
             return
         }
-        await didChangeItems()
+        await didChangeItems(target)
     }
 
     /// Delete with the revision that the owner saw. A changed item answers `conflict`.
-    func delete(_ item: ItemRow) async -> Bool {
+    func delete(_ item: ItemRow, in vaultID: String? = nil) async -> Bool {
+        guard let target = reportedTarget(vaultID) else { return false }
         let end = hooks.beginBackgroundWork("Delete the item")
         defer { end() }
         do {
-            try await service.delete(id: item.id, revision: item.revision)
+            try await target.service.delete(id: item.id, revision: item.revision)
         } catch {
             report(error)
-            await reload()
+            await reload(target)
             return false
         }
-        if let vault, settings.isFavorite(item.id, vaultID: vault.id) {
-            settings.toggleFavorite(item.id, vaultID: vault.id)
-        }
-        await didChangeItems()
+        dropFavorite(item.id, of: target)
+        await didChangeItems(target)
         return true
     }
 
-    private func didChangeItems() async {
-        await reloadAndPublish()
-        scheduleSync()
+    /// The item is gone, so it is no favorite of its vault any more.
+    private func dropFavorite(_ id: UInt64, of target: Target) {
+        guard let vaultID = target.vaultID, settings.isFavorite(id, vaultID: vaultID) else { return }
+        settings.toggleFavorite(id, vaultID: vaultID)
+    }
+
+    private func didChangeItems(_ target: Target) async {
+        if target.vaultID == vault?.id {
+            await reload()
+        } else if let vaultID = target.vaultID {
+            await reloadOther(vaultID)
+        }
+        if target.vaultID == homeVaultID { await publishIdentities() }
+        scheduleSync(of: target.vaultID)
     }
 
     /// Remove the passkey of a login after the owner check, on the revision that `plan` was made
     /// for. With a password the login stays with its other fields. Without one, the core deletes
     /// the whole item (`plan.deletesLogin`), so the owner check names that. True when the call
     /// succeeded.
-    func removePasskey(_ plan: PasskeyRemovalPlan) async -> Bool {
-        guard await gate.confirm(reason: plan.ownerReason) else { return false }
+    func removePasskey(_ plan: PasskeyRemovalPlan, in vaultID: String? = nil) async -> Bool {
+        // Before the owner check, so the login is that of the vault the owner was asked about.
+        guard let target = reportedTarget(vaultID), await gate.confirm(reason: plan.ownerReason) else { return false }
         let end = hooks.beginBackgroundWork(plan.deletesLogin ? "Delete the login" : "Remove the passkey")
         defer { end() }
         do {
-            try await service.passkeyRemove(id: plan.itemID, revision: plan.revision)
+            try await target.service.passkeyRemove(id: plan.itemID, revision: plan.revision)
         } catch {
             report(error)
-            await reload()
+            await reload(target)
             return false
         }
-        if plan.deletesLogin, let vault, settings.isFavorite(plan.itemID, vaultID: vault.id) {
-            settings.toggleFavorite(plan.itemID, vaultID: vault.id)
-        }
-        await didChangeItems()
+        if plan.deletesLogin { dropFavorite(plan.itemID, of: target) }
+        await didChangeItems(target)
         return true
     }
 
     /// After an import from another app: reload, publish, and sync.
-    func didImport() async {
-        await didChangeItems()
+    func didImport(in vaultID: String? = nil) async {
+        guard let target = reportedTarget(vaultID) else { return }
+        await didChangeItems(target)
     }
 
     /// Merge a group of duplicates into `keep` at the revisions that the owner saw, then reload,
     /// publish, and sync in 2 s. The caller asked for the owner check. Throws the core's error
     /// (`conflict` when an item changed); the caller shows it.
-    func mergeDuplicates(keep: DuplicateMember, in group: DuplicateGroup) async throws -> DuplicateMergeResult {
+    func mergeDuplicates(
+        keep: DuplicateMember, in group: DuplicateGroup, vaultID: String? = nil
+    ) async throws -> DuplicateMergeResult {
+        let target = try target(vaultID)
         let end = hooks.beginBackgroundWork("Merge the duplicates")
         defer { end() }
-        let merged = try await service.mergeDuplicates(
+        let merged = try await target.service.mergeDuplicates(
             keep: keep.id, keepRevision: keep.revision, others: group.others(keeping: keep.id))
-        await didChangeItems()
+        await didChangeItems(target)
         return merged
     }
 
     // MARK: Folders and options
 
     /// Run a change of the folders or of a credential's options, then reload and sync in 2 s. True
-    /// when the call succeeded; the core's message goes to `alert`.
-    private func change<T>(_ work: String, _ call: () async throws -> T) async -> T? {
+    /// when the call succeeded; the core's message goes to `alert`. `vaultID` as in `save`.
+    private func change<T>(
+        _ work: String, in vaultID: String?, _ call: (any VaultService) async throws -> T
+    ) async -> T? {
+        guard let target = reportedTarget(vaultID) else { return nil }
         let end = hooks.beginBackgroundWork(work)
         defer { end() }
         let result: T
         do {
-            result = try await call()
+            result = try await call(target.service)
         } catch {
             report(error)
-            await reload()
+            await reload(target)
             return nil
         }
-        await didChangeItems()
+        await didChangeItems(target)
         return result
+    }
+
+    /// The row of an item of an open vault; nil `vaultID`: the active one.
+    private func row(_ id: UInt64, in vaultID: String?) -> ItemRow? {
+        guard let vaultID else { return item(id) }
+        return item(.item(id, in: vaultID))
     }
 
     /// A folder in `parent` (nil: the top level).
     @discardableResult
-    func createFolder(parent: String?, name: String) async -> Folder? {
-        await change("Make the folder") { try await service.createFolder(parent: parent, name: name) }
+    func createFolder(parent: String?, name: String, in vaultID: String? = nil) async -> Folder? {
+        await change("Make the folder", in: vaultID) { try await $0.createFolder(parent: parent, name: name) }
     }
 
     @discardableResult
-    func renameFolder(_ folder: Folder, to name: String) async -> Bool {
-        await change("Rename the folder") { try await service.renameFolder(uuid: folder.uuid, name: name) } != nil
+    func renameFolder(_ folder: Folder, to name: String, in vaultID: String? = nil) async -> Bool {
+        await change("Rename the folder", in: vaultID) {
+            try await $0.renameFolder(uuid: folder.uuid, name: name)
+        } != nil
     }
 
     /// Move a folder with its subfolders and credentials into `parent` (nil: the top level).
     @discardableResult
-    func moveFolder(_ folder: Folder, to parent: String?) async -> Bool {
+    func moveFolder(_ folder: Folder, to parent: String?, in vaultID: String? = nil) async -> Bool {
         guard folder.parent != parent else { return true }
-        return await change("Move the folder") { try await service.moveFolder(uuid: folder.uuid, parent: parent) } != nil
+        return await change("Move the folder", in: vaultID) {
+            try await $0.moveFolder(uuid: folder.uuid, parent: parent)
+        } != nil
     }
 
     /// Delete a folder. Its credentials and subfolders go to its parent: no credential is
     /// deleted. Returns how many credentials moved, nil when it failed.
     @discardableResult
-    func deleteFolder(_ folder: Folder) async -> Int? {
-        await change("Delete the folder") { try await service.deleteFolder(uuid: folder.uuid) }
+    func deleteFolder(_ folder: Folder, in vaultID: String? = nil) async -> Int? {
+        await change("Delete the folder", in: vaultID) { try await $0.deleteFolder(uuid: folder.uuid) }
     }
 
     /// "Move to Folder…" (ADR 0047 §2). In the list of the folder `from`, `folder` (nil: the top
@@ -784,37 +1429,45 @@ final class VaultModel {
     /// "All credentials" or "No folder" (`from` nil) the credential is in `folder` alone. Sharing,
     /// rules, and history stay.
     @discardableResult
-    func moveItem(_ id: UInt64, from: String? = nil, to folder: String?) async -> Bool {
+    func moveItem(_ id: UInt64, from: String? = nil, to folder: String?, in vaultID: String? = nil) async -> Bool {
         guard let from else {
-            guard (item(id)?.folders ?? []) != (folder.map { [$0] } ?? []) else { return true }
-            return await change("Move the item") { try await service.setItemFolder(id: id, folder: folder) } != nil
+            guard (row(id, in: vaultID)?.folders ?? []) != (folder.map { [$0] } ?? []) else { return true }
+            return await change("Move the item", in: vaultID) {
+                try await $0.setItemFolder(id: id, folder: folder)
+            } != nil
         }
         guard from != folder else { return true }
-        return await change("Move the item") { try await service.moveItem(id: id, from: from, to: folder) } != nil
+        return await change("Move the item", in: vaultID) {
+            try await $0.moveItem(id: id, from: from, to: folder)
+        } != nil
     }
 
     /// "Add to Folder…": the credential is also in `folder` and stays in its other folders.
     @discardableResult
-    func addToFolder(_ id: UInt64, folder: String) async -> Bool {
-        guard item(id)?.folders.contains(folder) != true else { return true }
-        return await change("Add to the folder") { try await service.addItemToFolder(id: id, folder: folder) } != nil
+    func addToFolder(_ id: UInt64, folder: String, in vaultID: String? = nil) async -> Bool {
+        guard row(id, in: vaultID)?.folders.contains(folder) != true else { return true }
+        return await change("Add to the folder", in: vaultID) {
+            try await $0.addItemToFolder(id: id, folder: folder)
+        } != nil
     }
 
     /// "Remove from This Folder": the credential stays in its other folders (none: the top level).
     @discardableResult
-    func removeFromFolder(_ id: UInt64, folder: String) async -> Bool {
-        if let row = item(id), !row.folders.contains(folder) { return true }
-        return await change("Remove from the folder") {
-            try await service.removeItemFromFolder(id: id, folder: folder)
+    func removeFromFolder(_ id: UInt64, folder: String, in vaultID: String? = nil) async -> Bool {
+        if let row = row(id, in: vaultID), !row.folders.contains(folder) { return true }
+        return await change("Remove from the folder", in: vaultID) {
+            try await $0.removeItemFromFolder(id: id, folder: folder)
         } != nil
     }
 
     /// Save "Always ask me" or the environment. The owner check, when the change needs one, is
     /// the caller's (`ItemDetailModel`): the core does not check the owner.
     @discardableResult
-    func setItemOptions(id: UInt64, alwaysAsk: Bool? = nil, environment: CredentialEnvironment? = nil) async -> Bool {
-        await change("Save the options") {
-            try await service.setItemOptions(id: id, alwaysAsk: alwaysAsk, environment: environment)
+    func setItemOptions(
+        id: UInt64, alwaysAsk: Bool? = nil, environment: CredentialEnvironment? = nil, in vaultID: String? = nil
+    ) async -> Bool {
+        await change("Save the options", in: vaultID) {
+            try await $0.setItemOptions(id: id, alwaysAsk: alwaysAsk, environment: environment)
         } != nil
     }
 
@@ -850,7 +1503,7 @@ final class VaultModel {
     private func releaseSecret(itemID: UInt64, field: String, reason: String, in session: Session) async -> String? {
         guard holdsSecret(session), await gate.confirm(reason: reason), holdsSecret(session) else { return nil }
         do {
-            let value = try await service.reveal(id: itemID, field: field)
+            let value = try await base.bound(to: session.vaultID).reveal(id: itemID, field: field)
             return holdsSecret(session) ? value : nil
         } catch {
             if holdsSecret(session) { report(error) }
@@ -908,7 +1561,7 @@ final class VaultModel {
         guard let session = currentSession else { return }
         let detail: ItemDetail
         do {
-            detail = try await service.item(id: item.id)
+            detail = try await base.bound(to: session.vaultID).item(id: item.id)
         } catch {
             if holdsSecret(session) { report(error) }
             return
@@ -939,7 +1592,9 @@ final class VaultModel {
     /// Start the sync loop: a sync now, then a long poll while the vault is unlocked and the app
     /// active. A local vault does not sync.
     func startSync() {
-        guard isUnlocked, !isSuspended, !isInBackground, vault?.syncs == true, syncTask == nil else { return }
+        guard isUnlocked, !isSuspended, !isInBackground, !isActivating, !isSyncPaused, let vault, vault.syncs,
+            !isSyncHeld(vault.id), syncTask == nil
+        else { return }
         syncGeneration += 1
         let generation = syncGeneration
         syncTask = Task { [weak self] in
@@ -958,6 +1613,8 @@ final class VaultModel {
     var isSyncLoopRunning: Bool { syncTask != nil }
 
     private func syncLoop() async {
+        // One loop for one vault: a switch stops it and starts another.
+        let service = service
         var backoff = timing.firstBackoff
         var needsSync = true
         while !Task.isCancelled, isUnlocked {
@@ -999,16 +1656,24 @@ final class VaultModel {
         }
     }
 
-    /// One sync, wrapped so iOS does not suspend the app inside the vault write. Reloads and
-    /// publishes when the merge changed something.
-    private func runSync() async throws {
-        guard let target = vault, isUnlocked, !isSuspended, !isInBackground else { return }
+    /// One sync of the active vault, wrapped so iOS does not suspend the app inside the vault write.
+    /// Reloads and publishes when the merge changed something. nil when it did not run, or when the
+    /// session ended before its answer. During the pause of a transfer only `forTransfer` runs, and
+    /// a held source never does.
+    @discardableResult
+    private func runSync(forTransfer: Bool = false) async throws -> SyncStatus? {
+        guard let target = vault, isUnlocked, !isSuspended, !isInBackground, !isActivating,
+            forTransfer || !isSyncPaused, !isSyncHeld(target.id)
+        else { return nil }
         let targetID = target.id
         let epoch = sessionEpoch
+        let service = base.bound(to: targetID)
         let end = hooks.beginBackgroundWork("Sync the vault")
         isSyncing = true
+        syncsInFlight += 1
         defer {
             isSyncing = false
+            syncDidEnd()
             end()
         }
         let before = syncStatus
@@ -1031,9 +1696,40 @@ final class VaultModel {
             }
             throw error
         }
-        guard isCurrentSession(vaultID: targetID, epoch: epoch), !Task.isCancelled else { return }
+        guard isCurrentSession(vaultID: targetID, epoch: epoch), !Task.isCancelled else { return nil }
         syncStatus = status
+        if status.state == .ok { didSync(targetID) }
         if Self.merged(status, since: before) { await reloadAndPublish(vaultID: targetID, epoch: epoch) }
+        return status
+    }
+
+    /// The changes of the vault left this iPhone. A source that waited for it syncs now.
+    private func didSync(_ vaultID: String) {
+        otherSyncErrors[vaultID] = nil
+        if sourceSyncFailure?.vaultID == vaultID { sourceSyncFailure = nil }
+        let sources = Set(transferHolds.filter { $0.destinationID == vaultID }.map(\.sourceID))
+        guard !sources.isEmpty else { return }
+        transferHolds.removeAll { $0.destinationID == vaultID }
+        // In a pause the transfer syncs the source itself, or the end of the pause does.
+        guard !isSyncPaused else { return }
+        for id in sources.sorted() where !isSyncHeld(id) {
+            if id == vault?.id { startSync() } else { Task { [weak self] in await self?.syncOther(id) } }
+        }
+    }
+
+    private func syncDidEnd() {
+        syncsInFlight -= 1
+        guard syncsInFlight == 0 else { return }
+        let waiting = syncWaiters
+        syncWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    /// Wait until no sync of this model runs. A long poll is no sync: it changes nothing.
+    private func syncsToEnd() async {
+        while syncsInFlight > 0 {
+            await withCheckedContinuation { syncWaiters.append($0) }
+        }
     }
 
     /// Whether a sync brought changes: the merge or the version moved.
@@ -1043,9 +1739,14 @@ final class VaultModel {
         return status.version != before.version || merged != before.merged
     }
 
-    /// "Sync now" in Settings and on the status capsule.
+    /// "Sync now" in Settings and on the status capsule. For a held source it syncs the vault that
+    /// it waits for.
     func syncNow() async {
-        guard isUnlocked, vault?.syncs == true else { return }
+        guard isUnlocked, !isActivating, !isSyncPaused, let vault, vault.syncs else { return }
+        guard !isSyncHeld(vault.id) else {
+            await retryTransferSync()
+            return
+        }
         do {
             try await runSync()
         } catch let error as VaultError where error.code == .busy {
@@ -1057,13 +1758,64 @@ final class VaultModel {
 
     /// A sync 2 s after the last change, so several edits go in one push.
     func scheduleSync() {
-        guard vault?.syncs == true else { return }
+        scheduleSync(of: vault?.id)
+    }
+
+    /// The vault of the change syncs, active or not by then. For the active one the wait starts
+    /// again with each change; another open vault syncs at once.
+    private func scheduleSync(of vaultID: String?) {
+        guard let vaultID, vaults.first(where: { $0.id == vaultID })?.syncs == true else { return }
+        guard vaultID == vault?.id else {
+            Task { [weak self] in await self?.syncOther(vaultID) }
+            return
+        }
         debounceTask?.cancel()
         let delay = timing.saveDebounce
         debounceTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self, self.isUnlocked, !self.isSuspended else { return }
-            try? await self.runSync()
+            if self.vault?.id == vaultID { _ = try? await self.runSync() } else { await self.syncOther(vaultID) }
+        }
+    }
+
+    /// Sync an open vault that is not the active one, and read it again when the sync changed it.
+    /// A vault in iCloud Drive syncs once it is active: nothing happens here, and nothing says so.
+    private func syncOther(_ vaultID: String) async {
+        guard others[vaultID] != nil, isUnlocked, !isSuspended, !isInBackground, !isSyncPaused,
+            !isSyncHeld(vaultID), vaults.first(where: { $0.id == vaultID })?.syncs == true
+        else { return }
+        let epoch = openEpoch
+        let end = hooks.beginBackgroundWork("Sync the vault")
+        syncsInFlight += 1
+        defer {
+            syncDidEnd()
+            end()
+        }
+        do {
+            let result = try await base.syncOpenVault(id: vaultID)
+            guard isStillOpen(epoch), others[vaultID] != nil else { return }
+            if result.synced { didSync(vaultID) }
+            guard result.changed else { return }
+        } catch {
+            guard isStillOpen(epoch), others[vaultID] != nil else { return }
+            // `busy`: another device syncs, and the next sync comes.
+            if (error as? VaultError)?.code != .busy { otherSyncErrors[vaultID] = error.localizedDescription }
+            return
+        }
+        await reloadOther(vaultID)
+        if vaultID == homeVaultID { await publishIdentities() }
+    }
+
+    /// Refresh every open vault: a sync, and the rows of a vault that did not sync again.
+    func refreshOpenVaults() async {
+        guard isUnlocked else { return }
+        let beside = others.keys.sorted()
+        // The loop below syncs the vault that a held one waits for.
+        if let vault, vault.syncs, !isSyncHeld(vault.id) { await syncNow() } else { await reload() }
+        for id in beside {
+            await syncOther(id)
+            // The sync reads a vault again only when it changed it.
+            if vaults.first(where: { $0.id == id })?.isRelay != true { await reloadOther(id) }
         }
     }
 
@@ -1075,14 +1827,18 @@ final class VaultModel {
             throw VaultError(.locked, "Unlock the vault before you change its passphrase.")
         }
         let targetID = target.id
+        // It syncs too, so it would send the delete of a held source.
+        guard !isSyncPaused, !isSyncHeld(targetID) else {
+            throw VaultError(.busy, "“\(target.name)” waits for the sync of a moved item. Finish that sync first.")
+        }
         let epoch = sessionEpoch
         let end = hooks.beginBackgroundWork("Take the new passphrase")
         defer { end() }
-        let change = try await service.takeNewPassphrase(passphrase)
+        let change = try await base.bound(to: targetID).takeNewPassphrase(passphrase)
         // A rekey can finish before publication is cancelled by a selection change. Store the
         // new passphrase for its original vault, even when another vault is selected now.
         // Read the registry again so a removed vault cannot get a new keychain entry.
-        if change.rekeyed, let fresh = try? await service.info(),
+        if change.rekeyed, let fresh = try? await base.info(),
             fresh.vaults.contains(where: { $0.id == targetID }), settings.faceIDUnlock(vaultID: targetID) {
             try? passphraseStore.save(passphrase, vaultID: targetID)
         }
@@ -1099,11 +1855,11 @@ final class VaultModel {
 
     /// Each read belongs to the captured vault session.
     private func reloadAndPublish(vaultID: String, epoch: Int) async {
+        let service = base.bound(to: vaultID)
         do {
             let rows = try await service.items(archived: .all)
             guard isCurrentSession(vaultID: vaultID, epoch: epoch) else { return }
-            items = rows
-            itemsVersion += 1
+            store(items: rows, of: vaultID)
         } catch {
             guard isCurrentSession(vaultID: vaultID, epoch: epoch) else { return }
             report(error)
@@ -1120,16 +1876,18 @@ final class VaultModel {
         guard isCurrentSession(vaultID: vaultID, epoch: epoch) else { return }
         switch folderResult {
         case .success(let fresh)?:
-            folders = fresh
+            store(folders: fresh, of: vaultID)
             hasFolders = true
         case .failure?:
-            folders = []
+            store(folders: [], of: vaultID)
             hasFolders = false
         case nil: break
         }
         let report = try? await service.watchtower()
         guard isCurrentSession(vaultID: vaultID, epoch: epoch) else { return }
         if let report { watchtower = report }
+        // QuickType holds the logins of the home vault only.
+        guard vaultID == homeVaultID else { return }
         let identities = try? await service.identitySet()
         guard isCurrentSession(vaultID: vaultID, epoch: epoch) else { return }
         if let identities { await hooks.replaceIdentities(identities, vaultID) }
@@ -1137,9 +1895,19 @@ final class VaultModel {
 
     /// Keep the relay copy after a stale or forked copy.
     func useRelayCopy() async throws {
+        // It drops the changes that did not sync: the only copy of a moved item can be one of them.
+        guard !isSyncPaused,
+            !transferHolds.contains(where: { $0.sourceID == vault?.id || $0.destinationID == vault?.id })
+        else {
+            throw VaultError(
+                .busy, "This vault has a moved item that is not synced yet. The relay copy would undo part of the move.")
+        }
         let end = hooks.beginBackgroundWork("Use the relay copy")
         defer { end() }
-        syncStatus = try await service.useRelayCopy()
+        let targetID = vault?.id
+        let status = try await service.useRelayCopy()
+        guard isUnlocked, vault?.id == targetID else { return }
+        syncStatus = status
         await reloadAndPublish()
         startSync()
     }
@@ -1172,7 +1940,13 @@ final class VaultModel {
     /// Remove the selected vault from this iPhone. Throws the core's error (`relay_unreachable`,
     /// `locked`) so the screen can offer "Remove anyway".
     func removeVault(force: Bool) async throws {
+        while let activation { _ = await activation.value }
         guard let vault else { return }
+        // The core removes the file without a sync, and with it the only copy of the moved item.
+        guard !isSyncPaused, !transferHolds.contains(where: { $0.destinationID == vault.id }) else {
+            throw VaultError(
+                .busy, "“\(vault.name)” has a moved item that is not synced yet. Sync it before you remove the vault.")
+        }
         let end = hooks.beginBackgroundWork("Remove the vault")
         defer { end() }
         stopSync()
@@ -1182,8 +1956,14 @@ final class VaultModel {
         // ends: none of them may reach QuickType or the screen after the removal.
         endSession()
         revealEpoch += 1
-        _ = try await service.removeVault(id: vault.id, force: force)
-        // The core dropped the questions of every vault.
+        _ = try await base.removeVault(id: vault.id, force: force)
+        // The core closed every vault that was open and dropped the questions of all.
+        dropOtherVaults()
+        contentEpoch += 1
+        vaultFilter = .all
+        // The delete that the vault held back is gone with it.
+        transferHolds.removeAll { $0.sourceID == vault.id }
+        forgetTransferMessages()
         questions?.vaultDidLock()
         agents?.vaultDidLock()
         passphraseStore.remove(vaultID: vault.id)

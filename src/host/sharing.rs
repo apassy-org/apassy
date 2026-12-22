@@ -1,4 +1,8 @@
-//! Folder changes and public link steps for the native owner shell.
+//! Folder changes, public link steps, and the people of a shared vault for the native owner shell.
+//!
+//! A public link is a copy from the time it was made. A person of a shared vault has synced
+//! access to the whole vault (contract connect-account-v1, section 16). Connect has no synced
+//! access to one folder or one credential yet (ADR 0047, release B).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -7,8 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::broker::SharedVault;
+use crate::broker::approvals::{OwnerAction, OwnerGate, OwnerProof};
 use crate::clipboard::CodeClipboard;
 use crate::connect::ConnectError;
 use crate::connect::account::{AccountState, ConnectAccount};
@@ -17,6 +23,7 @@ use crate::connect::link::{
     link_text,
 };
 use crate::connect::session::{AccountSession, SessionState};
+use crate::connect::{PeerPin, ShareNames, ShareStatus};
 use crate::native::AuthCancel;
 use crate::owner::model::{ModelError, ModelResult};
 use crate::vault::{
@@ -30,6 +37,10 @@ use super::{Host, Topic, Waker};
 type Epoch = [u8; 32];
 type CreateResult = Result<LinkKept, (LinkError, Option<Box<PendingLink>>)>;
 const NO_LINKS_AGAIN: Duration = Duration::from_secs(600);
+/// How often an open share code asks Connect for its answer.
+const ANSWER_POLL: Duration = Duration::from_secs(5);
+/// How soon a waiting people step sees a cancel or the answer of the owner.
+const STEP_TICK: Duration = Duration::from_millis(100);
 
 #[derive(Serialize)]
 pub struct Folders {
@@ -148,6 +159,76 @@ pub struct LinkAttempt {
     message: Option<String>,
 }
 
+/// The people with synced access to the open vault.
+#[derive(Serialize)]
+pub struct People {
+    /// As in [`Links`].
+    account: &'static str,
+    /// `none`: the vault has no store of this account. `own`: this account shares it.
+    /// `joined`: another account shares it with this one.
+    scope: &'static str,
+    /// When this device last read the lists of the people. `None`: only the account file.
+    checked_at: Option<u64>,
+    refreshing: bool,
+    /// Why the last read failed.
+    error: Option<String>,
+    people: Vec<PersonRow>,
+    /// The people of the family or team that this vault is not shared with. `None` before
+    /// the first read, and for a vault of another account.
+    invite: Option<Vec<Invitee>>,
+    /// The vaults that other accounts offer to this one.
+    offers: Vec<VaultOffer>,
+    step: Option<PeopleStep>,
+}
+
+#[derive(Debug, Serialize)]
+struct PersonRow {
+    account_id: String,
+    /// The name that the person's signed device list gives; empty before it verified here.
+    name: String,
+    /// The name at Connect: a hint, not verified.
+    hint: String,
+    you: bool,
+    /// `owner` or `member`.
+    role: &'static str,
+    /// `joined`, `not_joined`, `not_accepted`, `reset`, or `unknown`.
+    state: &'static str,
+    can_stop: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Invitee {
+    account_id: String,
+    name: String,
+    /// The people compared the words before: an invitation needs no code.
+    known: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct VaultOffer {
+    team_id: String,
+    owner: String,
+    owner_name: String,
+    vault_name: Option<String>,
+}
+
+/// One step with a person. It never holds the code: [`SharingDesk::people_copy_code`]
+/// copies that.
+#[derive(Serialize)]
+pub struct PeopleStep {
+    attempt: u64,
+    /// `share`, `stop`, `accept`, or `join`.
+    action: &'static str,
+    person: String,
+    /// `working`, `code`, `words`, `checking`, `sending`, `done`, or `failed`.
+    state: &'static str,
+    expires_at: Option<u64>,
+    words: Option<Vec<String>>,
+    device: Option<String>,
+    code: Option<&'static str>,
+    message: Option<String>,
+}
+
 pub enum RevokeLink {
     Vault(String),
     Connect(String),
@@ -200,6 +281,56 @@ enum Cached {
     NoLinks { at: Instant, asked_at: u64 },
 }
 
+struct PeopleCache {
+    epoch: Epoch,
+    account: AccountKey,
+    status: Box<ShareStatus>,
+    asked_at: u64,
+}
+
+struct PersonStep {
+    number: u64,
+    epoch: Epoch,
+    action: &'static str,
+    person: String,
+    cancel: AuthCancel,
+    /// Whether the words match, once the owner says so.
+    answer: Option<bool>,
+    phase: StepPhase,
+}
+
+enum StepPhase {
+    Working,
+    Code {
+        code: Zeroizing<String>,
+        expires_at: u64,
+    },
+    Words {
+        words: String,
+        person: String,
+        device: String,
+        expires_at: u64,
+    },
+    Checking,
+    Sending,
+    Done,
+    Failed(ModelError),
+}
+
+/// The stores that the vaults of this computer sync with the account.
+#[derive(Default)]
+struct LocalStores {
+    names: BTreeMap<String, String>,
+    /// Those that sync with the key of this device.
+    own: Vec<String>,
+}
+
+impl LocalStores {
+    fn teams(&self) -> Vec<String> {
+        self.names.keys().cloned().collect()
+    }
+}
+
 #[derive(Default)]
 struct DeskState {
     next: u64,
@@ -209,6 +340,11 @@ struct DeskState {
     current: Option<Attempt>,
     refreshing: bool,
     attempting: bool,
+    people: Option<PeopleCache>,
+    people_error: Option<String>,
+    reading_people: bool,
+    person_step: Option<PersonStep>,
+    stepping: bool,
     cache_revision: u64,
     workers: Vec<JoinHandle<()>>,
     stopped: bool,
@@ -485,13 +621,7 @@ impl SharingDesk {
                 .collect();
             Ok((links, unknown))
         })?;
-        let connect_state = match connect.state() {
-            SessionState::Open => "open",
-            SessionState::Opening => "opening",
-            SessionState::Removed(_) => "removed",
-            SessionState::Closed | SessionState::SignedOut(_) if account.is_none() => "none",
-            SessionState::Closed | SessionState::SignedOut(_) => "signed_out",
-        };
+        let connect_state = account_label(&connect, account.is_some());
         let summary = cached.map(|cached| match cached {
             Cached::List(list) => ConnectLinks {
                 live: list.live,
@@ -776,6 +906,7 @@ impl SharingDesk {
         let worker = thread::Builder::new()
             .name("apassy-sharing".into())
             .spawn(move || {
+                let topic = kind.topic();
                 let result = catch_unwind(AssertUnwindSafe(work));
                 let mut state = guard(&shared);
                 *kind.running_flag(&mut state) = false;
@@ -784,7 +915,7 @@ impl SharingDesk {
                     Err(_) => kind.fail_attempt(&mut state),
                 }
                 drop(state);
-                wake(Topic::Items);
+                wake(topic);
             })
             .map_err(|_| {
                 kind.fail_attempt(state);
@@ -796,17 +927,553 @@ impl SharingDesk {
     }
 }
 
+/// The people of a shared vault.
+impl SharingDesk {
+    pub fn people(&self, host: &Host) -> ModelResult<People> {
+        let epoch = epoch(host)?;
+        let connect = host.connect_session();
+        let file = connect.account_state();
+        let mut state = guard(&self.state);
+        state.follow(Some(epoch));
+        let mut view = People {
+            account: account_label(&connect, file.is_some()),
+            scope: "none",
+            checked_at: None,
+            refreshing: state.reading_people,
+            error: state.people_error.clone(),
+            people: Vec::new(),
+            invite: None,
+            offers: Vec::new(),
+            step: state
+                .person_step
+                .as_ref()
+                .filter(|step| step.epoch == epoch)
+                .map(PersonStep::view),
+        };
+        let Some(file) = file else {
+            return Ok(view);
+        };
+        let account = AccountKey::from(&file);
+        let cache = state
+            .people
+            .as_ref()
+            .filter(|cache| cache.epoch == epoch && cache.account == account);
+        let status = cache.map(|cache| &*cache.status);
+        view.checked_at = cache.map(|cache| cache.asked_at);
+        view.offers = status.map(vault_offers).unwrap_or_default();
+        if let Some(team) = current_team(host, &file) {
+            view.scope = if joined_from(&file, &team).is_some() {
+                "joined"
+            } else {
+                "own"
+            };
+            view.people = person_rows(&file, &team, status);
+            if view.scope == "own" {
+                view.invite = status.and_then(|status| invitees(&file, &view.people, status));
+            }
+        }
+        Ok(view)
+    }
+
+    /// Read the lists of the people again. A read that runs already is enough.
+    pub fn people_refresh(&self, host: &Host) -> ModelResult<()> {
+        let epoch = epoch(host)?;
+        let connect = host.connect_session();
+        let file = open_file(&connect)?;
+        let mut state = guard(&self.state);
+        state.follow(Some(epoch));
+        if state.stopped {
+            return Err(busy());
+        }
+        if state.reading_people || state.stepping {
+            return Ok(());
+        }
+        let account = AccountKey::from(&file);
+        let expected = account.clone();
+        let local = local_stores(host, &file);
+        let vault = host.session.shared_vault();
+        self.spawn(&mut state, WorkKind::People, move || WorkResult::People {
+            epoch,
+            account,
+            result: with_account(
+                &connect,
+                &expected,
+                |error| error,
+                |account| {
+                    if !is_current(&vault, &epoch) {
+                        return Err(ConnectError::Cancelled);
+                    }
+                    account
+                        .refresh_shares_with(&local.teams(), &local.own)
+                        .map(Box::new)
+                },
+            ),
+        })
+    }
+
+    /// Share the open vault with a member of the family or team. The first time, the other
+    /// person enters a code and both compare six words.
+    pub fn people_share(&self, host: &Host, peer: &str) -> ModelResult<PeopleStep> {
+        let file = open_file(&host.connect_session())?;
+        let team = own_team(host, &file)?;
+        let peer = peer.to_owned();
+        self.start_step(host, file, "share", Some(peer.clone()), move |work| {
+            work.share(&team, &peer)
+        })
+    }
+
+    /// End the access of one person to the open vault.
+    pub fn people_stop(&self, host: &Host, peer: &str) -> ModelResult<PeopleStep> {
+        let file = open_file(&host.connect_session())?;
+        let team = own_team(host, &file)?;
+        let shared = file
+            .stores
+            .iter()
+            .any(|store| store.team_id == team && store.members.iter().any(|held| held == peer));
+        if !shared {
+            return Err(person_gone());
+        }
+        let peer = peer.to_owned();
+        self.start_step(host, file, "stop", Some(peer.clone()), move |work| {
+            work.stop(&team, &peer)
+        })
+    }
+
+    /// Answer a share code of another account. Its vaults show as offers afterwards.
+    pub fn people_accept(&self, host: &Host, code: Zeroizing<String>) -> ModelResult<PeopleStep> {
+        let file = open_file(&host.connect_session())?;
+        self.start_step(host, file, "accept", None, move |work| work.accept(&code))
+    }
+
+    /// Join a vault that another account offers. The owner opens its copy from Connect after.
+    pub fn people_join(&self, host: &Host, team: &str, owner: &str) -> ModelResult<PeopleStep> {
+        let file = open_file(&host.connect_session())?;
+        let local = local_stores(host, &file).teams();
+        let (team, peer) = (team.to_owned(), owner.to_owned());
+        self.start_step(host, file, "join", Some(peer.clone()), move |work| {
+            work.join(&team, &peer, &local)
+        })
+    }
+
+    /// Say whether both devices show the same words. The owner check comes after a yes.
+    pub fn people_confirm(&self, host: &Host, number: u64, matches: bool) -> ModelResult<()> {
+        let mut state = guard(&self.state);
+        state.follow(host.session.epoch());
+        let step = state.person_step(number)?;
+        if !matches!(step.phase, StepPhase::Words { .. }) {
+            return Err(not_found());
+        }
+        step.answer = Some(matches);
+        step.phase = StepPhase::Working;
+        drop(state);
+        (self.wake)(Topic::Connect);
+        Ok(())
+    }
+
+    pub fn people_cancel(&self, host: &Host, number: u64) -> ModelResult<()> {
+        let mut state = guard(&self.state);
+        state.follow(host.session.epoch());
+        let step = state.person_step(number)?;
+        match step.phase {
+            StepPhase::Sending => return Err(busy()),
+            StepPhase::Done | StepPhase::Failed(_) => return Ok(()),
+            _ => step.cancel.cancel(),
+        }
+        Ok(())
+    }
+
+    /// Copy the share code of the step, as [`Self::copy`] copies a link.
+    pub fn people_copy_code(&self, host: &Host, number: u64) -> ModelResult<u64> {
+        let epoch = epoch(host)?;
+        let code = {
+            let mut state = guard(&self.state);
+            state.follow(Some(epoch));
+            match &state.person_step(number)?.phase {
+                StepPhase::Code { code, expires_at } if *expires_at > now() => code.clone(),
+                _ => return Err(not_found()),
+            }
+        };
+        guard(&self.clipboard)
+            .copy_link(code, epoch, Instant::now())
+            .map(|duration| duration.as_secs())
+            .map_err(|_| error("clipboard_unavailable", "Apassy could not copy the code."))
+    }
+
+    fn start_step(
+        &self,
+        host: &Host,
+        file: AccountState,
+        action: &'static str,
+        peer: Option<String>,
+        work: impl FnOnce(&PeopleWork) -> ModelResult<()> + Send + 'static,
+    ) -> ModelResult<PeopleStep> {
+        let epoch = epoch(host)?;
+        if self.prompt.busy() {
+            return Err(busy());
+        }
+        let local = local_stores(host, &file);
+        let account = AccountKey::from(&file);
+        let mut state = guard(&self.state);
+        state.ready(Some(epoch))?;
+        let status = state
+            .people
+            .as_ref()
+            .filter(|cache| cache.epoch == epoch && cache.account == account)
+            .map(|cache| &*cache.status);
+        let names = ShareNames {
+            vaults: local.names.clone(),
+            stores: status
+                .and_then(|status| status.vault_stores.as_ref())
+                .into_iter()
+                .flatten()
+                .map(|store| (store.team_id.clone(), store.name.clone()))
+                .collect(),
+            people: status.map(ShareStatus::hints).unwrap_or_default(),
+        };
+        let person = peer
+            .map(|peer| person_name(&file, &peer, &names.hint(&peer)))
+            .unwrap_or_default();
+        let step = PersonStep {
+            number: state.next_id(),
+            epoch,
+            action,
+            person,
+            cancel: AuthCancel::new(),
+            answer: None,
+            phase: StepPhase::Working,
+        };
+        let view = step.view();
+        let runner = PeopleWork {
+            connect: host.connect_session(),
+            account,
+            vault: host.session.shared_vault(),
+            epoch,
+            state: Arc::clone(&self.state),
+            wake: Arc::clone(&self.wake),
+            prompt: Arc::clone(&self.prompt),
+            gate: host.owner_gate(),
+            number: step.number,
+            cancel: step.cancel.clone(),
+            names,
+        };
+        state.person_step = Some(step);
+        self.spawn(&mut state, WorkKind::Person, move || {
+            let result = work(&runner);
+            // The rows after the step. Without an answer the next read brings them.
+            let status = result.is_ok().then(|| {
+                runner
+                    .call(|account| account.refresh_shares_with(&local.teams(), &local.own))
+                    .ok()
+                    .map(Box::new)
+            });
+            WorkResult::Person {
+                number: runner.number,
+                epoch,
+                account: runner.account.clone(),
+                result,
+                status: status.flatten(),
+            }
+        })?;
+        Ok(view)
+    }
+}
+
+/// One step with a person on its worker. Each call to Connect checks first that the vault
+/// session that started the step is still open and that the owner did not cancel.
+struct PeopleWork {
+    connect: Arc<AccountSession>,
+    account: AccountKey,
+    vault: SharedVault,
+    epoch: Epoch,
+    state: Arc<Mutex<DeskState>>,
+    wake: Waker,
+    prompt: Arc<OwnerPrompt>,
+    gate: OwnerGate,
+    number: u64,
+    cancel: AuthCancel,
+    names: ShareNames,
+}
+
+impl PeopleWork {
+    fn share(&self, team: &str, peer: &str) -> ModelResult<()> {
+        let needs_code = self
+            .call(|account| match account.needs_share_code(peer) {
+                Err(ConnectError::NotVerified) => Ok(true),
+                result => result,
+            })
+            .map_err(share_error)?;
+        if !needs_code {
+            let action = self
+                .call(|account| account.share_again_action(team, peer, &self.names))
+                .map_err(share_error)?;
+            let proof = self.authorize(&action)?;
+            return self
+                .call(|account| account.share_again(team, peer, &self.names, proof, &self.epoch))
+                .map(drop)
+                .map_err(share_error);
+        }
+
+        let link = self
+            .call(|account| account.start_share(peer, team))
+            .map_err(share_error)?;
+        self.show(StepPhase::Code {
+            code: Zeroizing::new(link.code().to_owned()),
+            expires_at: link.expires_at(),
+        });
+        let request = loop {
+            if now() >= link.expires_at() {
+                return Err(code_expired());
+            }
+            match self.call(|account| account.share_requests(&link)) {
+                Ok(requests) => {
+                    if let Some(request) = requests.into_iter().next() {
+                        break request;
+                    }
+                }
+                // The code stays valid while Connect is away.
+                Err(
+                    ConnectError::Offline | ConnectError::Broken | ConnectError::RateLimited(_),
+                ) => {}
+                Err(error) => return Err(share_error(error)),
+            }
+            self.pause(ANSWER_POLL)?;
+        };
+        let same = self.compare(
+            &request.words,
+            shown_name(&request.root_name, &request.name),
+            &request.device_name,
+            request.expires_at,
+        )?;
+        if !same {
+            let _ = self.call(|account| account.refuse_share_request(&request));
+            return Err(words_differ());
+        }
+        let action = self
+            .call(|account| account.share_action(&link, &request, &self.names))
+            .map_err(share_error)?;
+        let proof = self.authorize(&action)?;
+        self.call(|account| account.confirm_share(&link, &request, &self.names, proof, &self.epoch))
+            .map(drop)
+            .map_err(share_error)
+    }
+
+    fn stop(&self, team: &str, peer: &str) -> ModelResult<()> {
+        let action = self
+            .call(|account| Ok(account.end_share_action(team, peer, &self.names, false)))
+            .map_err(share_error)?;
+        let proof = self.authorize(&action)?;
+        self.call(|account| account.stop_sharing(team, peer, &self.names, proof, &self.epoch))
+            .map_err(share_error)
+    }
+
+    fn accept(&self, code: &str) -> ModelResult<()> {
+        let answer = self
+            .call(|account| account.accept_code(code))
+            .map_err(share_error)?;
+        let same = self.compare(
+            &answer.words,
+            shown_name(&answer.root_name, &answer.name),
+            &answer.device_name,
+            answer.expires_at,
+        )?;
+        if !same {
+            let _ = self.call(|account| account.cancel_share_answer(answer));
+            return Err(words_differ());
+        }
+        let action = self
+            .call(|account| account.accept_action(&answer, &self.names))
+            .map_err(share_error)?;
+        let proof = self.authorize(&action)?;
+        self.call(|account| account.accept_share(&answer, &self.names, proof, &self.epoch))
+            .map_err(share_error)
+    }
+
+    fn join(&self, team: &str, owner: &str, local: &[String]) -> ModelResult<()> {
+        let action = self
+            .call(|account| Ok(account.join_action(team, owner, &self.names)))
+            .map_err(share_error)?;
+        let proof = self.authorize(&action)?;
+        self.call(|account| {
+            account.join_shared_store(team, owner, local, &self.names, proof, &self.epoch)
+        })
+        .map_err(share_error)
+    }
+
+    fn call<T>(
+        &self,
+        work: impl FnOnce(&mut ConnectAccount) -> Result<T, ConnectError>,
+    ) -> Result<T, ConnectError> {
+        with_account(
+            &self.connect,
+            &self.account,
+            |error| error,
+            |account| {
+                if self.cancel.is_cancelled() || !is_current(&self.vault, &self.epoch) {
+                    return Err(ConnectError::Cancelled);
+                }
+                work(account)
+            },
+        )
+    }
+
+    fn show(&self, phase: StepPhase) {
+        if let Ok(step) = guard(&self.state).person_step(self.number) {
+            step.phase = phase;
+        }
+        (self.wake)(Topic::Connect);
+    }
+
+    fn check(&self) -> ModelResult<()> {
+        if self.cancel.is_cancelled() {
+            Err(cancelled())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn pause(&self, time: Duration) -> ModelResult<()> {
+        let end = Instant::now() + time;
+        loop {
+            self.check()?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(left.min(STEP_TICK));
+        }
+    }
+
+    /// Show the words and wait until the owner says whether both devices show the same.
+    fn compare(
+        &self,
+        words: &str,
+        person: String,
+        device: &str,
+        expires_at: u64,
+    ) -> ModelResult<bool> {
+        self.show(StepPhase::Words {
+            words: words.to_owned(),
+            person,
+            device: plain(device),
+            expires_at,
+        });
+        while now() < expires_at {
+            let answer = guard(&self.state)
+                .person_step(self.number)
+                .ok()
+                .and_then(|step| step.answer.take());
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            self.pause(STEP_TICK)?;
+        }
+        Err(code_expired())
+    }
+
+    /// Every step that gives or ends access takes a fresh owner check for its exact action.
+    fn authorize(&self, action: &OwnerAction) -> ModelResult<OwnerProof> {
+        self.check()?;
+        self.show(StepPhase::Checking);
+        let visible = self.cancel.clone();
+        let context = Arc::new(PromptContext {
+            attempt: self.number,
+            subject: "sharing",
+            question: None,
+            item: None,
+            deadline: self.prompt.deadline(),
+            still_shown: Box::new(move || !visible.is_cancelled()),
+        });
+        let proof = authorize_prompted(
+            &self.prompt,
+            &self.gate,
+            action,
+            context,
+            false,
+            &self.cancel,
+            || Ok(()),
+        )
+        .map_err(owner_error)?;
+        // A cancel and the start of the send exclude each other under the desk lock.
+        {
+            let mut state = guard(&self.state);
+            let current = state.epoch == Some(self.epoch);
+            let step = state.person_step(self.number)?;
+            if !current || step.cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            step.phase = StepPhase::Sending;
+        }
+        (self.wake)(Topic::Connect);
+        Ok(proof)
+    }
+}
+
+impl PersonStep {
+    fn view(&self) -> PeopleStep {
+        let mut view = PeopleStep {
+            attempt: self.number,
+            action: self.action,
+            person: self.person.clone(),
+            state: "working",
+            expires_at: None,
+            words: None,
+            device: None,
+            code: None,
+            message: None,
+        };
+        match &self.phase {
+            StepPhase::Working => {}
+            StepPhase::Code { expires_at, .. } => {
+                view.state = "code";
+                view.expires_at = Some(*expires_at);
+            }
+            StepPhase::Words {
+                words,
+                person,
+                device,
+                expires_at,
+            } => {
+                view.state = "words";
+                view.words = Some(words.split_whitespace().map(str::to_owned).collect());
+                view.person.clone_from(person);
+                view.device = Some(device.clone());
+                view.expires_at = Some(*expires_at);
+            }
+            StepPhase::Checking => view.state = "checking",
+            StepPhase::Sending => view.state = "sending",
+            StepPhase::Done => view.state = "done",
+            StepPhase::Failed(error) => {
+                view.state = "failed";
+                view.code = Some(error.code);
+                view.message = Some(error.message.clone());
+            }
+        }
+        view
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WorkKind {
     Refresh,
     Attempt,
+    People,
+    Person,
 }
 
 impl WorkKind {
+    fn topic(self) -> Topic {
+        match self {
+            Self::Refresh | Self::Attempt => Topic::Items,
+            Self::People | Self::Person => Topic::Connect,
+        }
+    }
+
     fn running_flag(self, state: &mut DeskState) -> &mut bool {
         match self {
             Self::Refresh => &mut state.refreshing,
             Self::Attempt => &mut state.attempting,
+            Self::People => &mut state.reading_people,
+            Self::Person => &mut state.stepping,
         }
     }
 
@@ -815,6 +1482,11 @@ impl WorkKind {
             && let Some(attempt) = &mut state.current
         {
             attempt.phase = Phase::Failed(internal(), None);
+        }
+        if matches!(self, Self::Person)
+            && let Some(step) = &mut state.person_step
+        {
+            step.phase = StepPhase::Failed(internal());
         }
     }
 }
@@ -827,6 +1499,18 @@ enum WorkResult {
         result: Result<LinkList, LinkError>,
     },
     Attempt(Step),
+    People {
+        epoch: Epoch,
+        account: AccountKey,
+        result: Result<Box<ShareStatus>, ConnectError>,
+    },
+    Person {
+        number: u64,
+        epoch: Epoch,
+        account: AccountKey,
+        result: ModelResult<()>,
+        status: Option<Box<ShareStatus>>,
+    },
 }
 
 enum Step {
@@ -843,6 +1527,11 @@ impl DeskState {
         self.epoch = epoch;
         self.undo.clear();
         self.cache = None;
+        self.people = None;
+        self.people_error = None;
+        if let Some(step) = &mut self.person_step {
+            step.cancel.cancel();
+        }
         if let Some(attempt) = &mut self.current {
             attempt.cancel.cancel();
             if let Phase::Failed(_, retry) = &mut attempt.phase {
@@ -853,11 +1542,28 @@ impl DeskState {
 
     fn ready(&mut self, epoch: Option<Epoch>) -> ModelResult<()> {
         self.follow(epoch);
-        if self.attempting || self.stopped {
+        if self.attempting || self.stepping || self.stopped {
             Err(busy())
         } else {
             Ok(())
         }
+    }
+
+    fn person_step(&mut self, number: u64) -> ModelResult<&mut PersonStep> {
+        self.person_step
+            .as_mut()
+            .filter(|step| step.number == number)
+            .ok_or_else(not_found)
+    }
+
+    fn keep_people(&mut self, epoch: Epoch, account: AccountKey, status: Box<ShareStatus>) {
+        self.people_error = None;
+        self.people = Some(PeopleCache {
+            epoch,
+            account,
+            status,
+            asked_at: now(),
+        });
     }
 
     fn next_id(&mut self) -> u64 {
@@ -929,6 +1635,35 @@ impl DeskState {
                 });
             }
             WorkResult::Refresh { .. } => {}
+            WorkResult::People {
+                epoch,
+                account,
+                result,
+            } if self.epoch == Some(epoch) => match result {
+                Ok(status) => self.keep_people(epoch, account, status),
+                // The rows of the last read stay, with the reason beside them.
+                Err(error) => self.people_error = Some(share_error(error).message),
+            },
+            WorkResult::People { .. } => {}
+            WorkResult::Person {
+                number,
+                epoch,
+                account,
+                result,
+                status,
+            } => {
+                if let Ok(step) = self.person_step(number) {
+                    step.phase = match result {
+                        Ok(()) => StepPhase::Done,
+                        Err(error) => StepPhase::Failed(error),
+                    };
+                }
+                if self.epoch == Some(epoch)
+                    && let Some(status) = status
+                {
+                    self.keep_people(epoch, account, status);
+                }
+            }
             WorkResult::Attempt(step) => {
                 let Some(attempt) = &mut self.current else {
                     return;
@@ -1178,6 +1913,220 @@ fn open_account(connect: &AccountSession) -> ModelResult<AccountKey> {
     }
 }
 
+fn open_file(connect: &AccountSession) -> ModelResult<AccountState> {
+    open_account(connect)?;
+    connect
+        .account_state()
+        .ok_or_else(|| link_error(LinkError::Connect(ConnectError::NoAccount)))
+}
+
+fn account_label(connect: &AccountSession, has_account: bool) -> &'static str {
+    match connect.state() {
+        SessionState::Open => "open",
+        SessionState::Opening => "opening",
+        SessionState::Removed(_) => "removed",
+        SessionState::Closed | SessionState::SignedOut(_) if !has_account => "none",
+        SessionState::Closed | SessionState::SignedOut(_) => "signed_out",
+    }
+}
+
+/// The store that the open vault syncs with the account, or `None`.
+fn current_team(host: &Host, file: &AccountState) -> Option<String> {
+    let id = host.vault_list.current.as_deref()?;
+    let link = host.registry().get(id)?.sync_relay()?;
+    (link.connect && link.pin.is_none() && link.url.trim_end_matches('/') == file.origin)
+        .then(|| link.team_id.clone())
+}
+
+fn own_team(host: &Host, file: &AccountState) -> ModelResult<String> {
+    let team = current_team(host, file).ok_or_else(|| {
+        error(
+            "not_synced",
+            "Sync this vault with Apassy Connect before you share it.",
+        )
+    })?;
+    if joined_from(file, &team).is_some() {
+        return Err(error(
+            "not_owner",
+            "Only the person who shared this vault can change who has access.",
+        ));
+    }
+    Ok(team)
+}
+
+/// The account that shares `team` with this one, when another account made it.
+fn joined_from<'a>(file: &'a AccountState, team: &str) -> Option<&'a str> {
+    file.stores
+        .iter()
+        .find(|store| store.team_id == team && !store.is_own())
+        .map(|store| store.owner.as_str())
+}
+
+fn local_stores(host: &Host, file: &AccountState) -> LocalStores {
+    let mut stores = LocalStores::default();
+    for entry in host.registry().entries() {
+        let Some(link) = entry.sync_relay() else {
+            continue;
+        };
+        if link.url.trim_end_matches('/') != file.origin || link.pin.is_some() {
+            continue;
+        }
+        let Some(relay) = host.relay_of(&entry.id) else {
+            continue;
+        };
+        let Some(state) = relay.state().ok().flatten() else {
+            continue;
+        };
+        if state.relay_url.as_deref() != Some(file.origin.as_str())
+            || state.team_id.as_deref() != Some(link.team_id.as_str())
+            || !(link.connect || relay.uses_account_key() || state.store_key.is_some())
+        {
+            continue;
+        }
+        if state.store_key.as_deref() == Some(file.public_key.as_str())
+            && state.store_account.as_deref() == Some(file.account_id.as_str())
+        {
+            stores.own.push(link.team_id.clone());
+        }
+        stores
+            .names
+            .insert(link.team_id.clone(), entry.name.clone());
+    }
+    stores
+}
+
+/// The pin of `account` that the account `via` gave, else the one of this account.
+fn pin_of<'a>(file: &'a AccountState, account: &str, via: Option<&str>) -> Option<&'a PeerPin> {
+    let find = |via: Option<&str>| {
+        file.peers
+            .iter()
+            .find(|pin| pin.account_id == account && pin.via.as_deref() == via)
+    };
+    find(via).or_else(|| find(None))
+}
+
+/// Everyone with synced access to `team`: this account first, then the owner and the
+/// members, in the order of the signed list.
+fn person_rows(file: &AccountState, team: &str, status: Option<&ShareStatus>) -> Vec<PersonRow> {
+    let owner = joined_from(file, team);
+    let mut rows = vec![PersonRow {
+        account_id: file.account_id.clone(),
+        name: file.name.as_deref().map(plain).unwrap_or_default(),
+        hint: String::new(),
+        you: true,
+        role: if owner.is_some() { "member" } else { "owner" },
+        state: "joined",
+        can_stop: false,
+    }];
+    let row = |account: &str, role: &'static str| {
+        let pin = pin_of(file, account, owner.filter(|owner| *owner != account));
+        let member = status
+            .and_then(|status| status.stores.iter().find(|store| store.team_id == team))
+            .and_then(|store| store.members.iter().find(|held| held.account_id == account));
+        let state = match member {
+            _ if pin.is_some_and(|pin| pin.suspended) => "reset",
+            Some(member) if member.suspended => "reset",
+            Some(member) if member.joined => "joined",
+            Some(member) if !member.accepted => "not_accepted",
+            Some(_) => "not_joined",
+            None if role == "owner" => "joined",
+            None => "unknown",
+        };
+        PersonRow {
+            account_id: account.to_owned(),
+            name: pin.map(|pin| plain(&pin.name)).unwrap_or_default(),
+            hint: status
+                .and_then(|status| status.names.get(account))
+                .map(|name| plain(name))
+                .unwrap_or_default(),
+            you: false,
+            role,
+            state,
+            can_stop: owner.is_none(),
+        }
+    };
+    rows.extend(owner.map(|owner| row(owner, "owner")));
+    let members = file
+        .stores
+        .iter()
+        .find(|store| store.team_id == team)
+        .map(|store| store.members.as_slice())
+        .unwrap_or_default();
+    rows.extend(
+        members
+            .iter()
+            .filter(|member| **member != file.account_id && Some(member.as_str()) != owner)
+            .map(|member| row(member, "member")),
+    );
+    rows
+}
+
+/// The confirmed people of the family or team without access to the vault of `rows`.
+fn invitees(file: &AccountState, rows: &[PersonRow], status: &ShareStatus) -> Option<Vec<Invitee>> {
+    let mut people: Vec<_> = status
+        .group
+        .as_ref()?
+        .iter()
+        .filter(|member| {
+            member.state == "active" && !rows.iter().any(|row| row.account_id == member.account_id)
+        })
+        .map(|member| Invitee {
+            account_id: member.account_id.clone(),
+            name: person_name(file, &member.account_id, &member.name),
+            known: pin_of(file, &member.account_id, None)
+                .is_some_and(|pin| !pin.suspended && pin.list_version > 0),
+        })
+        .collect();
+    people.sort_by(|a, b| {
+        (a.name.to_lowercase(), &a.account_id).cmp(&(b.name.to_lowercase(), &b.account_id))
+    });
+    Some(people)
+}
+
+fn vault_offers(status: &ShareStatus) -> Vec<VaultOffer> {
+    status
+        .offers
+        .iter()
+        .map(|offer| VaultOffer {
+            team_id: offer.team_id.clone(),
+            owner: offer.owner.clone(),
+            owner_name: plain(&offer.owner_name),
+            vault_name: offer.vault_name.as_deref().map(plain),
+        })
+        .collect()
+}
+
+fn person_name(file: &AccountState, account: &str, hint: &str) -> String {
+    shown_name(
+        pin_of(file, account, None).map_or("", |pin| pin.name.as_str()),
+        hint,
+    )
+}
+
+/// The name at Connect is the name of the person. The verified name is that of a device.
+fn shown_name(verified: &str, hint: &str) -> String {
+    let name = if hint.trim().is_empty() {
+        verified
+    } else {
+        hint
+    };
+    let name = plain(name);
+    if name.is_empty() {
+        "A person of your family or team".to_owned()
+    } else {
+        name
+    }
+}
+
+/// A name of another person without characters that hide or turn text.
+fn plain(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter(|character| !crate::browser::wire::hides_text(*character))
+        .take(160)
+        .collect()
+}
+
 fn made_by(row: &PublicLink, account: Option<&AccountKey>) -> bool {
     account.is_some_and(|account| account.id == row.account_id && account.origin == row.origin)
 }
@@ -1247,6 +2196,41 @@ fn internal() -> ModelError {
     error("internal", "Apassy could not complete the step.")
 }
 
+fn person_gone() -> ModelError {
+    error("not_found", "This person has no access to the vault.")
+}
+fn code_expired() -> ModelError {
+    error(
+        "expired",
+        "The code expired. Start again to get a new code.",
+    )
+}
+fn words_differ() -> ModelError {
+    error(
+        "words_mismatch",
+        "The words did not match, so nothing was shared.",
+    )
+}
+
+fn share_error(failure: ConnectError) -> ModelError {
+    let code = match failure {
+        ConnectError::Invalid => {
+            return error(
+                "invalid_code",
+                "This code or vault cannot be used. Ask for a new code.",
+            );
+        }
+        ConnectError::Cancelled => return cancelled(),
+        ConnectError::ShareMismatch => "invalid_code",
+        ConnectError::WordsMismatch => "words_mismatch",
+        ConnectError::PlanRequired => "plan_required",
+        ConnectError::NotInGroup => "not_in_group",
+        ConnectError::Conflict => "conflict",
+        other => return link_error(LinkError::Connect(other)),
+    };
+    error(code, failure.to_string())
+}
+
 fn vault_error(failure: VaultError) -> ModelError {
     match failure.kind() {
         VaultErrorKind::Locked => locked(),
@@ -1314,6 +2298,123 @@ fn link_error(failure: LinkError) -> ModelError {
 mod tests {
     use super::*;
     use crate::clipboard::memory::MemoryBoard;
+    use crate::connect::StoreShare;
+    use crate::connect::share::MemberStatus;
+    use crate::connect::share::StoreStatus;
+
+    fn account(stores: Vec<StoreShare>, peers: &[(&str, Option<&str>, &str)]) -> AccountState {
+        let peers: Vec<_> = peers
+            .iter()
+            .map(|(account, via, name)| {
+                serde_json::json!({
+                    "account_id": account, "root": "", "via": via, "name": name,
+                    "list_version": 1, "list_head": "", "known": [], "left": [],
+                    "suspended": false
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "v": 4, "origin": "https://connect.example.test", "account_id": "me",
+            "device_id": "d1", "name": "Alex Reed", "device_name": "Test Mac",
+            "public_key": "", "created_at": 1, "root": "", "list_version": 1,
+            "list_head": "", "known": [], "left": [], "peers": peers, "stores": stores
+        }))
+        .unwrap()
+    }
+
+    fn store(owner: &str, members: &[&str]) -> StoreShare {
+        StoreShare {
+            team_id: "t1".into(),
+            owner: owner.into(),
+            members: members.iter().map(|member| (*member).into()).collect(),
+            ended: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn people_of_an_own_vault_come_from_the_signed_list_and_the_last_read() {
+        let file = account(
+            vec![store(crate::connect::share::OWNER_SELF, &["ola", "jan"])],
+            &[("ola", None, "Ola's MacBook"), ("jan", None, "Jan's Mac")],
+        );
+        let before = person_rows(&file, "t1", None);
+        assert_eq!(before.len(), 3);
+        assert!(before[0].you && before[0].role == "owner" && !before[0].can_stop);
+        assert_eq!(before[1].name, "Ola's MacBook");
+        assert_eq!(before[1].state, "unknown");
+        assert!(before[1].can_stop);
+
+        let member = |account: &str, joined, accepted| MemberStatus {
+            account_id: account.into(),
+            name: String::new(),
+            joined,
+            suspended: false,
+            accepted,
+        };
+        let status = ShareStatus {
+            stores: vec![StoreStatus {
+                team_id: "t1".into(),
+                owner: None,
+                owner_name: None,
+                members: vec![member("ola", true, true), member("jan", false, false)],
+                ended_members: Vec::new(),
+                accounts: Vec::new(),
+                unverified: Vec::new(),
+                waits_for: Vec::new(),
+                ended: false,
+                void: false,
+                owner_suspended: false,
+            }],
+            names: [("ola".to_owned(), "Ola Nowak".to_owned())].into(),
+            ..ShareStatus::default()
+        };
+        let after = person_rows(&file, "t1", Some(&status));
+        assert_eq!(
+            (after[1].hint.as_str(), after[1].state),
+            ("Ola Nowak", "joined")
+        );
+        assert_eq!(after[2].state, "not_accepted");
+    }
+
+    #[test]
+    fn a_member_of_a_joined_vault_cannot_stop_other_people() {
+        let file = account(
+            vec![store("ola", &["me", "jan"])],
+            &[
+                ("ola", None, "Ola's MacBook"),
+                ("jan", Some("ola"), "Jan's Mac"),
+            ],
+        );
+        let rows = person_rows(&file, "t1", None);
+        let roles: Vec<_> = rows
+            .iter()
+            .map(|row| (row.account_id.as_str(), row.role))
+            .collect();
+        assert_eq!(
+            roles,
+            [("me", "member"), ("ola", "owner"), ("jan", "member")]
+        );
+        assert_eq!(rows[2].name, "Jan's Mac");
+        assert!(rows.iter().all(|row| !row.can_stop));
+    }
+
+    #[test]
+    fn a_step_never_shows_its_code() {
+        let step = PersonStep {
+            number: 7,
+            epoch: [1; 32],
+            action: "share",
+            person: "Ola Nowak".into(),
+            cancel: AuthCancel::new(),
+            answer: None,
+            phase: StepPhase::Code {
+                code: Zeroizing::new("synthetic-code".into()),
+                expires_at: 9,
+            },
+        };
+        let wire = serde_json::to_string(&step.view()).unwrap();
+        assert!(wire.contains("\"state\":\"code\"") && !wire.contains("synthetic-code"));
+    }
 
     #[test]
     fn host_sharing_copy_clears_after_two_minutes_or_an_epoch_change() {

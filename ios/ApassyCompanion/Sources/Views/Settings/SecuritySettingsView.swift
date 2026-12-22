@@ -2,7 +2,7 @@ import ApassyVaultKit
 import ApassyCompanionKit
 import SwiftUI
 
-/// Settings > Security: Face ID unlock, the lock, and the time a copied secret stays.
+/// Settings > Security: Face ID unlock and the lock, the clipboard, and how often Face ID asks.
 struct SecuritySettingsView: View {
     /// Closes the Settings sheet (`dismiss` here would only go back to the root).
     let close: DismissAction
@@ -14,6 +14,14 @@ struct SecuritySettingsView: View {
 
     var body: some View {
         Form {
+            if let vault = root.vault, vault.hasVault, vault.isUnlocked {
+                SecuritySections(vault: vault, close: close)
+            } else {
+                Section {
+                    Text("Add a vault to set Face ID, the lock, and the clipboard time.")
+                        .foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Picker("Ask for Face ID", selection: $frequency) {
                     ForEach(FaceIDFrequency.allCases) { Text($0.label).tag($0) }
@@ -33,21 +41,15 @@ struct SecuritySettingsView: View {
                         PrivacyCover.shared.endSystemPrompt()
                     }
                 }
-                if let frequencyError { Text(frequencyError).foregroundStyle(.red) }
+                if let frequencyError { Text(frequencyError).foregroundStyle(R9.bad) }
+            } header: {
+                Text("Owner checks")
             } footer: {
                 Text(
                     root.isDemo
                         ? "The demo asks for Face ID each time. This setting is not available in the demo."
                         : "After you confirm with Face ID, Apassy doesn't ask again in this app until the time is up or your iPhone locks. Production requests and AutoFill always ask."
                 )
-            }
-            if let vault = root.vault, vault.hasVault, vault.isUnlocked {
-                SecuritySections(vault: vault, close: close)
-            } else {
-                Section {
-                    Text("Add a vault to set Face ID, the lock, and the clipboard time.")
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .navigationTitle("Security")
@@ -84,6 +86,7 @@ private struct SecuritySections: View {
                                     vault.disableFaceIDUnlock()
                                 }
                             }))
+                    .tint(R9.blue)
                 }
                 Picker("Lock after", selection: $settings.lockAfter) {
                     ForEach(LockAfter.allCases) { Text($0.label).tag($0) }
@@ -91,7 +94,7 @@ private struct SecuritySections: View {
                 if let faceIDError {
                     Text(faceIDError)
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(R9.bad)
                 }
                 Button("Lock now", systemImage: "lock") {
                     close()
@@ -105,7 +108,7 @@ private struct SecuritySections: View {
                     ForEach(ClearAfter.allCases) { Text($0.label).tag($0) }
                 }
             } header: {
-                Text("Clipboard")
+                Text("Clipboard privacy")
             } footer: {
                 Text("A copied secret stays on this iPhone only, not on your other devices.")
             }

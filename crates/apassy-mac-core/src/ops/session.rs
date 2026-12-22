@@ -204,6 +204,15 @@ fn vaults(host: &Host) -> Value {
 /// The per-process key of `unlock_id`, so the raw vault epoch never leaves the core.
 static UNLOCK_KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
 
+/// The opaque name of one unlock of one vault.
+pub(super) fn unlock_id(epoch: [u8; 32]) -> String {
+    use std::hash::BuildHasher;
+    format!(
+        "{:016x}",
+        UNLOCK_KEY.get_or_init(Default::default).hash_one(epoch)
+    )
+}
+
 fn status(host: &Host) -> Value {
     let session = host.session();
     let Some(path) = session.location() else {
@@ -212,13 +221,7 @@ fn status(host: &Host) -> Value {
         });
     };
     // Changes at each unlock and lock; `null` while locked, also while a lock click pushes.
-    let unlock_id = session.epoch().map(|epoch| {
-        use std::hash::BuildHasher;
-        format!(
-            "{:016x}",
-            UNLOCK_KEY.get_or_init(Default::default).hash_one(epoch)
-        )
-    });
+    let unlock_id = session.epoch().map(unlock_id);
     let name = host
         .registry()
         .find_path(path)

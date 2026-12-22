@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Keep the native disclosure and the same hit area in Waiting and History.
+/// The part of a request that opens its page. The answers are outside it, so a tap on one never
+/// activates the other.
 struct RequestsRowLink<Content: View>: View {
     let route: DecisionRoute
     @ViewBuilder let content: () -> Content
@@ -8,9 +9,17 @@ struct RequestsRowLink<Content: View>: View {
     var body: some View {
         NavigationLink(value: route) {
             content()
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
                 .contentShape(.rect)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(RequestsRowButtonStyle())
+    }
+}
+
+/// A pressed row has the raised surface, as a system list row.
+struct RequestsRowButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? R9.raised : .clear)
     }
 }

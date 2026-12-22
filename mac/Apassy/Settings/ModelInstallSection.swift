@@ -80,14 +80,18 @@ struct ModelInstallSection: View {
                 if let space = info.spaceProblem {
                     Text(verbatim: space).foregroundStyle(Color.productionText)
                 }
-                // A Yes/No confirmation is not more input: no ellipsis.
-                Button(progress?.state == .failed ? "Try Again" : "Install") { confirmInstall = true }
-                    .disabled(!info.canInstall || model.action != nil)
+                LabeledContent("Installation") {
+                    // A Yes/No confirmation is not more input: no ellipsis.
+                    Button(progress?.state == .failed ? "Try Again" : "Install") { confirmInstall = true }
+                        .disabled(!info.canInstall || model.action != nil)
+                }
             } else if let detail = info.detail, progress?.state != .installing {
                 Text(verbatim: detail).foregroundStyle(.secondary)
             }
             if let log = info.log {
-                Button("Show Log") { openURL(URL(fileURLWithPath: log)) }
+                LabeledContent("Installation log") {
+                    Button("Show Log") { openURL(URL(fileURLWithPath: log)) }
+                }
             }
         }
     }

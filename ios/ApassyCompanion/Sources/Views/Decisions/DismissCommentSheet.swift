@@ -9,27 +9,40 @@ struct DismissCommentSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                TextField("Comment to the agent", text: $comment)
-                    .onChange(of: comment) { _, value in
-                        comment = String(String.UnicodeScalarView(value.unicodeScalars.prefix(500)))
-                    }
-                Text("\(comment.unicodeScalars.count)/500 characters")
-                    .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Comment to the agent", text: $comment, axis: .vertical)
+                        .lineLimit(3...8)
+                        .foregroundStyle(R9.fg)
+                        .padding(12)
+                        .background(R9.raised, in: .rect(cornerRadius: 9, style: .continuous))
+                        .onChange(of: comment) { _, value in
+                            comment = String(String.UnicodeScalarView(value.unicodeScalars.prefix(500)))
+                        }
+                    Text("\(comment.unicodeScalars.count)/500 characters")
+                        .font(.footnote).foregroundStyle(R9.mut)
+                }
+                .padding(R9.inset)
             }
-            .navigationTitle("Dismiss with comment")
+            .background(R9.panel)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Button("Deny", role: .destructive) {
+                    send(RemoteAnswer(kind: .denyWithComment, comment: comment))
+                    dismiss()
+                }
+                .buttonStyle(R9PrimaryButtonStyle())
+                .padding(.horizontal, R9.inset)
+                .padding(.vertical, 8)
+                .background(R9.panel)
+            }
+            .navigationTitle("Deny with comment")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Send") {
-                        send(RemoteAnswer(kind: .denyWithComment, comment: comment))
-                        dismiss()
-                    }
-                }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

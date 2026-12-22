@@ -30,33 +30,17 @@ struct ApprovalCardView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: DS.s3) {
-                Tile(icon: card.source.icon, size: DS.lead)
-                VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(verbatim: card.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                    if let device = card.device {
-                        Text(verbatim: "Request from \(device)")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    if let deadline = model.deadline(for: question.id), !ended {
-                        RequestCountdown(deadline: deadline, showsDot: true)
-                    }
-                }
-                Spacer(minLength: DS.s2)
-                if model.tray.state == .answers {
-                    IconButton(icon: "x", label: "Later (Esc)") { Task { await model.later(for: question) } }
-                }
-            }
-            .padding(.horizontal, DS.s4)
-            .padding(.top, DS.s4)
-            .padding(.bottom, DS.s2)
+            R9RequestPanelHeader(
+                device: card.device, queue: ended ? nil : question.queueLabel,
+                deadline: ended ? nil : model.deadline(for: question.id),
+                later: model.tray.state == .answers ? { Task { await model.later(for: question) } } : nil
+            )
+            R9RequestSubject(icon: card.source.icon, title: card.title)
+                .padding(.horizontal, R9.inset)
+                .padding(.vertical, DS.s4)
 
             if !ended {
+                R9RequestDivider(inset: R9.inset).padding(.bottom, DS.s3)
                 factsPane
                 if needsChoice && card.source == .access { durationPicker }
                 else if needsChoice { accountList }
@@ -64,11 +48,7 @@ struct ApprovalCardView: View {
                 warnings
             }
 
-            tray
-                .padding(.horizontal, DS.s4)
-                .frame(maxWidth: .infinity)
-                .frame(height: DS.tray)
-                .background(.quaternary.opacity(0.6))
+            R9RequestActionBar { tray }
         }
         .onAppear { credentialValues = Array(repeating: "", count: card.credentialFields.count) }
         .onDisappear { credentialValues.removeAll() }
@@ -87,7 +67,8 @@ struct ApprovalCardView: View {
                 }
                 ForEach(Array(card.facts.enumerated()), id: \.offset) { index, fact in
                     Text(verbatim: fact)
-                        .font(.callout)
+                        .font(.system(size: 14))
+                        .foregroundStyle(R9.fg)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .modifier(TargetAnchor(
@@ -99,20 +80,21 @@ struct ApprovalCardView: View {
                     DisclosureGroup("Details", isExpanded: $detailsOpen) {
                         rows(details).padding(.top, DS.s2)
                     }
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 14))
+                    .foregroundStyle(R9.mut)
                 }
                 if let body = card.mailBody {
                     VStack(alignment: .leading, spacing: DS.s1) {
-                        Text("Body").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        Text("Body").font(.system(size: 13)).foregroundStyle(R9.mut)
                         Text(verbatim: body)
-                            .font(.callout)
+                            .font(.system(size: 14))
+                            .foregroundStyle(R9.fg)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(DS.s2)
-                    .overlay(RoundedRectangle(cornerRadius: DS.rSm).strokeBorder(.quaternary))
+                    .padding(.top, DS.s2)
+                    .overlay(alignment: .top) { R9RequestDivider() }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -132,9 +114,9 @@ struct ApprovalCardView: View {
             }
         }
         .frame(height: min(max(factsHeight, 24), maxFactsHeight))
-        .padding(.leading, DS.text)
+        .padding(.leading, R9.inset)
         .padding(.trailing, DS.s3)
-        .padding(.bottom, needsChoice ? DS.s1 : DS.s3)
+        .padding(.bottom, needsChoice ? DS.s2 : DS.s4)
         .onChange(of: card.mailBody) { _, _ in mailReview = MailReviewProgress() }
         .onChange(of: anchorBottom) { _, _ in updateTargetsSeen() }
         .onChange(of: factsHeight) { _, _ in updateTargetsSeen() }
@@ -172,22 +154,24 @@ struct ApprovalCardView: View {
     private func rows(_ values: [CardRow], anchored: Bool = false) -> some View {
         let counts = groupCounts(values)
         let last = anchored ? values.lastIndex { $0.kind.isTarget } : nil
-        return VStack(alignment: .leading, spacing: DS.s1) {
+        return VStack(alignment: .leading, spacing: DS.s2) {
             ForEach(Array(values.enumerated()), id: \.offset) { index, row in
                 HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
                     rowLabel(counts[index].map { "\(row.label) (\($0))" } ?? row.label)
                     switch row.kind {
                     case .production:
-                        Tag(text: row.value, tone: .production)
+                        Text(verbatim: row.value).fontWeight(.medium).foregroundStyle(R9.warn)
                     case .delete:
                         Label { Text(verbatim: row.value).fontWeight(.semibold) } icon: {
-                            Icon(name: "circle-alert").foregroundStyle(Color.productionText)
+                            Icon(name: "circle-alert")
                         }
+                        .foregroundStyle(R9.bad)
                     default:
                         CardRowValue(row: row, showFullValue: card.source == .mail)
                     }
                 }
-                .font(.callout)
+                .font(.system(size: 14))
+                .foregroundStyle(R9.fg)
                 .accessibilityElement(children: .combine)
                 .modifier(TargetAnchor(active: index == last, bottom: $anchorBottom))
             }
@@ -207,25 +191,16 @@ struct ApprovalCardView: View {
     }
 
     private func rowLabel(_ label: String) -> some View {
-        Text(verbatim: label).font(.callout).foregroundStyle(.secondary)
-            .frame(width: 105, alignment: .leading)
+        Text(verbatim: label).font(.system(size: 14)).foregroundStyle(R9.mut)
+            .frame(width: 112, alignment: .leading)
     }
 
-    private var warnings: some View {
-        VStack(alignment: .leading, spacing: DS.s1) {
-            ForEach(Array(card.warnings.enumerated()), id: \.offset) { _, warning in
-                HStack(alignment: .top, spacing: DS.s2) {
-                    Icon(name: "circle-alert")
-                    Text(verbatim: warning).font(.callout).fixedSize(horizontal: false, vertical: true)
-                }
-                .foregroundStyle(Color.warningText)
-                .accessibilityElement(children: .combine)
-            }
+    @ViewBuilder private var warnings: some View {
+        if !card.warnings.isEmpty {
+            R9RequestAlarm(title: "Check this request", text: card.warnings.joined(separator: "\n"))
+                .padding(.horizontal, R9.inset)
+                .padding(.bottom, DS.s4)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, DS.text)
-        .padding(.trailing, DS.s4)
-        .padding(.bottom, card.warnings.isEmpty ? 0 : DS.s3)
     }
 
     private var durationPicker: some View {
@@ -235,8 +210,8 @@ struct ApprovalCardView: View {
                 Text(verbatim: card.choices[index].label).tag(Optional(index))
             }
         }
-        .padding(.horizontal, DS.s4)
-        .padding(.bottom, DS.s2)
+        .padding(.horizontal, R9.inset)
+        .padding(.bottom, DS.s4)
         .help("Today ends at midnight on the requesting Mac.")
         .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
     }
@@ -256,9 +231,10 @@ struct ApprovalCardView: View {
                 }
             }
         }
+        .textFieldStyle(.roundedBorder)
         .frame(maxHeight: 150)
-        .padding(.horizontal, DS.s4)
-        .padding(.bottom, DS.s2)
+        .padding(.horizontal, R9.inset)
+        .padding(.bottom, DS.s4)
         .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
     }
 
@@ -268,26 +244,27 @@ struct ApprovalCardView: View {
                 HStack {
                     accountText(card.choices[index])
                     Spacer(minLength: DS.s2)
-                    if selectedChoice == index { Icon(name: "check") }
+                    if selectedChoice == index { Icon(name: "check").foregroundStyle(R9.link) }
                 }
                 .tag(index)
+                .listRowBackground(selectedChoice == index ? R9.selection : Color.clear)
                 .listRowInsets(EdgeInsets(top: DS.s0_5, leading: DS.s2, bottom: DS.s0_5, trailing: DS.s2))
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .accessibilityLabel("Accounts")
-        .frame(height: min(CGFloat(card.choices.count) * 38 + 4, 126))
-        .padding(.leading, DS.text)
-        .padding(.trailing, DS.s4)
-        .padding(.bottom, DS.s2)
+        .frame(height: min(CGFloat(card.choices.count) * R9.rowHeight + 4, 136))
+        .padding(.horizontal, R9.inset)
+        .padding(.bottom, DS.s4)
         .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
     }
 
     private func accountText(_ choice: CardChoice) -> some View {
         VStack(alignment: .leading, spacing: DS.s0_5) {
-            Text(verbatim: choice.label).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: choice.label).font(.system(size: 14, weight: .medium)).foregroundStyle(R9.fg).fixedSize(horizontal: false, vertical: true)
             if !choice.detail.isEmpty {
-                Text(verbatim: choice.detail).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: choice.detail).font(.system(size: 12)).foregroundStyle(R9.mut).fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -318,48 +295,53 @@ struct ApprovalCardView: View {
                 Task { await model.answerRemoteCredential(question, values: inputs) }
             }
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(R9PrimaryButtonStyle())
+        .fixedSize()
         .disabled(
             model.isSending || !card.canAllow || !credentialReady || (needsChoice && selectedChoice == nil) ||
             model.unseenTargets.contains(question.id) ||
             (card.source == .mail && !mailReview.endWasVisible)
         )
         .help(card.source == .mail ? "Read the full task before you allow it." : "")
+        .modifier(R9RequestAllowGuard())
     }
 
     @ViewBuilder private var tray: some View {
         switch model.tray.state {
         case .answers:
-            VStack(alignment: .trailing, spacing: DS.s0_5) {
+            VStack(alignment: .leading, spacing: DS.s2) {
                 if let message = model.message {
-                    Text(message).font(.caption).foregroundStyle(Color.warningText).lineLimit(1)
+                    Text(message).font(.system(size: 13)).foregroundStyle(R9.warn)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if !card.readOnly, model.unseenTargets.contains(question.id) {
-                    Text(scrollHint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(scrollHint).font(.system(size: 13)).foregroundStyle(R9.mut)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: DS.s2) {
-                    if let queue = question.queueLabel {
-                        Text(queue).font(.callout).monospacedDigit().foregroundStyle(.secondary)
-                    }
+                HStack(spacing: DS.s3) {
+                    // The glyph stays first in this stack: a new Touch ID view would end the check.
                     if let check = model.tray.check, check.method == .touchID {
                         TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulatedTouchID)
                     }
-                    if let touch = waitingTouch {
+                    if card.readOnly {
+                        if let device = card.device, card.source != .access {
+                            Text(verbatim: "Answer on \(device).")
+                                .font(.system(size: 14)).foregroundStyle(R9.mut).lineLimit(2)
+                        }
+                        Spacer(minLength: DS.s2)
+                        Button("Close") { Task { await model.later(for: question) } }
+                            .buttonStyle(R9SecondaryButtonStyle())
+                            .fixedSize()
+                    } else if let touch = waitingTouch {
                         TouchToAllow(
                             check: touch, model: model,
                             title: card.source == .access && !needsChoice ? "Touch ID to allow once" : "Touch ID to allow"
                         )
-                    }
-                    Spacer()
-                    if card.readOnly {
-                        if let device = card.device, card.source != .access {
-                            Text(verbatim: "Answer on \(device).")
-                                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Button("Close") { Task { await model.later(for: question) } }
+                        Spacer(minLength: DS.s2)
+                        denyButton
                     } else {
-                        Button("Deny") { Task { await model.answer(.deny, for: question) } }
-                            .disabled(model.isSending)
-                        if waitingTouch == nil { allowButton }
+                        denyButton
+                        Spacer(minLength: DS.s2)
+                        allowButton
                     }
                 }
             }
@@ -369,21 +351,22 @@ struct ApprovalCardView: View {
                 OwnerCheckStrip(check: check, model: model, title: check.title)
             }
         case .passphrase(let check):
-            PassphraseRow(action: "Allow", check: check, model: model) {
+            PassphraseRow(action: "Allow", check: check, model: model, stacked: true) {
                 model.engagePassphrase(checkID: check.checkID)
             }
             .id(check.checkID)
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small)
-                Text("Apassy checks the answer.").font(.callout)
+                Text("Apassy checks the answer.").font(.system(size: 14)).foregroundStyle(R9.fg)
                 Spacer()
             }
         case .success(let answer):
             if card.device != nil {
                 status("Answer sent to the requesting Mac", icon: "check")
             } else {
-                status(answer == .deny ? "Denied" : "Allowed", icon: answer == .deny ? "x" : "check")
+                status(answer == .deny ? "Denied" : "Allowed", icon: answer == .deny ? "x" : "check",
+                       tint: answer == .deny ? nil : R9.ok)
             }
         case .closed(let closed):
             switch closed.kind {
@@ -396,16 +379,18 @@ struct ApprovalCardView: View {
         }
     }
 
-    private func status(_ text: String, icon: String) -> some View {
-        HStack(spacing: DS.s3) {
-            Tile(icon: icon, size: DS.lead)
-            Text(text).font(.system(size: 13, weight: .semibold)).lineLimit(2)
-            Spacer()
-        }
-        .accessibilityElement(children: .combine)
+    private var denyButton: some View {
+        Button("Deny") { Task { await model.answer(.deny, for: question) } }
+            .buttonStyle(R9SecondaryButtonStyle())
+            .fixedSize()
+            .help("Deny (⌘⌫)")
+            .disabled(model.isSending)
+    }
+
+    private func status(_ text: String, icon: String, tint: Color? = nil) -> some View {
+        R9RequestResult(icon: icon, title: text, tint: tint)
     }
 }
-
 
 private struct CardRowValue: View {
     let row: CardRow
@@ -445,7 +430,8 @@ private struct CardRowValue: View {
             if expanded || fullHeight > shownHeight + 1 {
                 Button(expanded ? "Show less" : "Show more") { expanded.toggle() }
                     .buttonStyle(.link)
-                    .font(.caption)
+                    .foregroundStyle(R9.link)
+                    .font(.system(size: 12))
             }
         }
     }

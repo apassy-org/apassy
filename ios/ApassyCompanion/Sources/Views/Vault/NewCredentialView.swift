@@ -1,15 +1,15 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Choose Login, Paste, or Other while keeping the selected destination.
+/// Choose a type, or Paste, while keeping the selected destination.
 /// Paste also supports QR codes and batches (ADR 0025 §4, ADR 0026 §4 and §8).
 struct NewCredentialView: View {
     /// The folder that the sheet opened in; nil: the top level.
     let folder: String?
     var onSaved: ([(id: UInt64, title: String)], String?) -> Void
     @Environment(VaultModel.self) private var vault
-    /// The kind chosen for the full editor.
-    @State private var manualKind: ItemKind?
+    /// The type chosen for the full editor.
+    @State private var manualType: R9TemplateType?
     @State private var manualFolder: String?
     @State private var initialFolder: String?
     @State private var isPasting = false
@@ -28,34 +28,31 @@ struct NewCredentialView: View {
     }
 
     var body: some View {
-        if let manualKind {
-            ItemEditorView(model: ItemEditorModel(kind: manualKind, folder: manualFolder), onSaved: onSaved)
+        if let manualType {
+            ItemEditorView(model: ItemEditorModel(type: manualType, folder: manualFolder), onSaved: onSaved)
         } else if isPasting {
             PasteSheet(
                 model: NewCredentialModel(service: vault.service, folder: manualFolder), onSaved: onSaved
-            ) { kind, folder in
+            ) { type, folder in
                 manualFolder = folder
-                manualKind = kind
+                manualType = type
             }
         } else {
             NavigationStack {
                 Form {
-                    Section {
-                        Button("Login", systemImage: "person.crop.rectangle") { manualKind = .login }
-                        Button("Paste", systemImage: "doc.on.clipboard") { isPasting = true }
-                        Menu("Other", systemImage: "ellipsis.circle") {
-                            ForEach(ItemKind.allCases.filter { $0 != .login }) { kind in
-                                Button(kind.label, systemImage: kind.symbol) { manualKind = kind }
-                            }
-                        }
-                    } footer: {
-                        Text(
-                            "Save a username and password with Login. Paste a key, a .env file or several credentials. Choose Other for an SSH key, database or custom item."
-                        )
-                    }
                     if !folders.isEmpty || manualFolder != nil {
                         Section {
                             FolderMenuRow(folders: folders, selection: $manualFolder)
+                        }
+                    }
+                    Section {
+                        Button("Paste", systemImage: "doc.on.clipboard") { isPasting = true }
+                    } footer: {
+                        Text("Paste a key, a .env file or several credentials.")
+                    }
+                    Section("Choose a type") {
+                        ForEach(R9TemplateType.allCases) { type in
+                            R9TemplateTypeButton(type: type) { manualType = type }
                         }
                     }
                 }
@@ -92,7 +89,7 @@ struct NewCredentialView: View {
 /// The paste field, the detected rows, and the folder.
 private struct PasteSheet: View {
     @State private var model: NewCredentialModel
-    let onManual: (ItemKind, String?) -> Void
+    let onManual: (R9TemplateType, String?) -> Void
     let onSaved: ([(id: UInt64, title: String)], String?) -> Void
     @Environment(VaultModel.self) private var vault
     @Environment(\.dismiss) private var dismiss
@@ -100,14 +97,14 @@ private struct PasteSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var scanning = false
     @State private var confirmsDiscard = false
-    @State private var pendingManualKind: ItemKind?
+    @State private var pendingManualType: R9TemplateType?
     /// Three lines of the field, so the card keeps its size when the mask shows.
     @ScaledMetric(relativeTo: .body) private var maskHeight: CGFloat = 60
 
     init(
         model: NewCredentialModel,
         onSaved: @escaping ([(id: UInt64, title: String)], String?) -> Void,
-        onManual: @escaping (ItemKind, String?) -> Void
+        onManual: @escaping (R9TemplateType, String?) -> Void
     ) {
         _model = State(initialValue: model)
         self.onManual = onManual
@@ -148,8 +145,8 @@ private struct PasteSheet: View {
                 Section("Create another way") {
                     Button("Login", systemImage: "person.crop.rectangle") { chooseManual(.login) }
                     Menu("Other", systemImage: "ellipsis.circle") {
-                        ForEach(ItemKind.allCases.filter { $0 != .login }) { kind in
-                            Button(kind.label, systemImage: kind.symbol) { chooseManual(kind) }
+                        ForEach(R9TemplateType.allCases.filter { $0 != .login }) { type in
+                            Button(type.title, systemImage: type.symbol) { chooseManual(type) }
                         }
                     }
                 }
@@ -167,7 +164,7 @@ private struct PasteSheet: View {
                             Button("Discard Changes", role: .destructive, action: discard)
                             Button("Keep Editing") {
                                 confirmsDiscard = false
-                                pendingManualKind = nil
+                                pendingManualType = nil
                             }
                         } message: {
                             Text("The pasted text and your choices will be lost.")
@@ -210,26 +207,26 @@ private struct PasteSheet: View {
 
     private func cancel() {
         guard !model.isAdding else { return }
-        pendingManualKind = nil
+        pendingManualType = nil
         if model.hasChanges { confirmsDiscard = true } else { close() }
     }
 
-    private func chooseManual(_ kind: ItemKind) {
+    private func chooseManual(_ type: R9TemplateType) {
         guard !model.isAdding else { return }
         if model.hasText {
-            pendingManualKind = kind
+            pendingManualType = type
             confirmsDiscard = true
         } else {
-            onManual(kind, model.folder)
+            onManual(type, model.folder)
         }
     }
 
     private func discard() {
         guard !model.isAdding else { return }
-        if let kind = pendingManualKind {
+        if let type = pendingManualType {
             let folder = model.folder
             model.clear()
-            onManual(kind, folder)
+            onManual(type, folder)
         } else {
             close()
         }

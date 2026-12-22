@@ -14,9 +14,10 @@ struct ApassyApp: App {
                 .environment(delegate.questions)
                 .modifier(DomainEnvironment(context: delegate.domainContext))
         }
-        .defaultSize(width: 960, height: 620)
+        .defaultSize(width: 1080, height: 690)
         .commands {
             NewCredentialCommands()
+            R9WindowCommands()
             CommandGroup(after: .newItem) {
                 Button("Lock Vault") {
                     Task { await model.lock() }
@@ -149,7 +150,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             let environment = process.environment
             return (FakeTransport(
                 state: environment["APASSY_FAKE_STATE"].flatMap(Session.State.init(rawValue:)) ?? .noVault,
-                questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:))
+                questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:)),
+                additionalVault: environment["APASSY_FAKE_MULTI_VAULT"] == "1" ? .unlocked : nil
             ), false)
         }
         let debug = true

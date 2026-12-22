@@ -51,6 +51,7 @@ pub(super) const OPS: &[&str] = &[
     "item_exception_remove",
     "item_confirm_review",
     "item_reveal",
+    "item_reveal_field",
     "item_revealed",
     "item_copy",
     "item_code_copy",
@@ -239,7 +240,10 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                 .ok_or_else(Error::invalid_input)?,
         }),
         "item_confirm_review" => Some(ItemAction::ConfirmReview(required(request.review_digest)?)),
+        // This operation shows every secret. A request that names a field wants only that one.
+        "item_reveal" if request.field.is_some() => return Err(Error::invalid_input()),
         "item_reveal" => Some(ItemAction::Reveal),
+        "item_reveal_field" => Some(ItemAction::RevealField(required(request.field)?)),
         "item_copy" => Some(ItemAction::Copy {
             field: required(request.field)?,
             session: request.session,

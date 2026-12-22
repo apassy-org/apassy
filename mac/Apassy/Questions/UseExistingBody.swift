@@ -13,7 +13,8 @@ struct UseExistingBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DS.s2) {
-            Text(verbatim: prompt).font(.callout)
+            Text(verbatim: prompt).font(.system(size: 14)).foregroundStyle(R9.fg)
+                .fixedSize(horizontal: false, vertical: true)
             TextField("Search credentials", text: $query)
                 .textFieldStyle(.roundedBorder)
             if items.isEmpty {
@@ -21,9 +22,9 @@ struct UseExistingBody: View {
                 case .loading:
                     ProgressView().controlSize(.small).accessibilityLabel("Loading credentials")
                 case .available:
-                    Text("No matching credentials.").font(.callout).foregroundStyle(.secondary)
+                    Text("No matching credentials.").font(.system(size: 14)).foregroundStyle(R9.mut)
                 case .failed:
-                    Text("Apassy could not load credentials.").font(.callout).foregroundStyle(Color.warningText)
+                    Text("Apassy could not load credentials.").font(.system(size: 14)).foregroundStyle(R9.warn)
                 }
             } else {
                 ScrollView {
@@ -32,17 +33,18 @@ struct UseExistingBody: View {
                             let chosen = selected?.id == item.id
                             Button { selected = item } label: {
                                 HStack(spacing: DS.s2) {
-                                    Tile(icon: "key-round", size: DS.lead)
+                                    Tile(icon: "key-round", size: 32)
                                     VStack(alignment: .leading, spacing: DS.s0_5) {
-                                        Text(verbatim: item.name).font(.callout.weight(.medium))
-                                        Text(verbatim: item.subtitle).font(.caption).foregroundStyle(.secondary)
+                                        Text(verbatim: item.name).font(.system(size: 14, weight: .medium)).foregroundStyle(R9.fg)
+                                        Text(verbatim: item.subtitle).font(.system(size: 12)).foregroundStyle(R9.mut)
                                     }
                                     Spacer(minLength: 0)
-                                    if chosen { Icon(name: "check").foregroundStyle(Color.accentColor) }
+                                    if chosen { Icon(name: "check").foregroundStyle(R9.link) }
                                 }
-                                .padding(DS.s1)
+                                .padding(.horizontal, DS.s2)
+                                .frame(minHeight: R9.rowHeight)
                                 .background(
-                                    chosen ? Color.accentColor.opacity(0.12) : .clear,
+                                    chosen ? R9.selection : .clear,
                                     in: RoundedRectangle(cornerRadius: DS.rLg)
                                 )
                                 .contentShape(Rectangle())
@@ -52,7 +54,7 @@ struct UseExistingBody: View {
                         }
                     }
                 }
-                .frame(height: min(CGFloat(items.count) * 47, 192))
+                .frame(height: min(CGFloat(items.count) * 48, 192))
             }
         }
         .onChange(of: query) { _, _ in
