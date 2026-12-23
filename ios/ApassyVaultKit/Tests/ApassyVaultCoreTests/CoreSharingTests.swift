@@ -29,7 +29,7 @@ import Testing
         let review = try await core.reviewMove(move)
         #expect(review.title == "Synthetic key")
         #expect(review.vaultName == "Studio")
-        #expect(review.from?.label == "Acme › Billing")
+        #expect(review.from?.label == "Acme / Billing")
         #expect(review.to?.label == "Acme")
         #expect(review.stays.map(\.uuid) == [launch.uuid])
         #expect(review.links.isEmpty)

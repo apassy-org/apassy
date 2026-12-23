@@ -5,13 +5,13 @@ import SwiftUI
 /// full paths, then a review with the consequences by name. One folder changes; the others stay.
 struct R9MoveItemView: View {
     @State private var model: SharingMoveModel
-    /// Opens the move to another vault, which is a separate flow. Nil: the row is not there.
-    private let otherVault: (() -> Void)?
+    /// Opens the move to the chosen vault, which is a separate flow. Nil: there is no other vault.
+    private let otherVault: ((String) -> Void)?
     @Environment(VaultModel.self) private var vault
     @Environment(\.dismiss) private var dismiss
 
     /// `from` is the folder on the screen that opened the move; nil when it shows no folder.
-    init(vault: VaultModel, item: UInt64, from: String?, otherVault: (() -> Void)? = nil) {
+    init(vault: VaultModel, item: UInt64, from: String?, otherVault: ((String) -> Void)? = nil) {
         _model = State(initialValue: SharingMoveModel(vault: vault, item: item, from: from))
         self.otherVault = otherVault
     }
@@ -20,20 +20,18 @@ struct R9MoveItemView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(R9.bg)
+                .r9SurfaceBackground()
                 .navigationTitle(review == nil ? "Move item" : "Review move")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Group {
-                            if review == nil {
-                                Button(role: .close) { dismiss() }
-                            } else {
-                                Button("Back", systemImage: "chevron.backward") { model.back() }
-                            }
+                    if review != nil {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Back", systemImage: "chevron.backward") { model.back() }
+                                .disabled(model.isWorking)
                         }
-                        .disabled(model.isWorking)
+                        .sharedBackgroundVisibility(.hidden)
                     }
+                    R9CloseButton { if !model.isWorking { dismiss() } }
                 }
         }
         .interactiveDismissDisabled(model.isWorking)
@@ -62,12 +60,12 @@ struct R9MoveItemView: View {
         } else if model.step != .gone, let row = model.row {
             List {
                 Group {
-                    R9SharingItemIdentity(row: row, detail: CredentialLooks.headerLine(row))
+                    R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row))
                         .listRowSeparator(.hidden, edges: .top)
                     if let review {
-                        R9MoveReview(review: review, people: model.people)
+                        R9MoveReview(review: review, people: model.people, vaultName: vault.vault?.name ?? "")
                     } else {
-                        R9MoveChoice(model: model, vaultName: vault.vault?.name ?? "", otherVault: otherVault)
+                        R9MoveChoice(model: model, vaultID: vault.vault?.id, vaultName: vault.vault?.name ?? "", otherVault: otherVault)
                     }
                 }
                 .r9DetailRow()
@@ -78,7 +76,7 @@ struct R9MoveItemView: View {
             .disabled(model.isWorking)
             // The two steps are two lists: the review starts at its top.
             .id(review == nil)
-            .safeAreaInset(edge: .bottom) { footer }
+            .r9Footer { footer }
             .task(id: review) { if review != nil { await model.loadPeople() } }
         } else {
             ContentUnavailableView(
@@ -109,10 +107,7 @@ struct R9MoveItemView: View {
             .buttonStyle(R9PrimaryButtonStyle())
             .disabled(model.isWorking || (review == nil && !model.canReview))
         }
-        .padding(.horizontal, R9.inset)
-        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(R9.bg)
     }
 
     private func move() async {
@@ -125,40 +120,45 @@ struct R9MoveItemView: View {
 /// The folder that the item leaves, and the destination.
 private struct R9MoveChoice: View {
     let model: SharingMoveModel
+    let vaultID: String?
     let vaultName: String
-    let otherVault: (() -> Void)?
+    let otherVault: ((String) -> Void)?
 
     var body: some View {
-        if model.sources.count > 1 {
-            Menu {
-                ForEach(model.sources) { place in
-                    if let folder = place.folder {
-                        Button {
-                            model.choose(source: folder)
-                        } label: {
-                            if model.source == folder {
-                                Label(place.title, systemImage: "checkmark")
-                            } else {
-                                Text(verbatim: place.title)
+        VStack(alignment: .leading, spacing: 8) {
+            R9SectionHeader("Move from")
+            if model.sources.count > 1 {
+                Menu {
+                    ForEach(model.sources) { place in
+                        if let folder = place.folder {
+                            Button {
+                                model.choose(source: folder)
+                            } label: {
+                                if model.source == folder {
+                                    Label(place.title, systemImage: "checkmark")
+                                } else {
+                                    Text(verbatim: place.title)
+                                }
                             }
                         }
                     }
+                } label: {
+                    sourceField(chooses: true)
                 }
-            } label: {
-                R9DetailLinkLabel(symbol: "folder", title: "Move from", value: model.sourceTitle)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Move from, \(model.sourceTitle)")
+                .accessibilityHint("The item stays in its other folders")
+            } else {
+                sourceField(chooses: false)
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .accessibilityHint("The item stays in its other folders")
-        } else {
-            R9SharingFact("Move from", model.sourceTitle)
         }
+        .padding(.vertical, 4)
+        .listRowSeparator(.hidden, edges: .bottom)
         if let otherVault {
-            R9SharingFact("Destination vault", vaultName)
-            Button(action: otherVault) {
-                R9DetailLinkLabel(symbol: "arrow.right.square", title: "Move to another vault")
+            R9MoveVaults(selection: vaultID) { id in
+                if id != vaultID { otherVault(id) }
             }
-            .buttonStyle(.plain)
         }
         R9SectionHeader("Destination folder")
             .listRowSeparator(.hidden, edges: .bottom)
@@ -167,6 +167,27 @@ private struct R9MoveChoice: View {
                 model.choose(choice.destination)
             }
         }
+    }
+
+    /// "Studio / Atlas / Billing" in a field.
+    private func sourceField(chooses: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let path = model.needsSource ? model.sourceTitle : "\(vaultName) / \(model.sourceTitle)"
+        return HStack(spacing: 12) {
+            Text(verbatim: path)
+                .foregroundStyle(R9.fg)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if chooses {
+                Image(systemName: "chevron.down").font(.footnote).foregroundStyle(R9.mut).accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(minHeight: 44)
+        .background(R9.raised, in: shape)
+        .overlay { shape.strokeBorder(R9.edge, lineWidth: 1) }
+        .contentShape(.rect)
     }
 }
 
@@ -179,7 +200,7 @@ private struct R9MoveDestinationRow: View {
     var body: some View {
         Button(action: select) {
             HStack(spacing: 12) {
-                Image(systemName: choice.destination == .noFolder ? "tray" : "folder")
+                Image(systemName: "folder")
                     .foregroundStyle(isSelected ? R9.link : R9.mut)
                     .frame(minWidth: 24)
                     .accessibilityHidden(true)
@@ -209,28 +230,40 @@ private struct R9MoveDestinationRow: View {
 private struct R9MoveReview: View {
     let review: MoveReview
     let people: SharingPeople
+    let vaultName: String
 
     var body: some View {
-        path("From", SharingText.source(review))
-        path("To", SharingText.destination(review))
-        if !review.stays.isEmpty {
-            path("Also stays in", review.stays.map(\.label).joined(separator: "\n"))
+        R9MovePaths(title: "From", vaultName: vaultName, paths: [SharingText.source(review)])
+        R9MovePaths(title: "To", vaultName: vaultName, paths: [SharingText.destination(review)])
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Folder access").fontWeight(.semibold).foregroundStyle(R9.fg).accessibilityAddTraits(.isHeader)
+            if !review.stays.isEmpty {
+                Text("Also stays in \(review.stays.map(\.label).formatted(.list(type: .and))).")
+                    .font(.subheadline)
+                    .foregroundStyle(R9.mut)
+            }
         }
-        R9SectionHeader("After the move")
-            .listRowSeparator(.hidden, edges: .bottom)
+        .fixedSize(horizontal: false, vertical: true)
+        .listRowSeparator(.hidden, edges: .bottom)
+        ForEach(others) { person in
+            HStack(spacing: 12) {
+                R9Avatar(name: person.name)
+                Text(verbatim: SharingText.name(person)).foregroundStyle(R9.fg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                // People have the whole vault: a move inside it takes nothing from them.
+                Text("Keep access").font(.subheadline).foregroundStyle(R9.mut)
+            }
+            .accessibilityElement(children: .combine)
+        }
         ForEach(SharingText.impacts(review, people: people)) { impact in
             R9SharingState(symbol: impact.symbol, title: impact.title, message: impact.detail)
         }
     }
 
-    private func path(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.subheadline).foregroundStyle(R9.mut)
-            Text(verbatim: value).foregroundStyle(R9.fg)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
+    /// The people of a list that Apassy Connect gave; the words below say it in every other case.
+    private var others: [SharingPerson] {
+        guard case .people(let people, _) = people else { return [] }
+        return people.filter { !$0.isMe }
     }
 }
 

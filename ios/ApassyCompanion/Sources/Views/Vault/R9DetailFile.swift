@@ -8,6 +8,7 @@ struct R9DetailNoteRow: View {
     let field: FieldView
     let model: ItemDetailModel
     @AccessibilityFocusState private var focus: Focus?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -22,17 +23,22 @@ struct R9DetailNoteRow: View {
                     copyButton
                 }
             } else {
-                Label("Protected text", systemImage: "lock")
-                    .foregroundStyle(R9.mut)
-                actions {
-                    button("Show note", symbol: "eye") { Task { await model.reveal(field) } }
-                    .accessibilityFocused($focus, equals: .show)
-                    copyButton
+                let layout =
+                    typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    Label("Protected text", systemImage: "lock")
+                        .foregroundStyle(R9.mut)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if model.working.contains(field.name) { ProgressView() }
+                    button("Show note", symbol: "eye") { Task { await model.reveal(field) } }
+                        .accessibilityFocused($focus, equals: .show)
                 }
             }
         }
         .accessibilityElement(children: .contain)
+        // Copy without showing the text first.
+        .contextMenu { Button("Copy note", systemImage: "doc.on.doc") { Task { await model.copy(field) } } }
         .onChange(of: model.isRevealed(field)) { _, shows in focus = shows ? .text : .show }
     }
 

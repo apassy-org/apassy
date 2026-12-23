@@ -21,7 +21,7 @@ struct AgentDetailView: View {
     var body: some View {
         screen
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
     }
 
     @ViewBuilder
@@ -282,7 +282,7 @@ struct AgentDetailView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 ProviderTile(
-                    style: .of(provider: nil, title: AgentsText.credential(exception), kind: .apiKey), scale: 0.7)
+                    style: .of(provider: nil, title: AgentsText.credential(exception), kind: .apiKey), size: 28)
                 Text(verbatim: AgentsText.exception(exception))
                     .foregroundStyle(R9.fg)
                     .fixedSize(horizontal: false, vertical: true)
@@ -305,7 +305,7 @@ struct AgentDetailView: View {
                             confirming = Confirmation(exception: same ?? exception, entry: now)
                         }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(R9SmallButtonStyle())
                     .tint(R9.bad)
                     .accessibilityLabel("Remove \(AgentsText.exception(exception))")
                 }
@@ -343,7 +343,7 @@ struct AgentDetailView: View {
 
     private func credentialRow(_ name: String) -> some View {
         HStack(spacing: 12) {
-            ProviderTile(style: .of(provider: nil, title: name, kind: .apiKey), scale: 0.7)
+            ProviderTile(style: .of(provider: nil, title: name, kind: .apiKey), size: 28)
             Text(verbatim: name).foregroundStyle(R9.fg)
         }
     }

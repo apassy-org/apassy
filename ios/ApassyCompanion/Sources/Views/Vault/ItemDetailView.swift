@@ -12,8 +12,9 @@ struct ItemDetailScreen: View {
     }
 }
 
-/// A credential as one surface, in the order of the Mac (design system 0.9): the identity, each field
-/// with its own actions, folders, agent access, the last use, and history. Move is in the header.
+/// A credential as one surface (design system 0.9): the identity, the secrets with their own actions,
+/// folders, the people, agent access, and the last use; then the plain facts and history. The title
+/// opens the other actions, and Move is at the right of the bar.
 struct ItemDetailView: View {
     @State private var model: ItemDetailModel
     @Environment(VaultModel.self) private var vault
@@ -100,32 +101,34 @@ struct ItemDetailView: View {
             ScrollViewReader { proxy in
                 List {
                     Group {
-                        R9DetailHeader(detail: detail, vaultName: vault.vault?.name, isFavorite: model.isFavorite)
-                            .listRowSeparator(.hidden, edges: .top)
+                        R9DetailHeader(
+                            detail: detail, vaultName: vault.vault?.name, folder: onlyFolder,
+                            isFavorite: model.isFavorite
+                        )
+                        .listRowSeparator(.hidden, edges: .top)
                         if detail.row.conflictOf != nil { conflictBanner(detail.row) }
-                        ForEach(fields.rows) { row in
-                            if detail.template == .note, row.part == R9Template.note.main {
-                                R9DetailNoteRow(field: row.field, model: model)
-                            } else {
-                                FieldRow(
-                                    field: row.field, model: model, variable: fields.variable(of: row.field),
-                                    note: fields.note(of: row.field), row: row)
-                            }
-                        }
+                        rows(fields.primary, of: detail, fields)
                         if detail.template == .file {
                             if let added = VaultText.date(detail.row.addedAt) {
                                 LabeledContent("Added") { Text(added, format: .dateTime.day().month().year()) }
                             }
                             R9DetailFileActions(model: model) { choosesExportFolder = true }
                         }
-                        if let variable = fields.looseVariable { variableRow(variable) }
                         if let passkey = detail.passkey { passkeyRows(passkey) }
+                        if fields.isCompact {
+                            compactAgentAccess(detail)
+                            if vault.hasFolders { foldersRow(detail.row) }
+                            sharingRow(detail.row)
+                        } else {
+                            if vault.hasFolders { foldersRow(detail.row) }
+                            sharingRow(detail.row)
+                            agentAccess(detail)
+                            lastUsed(detail.row)
+                        }
+                        rows(fields.secondary, of: detail, fields)
+                        if let variable = fields.looseVariable { variableRow(variable) }
                         if !detail.notes.isEmpty { notes(detail.notes) }
                         if !detail.row.tags.isEmpty { tags(detail.row.tags) }
-                        if vault.hasFolders { foldersRow(detail.row) }
-                        sharingRow(detail.row)
-                        agentAccess(detail)
-                        lastUsed(detail.row)
                         history(detail.row)
                     }
                     .r9DetailRow()
@@ -143,7 +146,7 @@ struct ItemDetailView: View {
                     }
                 #endif
             }
-            .background(R9.bg)
+            .r9SurfaceBackground()
         } else if let error = model.loadError {
             ContentUnavailableView {
                 Label("Apassy cannot open this item", systemImage: "exclamationmark.triangle")
@@ -151,11 +154,34 @@ struct ItemDetailView: View {
                 Text(error)
             } actions: {
                 Button("Try again") { Task { await model.load() } }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(R9SmallButtonStyle())
             }
         } else {
             ProgressView()
         }
+    }
+
+    private func rows(_ rows: [ItemDetailRow], of detail: ItemDetail, _ fields: R9DetailFields) -> some View {
+        ForEach(rows) { row in
+            if detail.template == .note, row.part == R9Template.note.main {
+                R9DetailNoteRow(field: row.field, model: model)
+            } else if row.field.role == .publicKey,
+                let type = CredentialLooks.sshKeyType(publicKey: row.field.value ?? "")
+            {
+                R9DetailPublicKey(field: row.field, type: type, model: model)
+            } else {
+                FieldRow(
+                    field: row.field, model: model, variable: fields.variable(of: row.field),
+                    note: fields.note(of: row.field), row: row, isCompact: fields.isCompact)
+            }
+        }
+    }
+
+    /// The name of the folder for the header; nil for none and for several.
+    private var onlyFolder: String? {
+        let places = model.folderPlaces
+        guard places.count == 1, let folder = places[0].folder else { return nil }
+        return vault.folderTree.folder(folder)?.name
     }
 
     /// The variable that agent processes get. Plain: a tap copies it.
@@ -217,9 +243,58 @@ struct ItemDetailView: View {
         Button {
             ui.sheet = .sharing(.item(row.id))
         } label: {
-            R9DetailLinkLabel(symbol: "person.2", title: "Sharing")
+            R9DetailLinkLabel(
+                symbol: "person.2", title: "Shared with", value: othersLabel, people: others.map(\.name))
         }
         .buttonStyle(.plain)
+        .accessibilityHint("Shows the people and the public links")
+        .task(id: vault.currentSession) { await ui.audiences.load(vault) }
+    }
+
+    /// The other people of the vault: they all have the item. Empty also when they are not known.
+    private var others: [SharingPerson] { vault.vault.flatMap { ui.audiences.others(in: $0.id) } ?? [] }
+
+    /// Nothing while the people are not known: no claim without an answer.
+    private var othersLabel: String {
+        guard let id = vault.vault?.id, let others = ui.audiences.others(in: id) else { return "" }
+        switch others.count {
+        case 0: return "Only you"
+        case 1: return "1 person"
+        default: return "\(others.count) people"
+        }
+    }
+
+    /// The agent access of a structured item and of an SSH key in two short lines. It opens the same
+    /// options as the row of the other items.
+    @ViewBuilder
+    private func compactAgentAccess(_ detail: ItemDetail) -> some View {
+        if CredentialOptions.isAvailable(detail) {
+            Button {
+                showsAgentAccess.toggle()
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    R9RowIcon("checkmark.shield")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Agent access  \(Text(agentSummary(detail)).foregroundStyle(R9.fg))")
+                        lastUsedText(detail.row)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(R9.mut)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(showsAgentAccess ? "Expanded" : "Collapsed")
+            .id("options")
+            if showsAgentAccess {
+                options(detail)
+                if root?.agents != nil { allAgentsButton("All agents") }
+            }
+        } else {
+            agentAccess(detail)
+            lastUsed(detail.row)
+        }
     }
 
     /// What agents may do with the credential: its own options, and the way to all agents.
@@ -227,7 +302,7 @@ struct ItemDetailView: View {
     private func agentAccess(_ detail: ItemDetail) -> some View {
         if CredentialOptions.isAvailable(detail) {
             R9DetailDisclosureRow(
-                symbol: "checkmark.shield", title: "Agent access", subtitle: agentSummary(detail),
+                symbol: "checkmark.shield", title: "Agent access", subtitle: agentSummary(detail), ink: R9.link,
                 isExpanded: $showsAgentAccess
             )
             .id("options")
@@ -361,16 +436,17 @@ struct ItemDetailView: View {
 
     private func lastUsed(_ row: ItemRow) -> some View {
         Label {
-            if let date = VaultText.date(row.usedAt) {
-                Text("Last used \(date, format: .relative(presentation: .named))")
-            } else {
-                Text("Never used")
-            }
+            lastUsedText(row)
         } icon: {
             Image(systemName: "clock")
         }
         .font(.subheadline)
         .foregroundStyle(R9.mut)
+    }
+
+    private func lastUsedText(_ row: ItemRow) -> Text {
+        guard let date = VaultText.date(row.usedAt) else { return Text("Never used") }
+        return Text("Last used \(date, format: .relative(presentation: .named))")
     }
 
     @ViewBuilder
@@ -420,9 +496,23 @@ struct ItemDetailView: View {
     private var toolbar: some ToolbarContent {
         if let detail = model.detail {
             if vault.offersMove {
-                ToolbarItem(placement: .topBarTrailing) { Button("Move…") { move(detail.row) } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { move(detail.row) } label: {
+                        HStack(spacing: 7) {
+                            Image("icon-move").resizable().scaledToFit().frame(width: 18, height: 18)
+                            Text("Move…").font(.system(size: 15))
+                        }
+                        .foregroundStyle(R9.link)
+                        .frame(minHeight: 44)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Move…")
+                }
+                .sharedBackgroundVisibility(.hidden)
             }
-            ToolbarItem(placement: .topBarTrailing) {
+            // In the title, so the title stays in the middle and Move has the right side alone.
+            ToolbarItem(placement: .principal) {
                 Menu {
                     Button("Edit", systemImage: "pencil") { ui.sheet = .edit(detail) }
                     if !detail.row.archived {
@@ -445,8 +535,17 @@ struct ItemDetailView: View {
                     }
                     Button("Delete", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                 } label: {
-                    Label("More", systemImage: "ellipsis")
+                    HStack(spacing: 5) {
+                        Text("Item details").font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(R9.mut)
+                    }
+                    .foregroundStyle(R9.fg)
+                    .frame(minHeight: 44)
+                    .contentShape(.rect)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("More")
+                .accessibilityHint("Edit, Favorite, Archive, and Delete")
             }
         }
     }
@@ -482,7 +581,7 @@ struct TagChip: View {
             if let onRemove {
                 Button(action: onRemove) {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Remove the tag \(text)")
@@ -490,7 +589,7 @@ struct TagChip: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.tint.opacity(0.12), in: .capsule)
+        .background(R9.selection, in: .capsule)
     }
 }
 
@@ -507,7 +606,10 @@ struct FieldRow: View {
     var note: String?
     /// How the type of the item shows the value. Copy and large type use the stored value.
     var row: ItemDetailRow?
+    /// The mask of a secret stands beside its name.
+    var isCompact = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(VaultModel.self) private var vault
 
     private var name: String { R9DetailFields.label(field) }
@@ -548,24 +650,34 @@ struct FieldRow: View {
 
     private func shown(_ value: String) -> String { row?.display(value) ?? value }
 
+    /// A short value stands at the right of its name; a key, and large text, go below it.
     private var plainRow: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let below = field.multiline || typeSize.isAccessibilitySize
+        let layout =
+            below
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+        return HStack(alignment: .center, spacing: 12) {
             Button {
                 Task { await model.copy(field) }
             } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    label
-                    if field.multiline {
-                        KeyBlock(text: field.value ?? "")
-                    } else {
-                        Text(verbatim: [shown(field.value ?? ""), row?.aside ?? ""].filter { !$0.isEmpty }
-                            .joined(separator: " · "))
-                            .foregroundStyle(field.role == .website ? R9.link : R9.mut)
-                            .lineLimit(3)
+                layout {
+                    VStack(alignment: .leading, spacing: 2) { label }
+                    if !below { Spacer(minLength: 0) }
+                    VStack(alignment: below ? .leading : .trailing, spacing: 2) {
+                        if field.multiline {
+                            KeyBlock(text: field.value ?? "")
+                        } else {
+                            Text(verbatim: [shown(field.value ?? ""), row?.aside ?? ""].filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                                .foregroundStyle(field.role == .website ? R9.link : isCompact ? R9.fg : R9.mut)
+                                .multilineTextAlignment(below ? .leading : .trailing)
+                                .lineLimit(3)
+                        }
+                        expiry
                     }
-                    expiry
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
@@ -578,42 +690,61 @@ struct FieldRow: View {
         }
     }
 
-    /// The name, then the value or its mask with Show and Copy of this field only.
+    /// The name, then the value or its mask with Show and Copy of this field only. A shown value has
+    /// the full width.
     private var secretRow: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            label
-            HStack(alignment: .center, spacing: 4) {
-                Group {
-                    if let value = model.revealed[field.name] {
-                        if row?.isProse == true {
-                            Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
-                        } else if field.multiline || value.contains(where: \.isNewline) {
-                            KeyBlock(text: value, colored: true)
-                        } else {
-                            Text(SecretText.attributed(shown(value)))
-                                .font(.body.monospaced())
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } else {
-                        HiddenSecret()
+        let beside = isCompact && variable == nil && !typeSize.isAccessibilitySize && model.revealed[field.name] == nil
+        return Group {
+            if beside {
+                HStack(alignment: .center, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) { label }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HiddenSecret()
+                    actions
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    label
+                    HStack(alignment: .center, spacing: 4) {
+                        value.frame(maxWidth: .infinity, alignment: .leading)
+                        actions
                     }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if model.working.contains(field.name) {
-                    ProgressView()
-                }
-                R9DetailIconButton(
-                    symbol: model.isRevealed(field) ? "eye.slash" : "eye",
-                    label: "\(model.isRevealed(field) ? "Hide" : "Show") the \(VaultText.phrase(name))"
-                ) {
-                    if model.isRevealed(field) { model.hide(field) } else { Task { await model.reveal(field) } }
-                }
-                R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the \(VaultText.phrase(name))") {
-                    Task { await model.copy(field) }
                 }
             }
         }
         .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var value: some View {
+        if let value = model.revealed[field.name] {
+            if row?.isProse == true {
+                Text(verbatim: value).fixedSize(horizontal: false, vertical: true)
+            } else if field.multiline || value.contains(where: \.isNewline) {
+                KeyBlock(text: value, colored: true)
+            } else {
+                Text(SecretText.attributed(shown(value)))
+                    .font(.body.monospaced())
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            HiddenSecret()
+        }
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        if model.working.contains(field.name) { ProgressView() }
+        R9DetailIconButton(
+            symbol: model.isRevealed(field) ? "eye.slash" : "eye",
+            label: "\(model.isRevealed(field) ? "Hide" : "Show") the \(VaultText.phrase(name))",
+            ink: isCompact ? R9.mut : R9.link
+        ) {
+            if model.isRevealed(field) { model.hide(field) } else { Task { await model.reveal(field) } }
+        }
+        R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the \(VaultText.phrase(name))") {
+            Task { await model.copy(field) }
+        }
     }
 
     @ViewBuilder
@@ -640,6 +771,60 @@ struct FieldRow: View {
     }
 }
 
+/// The public key of an SSH key: its type, Copy, and the fingerprint to compare. A long press shows
+/// the whole key.
+struct R9DetailPublicKey: View {
+    let field: FieldView
+    let type: String
+    let model: ItemDetailModel
+    @Environment(VaultModel.self) private var vault
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        VStack(alignment: .leading, spacing: 8) {
+            layout {
+                HStack(spacing: 10) {
+                    Image(systemName: "key").foregroundStyle(R9.link).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Public key").foregroundStyle(R9.fg)
+                        Text(verbatim: type).font(.subheadline).foregroundStyle(R9.mut)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    Task { await model.copy(field) }
+                } label: {
+                    Label("Copy public key", systemImage: "doc.on.doc").font(.body).padding(.vertical, 6)
+                }
+                .buttonStyle(R9SmallButtonStyle())
+            }
+            if let fingerprint = CredentialLooks.fingerprint(publicKey: field.value ?? "") {
+                HStack(spacing: 8) {
+                    Text("Fingerprint").foregroundStyle(R9.mut)
+                    Text(verbatim: fingerprint)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(R9.fg)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 170, alignment: .leading)
+                    R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the fingerprint", ink: R9.fg) {
+                        vault.copyPlain(fingerprint)
+                    }
+                }
+                .font(.subheadline)
+            }
+        }
+        .contextMenu {
+            Button("Large type", systemImage: "textformat.size.larger") { Task { await model.showLargeType(field) } }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// A key in several lines, monospaced, in a block that scrolls sideways.
 struct KeyBlock: View {
     let text: String
@@ -654,7 +839,7 @@ struct KeyBlock: View {
             .fixedSize()
             .padding(10)
         }
-        .background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 10, style: .continuous))
+        .background(R9.raised, in: .rect(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -712,7 +897,7 @@ struct TotpRow: View {
         let period = Double(max(1, shown.code.period))
         return ZStack {
             Circle()
-                .stroke(.quaternary, lineWidth: 3)
+                .stroke(R9.edge, lineWidth: 3)
             Circle()
                 .trim(from: 0, to: left / period)
                 .stroke(left < 6 ? R9.warn : R9.link, style: StrokeStyle(lineWidth: 3, lineCap: .round))
@@ -766,20 +951,20 @@ struct LargeTypeView: View {
                 .minimumScaleFactor(0.5)
             Text("\(index + 1)")
                 .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
         }
         .frame(maxWidth: .infinity, minHeight: 64)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 10, style: .continuous))
+        .background(R9.raised, in: .rect(cornerRadius: 10, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(index + 1): \(kind == .space ? "space" : String(character))")
     }
 
     private func color(_ kind: VaultText.CharacterClass) -> Color {
         switch kind {
-        case .digit: .blue
-        case .symbol: .orange
-        case .space: .secondary
-        case .letter: .primary
+        case .digit: R9.link
+        case .symbol: R9.warn
+        case .space: R9.mut
+        case .letter: R9.fg
         }
     }
 }

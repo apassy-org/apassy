@@ -10,13 +10,15 @@ struct VaultTabView: View {
     /// Keep an incoming credential exchange queued until the current sheet finishes dismissal.
     @State private var presentedSheetID: String?
 
+    init() { R9TabBar.applyLook() }
+
     var body: some View {
         @Bindable var ui = ui
         TabView(selection: $ui.tab) {
-            Tab("Vault", systemImage: "key.horizontal", value: VaultTab.vault) {
+            Tab("Vault", image: "icon-vault", value: VaultTab.vault) {
                 VaultRootView()
             }
-            Tab("Requests", systemImage: "checkmark.circle", value: VaultTab.decisions) {
+            Tab("Requests", image: "icon-requests", value: VaultTab.decisions) {
                 ApprovalsHub(
                     questions: root.questions, companion: root.companion,
                     onSettings: { ui.sheet = .settings },
@@ -24,7 +26,7 @@ struct VaultTabView: View {
                         && vault.alert == nil)
             }
             .badge(waitingCount)
-            Tab("Agents", systemImage: "cpu", value: VaultTab.agents) {
+            Tab("Agents", image: "icon-agents", value: VaultTab.agents) {
                 AgentsView(
                     model: root.agents, questions: root.questions, companion: root.companion, showsTitle: false)
             }
@@ -33,6 +35,7 @@ struct VaultTabView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .tint(R9.link)
         .folderPrompts()
         .environment(ui)
         .onAppear {
@@ -100,6 +103,7 @@ struct VaultTabView: View {
             .environment(vault)
             .environment(ui)
             .environment(root)
+            .r9Sheet()
             .onAppear { presentedSheetID = sheet.id }
         }
         .alert(
@@ -109,6 +113,10 @@ struct VaultTabView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(vault.alert ?? "")
+        }
+        // A choice of a vault is for the Vault tab: Search always looks in every open vault.
+        .onChange(of: vault.vaultFilter) {
+            if ui.tab == .search { ui.tab = .vault }
         }
         .companionPolling(root.companion)
         .questionsPolling(root.questions)
@@ -271,26 +279,8 @@ struct ItemsView: View {
         content
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if isRoot {
-                    ToolbarItem(placement: .principal) { VaultSelector() }
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            ui.sheet = .settings
-                        } label: {
-                            Label("Settings", systemImage: "gearshape")
-                        }
-                    }
-                    ToolbarItem(placement: .topBarLeading) {
-                        NavigationLink(value: VaultRoute.folders) {
-                            Label("Folders and tools", systemImage: "folder")
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton() }
-                ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                ToolbarItem(placement: .topBarTrailing) {
-                    NewCredentialButton(folder: nil, vaultID: vault.library.onlyVaultID)
-                }
+                if isRoot { R9VaultBar(title: vault.libraryTitle, count: vault.library.vaults.count) }
+                R9LibraryActions(vaultID: vault.library.onlyVaultID)
             }
     }
 
@@ -324,19 +314,52 @@ extension VaultModel {
     }
 }
 
-/// What the library lists, as the title of the root. It opens the vaults: the filter, Unlock, Lock.
-private struct VaultSelector: View {
-    @Environment(VaultModel.self) private var vault
+/// Settings and the vaults, in the bar of the library and of Search.
+private struct R9VaultBar: ToolbarContent {
+    let title: String
+    let count: Int
     @Environment(VaultUI.self) private var ui
 
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .principal) { VaultSelector(title: title, count: count) }
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                ui.sheet = .settings
+            } label: {
+                Label("Settings", systemImage: "gearshape").foregroundStyle(R9.fg)
+            }
+        }
+    }
+}
+
+/// Refresh without a surface of its own, then New Credential in a circle.
+private struct R9LibraryActions: ToolbarContent {
+    let vaultID: String?
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton().foregroundStyle(R9.mut) }
+            .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+        ToolbarItem(placement: .topBarTrailing) {
+            NewCredentialButton(folder: nil, vaultID: vaultID).foregroundStyle(R9.fg)
+        }
+    }
+}
+
+/// What the library lists, as the title of the root. It opens the vaults: the filter, Unlock, Lock.
+private struct VaultSelector: View {
+    let title: String
+    let count: Int
+    @Environment(VaultUI.self) private var ui
+    @ScaledMetric(relativeTo: .headline) private var size: CGFloat = 16
+
     var body: some View {
-        let count = vault.library.vaults.count
         Button {
             ui.sheet = .vaults
         } label: {
-            HStack(spacing: 4) {
-                Text(vault.libraryTitle)
-                    .font(.headline)
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: size, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if count > 1 {
@@ -344,12 +367,13 @@ private struct VaultSelector: View {
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(R9.mut)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(R9.edge, lineWidth: 1) }
                 }
                 Image(systemName: "chevron.down")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(R9.mut)
                     .accessibilityHidden(true)
             }
             .foregroundStyle(R9.fg)
@@ -358,64 +382,58 @@ private struct VaultSelector: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(count > 1 ? "\(vault.libraryTitle), \(count) vaults" : vault.libraryTitle)
+        .accessibilityLabel(count > 1 ? "\(title), \(count) vaults" : title)
         .accessibilityHint("Filters, unlocks, or locks vaults")
         .accessibilityIdentifier("vault.selector")
     }
 }
 
+/// The colors of the tab bar that SwiftUI has no modifier for.
+@MainActor
+enum R9TabBar {
+    static func applyLook() { _ = look }
+
+    private static let look: Void = {
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        appearance.selectionIndicatorTintColor = UIColor(R9.selection)
+        for item in [appearance.stackedLayoutAppearance, appearance.inlineLayoutAppearance, appearance.compactInlineLayoutAppearance] {
+            item.normal.badgeBackgroundColor = UIColor(R9.blue)
+            item.selected.badgeBackgroundColor = UIColor(R9.blue)
+            item.selected.iconColor = UIColor(R9.link)
+            item.selected.titleTextAttributes = [.foregroundColor: UIColor(R9.link)]
+        }
+        UITabBar.appearance().standardAppearance = appearance
+        UITabBar.appearance().scrollEdgeAppearance = appearance
+        UITabBarItem.appearance().badgeColor = UIColor(R9.blue)
+    }()
+}
+
 // MARK: - Search
 
-/// Search of every folder and credential of every open vault, whatever the vault filter, by name, username, tag, website, type, and folder path.
-/// Archived credentials have their own section. The tab opens without the keyboard.
+/// The library of every open vault, whatever the vault filter, with the search field always there.
+/// It searches by name, username, tag, website, type, and folder path. Archived credentials have
+/// their own group. The tab opens without the keyboard; "Done" goes back to the Vault tab.
 struct SearchView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
 
     var body: some View {
         @Bindable var ui = ui
-        NavigationStack(path: $ui.searchPath) {
-            results
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(R9.bg)
-                .navigationTitle("")
-                .navigationBarTitleDisplayMode(.inline)
-                .vaultDestinations()
-        }
-        // On the stack of this tab, not on the TabView: there the field reached every tab.
-        .searchable(text: $ui.searchText, prompt: "Search items and folders")
-    }
-
-    @ViewBuilder
-    private var results: some View {
         let library = vault.openLibrary
-        let text = ui.searchText
-        if VaultQuery.words(text).isEmpty {
-            Color.clear
-        } else {
-            // Folders are found here also while the Vault list does not show them.
-            let found = library.entries(filter: LibraryFilter(text: text), options: LibraryOptions(sort: .title))
-            let archived = library.archived(matching: text)
-            if found.isEmpty, archived.isEmpty {
-                ContentUnavailableView.search(text: text)
-            } else {
-                List {
-                    rows(found, in: library)
-                    if !archived.isEmpty {
-                        Section("Archive") { rows(archived, in: library) }
-                    }
-                }
-                .listStyle(.plain)
-                .environment(\.defaultMinListRowHeight, R9.rowHeight)
-                .scrollContentBackground(.hidden)
+        let title = library.vaults.count > 1 ? "All unlocked" : vault.vault?.name ?? ""
+        NavigationStack(path: $ui.searchPath) {
+            R9LibraryList(
+                library: library,
+                search: .init(text: $ui.searchText) { ui.tab = .vault }
+            )
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                R9VaultBar(title: title, count: library.vaults.count)
+                R9LibraryActions(vaultID: library.onlyVaultID)
             }
-        }
-    }
-
-    private func rows(_ entries: [LibraryEntry], in library: VaultLibrary) -> some View {
-        let showsVault = library.vaults.count > 1
-        return ForEach(entries) { entry in
-            R9LibraryRow(entry: entry, place: LibraryPlace(entry, showsVault: showsVault))
+            .vaultDestinations()
         }
     }
 }

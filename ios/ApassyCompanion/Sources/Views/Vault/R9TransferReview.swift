@@ -6,6 +6,10 @@ import SwiftUI
 /// margins, the scrolling, the title, and the actions.
 struct R9TransferReview: View {
     let preview: VaultTransferPreview
+    /// The item as the library has it, for its tile.
+    var row: ItemRow?
+    /// The folders that the item leaves; empty when they are not known.
+    var fromPaths: [String] = []
     let sourceName: String
     let destinationName: String
 
@@ -17,10 +21,12 @@ struct R9TransferReview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            R9Identity(
-                symbol: kind.symbol, title: R9TransferText.title(preview), subtitle: kind.label
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if let row {
+                R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row))
+            } else {
+                R9Identity(symbol: kind.symbol, title: R9TransferText.title(preview), subtitle: kind.label)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             TransferLine()
             if finishing {
                 TransferNoteRow(
@@ -28,15 +34,19 @@ struct R9TransferReview: View {
                     detail: "The copy is already in \(destination). This step only deletes the item from \(source)."
                 )
             }
-            TransferPathRow(title: "From", path: source)
-            TransferPathRow(
-                title: finishing ? "Copy is now in" : "To",
-                path: R9TransferText.path(preview, vault: destination)
-            )
-            contents
-            removed
+            TransferRow {
+                R9MovePaths(
+                    title: "From", vaultName: source, paths: fromPaths.isEmpty ? [FolderTree.noFolder] : fromPaths)
+            }
+            TransferRow {
+                R9MovePaths(
+                    title: finishing ? "Copy is now in" : "To", vaultName: destination,
+                    paths: [R9TransferText.folder(preview)])
+            }
             access
             warnings
+            contents
+            removed
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -280,16 +290,21 @@ private struct TransferPartyRow: View {
         }
     }
 
-    /// People have a circle; devices and agents have a square.
+    /// People have their initials, agents their mark, and devices a square with a symbol.
+    @ViewBuilder
     private var icon: some View {
-        let size = min(tile, 48)
-        let radius = kind == .person ? size / 2 : size / 4
-        return RoundedRectangle(cornerRadius: radius, style: .continuous)
-            .fill(R9.raised)
-            .frame(width: size, height: size)
-            .overlay { Image(systemName: symbol).font(.system(size: size * 0.45)) }
-            .foregroundStyle(R9.mut)
-            .accessibilityHidden(true)
+        switch kind {
+        case .person: R9Avatar(name: name)
+        case .agent: R9AgentMark(name: name, size: 32)
+        case .device, .approvalDevice:
+            let size = min(tile, 48)
+            RoundedRectangle(cornerRadius: size / 4, style: .continuous)
+                .fill(R9.raised)
+                .frame(width: size, height: size)
+                .overlay { Image(systemName: symbol).font(.system(size: size * 0.45)) }
+                .foregroundStyle(R9.mut)
+                .accessibilityHidden(true)
+        }
     }
 
     private var symbol: String {
@@ -479,11 +494,9 @@ enum R9TransferText {
         return from == to ? ("\(from) (source)", "\(to) (destination)") : (from, to)
     }
 
-    static func path(_ preview: VaultTransferPreview, vault: String) -> String {
-        if !preview.folderPath.isEmpty {
-            return ([vault] + preview.folderPath).joined(separator: " / ")
-        }
-        return "\(vault) / \(preview.folder == nil ? "No folder" : "Folder without a name")"
+    static func folder(_ preview: VaultTransferPreview) -> String {
+        if !preview.folderPath.isEmpty { return preview.folderPath.joined(separator: " / ") }
+        return preview.folder == nil ? FolderTree.noFolder : "Folder without a name"
     }
 
     /// "3 fields, 2 of them secret, and a passkey".

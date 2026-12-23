@@ -9,7 +9,8 @@ struct R9MoveDestinationView: View {
     let from: String?
     /// The vault that the item is in. The item number means nothing in another one.
     @State private var sourceID: String?
-    @State private var leavesVault = false
+    /// The other vault that the owner chose; nil: the move stays in the vault.
+    @State private var otherVault: String?
     @Environment(RootModel.self) private var root
 
     /// `from` is the folder on the screen that opened the move; nil when it shows no folder.
@@ -22,16 +23,18 @@ struct R9MoveDestinationView: View {
 
     var body: some View {
         Group {
-            if leavesVault, let sourceID, let service = root.transfer {
-                R9VaultTransferView(vault: vault, service: service, sourceID: sourceID, item: item) {
-                    leavesVault = false
+            if let otherVault, let sourceID, let service = root.transfer {
+                R9VaultTransferView(
+                    vault: vault, service: service, sourceID: sourceID, item: item, chosen: otherVault
+                ) {
+                    self.otherVault = nil
                 }
             } else {
                 R9MoveItemView(
-                    vault: vault, item: item, from: from, otherVault: canLeaveVault ? { leavesVault = true } : nil)
+                    vault: vault, item: item, from: from, otherVault: canLeaveVault ? { otherVault = $0 } : nil)
             }
         }
-        .onChange(of: leavesVault) { AccessibilityNotification.ScreenChanged().post() }
+        .onChange(of: otherVault == nil) { AccessibilityNotification.ScreenChanged().post() }
     }
 
     private var canLeaveVault: Bool {

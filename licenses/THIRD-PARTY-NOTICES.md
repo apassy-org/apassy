@@ -155,6 +155,15 @@ The vault core of the iPhone app (`ios/ApassyCore`) links the storage and TLS st
 | --- | --- | --- | --- | --- |
 | EFF Long Wordlist (Electronic Frontier Foundation) | 2016 | CC BY 3.0 US | `eff-wordlist/NOTICE.md` | Yes, the words, for memorable passwords |
 
+The iPhone app has these vector images (`ios/ApassyCompanion/Resources/Assets.xcassets`):
+
+| Component | Version | License used | Text | In the binary |
+| --- | --- | --- | --- | --- |
+| Simple Icons (npm package `simple-icons`): the marks of Anthropic, Claude, Cloudflare, Cursor, Fly.io, GitHub, Linear, Netflix, PostgreSQL, Resend, Sentry, Stripe, Supabase, and Vercel | 16.41.0 | CC0-1.0 | `simple-icons/LICENSE.md` | Yes, `Marks`, each path unchanged, in the colors of Apassy |
+| Lucide: `key-round`, `circle-check`, and `bot` (`icon-vault`, `icon-requests`, `icon-agents`) | 0.460.0 | ISC | `lucide/LICENSE` | Yes, `Icons` |
+
+`mark-codex`, `icon-move`, `icon-passport`, and `icon-vault-box` come from the design prototype of Apassy. The marks are trademarks of their owners. They only name the service or the agent of a credential or a request; CC0 gives no right to a trademark. Simple Icons 16.41.0 has no mark of OpenAI, AWS, or Slack: these have a letter.
+
 ## Browser domain matching
 
 IDNA and public suffix dependency notices and license texts are in [browser-domains](browser-domains/README.md).

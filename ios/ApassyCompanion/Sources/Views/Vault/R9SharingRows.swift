@@ -10,9 +10,9 @@ struct R9SharingIdentity: View {
     var body: some View {
         switch target {
         case .vault:
-            R9Identity(symbol: "lock.shield", title: info.name, subtitle: count)
+            R9SharingArtIdentity(title: info.name, detail: "Entire vault · \(count)") { R9VaultTile() }
         case .folder:
-            R9Identity(symbol: "folder", title: info.name, subtitle: "\(info.vaultName) · \(count)")
+            R9SharingArtIdentity(title: info.name, detail: "Folder · \(count) in \(info.vaultName)") { R9FolderArt(width: 40) }
         case .item(let id):
             let place = info.places.isEmpty ? FolderTree.noFolder : info.places.map(\.label).joined(separator: ", ")
             if let row = vault.item(id) {
@@ -26,6 +26,45 @@ struct R9SharingIdentity: View {
     private var count: String { info.count == 1 ? "1 item" : "\(info.count) items" }
 }
 
+/// A vault or a folder with its picture, as `R9SharingItemIdentity`.
+struct R9SharingArtIdentity<Art: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder let art: Art
+    @ScaledMetric(relativeTo: .headline) private var titleSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 14
+
+    var body: some View {
+        HStack(spacing: 12) {
+            art
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: title).font(.system(size: titleSize, weight: .semibold)).foregroundStyle(R9.fg)
+                Text(verbatim: detail).font(.system(size: detailSize)).foregroundStyle(R9.mut)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The tile of a vault.
+struct R9VaultTile: View {
+    @ScaledMetric(relativeTo: .headline) private var size: CGFloat = 40
+
+    var body: some View {
+        Image("icon-vault-box")
+            .resizable()
+            .scaledToFit()
+            .frame(width: size * 0.6, height: size * 0.6)
+            .foregroundStyle(R9.link)
+            .frame(width: size, height: size)
+            .background(R9.selection, in: .rect(cornerRadius: size / 4, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
 /// An item with its own tile, as `R9Identity` shows a symbol.
 struct R9SharingItemIdentity: View {
     let row: ItemRow
@@ -34,16 +73,13 @@ struct R9SharingItemIdentity: View {
     @ScaledMetric(relativeTo: .headline) private var titleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 14
 
-    /// `ProviderTile` is 38 pt wide; the tile of an identity is 40 pt.
-    private static let tileScale: CGFloat = 40 / 38
-
     var body: some View {
         let layout =
             typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
         layout {
-            ProviderTile(row, scale: Self.tileScale)
+            ProviderTile(row, size: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: row.title)
                     .font(.system(size: titleSize, weight: .semibold))
@@ -65,16 +101,10 @@ struct R9SharingPersonRow: View {
     let person: SharingPerson
     let source: String
     @Environment(\.dynamicTypeSize) private var typeSize
-    @ScaledMetric(relativeTo: .body) private var avatar: CGFloat = 32
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(verbatim: SharingText.initials(person))
-                .font(.system(size: avatar * 0.4, weight: .semibold))
-                .foregroundStyle(R9.mut)
-                .frame(width: avatar, height: avatar)
-                .background(R9.raised, in: .circle)
-                .accessibilityHidden(true)
+            R9Avatar(name: person.name)
             let layout =
                 typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -88,12 +118,12 @@ struct R9SharingPersonRow: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Text(SharingText.permission)
+                Text(person.role == .owner ? SharingText.role(person) : SharingText.permission)
                     .font(.subheadline)
                     .foregroundStyle(R9.mut)
             }
         }
-        .frame(minHeight: 40)
+        .frame(minHeight: 48)
         .accessibilityElement(children: .combine)
     }
 }
@@ -125,7 +155,7 @@ struct R9SharingPersonView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, R9.rowHeight)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .navigationTitle(SharingText.name(person))
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -251,17 +281,5 @@ struct R9SharingNote: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 4)
         .listRowSeparator(.hidden, edges: .bottom)
-    }
-}
-
-/// "Sharing" in the item screen, or in another list: the caller shows `R9SharingView`.
-struct R9SharingRow: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            R9DetailLinkLabel(symbol: "person.2", title: "Sharing", subtitle: "People and public links")
-        }
-        .buttonStyle(.plain)
     }
 }

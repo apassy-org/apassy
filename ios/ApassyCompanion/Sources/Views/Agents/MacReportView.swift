@@ -22,7 +22,7 @@ struct MacReportView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .navigationTitle(model.section(id)?.macLabel ?? "Mac")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

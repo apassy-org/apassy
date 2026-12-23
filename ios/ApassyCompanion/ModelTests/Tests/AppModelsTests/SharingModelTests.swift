@@ -170,7 +170,7 @@ struct SharingMoveModelTests {
         let model = SharingMoveModel(vault: vault, item: 101, from: nil)
         #expect(model.source == FolderID.billing)
         #expect(!model.needsSource)
-        #expect(model.sourceTitle == "Acme › Billing")
+        #expect(model.sourceTitle == "Acme / Billing")
         #expect(!model.canReview)
         // The current folder is no destination.
         #expect(model.choices.filter(\.isCurrent).map(\.destination) == [.folder(FolderID.billing)])

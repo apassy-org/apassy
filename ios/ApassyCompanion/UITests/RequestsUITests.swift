@@ -234,11 +234,15 @@ final class RequestsUITests: XCTestCase {
         attach(app,"iphone-access-allowed-once")
     }
     func testAccessExpiryAndAccessibilitySizeDisableControls() {
-        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL","-AppleInterfaceStyle","Dark"])
+        // iOS has no launch argument for the appearance: `-AppleInterfaceStyle` is one of macOS.
+        XCUIDevice.shared.appearance = .dark
+        defer { XCUIDevice.shared.appearance = .light }
+        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"])
         accessDetail(app);accessActions(app)
         XCTAssertTrue(app.staticTexts["Access expired"].exists)
         XCTAssertFalse(app.buttons["access.deny"].isEnabled)
         XCTAssertFalse(app.buttons["access.allow-once"].isEnabled)
+        XCTAssertTrue(app.waitForAppearance(dark: true), "The picture must be dark, as its name says")
         attach(app,"iphone-access-expired-accessibility-dark")
     }
 

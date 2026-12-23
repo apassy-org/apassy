@@ -30,7 +30,8 @@ final class LibraryUITests: XCTestCase {
         assertNoGestureHint(app)
         let type = app.buttons["library.type"]
         XCTAssertTrue(type.exists)
-        XCTAssertLessThanOrEqual(field.frame.maxY, type.frame.minY + 1, "The field is above the list")
+        XCTAssertGreaterThanOrEqual(field.frame.minY, type.frame.maxY - 1, "The field is below the type row")
+        XCTAssertLessThanOrEqual(field.frame.maxY, app.row("Acme, Folder").frame.minY + 1, "The field is above the list")
         keepScreenshot(app, "library-search-revealed")
 
         field.tap()
@@ -40,6 +41,9 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists, "Search is not another screen")
         assertNoGestureHint(app)
         keepScreenshot(app, "library-search-results")
+        app.buttons["library.search.done"].tap()
+        XCTAssertTrue(app.row("OpenAI").waitForExistence(timeout: 5), "Done ends the search")
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
     }
 
     /// The long pull refreshes; the type and the rows stay. Refresh is there without a gesture too.
@@ -85,7 +89,7 @@ final class LibraryUITests: XCTestCase {
         XCTAssertGreaterThan(netflix.frame.minY, app.row("Wi-Fi at home").frame.minY)
         XCTAssertEqual(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Stripe live key")).count, 1)
-        XCTAssertTrue(app.button(containing: "Stripe live key", "Acme › Billing").exists)
+        XCTAssertTrue(app.button(containing: "Stripe live key", "Acme / Billing").exists)
 
         sort.tap()
         let byName = app.buttons["Name"]

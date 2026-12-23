@@ -39,7 +39,7 @@ struct NewCredentialView: View {
             }
         } else {
             NavigationStack {
-                Form {
+                R9Form {
                     if !folders.isEmpty || manualFolder != nil {
                         Section {
                             FolderMenuRow(folders: folders, selection: $manualFolder)
@@ -50,7 +50,7 @@ struct NewCredentialView: View {
                     } footer: {
                         Text("Paste a key, a .env file or several credentials.")
                     }
-                    Section("Choose a type") {
+                    Section(r9: "Choose a type") {
                         ForEach(R9TemplateType.allCases) { type in
                             R9TemplateTypeButton(type: type) { manualType = type }
                         }
@@ -113,7 +113,7 @@ private struct PasteSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            R9Form {
                 pasteSection
                 if !model.rows.isEmpty {
                     foundSection
@@ -121,12 +121,12 @@ private struct PasteSheet: View {
                     Section {
                         Label(NewCredentialModel.nothingFound, systemImage: "text.magnifyingglass")
                             .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                 } else if let message = model.detectError {
                     Section {
                         Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(R9.warn)
                     }
                 }
                 Section {
@@ -139,10 +139,10 @@ private struct PasteSheet: View {
                 if let error = model.error {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(R9.bad)
                     }
                 }
-                Section("Create another way") {
+                Section(r9: "Create another way") {
                     Button("Login", systemImage: "person.crop.rectangle") { chooseManual(.login) }
                     Menu("Other", systemImage: "ellipsis.circle") {
                         ForEach(R9TemplateType.allCases.filter { $0 != .login }) { type in
@@ -185,7 +185,7 @@ private struct PasteSheet: View {
                     .disabled(!model.canAdd)
                 }
             }
-            .sheet(isPresented: $scanning) { scanner }
+            .sheet(isPresented: $scanning) { scanner.r9Sheet() }
         }
         .interactiveDismissDisabled(model.preventsDismissal)
         .task { await model.loadFolders() }
@@ -266,7 +266,7 @@ private struct PasteSheet: View {
                 if showsMask {
                     Text(model.maskedText)
                         .font(.callout.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                         .lineLimit(8)
                         .frame(maxWidth: .infinity, minHeight: maskHeight, alignment: .topLeading)
                         .contentShape(.rect)
@@ -297,7 +297,7 @@ private struct PasteSheet: View {
                     editing = false
                     scanning = true
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(R9SmallButtonStyle())
                 .buttonBorderShape(.capsule)
                 if model.hasText {
                     Button("Clear", systemImage: "xmark.circle") {
@@ -305,7 +305,7 @@ private struct PasteSheet: View {
                         model.clear()
                     }
                     .labelStyle(.iconOnly)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(R9SmallButtonStyle())
                     .buttonBorderShape(.circle)
                     .accessibilityLabel("Clear the pasted text")
                 }
@@ -335,7 +335,8 @@ private struct PasteSheet: View {
                 }
                 Spacer()
             }
-            .padding()
+            .padding(R9.inset)
+            .r9SurfaceBackground()
             .navigationTitle("Scan a QR code")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -349,7 +350,7 @@ private struct PasteSheet: View {
     // MARK: The rows
 
     private var foundSection: some View {
-        Section("Found") {
+        Section(r9: "Found") {
             ForEach(model.rows) { row in
                 FoundRow(
                     row: row, hasCheckbox: model.hasChoices,
@@ -398,7 +399,7 @@ private struct FoundRow: View {
                 } label: {
                     Image(systemName: keep ? "checkmark.circle.fill" : "circle")
                         .font(.title2)
-                        .foregroundStyle(keep ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(keep ? R9.link : R9.mut)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Add \(row.found.title)")
@@ -406,7 +407,7 @@ private struct FoundRow: View {
             }
             ProviderTile(
                 style: .of(provider: row.found.provider, title: row.found.title, kind: row.found.kind),
-                scale: 30 / 38)
+                size: 30)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     TextField(row.found.title, text: $title)
@@ -418,15 +419,15 @@ private struct FoundRow: View {
                 if row.keep, let message = row.nameValidationMessage {
                     Text(message)
                         .font(.footnote)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(R9.bad)
                 }
                 Text(row.found.rowLine)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .lineLimit(2)
                 Text(row.masked)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(R9.mut)
                     .lineLimit(1)
                     .accessibilityLabel("Secret, hidden")
             }
@@ -445,9 +446,9 @@ private struct EnvironmentCap: View {
             .font(.caption.weight(.semibold))
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .foregroundStyle(red ? Color.red : Color.secondary)
+            .foregroundStyle(red ? R9.warn : R9.mut)
             .background(
-                red ? Color.red.opacity(0.12) : Color.secondary.opacity(0.12), in: .rect(cornerRadius: 7)
+                red ? R9.warningBg : R9.raised, in: .rect(cornerRadius: 7)
             )
             .fixedSize()
     }

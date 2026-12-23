@@ -15,7 +15,7 @@ struct R9VaultPicker: View {
 
     var body: some View {
         NavigationStack(path: $asksPassphrase) {
-            List {
+            R9Form {
                 Section {
                     if vault.openVaults.count > 1 { allRow }
                     ForEach(vault.vaults) { entry in
@@ -78,8 +78,8 @@ struct R9VaultPicker: View {
                 if isOpen { show(.vault(entry.id)) } else { unlock(entry) }
             } label: {
                 R9VaultRowLabel(
-                    name: entry.name, detail: isOpen ? "Unlocked" : "Locked", symbol: isOpen ? "lock.open" : "lock",
-                    isSelected: isSelected)
+                    name: entry.name, detail: isOpen ? "Unlocked" : "Locked", symbol: "lock",
+                    dot: isOpen ? vault.vaults.firstIndex { $0.id == entry.id } : nil, isSelected: isSelected)
             }
             .buttonStyle(.plain)
             .accessibilityHint(isOpen ? "Shows only this vault" : "Unlocks this vault")
@@ -97,12 +97,12 @@ struct R9VaultPicker: View {
             ProgressView().accessibilityLabel("Unlocking \(entry.name)")
         } else if !isOpen {
             Button("Unlock") { unlock(entry) }
-                .buttonStyle(.bordered)
+                .buttonStyle(R9SmallButtonStyle())
                 .accessibilityLabel("Unlock \(entry.name)")
                 .accessibilityIdentifier("vault.unlock.\(entry.id)")
         } else if vault.canCloseVault(entry.id) {
             Button("Lock") { Task { await vault.closeVault(entry.id) } }
-                .buttonStyle(.bordered)
+                .buttonStyle(R9SmallButtonStyle())
                 .accessibilityLabel("Lock \(entry.name)")
                 .accessibilityIdentifier("vault.lock.\(entry.id)")
         }
@@ -136,14 +136,17 @@ private struct R9VaultRowLabel: View {
     let name: String
     let detail: String
     let symbol: String
+    /// The color of an open vault; nil: the symbol.
+    var dot: Int?
     let isSelected: Bool
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .foregroundStyle(R9.mut)
-                .frame(minWidth: 28)
-                .accessibilityHidden(true)
+            if let dot {
+                R9VaultDot(index: dot).frame(minWidth: 24)
+            } else {
+                R9RowIcon(symbol)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).foregroundStyle(R9.fg)
                 Text(detail).font(.subheadline).foregroundStyle(R9.mut)
@@ -173,7 +176,7 @@ private struct R9VaultPassphraseView: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        Form {
+        R9Form {
             Section {
                 SecureField("Passphrase", text: $passphrase)
                     .textInputAutocapitalization(.never)
@@ -192,7 +195,7 @@ private struct R9VaultPassphraseView: View {
         }
         .navigationTitle("Unlock \(entry.name)")
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
+        .r9Footer {
             Button(action: unlock) {
                 if isOpening {
                     ProgressView().tint(.white).accessibilityLabel("Unlocking")
@@ -202,8 +205,6 @@ private struct R9VaultPassphraseView: View {
             }
             .buttonStyle(R9PrimaryButtonStyle())
             .disabled(isOpening || passphrase.isEmpty)
-            .padding(.horizontal, R9.inset)
-            .padding(.vertical, 12)
         }
         .onAppear { focused = true }
         .onDisappear { passphrase = "" }

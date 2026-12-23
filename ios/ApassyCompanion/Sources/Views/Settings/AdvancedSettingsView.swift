@@ -5,7 +5,7 @@ struct AdvancedSettingsView: View {
     @Environment(RootModel.self) private var root
 
     var body: some View {
-        Form {
+        R9Form {
             Section {
                 LabeledContent("Apassy", value: appVersion)
                 if let info = root.vault?.info {
@@ -13,7 +13,7 @@ struct AdvancedSettingsView: View {
                 }
                 NavigationLink("Licenses") { LicensesView() }
             } header: {
-                Text("About")
+                R9SectionHeader("About")
             } footer: {
                 Text(
                     "The vault is encrypted on this iPhone with your passphrase. Apassy keeps no copy of the passphrase except behind Face ID, if you turn it on."
@@ -27,7 +27,7 @@ struct AdvancedSettingsView: View {
                         .accessibilityIdentifier("settings.tryDemo")
                 }
             } header: {
-                Text("Demo")
+                R9SectionHeader("Demo")
             } footer: {
                 Text(
                     root.isDemo

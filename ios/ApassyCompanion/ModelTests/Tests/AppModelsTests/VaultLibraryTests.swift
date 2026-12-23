@@ -63,7 +63,7 @@ struct VaultLibraryTests {
         #expect(entries.map(\.title) == ["Atlas", "Billing", "GitHub", "Launch", "Netflix", "Stripe"])
         #expect(Set(entries.map(\.id)).count == entries.count)
         let stripe = try #require(entries.last)
-        #expect(stripe.places == ["Atlas › Billing", "Launch"])
+        #expect(stripe.places == ["Atlas / Billing", "Launch"])
         #expect(stripe.placeLabel == "2 folders")
         #expect(entries.first { $0.title == "Billing" }?.placeLabel == "Atlas")
         #expect(entries.first { $0.title == "Netflix" }?.placeLabel == nil)

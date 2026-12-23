@@ -153,6 +153,10 @@ targets:
     platform: iOS
     sources:
       - path: AutoFill
+      # The colors, the forms, and the buttons of the app.
+      - path: Sources/Views/Shared/R9.swift
+      - path: Sources/Views/Shared/R9Components.swift
+      - path: Sources/Views/Shared/R9Form.swift
       - path: Privacy/AutoFill/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
@@ -199,6 +203,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.wydrox.apassy.companion.autofill
         INFOPLIST_FILE: AutoFill/Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         APPLICATION_EXTENSION_API_ONLY: YES
   # The Notification Service Extension of the iPhone app (push-gateway-v1 section 12): it opens the
   # sealed summary of a push of a node with a summary key from the Keychain group

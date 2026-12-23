@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// The vaults of `-ApassyPreviewVault -ApassyPreviewDecisions locked`: Personal is the home vault, and
@@ -98,6 +99,33 @@ extension XCUIApplication {
     /// The plain username field of the item screen, one button that copies its value.
     func usernameField(_ username: String) -> XCUIElement {
         buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Username", username)).firstMatch
+    }
+
+    /// Wait until the screen shows the appearance of the Simulator. It looks at a strip near the lower
+    /// edge, which every screen and every sheet covers with its own surface.
+    func waitForAppearance(dark: Bool, timeout: TimeInterval = 6) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let light = Self.brightness(of: screenshot()), dark ? light < 0.4 : light > 0.6 { return true }
+            _ = otherElements["appearance.never"].waitForExistence(timeout: 0.3)
+        } while Date() < deadline
+        return false
+    }
+
+    /// The mean brightness of the strip, from 0 (black) to 1 (white).
+    private static func brightness(of screenshot: XCUIScreenshot) -> Double? {
+        guard let image = screenshot.image.cgImage else { return nil }
+        let height = CGFloat(image.height)
+        let strip = CGRect(x: 0, y: height * 0.96, width: CGFloat(image.width), height: height * 0.015)
+        guard let part = image.cropping(to: strip),
+            let context = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(part, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard let pixel = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        return (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / (3 * 255)
     }
 
     func goBack() {

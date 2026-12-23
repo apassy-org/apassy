@@ -21,7 +21,7 @@ struct RequestsList<Content: View>: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity)
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
     }
 }
 

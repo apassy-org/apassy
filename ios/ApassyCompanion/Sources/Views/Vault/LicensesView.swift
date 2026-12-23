@@ -32,18 +32,27 @@ struct LicensesView: View {
 
     var body: some View {
         List(entries) { entry in
-            NavigationLink(entry.title) {
+            NavigationLink {
                 ScrollView {
                     Text((try? String(contentsOf: entry.url, encoding: .utf8)) ?? "")
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
+                        .foregroundStyle(R9.fg)
+                        .padding(R9.inset)
                 }
+                .r9SurfaceBackground()
                 .navigationTitle(entry.title)
                 .navigationBarTitleDisplayMode(.inline)
+            } label: {
+                Text(entry.title).foregroundStyle(R9.fg)
             }
+            .r9SurfaceRow()
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .environment(\.defaultMinListRowHeight, R9.rowHeight)
+        .r9SurfaceBackground()
         .overlay {
             if entries.isEmpty {
                 ContentUnavailableView("No notices in this build", systemImage: "doc.text")

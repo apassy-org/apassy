@@ -8,14 +8,14 @@ struct R9LibraryOptionsView: View {
     var body: some View {
         @Bindable var ui = ui
         NavigationStack {
-            Form {
+            R9Form {
                 Section {
                     Toggle("Show folders", isOn: $ui.libraryOptions.showsFolders)
                         .tint(R9.blue)
                 } footer: {
                     Text("Without folders, each item still shows once with its location.")
                 }
-                Section("Open folders") {
+                Section(r9: "Open folders") {
                     Picker("Open folders", selection: $ui.libraryOptions.expandsFolders) {
                         Text("Expand in list").tag(true)
                         Text("Open separately").tag(false)
@@ -27,11 +27,10 @@ struct R9LibraryOptionsView: View {
             }
             .navigationTitle("View options")
             .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom) {
+            .toolbar { R9CloseButton { dismiss() } }
+            .r9Footer {
                 Button("Done") { dismiss() }
                     .buttonStyle(R9PrimaryButtonStyle())
-                    .padding(.horizontal, R9.inset)
-                    .padding(.vertical, 12)
             }
         }
         .presentationDetents([.medium, .large])

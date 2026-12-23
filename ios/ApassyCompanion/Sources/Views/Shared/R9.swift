@@ -37,10 +37,17 @@ public enum R9 {
     /// The minimum height of a card header.
     public static let headerHeight: CGFloat = 56
     public static let buttonHeight: CGFloat = 48
-    /// The corner radius of a card in a screen. A system sheet keeps its own corners.
+    /// The corner radius of a card in a screen.
     public static let radius: CGFloat = 16
+    /// The corner radius of a button of full width.
+    public static let buttonRadius: CGFloat = 13
+    /// The top corners of a sheet.
+    public static let sheetRadius: CGFloat = 24
+    /// The minimum height of a row of the library.
+    public static let listRowHeight: CGFloat = 65
 
-    private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
+    /// A color for light and one for dark, as 0xRRGGBB.
+    static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(uiColor: UIColor { traits in
             let value = traits.userInterfaceStyle == .dark ? dark : light
             return UIColor(

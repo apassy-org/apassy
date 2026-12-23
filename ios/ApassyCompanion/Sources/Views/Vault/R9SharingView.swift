@@ -24,14 +24,11 @@ struct R9SharingView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(R9.bg)
-                .navigationTitle("Sharing")
+                .r9SurfaceBackground()
+                .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
+                .toolbar { R9CloseButton { dismiss() } }
+                .r9Footer { Button("Done") { dismiss() }.buttonStyle(R9SecondaryButtonStyle()) }
                 .navigationDestination(for: SharedLink.ID.self) { uuid in
                     R9SharingLinkView(model: model, uuid: uuid)
                 }
@@ -52,6 +49,14 @@ struct R9SharingView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.alert ?? "")
+        }
+    }
+
+    private var title: String {
+        switch model.target {
+        case .vault: "Share vault"
+        case .folder: "Share folder"
+        case .item: "Share item"
         }
     }
 
@@ -83,11 +88,14 @@ struct R9SharingView: View {
             Group {
                 R9SharingIdentity(target: model.target, info: info)
                     .listRowSeparator(.hidden, edges: .top)
-                Picker("Show", selection: $page) {
-                    Text("People").tag(Page.people)
-                    Text(info.links.isEmpty ? "Links" : "Links (\(info.links.count))").tag(Page.links)
-                }
-                .pickerStyle(.segmented)
+                R9Segments(
+                    options: [
+                        .init(value: Page.people, title: "People", symbol: "person.2"),
+                        .init(
+                            value: Page.links, title: info.links.isEmpty ? "Link" : "Links (\(info.links.count))",
+                            symbol: "link"),
+                    ], selection: page
+                ) { page = $0 }
                 .listRowSeparator(.hidden, edges: .bottom)
                 switch page {
                 case .people: R9SharingPeople(model: model, info: info)

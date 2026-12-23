@@ -159,7 +159,7 @@ struct DecisionsView: View {
                     }
                 }
             }
-            .background(R9.bg)
+            .r9SurfaceBackground()
             // The tab says "Requests"; the bar does not say it again.
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
@@ -200,6 +200,7 @@ struct DecisionsView: View {
             openConnectRequest()
         }) {
             ApprovalsView(app: companion)
+                .r9Sheet()
                 .presentationDragIndicator(.visible)
                 .onAppear { localSheetPresented = true }
         }
@@ -773,7 +774,7 @@ struct QuestionsUnlockSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            R9Form {
                 Section {
                     SecureField("Passphrase", text: $passphrase)
                         .textInputAutocapitalization(.never)
@@ -783,7 +784,7 @@ struct QuestionsUnlockSheet: View {
                         .onSubmit(unlock)
                         .disabled(working)
                 } header: {
-                    Text("Passphrase of “\(locked.name)”")
+                    R9SectionHeader("Passphrase of “\(locked.name)”")
                 } footer: {
                     if let message {
                         Text(message).foregroundStyle(R9.bad)
@@ -793,7 +794,7 @@ struct QuestionsUnlockSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle("Unlock “\(locked.name)”")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -813,6 +814,7 @@ struct QuestionsUnlockSheet: View {
                 }
             }
         }
+        .r9Sheet()
         .presentationDetents([.medium])
         .onAppear { focused = true }
         .onChange(of: scenePhase) { _, phase in

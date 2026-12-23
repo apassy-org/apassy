@@ -66,7 +66,7 @@ struct GeneratorView: View {
                     .disabled(model.value.isEmpty)
                     .padding(.horizontal, R9.inset)
                     .padding(.vertical, 12)
-                    .background(R9.bg)
+                    .r9SurfaceBackground()
                 }
             }
             .task(id: model.options) { await model.regenerate() }
@@ -202,7 +202,7 @@ struct VaultUtilityPage<Content: View>: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 20)
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
     }
 }
 

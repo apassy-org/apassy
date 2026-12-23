@@ -20,6 +20,8 @@ struct SettingsView: View {
     @Environment(RootModel.self) private var root
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    /// Not there on the screens without a vault.
+    @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var path: [Page] = []
 
     init(initialPage: Page? = nil) {
@@ -28,7 +30,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            Form {
+            R9Form {
                 Section {
                     NavigationLink(value: Page.connect) {
                         SettingsGroupRow(
@@ -36,6 +38,28 @@ struct SettingsView: View {
                             symbol: "person.crop.circle", ink: R9.link, fill: R9.selection)
                     }
                     .accessibilityIdentifier("settings.connect")
+                    if let ui, let vault = root.vault, vault.isUnlocked {
+                        Button {
+                            ui.tab = .vault
+                            ui.homePath = [.folders]
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 8) {
+                                SettingsGroupRow(
+                                    title: "Folders and tools", detail: "Folders, favorites, archive, Watchtower",
+                                    symbol: "folder")
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.forward")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(R9.mut)
+                                    .accessibilityHidden(true)
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Folders and tools")
+                        .accessibilityIdentifier("settings.folders")
+                    }
                 }
                 Section {
                     NavigationLink(value: Page.general) {
@@ -70,7 +94,7 @@ struct SettingsView: View {
                     MacPairingRow()
                     QuestionsStateRow()
                 } header: {
-                    Text("Status")
+                    R9SectionHeader("Status")
                 }
             }
             .navigationTitle("Settings")
@@ -130,7 +154,7 @@ struct ConnectSettingsView: View {
     @State private var failed = false
 
     var body: some View {
-        Form {
+        R9Form {
             Section {
                 R9Identity(symbol: "person.crop.circle", title: title, subtitle: subtitle)
                 if canJoin {
@@ -161,7 +185,7 @@ struct ConnectSettingsView: View {
                     Label("Sync and Approvals", systemImage: "arrow.triangle.2.circlepath")
                 }
             } header: {
-                Text("Devices")
+                R9SectionHeader("Devices")
             } footer: {
                 if isMember { Text("To remove another device, use Apassy on your Mac.") }
             }
@@ -274,7 +298,7 @@ struct DevicesView: View {
                 List(devices) { device in
                     HStack(spacing: 12) {
                         Image(systemName: device.this ? "iphone" : "desktopcomputer")
-                            .foregroundStyle(.tint)
+                            .foregroundStyle(R9.link)
                             .frame(width: 28)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
@@ -282,16 +306,20 @@ struct DevicesView: View {
                             if device.this {
                                 Text("This iPhone")
                                     .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(R9.mut)
                             } else if let date = VaultText.date(device.lastSeenAt) {
                                 Text("Seen \(date, format: .relative(presentation: .named))")
                                     .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(R9.mut)
                             }
                         }
                     }
                     .accessibilityElement(children: .combine)
+                    .r9SurfaceRow()
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, R9.rowHeight)
             } else if let error {
                 ContentUnavailableView {
                     Label("The relay did not answer", systemImage: "wifi.exclamationmark")
@@ -299,12 +327,14 @@ struct DevicesView: View {
                     Text(error)
                 } actions: {
                     Button("Try again") { Task { await load() } }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(R9SmallButtonStyle())
                 }
             } else {
                 ProgressView()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .r9SurfaceBackground()
         .navigationTitle("Team devices")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }

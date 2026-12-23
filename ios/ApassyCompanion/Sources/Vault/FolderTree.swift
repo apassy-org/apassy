@@ -5,7 +5,7 @@ import Foundation
 struct FolderGroup: Identifiable, Equatable, Sendable {
     /// The folder UUID; nil for the credentials without a folder.
     let folder: String?
-    /// "Acme › Billing", or `FolderTree.noFolder`.
+    /// "Acme / Billing", or `FolderTree.noFolder`.
     let title: String
     let items: [ItemRow]
 
@@ -25,7 +25,7 @@ struct FolderChoice: Identifiable, Equatable, Sendable {
 struct FolderPlace: Identifiable, Equatable, Sendable {
     /// nil at the top level.
     let folder: String?
-    /// "Acme › Billing", or `FolderTree.noFolder`.
+    /// "Acme / Billing", or `FolderTree.noFolder`.
     let title: String
 
     var id: String { folder ?? "" }
@@ -61,10 +61,10 @@ struct FolderTree: Equatable, Sendable {
         folders.path(to: uuid)
     }
 
-    /// "Acme › Billing", or "No folder" for nil and for a folder that is gone.
+    /// "Acme / Billing", or "No folder" for nil and for a folder that is gone.
     func pathLabel(_ uuid: String?) -> String {
         let names = path(uuid)
-        return names.isEmpty ? Self.noFolder : names.joined(separator: " › ")
+        return names.isEmpty ? Self.noFolder : names.joined(separator: " / ")
     }
 
     /// The level of a folder: 0 at the top level.

@@ -363,10 +363,10 @@ final class ItemDetailModel {
 
     // MARK: Folder and options
 
-    /// The folder path on the screen: "Acme › Billing", or "No folder".
+    /// The folder path on the screen: "Acme / Billing", or "No folder".
     var folderLabel: String {
         guard let detail else { return FolderTree.noFolder }
-        if let path = detail.folderPath, !path.isEmpty { return path.joined(separator: " › ") }
+        if let path = detail.folderPath, !path.isEmpty { return path.joined(separator: " / ") }
         return vault.folderTree.pathLabel(detail.folder)
     }
 

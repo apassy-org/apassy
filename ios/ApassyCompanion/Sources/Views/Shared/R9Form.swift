@@ -1,0 +1,252 @@
+import SwiftUI
+
+extension EnvironmentValues {
+    /// The surface below the rows: `R9.bg` on a screen, `R9.panel` in a sheet.
+    @Entry var r9Surface: Color = R9.bg
+}
+
+/// A form or a list of settings with the look of R9: one surface, rows of 56 points from edge to
+/// edge with a margin of 20, a line between them, and quiet headers. No card around a group.
+struct R9Form<Content: View>: View {
+    private let content: Content
+    @Environment(\.r9Surface) private var surface
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        Form {
+            Group { content }
+                .listRowBackground(surface)
+                .listRowSeparatorTint(R9.stroke)
+                .listRowInsets(.horizontal, R9.inset)
+        }
+        .r9FormLook()
+    }
+}
+
+/// `R9Form` for the places that need a selection or an edit mode of their own: put it on a `List`.
+private struct R9FormLook: ViewModifier {
+    @Environment(\.r9Surface) private var surface
+
+    func body(content: Content) -> some View {
+        content
+            .listStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, R9.rowHeight)
+            .background(surface)
+            .tint(R9.link)
+    }
+}
+
+private struct R9SurfaceRow: ViewModifier {
+    @Environment(\.r9Surface) private var surface
+
+    func body(content: Content) -> some View {
+        content
+            .listRowInsets(EdgeInsets(top: 8, leading: R9.inset, bottom: 8, trailing: R9.inset))
+            .listRowBackground(surface)
+            .listRowSeparatorTint(R9.stroke)
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+            .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
+    }
+}
+
+private struct R9SurfaceBackground: ViewModifier {
+    @Environment(\.r9Surface) private var surface
+
+    func body(content: Content) -> some View { content.background(surface) }
+}
+
+/// The bar with the main action below a sheet: a line, then the button.
+private struct R9Footer<Bar: View>: ViewModifier {
+    let bar: Bar
+    @Environment(\.r9Surface) private var surface
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Rectangle().fill(R9.stroke).frame(height: 1)
+                bar
+                    .padding(.horizontal, R9.inset)
+                    .padding(.top, 12)
+                    .padding(.bottom, 8)
+            }
+            .background(surface)
+        }
+    }
+}
+
+extension View {
+    func r9FormLook() -> some View { modifier(R9FormLook()) }
+
+    /// A row of a list with full-width lines, on the surface of its screen.
+    func r9SurfaceRow() -> some View { modifier(R9SurfaceRow()) }
+
+    func r9SurfaceBackground() -> some View { modifier(R9SurfaceBackground()) }
+
+    func r9Footer<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View { modifier(R9Footer(bar: bar())) }
+
+    /// The content of a sheet: the panel surface, the corners of the design, and its colors.
+    func r9Sheet() -> some View {
+        environment(\.r9Surface, R9.panel)
+            .tint(R9.link)
+            .presentationBackground(R9.panel)
+            .presentationCornerRadius(R9.sheetRadius)
+    }
+}
+
+extension Section where Parent == R9SectionHeader, Content: View, Footer == EmptyView {
+    /// A group with the header of R9.
+    @MainActor init(r9 title: String, @ViewBuilder content: () -> Content) {
+        self.init(content: content, header: { R9SectionHeader(title) })
+    }
+}
+
+/// Close, at the right of the title of a sheet.
+struct R9CloseButton: ToolbarContent {
+    var label = "Close"
+    let action: () -> Void
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button(action: action) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(R9.fg)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel(label)
+        }
+        .sharedBackgroundVisibility(.hidden)
+    }
+}
+
+/// Two or more choices side by side, as large as the design has them.
+struct R9Segments<Value: Hashable>: View {
+    struct Option: Identifiable {
+        let value: Value
+        let title: String
+        var symbol: String?
+        var identifier: String?
+        /// Why nobody can choose it, for example "Locked". VoiceOver reads it after the title.
+        var spoken: String?
+
+        var id: Value { value }
+    }
+
+    enum Look {
+        /// The selected choice is a raised tile: People and Link.
+        case raised
+        /// The selected choice has the selection color: the vaults of Move.
+        case selection
+    }
+
+    let options: [Option]
+    let selection: Value?
+    var look = Look.raised
+    let select: (Value) -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .subheadline) private var textSize: CGFloat = 15.5
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let layout =
+            typeSize.isAccessibilitySize || options.count > 4
+            ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        layout {
+            ForEach(options) { option in segment(option) }
+        }
+        .padding(3)
+        .background(R9.panel, in: shape)
+        .overlay { shape.strokeBorder(look == .raised ? R9.stroke : R9.edge, lineWidth: 1).allowsHitTesting(false) }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func segment(_ option: Option) -> some View {
+        let isSelected = option.value == selection
+        return Button {
+            select(option.value)
+        } label: {
+            HStack(spacing: 8) {
+                if let symbol = option.symbol {
+                    Image(systemName: symbol).font(.system(size: 14)).accessibilityHidden(true)
+                }
+                Text(verbatim: option.title).lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            }
+            .font(.system(size: textSize, weight: .medium))
+            .foregroundStyle(ink(option, isSelected: isSelected))
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background { background(isSelected) }
+            // The target is 44 points high with the margin of the group.
+            .contentShape(Rectangle().inset(by: -3))
+        }
+        .buttonStyle(.borderless)
+        .disabled(option.spoken != nil)
+        .accessibilityLabel([option.title, option.spoken].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityIdentifier(option.identifier ?? "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func ink(_ option: Option, isSelected: Bool) -> Color {
+        if isSelected { return look == .raised ? R9.fg : R9.link }
+        return look == .raised || option.spoken != nil ? R9.mut : R9.fg
+    }
+
+    @ViewBuilder
+    private func background(_ isSelected: Bool) -> some View {
+        if isSelected {
+            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            if look == .raised {
+                shape.fill(R9.raised).overlay { shape.strokeBorder(R9.edge, lineWidth: 1) }
+            } else {
+                shape.fill(R9.selection)
+            }
+        }
+    }
+}
+
+/// The symbol at the start of a row, in a column of one width.
+struct R9RowIcon: View {
+    let symbol: String
+    var color = R9.mut
+
+    init(_ symbol: String, color: Color = R9.mut) {
+        self.symbol = symbol
+        self.color = color
+    }
+
+    var body: some View {
+        Image(systemName: symbol)
+            .foregroundStyle(color)
+            .frame(minWidth: 24)
+            .accessibilityHidden(true)
+    }
+}
+
+/// A short action in a row or below an empty state: "Unlock", "Try again".
+struct R9SmallButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration) }
+
+    private struct Look: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            configuration.label
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(configuration.role == .destructive ? R9.bad : R9.fg)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 36)
+                .background(R9.raised, in: shape)
+                .overlay { shape.strokeBorder(R9.edge, lineWidth: 1) }
+                .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.45)
+                .frame(minHeight: 44)
+                .contentShape(.rect)
+        }
+    }
+}

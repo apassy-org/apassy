@@ -10,7 +10,7 @@ struct WatchtowerView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle("Watchtower")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await vault.refreshWatchtower() }
@@ -45,7 +45,7 @@ struct WatchtowerView: View {
     }
 
     private func list(_ report: WatchtowerReport) -> some View {
-        List {
+        R9Form {
             Section {
                 R9Identity(
                     symbol: "exclamationmark.shield.fill",

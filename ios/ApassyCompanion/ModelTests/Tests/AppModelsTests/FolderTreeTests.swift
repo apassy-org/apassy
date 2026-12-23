@@ -45,7 +45,7 @@ struct FolderTreeTests {
     func pathLabel() {
         #expect(tree.pathLabel(nil) == FolderTree.noFolder)
         #expect(FolderTree.noFolder == "No folder")
-        #expect(tree.pathLabel(billing) == "Acme › Billing")
+        #expect(tree.pathLabel(billing) == "Acme / Billing")
         #expect(tree.pathLabel(acme) == "Acme")
         #expect(tree.pathLabel("unknown") == "No folder")
     }
@@ -107,7 +107,7 @@ struct FolderTreeTests {
             row(5, "Loose"),
         ]
         let groups = tree.groups(items)
-        #expect(groups.map(\.title) == ["No folder", "Acme", "Acme › Billing", "Personal"])
+        #expect(groups.map(\.title) == ["No folder", "Acme", "Acme / Billing", "Personal"])
         #expect(groups.map(\.folder) == [nil, acme, billing, personal])
         #expect(groups[1].items.map(\.title) == ["Beta", "Zeta"])
         #expect(groups[0].id == "")
@@ -122,7 +122,7 @@ struct FolderTreeTests {
         let items = [both, row(2, "Loose")]
         #expect(tree.folders(of: both) == [billing, personal])
         #expect(tree.folder(of: both) == billing)
-        #expect(tree.places(of: both).map(\.title) == ["Acme › Billing", "Personal"])
+        #expect(tree.places(of: both).map(\.title) == ["Acme / Billing", "Personal"])
         #expect(tree.places(of: items[1]) == [FolderPlace(folder: nil, title: "No folder")])
         #expect(tree.count(acme, in: items) == 1)
         #expect(tree.count(personal, in: items) == 1)

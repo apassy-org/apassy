@@ -474,6 +474,10 @@ final class RootModel {
     /// covered is still there when the owner opens the move again.
     private func makeTransfer(vault: VaultModel) -> VaultTransferService? {
         guard let core = vault.service as? any VaultTransferCore else { return nil }
+        #if DEBUG && targetEnvironment(simulator)
+            // The preview reviews a move for the pictures of the design scenes only.
+            if vault.service is PreviewVaultService, !DesignScenes.isOn { return nil }
+        #endif
         let world = world
         let gone = VaultError(.locked, "The vault is locked.")
         return VaultTransferService(
@@ -503,6 +507,9 @@ final class RootModel {
             let empty = arguments.contains("-ApassyPreviewEmpty")
             SharedContainer.defaults.set(preview || empty, forKey: "ApassyPreviewVault")
             if empty { return PreviewVaultService(empty: true) }
+            #if DEBUG
+                if preview, DesignScenes.isOn { return DesignScenes.service() }
+            #endif
             if preview {
                 return PreviewVaultService(empty: false, unlocked: arguments.contains("-ApassyPreviewUnlocked"))
             }

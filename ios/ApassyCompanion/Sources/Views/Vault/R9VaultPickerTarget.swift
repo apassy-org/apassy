@@ -36,14 +36,14 @@ struct R9VaultTarget<Content: View>: View {
                     Label("Apassy cannot open this vault", systemImage: "exclamationmark.triangle")
                 } actions: {
                     Button("Try again") { Task { await activate() } }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(R9SmallButtonStyle())
                 }
             } else {
                 ProgressView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .onAppear {
             if pinned == nil { pinned = vault.vault?.id }
             isShown = true
@@ -106,7 +106,7 @@ struct R9VaultDestination<Content: View>: View {
         if known != nil, failure == nil {
             ProgressView()
         } else {
-            List {
+            R9Form {
                 Section {
                     ForEach(vault.openVaults) { open in
                         Button {
@@ -126,7 +126,7 @@ struct R9VaultDestination<Content: View>: View {
                         .accessibilityIdentifier("vault.destination.\(open.id)")
                     }
                 } header: {
-                    Text("Choose a vault")
+                    R9SectionHeader("Choose a vault")
                 } footer: {
                     if let failure {
                         Label(failure, systemImage: "exclamationmark.circle.fill").foregroundStyle(R9.bad)

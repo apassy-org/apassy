@@ -8,35 +8,25 @@ import SwiftUI
 
 // MARK: Identity
 
-/// The tile of an agent: its first letter on its color.
+/// The tile of an agent: its mark, or its first letter when Apassy does not know the agent.
 struct AgentAvatar: View {
     /// The name as the owner knows it (`AgentName.display`).
     let agent: String
     var large = false
 
-    @ScaledMetric(relativeTo: .headline) private var tileSize: CGFloat = 40
+    var body: some View { R9AgentMark(name: agent, size: large ? 64 : 40) }
+}
 
-    private static let known: [String: Color] = [
-        "Claude Code": Color(red: 0.85, green: 0.47, blue: 0.34),
-        "Codex": Color(red: 0.06, green: 0.64, blue: 0.50),
-        "T3 Code": R9.blue,
-    ]
-    private static let palette: [Color] = [R9.blue, .teal, .orange, .brown, .cyan]
+/// "Stripe · Payments" in the question of a request: "Allow Codex to use Stripe?", then "Payments"
+/// below it. The whole name is always on the screen.
+struct DecisionName {
+    let short: String
+    let rest: String?
 
-    private var color: Color {
-        if let color = Self.known[agent] { return color }
-        let sum = agent.unicodeScalars.reduce(0) { $0 + Int($1.value) }
-        return Self.palette[sum % Self.palette.count]
-    }
-
-    var body: some View {
-        let side: CGFloat = large ? 72 : min(tileSize, 64)
-        Text(verbatim: agent.first.map { String($0).uppercased() } ?? "?")
-            .font(.system(size: side * 0.42, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: side, height: side)
-            .background(color, in: .rect(cornerRadius: side / 4, style: .continuous))
-            .accessibilityHidden(true)
+    init(_ name: String) {
+        let parts = CredentialLooks.titleParts(name)
+        short = parts.name
+        rest = parts.rest
     }
 }
 
@@ -58,10 +48,9 @@ struct DecisionTileView: View {
         case .credential(let name):
             let style = ProviderTileStyle.of(provider: nil, title: name, kind: .custom)
             if case .kind = style.mark {
-                symbol("key.horizontal.fill")
+                symbol("key")
             } else {
-                // `ProviderTile` is 38 pt and grows with the text itself.
-                ProviderTile(style: style, scale: 40 / 38)
+                ProviderTile(style: style, size: 40)
             }
         case .symbol(let name):
             symbol(name)
@@ -90,13 +79,7 @@ struct DecisionHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 16) {
-                AgentAvatar(agent: agent)
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(R9.mut)
-                    .accessibilityHidden(true)
-                DecisionTileView(tile: tile)
-            }
+            R9RequestMarks(agent: agent) { DecisionTileView(tile: tile) }
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: sentence)
                     .font(.title3.weight(.semibold))
@@ -284,6 +267,31 @@ struct DecisionText: View {
     }
 }
 
+/// What the request is for, as its first line of text, with the name of the project in bold.
+struct DecisionPurpose: View {
+    let text: String
+    var project: String?
+
+    var body: some View {
+        Text(marked)
+            .font(.body)
+            .foregroundStyle(R9.fg)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel("Purpose: \(text)")
+    }
+
+    private var marked: AttributedString {
+        // Plain text of an agent: no Markdown is read from it.
+        var marked = AttributedString(text)
+        if let project, !project.isEmpty, let range = marked.range(of: project, options: .backwards) {
+            marked[range].font = .body.weight(.semibold)
+        }
+        return marked
+    }
+}
+
 /// The whole command as `CommandDisplay` writes it, and the folder where it runs.
 struct DecisionCommand: View {
     let line: String
@@ -341,13 +349,13 @@ struct DecisionPage<Content: View, Actions: View>: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsActions, !inline {
                 DecisionBar(content: actions)
                     .padding(.horizontal, R9.inset)
                     .padding(.bottom, 8)
-                    .background(R9.bg)
+                    .r9SurfaceBackground()
             }
         }
         .navigationTitle(title)

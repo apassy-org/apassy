@@ -1,13 +1,16 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// The sheet of the extension. Plain SwiftUI, no images: an extension has little memory.
+/// The sheet of the extension with the surfaces of the app (`R9Form`). Plain SwiftUI, no images: an
+/// extension has little memory.
 struct AutoFillRootView: View {
     @Bindable var model: AutoFillModel
 
     var body: some View {
         NavigationStack {
             content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(R9.bg)
                 .navigationTitle("Apassy")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -18,6 +21,7 @@ struct AutoFillRootView: View {
                     }
                 }
         }
+        .tint(R9.link)
     }
 
     @ViewBuilder
@@ -49,7 +53,7 @@ private struct MessageView: View {
             Text(text)
                 .multilineTextAlignment(.center)
             Button("Close", action: close)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(R9PrimaryButtonStyle())
         }
         .padding(32)
     }
@@ -61,7 +65,7 @@ private struct UnlockView: View {
     @FocusState private var passphraseFocused: Bool
 
     var body: some View {
-        Form {
+        R9Form {
             if model.canUseBiometry {
                 Section {
                     Button {
@@ -90,12 +94,11 @@ private struct UnlockView: View {
                 }
                 .disabled(model.busy || model.passphrase.isEmpty)
             } header: {
-                Text("Type the passphrase of “\(model.vaultName)”.")
-                    .textCase(nil)
+                R9SectionHeader("Type the passphrase of “\(model.vaultName)”.")
             } footer: {
                 if let message = model.unlockMessage {
                     Text(message)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(R9.bad)
                 }
             }
         }
@@ -113,33 +116,33 @@ private struct CandidateListView: View {
     var body: some View {
         let matches = model.filtered(model.matches)
         let others = model.filtered(model.others)
-        List {
+        R9Form {
             if let message = model.listMessage {
                 Text(message)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(R9.bad)
             }
             if !model.passkeyMatches.isEmpty || model.passkeyMessage != nil {
-                Section("Passkeys for \(model.host ?? "this website")") {
+                Section(r9: "Passkeys for \(model.host ?? "this website")") {
                     if let message = model.passkeyMessage {
                         Text(message)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     ForEach(model.passkeyMatches) { passkeyRow($0) }
                 }
             }
             if let host = model.host {
-                Section("Logins for \(host)") {
+                Section(r9: "Logins for \(host)") {
                     if matches.isEmpty {
                         Text("No login for this website.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     ForEach(matches) { row($0) }
                 }
             }
-            Section("All logins") {
+            Section(r9: "All logins") {
                 if others.isEmpty {
                     Text(model.search.isEmpty ? emptyText : "No login matches.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
                 ForEach(others) { row($0) }
             }
@@ -162,10 +165,10 @@ private struct CandidateListView: View {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(passkey.title)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(R9.fg)
                     Text(passkey.userName.isEmpty ? passkey.userDisplayName : passkey.userName)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
             } icon: {
                 Image(systemName: "person.badge.key")
@@ -180,16 +183,16 @@ private struct CandidateListView: View {
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(candidate.title)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(R9.fg)
                 if !candidate.username.isEmpty {
                     Text(candidate.username)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
                 if let website = candidate.website {
                     Text(website)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
             }
         }
@@ -202,7 +205,7 @@ private struct RegisterPasskeyView: View {
     @Bindable var model: AutoFillModel
 
     var body: some View {
-        Form {
+        R9Form {
             if let summary = model.registrationSummary {
                 Section {
                     LabeledContent("Website", value: summary.rpID)
@@ -210,8 +213,7 @@ private struct RegisterPasskeyView: View {
                         LabeledContent("Account", value: summary.userName)
                     }
                 } header: {
-                    Text("Save a passkey in “\(model.vaultName)”")
-                        .textCase(nil)
+                    R9SectionHeader("Save a passkey in “\(model.vaultName)”")
                 } footer: {
                     Text("Apassy keeps the key of the passkey in the vault and never shows it. It syncs with the vault.")
                 }
@@ -232,18 +234,18 @@ private struct RegisterPasskeyView: View {
                 .disabled(model.busy)
             }
             if !model.attachCandidates.isEmpty {
-                Section("Add to a login of this website") {
+                Section(r9: "Add to a login of this website") {
                     ForEach(model.attachCandidates) { login in
                         Button {
                             Task { await model.register(into: login) }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(login.title)
-                                    .foregroundStyle(.primary)
+                                    .foregroundStyle(R9.fg)
                                 if !login.subtitle.isEmpty {
                                     Text(login.subtitle)
                                         .font(.subheadline)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(R9.mut)
                                 }
                             }
                         }
@@ -253,7 +255,7 @@ private struct RegisterPasskeyView: View {
             }
             if let message = model.listMessage {
                 Text(message)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(R9.bad)
             }
         }
     }
@@ -268,7 +270,7 @@ private struct ConfigurationView: View {
             Text("Apassy can now fill your logins and sign in with your passkeys. Open Apassy and unlock your vault once, so iPhone can suggest them.")
                 .multilineTextAlignment(.center)
             Button("Done", action: done)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(R9PrimaryButtonStyle())
         }
         .padding(32)
     }

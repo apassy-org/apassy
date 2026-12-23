@@ -61,7 +61,7 @@ final class VaultTabsUITests: XCTestCase {
         app.buttons["New Credential"].tap()
         // LabeledContent combines the visible label and the menu's accessible label.
         let inheritedFolder = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folder,", "Acme › Billing")
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folder,", "Acme / Billing")
         ).firstMatch
         XCTAssertTrue(inheritedFolder.waitForExistence(timeout: 5))
         app.buttons["Login"].tap()
@@ -76,7 +76,7 @@ final class VaultTabsUITests: XCTestCase {
 
         assertItemDetail(app, title: title, username: username)
         let folder = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme › Billing")
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme / Billing")
         ).firstMatch
         XCTAssertTrue(app.buttons["Move…"].exists)
         // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
@@ -178,6 +178,12 @@ final class VaultTabsUITests: XCTestCase {
         field.tap()
         field.typeText("stripe")
         XCTAssertTrue(app.row("Stripe live key").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.row("Netflix").waitForNonExistence(timeout: 5))
+        // "Done" ends the search and goes back to the vault.
+        app.buttons["library.search.done"].tap()
+        XCTAssertTrue(app.row("OpenAI").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
+        XCTAssertFalse(app.showsSearchField)
     }
 
     /// Requests offers the next useful action without empty Suggestions sections.
@@ -232,12 +238,19 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(firstCredential.isHittable, "The root must show a credential before scrolling")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Watchtower")).firstMatch.exists)
         XCTAssertTrue(app.row("Acme, Folder").exists, "Folders are rows of the same list")
-        let credential = app.button(containing: "Stripe live key", "Acme › Billing")
+        let credential = app.button(containing: "Stripe live key", "Acme / Billing")
         for _ in 0..<4 where !credential.exists { app.swipeUp() }
         XCTAssertTrue(credential.exists)
         XCTAssertTrue(app.buttons["New Credential"].exists)
-        app.buttons["Folders and tools"].tap()
+        // The bar has Settings, the vaults, Refresh, and New Credential only; the folders and the tools are
+        // one row of Settings, which opens them on the Vault tab.
+        XCTAssertFalse(app.buttons["Folders and tools"].exists)
+        app.buttons["Settings"].tap()
+        let tools = app.buttons["Folders and tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        tools.tap()
         XCTAssertTrue(app.navigationBars["Folders and tools"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
         XCTAssertTrue(app.buttons["Watchtower"].exists)
     }
 
