@@ -1287,9 +1287,9 @@ impl ConnectAccount {
             return Ok(None);
         };
         let client = ConnectClient::new(&state.origin)?;
-        let signer = AccountSigner::open(store)?.ok_or(ConnectError::KeyLost)?;
+        let signer = AccountSigner::open(store)?.ok_or_else(|| store.missing())?;
         if signer.public_key_b64u() != state.public_key {
-            return Err(ConnectError::KeyLost);
+            return Err(store.missing());
         }
         Ok(Some(Self::build(client, state, path, Arc::new(signer))))
     }
@@ -1445,7 +1445,10 @@ impl ConnectAccount {
             return Ok(None);
         }
         let Some(signer) = AccountSigner::open(store)? else {
-            let _ = fs::remove_file(PendingRecovery::path(path));
+            // The key can be in another vault: the recovery waits for that vault.
+            if store.missing() == ConnectError::KeyLost {
+                let _ = fs::remove_file(PendingRecovery::path(path));
+            }
             return Ok(None);
         };
         let Some(pending) = PendingRecovery::load(path, None, &signer.public_key_b64u()) else {
@@ -1645,9 +1648,9 @@ impl ConnectAccount {
     /// sign-out. A missing key, or another key than the account file names, is
     /// [`ConnectError::KeyLost`].
     pub fn reopen_signer(&mut self, store: &dyn DeviceKeyStore) -> Result<(), ConnectError> {
-        let signer = AccountSigner::open(store)?.ok_or(ConnectError::KeyLost)?;
+        let signer = AccountSigner::open(store)?.ok_or_else(|| store.missing())?;
         if signer.public_key_b64u() != self.state.public_key {
-            return Err(ConnectError::KeyLost);
+            return Err(store.missing());
         }
         self.signer = Some(Arc::new(signer));
         Ok(())

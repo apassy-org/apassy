@@ -28,7 +28,7 @@ the app receives a state it does not know.
 
 ```text
 Account {
-  state: none|loading|locked|signed_out|unreachable|removed|old|open|unsupported,
+  state: none|loading|locked|signed_out|unreachable|other_vault|removed|old|open|unsupported,
   text: string|null, name, account_id, checked_at,
   plan: { id, name, status: none|pending|active|trialing|past_due|read_only|suspended, until, text, can_buy, can_manage }|null,
   devices: [{ id, name, this, added_at, seen_at, removable }],

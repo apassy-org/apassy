@@ -20,8 +20,8 @@
 //! with `key_source = 'account'` ([`Vault::set_account_relay_device`]). It holds no
 //! private key: [`RelayDevice::key_pkcs8`] is empty, [`RelayDevice::uses_account_key`]
 //! is true, and the account device key of this Mac (`crate::connect::AccountSigner`,
-//! one Keychain item outside every vault) signs its sign-ins and heads. The row keeps the
-//! public key of that account key, so a sync can check that the Keychain still holds the
+//! `schema39.rs`) signs its sign-ins and heads. The row keeps the
+//! public key of that account key, so a sync can check that this Mac still has the
 //! same key before it signs.
 
 use std::fmt;

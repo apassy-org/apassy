@@ -51,6 +51,11 @@ public extension AccountSnapshot {
                 } ?? "Try again when you are online.",
                 action: .refresh
             )
+        case "other_vault":
+            .init(
+                text: "The Apassy Connect key of this Mac is in a vault that is not open.",
+                instruction: "Unlock that vault first, then switch to the one you need.", action: .forget
+            )
         case "removed":
             .init(
                 text: "This Mac was removed from the account. Vaults stay here and do not sync.",

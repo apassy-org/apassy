@@ -185,8 +185,10 @@ codes, invites, and joins (`404`), which no device needs through Connect.
 
 The iPhone shows the plan only; it has no purchase, link, or price (connect-billing-v1 section 10).
 
-**The account device key** (connect-account-v1 section 5) is a software P-256 key in the Keychain of
-each Mac and iPhone (this device only, not synchronizable, behind Touch ID), not a Secure Enclave key yet.
+**The account device key** (connect-account-v1 section 5) is a software P-256 key, not a Secure Enclave key yet.
+On the Mac each vault that uses the account keeps it in a local table that never syncs (`device_secret`,
+[ADR 0052](../adr/0052-device-keys-in-the-vault.md)): the passphrase of the vault protects it, and a backup of
+the vault has it. On the iPhone it is a Keychain item (this device only, not synchronizable).
 On Linux it is a private file of the user (`connect/device-key` in the data directory, 0600, never a
 symlink, outside every vault; ADR 0045, "The Apassy Connect key on Linux"): another program of the
 same user can read it there and act at Connect as that computer without the app's owner checks, which
@@ -198,7 +200,7 @@ its one key and token; no part reads the key store on its own. It closes at a lo
 vault session, and when the auto-lock rule locks the vault at a screen lock or sleep. One step opens
 it without a vault: "Use a vault from another Mac › Apassy Connect" on the start screen, which the owner
 starts, and only while no vault is unlocked. The key is read once for that step, to join the account or
-list its vault stores: with Touch ID on the Mac; on Linux from the private file, with no prompt (ADR 0045:
+list its vault stores: on the Mac from memory after a switch from a vault that has it, or new for a join; on Linux from the private file, with no prompt (ADR 0045:
 the mode of the file protects it, not a check of Apassy, so another program of the same user can read it
 whether or not this step runs). Every way out of the step (another source of that screen, the start
 screen's home, a lock, a quit, or the first vault session, also of another vault than the one that the
@@ -208,13 +210,11 @@ already finishes opening. The one owner check of that step, taking the
 copy that a removed device left on a vault store, is Touch ID, or system authentication on Linux, bound
 to the session of the step: no unlocked vault holds a passphrase to check. A join of this device that
 waits keeps public values on disk (`connect/pending-join.json`, mode 0600: ids, names, keys, the link
-hash, the safety words; never the link code), so a restart can finish it after a late confirmation. On the Mac the Touch ID
-unlock reads the key with the vault's unlock key under one Touch ID (both items have the same access
-control); a passphrase unlock reads it with a Touch ID of its own. A Connect that cannot be reached never
+hash, the safety words; never the link code), so a restart can finish it after a late confirmation. On the Mac the key
+opens with the vault, without a prompt. Between a switch of vaults and the next unlock it stays in memory; a
+lock drops it. A key that a join on the start screen made stays in memory until the first vault opens. A Connect that cannot be reached never
 blocks the unlock: the session needs only the account file and the key, and each part shows its own
-"Connect unreachable". `apassy owner serve` opens no account session. A change of the Touch ID fingerprints deletes it: the device
-is then no longer a device of its account, and the owner adds it again from another device or
-recovers the account with the recovery code. The key and the vault rows that sign with it go only
+"Connect unreachable". `apassy owner serve` opens no account session. The key and the vault rows that sign with it go only
 when the owner confirms "Forget This Mac" (or iPhone, or Computer on Linux) on that device, after a revoke of it, a
 deletion, or Connect's signed-in answer that the device was removed. A refused sign-in, a missing
 answer, or a missing or unreadable account file removes nothing. Adding a device to a vault store

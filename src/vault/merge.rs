@@ -65,7 +65,7 @@ use super::sync::{
 use super::types::{SCHEMA_VERSION, VaultErrorKind, VaultResult, err};
 use super::{
     FOLDER_SCHEMA_VERSION, MAX_ITEM_EVENTS, TRUSTED_DEVICE_SCHEMA_VERSION, Vault, agents, history,
-    schema18, schema19, schema32, schema35, schema36, schema37, schema38,
+    schema18, schema19, schema32, schema35, schema36, schema37, schema38, schema39,
     verify_expected_columns_in,
 };
 
@@ -96,7 +96,7 @@ pub(super) const CHILD_TABLES: [&str; 11] = [
 
 /// Tables that stay on each Mac. A pushed copy keeps only the default companion setting, and a merge never
 /// reads them from another copy.
-pub const LOCAL_TABLES: [&str; 45] = [
+pub const LOCAL_TABLES: [&str; 46] = [
     "agent",
     "grant_rule",
     "activity",
@@ -142,6 +142,7 @@ pub const LOCAL_TABLES: [&str; 45] = [
     "cloud_run",
     "bouncer_host",
     "program_approval",
+    "device_secret",
 ];
 
 /// Tables whose rows sync. `vault_meta` syncs as the one row of the file; its token
@@ -221,7 +222,7 @@ pub(super) const OLDEST_UPGRADABLE_SCHEMA: i64 = super::RELAY_DEVICE_SCHEMA_VERS
 // Reserved-field conversion and [`keep_local_v18`]/[`keep_local_v19`] cover 16 to 19.
 // Schemas 20 through 23 add local state only, schema 24 only widens a `CHECK` of a
 // synced table, schema 25 only adds values of reserved item fields, schemas 26, 27, 28,
-// 29, 34, and 36 through 38 add local state only, [`keep_local_v32`] covers 32, and
+// 29, 34, and 36 through 39 add local state only, [`keep_local_v32`] covers 32, and
 // [`keep_local_v35`] covers 35; future synced schemas require another merge step.
 const _: () =
     assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == super::schema28::NODE_TRUST_SCHEMA_VERSION);
@@ -230,7 +231,7 @@ const _: () = assert!(super::schema29::PREVIOUS_SCHEMA_VERSION == OLDEST_UPGRADA
 /// The steps of the chain after the contiguous run of 16 to 28, in order. Numbers between
 /// them belong to no build (other plans hold them). A step that lands in a gap is added
 /// here with its own module.
-const LATER_SCHEMAS: [i64; 7] = [
+const LATER_SCHEMAS: [i64; 8] = [
     super::schema29::BOUNCER_HOST_SCHEMA_VERSION,
     super::schema32::SHORT_LIVED_SCHEMA_VERSION,
     super::schema34::ACCOUNT_KEY_SCHEMA_VERSION,
@@ -238,10 +239,11 @@ const LATER_SCHEMAS: [i64; 7] = [
     schema36::PROGRAM_APPROVAL_SCHEMA_VERSION,
     schema37::ANSWER_EXPIRY_SCHEMA_VERSION,
     super::schema38::VERSION,
+    schema39::VERSION,
 ];
-// The schema before this one is the last of the later steps before it.
+// Sync copies keep schema 37; the two steps after it are local.
 const _: () = assert!(LATER_SCHEMAS[5] == UPGRADABLE_SCHEMA);
-const _: () = assert!(LATER_SCHEMAS[6] == SCHEMA_VERSION);
+const _: () = assert!(LATER_SCHEMAS[7] == SCHEMA_VERSION);
 
 /// Whether a merge, a check, or an adoption takes a copy of `version`: this schema or
 /// one of the earlier schemas that it upgrades. A number between two steps of the chain
@@ -1445,6 +1447,8 @@ pub(super) fn strip_attached(conn: &mut Connection, alias: &str) -> VaultResult<
     )
     .map_err(storage)?;
     tx.execute_batch(&schema38::remove_local_schema_sql(alias))
+        .map_err(storage)?;
+    tx.execute_batch(&schema39::remove_local_schema_sql(alias))
         .map_err(storage)?;
     tx.execute_batch(&format!(
         "UPDATE {alias}.vault_meta SET schema_version = {SYNC_COPY_SCHEMA_VERSION} WHERE id = 1;

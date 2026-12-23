@@ -13,9 +13,9 @@
 //!
 //! What the seal protects: a sealed file without the master key opens nothing (a copy of
 //! one file, a backup without the key), and a value opens only in its context. With the
-//! key in the Keychain (`crate::node::master_key::KeySource::Keychain`) that holds for
+//! key in the vault (`crate::node::master_key::KeySource::Protected`) that holds for
 //! every reader of the node directory. When the key is the 0600 file `master.key` of the
-//! node directory itself (`KeySource::File`: a build without the Keychain, or a Linux
+//! node directory itself (`KeySource::File`: a build without a protected place, or a Linux
 //! node without `systemd-creds`), it sits beside the files that it seals, so whoever
 //! reads that directory as this user (the user's own programs, root, a backup of the
 //! whole directory) reads the key too and opens them: there the file modes keep other

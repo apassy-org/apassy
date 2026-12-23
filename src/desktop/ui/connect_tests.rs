@@ -1862,7 +1862,7 @@ fn mac_connect_texts_are_unchanged() {
         ),
         (
             ConnectError::KeychainUnavailable,
-            "The Keychain is not available to this build. Apassy Connect works only in Apassy.app.",
+            "This build of Apassy cannot use Apassy Connect. Use the installed Apassy app.",
         ),
         (
             ConnectError::Cancelled,

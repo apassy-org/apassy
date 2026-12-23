@@ -379,12 +379,15 @@ impl Host {
         self.set_waker(waker);
         self.connect_origin = options.connect.origin_override().map(str::to_owned);
         self.configure_connect(
-            options.connect.store(&options.data_dir),
+            options
+                .connect
+                .store(&options.data_dir, &self.session.shared_vault()),
             Some(options.data_dir.clone()),
         );
         self.node = NodeFlows::platform(
             options.node.clone(),
             self.connect_session(),
+            &self.session.shared_vault(),
             &options.data_dir,
         );
         self.sync.services = options.services;
@@ -572,6 +575,7 @@ impl Host {
         // The node records the end of its sessions while the vault is still open.
         self.record_remote_sessions_before_lock();
         self.stop_node();
+        self.connect.drop_carried_key();
         self.lock_ending_runs(ENDED_BY_LOCK)
     }
 

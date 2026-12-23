@@ -40,12 +40,13 @@ pub(super) fn add_schema_v37(tx: &Transaction<'_>) -> VaultResult<()> {
 #[cfg(test)]
 pub(super) fn downgrade_sql() -> String {
     format!(
-        "{} DROP TABLE answer_clock;
+        "{} {} DROP TABLE answer_clock;
          DELETE FROM owner_answer WHERE expires_at IS NOT NULL OR unlock_id IS NOT NULL;
          ALTER TABLE owner_answer DROP COLUMN unlock_id;
          ALTER TABLE owner_answer DROP COLUMN expires_at;
          UPDATE vault_meta SET schema_version = {PREVIOUS_SCHEMA_VERSION} WHERE id = 1;
          PRAGMA user_version = {PREVIOUS_SCHEMA_VERSION};",
+        super::schema39::remove_local_schema_sql("main"),
         super::schema38::remove_local_schema_sql("main")
     )
 }

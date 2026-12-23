@@ -48,7 +48,7 @@ pub(super) const SCHEMA_V13_COLUMNS: [&str; 1] = [
 /// A device name in the sync record has at most this many bytes.
 pub const MAX_DEVICE_NAME_BYTES: usize = 64;
 
-/// Schema 38 adds only local state. Whole-vault sync copies still use schema 37.
+/// Schemas 38 and 39 add only local state. Whole-vault sync copies still use schema 37.
 pub(super) const SYNC_COPY_SCHEMA_VERSION: i64 = super::schema37::ANSWER_EXPIRY_SCHEMA_VERSION;
 
 /// The sync record of a vault. It has no secret. Only an unlocked vault, or a copy

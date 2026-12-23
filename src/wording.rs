@@ -535,7 +535,7 @@ macro_rules! connect_key_lost {
 #[macro_export]
 macro_rules! connect_key_unavailable {
     () => {
-        "The Keychain is not available to this build. Apassy Connect works only in Apassy.app."
+        "This build of Apassy cannot use Apassy Connect. Use the installed Apassy app."
     };
 }
 /// On Linux: the data folder of Apassy is not usable.
@@ -644,7 +644,7 @@ mod tests {
                 "⌘⇧H",
                 "⇧⌘M",
                 "This Mac can no longer use its Apassy Connect key. Add this Mac again from another device, or recover the account.",
-                "The Keychain is not available to this build. Apassy Connect works only in Apassy.app.",
+                "This build of Apassy cannot use Apassy Connect. Use the installed Apassy app.",
                 "Authentication was cancelled. Try again to continue.",
             ]
         );

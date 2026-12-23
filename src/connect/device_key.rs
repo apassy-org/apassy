@@ -1,19 +1,13 @@
 //! The account device key of this Mac (contract connect-account-v1 section 5, plan s7
 //! decision 2, plan 0035 I-1).
 //!
-//! One P-256 key for each physical device, made on the device and kept outside every
-//! vault: one key for all vaults of this Mac. On the Mac it is a Keychain generic
-//! password, account [`KEYCHAIN_ACCOUNT`], through the signed helper
-//! ([`NativeHelper::keychain_store`]). New keys stay on this device and allow Touch ID
-//! or the Mac login password. Older keys retain their original Touch ID protection.
-//! The item holds the PKCS#8 document of `ring`. Apassy reads it once per session
-//! and keeps the [`AccountSigner`] in memory, erased on drop. It never goes into a
-//! vault, a file, a log, or a request: Connect sees only the public key.
-//!
-//! The Keychain helper has no Secure Enclave key operation today (it stores and reads
-//! generic passwords only), so the key is not hardware-bound yet. When the helper gains a
-//! Secure Enclave `sign`, [`DeviceKeyStore`] is the seam: a store that signs inside the
-//! Enclave replaces the read, and the allow-list of [`AccountSigner::sign`] stays.
+//! One P-256 key for each physical device, made on the device: one key for all vaults of
+//! this Mac. On the Mac the open vault keeps it in a local table that never syncs
+//! ([`super::vault_key`], ADR 0052). Before, it was a Keychain item, account
+//! [`KEYCHAIN_ACCOUNT`]; [`KeychainDeviceKeyStore`] stays to move that item into the vault.
+//! The value is the PKCS#8 document of `ring`. Apassy reads it once per session and keeps
+//! the [`AccountSigner`] in memory, erased on drop. It never goes into a sync copy, a log,
+//! or a request: Connect sees only the public key.
 //!
 //! The key signs **only** messages that begin with one of the twelve ECDSA tags of
 //! sections 5 and 16 ([`SIGNING_TAGS`]), each followed by its separator (`0x00`, or `\n` for the
@@ -21,15 +15,12 @@
 //! free Connect (`apassy-relay connect v1`) and of the entitlement token, which only
 //! Connect signs.
 //!
-//! When the helper says `keychain_unavailable` (a development build without a
-//! provisioning profile) there is no account key: unlike the node key, it has no file
-//! fallback, because it is the identity of this Mac at Connect. Linux keeps the key in a
-//! private file of the user instead ([`super::key_file::FileKeyStore`]).
+//! Linux keeps the key in a private file of the user ([`super::key_file::FileKeyStore`]).
 //!
-//! The vault unlock opens the one account session of the app (`super::session`): the
-//! Touch ID unlock reads this key together with the vault's unlock key, under one Touch
-//! ID when the Keychain permits it ([`DeviceKeyStore::keychain_account`]). A passphrase
-//! unlock reads the account key with a separate macOS authentication prompt.
+//! The vault unlock opens the one account session of the app (`super::session`), without a
+//! prompt of its own. Only the move from the Keychain can ask once: a Touch ID unlock reads
+//! the old item under the same Touch ID ([`DeviceKeyStore::keychain_account`]), and a
+//! passphrase unlock shows the macOS prompt.
 
 use std::fmt;
 use std::sync::Mutex;
@@ -42,8 +33,8 @@ use crate::sync::{DeviceKey, HeadFields, SignedHead, encode_b64u, sha256_hex};
 
 /// The Keychain account of the account device key.
 pub const KEYCHAIN_ACCOUNT: &str = "connect-account-device-key";
-/// The reason macOS shows when reading the key.
-const READ_REASON: &str = "Apassy signs in to Apassy Connect with the key of this Mac.";
+/// Completes the macOS sentence "Apassy is trying to …", which ends with its own period.
+const READ_REASON: &str = "move the Apassy Connect key of this Mac into your vault";
 
 /// `POST /v1/account`.
 pub const ACCOUNT_TAG: &str = "apassy-connect account v1";
@@ -345,6 +336,16 @@ pub trait DeviceKeyStore: Send + Sync {
     fn keychain_account(&self) -> Option<&'static str> {
         None
     }
+    /// Why an account file has no key here.
+    fn missing(&self) -> ConnectError {
+        ConnectError::KeyLost
+    }
+    /// Keep the key of the account that a Touch ID unlock read from the Keychain.
+    fn adopt(&self, _pkcs8: &[u8]) {}
+    /// The owner leaves the open vault for another one: keep its key for that vault.
+    fn carry(&self) {}
+    /// A lock: forget a key of [`Self::carry`].
+    fn drop_carried(&self) {}
 }
 
 /// The Keychain through the signed helper of the app.

@@ -266,6 +266,7 @@ impl Host {
         // The node records the end of its sessions while the vault is open.
         self.record_remote_sessions_before_lock();
         self.stop_node();
+        self.connect_session().carry_key();
         let released = self.release_active_vault();
         // The slot is empty now, so this ends the services and has no vault to lock.
         let _ = self.lock_ending_runs(ENDED_BY_SWITCH);
@@ -305,6 +306,7 @@ impl Host {
             self.record_remote_sessions_before_lock();
             self.stop_node();
         }
+        self.connect_session().carry_key();
         self.lock_ending_runs(ENDED_BY_SWITCH)
     }
 

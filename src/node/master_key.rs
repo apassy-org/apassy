@@ -1,16 +1,19 @@
 //! The master key of the node (ADR 0037, cloud slice, decision 1).
 //!
-//! One 32-byte key for each Mac user opens the files of the node. It lives in a
-//! Keychain generic password, account [`KEYCHAIN_ACCOUNT`], through the signed helper
-//! (`NativeHelper::keychain_store`: this device only, not synchronizable, and behind
-//! Touch ID). When the helper says `keychain_unavailable` (a development build without
-//! a provisioning profile), the key is the file [`KEY_FILE`] in the node directory, mode
+//! One 32-byte key for each user of the computer opens the files of the node. On the Mac
+//! the open vault keeps it in a local table that never syncs ([`VaultKeys`], ADR 0052), so
+//! a start of the node asks for nothing. Before, it was a Keychain item, account
+//! [`KEYCHAIN_ACCOUNT`]; [`KeychainStore`] stays to move that item into the vault. Without
+//! a protected place (Linux), the key is the file [`KEY_FILE`] in the node directory, mode
 //! 0600, and [`KeySource::File`] tells the owner. That file sits beside the files that
 //! the key seals, so it protects them only by the file modes (`crate::net::sealed_key`,
 //! "What the seal protects").
 //!
-//! A key file that moved into the Keychain is removed, and a failed removal is an
-//! error, not a Keychain success. A plaintext file left beside a Keychain key (a crash
+//! One node serves all vaults of the Mac. A vault without the key never starts a new node
+//! in place of the old one: the start fails with `node_key_in_other_vault`.
+//!
+//! A key file that moved into the vault is removed, and a failed removal is an
+//! error, not a success. A plaintext file left beside a protected key (a crash
 //! between the two steps, or a removal that failed) is removed at the next start only
 //! when it holds the same key; any other `master.key` stays, and the node does not start
 //! until the owner moves it away (`key_mixed_state`).
@@ -25,10 +28,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use std::sync::{Arc, PoisonError};
+
 use zeroize::Zeroizing;
 
 use super::backend::{NodeError, NodeSecret};
+use crate::broker::SharedVault;
 use crate::native::{HelperErrorCode, KeychainSecret, NativeError, NativeHelper};
+use crate::vault::{DeviceSecret, Vault, VaultResult};
 
 /// The Keychain account of the key.
 pub const KEYCHAIN_ACCOUNT: &str = "node-master-key";
@@ -37,14 +44,16 @@ pub const KEY_FILE: &str = "master.key";
 /// The relay file of a node. A new key next to it means the old node cannot be opened.
 const NODE_FILE: &str = "relay.db";
 const KEY_BYTES: usize = 32;
-/// The text of the Touch ID prompt.
-const READ_REASON: &str = "Apassy opens its node for your cloud agents.";
+/// Completes the macOS sentence "Apassy is trying to …", which ends with its own period.
+const READ_REASON: &str = "move the key of its node for cloud agents into your vault";
 
 /// Why a key store gave no key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyStoreError {
-    /// The Keychain cannot be used by this build: use the file.
+    /// There is no protected place in this build: use the file.
     Unavailable,
+    /// The key was there and cannot be read any more (the fingerprints changed).
+    Lost,
     /// The owner cancelled Touch ID. Nothing changes.
     Cancelled,
     /// Another failure. The text has no secret.
@@ -57,6 +66,16 @@ pub trait KeyStore: Send + Sync {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError>;
     /// Store `key`, replacing an earlier one.
     fn store(&self, key: &[u8]) -> Result<(), KeyStoreError>;
+    /// Delete the key.
+    fn delete(&self) -> Result<(), KeyStoreError> {
+        Ok(())
+    }
+    /// The key of the running app opened the node: keep it for the open vault too.
+    fn share(&self, _key: &[u8]) {}
+    /// Whether another place of this kind can hold the key when this one has none.
+    fn has_others(&self) -> bool {
+        false
+    }
 }
 
 /// The Keychain through the signed helper of the app.
@@ -90,14 +109,14 @@ impl KeyStore for KeychainStore {
         if state.biometry_changed {
             // The item cannot be read any more: the fingerprints changed. A new node.
             let _ = self.helper.keychain_delete(KEYCHAIN_ACCOUNT);
-            return Ok(None);
+            return Err(KeyStoreError::Lost);
         }
         match self.helper.keychain_read(KEYCHAIN_ACCOUNT, READ_REASON) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret.expose().to_vec()))),
             Err(error) if error.code() == Some(HelperErrorCode::NotFound) => Ok(None),
             Err(error) if error.code() == Some(HelperErrorCode::BiometryChanged) => {
                 let _ = self.helper.keychain_delete(KEYCHAIN_ACCOUNT);
-                Ok(None)
+                Err(KeyStoreError::Lost)
             }
             Err(error) => Err(keychain_error(&error)),
         }
@@ -109,6 +128,79 @@ impl KeyStore for KeychainStore {
         self.helper
             .keychain_store(KEYCHAIN_ACCOUNT, &secret)
             .map_err(|error| keychain_error(&error))
+    }
+
+    fn delete(&self) -> Result<(), KeyStoreError> {
+        self.helper
+            .keychain_delete(KEYCHAIN_ACCOUNT)
+            .map(|_| ())
+            .map_err(|error| keychain_error(&error))
+    }
+}
+
+/// The key in the open vault, moved once from `old` (ADR 0052).
+pub struct VaultKeys {
+    vault: SharedVault,
+    old: Option<Arc<dyn KeyStore>>,
+}
+
+impl VaultKeys {
+    pub fn new(vault: SharedVault, old: Option<Arc<dyn KeyStore>>) -> Self {
+        Self { vault, old }
+    }
+
+    /// Run `work` with the open vault. The caller holds no vault lock.
+    fn with<T>(&self, work: impl FnOnce(&mut Vault) -> VaultResult<T>) -> Result<T, KeyStoreError> {
+        let mut slot = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = slot
+            .as_mut()
+            .filter(|vault| !vault.is_locked())
+            .ok_or_else(|| KeyStoreError::Failed("the vault is locked".to_owned()))?;
+        work(vault)
+            .map_err(|_| KeyStoreError::Failed("the vault cannot keep the node key".to_owned()))
+    }
+}
+
+impl KeyStore for VaultKeys {
+    fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
+        if let Some(key) = self.with(|vault| vault.device_secret(DeviceSecret::NodeKey))? {
+            return Ok(Some(key));
+        }
+        let Some(old) = &self.old else {
+            return Ok(None);
+        };
+        // macOS can ask the owner here: the vault is not held.
+        match old.read() {
+            Ok(Some(key)) => {
+                self.store(&key)?;
+                // A failed delete leaves an unused item, never a node without its key.
+                let _ = old.delete();
+                Ok(Some(key))
+            }
+            Ok(None) | Err(KeyStoreError::Unavailable) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn store(&self, key: &[u8]) -> Result<(), KeyStoreError> {
+        self.with(|vault| vault.set_device_secret(DeviceSecret::NodeKey, key))
+    }
+
+    fn share(&self, key: &[u8]) {
+        let _ = self.with(|vault| {
+            let same = vault
+                .device_secret(DeviceSecret::NodeKey)?
+                .is_some_and(|kept| same_key(&kept, key));
+            if same {
+                Ok(())
+            } else {
+                vault.set_device_secret(DeviceSecret::NodeKey, key)
+            }
+        });
+    }
+
+    fn has_others(&self) -> bool {
+        true
     }
 }
 
@@ -129,8 +221,9 @@ impl KeyStore for NoKeychain {
 /// Where the key came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
-    Keychain,
-    /// The 0600 file: the Keychain is unavailable to this build. The UI says so.
+    /// The vault on the Mac.
+    Protected,
+    /// The 0600 file: this build has no protected place. The UI says so.
     File,
 }
 
@@ -156,6 +249,17 @@ fn hex(bytes: &[u8]) -> Zeroizing<String> {
         text.push(char::from(b"0123456789abcdef"[usize::from(byte & 0x0f)]));
     }
     text
+}
+
+/// The bytes of a key in hex ([`MasterKey::secret`]).
+pub(super) fn raw_key(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if text.len() != KEY_BYTES * 2 || !text.is_ascii() {
+        return None;
+    }
+    (0..KEY_BYTES)
+        .map(|at| u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).ok())
+        .collect::<Option<Vec<u8>>>()
+        .map(Zeroizing::new)
 }
 
 fn fresh_key() -> Result<Zeroizing<Vec<u8>>, NodeError> {
@@ -305,7 +409,7 @@ fn mixed(path: &Path, why: &str) -> NodeError {
     node_error(
         "key_mixed_state",
         format!(
-            "The node key is in the Keychain, but the plaintext key file {} {why}",
+            "The node key is in your vault, but the plaintext key file {} {why}",
             path.display()
         ),
     )
@@ -353,7 +457,7 @@ fn remove_plain(path: &Path, id: FileId, unlink: Unlink<'_>) -> Result<(), NodeE
     Ok(())
 }
 
-/// At a start with the key in the Keychain: a `master.key` left beside it is removed
+/// At a start with the key in the store: a `master.key` left beside it is removed
 /// when it holds the same key. Anything else there is refused and left as it is.
 fn clear_leftover(path: &Path, key: &[u8], unlink: Unlink<'_>) -> Result<(), NodeError> {
     let plain = match read_plain(path) {
@@ -418,9 +522,9 @@ fn retire(dir: &Path) -> Result<Option<PathBuf>, NodeError> {
     Ok(Some(lost))
 }
 
-/// The key of the node in `dir`, made at the first start: from the Keychain, or from
-/// the file when the Keychain is unavailable. A key file of an earlier fallback moves
-/// into the Keychain once the Keychain works.
+/// The key of the node in `dir`, made at the first start: from the protected store, or from
+/// the file when there is none. A key file of an earlier fallback moves into the store
+/// once there is one.
 pub fn open_key(store: &dyn KeyStore, dir: &Path) -> Result<MasterKey, NodeError> {
     open_key_with(store, dir, &|path| fs::remove_file(path))
 }
@@ -437,30 +541,42 @@ fn open_key_with(
             clear_leftover(&file, &key, unlink)?;
             Ok(MasterKey {
                 secret: NodeSecret::new(hex(&key).to_string()),
-                source: KeySource::Keychain,
+                source: KeySource::Protected,
                 retired: None,
             })
         }
-        Ok(_) => {
+        read @ (Ok(_) | Err(KeyStoreError::Lost)) => {
             if let Some(plain) = read_key_file(&file)? {
                 store
                     .store(&plain.bytes)
                     .map_err(|error| store_error(&error))?;
-                // The Keychain has the key now. The plaintext copy must go: a failed
-                // removal is no Keychain success, and the next start retries it.
+                // The store has the key now. The plaintext copy must go: a failed
+                // removal is no success, and the next start retries it.
                 remove_plain(&file, plain.id, unlink)?;
                 return Ok(MasterKey {
                     secret: NodeSecret::new(hex(&plain.bytes).to_string()),
-                    source: KeySource::Keychain,
+                    source: KeySource::Protected,
                     retired: None,
                 });
+            }
+            if read.is_ok()
+                && store.has_others()
+                && fs::symlink_metadata(dir.join(NODE_FILE)).is_ok()
+            {
+                return Err(node_error(
+                    "node_key_in_other_vault",
+                    format!(
+                        "Another vault on this Mac keeps the node key. Unlock that vault, then switch to this one. If you no longer have that vault, move the folder {} away; Apassy then starts an empty node.",
+                        dir.display()
+                    ),
+                ));
             }
             let key = fresh_key()?;
             store.store(&key).map_err(|error| store_error(&error))?;
             let retired = retire(dir)?;
             Ok(MasterKey {
                 secret: NodeSecret::new(hex(&key).to_string()),
-                source: KeySource::Keychain,
+                source: KeySource::Protected,
                 retired,
             })
         }
@@ -489,12 +605,11 @@ fn store_error(error: &KeyStoreError) -> NodeError {
     match error {
         KeyStoreError::Cancelled => node_error(
             "cancelled",
-            "Touch ID was cancelled, so the node did not start.",
+            "macOS did not give the node key, so the node did not start.",
         ),
-        KeyStoreError::Unavailable => node_error(
-            "key_failed",
-            "The Keychain is not available for the node key.",
-        ),
+        KeyStoreError::Unavailable | KeyStoreError::Lost => {
+            node_error("key_failed", "The node key is not available.")
+        }
         KeyStoreError::Failed(text) => node_error(
             "key_failed",
             format!("The node key is not available: {text}"),
@@ -545,6 +660,11 @@ pub(crate) mod tests {
             *self.key.lock().unwrap() = Some(key.to_vec());
             Ok(())
         }
+
+        fn delete(&self) -> Result<(), KeyStoreError> {
+            *self.key.lock().unwrap() = None;
+            Ok(())
+        }
     }
 
     #[test]
@@ -553,7 +673,7 @@ pub(crate) mod tests {
         let node = dir.path().join("node");
         let keys = FakeKeys::empty();
         let first = open_key(&keys, &node).unwrap();
-        assert_eq!(first.source, KeySource::Keychain);
+        assert_eq!(first.source, KeySource::Protected);
         assert_eq!(first.retired, None);
         assert_eq!(first.secret.expose().len(), 64);
         assert!(!node.join(KEY_FILE).exists());
@@ -585,7 +705,7 @@ pub(crate) mod tests {
         fs::set_permissions(node.join(KEY_FILE), fs::Permissions::from_mode(0o600)).unwrap();
         let keychain = FakeKeys::empty();
         let moved = open_key(&keychain, &node).unwrap();
-        assert_eq!(moved.source, KeySource::Keychain);
+        assert_eq!(moved.source, KeySource::Protected);
         assert_eq!(moved.secret.expose(), first.secret.expose());
         assert!(!node.join(KEY_FILE).exists());
     }
@@ -624,7 +744,7 @@ pub(crate) mod tests {
         assert_eq!(again.code, "key_mixed_state");
         // A start that can remove it opens the node with the key and removes the file.
         let opened = open_key(&keys, &node).unwrap();
-        assert_eq!(opened.source, KeySource::Keychain);
+        assert_eq!(opened.source, KeySource::Protected);
         assert_eq!(opened.secret.expose(), &*hex(&key));
         assert!(!node.join(KEY_FILE).exists());
     }
@@ -642,7 +762,7 @@ pub(crate) mod tests {
             let keys = FakeKeys::empty();
             *keys.key.lock().unwrap() = Some(key.to_vec());
             let opened = open_key(&keys, &node).unwrap();
-            assert_eq!(opened.source, KeySource::Keychain);
+            assert_eq!(opened.source, KeySource::Protected);
             assert_eq!(opened.secret.expose(), &*hex(&key));
             assert!(!node.join(KEY_FILE).exists(), "mode {mode:o}");
         }
@@ -726,5 +846,70 @@ pub(crate) mod tests {
         assert!(lost.join(NODE_FILE).exists());
         assert!(!node.join(NODE_FILE).exists());
         assert!(node.is_dir());
+    }
+
+    const PASS: &str = "synthetic-node-key-pass";
+
+    fn shared(dir: &Path, name: &str) -> SharedVault {
+        let mut vault = Vault::create(&dir.join(name), PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        Arc::new(Mutex::new(Some(vault)))
+    }
+
+    #[test]
+    fn the_keychain_key_moves_into_the_vault_and_the_node_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let old = Arc::new(FakeKeys::empty());
+        let first = open_key(old.as_ref(), &node).unwrap();
+        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let vault = shared(dir.path(), "a.db");
+        let keys = VaultKeys::new(vault.clone(), Some(old.clone()));
+        let moved = open_key(&keys, &node).unwrap();
+        assert_eq!(moved.secret.expose(), first.secret.expose());
+        assert_eq!(moved.retired, None);
+        assert!(old.key.lock().unwrap().is_none(), "deleted after the copy");
+        // The vault alone opens the node now.
+        let again = open_key(&VaultKeys::new(vault, None), &node).unwrap();
+        assert_eq!(again.secret.expose(), first.secret.expose());
+    }
+
+    #[test]
+    fn a_vault_without_the_key_never_replaces_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        let first = open_key(&VaultKeys::new(shared(dir.path(), "a.db"), None), &node).unwrap();
+        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let other = VaultKeys::new(shared(dir.path(), "b.db"), None);
+        let error = open_key(&other, &node).unwrap_err();
+        assert_eq!(error.code, "node_key_in_other_vault");
+        assert!(node.join(NODE_FILE).exists());
+        assert!(other.read().unwrap().is_none(), "no new key");
+        // A switch from the vault that has the key gives it to this one.
+        other.share(&raw_key(first.secret.expose()).unwrap());
+        let opened = open_key(&other, &node).unwrap();
+        assert_eq!(opened.secret.expose(), first.secret.expose());
+    }
+
+    #[test]
+    fn a_lost_keychain_key_starts_an_empty_node_and_a_locked_vault_starts_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        ensure_private_dir(&node).unwrap();
+        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let vault = shared(dir.path(), "a.db");
+        vault.lock().unwrap().as_mut().unwrap().lock().unwrap();
+        let lost = Arc::new(FakeKeys::failing(KeyStoreError::Lost));
+        let keys = VaultKeys::new(vault.clone(), Some(lost));
+        assert_eq!(open_key(&keys, &node).unwrap_err().code, "key_failed");
+        assert!(node.join(NODE_FILE).exists());
+        vault
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .unlock(PASS)
+            .unwrap();
+        assert!(open_key(&keys, &node).unwrap().retired.is_some());
     }
 }

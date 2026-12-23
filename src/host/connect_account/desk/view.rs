@@ -78,6 +78,12 @@ impl State {
                 "unreachable",
                 Some("Apassy cannot read the account file. Try again."),
             ),
+            (_, _, SessionState::Removed(ConnectError::KeyInOtherVault)) => (
+                "other_vault",
+                Some(
+                    "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need.",
+                ),
+            ),
             (_, _, SessionState::Removed(_)) => (
                 "removed",
                 Some("This Mac was removed from the account. Vaults stay here and do not sync."),
