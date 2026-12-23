@@ -271,6 +271,7 @@ mod tests {
     /// `plan` may differ, and Rust must send one there (so the list stays exact).
     const PLAN_LEFT_OUT: &[&str] = &[
         "account_open",
+        "account_other_vault",
         "account_removed",
         "account_unreachable",
         "flow_checkout_open_url",
