@@ -363,7 +363,7 @@ struct R9RequestFilterBar: View {
             .help("Search Requests (⌘F)")
             .accessibilityLabel("Search requests")
             if isSearching {
-                TextField("Search requests", text: Binding(get: { filters.query }, set: setQuery))
+                TextField("Search requests", text: Binding(get: { filters.query }, set: { setQuery($0) }))
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(R9.fg)
