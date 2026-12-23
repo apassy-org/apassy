@@ -199,11 +199,18 @@ fn fixture_with(sync: Option<Value>) -> Fixture {
             kind: CredentialKind::Login,
             notes: String::new(),
             tags: vec![],
-            fields: vec![Field {
-                name: "password".into(),
-                value: SecretValue::new(SECRET.into()),
-                secret: true,
-            }],
+            fields: vec![
+                Field {
+                    name: "username".into(),
+                    value: SecretValue::new("synthetic-user".into()),
+                    secret: false,
+                },
+                Field {
+                    name: "password".into(),
+                    value: SecretValue::new(SECRET.into()),
+                    secret: true,
+                },
+            ],
         })
         .unwrap();
     drop(vault);
