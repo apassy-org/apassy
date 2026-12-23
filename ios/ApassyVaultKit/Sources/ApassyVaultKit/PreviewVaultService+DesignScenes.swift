@@ -32,7 +32,6 @@
                     id: DesignScenes.family, name: "Family", relayURL: nil, teamID: nil, deviceID: nil,
                     addedAt: 1_791_000_002, syncSource: nil),
             ]
-            store.beside = [DesignScenes.personal]
             store.contents[DesignScenes.studio] = Self.studioContents(seconds)
             store.contents[DesignScenes.personal] = Self.personalContents(seconds)
             store.contents[DesignScenes.family] = PreviewVaultContents()

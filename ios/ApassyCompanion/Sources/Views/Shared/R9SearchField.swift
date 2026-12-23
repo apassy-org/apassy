@@ -17,6 +17,8 @@ struct R9SearchField: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         HStack(spacing: 8) {
             NativeSearchField(text: $text, isEditing: $isEditing, prompt: prompt)
+                // Its own height: without this it takes every point that the list offers.
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
                 .background(R9.raised, in: shape)

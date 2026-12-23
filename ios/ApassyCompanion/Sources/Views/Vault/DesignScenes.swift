@@ -1,6 +1,27 @@
 #if DEBUG && targetEnvironment(simulator)
     import ApassyVaultKit
-    import Foundation
+    import UIKit
+
+    /// The look of the running app for the pictures of the UI tests: they post a Darwin notification
+    /// with its name (`setAppearance`). `XCUIDevice.appearance` changes nothing on a GitHub runner.
+    enum PreviewAppearance {
+        static func follow() {
+            for name in ["dark", "light"] {
+                CFNotificationCenterAddObserver(
+                    CFNotificationCenterGetDarwinNotifyCenter(), nil,
+                    { _, _, name, _, _ in
+                        let dark = name.map { ($0.rawValue as String).hasSuffix("dark") } ?? false
+                        Task { @MainActor in PreviewAppearance.apply(dark: dark) }
+                    }, "com.wydrox.apassy.preview.\(name)" as CFString, nil, .deliverImmediately)
+            }
+        }
+
+        @MainActor private static func apply(dark: Bool) {
+            for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+                for window in scene.windows { window.overrideUserInterfaceStyle = dark ? .dark : .light }
+            }
+        }
+    }
 
     /// `-ApassyPreviewScenes design`: the data of the agreed design (R9), for the pictures of the UI
     /// tests. A Simulator build only; every value is synthetic, and nothing leaves the process.

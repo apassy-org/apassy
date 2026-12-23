@@ -101,7 +101,15 @@ extension XCUIApplication {
         buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Username", username)).firstMatch
     }
 
-    /// Wait until the screen shows the appearance of the Simulator. It looks at a strip near the lower
+    /// Change the look of the running app (`PreviewAppearance`) and wait for it. True when it shows.
+    func setAppearance(dark: Bool) -> Bool {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName("com.wydrox.apassy.preview.\(dark ? "dark" : "light")" as CFString), nil, nil, true)
+        return waitForAppearance(dark: dark)
+    }
+
+    /// Wait until the screen shows this appearance. It looks at a strip near the lower
     /// edge, which every screen and every sheet covers with its own surface.
     func waitForAppearance(dark: Bool, timeout: TimeInterval = 6) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)

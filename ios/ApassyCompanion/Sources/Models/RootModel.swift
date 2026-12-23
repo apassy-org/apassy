@@ -508,6 +508,7 @@ final class RootModel {
             SharedContainer.defaults.set(preview || empty, forKey: "ApassyPreviewVault")
             if empty { return PreviewVaultService(empty: true) }
             #if DEBUG
+                if preview { PreviewAppearance.follow() }
                 if preview, DesignScenes.isOn { return DesignScenes.service() }
             #endif
             if preview {

@@ -6,13 +6,8 @@ import XCTest
 /// the scene is open. The data is synthetic (`-ApassyPreviewScenes design`).
 @MainActor
 final class DesignScenesUITests: XCTestCase {
-    override func tearDown() async throws {
-        XCUIDevice.shared.appearance = .light
-    }
-
     private func launch(_ route: String = "vault") -> XCUIApplication {
         continueAfterFailure = false
-        XCUIDevice.shared.appearance = .dark
         let app = XCUIApplication()
         app.launchArguments =
             ["-ApassyPreviewVault", "-ApassyPreviewUnlocked", "-ApassyPreviewScenes", "design", "-ApassyOpen", route]
@@ -23,16 +18,15 @@ final class DesignScenesUITests: XCTestCase {
 
     /// The scene as it is now, dark and light. The next scene starts dark again.
     private func capture(_ app: XCUIApplication, _ scene: String, line: UInt = #line) {
-        for (appearance, name) in [(XCUIDevice.Appearance.dark, "dark"), (.light, "light")] {
-            XCUIDevice.shared.appearance = appearance
-            XCTAssertTrue(app.waitForAppearance(dark: name == "dark"), "\(scene) is not \(name)", line: line)
+        for name in ["dark", "light"] {
+            XCTAssertTrue(app.setAppearance(dark: name == "dark"), "\(scene) is not \(name)", line: line)
             // As PNG: the exact pixels, under the name of the design.
             let picture = XCTAttachment(data: app.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
             picture.name = "\(scene)-\(name)"
             picture.lifetime = .keepAlways
             add(picture)
         }
-        XCUIDevice.shared.appearance = .dark
+        XCTAssertTrue(app.setAppearance(dark: true), "\(scene) stays light", line: line)
     }
 
     private func library() -> XCUIApplication {
