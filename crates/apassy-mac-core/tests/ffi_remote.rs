@@ -39,6 +39,8 @@ struct FakeCli(
     Mutex<Option<(String, String)>>,
     AtomicBool,
     AtomicUsize,
+    /// How many times Funnel was turned on.
+    AtomicUsize,
 );
 
 impl TailscaleCli for FakeCli {
@@ -47,6 +49,7 @@ impl TailscaleCli for FakeCli {
             self.4.fetch_add(1, Ordering::SeqCst);
         }
         if let ["funnel", "--bg", ..] = args {
+            self.5.fetch_add(1, Ordering::SeqCst);
             if self.3.load(Ordering::SeqCst) {
                 return Some(CliOutput {
                     success: false,
@@ -888,13 +891,40 @@ fn the_first_turn_on_saves_its_route_after_the_owner_check() {
     }
     let state = handle.wait_remote(|state| state["address"].is_string());
     assert_eq!(state["address"], CONNECT_ADDRESS);
-    assert!(!fx.funnel());
 
-    // Off for cloud agents: the owner's devices keep the route.
+    // A new session keeps the route.
+    handle.ok(json!({"op":"lock"}));
+    fx.wait_stopped(1);
+    handle.unlock();
+    let state = handle.wait_remote(|state| state["address"].is_string());
+    assert_eq!(state["address"], CONNECT_ADDRESS);
+
+    // Off is off: no tunnel stays open.
     handle.ok(json!({"op":"remote_off"}));
-    let state = handle.wait_remote(|state| state["route_on"] == false);
+    fx.wait_stopped(2);
+    let state = handle.wait_remote(|state| state["loaded"] == true);
+    assert_eq!(state["route_on"], false);
     assert_eq!(state["route"], "connect");
-    assert!(state["address"].is_null());
+    assert_eq!(state["connect"]["state"], "off");
+    thread::sleep(Duration::from_millis(650));
+    assert_eq!(fx.backend.counts.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.cli.5.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn choosing_connect_during_a_funnel_start_never_turns_funnel_on() {
+    let fx = Fixture::new(true, false, 0);
+    add_connect(&fx);
+    let (started, release) = fx.pause_start();
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    started.recv_timeout(WAIT).unwrap();
+    handle.ok(json!({"op":"remote_route", "route":"connect"}));
+    release.send(()).unwrap();
+    let state = handle.wait_remote(|state| state["address"].is_string());
+    assert_eq!(state["address"], CONNECT_ADDRESS);
+    assert_eq!(fx.cli.5.load(Ordering::SeqCst), 0);
 }
 
 #[test]

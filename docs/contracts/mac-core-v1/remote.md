@@ -33,12 +33,11 @@ A read of the copy makes no Tailscale or network calls. The worker checks Tailsc
 
 The route is a setting of this Mac, not of the vault. With `connect` the node never turns
 Funnel on, and a problem of Tailscale is no `problem`. Without an account or a plan, Funnel does
-not take its place. While the vault is unlocked, `connect` keeps the tunnel open
-also when `route_on` is false, for devices whose pairing code carried the Connect route
-([node-pairing-v1](../node-pairing-v1.md) section 7a). Cloud agents need `route_on`. The pairing
-codes of the native app do not carry that route. A Mac whose earlier app
-turned Connect on beside Funnel keeps both until the owner chooses one. `route` then names the
-route of `address`.
+not take its place. The tunnel is open only while `route_on` is true and the vault is unlocked.
+A Mac whose earlier app turned Connect on beside Funnel keeps both until the owner chooses one,
+and its tunnel is also open while `route_on` is false, for devices whose pairing code carried the
+Connect route ([node-pairing-v1](../node-pairing-v1.md) section 7a). `route` then names the route
+of `address`.
 
 `remote_route` needs no owner check. It does not turn remote access on, and each agent still
 needs approval.

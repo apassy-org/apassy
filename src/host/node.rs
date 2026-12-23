@@ -664,12 +664,7 @@ impl NativeNode {
             self.reading = Some(Task::spawn_waking(waker, Topic::Remote, move || {
                 let status = (route_on || control.page_visible.load(Ordering::SeqCst))
                     .then(|| node.status(&vault));
-                let connect_wanted = if let Some(status) = &status {
-                    status.connect.on && status.connect.available
-                } else {
-                    let connect = node.connect_status();
-                    connect.on && connect.available
-                };
+                let connect_wanted = node.connect_for_devices();
                 let agents = vault
                     .lock()
                     .ok()

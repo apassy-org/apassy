@@ -172,7 +172,7 @@ struct RemoteSection: View {
             divider
             problemRow(problem).modifier(RemoteRow())
         } else if route == .connect, let connect = state.connect, state.route == .connect,
-                  let line = connectLine(connect, routeOn: state.routeOn) {
+                  let line = connectLine(connect) {
             divider
             connectRow(connect, line: line).modifier(RemoteRow())
         }
@@ -232,13 +232,12 @@ struct RemoteSection: View {
     }
 
     /// What the owner must know about Connect. Nil: it works, and the address says the rest.
-    private func connectLine(_ connect: RemoteSnapshot.Connect, routeOn: Bool) -> String? {
+    private func connectLine(_ connect: RemoteSnapshot.Connect) -> String? {
         if !connect.available { return "This Mac has no Apassy Connect account." }
         return switch connect.state {
         case .notOnConnect: "Your Apassy Connect account has no plan for remote access."
         case .connecting: "Connecting to Apassy Connect…"
         case .reconnecting: "Reconnecting: \(connect.why ?? "Apassy Connect cannot be reached")."
-        case .on where !routeOn: "This Mac is connected to Apassy Connect. Turn on remote access to let cloud agents reach it."
         case .on: connect.certificate.map { "Agents cannot connect yet: \($0)." }
         case .off: nil
         }

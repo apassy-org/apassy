@@ -108,6 +108,7 @@ import Testing
     #expect(off.route == nil)
     #expect(off.shownRoute(planActive: true) == .connect)
     #expect(off.shownRoute(planActive: false) == .funnel)
+    #expect(FakeRemote.snapshot(.offWithAgent).shownRoute(planActive: true) == .funnel, "Its agents know Funnel's address.")
     #expect(FakeRemote.snapshot(.policy).shownRoute(planActive: true) == .funnel, "A saved choice stays.")
 
     // Connect does not need Tailscale.

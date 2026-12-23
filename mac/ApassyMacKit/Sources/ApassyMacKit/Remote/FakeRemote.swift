@@ -26,7 +26,7 @@ public enum FakeRemote {
         let onConnect = [.connectCertificate, .connectOn, .connectReconnecting].contains(state)
         let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
         let connect: RemoteSnapshot.Connect? = switch state {
-        case .connectOff: .init(available: true, state: .on)
+        case .connectOff: .init(available: true, state: .off)
         case .connectStarting: .init(available: true, state: .connecting)
         case .connectCertificate: .init(available: true, state: .on, certificate: "the certificate is on its way")
         case .connectOn: .init(available: true, state: .on)

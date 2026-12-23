@@ -389,10 +389,11 @@ pub struct NodeStatus {
 pub enum PublicRoute {
     /// Tailscale Funnel only.
     Funnel,
-    /// Apassy Connect only: the node never turns Funnel on.
+    /// Apassy Connect only, while remote access is on: the node never turns Funnel on.
     Connect,
     /// Apassy Connect beside Funnel: the "Apassy Connect" switch
-    /// ([`Node::set_connect_route`]).
+    /// ([`Node::set_connect_route`]). The tunnel also runs while remote access is off,
+    /// for the owner's devices.
     Both,
 }
 
@@ -613,13 +614,14 @@ struct Move {
 
 /// The failure codes after which the desktop tries a start again by itself
 /// ([`Node::retry_soon`]): Tailscale was not there yet, or a port was taken.
-const RETRY_CODES: [&str; 6] = [
+const RETRY_CODES: [&str; 7] = [
     "no_tailscale",
     "tailscale_not_connected",
     "tailscale_no_address",
     "tailnet_port_taken",
     "tailnet_serve_failed",
     "connect_unavailable",
+    "connect_no_account",
 ];
 
 /// The node service. Every method can be called from any thread.
@@ -803,9 +805,8 @@ impl Node {
 
     /// [`Node::may_run`] with the "Apassy Connect" route of this Mac.
     pub fn may_run_here(&self, vault: &Vault) -> Option<[u8; 32]> {
-        Self::may_run(vault).or_else(|| {
-            (!vault.is_locked() && self.connect_wanted().is_some()).then(|| vault.epoch())
-        })
+        Self::may_run(vault)
+            .or_else(|| (!vault.is_locked() && self.connect_for_devices()).then(|| vault.epoch()))
     }
 
     /// Serve the new session of the same vault file (a passphrase change or a backup
@@ -977,9 +978,11 @@ impl Node {
             };
         }
         self.check_not_stopping()?;
-        let connect = self.connect_wanted();
-        let connect_only = self.public_route() == Some(PublicRoute::Connect);
-        let state = Self::vault_state(vault, connect.is_some())?;
+        // One read: the owner can change the route during the start.
+        let chosen = self.public_route();
+        let connect_only = chosen == Some(PublicRoute::Connect);
+        let connect = self.connect_wanted(chosen);
+        let state = Self::vault_state(vault, connect.is_some() && !connect_only)?;
         if expected.is_some_and(|epoch| epoch != state.epoch) {
             return Err(remote_request_ended());
         }
@@ -992,6 +995,7 @@ impl Node {
                 "This Mac has no Apassy Connect account.",
             ));
         }
+        let connect = connect.filter(|_| state.route_on || !connect_only);
         // The Funnel route needs the MagicDNS name; the tailnet route its address.
         let dns_name = if state.route_on && !connect_only {
             let found = match self.funnel.status() {
@@ -1201,6 +1205,15 @@ impl Node {
         }
         let mut funnel_on = false;
         if funnel_wanted {
+            // The owner chose Connect, or a stop came, during this start.
+            let refused = self.check_not_stopping().err().or_else(|| {
+                (self.public_route() == Some(PublicRoute::Connect))
+                    .then(|| error("node_stopped", "The remote access route changed."))
+            });
+            if let Some(failure) = refused {
+                Self::stop_parts(&shared, None, route.take());
+                return Err(failure);
+            }
             match self.funnel.enable(state.port, self.last_target()) {
                 Ok(_) => {
                     funnel_on = true;
@@ -1290,13 +1303,19 @@ impl Node {
     }
 
     /// The Connect account of this build, when the owner turned its route on.
-    fn connect_wanted(&self) -> Option<ConnectSetup> {
-        if !self.connect_route_on() {
+    fn connect_wanted(&self, route: Option<PublicRoute>) -> Option<ConnectSetup> {
+        if !matches!(route, Some(PublicRoute::Connect | PublicRoute::Both)) {
             return None;
         }
         lock(&self.connect)
             .clone()
             .filter(|setup| setup.auth.has_account())
+    }
+
+    /// The Connect route wants the node also while remote access is off.
+    pub(crate) fn connect_for_devices(&self) -> bool {
+        let route = self.public_route();
+        route == Some(PublicRoute::Both) && self.connect_wanted(route).is_some()
     }
 
     /// The node certificate and the public name of the Connect route: the kept

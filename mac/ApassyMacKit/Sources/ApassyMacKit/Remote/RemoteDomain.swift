@@ -76,8 +76,9 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     }
 
     /// The route that the page shows: the owner's choice, else Connect when a plan pays for it.
+    /// Agents of an earlier use know only the address of Funnel, so they keep it.
     public func shownRoute(planActive: Bool) -> Route {
-        route ?? (planActive && connect?.available == true ? .connect : .funnel)
+        route ?? (planActive && connect?.available == true && agents.isEmpty ? .connect : .funnel)
     }
 
     /// The problem of `route`. Connect does not use Tailscale, so Tailscale's problems are not its own.

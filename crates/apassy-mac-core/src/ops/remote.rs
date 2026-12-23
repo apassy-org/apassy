@@ -176,12 +176,12 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
             PublicRoute::Connect => "connect",
             PublicRoute::Funnel | PublicRoute::Both => "funnel",
         }),
-        "connect": connect(snapshot.connect.as_ref()),
+        "connect": connect(snapshot.connect.as_ref(), snapshot.route_on),
     })
 }
 
 /// The Connect route: its account, its tunnel, and why there is no certificate yet.
-fn connect(status: Option<&ConnectRouteStatus>) -> Value {
+fn connect(status: Option<&ConnectRouteStatus>, route_on: bool) -> Value {
     let Some(status) = status else {
         return json!({"available": false, "state": "off", "why": null, "certificate": null});
     };
@@ -189,6 +189,7 @@ fn connect(status: Option<&ConnectRouteStatus>) -> Value {
     let (state, why) = match tunnel.map(|tunnel| &tunnel.state) {
         _ if !status.on => ("off", None),
         _ if !status.available => ("not_on_connect", None),
+        None if !route_on => ("off", None),
         None | Some(TunnelState::Off | TunnelState::Connecting) => ("connecting", None),
         Some(TunnelState::On) => ("on", None),
         Some(TunnelState::Reconnecting { why }) => ("reconnecting", Some(why)),

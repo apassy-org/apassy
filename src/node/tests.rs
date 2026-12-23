@@ -2394,3 +2394,20 @@ fn the_public_route_is_one_saved_choice() {
     fx.node.set_connect_route(false).unwrap();
     assert_eq!(fx.node.public_route(), None);
 }
+
+/// Connect alone is for cloud agents: with remote access off nothing wants the node. The
+/// switch beside Funnel keeps the tunnel for the owner's devices.
+#[test]
+fn connect_alone_wants_the_node_only_while_remote_access_is_on() {
+    use super::PublicRoute;
+    let fx = fixture();
+    fx.node.set_connect(Some(connect_setup(true)));
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    assert!(fx.with_vault(|vault| fx.node.may_run_here(vault)).is_some());
+    fx.with_vault(|vault| vault.set_cloud_route_on(false).unwrap());
+    assert_eq!(fx.with_vault(|vault| fx.node.may_run_here(vault)), None);
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "route_off", "{failure}");
+    fx.node.save_public_route(PublicRoute::Both).unwrap();
+    assert!(fx.with_vault(|vault| fx.node.may_run_here(vault)).is_some());
+}
