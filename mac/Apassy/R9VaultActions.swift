@@ -45,10 +45,15 @@ struct R9VaultActionsControl: ViewModifier {
         guard canAct, let sharing, presentation != nil, let active = list.activeVault else { return nil }
         let shown = list.filter.vault ?? list.filter.folder?.vault
         let isClear = shown == active.id || (shown == nil && list.unlockedVaults.count == 1)
+        // The explicit type gives the closure its actor. Through `? nil : {}` the compiler can lose it.
+        var newFolder: (@MainActor () -> Void)?
+        if sharing.tree != nil {
+            newFolder = { open(.folder(.create(parent: nil)), in: active) }
+        }
         return R9VaultActions(
             shareTitle: isClear ? "Share “\(active.name)”…" : "Share Vault…",
             canShare: !sharing.isWorking,
-            newFolder: sharing.tree == nil ? nil : { open(.folder(.create(parent: nil)), in: active) },
+            newFolder: newFolder,
             share: {
                 if isClear { open(.vault, in: active) } else { asksVault = true }
             },
