@@ -378,7 +378,7 @@ impl Accounts {
     /// Keychain when it is not in memory. `None` without an account. The account is put
     /// back after the call unless a forget or a join came in between, also after Connect
     /// said that this iPhone was removed: nothing is deleted until `connect_forget`.
-    fn with_account<T>(
+    pub(super) fn with_account<T>(
         &self,
         call: impl FnOnce(&mut ConnectAccount) -> Result<T, ConnectError>,
     ) -> Result<Option<T>, ConnectError> {

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::history::{self, ItemEventKind};
-use super::types::{SecretValue, VaultErrorKind, VaultResult, err};
+use super::types::{MAX_FIELD_VALUE_BYTES, SecretValue, VaultErrorKind, VaultResult, err};
 use super::{Vault, fresh_epoch, to_public_id, to_sql_id};
 
 pub const AGENT_TOKEN_PREFIX: &str = "apassy_agt_";
@@ -985,7 +985,8 @@ impl Vault {
         self.set_env_binding_with(item_id, env_name, field, &EnvDelivery::Value)
     }
 
-    /// Bind an item to an environment variable with a delivery mode (ADR 0011).
+    /// Bind an item to an environment variable with a delivery mode (ADR 0011). The
+    /// contents of a file are refused, as a passkey field is.
     pub fn set_env_binding_with(
         &mut self,
         item_id: u64,
@@ -1024,7 +1025,8 @@ impl Vault {
             )
             .optional()
             .map_err(|_| err(VaultErrorKind::Storage))?;
-        if secret != Some(1) {
+        // The contents of a file never go to a process.
+        if secret != Some(1) || (field == FILE_CONTENTS_FIELD && is_structured_file(&tx, item)?) {
             return Err(err(VaultErrorKind::InvalidInput));
         }
         let taken: Option<i64> = tx
@@ -1088,6 +1090,9 @@ impl Vault {
         tx.commit().map_err(|_| err(VaultErrorKind::Storage))
     }
 
+    /// The stored binding of the item. A binding of the contents of a file, from an older
+    /// version or a synced copy, has no effect ([`Vault::process_binding`]), so it is not
+    /// given: no list or form shows a variable that no process gets.
     pub fn env_binding(&self, item_id: u64) -> VaultResult<Option<EnvBinding>> {
         let item = to_sql_id(item_id)?;
         let conn = self.conn_ref()?;
@@ -1105,6 +1110,12 @@ impl Vault {
             )
             .optional()
             .map_err(|_| err(VaultErrorKind::Storage))?;
+        if let Some((_, field, _)) = &row
+            && field == FILE_CONTENTS_FIELD
+            && is_structured_file(conn, item)?
+        {
+            return Ok(None);
+        }
         Ok(row.map(|(env_name, field, hosts)| EnvBinding {
             item_id,
             env_name: process_env_name(item_id, env_name),
@@ -1116,9 +1127,39 @@ impl Vault {
         }))
     }
 
+    /// Whether the item is a file of the apps ([`is_structured_file`]). No contents are read.
+    pub(crate) fn is_file_item(&self, item_id: u64) -> VaultResult<bool> {
+        is_structured_file(self.conn_ref()?, to_sql_id(item_id)?)
+    }
+
+    /// Whether `field` holds the contents of a file. No contents are read.
+    pub(crate) fn is_file_contents(&self, item_id: u64, field: &str) -> VaultResult<bool> {
+        Ok(field == FILE_CONTENTS_FIELD && self.is_file_item(item_id)?)
+    }
+
+    /// Whether `field` holds the contents of a file and is longer than each other field may
+    /// be ([`MAX_FIELD_VALUE_BYTES`]). `octet_length` takes the length from the header of
+    /// the row, so no contents are read.
+    pub fn is_long_file_contents(&self, item_id: u64, field: &str) -> VaultResult<bool> {
+        if !self.is_file_contents(item_id, field)? {
+            return Ok(false);
+        }
+        let len: i64 = self
+            .conn_ref()?
+            .query_row(
+                "SELECT octet_length(value) FROM item_field
+                 WHERE item_id = ?1 AND name = ?2 AND secret = 1",
+                (to_sql_id(item_id)?, FILE_CONTENTS_FIELD),
+                |row| row.get(0),
+            )
+            .map_err(|_| err(VaultErrorKind::Storage))?;
+        Ok(usize::try_from(len).is_ok_and(|len| len > MAX_FIELD_VALUE_BYTES))
+    }
+
     /// Resolve process metadata without returning values. A usable stored binding
-    /// takes precedence; OTP seeds and passkeys are excluded even when selected.
-    /// Otherwise a supported ordinary secret gets an automatic name.
+    /// takes precedence; OTP seeds, passkeys, and the contents of a file are excluded even
+    /// when selected. Otherwise a supported ordinary secret gets an automatic name. A file
+    /// gets none: its other secrets, such as the file name, are not a credential.
     pub fn process_binding(&self, item_id: u64) -> VaultResult<Option<EnvBinding>> {
         process_binding_in(self.conn_ref()?, to_sql_id(item_id)?)
     }
@@ -1774,7 +1815,13 @@ pub(super) fn process_binding_in(conn: &Connection, item: i64) -> VaultResult<Op
         )
         .optional()
         .map_err(|_| err(VaultErrorKind::Storage))?;
+    let file = is_structured_file(conn, item)?;
     let binding = if let Some((env_name, field, hosts)) = stored {
+        // Also a binding of an older version, of a synced copy, or from before the item
+        // became a file. The check is before the read of the value, which can be large.
+        if file && field == FILE_CONTENTS_FIELD {
+            return Ok(None);
+        }
         // Passkeys and OTP seeds never go to agents, including old explicit bindings.
         // ADR 0034 delivers only a generated code through its separate selector.
         if super::types::is_passkey_field(&field) || !automatic_field_allowed(conn, item, &field)? {
@@ -1788,6 +1835,8 @@ pub(super) fn process_binding_in(conn: &Connection, item: i64) -> VaultResult<Op
                 EnvDelivery::Placeholder(hosts.lines().map(str::to_owned).collect())
             }),
         }
+    } else if file {
+        return Ok(None);
     } else {
         let builtin = match super::types::kind_from_str(&kind)? {
             crate::contracts::CredentialKind::ApiKey => Some("token"),
@@ -1841,6 +1890,26 @@ pub(super) fn process_binding_in(conn: &Connection, item: i64) -> VaultResult<Op
         )
         .map_err(|_| err(VaultErrorKind::Storage))?;
     Ok(usable.then_some(binding))
+}
+
+/// The secret field with the contents of a file (`types/file_item.rs`).
+const FILE_CONTENTS_FIELD: &str = "file_data";
+
+/// Whether the item is a file of the apps (design R9): the kind Custom, the plain field
+/// `service` with exactly the marker `File`, and the secret field `file_data`. The field
+/// name alone or the marker alone decides nothing, so an item that the owner made with one
+/// of them keeps its bindings. No contents are read.
+fn is_structured_file(conn: &Connection, item: i64) -> VaultResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM item WHERE id = ?1 AND kind = 'custom')
+            AND EXISTS (SELECT 1 FROM item_field
+                WHERE item_id = ?1 AND name = 'service' AND secret = 0 AND value = 'File')
+            AND EXISTS (SELECT 1 FROM item_field
+                WHERE item_id = ?1 AND name = ?2 AND secret = 1)",
+        (item, FILE_CONTENTS_FIELD),
+        |row| row.get(0),
+    )
+    .map_err(|_| err(VaultErrorKind::Storage))
 }
 
 /// Whether Apassy may choose this field by itself. A passkey field or the setup key of
@@ -2077,6 +2146,131 @@ mod tests {
         )
         .unwrap();
         assert!(vault.process_binding(item).unwrap().is_none());
+    }
+
+    /// The custom detail "File name", as the apps store it.
+    const FILE_NAME_FIELD: &str = "x_46696c65206e616d65";
+
+    fn item_vault(dir: &tempfile::TempDir) -> Vault {
+        let mut vault =
+            Vault::create(&dir.path().join("vault.db"), "agents-unit-synthetic").unwrap();
+        vault.unlock("agents-unit-synthetic").unwrap();
+        vault
+    }
+
+    fn custom_item(vault: &mut Vault, fields: &[(&str, &str, bool)]) -> u64 {
+        use crate::vault::{Field, ItemDraft};
+        vault
+            .add(ItemDraft {
+                title: "Synthetic".into(),
+                kind: crate::contracts::CredentialKind::Custom,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: fields
+                    .iter()
+                    .map(|(name, value, secret)| Field {
+                        name: (*name).into(),
+                        value: SecretValue::new((*value).into()),
+                        secret: *secret,
+                    })
+                    .collect(),
+            })
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn file_contents_never_get_a_process_binding() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut vault = item_vault(&dir);
+        let item = custom_item(
+            &mut vault,
+            &[
+                ("service", "File", false),
+                (FILE_CONTENTS_FIELD, "c3ludGhldGlj", true),
+                (FILE_NAME_FIELD, "synthetic.txt", true),
+            ],
+        );
+        // Not the contents, and not the hidden file name in their place.
+        assert!(vault.process_binding(item).unwrap().is_none());
+        for delivery in [
+            EnvDelivery::Value,
+            EnvDelivery::Placeholder(vec!["example.com".into()]),
+        ] {
+            let error = vault
+                .set_env_binding_with(item, "FILE_DATA", FILE_CONTENTS_FIELD, &delivery)
+                .unwrap_err();
+            assert_eq!(error.kind(), VaultErrorKind::InvalidInput);
+        }
+        assert!(vault.env_binding(item).unwrap().is_none());
+
+        // An older version or a synced copy can have the binding already.
+        vault
+            .conn_ref()
+            .unwrap()
+            .execute(
+                "INSERT INTO env_binding (item_id, env_name, field) VALUES (?1, 'FILE_DATA', ?2)",
+                (to_sql_id(item).unwrap(), FILE_CONTENTS_FIELD),
+            )
+            .unwrap();
+        assert!(vault.process_binding(item).unwrap().is_none());
+        // It has no effect, so no list or form shows its variable.
+        assert!(vault.env_binding(item).unwrap().is_none());
+
+        // The owner can still choose another secret of the item.
+        vault
+            .set_env_binding(item, "FILE_NAME", FILE_NAME_FIELD)
+            .unwrap();
+        assert_eq!(
+            vault.process_binding(item).unwrap().unwrap().field,
+            FILE_NAME_FIELD
+        );
+    }
+
+    #[test]
+    fn an_item_that_only_looks_like_a_file_keeps_its_binding() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut vault = item_vault(&dir);
+        let value = "FAKE-ordinary-secret";
+        for (index, (fields, field)) in [
+            (
+                vec![(FILE_CONTENTS_FIELD, value, true)],
+                FILE_CONTENTS_FIELD,
+            ),
+            (
+                vec![
+                    ("service", "Files", false),
+                    (FILE_CONTENTS_FIELD, value, true),
+                ],
+                FILE_CONTENTS_FIELD,
+            ),
+            (
+                vec![("service", "File", false), ("api_secret", value, true)],
+                "api_secret",
+            ),
+            (
+                vec![
+                    ("service", "File", false),
+                    (FILE_CONTENTS_FIELD, "synthetic", false),
+                    ("api_secret", value, true),
+                ],
+                "api_secret",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = custom_item(&mut vault, &fields);
+            let automatic = vault.process_binding(item).unwrap().unwrap();
+            assert_eq!(automatic.field, field);
+            let name = format!("LEGACY_{index}");
+            vault.set_env_binding(item, &name, field).unwrap();
+            let stored = vault.process_binding(item).unwrap().unwrap();
+            assert_eq!((stored.env_name, stored.field.as_str()), (name, field));
+            assert_eq!(vault.env_binding(item).unwrap().unwrap().field, field);
+            assert!(!vault.is_file_contents(item, field).unwrap());
+            assert!(!vault.is_file_item(item).unwrap());
+        }
     }
 
     #[test]

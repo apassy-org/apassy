@@ -66,28 +66,16 @@ struct AccountFlowSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: DS.s3) {
-                Tile(icon: icon, size: DS.lead)
-                Text(title).font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-            }
-            .padding(DS.s5)
-
+        SettingsSheetFrame(icon: icon, title: title, subtitle: "Apassy Connect") {
             ViewThatFits(in: .vertical) {
                 contentLayout.fixedSize(horizontal: false, vertical: true)
                 ScrollView { contentLayout }
                     .defaultScrollAnchor(.top)
             }
-            .frame(maxHeight: 318)
-
+            .frame(maxHeight: 330)
+        } tray: {
             tray
-                .padding(.horizontal, DS.s5)
-                .padding(.vertical, DS.s2)
-                .frame(minHeight: DS.tray)
-                .background(.quaternary.opacity(0.6))
         }
-        .frame(width: DS.sheet)
         .onAppear { focus = initialFocus }
         .onDisappear { eraseSecrets() }
         .onExitCommand {
@@ -109,15 +97,14 @@ struct AccountFlowSheet: View {
         VStack(alignment: .leading, spacing: DS.s3) {
             content
             if sheet == .signOut, let warning = flow?.waitingChangeWarning {
-                Text(warning).foregroundStyle(Color.productionText)
+                Text(warning).foregroundStyle(R9.bad)
             }
             if let message = model.message {
                 DeviceFeedback(text: message)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, DS.s5)
-        .padding(.bottom, DS.s5)
+        .padding(R9.inset)
     }
 
     @ViewBuilder
@@ -127,7 +114,7 @@ struct AccountFlowSheet: View {
         } else if model.paymentBlocksSheet {
             Text("A payment page is open. Apassy stops waiting for it before this action.")
             Text("If you still pay on that page, your plan appears later.")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(R9.mut)
         } else if let code = model.errorCode, !model.keepsFormAfterError {
             failure(code)
         } else if let check = model.ownerCheck {
@@ -153,7 +140,7 @@ struct AccountFlowSheet: View {
                 codeField("Recovery code")
                 deviceField
                 Text("Your other devices lose access. The copies at Apassy Connect are deleted. The vaults on your devices stay. Your plan stays.")
-                    .foregroundStyle(Color.productionText)
+                    .foregroundStyle(R9.bad)
                 sharedWarning
             case .plans:
                 if offers.isEmpty {
@@ -166,7 +153,7 @@ struct AccountFlowSheet: View {
                     }
                     .pickerStyle(.radioGroup)
                     Text("VAT included. Apassy never sees your card.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(R9.mut)
                 }
             case .portal:
                 if flow?.step == "open_url" {
@@ -182,14 +169,14 @@ struct AccountFlowSheet: View {
                 }
                 if model.snapshot?.onlyDevice == true {
                     Text("This is the only device of the account. You need the recovery code to come back.")
-                        .foregroundStyle(Color.productionText)
+                        .foregroundStyle(R9.bad)
                 }
                 sharedWarning
             case .newCode:
                 Text("The current recovery code stops working. Save the new code when Apassy shows it.")
             case .delete:
                 Text("The copies at Apassy Connect are deleted and the plan ends. The vaults on your devices stay.")
-                    .foregroundStyle(Color.productionText)
+                    .foregroundStyle(R9.bad)
             case .forget:
                 Text("Apassy removes the account from this Mac. Vaults stay here.")
                 if model.isForgettingOldAccount { Text("Then add this Mac to the account again.") }
@@ -210,7 +197,7 @@ struct AccountFlowSheet: View {
             Label {
                 Text("This Mac was added.").fontWeight(.semibold)
             } icon: {
-                Icon(name: "circle-check").foregroundStyle(Color.successText)
+                Icon(name: "circle-check").foregroundStyle(R9.ok)
             }
         default:
             formError
@@ -241,7 +228,7 @@ struct AccountFlowSheet: View {
             }
             if let copies = flow?.deletedCopies, copies > 0 {
                 Text(copies == 1 ? "1 vault must sync again." : "\(copies) vaults must sync again.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             wordGrid(recoveryCode.split(whereSeparator: \.isWhitespace).map(String.init), numbered: true)
                 .privacySensitive()
@@ -261,7 +248,7 @@ struct AccountFlowSheet: View {
                     .padding(.vertical, DS.s1)
                     .padding(.horizontal, DS.s2)
                     .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: DS.rLg))
+                    .background(R9.raised, in: RoundedRectangle(cornerRadius: DS.rLg))
             }
         }
         .accessibilityElement(children: .contain)
@@ -274,7 +261,7 @@ struct AccountFlowSheet: View {
 
     private func field(_ label: String, text: Binding<String>, focus field: Field) -> some View {
         VStack(alignment: .leading, spacing: DS.s1) {
-            Text(label).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(label).font(.callout).foregroundStyle(R9.mut).accessibilityHidden(true)
             TextField("", text: text)
                 .accessibilityLabel(label)
                 .focused($focus, equals: field)
@@ -283,7 +270,7 @@ struct AccountFlowSheet: View {
 
     private func codeField(_ label: String) -> some View {
         VStack(alignment: .leading, spacing: DS.s1) {
-            Text(label).font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(label).font(.callout).foregroundStyle(R9.mut).accessibilityHidden(true)
             HStack {
                 SecureField("", text: $pastedCode)
                     .accessibilityLabel(label)
@@ -370,16 +357,16 @@ struct AccountFlowSheet: View {
         if showCode {
             if saveFailed {
                 closeButton("Close")
-                PrimaryButton(title: "Try Again") { retrySave() }
+                SettingsPrimaryButton(title: "Try Again") { retrySave() }
             } else if codeUnavailable {
                 closeButton("Close")
             } else {
                 closeButton("Close")
-                PrimaryButton(title: "I Saved It", enabled: !recoveryCode.isEmpty) { saveCode() }
+                SettingsPrimaryButton(title: "I Saved It", enabled: !recoveryCode.isEmpty) { saveCode() }
             }
         } else if model.paymentBlocksSheet {
             closeButton("Cancel")
-            PrimaryButton(title: "Stop Waiting for the Payment") { Task { await model.endPayment() } }
+            SettingsPrimaryButton(title: "Stop Waiting for the Payment") { Task { await model.endPayment() } }
         } else if model.errorCode != nil, !model.keepsFormAfterError {
             if model.errorCode == "invalid_url", checkout {
                 closeButton("Close")
@@ -387,7 +374,7 @@ struct AccountFlowSheet: View {
                 // Trying again cannot help: the account or this Mac must change first.
                 closeButton("Close")
             } else {
-                PrimaryButton(title: "Try Again") {
+                SettingsPrimaryButton(title: "Try Again") {
                     model.retrySheet()
                     Task {
                         if sheet == .plans { await model.choosePlan() }
@@ -403,19 +390,20 @@ struct AccountFlowSheet: View {
             closeButton("Close", cancel: false)
             if model.canReopenPayment {
                 Button("Open the Page Again") { Task { await model.reopenPayment() } }
+                    .buttonStyle(R9SecondaryButtonStyle())
             }
         } else {
             switch sheet {
             case .create:
                 closeButton("Cancel")
-                PrimaryButton(title: "Create Account", enabled: valid(name) && valid(device)) {
+                SettingsPrimaryButton(title: "Create Account", enabled: valid(name) && valid(device)) {
                     Task { await model.create(name: AccountText.plain(name), device: AccountText.plain(device)) }
                 }
             case .join:
                 joinActions
             case .recover:
                 closeButton("Cancel")
-                PrimaryButton(title: "Recover Account", enabled: valid(accountID) && valid(pastedCode) && valid(device)) {
+                SettingsPrimaryButton(title: "Recover Account", enabled: valid(accountID) && valid(pastedCode) && valid(device)) {
                     let code = takeInput()
                     Task { await model.recover(accountID: accountID.trimmingCharacters(in: .whitespacesAndNewlines),
                                                device: AccountText.plain(device), code: code) }
@@ -423,7 +411,7 @@ struct AccountFlowSheet: View {
             case .plans:
                 closeButton("Cancel")
                 if let offer = offers.first(where: { $0.interval == selectedInterval }) {
-                    PrimaryButton(title: "Continue to Payment…") { Task { await model.checkout(offer) } }
+                    SettingsPrimaryButton(title: "Continue to Payment…") { Task { await model.checkout(offer) } }
                 }
             case .portal:
                 closeButton("Done", cancel: false)
@@ -432,7 +420,7 @@ struct AccountFlowSheet: View {
                 destructive("Sign Out") { Task { await model.signOut() } }
             case .newCode:
                 closeButton("Cancel")
-                PrimaryButton(title: "Make a New Code") { Task { await model.newCode() } }
+                SettingsPrimaryButton(title: "Make a New Code") { Task { await model.newCode() } }
             case .delete:
                 closeButton("Cancel")
                 destructive("Delete Account") { Task { await model.deleteAccount() } }
@@ -456,11 +444,12 @@ struct AccountFlowSheet: View {
                     model.dismissSheet(cancel: false)
                     openVault.presentOpenVault(file: nil)
                 }
+                .buttonStyle(R9SecondaryButtonStyle())
             }
-            PrimaryButton(title: "Done") { model.dismissSheet(cancel: false) }
+            SettingsPrimaryButton(title: "Done") { model.dismissSheet(cancel: false) }
         default:
             closeButton("Cancel")
-            PrimaryButton(title: "Continue", enabled: valid(pastedCode) && valid(device)) {
+            SettingsPrimaryButton(title: "Continue", enabled: valid(pastedCode) && valid(device)) {
                 let code = takeInput()
                 Task { await model.join(device: AccountText.plain(device), code: code) }
             }
@@ -468,7 +457,7 @@ struct AccountFlowSheet: View {
     }
 
     private func destructive(_ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(label, role: .destructive, action: action).buttonStyle(.bordered)
+        Button(label, role: .destructive, action: action).buttonStyle(R9PrimaryButtonStyle())
     }
 
     private func closeButton(_ label: String, cancel: Bool = true) -> some View {
@@ -476,6 +465,7 @@ struct AccountFlowSheet: View {
             eraseSecrets()
             model.dismissSheet(cancel: cancel)
         }
+        .buttonStyle(R9SecondaryButtonStyle())
         .keyboardShortcut(.cancelAction)
     }
 
@@ -544,7 +534,7 @@ struct AccountFlowSheet: View {
     private func progress(_ text: String) -> some View {
         HStack(spacing: DS.s2) {
             ProgressView().controlSize(.small)
-            Text(text).foregroundStyle(.secondary)
+            Text(text).foregroundStyle(R9.mut)
         }
         .accessibilityElement(children: .combine)
     }

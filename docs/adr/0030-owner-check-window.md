@@ -364,3 +364,16 @@ aplikacji - od razu pokaż touch id"), for the native Mac app (ADR 0050):
   during the second check.
 - Unchanged: an answer to a request of another computer always needs a fresh check; vault unlock
   is always fresh; the unlock of the request panel and of Quick Access waits for a click.
+
+## Amendment — 2026-12-21: Focus for embedded Touch ID
+
+The native Mac request panel takes keyboard focus once when the visible request starts an
+automatic Touch ID check. This lets the owner touch the sensor without clicking the panel.
+The panel does not bring the main window forward or reclaim focus if the owner switches
+away. AppKit can report the app as active while another app remains frontmost. Other
+requests still appear without asking for focus.
+
+While the panel has focus only for Touch ID, it ignores the answer tray shortcuts for
+Escape, Command-Delete, Return and Command-Return. A click in the panel, Tab or Shift-Tab,
+or an explicit summon enables the usual shortcuts. Return still cannot allow a request
+while the automatic check waits.

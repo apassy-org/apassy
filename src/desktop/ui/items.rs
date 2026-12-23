@@ -1689,7 +1689,7 @@ fn secret_row(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let toggle = mask_button(ui, revealed);
-                        if app.host.session.can_copy_field(id, name, details.revision)
+                        if app.host.session.offers_copy(id, name, details.revision)
                             && secret_copy_button(ui, label)
                         {
                             *copy = Some(name.to_owned());
@@ -3200,7 +3200,7 @@ fn custom_value_row(
                     if app
                         .host
                         .session
-                        .can_copy_field(id, &detail.name, details.revision)
+                        .offers_copy(id, &detail.name, details.revision)
                         && secret_copy_button(ui, &detail.label)
                     {
                         *copy = Some(detail.name.clone());

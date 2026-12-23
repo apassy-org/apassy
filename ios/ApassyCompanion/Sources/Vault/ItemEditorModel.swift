@@ -53,6 +53,8 @@ final class ItemEditorModel {
     static let tagLimit = 32
 
     let kind: ItemKind
+    /// The type of the form: a kind of the vault, or a structured type of the kind Other.
+    let type: R9TemplateType
     /// The item that is edited, or nil for a new one.
     let existing: ItemRow?
     /// The passkey of the login. The form never shows its key and does not send it: the core
@@ -74,6 +76,8 @@ final class ItemEditorModel {
     var customName = ""
     var customValue = ""
     var details: [Detail] = []
+    /// The fields of a structured type, without its main field (`customValue`).
+    var template: R9TemplateForm?
     /// The folder of the item; nil: the top level (contract 5.11, `item_folder_set`).
     var folder: String?
     /// The folder that the stored item is in; nil for a new item.
@@ -101,6 +105,8 @@ final class ItemEditorModel {
     /// A successful write survives a later folder failure; retries address this exact item.
     private(set) var savedItem: SavedItem?
     private var savedDraft: ItemDraft?
+    /// The stored note that the owner check put in the field, until the owner changes it.
+    private var loadedNote: String?
     var savedTitle: String? { savedDraft?.title }
     var savedFolder: String? { storedFolder }
 
@@ -126,6 +132,7 @@ final class ItemEditorModel {
         var customName: String
         var customValue: String
         var details: [Detail]
+        var template: R9TemplateForm?
         var folder: String?
         var removedSecrets: Set<String>
     }
@@ -134,11 +141,15 @@ final class ItemEditorModel {
         FormState(
             title: title, notes: notes, tags: tags, pendingTag: pendingTag, values: values,
             website: website, otp: otp, otpRemoved: otpRemoved, customName: customName,
-            customValue: customValue, details: details, folder: folder, removedSecrets: removedSecrets)
+            // The stored note on the screen is not a change.
+            customValue: customValue == loadedNote ? "" : customValue, details: details, template: template,
+            folder: folder, removedSecrets: removedSecrets)
     }
 
     var hasChanges: Bool { initialForm.map { $0 != form } ?? false }
-    var preventsDismissal: Bool { isSaving || hasChanges || moveFailure != nil }
+    var preventsDismissal: Bool { isSaving || hasChanges || isUnfinished }
+    /// The item is in the vault, but its folder is not as the form says.
+    var isUnfinished: Bool { moveFailure != nil }
 
     /// Visible requirements, before Save. The core remains the final validator.
     var validationMessages: [String] {
@@ -154,7 +165,9 @@ final class ItemEditorModel {
                 messages.append("Enter \(VaultText.phrase(spec.label)).")
             }
         }
-        if kind == .custom {
+        if let template {
+            messages += template.problems(main: customValue, keepsMain: keepsMain, others: details.map(\.label))
+        } else if kind == .custom {
             let name = customName.trimmingCharacters(in: .whitespaces)
             if customValue.isEmpty && !(storedSecrets.contains(name) && !isNew) {
                 messages.append("Enter a secret value.")
@@ -194,20 +207,32 @@ final class ItemEditorModel {
     }
 
     /// A new item of `kind`, in `folder` (the folder that the owner adds in).
-    init(kind: ItemKind, folder: String? = nil) {
-        self.kind = kind
+    convenience init(kind: ItemKind, folder: String? = nil) {
+        self.init(type: R9TemplateType(kind: kind), folder: folder)
+    }
+
+    /// A new item of `type`, in `folder`.
+    init(type: R9TemplateType, folder: String? = nil) {
+        kind = type.kind
+        self.type = type
         existing = nil
         passkey = nil
         title = ""
         notes = ""
         tags = []
         self.folder = folder
+        if let template = type.template {
+            customName = template.mainName
+            extras = [.named("service", template.marker, secret: false)]
+            self.template = R9TemplateForm(template)
+        }
         initialForm = form
     }
 
     /// An existing item. Secret values are not read: they start empty ("Unchanged").
     init(detail: ItemDetail) {
         kind = detail.row.kind
+        type = R9TemplateType(detail)
         existing = detail.row
         passkey = detail.passkey
         title = detail.row.title
@@ -243,12 +268,24 @@ final class ItemEditorModel {
                 extras.append(.named(field.name, field.secret ? nil : field.value, secret: field.secret))
             }
         }
+        if let template = type.template {
+            var others: [R9TemplateForm.Detail] = []
+            self.template = R9TemplateForm(
+                template,
+                details: details.map {
+                    .init(label: $0.label, value: $0.hidden ? nil : $0.value, hidden: $0.hidden, stored: $0.storedName)
+                },
+                others: &others)
+            details = others.map {
+                Detail(label: $0.label, value: $0.value ?? "", hidden: $0.hidden, storedName: $0.stored)
+            }
+        }
         initialForm = form
     }
 
     var isNew: Bool { existing == nil }
 
-    static let builtInNames: Set<String> = [
+    nonisolated static let builtInNames: Set<String> = [
         "username", "password", "token", "private_key", "passphrase", "host", "database", "public_key",
         "service",
         "project", "website", "url",
@@ -324,6 +361,7 @@ final class ItemEditorModel {
             if !website.trimmingCharacters(in: .whitespaces).isEmpty { count += 1 }
             if !otp.isEmpty || (otpStored && !otpRemoved) { count += 1 }
         }
+        if let template { count += template.details().count }
         return count
     }
 
@@ -342,6 +380,43 @@ final class ItemEditorModel {
 
     func removeDetail(_ id: UUID) {
         details.removeAll { $0.id == id }
+    }
+
+    // MARK: Structured types
+
+    /// The main value of a structured item stays while its field is empty.
+    var keepsMain: Bool { !isNew && storedSecrets.contains(customName) }
+
+    /// Put a chosen file in the item.
+    func attach(_ file: R9TemplateFile) {
+        guard type.template == .file, !isSaving else { return }
+        let form = R9TemplateForm.attaching(file)
+        let labels = Set(form.fields.map { $0.label.lowercased() })
+        details.removeAll { labels.contains($0.label.trimmingCharacters(in: .whitespaces).lowercased()) }
+        template = form
+        customValue = form.attached ?? ""
+    }
+
+    /// Show the stored note in its field, after the owner check, to edit it. The core gives the
+    /// value only through `releaseSecret`: a lock or a drop of revealed values gives nothing.
+    func showNote(in vault: VaultModel) async {
+        guard type.template == .note, keepsMain, customValue.isEmpty, !isSaving, let existing else { return }
+        let reason = "Show the note of “\(existing.title)”"
+        guard let text = await vault.releaseSecret(itemID: existing.id, field: customName, reason: reason),
+            customValue.isEmpty, !isSaving
+        else { return }
+        loadedNote = text
+        customValue = text
+    }
+
+    /// The stored note is on the screen, and the owner did not change it.
+    var showsStoredNote: Bool { loadedNote != nil && customValue == loadedNote }
+
+    /// Hide a note that `showNote` put on the screen. Text that the owner changed is a draft and
+    /// stays, as every other typed secret.
+    func hideNote() {
+        if showsStoredNote { customValue = "" }
+        loadedNote = nil
     }
 
     // MARK: Tags
@@ -413,8 +488,17 @@ final class ItemEditorModel {
 
     /// The body that `save` sends.
     func draft() -> ItemDraft {
-        var fields: [DraftField] = []
-        if kind == .custom {
+        // A structured item has its type first, as the Mac stores it.
+        var fields: [DraftField] = template == nil ? [] : extras
+        if let template {
+            let keeps = keepsMain && (customValue.isEmpty || showsStoredNote)
+            // `validationMessages` refuses a value that has no stored form.
+            let main = (try? template.main(customValue)) ?? customValue
+            fields.append(.named(customName, keeps ? nil : main, secret: true))
+            fields += template.details().map {
+                DraftField(name: $0.stored, label: $0.label, value: $0.value, secret: $0.hidden)
+            }
+        } else if kind == .custom {
             let name = customName.trimmingCharacters(in: .whitespaces)
             let keeps = !isNew && storedSecrets.contains(name) && customValue.isEmpty
             fields.append(.named(name, keeps ? nil : customValue, secret: true))
@@ -462,7 +546,7 @@ final class ItemEditorModel {
                 fields.append(.detail(label, value, secret: false))
             }
         }
-        fields += extras
+        if template == nil { fields += extras }
         return ItemDraft(
             title: title.trimmingCharacters(in: .whitespacesAndNewlines), kind: kind, notes: notes,
             tags: tags,
@@ -519,6 +603,9 @@ final class ItemEditorModel {
             return saved
         } catch {
             self.error = error.localizedDescription
+            if type.template == .file, !customValue.isEmpty, (error as? VaultError)?.code == .invalidInput {
+                self.error = "\(error.localizedDescription) \(R9TemplateFile.refusedHelp)"
+            }
             return nil
         }
     }

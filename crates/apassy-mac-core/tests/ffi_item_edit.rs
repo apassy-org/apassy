@@ -313,6 +313,7 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         );
     }
     assert_eq!(client.call(take)["error"]["code"], "not_found");
+    reveals_one_field(&client, id, revision, &token, &hidden);
 
     let stale_delete = client.ok(json!({"op":"item_delete","id":id,"revision":revision}));
     shape(&stale_delete, "delete");
@@ -421,6 +422,50 @@ fn edits_and_discloses_only_through_the_correct_channel() {
         !client.callback.has_secret(&decisions),
         "The decision log contains a secret."
     );
+}
+
+/// The item has a token, a hidden "Private detail", and the setup key "OTP".
+fn reveals_one_field(client: &Client, id: u64, revision: u64, token: &str, hidden: &str) {
+    let detail = detail_field_name("Private detail");
+    let setup_key = detail_field_name("OTP");
+    let request =
+        |field: Value| json!({"op":"item_reveal_field","id":id,"revision":revision,"field":field});
+    let refused = |request: Value| client.call(request)["error"]["code"].clone();
+
+    // No request without a usable field becomes a reveal of all fields.
+    let mut absent = request(Value::Null);
+    absent.as_object_mut().unwrap().remove("field");
+    for malformed in [
+        absent,
+        request(Value::Null),
+        request(json!(7)),
+        request(json!(["token"])),
+        json!({"op":"item_reveal_field","id":id,"field":"token"}),
+        json!({"op":"item_reveal","id":id,"revision":revision,"field":"token"}),
+    ] {
+        assert_eq!(refused(malformed), "invalid_input");
+    }
+    for field in ["", "missing", "service", setup_key.as_str()] {
+        assert_eq!(refused(request(json!(field))), "not_offered");
+    }
+    let mut stale = request(json!(detail));
+    stale["revision"] = json!(revision + 1);
+    assert_eq!(refused(stale), "conflict");
+
+    let started = client.ok(request(json!(detail)));
+    client.finish(&client.check(&started, id), "passed", None);
+    let attempt = client.attempt(&started, "done");
+    assert_eq!(attempt["action"], "reveal");
+    assert_eq!(attempt["outcome"], "revealed");
+    // The attempt has the field of the owner check. The second request cannot change it.
+    let take = json!({"op":"item_revealed","attempt":started["attempt"],"field":"token"});
+    let revealed = client.call_raw(&take.to_string(), true);
+    assert!(
+        revealed["result"]["values"]
+            == json!([{"field":detail,"label":"Private detail","hex":hex(hidden)}])
+    );
+    assert!(!revealed.to_string().contains(&hex(token)));
+    assert_eq!(refused(take), "not_found");
 }
 
 fn expected_detail() -> Value {

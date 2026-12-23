@@ -48,6 +48,7 @@ struct RemoteRoot: View, AppDomain {
     }
 }
 
+/// Agents that reach this Mac through remote access. They are separate from the agents of this Mac.
 struct RemoteSection: View {
     let model: RemoteModel
 
@@ -56,130 +57,152 @@ struct RemoteSection: View {
         let sessionRevision: Int
     }
 
-    /// Three agents and the start of the next one.
-    private static let agentsHeightLimit: CGFloat = 148
-
     @State private var removal: Removal?
-    @State private var agentsHeight: CGFloat = 0
 
     var body: some View {
-        if let state = model.snapshot, state.available, state.unlocked {
-            VStack(alignment: .leading, spacing: DS.s2) {
-                Text("Remote Agents").font(.headline)
-                HStack(spacing: DS.s2) {
-                    Text("Remote access").accessibilityHidden(true)
-                    Spacer(minLength: DS.s2)
-                    Toggle("Remote access", isOn: Binding(
-                        get: { state.routeOn },
-                        set: { on in Task { await model.setEnabled(on) } }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
-                }
-                Text("Cloud agents can reach this Mac from the internet through Tailscale Funnel while the vault is unlocked. You approve each agent and each run.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if state.starting || !state.loaded {
-                    HStack(spacing: DS.s2) {
-                        ProgressView().controlSize(.small)
-                        Text(state.starting ? "Remote access is starting…" : "Apassy is checking remote access…")
-                            .font(.callout)
-                    }
-                } else if let problem = state.problem {
-                    problemRow(problem)
-                } else if let address = state.address {
-                    HStack(alignment: .top, spacing: DS.s2) {
-                        VStack(alignment: .leading, spacing: DS.s1) {
-                            if state.agents.isEmpty {
-                                Text("Give this address to a cloud agent.").foregroundStyle(.secondary)
-                            }
-                            Text(address).textSelection(.enabled)
-                        }
-                        Spacer(minLength: DS.s2)
-                        Button("Copy Address") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(address, forType: .string)
-                        }
-                        .fixedSize()
-                    }
-                    .font(.callout)
-                }
-
-                if let check = model.ownerCheck {
-                    ownerCheck(check)
-                }
-
-                if !state.agents.isEmpty {
-                    agentList(state.agents)
-                }
-
-                if let message = model.message {
-                    Text(message)
-                        .font(.callout)
-                        .foregroundStyle(Color.productionText)
-                        .fixedSize(horizontal: false, vertical: true)
+        if let state = model.snapshot {
+            if state.available, state.unlocked {
+                content(state)
+            } else {
+                ContentUnavailableView {
+                    Text("Remote access is not available")
+                } description: {
+                    Text(state.unlocked ? "This copy of Apassy cannot use remote access." : "Unlock the vault first.")
                 }
             }
-            .padding(DS.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.bar)
-            // The split view measures the minimum height of its column at a width near
-            // zero. There a text with a fixed vertical size wraps after each character, and
-            // the column became taller than the window: the whole window, with the sidebar,
-            // moved out of view. The section still gets its full height when it fits.
-            .frame(minHeight: 0, alignment: .top)
-            .clipped()
-            .onChange(of: model.sessionRevision) { removal = nil }
-            .confirmationDialog("Remove remote agent?", isPresented: Binding(
-                get: { removal != nil },
-                set: { shown in if !shown { removal = nil } }
-            ), titleVisibility: .visible, presenting: removal) { selected in
-                Button("Remove", role: .destructive) {
-                    Task {
-                        guard selected.sessionRevision == model.sessionRevision else { return }
-                        await model.remove(selected.agent.id)
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { selected in
-                Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
+        } else if let message = model.message {
+            ContentUnavailableView {
+                Text("Remote access is not available")
+            } description: {
+                Text(message)
+            } actions: {
+                Button("Try Again") { Task { await model.reload() } }
             }
+        } else {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    /// The list scrolls after about three agents: the switch and the local agents stay in
-    /// the window at its minimum size.
-    private func agentList(_ agents: [RemoteSnapshot.Agent]) -> some View {
+    private func content(_ state: RemoteSnapshot) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: DS.s2) {
-                ForEach(agents) { agent in
-                    HStack {
-                        VStack(alignment: .leading, spacing: DS.s1) {
-                            Text(agent.name)
-                            if let used = agent.lastUsedAt {
-                                Text("Last used: \(Date(timeIntervalSince1970: TimeInterval(used)).formatted(date: .abbreviated, time: .shortened))")
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text("Never used").foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: DS.s5) {
+                VStack(alignment: .leading, spacing: DS.s2) {
+                    R9SectionHeader("Remote access")
+                    R9Card { access(state) }
+                }
+                if !state.agents.isEmpty {
+                    VStack(alignment: .leading, spacing: DS.s2) {
+                        R9SectionHeader("Remote agents")
+                        R9Card {
+                            ForEach(state.agents) { agent in
+                                if agent.id != state.agents.first?.id { divider }
+                                agentRow(agent)
                             }
                         }
-                        .font(.callout)
-                        Spacer()
-                        Button("Remove") {
-                            removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
-                        }
-                        .disabled(model.changing)
-                        .accessibilityLabel("Remove \(agent.name)")
                     }
                 }
+                if let message = model.message {
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(R9.bad)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { agentsHeight = $0 }
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, DS.s3)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(height: min(agentsHeight, Self.agentsHeightLimit))
+        .onChange(of: model.sessionRevision) { removal = nil }
+        .confirmationDialog("Remove remote agent?", isPresented: Binding(
+            get: { removal != nil },
+            set: { shown in if !shown { removal = nil } }
+        ), titleVisibility: .visible, presenting: removal) { selected in
+            Button("Remove", role: .destructive) {
+                Task {
+                    guard selected.sessionRevision == model.sessionRevision else { return }
+                    await model.remove(selected.agent.id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { selected in
+            Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
+        }
+    }
+
+    private var divider: some View {
+        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func access(_ state: RemoteSnapshot) -> some View {
+        HStack(alignment: .center, spacing: DS.s3) {
+            Text("Cloud agents can reach this Mac from the internet through Tailscale Funnel while the vault is unlocked. You approve each agent and each run.")
+                .font(.callout)
+                .foregroundStyle(R9.mut)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: DS.s2)
+            Toggle("Remote access", isOn: Binding(
+                get: { state.routeOn },
+                set: { on in Task { await model.setEnabled(on) } }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
+        }
+        .modifier(RemoteRow())
+
+        if state.starting || !state.loaded {
+            divider
+            HStack(spacing: DS.s2) {
+                ProgressView().controlSize(.small)
+                Text(state.starting ? "Remote access is starting…" : "Apassy is checking remote access…")
+                    .font(.callout)
+            }
+            .modifier(RemoteRow())
+        } else if let problem = state.problem {
+            divider
+            problemRow(problem).modifier(RemoteRow())
+        } else if let address = state.address {
+            divider
+            HStack(spacing: DS.s2) {
+                VStack(alignment: .leading, spacing: DS.s1) {
+                    if state.agents.isEmpty {
+                        Text("Give this address to a cloud agent.").foregroundStyle(R9.mut)
+                    }
+                    Text(address).textSelection(.enabled)
+                }
+                Spacer(minLength: DS.s2)
+                Button("Copy Address") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(address, forType: .string)
+                }
+                .fixedSize()
+            }
+            .font(.callout)
+            .modifier(RemoteRow())
+        }
+
+        if let check = model.ownerCheck {
+            divider
+            ownerCheck(check).modifier(RemoteRow())
+        }
+    }
+
+    private func agentRow(_ agent: RemoteSnapshot.Agent) -> some View {
+        HStack(spacing: DS.s3) {
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text(agent.name).font(.system(size: 13, weight: .medium)).foregroundStyle(R9.fg)
+                Text(agent.lastUsedAt.map { "Last used: \(agentTime(TimeInterval($0)))" } ?? "Never used")
+                    .font(.system(size: 12))
+                    .foregroundStyle(R9.mut)
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: DS.s2)
+            Button("Remove") {
+                removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
+            }
+            .disabled(model.changing)
+            .accessibilityLabel("Remove \(agent.name)")
+        }
+        .modifier(RemoteRow())
     }
 
     @ViewBuilder
@@ -207,7 +230,7 @@ struct RemoteSection: View {
         HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
             Text(problemLine(problem))
                 .font(.callout)
-                .foregroundStyle(Color.productionText)
+                .foregroundStyle(R9.bad)
                 .fixedSize(horizontal: false, vertical: true)
                 .layoutPriority(1)
             Spacer(minLength: DS.s2)
@@ -250,5 +273,14 @@ struct RemoteSection: View {
             return url
         }
         return URL(string: "https://login.tailscale.com/admin/acls/file")!
+    }
+}
+
+private struct RemoteRow: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, DS.s2)
+            .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
     }
 }

@@ -7,7 +7,8 @@ final class VaultTabsUITests: XCTestCase {
     private func launch(_ arguments: [String]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-ApassyPreviewVault", "-ApassyPreviewUnlocked"] + arguments
+        app.launchArguments =
+            ["-ApassyPreviewVault", "-ApassyPreviewUnlocked"] + XCUIApplication.libraryDefaults + arguments
         app.launch()
         return app
     }
@@ -26,7 +27,7 @@ final class VaultTabsUITests: XCTestCase {
         name.tap()
         let title = "Synthetic unsaved login"
         name.typeText(title)
-        XCTAssertEqual(name.value as? String, title)
+        XCTAssertTrue(name.waitForValue(title), "The field has \(String(describing: name.value))")
         app.buttons["Cancel"].tap()
         let confirmation = app.sheets["Discard changes?"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
@@ -73,11 +74,11 @@ final class VaultTabsUITests: XCTestCase {
         app.buttons["Save"].tap()
         assertNoSystemSavePasswordPrompt(app)
 
-        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
+        assertItemDetail(app, title: title, username: username)
         let folder = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Folder", "Acme › Billing")
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme › Billing")
         ).firstMatch
+        XCTAssertTrue(app.buttons["Move…"].exists)
         // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
         // the tab bar (`tabBarMinimizeBehavior(.onScrollDown)`), and Search is tapped next.
         XCTAssertTrue(
@@ -91,12 +92,19 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         search.typeText(username)
-        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title))
+        let result = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title))
         XCTAssertTrue(result.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(result.count, 1, "One Save must create one searchable credential")
         result.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts[username].waitForExistence(timeout: 5))
+        assertItemDetail(app, title: title, username: username)
+    }
+
+    /// The bar says "Item details"; the name of the item is in the identity row, and a plain field is
+    /// one button that copies its value.
+    private func assertItemDetail(_ app: XCUIApplication, title: String, username: String) {
+        XCTAssertTrue(app.navigationBars["Item details"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.itemHeader(title).waitForExistence(timeout: 5))
+        XCTAssertTrue(app.usernameField(username).waitForExistence(timeout: 5))
     }
 
     /// Saving a login in Apassy is no sign-in: iOS must not offer to keep it in Apple Passwords.
@@ -142,28 +150,34 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 10))
     }
 
-    /// The search field belongs to the Search tab only; Vault and Decisions do not show one when
-    /// pulled down.
-    func testOnlyTheSearchTabHasTheSearchField() {
+    /// Four tabs. Search is a tab, and a field that a pull shows above the library; Requests and Agents
+    /// have no field, pulled down or not.
+    func testFourTabsAndNoSearchFieldInRequestsOrAgents() {
         let app = launch(["-ApassyOpen", "vault"])
-        XCTAssertTrue(app.tabBars.buttons["Vault"].waitForExistence(timeout: 15))
-        app.swipeDown()
-        XCTAssertEqual(app.searchFields.count, 0, "Vault")
+        for tab in ["Vault", "Requests", "Agents", "Search"] {
+            XCTAssertTrue(app.tabBars.buttons[tab].waitForExistence(timeout: 15), tab)
+        }
+        XCTAssertFalse(app.showsSearchField, "Vault, before a pull")
         app.tabBars.buttons["Requests"].tap()
         XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5))
         app.swipeDown()
-        XCTAssertEqual(app.searchFields.count, 0, "Requests")
-        XCTAssertFalse(app.tabBars.buttons["Agents"].exists)
+        XCTAssertFalse(app.showsSearchField, "Requests")
+        app.tabBars.buttons["Agents"].tap()
+        XCTAssertTrue(app.staticTexts["Agents run on your Mac"].waitForExistence(timeout: 10))
+        app.swipeDown()
+        XCTAssertFalse(app.showsSearchField, "Agents")
     }
 
-    /// The Search tab still searches the vault.
+    /// The Search tab searches the vault, and opens without the keyboard.
     func testSearchTabFindsAnItem() {
         let app = launch(["-ApassyOpen", "search"])
         let field = app.searchFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 15))
+        XCTAssertEqual(app.keyboards.count, 0)
+        XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists)
         field.tap()
         field.typeText("stripe")
-        XCTAssertTrue(app.staticTexts["Stripe live key"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.row("Stripe live key").waitForExistence(timeout: 5))
     }
 
     /// Requests offers the next useful action without empty Suggestions sections.
@@ -189,27 +203,36 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Personal is locked"].exists)
     }
 
+    /// "Agent access" opens the options of the credential in place, and "All agents" leads to the agents.
     /// Fields remain useful without two unavailable Mac-only sections.
     func testCredentialLinksToAgentAccessWithoutMacOnlyPlaceholders() {
         let app = launch(["-ApassyOpen", "item:100"])
         XCTAssertTrue(app.navigationBars.firstMatch.waitForExistence(timeout: 15))
-        let access = app.buttons["Agent Access"]
+        XCTAssertTrue(app.itemHeader("GitHub").waitForExistence(timeout: 5))
+        let access = app.row("Agent access")
         for _ in 0..<4 where !access.isHittable { app.swipeUp() }
         XCTAssertTrue(access.exists)
         XCTAssertFalse(app.staticTexts["Agent use"].exists)
         XCTAssertFalse(app.staticTexts["Rules from your answers"].exists)
+        XCTAssertEqual(access.value as? String, "Collapsed")
         access.tap()
+        XCTAssertTrue(app.switches["Always ask me"].waitForExistence(timeout: 5))
+        let agents = app.buttons["All agents"]
+        for _ in 0..<4 where !agents.isHittable { app.swipeUp() }
+        XCTAssertTrue(agents.exists)
+        agents.tap()
         XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
     }
 
     func testVaultRootShowsCredentialsAndOrganization() {
         let app = launch(["-ApassyOpen", "vault"])
         XCTAssertTrue(app.navigationBars["Personal"].waitForExistence(timeout: 15))
-        let firstCredential = app.staticTexts["OpenAI"]
+        let firstCredential = app.row("OpenAI")
         XCTAssertTrue(firstCredential.waitForExistence(timeout: 5))
         XCTAssertTrue(firstCredential.isHittable, "The root must show a credential before scrolling")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Watchtower")).firstMatch.exists)
-        let credential = app.staticTexts["Stripe live key"]
+        XCTAssertTrue(app.row("Acme, Folder").exists, "Folders are rows of the same list")
+        let credential = app.button(containing: "Stripe live key", "Acme › Billing")
         for _ in 0..<4 where !credential.exists { app.swipeUp() }
         XCTAssertTrue(credential.exists)
         XCTAssertTrue(app.buttons["New Credential"].exists)
@@ -218,7 +241,9 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Watchtower"].exists)
     }
 
-    func testVaultTitleSelectorUsesTheNormalLockFlow() {
+    /// The title opens the vault picker. Another vault needs its own passphrase, a wrong one opens
+    /// nothing, and Personal stays open meanwhile. A choice there filters the list.
+    func testVaultTitleSelectorAsksForThePassphraseOfAnotherVault() {
         let app = launch(["-ApassyOpen", "vault", "-ApassyPreviewDecisions", "locked"])
         let bar = app.navigationBars["Personal"]
         XCTAssertTrue(bar.waitForExistence(timeout: 15))
@@ -231,21 +256,31 @@ final class VaultTabsUITests: XCTestCase {
         // Check the actual native control edge. iOS constrains title menus to
         // 36 points here, within Apple's 28-point minimum (44 recommended).
         tapTitleEdge(selector, in: app, top: true)
-        let family = app.buttons["vault.select.0a1b2c3d4e5f60718293a4b5c6d7e8f9"]
-        XCTAssertTrue(family.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["vault.select.4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c"].isEnabled)
+        XCTAssertTrue(app.navigationBars["Vaults"].waitForExistence(timeout: 5))
+        let family = app.pickerButton("vault.select.\(PreviewVaultID.family)")
+        XCTAssertTrue(family.label.contains("Locked"))
+        XCTAssertTrue(app.buttons["vault.select.\(PreviewVaultID.personal)"].isSelected)
+        XCTAssertFalse(
+            app.buttons["vault.lock.\(PreviewVaultID.personal)"].exists, "The home vault closes with every other one only")
         captureHeader(app, "compact-vault-selector")
+
+        // A tap on a locked vault never shows it: it asks for the passphrase.
         family.tap()
-        let passphrase = app.secureTextFields["Passphrase"]
-        XCTAssertTrue(passphrase.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Family"].exists)
-        XCTAssertFalse(app.tabBars.firstMatch.exists, "Credentials must stay behind the normal unlock screen")
-        passphrase.tap()
-        passphrase.typeText("preview passphrase\n")
+        XCTAssertTrue(app.navigationBars["Unlock Family"].waitForExistence(timeout: 5))
+        app.typeVaultPassphrase("wrong passphrase")
+        XCTAssertTrue(app.anything(containing: "The passphrase does not open this vault.").waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["Unlock Family"].exists)
+        app.typeVaultPassphrase(PreviewVaultID.passphrase)
+        XCTAssertTrue(app.buttons["vault.lock.\(PreviewVaultID.family)"].waitForExistence(timeout: 10))
+        XCTAssertTrue(family.label.contains("Unlocked"))
+
+        family.tap()
         let selected = app.navigationBars["Family"]
         XCTAssertTrue(selected.waitForExistence(timeout: 10))
         XCTAssertLessThanOrEqual(selected.frame.height, 64)
         XCTAssertFalse(app.navigationBars["Personal"].exists)
+        XCTAssertTrue(app.row("Family calendar").waitForExistence(timeout: 5))
+        XCTAssertFalse(app.row("OpenAI").exists)
     }
 
     func testCompactFolderFormAndSearchNavigation() {
@@ -264,22 +299,24 @@ final class VaultTabsUITests: XCTestCase {
         app.tabBars.buttons["Search"].tap()
         let field = app.searchFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.keyboards.count, 0, "The tab must open without the keyboard")
         XCTAssertFalse(app.navigationBars.staticTexts["Search"].exists)
         XCTAssertFalse(app.staticTexts["Search the vault"].exists)
         captureHeader(app, "compact-search-empty")
         field.tap()
         field.typeText("stripe")
-        let item = app.staticTexts["Stripe live key"]
+        let item = app.row("Stripe live key")
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         captureHeader(app, "compact-search-results")
         item.tap()
-        let detailBar = app.navigationBars["Stripe live key"]
+        let detailBar = app.navigationBars["Item details"]
         XCTAssertTrue(detailBar.waitForExistence(timeout: 5))
         XCTAssertLessThanOrEqual(detailBar.frame.height, 64)
-        XCTAssertEqual(app.staticTexts.matching(identifier: "Stripe live key").count, 1,
-                       "The credential title belongs in the navigation bar without a duplicate hero")
+        XCTAssertTrue(app.itemHeader("Stripe live key").waitForExistence(timeout: 5))
+        XCTAssertFalse(detailBar.staticTexts["Stripe live key"].exists,
+                       "The credential title belongs in the identity row without a duplicate in the bar")
         captureHeader(app, "compact-credential-detail")
-        detailBar.buttons.firstMatch.tap()
+        app.goBack()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(field.value as? String, "stripe")
     }
@@ -295,8 +332,9 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(selector.frame.height, 28)
         captureHeader(app, "compact-vault-accessibility")
         tapTitleEdge(selector, in: app, top: false)
-        XCTAssertTrue(app.buttons["vault.select.4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["vault.addAnother"].exists)
+        XCTAssertTrue(app.buttons["vault.select.\(PreviewVaultID.personal)"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.pickerButton("vault.addAnother").isHittable)
+        XCTAssertTrue(app.pickerButton("vault.lockAll").isHittable)
     }
 
     private func tapTitleEdge(_ selector: XCUIElement, in app: XCUIApplication, top: Bool) {
@@ -305,29 +343,24 @@ final class VaultTabsUITests: XCTestCase {
             .withOffset(CGVector(dx: frame.midX, dy: top ? frame.minY + 1 : frame.maxY - 1)).tap()
     }
 
-    private func captureHeader(_ app: XCUIApplication, _ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
+    private func captureHeader(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }
 
     func testSettingsReachesAgentAccessAndRevocation() {
         let app = launch(["-ApassyOpen", "vault", "-ApassyPreviewAgents", "list"])
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.tabBars.buttons["Agents"].exists)
+        XCTAssertTrue(app.tabBars.buttons["Agents"].exists)
         app.buttons["Settings"].tap()
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Agent Access")).firstMatch
             .tap()
         XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
-        let agent = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "8 uses this week"))
-            .firstMatch
-        for _ in 0..<4 where !agent.isHittable { app.swipeUp() }
-        agent.tap()
+        openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
         let remove = app.buttons["Remove Only: Deploy key"]
         XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
         remove.tap()
-        app.alerts.firstMatch.buttons["Remove"].tap()
+        let confirm = app.alerts.firstMatch.buttons["Remove"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
         XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
     }
 
@@ -348,20 +381,51 @@ final class VaultTabsUITests: XCTestCase {
         field.tap()
         field.typeText("preview passphrase\n")
         XCTAssertTrue(field.waitForNonExistence(timeout: 10))
-        for _ in 0..<6 where !family.firstMatch.isHittable { app.swipeDown() }
+        // The queue starts with the shortest time left, and this question is the newest: it is last.
+        app.scroll(to: family.firstMatch)
         XCTAssertTrue(family.firstMatch.exists)
         XCTAssertFalse(app.buttons["Unlock Family"].exists)
     }
 
-    /// With the synthetic feeds of two Macs and two vaults, Agents lists the agents by vault and
-    /// Mac, and a row opens the agent's page with its use and its exceptions.
+    /// The row of a Mac with a current report. Of the two Macs named "MacBook Pro" only one has one.
+    private func currentMac(_ app: XCUIApplication, _ mac: String) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(
+                format: "label CONTAINS %@ AND label CONTAINS %@ AND NOT (label CONTAINS %@)", mac, "automatic", "Outdated")
+        ).firstMatch
+    }
+
+    /// From the list of Macs to the page of one Mac, and to one of its agents, by name.
+    private func openAgent(_ app: XCUIApplication, mac: String, agent name: String) {
+        let macRow = currentMac(app, mac)
+        XCTAssertTrue(macRow.waitForExistence(timeout: 15))
+        for _ in 0..<4 where !macRow.isHittable { app.swipeUp() }
+        macRow.tap()
+        XCTAssertTrue(app.navigationBars[mac].waitForExistence(timeout: 5))
+        // The numbers of the report come first: a feed of v2 has the median too.
+        XCTAssertTrue(app.anything(containing: "Your median answer time").waitForExistence(timeout: 5))
+        let agent = app.row("\(name), \(mac)")
+        XCTAssertTrue(agent.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !agent.isHittable { app.swipeUp() }
+        agent.tap()
+    }
+
+    /// With the synthetic feeds of two Macs and two vaults, Agents lists the Macs by vault, each with its
+    /// own report. A Mac opens its decisions and its agents, and an agent opens its page with its use and
+    /// its exceptions.
     func testAgentsListOpensAnAgent() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "54 uses this week")).firstMatch
-        XCTAssertTrue(row.waitForExistence(timeout: 15))
-        XCTAssertTrue(app.staticTexts["Personal · Mac mini"].exists)
+        XCTAssertTrue(currentMac(app, "Mac mini").waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Personal"].exists)
+        XCTAssertTrue(app.staticTexts["Work"].exists)
+        let outdated = app.button(containing: "MacBook Pro", "Outdated")
+        XCTAssertTrue(outdated.exists)
+        XCTAssertFalse(outdated.label.contains("automatic"), "An old report shows no current counts")
+        XCTAssertFalse(app.row("Claude Code").exists, "The agents are on the page of their Mac")
         XCTAssertFalse(app.staticTexts["Agents run on your Mac"].exists)
-        row.tap()
+        captureHeader(app, "agents-macs")
+
+        openAgent(app, mac: "Mac mini", agent: "Claude Code")
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["On Mac mini · Personal"].exists)
         XCTAssertTrue(app.staticTexts["Sees"].exists)
@@ -380,9 +444,7 @@ final class VaultTabsUITests: XCTestCase {
     /// Face ID, and the row says where it was removed.
     func testRemovingAnExceptionAsksFirst() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "8 uses this week")).firstMatch
-        for _ in 0..<3 where !(row.waitForExistence(timeout: 5) && row.isHittable) { app.swipeUp() }
-        row.tap()
+        openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 5))
         let remove = app.buttons["Remove Only: Deploy key"]
         for _ in 0..<6 where !(remove.exists && remove.isHittable) { app.swipeUp() }
@@ -416,10 +478,11 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
     }
 
-    /// A Mac that has not reported for days is dimmed and offers no removal.
+    /// A Mac that has not reported for days says so and offers no removal.
     func testAStaleMacOffersNoRemoval() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "stale"])
         XCTAssertTrue(app.navigationBars["CI on GitHub"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Report over 24 hours old"].exists)
         XCTAssertTrue(app.staticTexts.matching(Self.starts("MacBook Pro has not reported since")).firstMatch.exists)
         let exception = app.staticTexts["Never: Stripe live key"]
         for _ in 0..<6 where !exception.isHittable { app.swipeUp() }
@@ -439,7 +502,7 @@ final class VaultTabsUITests: XCTestCase {
         for _ in 0..<6 where !(footer.exists && footer.isHittable) { app.swipeUp() }
         XCTAssertTrue(footer.exists)
         XCTAssertTrue(footer.label.contains("Access granted on the Mac is not shown here."))
-        XCTAssertFalse(app.staticTexts["No credential"].exists)
+        XCTAssertFalse(app.staticTexts["None listed"].exists)
     }
 
     /// A settle that this iPhone cannot open is "not applied, or unknown", never "removed", and the

@@ -4,6 +4,7 @@ import SwiftUI
 /// No vault and no pairing yet: add the vault of the Mac, approve agent runs, or try the demo.
 struct AppWelcomeView: View {
     @Environment(RootModel.self) private var root
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         PairingScreen {
@@ -11,66 +12,77 @@ struct AppWelcomeView: View {
                 Image("CoverIcon")
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 96)
-                    .clipShape(.rect(cornerRadius: 22, style: .continuous))
+                    .frame(width: 88)
+                    .clipShape(.rect(cornerRadius: 20, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(spacing: 12) {
                     Text("Apassy on your iPhone")
-                        .font(.largeTitle.bold())
-                        .multilineTextAlignment(.center)
+                        .font(.title.bold())
+                        .foregroundStyle(R9.fg)
+                        .accessibilityAddTraits(.isHeader)
                     Text(
                         "Your vault holds logins, API keys, SSH keys, and one-time passwords. Sync it with your Mac through iCloud for free, Apassy Connect, or your own server."
                     )
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                 }
-                VStack(alignment: .leading, spacing: 14) {
+                .multilineTextAlignment(.center)
+                R9Card {
                     WelcomePoint(
                         symbol: "lock.iphone", text: "The vault is encrypted on this iPhone with your passphrase.")
+                    divider
                     WelcomePoint(symbol: "key.fill", text: "Fill passwords in Safari and in apps with AutoFill.")
+                    divider
                     WelcomePoint(
                         symbol: "checkmark.seal.fill", text: "Approve the runs that wait for you on your Mac.")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                // Four buttons of very large text fill the screen: they scroll with the content.
+                if typeSize.isAccessibilitySize {
+                    VStack(spacing: 12) { choices }
+                }
             }
         } actions: {
-            Button {
-                root.addVault()
-                root.addICloudVault()
-            } label: {
-                Label("iCloud · Free", systemImage: "icloud").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glassProminent)
-            Button {
-                root.addVault()
-                root.joinTeam()
-            } label: {
-                Label("From your Mac", systemImage: "macbook.and.iphone").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            Button {
-                root.approveOnly()
-            } label: {
-                Text("Approve agent runs").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .accessibilityIdentifier("welcome.approve")
-            // Try the app without a Mac: a vault of sample data in memory (`AppShell`).
-            Button {
-                root.tryDemo()
-            } label: {
-                Label("Try the Demo", systemImage: "theatermasks").frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.glass)
-            .accessibilityHint("Opens a vault of sample data. Nothing is saved.")
-            .accessibilityIdentifier("welcome.tryDemo")
+            if !typeSize.isAccessibilitySize { choices }
         }
+        .background(R9.bg)
         #if targetEnvironment(simulator)
             // A development aid: `-ApassyJoinLink <link>` goes on into the join flow.
             .task {
                 if UserDefaults.standard.string(forKey: "ApassyJoinLink") != nil { root.addVault(); root.joinTeam() }
             }
         #endif
+    }
+
+    private var divider: some View {
+        Rectangle().fill(R9.stroke).frame(height: 1).padding(.horizontal, R9.inset)
+    }
+
+    @ViewBuilder private var choices: some View {
+        Button {
+            root.addVault()
+            root.addICloudVault()
+        } label: {
+            Label("iCloud · Free", systemImage: "icloud")
+        }
+        .buttonStyle(R9PrimaryButtonStyle())
+        Button {
+            root.addVault()
+            root.joinTeam()
+        } label: {
+            Label("From your Mac", systemImage: "macbook.and.iphone")
+        }
+        .buttonStyle(R9SecondaryButtonStyle())
+        Button("Approve agent runs") { root.approveOnly() }
+            .buttonStyle(R9SecondaryButtonStyle())
+            .accessibilityIdentifier("welcome.approve")
+        // Try the app without a Mac: a vault of sample data in memory (`AppShell`).
+        Button {
+            root.tryDemo()
+        } label: {
+            Label("Try the Demo", systemImage: "theatermasks")
+        }
+        .buttonStyle(R9SecondaryButtonStyle())
+        .accessibilityHint("Opens a vault of sample data. Nothing is saved.")
+        .accessibilityIdentifier("welcome.tryDemo")
     }
 }
 
@@ -81,13 +93,18 @@ private struct WelcomePoint: View {
     @ScaledMetric(relativeTo: .callout) private var iconWidth: CGFloat = 28
 
     var body: some View {
-        Label {
-            Text(text)
-                .font(.callout)
-        } icon: {
+        HStack(spacing: 12) {
             Image(systemName: symbol)
-                .foregroundStyle(.tint)
+                .foregroundStyle(R9.mut)
                 .frame(width: iconWidth)
+                .accessibilityHidden(true)
+            Text(text)
+                .foregroundStyle(R9.fg)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .font(.callout)
+        .padding(.horizontal, R9.inset)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
     }
 }

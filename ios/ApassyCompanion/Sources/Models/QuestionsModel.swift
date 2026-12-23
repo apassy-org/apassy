@@ -254,6 +254,9 @@ final class QuestionsModel {
     @ObservationIgnored private let onDeviceName: @MainActor (String) -> Void
     @ObservationIgnored private let now: @MainActor () -> Date
     @ObservationIgnored private let retryInterval: Duration
+    /// The time and the pauses of `watch`. Only tests replace them.
+    @ObservationIgnored var watchNow: @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
+    @ObservationIgnored var watchSleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored private let onCompanionCode: @MainActor (String) -> String?
     @ObservationIgnored private var attachTask: Task<Void, Never>?
     /// A response belongs only to the scanner attempt that started it. Cancelling/dismissing
@@ -582,27 +585,27 @@ final class QuestionsModel {
         while !Task.isCancelled {
             guard phase == .ready else {
                 // A locked vault opens soon after the owner returns: look again shortly.
-                try? await Task.sleep(for: phase == .locked ? retryInterval : .seconds(30))
+                try? await watchSleep(phase == .locked ? retryInterval : .seconds(30))
                 await refresh()
                 askForTokenOnce()
                 continue
             }
             do {
-                let started = ContinuousClock.now
+                let started = watchNow()
                 if try await service.questionsWait(timeout: 25) {
                     pause = retryInterval
                     await refresh()
-                } else if ContinuousClock.now - started < Self.quickWait {
+                } else if watchNow() - started < Self.quickWait {
                     // Nothing to wait on (this iPhone was removed from every team, or an older
                     // core): never ask again at once.
-                    try? await Task.sleep(for: pause)
+                    try? await watchSleep(pause)
                     pause = min(pause * 2, Self.maxWaitPause)
                 } else {
                     pause = retryInterval
                 }
             } catch {
                 if Task.isCancelled { return }
-                try? await Task.sleep(for: retryInterval)
+                try? await watchSleep(retryInterval)
                 await refresh()
             }
         }

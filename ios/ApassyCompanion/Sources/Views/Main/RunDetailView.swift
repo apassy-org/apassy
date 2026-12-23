@@ -1,15 +1,15 @@
 import ApassyCompanionKit
 import SwiftUI
 
-/// A run of the Mac on this Wi-Fi as a decision: the same layout as a question through the relay
-/// (mockup screen 6), with the fixed glass bar where the actions of the companion map: Allow and
-/// Remember (when the Mac offers it), Deny, Allow Once.
+/// A run of the Mac on this Wi-Fi as a decision: the same page as a question through the relay
+/// (`DecisionPage`), with the answers that the companion has: Allow once, Allow and remember (when
+/// the Mac offers it), Deny.
 ///
 /// The view keeps the run as the owner opened it and sends that run's digest. When the inbox
 /// later shows another digest for the same run, the view shows the new run and Allow stays off
 /// until the owner confirms that they read it (`RunSnapshot`), so the owner never approves
 /// something that the screen did not show. The confirmation is in the notice above the run, not in
-/// the bar: a second tap on it must never land on Allow and Remember.
+/// the bar: a second tap on it must never land on an approval.
 struct RunDetailView: View {
     /// A sheet of the companion's Inbox, or a screen pushed in Decisions.
     enum Presentation {
@@ -27,7 +27,6 @@ struct RunDetailView: View {
     @State private var tapGuard = AnswerGuard()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     init(session: SessionModel, run: PendingRun, presentation: Presentation = .sheet) {
         self.session = session
@@ -36,7 +35,7 @@ struct RunDetailView: View {
     }
 
     private static let topID = "top"
-    private static let changedNotice =
+    private static let changedText =
         "The Mac changed this run. The new version is shown. Read it again before you allow it."
 
     enum Action: Equatable {
@@ -69,6 +68,9 @@ struct RunDetailView: View {
     private var live: PendingRun? { session.run(id: snapshot.run.id) }
 
     private var availability: RunSnapshot.Availability { snapshot.availability(live: live) }
+
+    /// The run still waits, and this iPhone did not answer it.
+    private var canAnswer: Bool { availability != .gone && !phase.isDone }
 
     private var isBusy: Bool { phase.isWorking || phase.isDone }
 
@@ -109,7 +111,7 @@ struct RunDetailView: View {
         case .pushed:
             content
                 .navigationBarBackButtonHidden(phase.isWorking)
-                // The bar takes the place of the tab bar, as in the mockup.
+                // The answers take the place of the tab bar.
                 .toolbar(.hidden, for: .tabBar)
         }
     }
@@ -117,20 +119,17 @@ struct RunDetailView: View {
     private var content: some View {
         let agent = AgentName.display(shown.agent)
         return ScrollViewReader { proxy in
-            List {
-                Section {
-                    DecisionHeader(
-                        agent: agent, sentence: "\(agent) wants to run a command",
-                        detail: shown.cwd?.split(separator: "/").last.map(String.init), deadline: deadline)
-                }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-                .id(Self.topID)
-                banner
+            DecisionPage(title: "Command request", device: session.macName, deadline: deadline) {
+                DecisionHeader(
+                    agent: agent, tile: .symbol("terminal"),
+                    sentence: canAnswer ? "Allow \(agent) to run a command?" : "\(agent) asked to run a command",
+                    detail: CommandDisplay.folderTail(shown.cwd))
+                    .id(Self.topID)
+                changedNotice
                 fields
+            } actions: {
+                answers
             }
-            .contentMargins(.bottom, 24, for: .scrollContent)
-            .scrollEdgeEffectStyle(.soft, for: .bottom)
             // A tap meant for the list must not answer this run.
             .onAppear { tapGuard.arm(now: Date()) }
             // The digest of the run on the Mac decides. The time left changes each poll and is
@@ -144,13 +143,10 @@ struct RunDetailView: View {
                 if snapshot.observe(live) {
                     tapGuard.arm(now: Date())
                     withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo(Self.topID, anchor: .top) }
-                    AccessibilityNotification.Announcement(Self.changedNotice).post()
+                    AccessibilityNotification.Announcement(Self.changedText).post()
                 }
             }
         }
-        .navigationTitle("Run")
-        .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) { actionBar }
         .sensoryFeedback(.success, trigger: approvals)
         .sensoryFeedback(.impact(flexibility: .soft), trigger: denials)
         .sensoryFeedback(.error, trigger: failures)
@@ -159,168 +155,105 @@ struct RunDetailView: View {
     // MARK: Fields
 
     @ViewBuilder
-    private var banner: some View {
+    private var changedNotice: some View {
         if availability != .gone, showsReviewNotice {
-            Section {
-                CalloutView(
-                    symbol: "exclamationmark.triangle.fill",
-                    text:
-                        "The Mac changed this run. The new version is shown below. Read it again, then confirm, before you allow it."
-                )
+            VStack(spacing: 8) {
+                DecisionNotice(
+                    tone: .warning, title: "The Mac changed this run",
+                    text: "The new version is shown below. Read it again, then confirm, before you allow it.")
                 if snapshot.needsReview && availability == .current && !isBusy {
                     Button {
                         withAnimation(reduceMotion ? nil : .snappy) { snapshot.confirmReading() }
                         tapGuard.arm(now: Date())
                     } label: {
                         Label("I have read the new version", systemImage: "checkmark")
-                            .frame(maxWidth: .infinity)
                     }
-                    .decisionButton(.secondary)
-                    .padding(.top, 8)
+                    .buttonStyle(R9SecondaryButtonStyle())
                 }
             }
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets())
-            .listRowSeparator(.hidden)
         }
     }
 
     @ViewBuilder
     private var fields: some View {
-        Section {
-            LabeledContent("Agent", value: shown.agent)
-            if let cwd = shown.cwd, !cwd.isEmpty {
-                LabeledContent("Folder") {
-                    Text(cwd).font(.callout.monospaced()).lineLimit(2).truncationMode(.head)
-                }
+        if !shown.risk.isEmpty {
+            DecisionNotice(tone: .warning, title: "Check before you allow", text: shown.risk)
+        }
+        if !shown.purpose.isEmpty { DecisionText("Purpose", shown.purpose) }
+        VStack(alignment: .leading, spacing: 4) {
+            DecisionText(
+                "You asked",
+                shown.userRequest.isEmpty ? "The Mac has no request text for this run." : shown.userRequest)
+            if !shown.userRequest.isEmpty, !shown.requestSource.isEmpty {
+                DecisionNote(text: "Source: \(shown.requestSource)")
             }
-            LabeledContent("Asked on", value: session.macName)
         }
-        Section("Command") {
-            DecisionCommand(line: CommandDisplay.line(shown.command))
+        if !shown.agentRequest.isEmpty && shown.agentRequest != shown.userRequest {
+            DecisionText("The agent says", shown.agentRequest)
         }
+        DecisionCommand(line: CommandDisplay.line(shown.command), folder: shown.cwd)
         if !shown.envNames.isEmpty {
-            Section {
+            VStack(alignment: .leading, spacing: 8) {
+                R9SectionHeader("Variables")
                 VariableCapsules(names: shown.envNames)
-            } header: {
-                Text("Variables")
-            } footer: {
-                Text("Names only. Apassy never sends a value to this iPhone.")
+                DecisionNote(text: "Names only. Apassy never sends a value to this iPhone.")
             }
         }
-        if !shown.risk.isEmpty || !shown.purpose.isEmpty {
-            Section("Why you are asked") {
-                if !shown.risk.isEmpty {
-                    Label {
-                        Text(shown.risk)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
-                }
-                if !shown.purpose.isEmpty {
-                    labeled("Purpose", shown.purpose)
-                }
-            }
-        }
-        Section("Requests") {
-            if shown.userRequest.isEmpty {
-                Text("The Mac has no request text for this run.")
-                    .foregroundStyle(.secondary)
-            } else {
-                labeled("You asked", shown.userRequest)
-                if !shown.requestSource.isEmpty {
-                    Text("Source: \(shown.requestSource)")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if !shown.agentRequest.isEmpty && shown.agentRequest != shown.userRequest {
-                labeled("The agent says", shown.agentRequest)
-            }
+        VStack(spacing: 0) {
+            DecisionDivider()
+            DecisionFact("Agent", shown.agent)
+            DecisionFact("Asked on", session.macName)
         }
     }
 
-    private func labeled(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    // MARK: Actions
+    // MARK: Answers
 
     @ViewBuilder
-    private var actionBar: some View {
+    private var answers: some View {
         if case .done(let text, let approved) = phase {
             DecisionOutcomeBar(outcome: QuestionOutcome(text: text, tone: approved ? .allowed : .denied))
         } else if availability == .gone {
             DecisionOutcomeBar(
                 outcome: QuestionOutcome(text: "Decided on your Mac, or the time ran out", tone: .neutral))
         } else {
-            DecisionBar {
-                if case .failed(let message) = phase {
-                    Label {
-                        Text(message)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } icon: {
-                        Image(systemName: "xmark.octagon.fill")
-                            .foregroundStyle(.red)
-                    }
-                    .font(.footnote)
-                }
-                buttons
+            if case .failed(let message) = phase {
+                DecisionNotice(
+                    tone: .failure, title: "Answer not confirmed",
+                    text: "\(message)\nYou can also answer on \(session.macName).")
             }
+            // The answer with the least authority is the main one. The approval key asks for the
+            // owner check at every approval.
+            Button { perform(.approve) } label: {
+                label(
+                    "Allow once with \(OwnerCheckName.current.name)", symbol: OwnerCheckName.current.symbol,
+                    action: .approve)
+            }
+            .buttonStyle(R9PrimaryButtonStyle())
+            .disabled(!canApprove)
+            if let offer = shown.remember {
+                Button { perform(.approveAndRemember) } label: {
+                    label("Allow and remember", symbol: OwnerCheckName.current.symbol, action: .approveAndRemember)
+                }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .disabled(!canApprove)
+                DecisionNote(
+                    text: "Allow and remember teaches \(offer.pattern) (\(offer.approvals) of \(offer.needed)).")
+            }
+            Button(role: .destructive) { perform(.deny) } label: { label("Deny", action: .deny) }
+                .buttonStyle(DecisionTextButtonStyle())
+                .disabled(!canDeny)
         }
     }
 
     @ViewBuilder
-    private var buttons: some View {
-        if shown.remember != nil {
-            Button {
-                perform(.approveAndRemember)
-            } label: {
-                label("Allow and Remember", action: .approveAndRemember)
-            }
-            .decisionButton(.primary)
-            .disabled(!canApprove)
+    private func label(_ title: String, symbol: String? = nil, action: Action) -> some View {
+        if phase == .working(action) {
+            ProgressView().accessibilityLabel(title)
+        } else if let symbol {
+            Label(title, systemImage: symbol)
+        } else {
+            Text(title)
         }
-        let layout =
-            typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
-        layout {
-            Button(role: .destructive) {
-                perform(.deny)
-            } label: {
-                label("Deny", action: .deny)
-            }
-            .decisionButton(.deny)
-            .disabled(!canDeny)
-            Button {
-                perform(.approve)
-            } label: {
-                label("Allow Once", action: .approve)
-            }
-            .decisionButton(.secondary)
-            .disabled(!canApprove)
-        }
-        if let offer = shown.remember {
-            Text("Allow and Remember teaches \(offer.pattern) (\(offer.approvals) of \(offer.needed))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-    }
-
-    private func label(_ title: String, action: Action) -> some View {
-        Group {
-            if phase == .working(action) {
-                ProgressView()
-            } else {
-                Text(title)
-            }
-        }
-        .frame(maxWidth: .infinity)
     }
 
     private func perform(_ action: Action) {

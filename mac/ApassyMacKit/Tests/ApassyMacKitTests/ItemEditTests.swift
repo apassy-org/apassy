@@ -129,6 +129,96 @@ import Testing
 }
 
 @MainActor
+@Test func aFieldRevealHasOnlyTheFieldOfItsOwnerCheck() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    let model = ItemEditModel(core: core)
+    model.start()
+    defer { model.stop() }
+    var draft = ItemDraft()
+    draft.name = "Synthetic key"
+    draft.details = [ItemDraftDetail(label: "PIN", hidden: true)]
+    let saved = try await model.save(draft, secrets: [:], detailSecrets: [])
+    let pin = "x_50494e"
+    await model.select(id: saved.id, revision: saved.revision)
+    #expect(model.actions?.copyable == ["token", pin])
+
+    for (field, other) in [(pin, "token"), ("token", pin)] {
+        await model.reveal(id: saved.id, revision: saved.revision, field: field)
+        #expect(model.revealed == nil)
+        let check = try await waitForCheck(model)
+        await model.submitOwnerCheck(
+            passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID
+        )
+        let shown = try #require(model.revealed)
+        #expect(shown.hasValue(field))
+        #expect(!shown.hasValue(other))
+    }
+
+    await model.reveal(id: saved.id, revision: saved.revision, field: "missing")
+    #expect(model.status == .failed("This credential action is not available."))
+    #expect(model.ownerCheck == nil)
+    #expect(model.revealed == nil)
+}
+
+@Test func aRevealWithoutAUsableFieldNeverShowsAllFields() async throws {
+    let core = MacCore(transport: FakeTransport(state: .unlocked))
+    for request in [
+        ItemRequest(op: "item_reveal_field", id: 12, revision: 3),
+        ItemRequest(op: "item_reveal_field", id: 12, field: "secret"),
+        ItemRequest(op: "item_reveal", id: 12, revision: 3, field: "secret"),
+    ] {
+        do {
+            _ = try await core.itemStart(request)
+            Issue.record("Expected a refused request")
+        } catch let error as ItemEditFailure {
+            #expect(error.code == "invalid_input")
+        }
+    }
+}
+
+@MainActor
+@Test func aReplyWithoutTheRequestedFieldIsWipedAndFails() async throws {
+    let other = try revealedReply(id: 12, field: "password", value: "synthetic-other")
+    let model = ItemEditModel(core: MacCore(transport: FakeTransport(state: .unlocked)), readRevealed: { _ in other })
+    model.start()
+    defer { model.stop() }
+    await model.select(id: 12, revision: 3)
+    await model.reveal(id: 12, revision: 3, field: "secret")
+    let check = try await waitForCheck(model)
+    await model.submitOwnerCheck(passphrase: VaultPassphrase(FakeTransport.fixturePassphrase), checkID: check.checkID)
+    try await waitUntil { !model.isWorking }
+    #expect(model.status == .failed("Apassy could not complete the credential action."))
+    #expect(model.revealed == nil)
+    #expect(!other.hasValue("password"))
+}
+
+@Test func aFileNeedsOnlyTheRevealOfItsContents() throws {
+    let contents = Data("synthetic file".utf8)
+    let main = R9Template.file.mainName
+    let item = ItemDetails(
+        id: 31, name: "Synthetic file.txt", kind: .custom, service: R9Template.file.marker, project: "", notes: "",
+        username: "", website: "", host: "", revision: 1, archived: false,
+        secretFields: [SecretField(name: main, label: main)],
+        details: [Detail(name: "x_46696c65206e616d65", label: R9TemplateFile.nameLabel, hidden: true)]
+    )
+    // The stored name is protected and was not revealed, so the file has the name of the item.
+    let file = try R9TemplateFile(
+        item, revealed: revealedReply(id: 31, field: main, value: contents.base64EncodedString())
+    )
+    #expect(file.name == "Synthetic file.txt")
+    #expect(file.contents == contents)
+    #expect(throws: R9TemplateError.self) {
+        try R9TemplateFile(item, revealed: revealedReply(id: 31, field: "x_46696c65206e616d65", value: "name.txt"))
+    }
+}
+
+private func revealedReply(id: Int64, field: String, value: String) throws -> RevealedSecrets {
+    let hex = value.utf8.map { String(format: "%02x", $0) }.joined()
+    let wire = #"{"ok":true,"result":{"id":\#(id),"seconds":30,"values":[{"field":"\#(field)","label":"Field","hex":"\#(hex)"}]}}"#
+    return try RevealedSecrets.decode(SecretReply(Array(wire.utf8)))
+}
+
+@MainActor
 private final class RevealGate {
     private(set) var value: RevealedSecrets?
     private var waiting: CheckedContinuation<Void, Never>?

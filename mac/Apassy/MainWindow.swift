@@ -2,35 +2,28 @@ import AppKit
 import ApassyMacKit
 import SwiftUI
 
-enum SidebarRoute: String {
-    case credentials = "all"
-    case history, agents, sharing
-}
-
 extension EnvironmentValues {
     @Entry var mainWindowContentHeight: CGFloat = .infinity
 }
 
 struct MainWindow: View {
+    private static let minimumContentWidth: CGFloat = 760
     private static let minimumContentHeight: CGFloat = 450
-    private static let minimumDomainWidth = DS.listMin + DS.detailMin + 1
-    private static let idealDetailWidth = 960 - DS.sidebar - DS.list - 2
 
-    @Bindable var model: SessionModel
+    let model: SessionModel
     var usesTemporaryData = false
     @Environment(AppRouter.self) private var router: AppRouter?
-    @State private var historyFilter: String?
-    @State private var historyRouteSequence: UInt64 = 0
-    @State private var showCreateVault = false
-    @State private var route: SidebarRoute = .credentials
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var contentSize = CGSize(width: 960, height: MainWindow.minimumContentHeight)
+    @Environment(SharingModel.self) private var sharing: SharingModel?
     @Environment(UpdatesModel.self) private var updates: UpdatesModel?
     @Environment(NoticesModel.self) private var notices: NoticesModel?
-    @FocusState private var credentialListFocused: Bool
-    @State private var didFocusCredentialList = false
     @Environment(\.appearsActive) private var appearsActive
+    @State private var navigation = R9WindowNavigation()
+    @State private var showCreateVault = false
+    @State private var contentHeight = MainWindow.minimumContentHeight
+    @State private var vaultWithContent: SessionMark?
+    @State private var didFocusCredentialList = false
     @State private var automaticUnlock = AutomaticUnlock()
+    @FocusState private var credentialListFocused: Bool
 
     private struct CredentialFilter: Equatable {
         let kind: CredentialKind?
@@ -42,99 +35,89 @@ struct MainWindow: View {
         let vault: String?
     }
 
+    private struct ContentMark: Equatable {
+        let session: SessionMark
+        let hasContent: Bool
+    }
+
     private var sessionMark: SessionMark {
         SessionMark(state: model.session?.state, vault: model.session?.vault?.path)
     }
 
     var body: some View {
-        // The bands sit under the toolbar in the titlebar, so they move the columns down.
-        columns
-            .background(WindowBands(bands: bands))
-        .defaultFocus($credentialListFocused, true)
-        .frame(minWidth: DS.sidebarMin + DS.listMin + DS.detailMin + 2, minHeight: Self.minimumContentHeight)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { contentSize = $0 }
-        .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
-            Task { await model.search() }
-        }
-        .onChange(of: model.session?.state, initial: true) { _, state in
-            showCreateVault = state == .noVault
-            if state != .unlocked { route = .credentials }
-        }
-        .onChange(of: sessionMark, initial: true) { _, mark in
-            automaticUnlock.observe(mark.state, vault: mark.vault)
-        }
-        .onChange(of: model.isLocking) { _, locking in
-            if locking { automaticUnlock.ownerLocked() }
-        }
-        .onChange(of: appearsActive, initial: true) { _, active in
-            let requested = active && router?.takeMainRequest() == true
-            automaticUnlock.windowActive(active, busy: model.isWorking, requested: requested)
-        }
-        .onChange(of: router?.route, initial: true) { _, destination in
-            guard let destination else { return }
-            switch destination {
-            case .item(let id):
-                guard let id = Int64(exactly: id), model.session?.state == .unlocked else {
-                    router?.didHandle(destination)
-                    return
-                }
-                route = .credentials
-                Task { await model.select(id) }
-            case .history(let filter):
-                guard HistoryRoot.isAvailable, model.session?.state == .unlocked else {
-                    router?.didHandle(destination)
-                    return
-                }
-                historyFilter = filter
-                historyRouteSequence &+= 1
-                route = .history
-            case .settings:
-                return
+        observedPage
+            .modifier(R9WindowToolbar(model: model, navigation: navigation, usesTemporaryData: usesTemporaryData))
+            .focusedSceneValue(\.r9WindowNavigation, canNavigate ? navigation : nil)
+            .sheet(isPresented: $showCreateVault) {
+                CreateVaultSheet(model: model)
+                    .interactiveDismissDisabled()
             }
-            router?.didHandle(destination)
-        }
-        .sheet(isPresented: $showCreateVault) {
-            CreateVaultSheet(model: model)
-                .interactiveDismissDisabled()
-        }
-        .modifier(OpenVaultPresentation(session: model))
-        .modifier(SharingSheets(session: model))
-        .modifier(AgentSetupPresentation())
-        .alert("Apassy", isPresented: showError) {
-            Button("Dismiss", role: .cancel) { model.clearError() }
-        } message: {
-            Text(model.error?.userMessage ?? "")
-        }
-        .environment(\.mainWindowContentHeight, contentSize.height)
+            .modifier(OpenVaultPresentation(session: model))
+            .modifier(SharingSheets(session: model))
+            .modifier(AgentSetupPresentation())
+            .alert("Apassy", isPresented: showError) {
+                Button("Dismiss", role: .cancel) { model.clearError() }
+            } message: {
+                Text(model.error?.userMessage ?? "")
+            }
+            .environment(navigation)
+            .environment(\.mainWindowContentHeight, contentHeight)
     }
 
-    @ViewBuilder private var columns: some View {
-        switch route {
-        case .credentials:
-            if model.session?.state == .locked {
-                domainColumns(
-                    LockedView(model: model, automaticUnlock: $automaticUnlock)
-                        .navigationSubtitle(temporaryDataSubtitle),
-                    minDetailWidth: DS.detailMin
-                )
-            } else {
-                credentialColumns
-                    .searchable(
-                        text: Binding(get: { model.query }, set: { query in
-                            if route == .credentials, model.session?.state == .unlocked, !model.isWorking {
-                                model.setSearchQuery(query)
-                            }
-                        }),
-                        placement: .toolbar, prompt: "Search \(model.session?.vault?.name ?? "Personal")"
-                    )
-                    .toolbar(removing: model.session?.state == .unlocked ? nil : .search)
+    /// The page with the reactions to the session, the window, and the router.
+    private var observedPage: some View {
+        // The bands sit under the toolbar in the titlebar, so they move the page down.
+        page
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(R9.bg)
+            .background(WindowBands(bands: bands))
+            .defaultFocus($credentialListFocused, true)
+            .frame(minWidth: Self.minimumContentWidth, minHeight: Self.minimumContentHeight)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+            // The combined list reads nothing while the vault is locked. Each unlock fills it again.
+            .task { await model.multiVault.start() }
+            .onChange(of: CredentialFilter(kind: model.kind, folder: model.folder)) {
+                Task { await model.search() }
             }
-        case .history:
-            domainColumns(HistoryRoot(session: model, filter: historyFilter, routeSequence: historyRouteSequence))
+            .onChange(of: ContentMark(session: sessionMark, hasContent: hasContent), initial: true) { _, mark in
+                if mark.hasContent { vaultWithContent = mark.session }
+            }
+            .onChange(of: model.session?.state, initial: true) { _, state in
+                showCreateVault = state == .noVault
+            }
+            .onChange(of: sessionMark, initial: true) { old, mark in
+                // Two merged session events can go from one unlocked vault to another.
+                if mark.state != .unlocked || mark.vault != old.vault { navigation.reset() }
+                automaticUnlock.observe(mark.state, vault: mark.vault)
+            }
+            .onChange(of: model.isLocking) { _, locking in
+                if locking { automaticUnlock.ownerLocked() }
+            }
+            .onChange(of: appearsActive, initial: true) { _, active in
+                let requested = active && router?.takeMainRequest() == true
+                automaticUnlock.windowActive(active, busy: model.isWorking, requested: requested)
+            }
+            .onChange(of: router?.request, initial: true) { _, request in
+                guard let request else { return }
+                // The Settings window handles its own routes.
+                if case .settings = request.route { return }
+                navigation.open(request, in: model)
+                router?.didHandle(request)
+            }
+    }
+
+    private var canNavigate: Bool { model.session?.state == .unlocked && !model.isWorking }
+
+    @ViewBuilder private var page: some View {
+        switch navigation.tab {
+        case .vault:
+            vault
+        case .requests:
+            HistoryRoot(
+                session: model, filter: navigation.requestsFilter, routeSequence: navigation.requestsSequence
+            )
         case .agents:
-            domainColumns(AgentsRoot(session: model))
-        case .sharing:
-            domainColumns(SharingRoot(session: model))
+            AgentsRoot(session: model)
         }
     }
 
@@ -148,54 +131,6 @@ struct MainWindow: View {
         .environment(router)
     }
 
-    private var temporaryDataSubtitle: String { usesTemporaryData ? "Temporary data" : "" }
-
-    private var credentialColumns: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebar()
-        } content: {
-            credentials
-                .navigationTitle(model.folder?.name ?? Sidebar.categoryTitle(model.kind))
-                .navigationSubtitle(temporaryDataSubtitle)
-                .navigationSplitViewColumnWidth(min: DS.listMin, ideal: DS.list, max: DS.listMax)
-                .toolbarBackgroundVisibility(hideToolbarBackground ? .hidden : .automatic, for: .windowToolbar)
-        } detail: {
-            Group {
-                if let item = model.selectedItem {
-                    let canInteract = model.canInteractWithDetail
-                    // Keep the buttons bright during selection changes.
-                    DetailView(item: item, session: model)
-                        .allowsHitTesting(canInteract)
-                        .accessibilityHidden(!canInteract)
-                } else {
-                    Color.clear
-                }
-            }
-            .frame(minWidth: DS.detailMin, maxWidth: .infinity)
-            .navigationSplitViewColumnWidth(min: DS.detailMin, ideal: Self.idealDetailWidth)
-        }
-        .navigationSplitViewStyle(.balanced)
-    }
-
-    private func sidebar(maxWidth: CGFloat = DS.sidebarMax) -> some View {
-        Sidebar(model: model, route: $route)
-            .navigationSplitViewColumnWidth(min: DS.sidebarMin, ideal: min(DS.sidebar, maxWidth), max: maxWidth)
-    }
-
-    private func domainColumns(_ root: some View, minDetailWidth: CGFloat = MainWindow.minimumDomainWidth) -> some View {
-        let sidebarMax = max(DS.sidebarMin, min(DS.sidebarMax, contentSize.width - minDetailWidth - 1))
-        return NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebar(maxWidth: sidebarMax)
-        } detail: {
-            root.navigationSplitViewColumnWidth(min: minDetailWidth, ideal: Self.idealDetailWidth + DS.list + 1)
-        }
-        .navigationSplitViewStyle(.balanced)
-    }
-
-    private var hideToolbarBackground: Bool {
-        model.session?.state != .unlocked || (model.items.isEmpty && model.query.isEmpty && model.kind == nil && model.folder == nil)
-    }
-
     private var showError: Binding<Bool> {
         Binding {
             model.error != nil && model.session?.state == .unlocked
@@ -204,32 +139,30 @@ struct MainWindow: View {
         }
     }
 
-    @ViewBuilder private var credentials: some View {
+    /// Something that the vault list can show, or a filter that the owner must be able to clear.
+    private var hasContent: Bool {
+        let list = model.multiVault
+        return !model.items.isEmpty || !list.items.isEmpty || !list.folders.isEmpty
+            || !list.additionalVaults.isEmpty || list.filter != MultiVaultFilter()
+            || sharing?.tree?.folders.isEmpty == false
+    }
+
+    @ViewBuilder private var vault: some View {
         switch model.session?.state {
-        case .locked, .noVault:
+        case .locked:
+            LockedView(model: model, automaticUnlock: $automaticUnlock)
+        case .noVault:
             Color.clear
         case .unlocked:
-            if model.items.isEmpty && model.isLoadingItems {
-                ProgressView()
-            } else if model.items.isEmpty {
-                EmptyVaultView(filtered: !model.query.isEmpty || model.kind != nil || model.folder != nil)
-                    .modifier(NewCredentialControl(session: model))
-            } else {
-                CredentialList(model: model)
-                    .modifier(NewCredentialControl(session: model))
-                    .focused($credentialListFocused)
-                    .onAppear {
-                        guard !didFocusCredentialList, model.query.isEmpty, model.kind == nil, model.folder == nil else { return }
-                        credentialListFocused = true
-                        didFocusCredentialList = true
-                    }
-            }
+            unlockedVault
+                .modifier(NewCredentialControl(session: model))
+                .modifier(R9VaultActionsControl(session: model))
         case .unknown:
             VStack(spacing: DS.s2) {
                 Label("Apassy could not read the vault status.", systemImage: "exclamationmark.triangle")
                     .font(.callout)
                     .padding(DS.s3)
-                if !model.items.isEmpty {
+                if !model.multiVault.items.isEmpty {
                     CredentialList(model: model)
                 }
             }
@@ -243,6 +176,24 @@ struct MainWindow: View {
             } else {
                 ProgressView()
             }
+        }
+    }
+
+    /// The list holds the search field, so it stays mounted while a search has no results and while
+    /// the query clears. Only a vault that had nothing to show since it opened gets the first steps.
+    @ViewBuilder private var unlockedVault: some View {
+        if hasContent || vaultWithContent == sessionMark {
+            CredentialList(model: model)
+                .focused($credentialListFocused)
+                .onAppear {
+                    guard !didFocusCredentialList, !navigation.wantsVaultSearch else { return }
+                    credentialListFocused = true
+                    didFocusCredentialList = true
+                }
+        } else if model.isLoadingItems || model.isWorking {
+            ProgressView()
+        } else {
+            EmptyVaultView(filtered: false, showsVaultActions: true)
         }
     }
 }
@@ -307,13 +258,13 @@ struct DomainListDetail<ListContent: View, Detail: View>: View {
 #if DEBUG
 #Preview("Main window · Light") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 960, height: 620)
+        .frame(width: 1080, height: 690)
         .preferredColorScheme(.light)
 }
 
 #Preview("Main window · Dark") {
     FixturePreview { MainWindow(model: $0) }
-        .frame(width: 960, height: 620)
+        .frame(width: 1080, height: 690)
         .preferredColorScheme(.dark)
 }
 #endif

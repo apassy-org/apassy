@@ -61,7 +61,7 @@ final class FakeItemEdit: Sendable {
     var handlers: [String: FakeTransport.Handler] {
         let ops = [
             "item_actions", "item_form", "item_create", "item_update", "item_environment",
-            "item_reveal", "item_copy", "item_code_copy", "item_archive", "item_unarchive",
+            "item_reveal", "item_reveal_field", "item_copy", "item_code_copy", "item_archive", "item_unarchive",
             "item_delete", "item_attempt", "item_cancel", "item_answer_remove", "item_always_ask",
             "item_exception_remove", "item_confirm_review", "review_items",
         ]
@@ -128,7 +128,14 @@ final class FakeItemEdit: Sendable {
             let revision = (item?.revision ?? 0) + 1
             fake.activeItems = fake.activeItems.filter { $0.id != id }
                 + [Self.detail(id: id, revision: revision, draft: draft, archived: item?.archived ?? false)]
-            store.withLock { $0.drafts[path, default: [:]][id] = draft }
+            // As the core: a new structured item starts with "Always ask me", and an edit keeps the setting.
+            let asks = item == nil && R9Template.inDetails(
+                isCustom: draft.kind == .custom, service: draft.service, mainName: draft.fieldName
+            )?.asksEveryTime == true
+            store.withLock { state in
+                state.drafts[path, default: [:]][id] = draft
+                if asks { state.alwaysAsk[path, default: []].insert(id) }
+            }
             fake.emit(topics: ["items"])
             return try fake.success(ItemSaved(id: id, revision: revision))
         default:
@@ -200,7 +207,16 @@ final class FakeItemEdit: Sendable {
                 (action, offered) = (.confirmReview, true)
             case "item_exception_remove":
                 (action, offered) = (.removeException, request.agent != nil && request.kind != nil)
-            case "item_reveal": (action, offered) = (.reveal, !fields.isEmpty)
+            case "item_reveal":
+                guard request.field == nil else {
+                    return try fake.failure("invalid_input", "The request is invalid or has a missing field.")
+                }
+                (action, offered) = (.reveal, !fields.isEmpty)
+            case "item_reveal_field":
+                guard let field = request.field, request.revision != nil else {
+                    return try fake.failure("invalid_input", "The request is invalid or has a missing field.")
+                }
+                (action, offered) = (.reveal, fields.contains { $0.name == field })
             case "item_copy":
                 (action, offered) = (.copy, !item.archived && fields.contains { $0.name == request.field })
             case "item_code_copy":
@@ -351,9 +367,18 @@ final class FakeItemEdit: Sendable {
             return SecretReply(Array(try fake.failure("not_found", "The credential action ended.").utf8))
         }
 
+        // The field comes from the request of the owner check, as in the core.
+        var fields = Self.revealFields(item)
+        if attempt.request.op == "item_reveal_field" {
+            fields.removeAll { $0.name != attempt.request.field }
+        }
+        guard !fields.isEmpty else {
+            return SecretReply(Array(try fake.failure("not_found", "The credential action ended.").utf8))
+        }
+
         let encoder = JSONEncoder()
         let prefix = #"{"ok":true,"result":{"id":\#(item.id),"seconds":30,"values":["#
-        let metadata = try Self.revealFields(item).map { field -> [UInt8] in
+        let metadata = try fields.map { field -> [UInt8] in
             var data = Array(#"{"field":"#.utf8)
             data.append(contentsOf: try encoder.encode(field.name))
             data.append(contentsOf: #","label":"#.utf8)

@@ -5,23 +5,42 @@ import SwiftUI
 enum VaultTab: Hashable {
     case vault
     case decisions
+    case agents
     case search
 }
 
-/// A screen pushed in a tab.
+/// A screen pushed in a tab. An item ID and a folder UUID are unique in their vault only, so a route
+/// names the vault too; nil means the vault that is active when the screen opens.
 enum VaultRoute: Hashable {
-    case item(UInt64)
+    case item(UInt64, vault: String? = nil)
     case category(ItemCategory)
     /// A folder by its UUID.
-    case folder(String)
+    case folder(String, vault: String? = nil)
     case allCredentials
     case folders
     /// The favorites, from the Vault root.
     case favorites
-    case watchtower
+    case watchtower(vault: String? = nil)
+
+    /// The record that the screen shows, when the route names its vault.
+    var record: LibraryID? {
+        switch self {
+        case .item(let id, let vault?): .item(id, in: vault)
+        case .folder(let uuid, let vault?): .folder(uuid, in: vault)
+        default: nil
+        }
+    }
+
+    /// Whether the screen can stay, after a vault closed or a folder went away.
+    func isValid(in library: VaultLibrary) -> Bool {
+        if let record { return library.canShow(record) }
+        if case .watchtower(let id?) = self { return library.vaults.contains { $0.id == id } }
+        return true
+    }
 }
 
-/// A sheet of the vault tabs.
+/// A sheet of the vault tabs. A sheet for an item or a folder works with the active vault: a list of
+/// several vaults opens it with `VaultUI.present`, which activates the right one first.
 enum VaultSheet: Identifiable {
     case settings
     case agentAccess
@@ -32,15 +51,21 @@ enum VaultSheet: Identifiable {
     /// An import from another app (Apple's credential exchange).
     case exchange
     /// "New Credential" (ADR 0026 §4): paste, then Add, into the folder on the screen (nil at the
-    /// root and in "All credentials").
-    case newCredential(folder: String?)
-    /// "Move to Folder" for a credential, from the folder of the list (nil: "All credentials" or
-    /// "No folder", where it leaves every folder). Its other folders stay.
+    /// root and in "All credentials"). `vault` nil: the owner chooses it first, when several are open.
+    case newCredential(folder: String?, vault: String?)
+    /// "Move…" for a credential, from the folder of the list (nil: the list shows no single folder;
+    /// the move asks which one it leaves, when that matters), or to another open vault.
     case moveItem(ItemRow, from: String?)
     /// "Add to Folder" for a credential: it stays in its other folders.
     case addItemToFolder(ItemRow)
     /// "Move" for a folder.
     case moveFolder(Folder)
+    /// The look of the library: folder rows, and how a folder opens.
+    case libraryOptions
+    /// The vaults: the filter of the library, Unlock, and Lock.
+    case vaults
+    /// The people and the public links of the active vault, or of its folder or item.
+    case sharing(SharingTarget)
 
     var id: String {
         switch self {
@@ -51,10 +76,13 @@ enum VaultSheet: Identifiable {
         case .edit(let detail): "edit-\(detail.id)"
         case .generator: "generator"
         case .exchange: "exchange"
-        case .newCredential(let folder): "new-credential-\(folder ?? "")"
+        case .newCredential(let folder, let vault): "new-credential-\(vault ?? "")-\(folder ?? "")"
         case .moveItem(let item, let from): "move-item-\(item.id)-\(from ?? "")"
         case .addItemToFolder(let item): "add-item-folder-\(item.id)"
         case .moveFolder(let folder): "move-folder-\(folder.uuid)"
+        case .libraryOptions: "library-options"
+        case .vaults: "vaults"
+        case .sharing(let target): target.sheetID
         }
     }
 }
@@ -65,11 +93,13 @@ enum VaultSheet: Identifiable {
 final class VaultUI {
     var tab = VaultTab.vault
     var sheet: VaultSheet?
-    /// New Folder, Rename, or Delete of a folder, as an alert over the Vault tab.
+    /// New Folder, Rename, or Delete of a folder, as an alert over the tabs.
     var folderPrompt: FolderPrompt?
     var homePath: [VaultRoute] = []
-    var itemsPath: [VaultRoute] = []
+    var searchPath: [VaultRoute] = []
     var searchText = ""
+    /// How the lists look. `VaultTabView` keeps it on this iPhone, except in the demo.
+    var libraryOptions = LibraryOptions()
     /// A completed save clears transient list filters before revealing its result.
     var libraryRevealEpoch = 0
     #if targetEnvironment(simulator)
@@ -80,47 +110,36 @@ final class VaultUI {
         /// The item screen scrolls to its options once.
         var demoOptions = false
     #endif
-}
 
-extension ItemKind {
-    /// The color of the icon of the kind.
-    var tint: Color {
-        switch self {
-        case .login: .blue
-        case .apiKey: .orange
-        case .sshKey: .indigo
-        case .database: .green
-        case .custom: .purple
+    /// Open a sheet that works with the active vault, for a record of `vaultID`: that vault becomes
+    /// active first. When it cannot, no sheet opens, so none ever shows another vault.
+    func present(_ sheet: VaultSheet, in vaultID: String, of vault: VaultModel) {
+        Task {
+            guard await vault.activateVault(vaultID), self.sheet == nil else { return }
+            self.sheet = sheet
         }
     }
-}
 
-/// The symbol of a kind in a rounded square.
-struct ItemIcon: View {
-    let kind: ItemKind
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 36
-    var scale: CGFloat = 1
-
-    var body: some View {
-        let side = size * scale
-        Image(systemName: kind.symbol)
-            .font(.system(size: side * 0.46, weight: .medium))
-            .foregroundStyle(.white)
-            .frame(width: side, height: side)
-            .background(kind.tint.gradient, in: .rect(cornerRadius: side * 0.26, style: .continuous))
-            .accessibilityHidden(true)
+    /// Drop the screens of a vault that closed and of a folder that went away.
+    func prunePaths(_ library: VaultLibrary) {
+        if let gone = homePath.firstIndex(where: { !$0.isValid(in: library) }) { homePath.removeSubrange(gone...) }
+        if let gone = searchPath.firstIndex(where: { !$0.isValid(in: library) }) { searchPath.removeSubrange(gone...) }
     }
 }
 
-/// A provider tile (Stripe, GitHub, Postgres…) as on the Mac, or the symbol of the kind when no
-/// provider is known: a rounded square with a white letter or symbol.
+/// A provider tile (Stripe, GitHub, Postgres…) as on the Mac, or the symbol of the type when no
+/// provider is known: a rounded square with a letter or symbol. A type, and a provider whose color
+/// is purple, have the neutral tile of R9.
 struct ProviderTile: View {
     let style: ProviderTileStyle
+    /// The symbol of a structured type; nil: that of the kind.
+    private var symbol: String?
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 38
     var scale: CGFloat = 1
 
     init(_ row: ItemRow, scale: CGFloat = 1) {
         self.init(style: ProviderTileStyle.of(row), scale: scale)
+        symbol = CredentialLooks.symbol(row)
     }
 
     init(style: ProviderTileStyle, scale: CGFloat = 1) {
@@ -139,20 +158,39 @@ struct ProviderTile: View {
                 Image(systemName: "cylinder.split.1x2")
                     .font(.system(size: side * 0.46, weight: .medium))
             case .kind(let kind):
-                Image(systemName: kind.symbol)
+                Image(systemName: symbol ?? kind.symbol)
                     .font(.system(size: side * 0.46, weight: .medium))
             }
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(color == nil ? R9.mut : .white)
         .frame(width: side, height: side)
-        .background(color.gradient, in: .rect(cornerRadius: side * 0.26, style: .continuous))
+        .background(
+            color.map { AnyShapeStyle($0.gradient) } ?? AnyShapeStyle(R9.raised),
+            in: .rect(cornerRadius: side * 0.26, style: .continuous))
         .accessibilityHidden(true)
     }
 
-    private var color: Color {
-        if let rgb = style.rgb { return Color(rgb: rgb) }
-        if case .kind(let kind) = style.mark { return kind.tint }
-        return .gray
+    /// The color of the provider; nil for the neutral tile.
+    private var color: Color? {
+        guard let rgb = style.rgb, !Self.isPurple(rgb) else { return nil }
+        return Color(rgb: rgb)
+    }
+
+    /// Indigo to magenta (a hue of 240° to 310°).
+    private static func isPurple(_ rgb: UInt32) -> Bool {
+        let red = Double((rgb >> 16) & 0xFF), green = Double((rgb >> 8) & 0xFF), blue = Double(rgb & 0xFF)
+        let low = min(red, green, blue), spread = max(red, green, blue) - low
+        // Nearly gray: black and white tiles stay.
+        guard spread > 24 else { return false }
+        let hue: Double
+        if blue >= red, blue >= green {
+            hue = 240 + 60 * (red - green) / spread
+        } else if red >= green {
+            hue = 360 + 60 * (green - blue) / spread
+        } else {
+            hue = 120 + 60 * (blue - red) / spread
+        }
+        return (240...310).contains(hue)
     }
 }
 
@@ -184,17 +222,6 @@ struct SymbolTile: View {
     }
 }
 
-/// The red dot of a production credential.
-struct ProductionDot: View {
-    var body: some View {
-        Circle()
-            .fill(.red)
-            .frame(width: 8, height: 8)
-            .accessibilityElement()
-            .accessibilityLabel("Production")
-    }
-}
-
 /// A small tag of the credential header: "Production" in red, the others in gray.
 struct CapView: View {
     let label: String
@@ -220,22 +247,58 @@ struct CapView: View {
     }
 }
 
-/// A credential in a list: its provider tile, title, one line of detail, a red dot for production,
-/// and marks for a code and a conflict copy.
+/// Production in a list: the word with its dot, so it does not depend on the color.
+struct ProductionMark: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(R9.warn)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text("Production")
+                .font(.footnote)
+                .foregroundStyle(R9.warn)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Where a record is, for the line under its name.
+struct LibraryPlace: Equatable {
+    /// "Studio · Acme › Billing", or "Studio · 2 folders".
+    var label: String
+    /// The same with every path, for VoiceOver.
+    var spoken: String
+
+    /// nil for an item at the top level of the only vault.
+    init?(_ entry: LibraryEntry, showsVault: Bool) {
+        let vault = showsVault ? entry.vaultName : nil
+        let label = [vault, entry.placeLabel].compactMap { $0 }.joined(separator: " · ")
+        guard !label.isEmpty else { return nil }
+        self.label = label
+        spoken = ([vault].compactMap { $0 } + entry.places.map { "in \($0)" }).joined(separator: ", ")
+    }
+}
+
+/// A credential in a list: its provider tile, its title, one line with its place and its detail,
+/// and marks for production, a code, and a conflict copy.
 struct ItemRowView: View {
     let item: ItemRow
     var favorite = false
+    var place: LibraryPlace?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        let large = dynamicTypeSize.isAccessibilitySize
         HStack(spacing: 12) {
             ProviderTile(item)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(item.title)
                         .font(.body)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                        .foregroundStyle(R9.fg)
+                        .lineLimit(large ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: large)
                     if favorite {
                         Image(systemName: "star.fill")
                             .font(.caption2)
@@ -243,51 +306,85 @@ struct ItemRowView: View {
                             .accessibilityLabel("Favorite")
                     }
                 }
-                Text(CredentialLooks.detailLine(item))
+                Text(line(place?.label))
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                    .foregroundStyle(R9.mut)
+                    .lineLimit(large ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: large)
+                    .accessibilityLabel(line(place?.spoken))
+                if large, item.production == true { ProductionMark() }
             }
             Spacer(minLength: 4)
             if item.conflictOf != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(R9.warn)
                     .accessibilityLabel("Conflict copy")
             }
             if item.hasTotp {
                 Image(systemName: "clock.badge.checkmark")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .accessibilityLabel("Has a one-time password")
             }
-            if item.production == true {
-                ProductionDot()
-            }
+            if !large, item.production == true { ProductionMark() }
         }
         .accessibilityElement(children: .combine)
     }
+
+    private func line(_ place: String?) -> String {
+        [place, CredentialLooks.detailLine(item)].compactMap { $0 }.joined(separator: " · ")
+    }
 }
 
-/// A row that opens the item, with the swipe actions and the context menu of the lists.
+/// A row that opens the item, with the swipe actions and the context menu of the lists. A file has
+/// no Copy here: its secret is encoded data, and the item screen exports it as a file.
+///
+/// The core works with the active vault, so each action on the item activates its vault first.
 struct ItemListRow: View {
     let item: ItemRow
+    /// The vault of the item; nil: the active one.
+    var vaultID: String? = nil
     /// The folder of the list: its context menu can take the item out of it.
     var folder: String? = nil
+    var place: LibraryPlace?
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
     @Environment(\.openURL) private var openURL
 
+    private var offersCopy: Bool { R9TemplateType(item) != .template(.file) }
+    private var home: String? { vaultID ?? vault.vault?.id }
+    private var record: LibraryID? { home.map { .item(item.id, in: $0) } }
+    private var isFavorite: Bool { record.map { vault.isFavorite($0) } ?? false }
+
+    /// Run `work` with the vault of the item active; nothing runs when it cannot be.
+    private func act(_ work: @escaping @MainActor () async -> Void) {
+        guard let home else { return }
+        Task {
+            if await vault.activateVault(home) { await work() }
+        }
+    }
+
+    private func present(_ sheet: VaultSheet) {
+        guard let home else { return }
+        ui.present(sheet, in: home, of: vault)
+    }
+
+    private func toggleFavorite() {
+        if let record { vault.toggleFavorite(record) }
+    }
+
     var body: some View {
-        NavigationLink(value: VaultRoute.item(item.id)) {
-            ItemRowView(item: item, favorite: vault.isFavorite(item.id))
+        NavigationLink(value: VaultRoute.item(item.id, vault: home)) {
+            ItemRowView(item: item, favorite: isFavorite, place: place)
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                Task { await vault.copyMainSecret(item) }
-            } label: {
-                Label("Copy \(VaultText.phrase(VaultModel.mainSecretLabel(item.kind)))", systemImage: "key.fill")
+            if offersCopy {
+                Button {
+                    act { await vault.copyMainSecret(item) }
+                } label: {
+                    Label("Copy \(VaultText.phrase(VaultModel.mainSecretLabel(item.kind)))", systemImage: "key.fill")
+                }
+                .tint(.blue)
             }
-            .tint(.blue)
             if !item.subtitle.isEmpty, item.kind == .login || item.kind == .database {
                 Button {
                     vault.copyUsername(item)
@@ -299,7 +396,7 @@ struct ItemListRow: View {
         }
         .swipeActions(edge: .trailing) {
             Button {
-                Task { await vault.setArchived(item, !item.archived) }
+                act { await vault.setArchived(item, !item.archived) }
             } label: {
                 Label(
                     item.archived ? "Restore" : "Archive",
@@ -308,11 +405,11 @@ struct ItemListRow: View {
             .tint(.orange)
             if !item.archived {
                 Button {
-                    vault.toggleFavorite(item.id)
+                    toggleFavorite()
                 } label: {
                     Label(
-                        vault.isFavorite(item.id) ? "Remove from favorites" : "Favorite",
-                        systemImage: vault.isFavorite(item.id) ? "star.slash" : "star")
+                        isFavorite ? "Remove from favorites" : "Favorite",
+                        systemImage: isFavorite ? "star.slash" : "star")
                 }
                 .tint(.yellow)
             }
@@ -321,34 +418,39 @@ struct ItemListRow: View {
             if !item.subtitle.isEmpty, item.kind == .login || item.kind == .database {
                 Button("Copy username", systemImage: "person") { vault.copyUsername(item) }
             }
-            Button("Copy \(VaultText.phrase(VaultModel.mainSecretLabel(item.kind)))", systemImage: "key") {
-                Task { await vault.copyMainSecret(item) }
+            if offersCopy {
+                Button("Copy \(VaultText.phrase(VaultModel.mainSecretLabel(item.kind)))", systemImage: "key") {
+                    act { await vault.copyMainSecret(item) }
+                }
             }
             if let site = item.websites.first, let url = VaultText.websiteURL(site) {
                 Button("Open \(VaultText.host(site))", systemImage: "safari") { openURL(url) }
             }
+            if vault.offersMove, !item.archived {
+                Button("Move…", systemImage: "folder") { present(.moveItem(item, from: folder)) }
+            }
             if vault.hasFolders, !item.archived {
-                Button("Move to Folder…", systemImage: "folder") { ui.sheet = .moveItem(item, from: folder) }
-                if !vault.folderTree.folders.isEmpty {
-                    Button("Add to Folder…", systemImage: "folder.badge.plus") { ui.sheet = .addItemToFolder(item) }
+                if let home, !vault.folderTree(in: home).folders.isEmpty {
+                    Button("Add to Folder…", systemImage: "folder.badge.plus") { present(.addItemToFolder(item)) }
                 }
                 if let folder {
                     Button("Remove from This Folder", systemImage: "folder.badge.minus") {
-                        Task { await vault.removeFromFolder(item.id, folder: folder) }
+                        act { await vault.removeFromFolder(item.id, folder: folder) }
                     }
                 }
             }
+            Button("Sharing…", systemImage: "person.2") { present(.sharing(.item(item.id))) }
             Divider()
             if !item.archived {
                 Button(
-                    vault.isFavorite(item.id) ? "Remove from favorites" : "Favorite",
-                    systemImage: vault.isFavorite(item.id) ? "star.slash" : "star"
-                ) { vault.toggleFavorite(item.id) }
+                    isFavorite ? "Remove from favorites" : "Favorite",
+                    systemImage: isFavorite ? "star.slash" : "star"
+                ) { toggleFavorite() }
             }
             Button(
                 item.archived ? "Restore" : "Archive", systemImage: item.archived ? "tray.and.arrow.up" : "archivebox"
             ) {
-                Task { await vault.setArchived(item, !item.archived) }
+                act { await vault.setArchived(item, !item.archived) }
             }
         }
     }
@@ -434,7 +536,9 @@ struct SyncCapsule: View {
     private var title: String {
         if vault.isSyncing { return "Syncing" }
         guard let status = vault.syncStatus, !status.message.isEmpty else { return "Not synced yet" }
-        return status.message
+        // Among several open vaults the status names its own.
+        guard vault.openVaults.count > 1, let name = vault.vault?.name else { return status.message }
+        return "\(name) · \(status.message)"
     }
 
     private var symbol: String {
@@ -464,10 +568,12 @@ struct SyncCapsule: View {
 struct NewCredentialButton: View {
     @Environment(VaultUI.self) private var ui
     var folder: String?
+    /// The vault of the folder, or the only one in the list; nil: the owner chooses.
+    let vaultID: String?
 
     var body: some View {
         Button {
-            ui.sheet = .newCredential(folder: folder)
+            ui.sheet = .newCredential(folder: folder, vault: vaultID)
         } label: {
             Label("New Credential", systemImage: "plus")
         }
@@ -475,34 +581,9 @@ struct NewCredentialButton: View {
     }
 }
 
-/// The toolbar of the Vault root: settings, the lock, and "+".
-struct VaultToolbar: ToolbarContent {
-    let ui: VaultUI
-    var showsLock = false
-    let vault: VaultModel
-
-    var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Button {
-                ui.sheet = .settings
-            } label: {
-                Label("Settings", systemImage: "gearshape")
-            }
-        }
-        if showsLock {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await vault.lock() }
-                } label: {
-                    Label("Lock now", systemImage: "lock")
-                }
-            }
-            ToolbarSpacer(.fixed, placement: .topBarTrailing)
-        }
-        ToolbarItem(placement: .topBarTrailing) {
-            NewCredentialButton(folder: nil)
-        }
-    }
+extension VaultModel {
+    /// "Move…" has somewhere to go: a folder, or another open vault.
+    var offersMove: Bool { hasFolders || openVaults.count > 1 }
 }
 
 extension View {
@@ -510,13 +591,13 @@ extension View {
     func vaultDestinations() -> some View {
         navigationDestination(for: VaultRoute.self) { route in
             switch route {
-            case .item(let id): ItemDetailScreen(id: id)
+            case .item(let id, let vault): R9VaultTarget(vaultID: vault) { ItemDetailScreen(id: id) }
             case .category(let category): CategoryListView(category: category)
-            case .folder(let uuid): FolderView(uuid: uuid)
+            case .folder(let uuid, let vault): FolderView(uuid: uuid, vaultID: vault)
             case .allCredentials: ItemsView()
             case .folders: VaultFoldersView()
             case .favorites: FavoritesView()
-            case .watchtower: WatchtowerView()
+            case .watchtower(let vault): R9VaultTarget(vaultID: vault) { WatchtowerView() }
             }
         }
     }
@@ -528,7 +609,8 @@ struct CategoryListView: View {
     @Environment(VaultModel.self) private var vault
 
     var body: some View {
-        let items = VaultQuery.sorted(VaultQuery.items(vault.items, in: category), by: .title)
+        let library = vault.library
+        let items = library.items(in: category)
         Group {
             if items.isEmpty {
                 ContentUnavailableView(
@@ -536,8 +618,8 @@ struct CategoryListView: View {
                     description: Text(
                         category == .archive ? "Archived credentials show here." : "Add one with the + button."))
             } else {
-                List(items) { item in
-                    ItemListRow(item: item)
+                List(items) { entry in
+                    R9LibraryItemRow(entry: entry, showsVault: library.vaults.count > 1)
                 }
             }
         }

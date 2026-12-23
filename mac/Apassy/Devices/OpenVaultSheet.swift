@@ -177,7 +177,7 @@ struct OpenVaultSheet: View {
         DeviceFlowSheet(title: openVaultTitle, icon: "folder-open") {
             if model.priorSession?.state == .locked, let vault = model.priorSession?.vault {
                 Text("“\(deviceDisplayText(vault.name))” stays locked.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(R9.mut)
             }
             content
             if model.status?.step != "passphrase", let failure = model.failure, failure.code != "cancelled" {
@@ -202,15 +202,17 @@ struct OpenVaultSheet: View {
                         Spacer()
                     }
                     if model.status?.step == "done" {
-                        PrimaryButton(title: "Done") { model.close() }
+                        DevicePrimaryButton(title: "Done") { model.close() }
                     } else {
                         Button("Cancel", role: .cancel) { model.close() }.keyboardShortcut(.cancelAction)
                     }
                     if !model.busy, model.status?.step == "confirm" {
                         Button("Use This Copy…") { Task { await model.confirm() } }
+                            .buttonStyle(R9PrimaryButtonStyle())
                     }
                     if !model.busy, model.status?.step == "failed" || (model.status == nil && model.failure != nil) {
                         Button("Try Again") { Task { await model.retry() } }
+                            .buttonStyle(R9PrimaryButtonStyle())
                     }
                 }
             }
@@ -254,7 +256,7 @@ struct OpenVaultSheet: View {
         case "opening":
             ProgressView(text ?? "Open the vault…").controlSize(.small)
         case "done":
-            Label { Text("The vault opened on this Mac.") } icon: { Icon(name: "circle-check") }
+            Label { Text("The vault opened on this Mac.") } icon: { Icon(name: "circle-check").foregroundStyle(R9.ok) }
         case "failed":
             if model.failure == nil { Text(text ?? "Apassy could not open this copy.") }
         default:
@@ -274,6 +276,7 @@ struct OpenVaultSheet: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(model.busy || !["here", "ready"].contains(place.state))
+                        if place.id != status.places.last?.id { Divider().overlay(R9.stroke) }
                     }
                 }
             }
@@ -282,6 +285,7 @@ struct OpenVaultSheet: View {
                     ProgressView("Open the account…").controlSize(.small)
                 } else {
                     Button("Show Apassy Connect Vaults") { Task { await model.openAccount() } }
+                        .buttonStyle(R9SecondaryButtonStyle())
                 }
             } else if status.account == "none", accountAvailable {
                 Button("Add This Mac to an Account…") { addAccount() }.buttonStyle(.link)
@@ -291,21 +295,22 @@ struct OpenVaultSheet: View {
 
     private func placeRow(_ place: OpenVaultPlace) -> some View {
         HStack(spacing: DS.s3) {
-            Tile(icon: "shield-check")
+            Tile(icon: "shield-check", tint: R9.mut)
             VStack(alignment: .leading, spacing: DS.s0_5) {
                 Text(deviceDisplayText(place.name)).fontWeight(.medium)
-                Text(deviceDisplayText(place.place)).font(.callout).foregroundStyle(.secondary)
-                if let at = place.at { Text(syncDate(at)).font(.callout).foregroundStyle(.secondary) }
+                Text(deviceDisplayText(place.place)).font(.callout).foregroundStyle(R9.mut)
+                if let at = place.at { Text(syncDate(at)).font(.callout).foregroundStyle(R9.mut) }
                 if place.state == "waiting" {
                     Text("Open this vault on your other Mac once. Then it appears here.")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.callout).foregroundStyle(R9.mut)
                 }
             }
             Spacer(minLength: DS.s1)
             if place.state == "here" { Tag(text: "On this Mac") }
-            if place.state == "ready" { Icon(name: "chevron-right").accessibilityHidden(true) }
+            if place.state == "ready" { Icon(name: "chevron-right").foregroundStyle(R9.mut).accessibilityHidden(true) }
         }
-        .padding(.vertical, DS.s1)
+        .padding(.vertical, DS.s2)
+        .frame(minHeight: R9.rowHeight)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }

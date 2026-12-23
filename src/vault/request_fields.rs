@@ -630,7 +630,8 @@ impl Vault {
     }
 
     /// The fields of an item with several fields and the variable of each: the bound
-    /// field first, then the others in their order. Empty for any other item. No value.
+    /// field first, then the others in their order. Empty for any other item. The contents
+    /// of a file are left out: no run gets them ([`Vault::field_env_extras`]). No value.
     pub fn field_envs(&self, item_id: u64) -> VaultResult<Vec<FieldEnv>> {
         let Some(row) = self.field_env_row(item_id)? else {
             return Ok(Vec::new());
@@ -658,6 +659,9 @@ impl Vault {
             let Some(secret) = secret_of(&entry.field) else {
                 continue;
             };
+            if self.is_file_contents(item_id, &entry.field)? {
+                continue;
+            }
             out.push(FieldEnv {
                 label: label(&entry.field),
                 field: entry.field,
@@ -671,7 +675,8 @@ impl Vault {
     /// The variables of the other fields of an item with several fields, for a run
     /// (`Vault::run_extra_bindings`). A field that the owner removed or emptied, or a
     /// variable that is not valid any more, refuses the run: the agent would miss a value
-    /// that it was told it gets.
+    /// that it was told it gets. A variable of the contents of a file also refuses it: a
+    /// synced row can name them, and they never go to a process.
     pub(super) fn field_env_extras(
         &self,
         item_id: u64,
@@ -683,6 +688,12 @@ impl Vault {
         let item = to_sql_id(item_id)?;
         let mut out = Vec::with_capacity(row.fields.len());
         for entry in row.fields {
+            // Before the query below, which reads the value.
+            if self.is_file_contents(item_id, &entry.field)? {
+                return Err(RunBindingError::NeedsField(
+                    "one of its variables names the contents of a file. Apassy never gives the contents of a file to a process.",
+                ));
+            }
             let filled: bool = conn
                 .query_row(
                     "SELECT EXISTS (SELECT 1 FROM item_field
@@ -756,5 +767,122 @@ fn custom_item(
         line: None,
         short_lived: None,
         ..base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ItemDraft;
+    use super::*;
+
+    const PASS: &str = "request-fields-synthetic";
+    const CONTENTS: &str = "file_data";
+    const OTHER: &str = "api_secret";
+
+    /// A Custom item with a `field-env-v1` row, as a synced copy can bring it: a variable
+    /// for `file_data` and one for another secret.
+    fn synced_item(vault: &mut Vault, service: &str) -> u64 {
+        let field = |name: &str, value: &str, secret| Field {
+            name: name.to_owned(),
+            value: SecretValue::new(value.to_owned()),
+            secret,
+        };
+        let id = vault
+            .add(ItemDraft {
+                title: "Synthetic".to_owned(),
+                kind: CredentialKind::Custom,
+                notes: String::new(),
+                tags: Vec::new(),
+                fields: vec![
+                    field("service", service, false),
+                    field(CONTENTS, "c3ludGhldGlj", true),
+                    field(OTHER, "FAKE-other-secret", true),
+                ],
+            })
+            .unwrap()
+            .id;
+        write_row(
+            vault,
+            id,
+            &[(CONTENTS, "CONTENTS_ENV"), (OTHER, "OTHER_ENV")],
+        );
+        id
+    }
+
+    fn write_row(vault: &mut Vault, id: u64, fields: &[(&str, &str)]) {
+        let row = serde_json::to_vec(&FieldEnvRow {
+            v: 1,
+            fields: fields
+                .iter()
+                .map(|(field, env_name)| FieldEnvEntry {
+                    field: (*field).to_owned(),
+                    env_name: (*env_name).to_owned(),
+                    hosts: Vec::new(),
+                })
+                .collect(),
+        })
+        .unwrap();
+        let tx = vault.conn_mut().unwrap().transaction().unwrap();
+        let uuid: String = tx
+            .query_row(
+                "SELECT uuid FROM item WHERE id = ?1",
+                [to_sql_id(id).unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        super::super::questions::write_secret(
+            &tx,
+            &format!("{FIELD_ENV_PREFIX}{uuid}"),
+            &row,
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn names(vault: &Vault, id: u64) -> Vec<String> {
+        vault
+            .field_envs(id)
+            .unwrap()
+            .into_iter()
+            .map(|field| field.env_name)
+            .collect()
+    }
+
+    #[test]
+    fn a_stored_variable_never_gives_the_contents_of_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&dir.path().join("vault.db"), PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+
+        let file = synced_item(&mut vault, "File");
+        assert!(matches!(
+            vault.run_extra_bindings(file),
+            Err(RunBindingError::NeedsField(_))
+        ));
+        assert_eq!(names(&vault, file), ["OTHER_ENV"]);
+        // A row of the other secrets of a file still works.
+        write_row(&mut vault, file, &[(OTHER, "OTHER_ENV")]);
+        let extras = vault.run_extra_bindings(file).unwrap();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].field, OTHER);
+    }
+
+    #[test]
+    fn an_item_that_only_looks_like_a_file_keeps_its_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create(&dir.path().join("vault.db"), PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+
+        let item = synced_item(&mut vault, "Files");
+        let fields: Vec<_> = vault
+            .run_extra_bindings(item)
+            .unwrap()
+            .into_iter()
+            .map(|binding| binding.field)
+            .collect();
+        assert_eq!(fields, [CONTENTS, OTHER]);
+        let names = names(&vault, item);
+        assert!(names.ends_with(&["CONTENTS_ENV".to_owned(), "OTHER_ENV".to_owned()]));
     }
 }

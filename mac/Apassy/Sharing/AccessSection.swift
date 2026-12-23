@@ -8,25 +8,38 @@ struct AccessSection: View {
 
     var body: some View {
         if let model {
+            let people = model.people?.people.contains { !$0.you } == true ? model.people?.people ?? [] : []
             let direct = model.inspectedItem == item.id ? model.itemLinks.filter { $0.state == .live } : []
             let inherited = model.inspectedItem == item.id ? model.folderLinks.filter { $0.state == .live } : []
-            Section("Access") {
-                if direct.isEmpty && inherited.isEmpty {
+            VStack(alignment: .leading, spacing: DS.s2) {
+                if people.isEmpty && direct.isEmpty && inherited.isEmpty {
                     HStack {
-                        Text("Not shared").foregroundStyle(.secondary)
+                        Text(model.inspectedItem == item.id ? model.accessSummary : "Not checked")
+                            .foregroundStyle(R9.mut)
                         Spacer()
                         ShareButton(item: item)
                     }
                 }
-                ForEach(direct) { row in
-                    PublicLinkAccessRow(row: row, model: model)
+                if !people.isEmpty {
+                    R9SectionHeader("People · Synced access")
+                    ForEach(people) { person in
+                        PersonAccessRow(
+                            person: person.accessPerson,
+                            detail: person.detail(source: "Via \(model.vaultName ?? "this") vault")
+                        ) {
+                            Text(person.roleTitle).font(.system(size: 13)).foregroundStyle(R9.mut)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
+                if !direct.isEmpty {
+                    R9SectionHeader("Links · Copies of this item")
+                    ForEach(direct) { row in PublicLinkAccessRow(row: row, model: model) }
                 }
                 ForEach(inherited) { row in
                     let name = model.tree?.folders.first { $0.uuid == row.root.uuid }?.name ?? row.name
-                    VStack(alignment: .leading, spacing: DS.s2) {
-                        Text("Access through the folder \(name)").font(.callout).foregroundStyle(.secondary)
-                        PublicLinkAccessRow(row: row, model: model)
-                    }
+                    R9SectionHeader("Link · Copy of the \(name) folder")
+                    PublicLinkAccessRow(row: row, model: model)
                 }
             }
         }
@@ -47,6 +60,8 @@ struct ScopedAgentAccessSection: View {
     let context: Context
     let session: SessionModel
     @State private var grants: [ScopedAccessGrant]?
+    /// The unlock that `grants` were read in.
+    @State private var grantsUnlockID: String?
     @State private var loadFailed = false
     @State private var revokeFailed = false
     @State private var revoking = false
@@ -75,7 +90,8 @@ struct ScopedAgentAccessSection: View {
                         Text("Currently unavailable").foregroundStyle(.secondary)
                     }
                     Button("Revoke Grant", role: .destructive) {
-                        Task { await revoke(grant) }
+                        let unlock = grantsUnlockID ?? session.shownUnlockID
+                        Task { await revoke(grant, in: unlock) }
                     }
                     .disabled(revoking)
                 }
@@ -114,9 +130,12 @@ struct ScopedAgentAccessSection: View {
     private func load(_ request: Refresh) async {
         guard !Task.isCancelled, isCurrent, request == refresh else { return }
         do {
+            // Before the grants, so that grants of a later vault never get a usable unlock.
+            let unlock = session.shownUnlockID
             let entries = try await session.core.scopedAccessGrants(item: context.item)
             guard !Task.isCancelled, isCurrent, request == refresh else { return }
             grants = entries
+            grantsUnlockID = unlock
             loadFailed = false
         } catch {
             guard !Task.isCancelled, isCurrent, request == refresh else { return }
@@ -125,12 +144,14 @@ struct ScopedAgentAccessSection: View {
         }
     }
 
-    private func revoke(_ grant: ScopedAccessGrant) async {
+    private func revoke(_ grant: ScopedAccessGrant, in unlockID: String?) async {
         guard isCurrent, !revoking else { return }
         revoking = true
         defer { revoking = false }
         do {
-            try await session.core.revokeScopedAccessGrant(item: context.item, grant: grant)
+            try await VaultFence.$unlockID.withValue(unlockID) {
+                try await session.core.revokeScopedAccessGrant(item: context.item, grant: grant)
+            }
             guard isCurrent else { return }
             grants?.removeAll { $0.id == grant.id }
             revokeFailed = false
@@ -145,6 +166,8 @@ struct ScopedAgentAccessSection: View {
 struct PublicLinkAccessRow: View {
     let row: LinkRow
     let model: SharingModel
+    /// The unlock that a sheet kept. Nil on the card of an item: a click then uses the vault on the screen.
+    var unlockID: String?
     @State private var copyFeedback = LinkCopyFeedback()
 
     private var expiryDate: String {
@@ -170,11 +193,13 @@ struct PublicLinkAccessRow: View {
             }
             Spacer(minLength: DS.s1)
             IconButton(icon: "copy", label: "Copy link") {
-                Task { await copyFeedback.copy(row.uuid, model: model) }
+                let unlock = unlockID ?? model.unlockID
+                Task { await copyFeedback.copy(row.uuid, model: model, in: unlock) }
             }
             if row.mine {
                 Button("Revoke Link", role: .destructive) {
-                    Task { await model.revoke(row.uuid) }
+                    let unlock = unlockID ?? model.unlockID
+                    Task { await model.revoke(row.uuid, in: unlock) }
                 }
                 .accessibilityLabel("Revoke link, until \(expiryDate)")
             }
@@ -190,8 +215,8 @@ final class LinkCopyFeedback {
 
     var isVisible: Bool { expiresAt != nil }
 
-    func copy(_ uuid: String, model: SharingModel) async {
-        guard await model.copy(uuid) else { return }
+    func copy(_ uuid: String, model: SharingModel, in unlockID: String?) async {
+        guard await model.copy(uuid, in: unlockID) else { return }
         expiresAt = .now.advanced(by: .seconds(120))
         AccessibilityNotification.Announcement("Link copied. Clears in 2 minutes.").post()
     }

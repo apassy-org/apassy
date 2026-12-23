@@ -1,10 +1,10 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// One agent as its Mac reports it: its use this week, its projects, what it sees (names, never
-/// values), its actions, its recent uses, the note for the bouncer (read only), and its exceptions,
-/// each with "Remove" when this iPhone can send that removal. A stale Mac is dimmed and takes no
-/// action.
+/// One agent as its Mac reports it: its runs and uses in the 7 days of the report, its projects, what it sees
+/// (names, never values), its actions, its recent uses, the note for the bouncer (read only), and its
+/// exceptions, each with "Remove" when this iPhone can send that removal. A report of more than 24
+/// hours says so and takes no action.
 struct AgentDetailView: View {
     let model: AgentsModel
     /// `AgentEntry.id`.
@@ -19,6 +19,13 @@ struct AgentDetailView: View {
     }
 
     var body: some View {
+        screen
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(R9.bg)
+    }
+
+    @ViewBuilder
+    private var screen: some View {
         if let entry = model.entry(id) {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 page(entry, now: context.date)
@@ -54,50 +61,38 @@ struct AgentDetailView: View {
 
     private func page(_ entry: AgentEntry, now: Date) -> some View {
         let agent = entry.agent
-        let dim = entry.mac.stale ? 0.5 : 1
+        let state = AgentReportState(entry.mac, now: now)
         return ScrollViewReader { reader in
-            List {
-                Section {
-                    header(entry)
-                }
-                .listRowBackground(Color.clear)
-                .listRowInsets(.init(top: 0, leading: 0, bottom: 8, trailing: 0))
-
-                if entry.mac.stale {
-                    Section {
-                        Label(AgentsText.staleNote(entry.mac), systemImage: "clock.badge.exclamationmark")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    header(entry, now: now)
+                    if let notice = model.notice { ReportBanner(text: notice) }
+                    if state.isOutdated {
+                        ReportBanner(
+                            title: "Report over 24 hours old", text: AgentsText.staleNote(entry.mac),
+                            symbol: "clock.badge.exclamationmark")
                     }
-                }
-
-                sees(entry)
-                    .opacity(dim)
-                exceptions(entry)
-
-                Group {
-                    week(agent)
+                    sees(entry)
+                    exceptions(entry)
+                    runs(agent, state: state, now: now)
+                    week(agent, state: state, now: now)
                     if !agent.projects.isEmpty { projects(agent) }
                     if !agent.recent.isEmpty { recent(entry, now: now) }
                     if !agent.note.isEmpty {
-                        Section {
-                            Text(agent.note)
-                        } header: {
-                            Text("Note for the bouncer")
-                        } footer: {
-                            Text("Change it in Agents on \(entry.mac.name).")
+                        ReportSection("Note for the bouncer", footer: "Change it in Agents on \(entry.macLabel).") {
+                            Text(verbatim: agent.note)
+                                .foregroundStyle(R9.fg)
+                                .reportRow()
                         }
                     }
-                }
-                .opacity(dim)
-
-                Section {
-                } footer: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(AgentsText.from(entry.mac, now: now))
-                        if entry.mac.truncated { Text("Some older uses are on the Mac only.") }
+                        Text(verbatim: AgentsText.from(entry.mac, now: now))
+                        if let text = AgentsText.shortened(entry) { Text(verbatim: text) }
                     }
+                    .font(.footnote)
+                    .foregroundStyle(R9.mut)
                 }
+                .padding(R9.inset)
             }
             .refreshable { await model.refresh() }
             #if DEBUG && targetEnvironment(simulator)
@@ -108,74 +103,119 @@ struct AgentDetailView: View {
 
     // MARK: Sections
 
-    private func header(_ entry: AgentEntry) -> some View {
+    /// Where the agent runs and when that was reported. The navigation bar has the name.
+    private func header(_ entry: AgentEntry, now: Date) -> some View {
         let agent = entry.agent
-        return VStack(spacing: 8) {
-            AgentAvatar(agent: agent.name, large: true)
-                .saturation(agent.revoked ? 0 : 1)
-            Text(agent.name)
-                .font(.title2.bold())
-                .multilineTextAlignment(.center)
-            Text("On \(entry.mac.name) · \(entry.vaultName)")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            let caps = caps(entry)
-            if !caps.isEmpty {
-                FlowLayout {
-                    ForEach(caps, id: \.label) { cap in CapView(label: cap.label, red: cap.red) }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
-    }
-
-    private func caps(_ entry: AgentEntry) -> [(label: String, red: Bool)] {
-        var caps: [(label: String, red: Bool)] = []
-        if entry.agent.revoked { caps.append(("Disconnected", false)) }
-        if entry.agent.restricted { caps.append(("Only these items", false)) }
-        if !entry.agent.revoked, let end = entry.agent.tokenExpiresAt, end < Int64(Date().timeIntervalSince1970) {
-            caps.append(("Reconnect on \(entry.mac.name)", true))
-        }
-        return caps
-    }
-
-    private func week(_ agent: FeedAgent) -> some View {
-        Section("This week") {
-            LabeledContent("Uses", value: "\(agent.usesThisWeek)")
-            ForEach(agent.actions) { use in
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                AgentAvatar(agent: agent.name)
+                    .saturation(agent.revoked ? 0 : 1)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(use.action.label)
-                        Spacer()
-                        Text("\(use.allowed) allowed")
-                            .foregroundStyle(.secondary)
-                        if use.notAllowed > 0 {
-                            Text("· \(use.notAllowed) not allowed")
-                                .foregroundStyle(.red)
-                        }
+                    Text(verbatim: "On \(entry.macLabel) · \(entry.vaultName)")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(R9.fg)
+                    if agent.place == "remote" {
+                        Text("Connects to this Mac remotely")
+                            .font(.subheadline)
+                            .foregroundStyle(R9.mut)
                     }
-                    if !use.projects.isEmpty {
-                        Text(use.projects.joined(separator: ", "))
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
+                    ReportDate(mac: entry.mac, now: now)
                 }
-                .accessibilityElement(children: .combine)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            let tags = tags(entry, now: now)
+            if !tags.isEmpty {
+                FlowLayout {
+                    ForEach(tags, id: \.label) { tag in AgentTag(label: tag.label, symbol: tag.symbol, warns: tag.warns) }
+                }
             }
         }
+    }
+
+    private func tags(_ entry: AgentEntry, now: Date) -> [(label: String, symbol: String, warns: Bool)] {
+        var tags: [(label: String, symbol: String, warns: Bool)] = []
+        if entry.agent.revoked { tags.append(("Disconnected", "xmark.circle", false)) }
+        if entry.agent.restricted { tags.append(("Only these items", "list.bullet", false)) }
+        if !entry.agent.revoked, let end = entry.agent.tokenExpiresAt, end < Int64(now.timeIntervalSince1970) {
+            tags.append(("Reconnect on \(entry.macLabel)", "exclamationmark.triangle", true))
+        }
+        return tags
+    }
+
+    /// The runs of the agent by day (`agents[].days` of a feed of v2). A report without them says so.
+    @ViewBuilder
+    private func runs(_ agent: FeedAgent, state: AgentReportState, now: Date) -> some View {
+        let period = AgentsText.period(state, now: now)
+        if let totals = agent.runTotals {
+            ReportSection("Runs", detail: period, footer: AgentsText.agentRunsNote) {
+                countRow("All runs", totals.runs)
+                countRow("Asked you", totals.asked)
+                countRow("Did not ask you", totals.runs - totals.asked)
+                countRow("Not allowed", totals.notAllowed)
+                if totals.runs > 0 { ReportDays(agent.days) }
+            }
+        } else {
+            ReportSection("Runs", detail: period) {
+                Text(verbatim: AgentsText.noAgentDays)
+                    .foregroundStyle(R9.mut)
+                    .reportRow()
+            }
+        }
+    }
+
+    private func countRow(_ name: String, _ count: UInt64) -> some View {
+        HStack(spacing: 12) {
+            Text(verbatim: name)
+                .foregroundStyle(R9.fg)
+            Spacer(minLength: 0)
+            Text(count, format: .number)
+                .monospacedDigit()
+                .foregroundStyle(R9.mut)
+        }
+        .accessibilityElement(children: .combine)
+        .reportRow()
+    }
+
+    private func week(_ agent: FeedAgent, state: AgentReportState, now: Date) -> some View {
+        ReportSection("Uses", detail: AgentsText.period(state, now: now), footer: AgentsText.usesNote) {
+            countRow("All uses", agent.usesThisWeek)
+            ForEach(agent.actions) { use in
+                actionRow(use).reportRow()
+            }
+        }
+    }
+
+    private func actionRow(_ use: FeedActionUse) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: use.action.label)
+                .foregroundStyle(R9.fg)
+            HStack(spacing: 4) {
+                Text(verbatim: "\(use.allowed) allowed")
+                    .foregroundStyle(R9.mut)
+                if use.notAllowed > 0 {
+                    Text(verbatim: "· \(use.notAllowed) not allowed")
+                        .foregroundStyle(R9.bad)
+                }
+            }
+            .font(.subheadline)
+            .monospacedDigit()
+            if !use.projects.isEmpty {
+                Text(verbatim: use.projects.joined(separator: ", "))
+                    .font(.footnote)
+                    .foregroundStyle(R9.mut)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func projects(_ agent: FeedAgent) -> some View {
-        Section("Projects") {
+        ReportSection("Projects") {
             FlowLayout {
                 ForEach(agent.projects, id: \.self) { project in
-                    CapView(label: project, symbol: "folder")
+                    AgentTag(label: project, symbol: "folder")
                 }
             }
-            .padding(.vertical, 2)
+            .reportRow()
         }
     }
 
@@ -184,33 +224,31 @@ struct AgentDetailView: View {
     /// the owner granted on the Mac is not in it, so the list is not the whole of it.
     private func sees(_ entry: AgentEntry) -> some View {
         let only = entry.agent.exceptions.filter { $0.kind == .only }
-        return Section {
+        let names = "The names only, never the values."
+        return ReportSection(
+            "Sees",
+            footer: entry.agent.restricted ? "\(AgentsText.seesFooter(mac: entry.macLabel)) \(names)" : names
+        ) {
             if entry.agent.restricted {
                 ForEach(only, id: \.self) { exception in
-                    credentialRow(AgentsText.credential(exception))
+                    credentialRow(AgentsText.credential(exception)).reportRow()
                 }
                 if only.isEmpty {
-                    Text("None listed").foregroundStyle(.secondary)
+                    Text("None listed").foregroundStyle(R9.mut).reportRow()
                 }
             } else {
                 Label("Every credential in \(entry.vaultName)", systemImage: "key.horizontal")
-            }
-        } header: {
-            Text("Sees")
-        } footer: {
-            if entry.agent.restricted {
-                Text("\(AgentsText.seesFooter(mac: entry.mac.name)) The names only, never the values.")
-            } else {
-                Text("The names only, never the values.")
+                    .foregroundStyle(R9.fg)
+                    .reportRow()
             }
         }
         .id("sees")
     }
 
     private func recent(_ entry: AgentEntry, now: Date) -> some View {
-        Section("Recent uses") {
+        ReportSection("Recent uses") {
             ForEach(Array(entry.agent.recent.enumerated()), id: \.offset) { _, use in
-                UseRow(use: use, now: now)
+                UseRow(use: use, now: now).reportRow()
             }
         }
     }
@@ -220,20 +258,19 @@ struct AgentDetailView: View {
     private func exceptions(_ entry: AgentEntry) -> some View {
         let shown = Set(entry.agent.exceptions.compactMap { model.removal(of: $0, in: entry) })
         let ended = model.results(of: entry).filter { !shown.contains($0.removal) }
-        return Section {
+        return ReportSection(
+            "Exceptions",
+            footer: "Exceptions come from your answers. Removing one that limits the agent asks for Face ID."
+        ) {
             ForEach(entry.agent.exceptions, id: \.self) { exception in
-                exceptionRow(exception, entry: entry)
+                exceptionRow(exception, entry: entry).reportRow()
             }
             ForEach(ended, id: \.removal) { result in
-                resultLine(result.state)
+                resultLine(result.state).reportRow()
             }
             if entry.agent.exceptions.isEmpty, ended.isEmpty {
-                Text("No exceptions").foregroundStyle(.secondary)
+                Text("No exceptions").foregroundStyle(R9.mut).reportRow()
             }
-        } header: {
-            Text("Exceptions")
-        } footer: {
-            Text("Exceptions come from your answers. Removing one that limits the agent asks for Face ID.")
         }
         .id("exceptions")
     }
@@ -246,8 +283,9 @@ struct AgentDetailView: View {
             HStack(spacing: 12) {
                 ProviderTile(
                     style: .of(provider: nil, title: AgentsText.credential(exception), kind: .apiKey), scale: 0.7)
-                Text(AgentsText.exception(exception))
-                    .lineLimit(2)
+                Text(verbatim: AgentsText.exception(exception))
+                    .foregroundStyle(R9.fg)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 if case .working(let text) = state {
                     ProgressView()
@@ -268,18 +306,19 @@ struct AgentDetailView: View {
                         }
                     }
                     .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .tint(.red)
+                    .tint(R9.bad)
                     .accessibilityLabel("Remove \(AgentsText.exception(exception))")
                 }
             }
-            .opacity(entry.mac.stale ? 0.5 : 1)
             if case .working(let text) = state {
-                Text(text).font(.footnote).foregroundStyle(.secondary)
+                Text(verbatim: text).font(.footnote).foregroundStyle(R9.mut)
             } else if let state {
                 resultLine(state)
             } else if let block, exception.item != nil {
-                Text(block).font(.footnote).foregroundStyle(.secondary)
+                Text(verbatim: block)
+                    .font(.footnote)
+                    .foregroundStyle(R9.mut)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -290,23 +329,42 @@ struct AgentDetailView: View {
         case .removed(let text):
             Label(text, systemImage: "checkmark.circle.fill")
                 .font(.footnote)
-                .foregroundStyle(.green)
+                .foregroundStyle(R9.ok)
         case .failed(let text):
             Label(text, systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote)
-                .foregroundStyle(.orange)
+                .foregroundStyle(R9.warn)
         case .working(let text):
             Label(text, systemImage: "hourglass")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
         }
     }
 
     private func credentialRow(_ name: String) -> some View {
         HStack(spacing: 12) {
             ProviderTile(style: .of(provider: nil, title: name, kind: .apiKey), scale: 0.7)
-            Text(name)
+            Text(verbatim: name).foregroundStyle(R9.fg)
         }
+    }
+}
+
+/// A short state of an agent, or a project. A word and a symbol, never the color alone.
+private struct AgentTag: View {
+    let label: String
+    let symbol: String
+    var warns = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(verbatim: label)
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(warns ? R9.warn : R9.mut)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(warns ? R9.warningBg : R9.raised, in: .rect(cornerRadius: 7, style: .continuous))
     }
 }
 
@@ -320,21 +378,23 @@ private struct UseRow: View {
         HStack(alignment: .top, spacing: 12) {
             mark
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).lineLimit(1)
+                Text(verbatim: title)
+                    .foregroundStyle(R9.fg)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !use.command.isEmpty {
                     Text(use.command)
                         .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                         .lineLimit(2)
                 }
                 Text(AgentsText.outcome(use))
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             Spacer(minLength: 8)
             Text(AgentsText.ago(use.at, now: now))
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
         }
         .accessibilityElement(children: .combine)
     }
@@ -347,18 +407,19 @@ private struct UseRow: View {
     }
 
     private var mark: some View {
-        let (symbol, color): (String, Color) =
+        let (symbol, ink, fill): (String, Color, Color) =
             switch AgentsText.mark(use) {
-            case .allowed: ("checkmark", .green)
-            case .allowedByYou: ("person.fill", .blue)
-            case .denied: ("xmark", .red)
-            case .timedOut: ("clock", .gray)
+            case .allowed: ("checkmark", R9.ok, R9.successBg)
+            case .allowedByYou: ("person.fill", R9.link, R9.selection)
+            case .denied: ("xmark", R9.bad, R9.dangerBg)
+            case .timedOut: ("clock", R9.mut, R9.raised)
             }
         return Image(systemName: symbol)
             .font(.system(size: 11, weight: .bold))
-            .foregroundStyle(.white)
+            .foregroundStyle(ink)
             .frame(width: 22, height: 22)
-            .background(color, in: .circle)
-            .accessibilityLabel(AgentsText.outcome(use))
+            .background(fill, in: .circle)
+            // The line below has the outcome in words.
+            .accessibilityHidden(true)
     }
 }

@@ -25,14 +25,16 @@ struct FolderPicker: View {
     var body: some View {
         NavigationStack {
             List {
-                if let error { FolderPickerError(message: error) }
-                Section {
+                Group {
+                    if let error { FolderPickerError(message: error) }
                     row(nil, name: topLabel, level: 0, symbol: "tray")
                     ForEach(choices) { choice in
                         row(choice.folder.uuid, name: choice.folder.name, level: choice.level, symbol: "folder")
                     }
                 }
+                .r9DetailRow()
             }
+            .folderPickerList()
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -66,6 +68,7 @@ struct FolderPicker: View {
             FolderPickerLabel(
                 name: name, level: level, symbol: symbol, top: uuid == nil, checked: selected.contains(uuid))
         }
+        .buttonStyle(.plain)
         .accessibilityAddTraits(selected.contains(uuid) ? .isSelected : [])
     }
 }
@@ -85,8 +88,8 @@ struct FolderAddPicker: View {
         let current = Set(vault.item(item).map { vault.folderTree.folders(of: $0) } ?? [])
         NavigationStack {
             List {
-                if let error { FolderPickerError(message: error) }
-                Section {
+                Group {
+                    if let error { FolderPickerError(message: error) }
                     ForEach(choices) { choice in
                         let checked = current.contains(choice.folder.uuid)
                         Button {
@@ -96,10 +99,13 @@ struct FolderAddPicker: View {
                                 name: choice.folder.name, level: choice.level, symbol: "folder", top: false,
                                 checked: checked)
                         }
+                        .buttonStyle(.plain)
                         .accessibilityAddTraits(checked ? .isSelected : [])
                     }
                 }
+                .r9DetailRow()
             }
+            .folderPickerList()
             .navigationTitle("Add to Folder")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -128,15 +134,24 @@ struct FolderAddPicker: View {
     }
 }
 
+extension View {
+    /// The list of a picker: one surface with full-width rows, as the item screen.
+    fileprivate func folderPickerList() -> some View {
+        listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, R9.rowHeight)
+            .background(R9.bg)
+    }
+}
+
 /// The core's message of a failed change, above the folders of a picker.
 private struct FolderPickerError: View {
     let message: String
 
     var body: some View {
-        Section {
-            Label(message, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.red)
-        }
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(R9.bad)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -148,24 +163,28 @@ private struct FolderPickerLabel: View {
     /// The top level, in gray.
     let top: Bool
     let checked: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Image(systemName: symbol)
-                .foregroundStyle(top ? Color.secondary : Color.folderTile)
+                .foregroundStyle(checked ? R9.link : R9.mut)
+                .frame(minWidth: 24)
                 .accessibilityHidden(true)
-            Text(name)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            Spacer(minLength: 4)
+            Text(verbatim: name)
+                .foregroundStyle(top ? R9.mut : R9.fg)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             if checked {
                 Image(systemName: "checkmark")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(.tint)
+                    .foregroundStyle(R9.link)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.leading, CGFloat(level) * 20)
+        // Large text needs the width more than the levels.
+        .padding(.leading, CGFloat(level) * (typeSize.isAccessibilitySize ? 8 : 20))
+        .frame(minHeight: 40)
         .contentShape(.rect)
     }
 }

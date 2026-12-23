@@ -6,135 +6,112 @@ struct RequestsHistoryList: View {
     let model: QuestionsModel
     let query: String
     let filter: RequestHistoryPresentation.Filter
+    /// The vault that the list is narrowed to, or nil for all.
+    var scope: RequestsVaultScope?
+    /// The active filters with a way to remove them; empty in the search sheet.
+    var filters: [RequestsFilterStrip.Filter] = []
 
-    private var accessEntries: [RelayAccessRequest] {
-        model.access.history.filter { row in
-            let matchesFilter = filter == .all
-                || (filter == .allowed && AccessRequestPresentation.isAllowed(row.receipt))
-                || (filter == .denied && row.receipt?.outcome == "denied")
-            let text = [row.card.item.name, row.card.agent.name, row.card.asker.name]
-                .joined(separator: " ")
-            return matchesFilter && (query.isEmpty || text.localizedStandardContains(query))
+    private var items: [RequestHistoryItem] {
+        let all = model.history.map(RequestHistoryItem.question)
+            + model.access.history.map(RequestHistoryItem.access)
+        return all.filter { item in
+            (scope == nil || item.vaultID == scope?.id) && item.matches(filter)
+                && item.matches(query: query, vaultName: vaultName(item.vaultID))
         }
+        .sorted { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
     }
 
-    private var entries: [RequestHistoryEntry] {
-        model.history.filter { entry in
-            let matchesFilter = filter == .all || (filter == .allowed && entry.outcome == "approved")
-                || (filter == .denied && entry.outcome == "denied")
-            let text = [entry.title, entry.agent, entry.project ?? "", entry.deviceName, entry.action,
-                model.historyVaults.first { $0.vaultID == entry.vaultID }?.vaultName ?? ""]
-                .joined(separator: " ")
-            return matchesFilter && (query.isEmpty || text.localizedStandardContains(query))
-        }
-        .sorted { $0.firstSeenAt == $1.firstSeenAt ? $0.id < $1.id : $0.firstSeenAt > $1.firstSeenAt }
+    private func vaultName(_ id: String) -> String? {
+        model.historyVaults.first { $0.vaultID == id }?.vaultName
     }
 
-    private var grouped: [Date: [RequestHistoryEntry]] {
-        Dictionary(grouping: entries) {
-            Calendar.current.startOfDay(for: Date(timeIntervalSince1970: TimeInterval($0.firstSeenAt)))
-        }
-    }
+    private var isFiltered: Bool { !query.isEmpty || filter != .all || scope != nil }
 
     var body: some View {
-        RequestsList {
-            if !accessEntries.isEmpty {
-                Section("Access consent history") {
-                    ForEach(accessEntries) { row in
-                        NavigationLink(value: DecisionRoute.access(row.id, history: true)) {
-                            VStack(alignment: .leading) {
-                                Text(verbatim: AccessText.escaped(row.card.item.name))
-                                Text(AccessRequestPresentation.outcome(row.receipt))
-                                    .font(.subheadline)
-                                if let device = AccessRequestPresentation.answerDevice(row.receipt) {
-                                    Text("Answered on \(AccessText.escaped(device))")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if model.historyLoading && model.history.isEmpty {
+        let items = self.items
+        let days = Dictionary(grouping: items) { Calendar.current.startOfDay(for: $0.date) }
+        let unavailable = model.historyVaults.filter {
+            $0.availability != .available && (scope == nil || $0.vaultID == scope?.id)
+        }
+        RequestsList(isLazy: true) {
+            RequestsFilterStrip(filters: filters)
+            if model.historyLoading && items.isEmpty && !isFiltered {
                 ProgressView("Loading history…")
                     .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
-            } else if entries.isEmpty && accessEntries.isEmpty && model.historyError == nil
-                && model.historyVaults.allSatisfy({ $0.availability == .available }) {
+                    .padding(.vertical, 48)
+            } else if items.isEmpty && model.historyError == nil && unavailable.isEmpty {
                 ContentUnavailableView {
-                    Label(query.isEmpty && filter == .all ? "No history yet" : "No matching requests", systemImage: "clock")
+                    Label(isFiltered ? "No matching requests" : "No history yet", systemImage: "clock")
                 } description: {
                     if !query.isEmpty { Text("Try another name.") }
                 }
-                .listRowBackground(Color.clear)
+                .padding(.vertical, 48)
             }
-            if let error = model.historyError {
+            VStack(spacing: 12) {
+                if let error = model.historyError {
+                    RequestsStatusCard(
+                        symbol: "exclamationmark.triangle", title: "Couldn’t refresh", text: historyMessage(for: error)
+                    ) {
+                        Button("Retry") { Task { await model.refreshHistory() } }
+                            .buttonStyle(RequestsLinkButtonStyle())
+                    }
+                }
+                ForEach(unavailable, id: \.vaultID) { vault in unavailableRow(vault) }
+            }
+            ForEach(days.keys.sorted(by: >), id: \.self) { day in
                 Section {
-                    Label("Couldn’t refresh", systemImage: "exclamationmark.triangle")
-                    Text(historyMessage(for: error)).font(.subheadline).foregroundStyle(.secondary)
-                    Button("Retry", action: refresh).frame(minHeight: 44)
+                    ForEach(days[day] ?? []) { item in
+                        RequestsHistoryRow(item: item, vaultName: vaultName(item.vaultID))
+                    }
+                } header: {
+                    R9SectionHeader(RequestHistoryPresentation.dayTitle(day))
+                        .padding(.top, 20)
+                        .padding(.bottom, 4)
                 }
             }
-            ForEach(model.historyVaults.filter { $0.availability != .available }, id: \.vaultID) { vault in
-                Section {
-                    switch model.historyAvailability(vault) {
-                    case .off:
-                        Label("Requests are off for \(vault.vaultName)", systemImage: "bell.slash")
-                        Text("This iPhone doesn’t approve this vault’s requests, so it has no history. Connect a Mac in Waiting.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    case .locked:
-                        lockedRow(vault)
-                    default:
-                        Label("\(vault.vaultName) is unavailable", systemImage: "exclamationmark.triangle")
-                    }
-                    if let error = vault.error {
-                        Text(historyMessage(for: error)).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            ForEach(grouped.keys.sorted(by: >), id: \.self) { day in
-                Section(RequestHistoryPresentation.dayTitle(day)) {
-                    ForEach(grouped[day] ?? [], id: \.id) { entry in
-                        RequestsHistoryRow(entry: entry,
-                            vaultName: model.historyVaults.first { $0.vaultID == entry.vaultID }?.vaultName)
-                    }
-                }
-            }
-            Section {
-            } footer: {
-                Text("Vault requests seen on this iPhone · Last 30 days · Up to 1,000 per vault. Wi-Fi requests are not saved here.")
-            }
+            DecisionNote(
+                text: "Vault requests seen on this iPhone · Last 30 days · Up to 1,000 per vault. Wi-Fi requests are not saved here."
+            )
+            .padding(.top, 20)
         }
         .refreshable { await model.refreshHistory() }
     }
 
-    private func refresh() { Task { await model.refreshHistory() } }
-
-    /// A vault whose questions are not open: Unlock opens them as in Waiting (Face ID, else the
-    /// passphrase sheet), then History reads again.
+    /// A vault whose history does not show. Unlock opens its questions as in Waiting (Face ID, else
+    /// the passphrase sheet), then History reads again.
     @ViewBuilder
-    private func lockedRow(_ vault: RequestHistoryVault) -> some View {
-        HStack(spacing: 12) {
-            Label("\(vault.vaultName) is locked", systemImage: "lock")
-            Spacer(minLength: 8)
-            if let locked = model.lockedVaults.first(where: { $0.id == vault.vaultID }) {
-                if model.opening.contains(locked.id) {
-                    ProgressView().accessibilityLabel("Opening \(locked.name)")
-                } else {
-                    Button("Unlock") {
-                        Task {
-                            await model.unlockTapped(locked)
-                            await model.refreshHistory()
+    private func unavailableRow(_ vault: RequestHistoryVault) -> some View {
+        let problem = vault.error.map { historyMessage(for: $0) }
+        switch model.historyAvailability(vault) {
+        case .off:
+            RequestsStatusCard(
+                symbol: "bell.slash", title: "Requests are off for \(vault.vaultName)",
+                text: "This iPhone doesn’t approve this vault’s requests, so it has no history. Connect a Mac in Waiting."
+            )
+        case .locked:
+            RequestsStatusCard(symbol: "lock", title: "\(vault.vaultName) is locked", text: problem) {
+                if let locked = model.lockedVaults.first(where: { $0.id == vault.vaultID }) {
+                    if model.opening.contains(locked.id) {
+                        ProgressView().accessibilityLabel("Opening \(locked.name)")
+                    } else {
+                        Button("Unlock") {
+                            Task {
+                                await model.unlockTapped(locked)
+                                await model.refreshHistory()
+                            }
                         }
+                        .buttonStyle(RequestsLinkButtonStyle())
+                        .accessibilityLabel("Unlock \(locked.name)")
                     }
-                    .buttonStyle(.bordered)
-                    .accessibilityLabel("Unlock \(locked.name)")
                 }
             }
+        default:
+            RequestsStatusCard(
+                symbol: "exclamationmark.triangle", title: "\(vault.vaultName) is unavailable", text: problem)
         }
     }
 
-    private func historyMessage(for error: String) -> LocalizedStringResource {
+    private func historyMessage(for error: String) -> String {
         if error.contains("history_migration_blocked") {
             return "History needs its previous key. Encrypted history is preserved."
         }

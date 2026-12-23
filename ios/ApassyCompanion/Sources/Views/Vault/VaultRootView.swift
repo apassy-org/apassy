@@ -1,7 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Credentials are immediately available; organization and healthy status are secondary.
+/// Folders and credentials are immediately available in one list; tools and healthy status are
+/// secondary.
 struct VaultRootView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
@@ -12,21 +13,54 @@ struct VaultRootView: View {
             ItemsView(isRoot: true)
                 .id(ui.libraryRevealEpoch)
                 .vaultDestinations()
-                .refreshable { await vault.syncNow() }
-                .folderPrompts()
-                .onChange(of: vault.folders) { _, folders in
-                    guard vault.hasFolders,
-                        let gone = ui.homePath.firstIndex(where: { route in
-                            if case .folder(let uuid) = route {
-                                !folders.contains { $0.uuid == uuid }
-                            } else {
-                                false
-                            }
-                        })
-                    else { return }
-                    ui.homePath.removeSubrange(gone...)
+                .onChange(of: vault.openVaults) {
+                    guard vault.isUnlocked else { return }
+                    ui.prunePaths(vault.openLibrary)
                 }
         }
+        // On the stack, so it stays on every screen of the tab until the vault synced.
+        .safeAreaInset(edge: .bottom) {
+            if let failure = vault.transferSyncFailure { TransferSyncBanner(failure: failure) }
+        }
+    }
+}
+
+/// A move whose vault did not sync, after the sheet of the move closed: what waits, and Try again.
+private struct TransferSyncBanner: View {
+    @Environment(VaultModel.self) private var vault
+    @Environment(VaultUI.self) private var ui
+    let failure: TransferSyncFailure
+
+    var body: some View {
+        R9Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Label {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Moved item not synced").font(.subheadline.weight(.semibold)).foregroundStyle(R9.fg)
+                        Text(failure.message).font(.footnote).foregroundStyle(R9.mut)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(R9.warn)
+                }
+                .accessibilityElement(children: .combine)
+                if failure.needsUnlock {
+                    Button("Open vaults") { ui.sheet = .vaults }
+                        .buttonStyle(R9SecondaryButtonStyle())
+                        .accessibilityIdentifier("transfer.sync.unlock")
+                } else {
+                    Button(vault.isRetryingTransferSync ? "Syncing" : "Try again") {
+                        Task { await vault.retryTransferSync() }
+                    }
+                    .buttonStyle(R9SecondaryButtonStyle())
+                    .disabled(vault.isRetryingTransferSync || vault.isSyncPaused)
+                    .accessibilityIdentifier("transfer.sync.retry")
+                }
+            }
+            .padding(16)
+        }
+        .padding(.horizontal, R9.inset)
+        .padding(.bottom, 8)
     }
 }
 
@@ -36,25 +70,36 @@ struct VaultFoldersView: View {
     @Environment(VaultUI.self) private var ui
 
     var body: some View {
+        let library = vault.library
+        let several = library.vaults.count > 1
         List {
             Section {
                 NavigationLink(value: VaultRoute.allCredentials) {
                     PlaceRow(
                         title: "All credentials", symbol: "key.horizontal.fill", color: .accentColor,
-                        count: vault.activeItems.count)
+                        count: library.activeCount)
                 }
                 NavigationLink(value: VaultRoute.favorites) {
                     PlaceRow(
                         title: "Favorites", symbol: "star.fill", color: .yellow,
-                        count: vault.favoriteItems.count)
+                        count: library.favorites { vault.settings.favorites(vaultID: $0) }.count)
                 }
                 NavigationLink(value: VaultRoute.category(.archive)) {
                     PlaceRow(
                         title: "Archive", symbol: "archivebox.fill", color: .gray,
-                        count: VaultQuery.archived(vault.items).count)
+                        count: library.items(in: .archive).count)
                 }
-                NavigationLink(value: VaultRoute.watchtower) {
-                    Label("Watchtower", systemImage: "checkmark.shield")
+                ForEach(library.vaults) { open in
+                    NavigationLink(value: VaultRoute.watchtower(vault: open.id)) {
+                        Label(several ? "Watchtower · \(open.name)" : "Watchtower", systemImage: "checkmark.shield")
+                    }
+                }
+                ForEach(library.vaults) { open in
+                    Button {
+                        ui.present(.sharing(.vault), in: open.id, of: vault)
+                    } label: {
+                        Label(several ? "Sharing · \(open.name)" : "Sharing", systemImage: "person.2")
+                    }
                 }
                 Button {
                     ui.sheet = .generator
@@ -63,15 +108,19 @@ struct VaultFoldersView: View {
                 }
             }
             if vault.hasFolders {
-                Section("Folders") {
-                    let tree = vault.folderTree
-                    ForEach(tree.children(of: nil)) { folder in
-                        FolderListRow(folder: folder, tree: tree)
-                    }
-                    Button {
-                        ui.folderPrompt = .create(parent: nil)
-                    } label: {
-                        Label("New Folder", systemImage: "folder.badge.plus")
+                ForEach(library.vaults) { open in
+                    Section(several ? "Folders · \(open.name)" : "Folders") {
+                        let tree = FolderTree(open.folders)
+                        ForEach(tree.children(of: nil)) { folder in
+                            FolderListRow(
+                                folder: folder, vaultID: open.id, tree: tree,
+                                count: tree.count(folder.uuid, in: open.items), line: tree.childNames(folder.uuid))
+                        }
+                        Button {
+                            ui.folderPrompt = .create(parent: nil, vault: open.id)
+                        } label: {
+                            Label("New Folder", systemImage: "folder.badge.plus")
+                        }
                     }
                 }
             }
@@ -103,73 +152,26 @@ private struct PlaceRow: View {
     }
 }
 
-/// The favorite credentials, in the order the owner added them, from the Vault root. A swipe or
-/// the context menu removes one.
+/// The favorite credentials of the listed vaults, in the order the owner added them, from the Vault
+/// root. A swipe or the context menu removes one.
 struct FavoritesView: View {
     @Environment(VaultModel.self) private var vault
 
     var body: some View {
-        let items = vault.favoriteItems
+        let library = vault.library
+        let items = library.favorites { vault.settings.favorites(vaultID: $0) }
         Group {
             if items.isEmpty {
                 ContentUnavailableView(
                     "No favorites", systemImage: "star",
                     description: Text("Swipe a credential to the left and select Favorite. It shows here."))
             } else {
-                List(items) { item in
-                    ItemListRow(item: item)
+                List(items) { entry in
+                    R9LibraryItemRow(entry: entry, showsVault: library.vaults.count > 1)
                 }
             }
         }
         .navigationTitle("Favorites")
         .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-/// A folder in a list: its tile, its name, the names of its subfolders, and the count of the
-/// credentials in it and below it. It opens the folder; a swipe or a long press manages it.
-struct FolderListRow: View {
-    let folder: Folder
-    let tree: FolderTree
-    @Environment(VaultModel.self) private var vault
-    @Environment(VaultUI.self) private var ui
-
-    var body: some View {
-        NavigationLink(value: VaultRoute.folder(folder.uuid)) {
-            HStack(spacing: 12) {
-                SymbolTile(symbol: "folder.fill", color: .folderTile)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(folder.name)
-                        .lineLimit(1)
-                    let below = tree.childNames(folder.uuid)
-                    if !below.isEmpty {
-                        Text(below)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                Text(tree.count(folder.uuid, in: vault.items), format: .number)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            }
-            .accessibilityElement(children: .combine)
-        }
-        .swipeActions(edge: .trailing) {
-            Button {
-                ui.folderPrompt = .delete(folder)
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-            .tint(.red)
-            Button {
-                ui.folderPrompt = .rename(folder)
-            } label: {
-                Label("Rename", systemImage: "pencil")
-            }
-            .tint(.gray)
-        }
-        .contextMenu { FolderMenuItems(folder: folder, tree: tree) }
     }
 }

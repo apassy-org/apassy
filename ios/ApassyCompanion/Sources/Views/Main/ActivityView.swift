@@ -6,6 +6,13 @@ struct ActivityView: View {
     let session: SessionModel
 
     var body: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(R9.bg)
+    }
+
+    @ViewBuilder
+    private var content: some View {
         if session.showsConnectionScreen(rows: session.activity.count) {
             ConnectionUnavailableView(session: session)
         } else if session.activity.isEmpty {
@@ -13,8 +20,11 @@ struct ActivityView: View {
                 "No activity yet", systemImage: "clock",
                 description: Text("Decisions of the bouncer and of you show here."))
         } else {
-            List(session.activity) { entry in
-                ActivityRow(entry: entry)
+            RequestsList(isLazy: true) {
+                ForEach(session.activity) { entry in
+                    ActivityRow(entry: entry)
+                    DecisionDivider()
+                }
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
             .refreshable { await session.refresh() }
@@ -32,23 +42,26 @@ struct ActivityRow: View {
                 DecisionBadge(decision: entry.decision)
                 Spacer(minLength: 8)
                 Text(Date(timeIntervalSince1970: TimeInterval(entry.at)), format: .relative(presentation: .named))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
-            Text(entry.agent)
-                .font(.subheadline.weight(.semibold))
+            .font(.subheadline)
+            Text(verbatim: AgentName.display(entry.agent))
+                .font(.headline)
+                .foregroundStyle(R9.fg)
             if !entry.summary.isEmpty {
-                Text(entry.summary)
-                    .font(.system(.callout, design: .monospaced))
+                Text(verbatim: entry.summary)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(R9.fg)
                     .lineLimit(3)
             }
             if !entry.reason.isEmpty {
-                Text(entry.reason)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(verbatim: entry.reason)
+                    .font(.subheadline)
+                    .foregroundStyle(R9.mut)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 }
@@ -62,12 +75,9 @@ struct DecisionBadge: View {
             Text(title)
         } icon: {
             Image(systemName: symbol)
-                .foregroundStyle(tint)
         }
-        .font(.caption.weight(.semibold))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(.quaternary, in: .capsule)
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(tint)
     }
 
     private var title: String {
@@ -81,17 +91,17 @@ struct DecisionBadge: View {
 
     private var symbol: String {
         switch decision {
-        case "allow": "checkmark.circle.fill"
-        case "deny": "xmark.circle.fill"
-        default: "exclamationmark.triangle.fill"
+        case "allow": "checkmark.circle"
+        case "deny": "xmark.circle"
+        default: "exclamationmark.triangle"
         }
     }
 
     private var tint: Color {
         switch decision {
-        case "allow": .green
-        case "deny": .red
-        default: .orange
+        case "allow": R9.ok
+        case "deny": R9.bad
+        default: R9.warn
         }
     }
 }

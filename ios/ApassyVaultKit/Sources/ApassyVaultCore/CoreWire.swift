@@ -20,12 +20,15 @@ enum CoreWire {
         var error: Failure?
     }
 
-    /// `op` with `params` on `queue`, never on the main thread, decoded as `R`.
+    /// `op` with `params` on `queue`, never on the main thread, decoded as `R`. `vaultID`: the vault
+    /// that the call is for (`in_vault`); nil: the active one.
     static func call<R: Decodable & Sendable>(
-        _ core: CorePointer, on queue: DispatchQueue, _ op: String, _ params: [String: Any]
+        _ core: CorePointer, on queue: DispatchQueue, in vaultID: String? = nil, _ op: String,
+        _ params: [String: Any]
     ) async throws -> R {
         var request = params
         request["op"] = op
+        if let vaultID { request["in_vault"] = vaultID }
         let data = try JSONSerialization.data(withJSONObject: request)
         let text = String(decoding: data, as: UTF8.self)
         return try await withCheckedThrowingContinuation { continuation in

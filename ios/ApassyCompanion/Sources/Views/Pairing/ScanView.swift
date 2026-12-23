@@ -21,9 +21,9 @@ struct ScanView: View {
             Button {
                 model.backToWelcome()
             } label: {
-                Text("Back").frame(maxWidth: .infinity)
+                Text("Back")
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 }

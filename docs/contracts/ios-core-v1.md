@@ -172,7 +172,8 @@ Error codes:
 | `forked_copy` | The relay serves a copy whose chain does not have this iPhone's last change. |
 | `relay_empty` | The relay has no copy of the vault: the Mac keeps it out of relay sync (in iCloud Drive, or on the Mac only). A join for approvals then offers to open the vault from iCloud Drive (added 2026-12-01; before, `invalid_input` with the same message). |
 | `waits_for_device` | Reserved for a vault store of Apassy Connect: the current copy was saved by a device that left the account after the last sync, and the device waits until another device of the account syncs (connect-account-v1 section 7.5). No call of this version answers it: the iPhone syncs relay teams with a device key of its own and does not sync the vault stores of an account (a vault store has no device link, and the core opens no relay session with the account key). If a later version syncs vault stores on the iPhone, `sync` answers the status with the state `waits_for_device` and this message (section 5.5): a plain state, not an error. |
-| `busy` | Another sync of this vault runs. The next sync tries again. |
+| `busy` | Another sync of this vault runs. The next sync tries again. Also: a call still uses an open vault, so it cannot get active or be read now (section 5.1a). |
+| `wrong_vault` | The call is for another vault than the one that is active or that `in_vault` names. Nothing was changed (sections 5.1a and 5.11a). |
 | `too_large` | The copy is larger than the relay takes. |
 | `io` | A file operation failed. |
 | `excluded` | `passkey_register`: the vault has a passkey that the website lists in `excluded` (archived items count). |
@@ -200,6 +201,31 @@ Error codes:
 | `remove_vault` | `vault_id`, `force` (bool) | `{"left_relay": bool}`. Section 5.6. Drops the questions of every vault, as `lock` does (section 5.10). |
 
 `Vault`: `{"id": "<vault_id>", "name": "Personal", "relay_url": "https://…" or null, "team_id": "t_…" or null, "device_id": 3 or null, "added_at": 1791200000}`.
+
+### 5.1a Several open vaults (R9)
+
+The app can open more vaults beside the selected one. The source is `ios/ApassyCore/src/core/multi_vault.rs`. The **home** vault is the selected one of `phone.json`: `unlock` and `resume` open it, and AutoFill reads it. The **active** vault is the one that sync, iCloud, and the kept passphrase use. It is the home vault until `multi_vault_activate`, which changes it in memory only. While another vault is active, `selected` of `info` is the active one.
+
+These calls are of the app only (`not_allowed`).
+
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `multi_vault_status` | | `{"home": "<vault_id>" or null, "active": "<vault_id>" or null, "open": ["<vault_id>"]}`. `open` has the active vault too, when it is unlocked. |
+| `multi_vault_unlock` | `vault_id`, `passphrase` | `{}`. Opens the vault beside the active one, which must be unlocked (`locked`). The active vault does not change. The core does not keep the passphrase. For a vault that is open already it only checks the passphrase. |
+| `multi_vault_activate` | `vault_id` | `{}`. The vault must be open (`locked`). The earlier one stays open. It ends the relay calls of the earlier vault and waits at most 10 seconds for them (`busy`). |
+| `multi_vault_lock` | `vault_id` (optional) | `{}`. Closes that additional vault; without it, all of them. If the active vault closes, the home vault gets active. The home vault is `invalid_input`: only a lock closes it. |
+| `multi_vault_sync` | `vault_id` | `{"synced": bool, "changed": bool}`. Syncs an additional vault through its relay without making it active. `synced` is false for a vault without a relay. The active vault is `invalid_input`: use `sync`. The errors are those of `sync`. |
+
+A vault that is not on this iPhone is `no_vault`. `lock`, `suspend`, `select`, `unlock`, a new vault, and a removal close every additional vault. `resume` opens the home vault only.
+
+**`in_vault`.** IDs of items repeat between vaults. An optional top-level `in_vault` (a vault ID) names the vault of a call:
+
+- The calls on items and folders (sections 5.3, 5.3a, 5.4, 5.7 to 5.9, 5.11, and 5.11a) run on that vault, active or not. Without `in_vault` they run on the active vault. A closed vault is `locked`. A call that started before a switch ends in the vault that it names.
+- `check_passphrase` checks that vault.
+- `unlock`, `sync`, `sync_wait`, `sync_status`, `take_new_passphrase`, `use_relay_copy`, and `devices` belong to the active vault. With another `in_vault` they are `wrong_vault`.
+- Other calls ignore it. `ITEM_OPS` and `ACTIVE_OPS` in the source are the lists.
+
+An app that can open more than one vault MUST send `in_vault` with each item call.
 
 ### 5.2 Joining a vault (contract relay-sync-v1, section 7.2)
 
@@ -626,6 +652,50 @@ Folder rules (`Vault::create_folder` and the others): a name is trimmed, has 1 t
 `add_pasted` detects `text` again in the core (the app never sends a detected value back) and saves the picked entries in one transaction: all or none (`Vault::add_detected_all`). `pick` names entries by the `index` of `detect` for the same text; when it is absent, every entry. An index that is not there, a repeated index, and an empty `pick` are `invalid_input`; a text with no credential is `invalid_input` with the Mac's note. A title of `titles` replaces the detected title of that entry when it is not empty after trimming (at most 128 bytes), as the title field of each row on the Mac does. The rest is the Mac's: a title that another item has gets " 2", " 3"; a variable that another item uses becomes the automatic name; the declaration, its provider, and the source of each value are saved; the items go to `folder` (`not_found`, "The folder is gone. Select another folder.", when it is not there). The items have no origin: the owner pasted them, as on the Mac (the `item_origin` table records only agents, ADR 0025 §6). `summary` uses the stored title, the stored variable, and the stored environment.
 
 `item_options_set` saves what the owner answered on the credential screen. `always_ask` turns "Always ask me" on or off. `environment` sets the environment of the declaration with the source `owner`; the project, the provider, the other values, and their sources stay. An item without a declaration gets one with this environment and the most sensitive other values, which count as defaults. A declaration event goes to the history. Both members are optional; `always_ask` is applied first. An item that is not there is `not_found` and nothing changes. The core does not check the owner: the app asks for Face ID or the passphrase first when the change makes the bouncer less careful (turning "Always ask me" off, or an environment other than `production`), and for any environment of an item without a declaration (the Mac saves a first declaration only after its owner check), as the Mac asks for its owner check. Turning "Always ask me" on and choosing `production` for an item with a declaration need no check.
+
+### 5.11a Sharing and the reviewed move (R9)
+
+The source is `ios/ApassyCore/src/core/sharing.rs`. The calls are of the app only (`not_allowed`). Each one needs `vault_id`. The vault of the call (`in_vault`, else the active one) must have this ID, else `wrong_vault`. No answer has the key or the text of a link.
+
+People have whole vaults, and a public link is a copy. The iPhone makes neither: it lists both, and it revokes links. There is no share of one folder or one credential with a person.
+
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `sharing` | `vault_id`, `target` (`{"kind": "vault"}`, `{"kind": "folder", "uuid": "…"}`, or `{"kind": "item", "id": 12}`), `connect` (bool, default false) | `Sharing`. With `connect` the core asks Apassy Connect; without it there is no network. |
+| `link_revoke` | `vault_id`, `uuid` (of a link of `sharing`) | `{"revoked": true}`, also for a link that was revoked before. |
+| `item_move_review` | `vault_id`, `id`, `from` (the folder that the item leaves; null only for an item without a folder), `to` (the folder that takes its place; null: it only leaves `from`) | `MoveReview`. Changes nothing. |
+| `item_move_apply` | The same, and `expected` (of the review) | `{"folders": ["<uuid>"]}`, the folders after the move. |
+
+`Sharing` has `vault_id`, `vault_name`, `name` (of the target), `count` (credentials that are not archived), `places` (the folders of an item: `uuid` and `path`), `links`, and `connect`.
+
+- A link has `uuid`, `root_kind` (`item` or `folder`), `name`, `path` (null for an item or a folder that is gone), `relation`, `created_at`, `expires_at`, `one_time`, `addresses` (empty: anyone with the link), `mine`, `state` (`live`, `expired`, `opened`, or `not_listed`), `opens`, and `last_opened_at`. `mine`, `opens`, and `last_opened_at` are null when they are not known.
+- `relation`: `direct` (the link shows the target), `inherited` (it shows a folder that the target is in now; it holds the target only if the target was there when the link was made), or `inside` (it shows something in the target).
+- `connect` has `state`, `message`, `links_checked_at`, `links_message` (why there is no state of the links, although Connect answered), and `vault`. `state` is `not_asked`, `none` (no account), `account`, `removed`, `join_again`, `offline`, or `unavailable`. **A Connect failure is this state, not an error of the call.**
+- `connect.vault` is null when Connect did not say. It has `state` (`not_shared`, `owner`, `member`, or `unverified`), `people`, and `complete`. A person has `account_id`, `name` (a hint of Connect, can be empty), `role` (`owner` or `member`), `this`, `ending`, and `fingerprint`. The members come from the signed list only. With `complete: false` (`member` and `unverified`) there can be more people: say so, and do not show the vault as private.
+
+`link_revoke` needs no owner check, because it takes access away. It ends the link at Connect first and then writes the vault. Before Connect confirms the end, nothing is written: `not_found` (no such link), `not_allowed` (no account, another account made it, or it is of another Connect address), `relay_unreachable`, `rate_limited`, `removed`, or `damaged`. If the vault closes between the two steps, the call fails although the link is over. A second call is safe and completes it.
+
+`MoveReview` has `id`, `title`, `vault_name`, `from`, `to`, `stays`, and `after` (places), `expected` (folder UUIDs), and `links`: the live links with `uuid`, `name`, `created_at`, `expires_at`, and `relation` (`item`, `leaves`, `enters`, or `stays`). A move changes no link and no copy.
+
+`item_move_apply` changes only the chosen membership. The core does no owner check for it: the app shows the review, and the owner confirms it. When the folders are not those of `expected`, or the item is not in `from`, the answer is `conflict` and nothing moved: review again. A folder that is gone is `not_found`. A `to` that has the item already, or no `from` and no `to`, is `invalid_input`.
+
+### 5.11b Transfer to another vault (R9)
+
+The source is `ios/ApassyCore/src/core/multi_vault/transfer.rs`. The values of `preview`, `outcome`, and `failure` are those of the [transfer contract](vault-transfer.md). The calls are of the app only. Both vaults must be open; neither must be active. The parameters name the vaults, and `in_vault` has no effect.
+
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `vault_transfer_preview` | `source_vault`, `destination_vault`, `item_id`, `revision`, `folder` (of the destination; null: no folder) | `{"preview": …, "expires_in": 300}` or `{"failure": …}` |
+| `vault_transfer_commit` | `digest` | `{"outcome": …}` or `{"failure": …}` |
+| `vault_transfer_cancel` | `digest` (optional) | `{}`. Drops the plan with this digest; without it, any plan. |
+
+- **Owner check.** The core cannot see it, so the app MUST do it. After the owner read the preview, `VaultTransferService` ends the Face ID window, asks the owner again, and calls `vault_transfer_commit` with exactly the digest on the screen. An earlier Face ID match does not count.
+- **One plan, one use.** A new preview, a commit (also one that fails), a cancel, 300 seconds, and a close of an additional vault or of all vaults end the plan. A commit without a valid plan is the `failure` `changed`.
+- **The people.** Local vaults need no account. A synced vault must be a Connect store of this account, with a matching relay address, team and account key. iCloud Drive, other folder sync and ordinary device links lack a complete list of readers and give `audience`. The core checks the signed lists at preview and commit. A missing person, inconsistent membership or a store owned by another account gives `audience` too. A name from Connect without independent verification is marked as such.
+- **Errors.** An `ok: false` answer means that the move did not start: `no_vault`, `locked`, `busy`, `relay_unreachable`, `rate_limited`, `removed`, `damaged`, or `not_allowed`. The exception is `internal` from a commit, which can be a panic during the move: handle it as `unconfirmed`, as an answer that cannot be read.
+- **After the move.** The app pauses normal syncs during the commit and tries the destination before the source. A sync failure leaves the local write in place. A local success alone does not establish when another device will see the copy or the removal.
+
+There is no call that lists interrupted transfers. After `source_remains` or `unconfirmed`, a new preview of the same item shows `finishes_earlier` when the copy is in the destination.
 
 ### 5.12 The agents of the Macs (contract relay-feed-v1)
 

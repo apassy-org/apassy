@@ -257,6 +257,19 @@ pub enum OwnerAction {
         item_id: u64,
         revision: u64,
     },
+    /// Move one credential, with every secret, to another unlocked vault (design R9).
+    /// `digest` is [`crate::vault::transfer::TransferPlan::digest`] of the preview that the
+    /// owner saw: it covers both vaults, the content, the folder, the access, and the
+    /// notices, and is valid for that plan only. The names are those of the preview and the
+    /// vault list. The global owner window never covers it, and no phone can make it.
+    TransferItem {
+        digest: String,
+        title: String,
+        source: String,
+        destination: String,
+        /// The copy is in `destination` already: this only deletes the source.
+        finishes_earlier: bool,
+    },
     /// Make one passkey, for one registration request exactly as the owner saw it: the
     /// account, the algorithms, the excluded credentials, and where it goes. `origin` and
     /// `rid` as in [`OwnerAction::SignPasskey`].
@@ -936,6 +949,7 @@ impl OwnerAction {
             Self::CreatePasskey { .. } => "Create a passkey",
             Self::RemovePasskey { .. } => "Remove a passkey",
             Self::DeleteItem { .. } => "Delete a credential",
+            Self::TransferItem { .. } => "Move a credential to another vault",
             Self::AllowAccessOnce { .. } | Self::ApproveRun(_) => "Allow once",
             Self::GrantScopedAccess { choice, .. } | Self::AnswerRemoteAccess { choice, .. } => {
                 choice.label()
@@ -1110,6 +1124,30 @@ impl OwnerAction {
             ),
             Self::RemovePasskey { .. } => "remove a passkey".to_owned(),
             Self::DeleteItem { .. } => "delete a credential for good".to_owned(),
+            Self::TransferItem {
+                title,
+                source,
+                destination,
+                finishes_earlier: false,
+                ..
+            } => format!(
+                "move \"{}\" with every secret from \"{}\" to \"{}\"",
+                short_device_name(title),
+                short_device_name(source),
+                short_device_name(destination)
+            ),
+            Self::TransferItem {
+                title,
+                source,
+                destination,
+                finishes_earlier: true,
+                ..
+            } => format!(
+                "delete \"{}\" from \"{}\"; its copy is in \"{}\"",
+                short_device_name(title),
+                short_device_name(source),
+                short_device_name(destination)
+            ),
             Self::FillSystemLogin { login, .. } => {
                 format!("fill \"{}\" with macOS AutoFill", short_device_name(login))
             }
@@ -1550,6 +1588,7 @@ impl OwnerAction {
                 | Self::ClaimConnectStore { .. }
                 | Self::TakeCopyWithoutHistory { .. }
                 | Self::RememberAnswer { .. }
+                | Self::TransferItem { .. }
                 | Self::OpenCliSession
         )
     }
@@ -3270,6 +3309,46 @@ mod evaluation_tests {
         ] {
             assert!(!source.permits(&OwnerAction::OpenCliSession));
         }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_transfer_needs_a_fresh_check_for_its_exact_plan() {
+        let transfer = |digest: &str, finishes_earlier| OwnerAction::TransferItem {
+            digest: digest.into(),
+            title: "Mail\n\"x\"".into(),
+            source: "Personal".into(),
+            destination: "Work".into(),
+            finishes_earlier,
+        };
+        let action = transfer("aa", false);
+        assert!(action.needs_fresh_local_check());
+        assert!(!LocalWindowSource::LocalOwner.permits(&action));
+        assert_eq!(
+            action.reason(),
+            "move \"Mailx\" with every secret from \"Personal\" to \"Work\""
+        );
+        assert_eq!(
+            transfer("aa", true).reason(),
+            "delete \"Mailx\" from \"Personal\"; its copy is in \"Work\""
+        );
+        let epoch = [7; 32];
+        let proof = OwnerProof::issue_for_test(action.clone(), epoch, Instant::now());
+        assert_eq!(proof.check(&action, &epoch), Ok(()));
+        for other in [
+            transfer("bb", false),
+            transfer("aa", true),
+            OwnerAction::DeleteItem {
+                item_id: 1,
+                revision: 1,
+            },
+        ] {
+            assert_eq!(proof.check(&other, &epoch), Err(ProofRefusal::WrongAction));
+        }
+        assert_eq!(
+            proof.check(&action, &[8; 32]),
+            Err(ProofRefusal::OtherSession)
+        );
     }
 
     /// A member's own leave reads as a leave in the Touch ID prompt and the activity log;

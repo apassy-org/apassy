@@ -75,11 +75,16 @@ private struct FolderBranch: View {
             guard !ids.isEmpty else { return false }
             let move = NSEvent.modifierFlags.contains(.option)
             let current = session.folder?.uuid
+            let unlock = sharing.unlockID
             Task {
                 if move {
-                    await sharing.moveItems(ids.sorted(), from: current, to: folder.uuid, undoManager: undoManager)
+                    await sharing.moveItems(
+                        ids.sorted(), from: current, to: folder.uuid, undoManager: undoManager, in: unlock
+                    )
                 } else {
-                    await sharing.change(ids.sorted().map { .add(id: $0, to: folder.uuid) }, undoManager: undoManager)
+                    await sharing.change(
+                        ids.sorted().map { .add(id: $0, to: folder.uuid) }, undoManager: undoManager, in: unlock
+                    )
                 }
             }
             return true

@@ -9,50 +9,73 @@ struct ItemConfirmSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var error: String?
     @State private var isWorking = false
+    /// The unlock of the vault that showed the item when the sheet opened.
+    @State private var unlockID: String?
 
-    private var title: String {
-        "\(kind == .delete ? "Delete" : "Archive") “\(item.name)”?"
+    init(kind: ItemConfirmation, item: ItemDetails, model: ItemEditModel) {
+        self.kind = kind
+        self.item = item
+        self.model = model
+        _unlockID = State(initialValue: model.unlockID)
     }
 
+    private static let width: CGFloat = 500
+
+    private var action: String { kind == .delete ? "Delete" : "Archive" }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s3) {
-            Tile(icon: kind == .delete ? "trash-2" : "archive", size: DS.lead)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
+        VStack(alignment: .leading, spacing: 0) {
+            Text("\(action) credential")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(R9.fg)
+                .frame(minHeight: R9.headerHeight)
+                .padding(.horizontal, R9.inset)
+                .accessibilityAddTraits(.isHeader)
+            R9DetailDivider()
+            R9Identity(symbol: item.kind.icon, title: item.name, subtitle: item.kind.title)
                 .lineLimit(4)
+                .help(item.name)
+                .padding(.horizontal, R9.inset)
+            R9DetailRow {
+                VStack(alignment: .leading, spacing: DS.s2) {
+                    Text(kind == .delete
+                        ? "Apassy removes the credential and its agent settings from the vault file. You cannot undo this."
+                        : "Agents cannot use an archived credential. The vault keeps the credential and its history. You can find it with search and restore it."
+                    )
+                    .foregroundStyle(R9.mut)
+                    if let error {
+                        Text(error).foregroundStyle(R9.warn)
+                    }
+                }
+                .font(.system(size: 14))
                 .fixedSize(horizontal: false, vertical: true)
-                .help(title)
-            Text(kind == .delete
-                ? "Apassy removes the credential and its agent settings from the vault file. You cannot undo this."
-                : "Agents cannot use an archived credential. The vault keeps the credential and its history. You can find it with search and restore it."
-            )
-            .font(.callout)
-            .fixedSize(horizontal: false, vertical: true)
-            if let error {
-                Text(error).font(.callout).foregroundStyle(Color.warningText)
+                .padding(.vertical, DS.s1)
             }
+            R9DetailDivider()
             HStack(spacing: DS.s2) {
+                Spacer()
                 Button("Cancel") { dismiss() }
-                    .frame(maxWidth: .infinity)
+                    .buttonStyle(R9SecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .disabled(isWorking)
                 if kind == .archive {
                     Button("Archive", action: archive)
-                        .frame(maxWidth: .infinity)
+                        .buttonStyle(R9PrimaryButtonStyle())
                         .disabled(isWorking)
                 } else {
                     Button("Delete", role: .destructive) {
+                        let unlock = unlockID
                         dismiss()
-                        Task { await model.delete(id: item.id, revision: item.revision) }
+                        Task { await model.delete(id: item.id, revision: item.revision, in: unlock) }
                     }
-                    .frame(maxWidth: .infinity)
+                    .buttonStyle(R9PrimaryButtonStyle())
                 }
             }
-            .controlSize(.large)
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, DS.s4)
         }
-        .padding(DS.s5)
-        .frame(width: 280)
-        .background(.background)
+        .frame(width: Self.width)
+        .background(R9.panel)
         .onKeyPress(.return) { kind.allowsDefaultAction ? .ignored : .handled }
         .interactiveDismissDisabled(isWorking)
     }
@@ -60,10 +83,11 @@ struct ItemConfirmSheet: View {
     private func archive() {
         guard !isWorking else { return }
         isWorking = true
+        let unlock = unlockID
         Task {
             defer { isWorking = false }
             do {
-                try await model.archive(id: item.id, revision: item.revision)
+                try await model.archive(id: item.id, revision: item.revision, in: unlock)
                 dismiss()
             } catch {
                 self.error = ItemEditModel.displayMessage(error)

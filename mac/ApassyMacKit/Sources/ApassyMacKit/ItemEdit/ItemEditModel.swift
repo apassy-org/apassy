@@ -16,6 +16,9 @@ public final class ItemEditModel: OwnerCheckHandling {
     public private(set) var isSending = false
 
     @ObservationIgnored public var onOutcome: (@MainActor (ItemAttempt) -> Void)?
+    /// The model of the screen that shows the items. Without it, an action uses the last unlock that the
+    /// app read.
+    @ObservationIgnored public weak var session: SessionModel?
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let readRevealed: @Sendable (UInt64) async throws -> RevealedSecrets
@@ -56,6 +59,9 @@ public final class ItemEditModel: OwnerCheckHandling {
         self.sleep = sleep
         self.readRevealed = readRevealed
     }
+
+    /// The unlock of the vault on the screen. A sheet reads it when it opens and gives it to its action.
+    public var unlockID: String? { session?.shownUnlockID }
 
     public var isWorking: Bool {
         switch status {
@@ -177,25 +183,41 @@ public final class ItemEditModel: OwnerCheckHandling {
         if let attempt { try? await core.itemCancel(attempt) }
     }
 
-    public func form(id: Int64) async throws -> ItemForm {
-        try await core.itemForm(id: id)
+    // `unlockID` of the actions below is the unlock that a form or a sheet kept from the time it opened.
+    // The core refuses the action after that unlock ended. Nil: the unlock of the vault on the screen now.
+
+    public func form(id: Int64, in unlockID: String? = nil) async throws -> ItemForm {
+        let unlock = await core.unlockToKeep(unlockID ?? self.unlockID)
+        var form = try await core.itemForm(id: id)
+        form.unlockID = unlock
+        return form
     }
 
+    /// An edit uses the unlock of its `original` form, and `unlockID` is for a new credential.
     public func save(
-        _ draft: ItemDraft, original: ItemForm? = nil, secrets: [ItemSecretField: SecretInput],
-        detailSecrets: [SecretInput?]
+        _ draft: ItemDraft, original: ItemForm? = nil, in unlockID: String? = nil,
+        secrets: [ItemSecretField: SecretInput], detailSecrets: [SecretInput?]
     ) async throws -> ItemSaved {
-        try await core.itemSave(draft, original: original, secrets: secrets, detailSecrets: detailSecrets)
+        let unlock = original?.unlockID ?? unlockID ?? self.unlockID
+        return try await VaultFence.$unlockID.withValue(unlock) {
+            try await core.itemSave(draft, original: original, secrets: secrets, detailSecrets: detailSecrets)
+        }
     }
 
-    public func archive(id: Int64, revision: UInt64) async throws {
+    public func archive(id: Int64, revision: UInt64, in unlockID: String? = nil) async throws {
         hide()
-        try await core.itemArchive(id: id, revision: revision)
+        try await VaultFence.$unlockID.withValue(unlockID ?? self.unlockID) {
+            try await core.itemArchive(id: id, revision: revision)
+        }
         await refreshActions()
     }
 
-    public func changeEnvironment(id: Int64, revision: UInt64, to environment: ItemEnvironment) async {
-        await perform(ItemRequest(op: "item_environment", id: id, revision: revision, environment: environment))
+    public func changeEnvironment(
+        id: Int64, revision: UInt64, to environment: ItemEnvironment, in unlockID: String? = nil
+    ) async {
+        await perform(
+            ItemRequest(op: "item_environment", id: id, revision: revision, environment: environment), in: unlockID
+        )
     }
 
     public func removeAnswer(id: Int64, revision: UInt64, answer: UInt64) async {
@@ -224,9 +246,19 @@ public final class ItemEditModel: OwnerCheckHandling {
         ))
     }
 
+    /// Show every secret field of the item. A screen that shows or exports one field, such as the
+    /// contents of a file, uses `reveal(id:revision:field:)`.
     public func reveal(id: Int64, revision: UInt64) async {
         hide()
         await perform(ItemRequest(op: "item_reveal", id: id, revision: revision))
+    }
+
+    /// Show one secret field. The core keeps the field with the owner check and reads no other one,
+    /// so `revealed` then has only this field. A field that the core cannot show fails without an
+    /// owner check.
+    public func reveal(id: Int64, revision: UInt64, field: String, in unlockID: String? = nil) async {
+        hide()
+        await perform(ItemRequest(op: "item_reveal_field", id: id, revision: revision, field: field), in: unlockID)
     }
 
     public func copy(id: Int64, revision: UInt64, field: String) async {
@@ -245,9 +277,9 @@ public final class ItemEditModel: OwnerCheckHandling {
         await perform(ItemRequest(op: "item_unarchive", id: id))
     }
 
-    public func delete(id: Int64, revision: UInt64) async {
+    public func delete(id: Int64, revision: UInt64, in unlockID: String? = nil) async {
         hide()
-        await perform(ItemRequest(op: "item_delete", id: id, revision: revision))
+        await perform(ItemRequest(op: "item_delete", id: id, revision: revision), in: unlockID)
     }
 
     public func hide() {
@@ -325,15 +357,16 @@ public final class ItemEditModel: OwnerCheckHandling {
         actions = snapshot?.revision == revision ? snapshot : nil
     }
 
-    private func perform(_ request: ItemRequest) async {
+    private func perform(_ request: ItemRequest, in unlockID: String? = nil) async {
         guard let id = request.id, selectedID == id, pending == nil else { return }
+        let unlock = unlockID ?? self.unlockID
         let operation = Pending(id: id, request: request)
         pending = operation
         reviewMessage = nil
         status = .starting
         message = nil
         do {
-            let started = try await core.itemStart(request)
+            let started = try await VaultFence.$unlockID.withValue(unlock) { try await core.itemStart(request) }
             guard pending?.token == operation.token else {
                 try? await core.itemCancel(started.attempt)
                 return
@@ -387,6 +420,13 @@ public final class ItemEditModel: OwnerCheckHandling {
                       status == .checking(number) else {
                     value.wipe()
                     return
+                }
+                // Only a reveal of one field has a field in its request.
+                if let field = operation.request.field, !value.hasValue(field) {
+                    value.wipe()
+                    throw ItemEditFailure(
+                        code: "internal", message: "Apassy could not complete the credential action."
+                    )
                 }
                 show(value)
             }

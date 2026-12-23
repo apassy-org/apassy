@@ -1,3 +1,4 @@
+import AppKit
 import ApassyMacKit
 import SwiftUI
 
@@ -51,12 +52,23 @@ struct SettingsRoot: View, AppDomain {
                     get: { activeSection },
                     set: { if let value = $0 { section = value } }
                 )) {
-                    ForEach(SettingsSection.allCases.filter { $0.isAvailable && $0.matches(search) }) { section in
-                        Label { Text(section.title) } icon: { Icon(name: section.icon) }
-                            .tag(section)
+                    ForEach(SettingsGroup.allCases) { group in
+                        let sections = group.sections(matching: search)
+                        if !sections.isEmpty {
+                            Section {
+                                ForEach(sections) { SettingsSidebarRow(section: $0).tag($0) }
+                            } header: {
+                                if let title = group.title { Text(title) }
+                            }
+                        }
                     }
                 }
-                .navigationSplitViewColumnWidth(190)
+                .overlay {
+                    if SettingsGroup.allCases.allSatisfy({ $0.sections(matching: search).isEmpty }) {
+                        Text("No results").foregroundStyle(R9.mut)
+                    }
+                }
+                .navigationSplitViewColumnWidth(200)
                 // A Settings window shows its toolbar in a separate row below the title.
                 // Without the sidebar button that row stays away.
                 .toolbar(removing: .sidebarToggle)
@@ -66,11 +78,15 @@ struct SettingsRoot: View, AppDomain {
                     pane(activeSection, settings)
                     if shownSheet.wrappedValue == nil {
                         SettingsFeedback(model: settings)
-                            .padding(.horizontal, DS.s5)
+                            .padding(.horizontal, R9.inset)
                     }
                 }
-                .navigationTitle(activeSection.title)
+                // The panes are native grouped forms; they share this background.
+                .scrollContentBackground(.hidden)
+                .background(R9.bg)
+                .navigationTitle(activeSection.pageTitle)
             }
+            .tint(R9.blue)
             .searchable(text: $search, placement: .sidebar)
             .frame(minWidth: 680, minHeight: 470)
             .task { await settings.show() }
@@ -191,6 +207,73 @@ struct SettingsRoot: View, AppDomain {
     }
 }
 
+/// The groups of the sidebar. The account comes first, so it is the first thing to find.
+private enum SettingsGroup: CaseIterable, Identifiable {
+    case account, thisMac, advanced
+
+    var id: Self { self }
+
+    var title: String? {
+        switch self {
+        case .account: nil
+        case .thisMac: "This Mac"
+        case .advanced: "Advanced"
+        }
+    }
+
+    func sections(matching query: String) -> [SettingsSection] {
+        SettingsSection.allCases.filter { $0.group == self && $0.isAvailable && $0.isFound(by: query) }
+    }
+}
+
+private extension SettingsSection {
+    var group: SettingsGroup {
+        switch self {
+        case .connect: .account
+        case .general, .security, .approvals, .devices, .vault: .thisMac
+        case .updates, .tools: .advanced
+        }
+    }
+
+    /// The name in the sidebar and the title of the page. The account goes by the name of its service.
+    var pageTitle: String { self == .connect ? "Apassy Connect" : title }
+
+    var sidebarIcon: String {
+        switch self {
+        case .approvals: "shield-check"
+        case .updates: "download"
+        default: icon
+        }
+    }
+
+    func isFound(by query: String) -> Bool {
+        if matches(query) { return true }
+        guard self == .connect else { return false }
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(pageTitle) join sign out recovery code billing devices delete"
+            .localizedCaseInsensitiveContains(text)
+    }
+}
+
+private struct SettingsSidebarRow: View {
+    let section: SettingsSection
+
+    var body: some View {
+        Label {
+            Text(section.pageTitle)
+        } icon: {
+            if section == .connect {
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .frame(width: DS.iconLead, height: DS.iconLead)
+                    .accessibilityHidden(true)
+            } else {
+                Icon(name: section.sidebarIcon)
+            }
+        }
+    }
+}
+
 private struct SettingsEnvironment: ViewModifier {
     let model: SettingsModel?
 
@@ -221,7 +304,7 @@ struct SettingsFeedback: View {
         if let text = model.failure?.message ?? model.message {
             Text(text)
                 .font(.callout)
-                .foregroundStyle(model.failure == nil ? Color.secondary : Color.productionText)
+                .foregroundStyle(model.failure == nil ? R9.mut : R9.bad)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, DS.s2)
                 .onAppear { AccessibilityNotification.Announcement(text).post() }

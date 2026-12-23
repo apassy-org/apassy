@@ -155,24 +155,108 @@ public struct FeedMac: Decodable, Sendable, Equatable, Identifiable {
 }
 
 /// The Decisions of the Mac for this vault in the last 7 days.
+///
+/// The two counts are of different things: they have no common sum.
 public struct FeedWeek: Decodable, Sendable, Equatable {
+    /// Owner interactions: answers, checks, and corrections.
     public var byYou: UInt64
+    /// Allowed without the owner: by the bouncer, a remembered command, or an earlier answer. The
+    /// feed does not say how many of them the bouncer decided.
     public var automatic: UInt64
+    /// v2: the runs of `dayCount` local days of the Mac, the day of the report first. Empty for a
+    /// feed of v1, and when a day cannot be read: a day left out would move the others.
+    public var days: [FeedDay]
+    /// v2: the median time from a question to the owner's answer, in seconds; nil without an
+    /// answer, and for a feed of v1.
+    public var answerP50Seconds: UInt64?
 
-    public init(byYou: UInt64, automatic: UInt64) {
+    public static let dayCount = 7
+
+    public init(byYou: UInt64, automatic: UInt64, days: [FeedDay] = [], answerP50Seconds: UInt64? = nil) {
         self.byYou = byYou
         self.automatic = automatic
+        self.days = days
+        self.answerP50Seconds = answerP50Seconds
     }
 
     enum CodingKeys: String, CodingKey {
         case byYou = "by_you"
-        case automatic
+        case automatic, days
+        case answerP50Seconds = "answer_p50_secs"
     }
 
+    /// Both counts are in every version of the feed. Without one of them there is no week, so that
+    /// the app never shows a zero that the Mac did not send.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        byYou = container.count(forKey: .byYou)
-        automatic = container.count(forKey: .automatic)
+        byYou = try container.decode(UInt64.self, forKey: .byYou)
+        automatic = try container.decode(UInt64.self, forKey: .automatic)
+        let read = ((try? container.decodeIfPresent([FeedDay].self, forKey: .days)) ?? nil) ?? []
+        days = read.count == Self.dayCount && read.allSatisfy(\.isValid) ? read : []
+        answerP50Seconds = (try? container.decodeIfPresent(UInt64.self, forKey: .answerP50Seconds)) ?? nil
+    }
+}
+
+/// The runs of one local day of a Mac (`week.days` of a feed of v2).
+public struct FeedDay: Decodable, Sendable, Equatable {
+    /// Every run that an agent asked for, allowed or not.
+    public var runs: UInt64
+    /// The runs that asked the owner. The others were allowed or denied without a question.
+    public var asked: UInt64
+
+    public init(runs: UInt64, asked: UInt64) {
+        self.runs = runs
+        self.asked = asked
+    }
+
+    /// The limits of relay-feed-v1 section 7.5.
+    fileprivate var isValid: Bool { runs <= UInt64(UInt32.max) && asked <= runs }
+}
+
+/// The runs of one agent on one local day of its Mac (`agents[].days` of a feed of v2).
+public struct FeedAgentDay: Decodable, Sendable, Equatable {
+    /// Every run that the agent asked for, allowed or not.
+    public var runs: UInt64
+    /// The runs that asked the owner, whatever the answer.
+    public var asked: UInt64
+    /// The denied runs: by the owner, by a rule, or with no answer. Some of them can be in `asked`
+    /// too, so the runs that were allowed without a question cannot be computed from the three.
+    public var notAllowed: UInt64
+
+    public init(runs: UInt64, asked: UInt64, notAllowed: UInt64) {
+        self.runs = runs
+        self.asked = asked
+        self.notAllowed = notAllowed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case runs, asked
+        case notAllowed = "not_allowed"
+    }
+
+    /// The limits of relay-feed-v1 section 7.5.
+    fileprivate var isValid: Bool { runs <= UInt64(UInt32.max) && asked <= runs && notAllowed <= runs }
+}
+
+public extension FeedWeek {
+    /// The sums of `days`; nil when the report has no days, which is not zero runs. They have no
+    /// common base with `automatic` and `byYou`, which also count decisions that are not runs.
+    var runTotals: FeedDay? {
+        guard !days.isEmpty else { return nil }
+        return days.reduce(FeedDay(runs: 0, asked: 0)) {
+            FeedDay(runs: $0.runs + $1.runs, asked: $0.asked + $1.asked)
+        }
+    }
+}
+
+public extension FeedAgent {
+    /// The sums of `days`; nil when the report has no days of this agent, which is not zero runs.
+    var runTotals: FeedAgentDay? {
+        guard !days.isEmpty else { return nil }
+        return days.reduce(FeedAgentDay(runs: 0, asked: 0, notAllowed: 0)) {
+            FeedAgentDay(
+                runs: $0.runs + $1.runs, asked: $0.asked + $1.asked, notAllowed: $0.notAllowed + $1.notAllowed)
+        }
     }
 }
 
@@ -194,7 +278,12 @@ public struct FeedAgent: Decodable, Sendable, Equatable, Identifiable {
     /// After it, the agent must reconnect on the Mac.
     public var tokenExpiresAt: Int64?
     public var lastUseAt: Int64?
+    /// Uses of credentials, not runs: a run with two credentials is two uses.
     public var usesThisWeek: UInt64
+    /// v2: its runs of `FeedWeek.dayCount` local days of the Mac, the day of the report first.
+    /// Empty for a feed of v1, and when a day cannot be read: a day left out would move the others.
+    /// A shortened report never cuts them (relay-feed-v1 section 7.5).
+    public var days: [FeedAgentDay]
     /// Project labels, most used first. Never a path.
     public var projects: [String]
     /// The owner's sentence for the bouncer. Read only here.
@@ -208,8 +297,8 @@ public struct FeedAgent: Decodable, Sendable, Equatable, Identifiable {
 
     public init(
         id: String, name: String, host: FeedHost = .other, place: String = "mac", revoked: Bool = false,
-        tokenExpiresAt: Int64? = nil, lastUseAt: Int64? = nil, usesThisWeek: UInt64 = 0, projects: [String] = [],
-        note: String = "", restricted: Bool = false, actions: [FeedActionUse] = [], exceptions: [FeedException] = [],
+        tokenExpiresAt: Int64? = nil, lastUseAt: Int64? = nil, usesThisWeek: UInt64 = 0, days: [FeedAgentDay] = [],
+        projects: [String] = [], note: String = "", restricted: Bool = false, actions: [FeedActionUse] = [], exceptions: [FeedException] = [],
         recent: [FeedUse] = []
     ) {
         self.id = id
@@ -220,6 +309,7 @@ public struct FeedAgent: Decodable, Sendable, Equatable, Identifiable {
         self.tokenExpiresAt = tokenExpiresAt
         self.lastUseAt = lastUseAt
         self.usesThisWeek = usesThisWeek
+        self.days = days
         self.projects = projects
         self.note = note
         self.restricted = restricted
@@ -229,7 +319,7 @@ public struct FeedAgent: Decodable, Sendable, Equatable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, host, revoked, projects, note, restricted, actions, exceptions, recent
+        case id, name, host, revoked, days, projects, note, restricted, actions, exceptions, recent
         case place = "where"
         case tokenExpiresAt = "token_expires_at"
         case lastUseAt = "last_use_at"
@@ -246,6 +336,8 @@ public struct FeedAgent: Decodable, Sendable, Equatable, Identifiable {
         tokenExpiresAt = try? container.decodeIfPresent(Int64.self, forKey: .tokenExpiresAt)
         lastUseAt = try? container.decodeIfPresent(Int64.self, forKey: .lastUseAt)
         usesThisWeek = container.count(forKey: .usesThisWeek)
+        let read = ((try? container.decodeIfPresent([FeedAgentDay].self, forKey: .days)) ?? nil) ?? []
+        days = read.count == FeedWeek.dayCount && read.allSatisfy(\.isValid) ? read : []
         projects = container.lossy(String.self, forKey: .projects)
         note = container.text(forKey: .note)
         restricted = container.flag(forKey: .restricted)

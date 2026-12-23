@@ -67,16 +67,28 @@ extension PreviewVaultService {
 
     /// The feeds of two Macs and two vaults, as `feed_list` answers them: "Personal" (the preview
     /// vault) with a Mac mini that reported two minutes ago and a MacBook Pro that has not reported
-    /// for three days (stale), and "Work" with another MacBook Pro. Synthetic names only.
+    /// for three days (stale), and "Work" with another MacBook Pro. The stale Mac sends a feed of v1,
+    /// without runs by day; the others send v2. Synthetic names only.
     public static func sampleFeed(now: Date = Date()) -> [FeedVault] {
         let at = Int64(now.timeIntervalSince1970)
         let hour: Int64 = 3600
         let day: Int64 = 86400
         func item(_ n: Int) -> String { "3c9e1f7a2b4d4c6e8f0a1b3d5e7f9a\(String(format: "%02d", n))" }
 
+        /// The day of the report first, as `agents[].days`.
+        func days(_ runs: [UInt64], asked: [UInt64], notAllowed: [UInt64]) -> [FeedAgentDay] {
+            runs.indices.map { FeedAgentDay(runs: runs[$0], asked: asked[$0], notAllowed: notAllowed[$0]) }
+        }
+        func days(_ runs: [UInt64], asked: [UInt64]) -> [FeedDay] {
+            runs.indices.map { FeedDay(runs: runs[$0], asked: asked[$0]) }
+        }
+        let none: [UInt64] = [0, 0, 0, 0, 0, 0, 0]
+
         let claude = FeedAgent(
             id: "4", name: "Claude Code", host: .claude, tokenExpiresAt: at + 90 * day, lastUseAt: at - 2 * hour,
-            usesThisWeek: 54, projects: ["acme-billing", "apassy"], note: "Deploys only from the main branch.",
+            usesThisWeek: 54,
+            days: days([9, 8, 7, 10, 6, 5, 5], asked: [1, 1, 0, 1, 0, 1, 1], notAllowed: [0, 1, 0, 0, 0, 1, 0]),
+            projects: ["acme-billing", "apassy"], note: "Deploys only from the main branch.",
             actions: [
                 FeedActionUse(action: .read, allowed: 41, projects: ["acme-billing", "apassy"]),
                 FeedActionUse(action: .deploy, allowed: 9, notAllowed: 2, projects: ["acme-billing"]),
@@ -107,7 +119,9 @@ extension PreviewVaultService {
             ])
         let codex = FeedAgent(
             id: "7", name: "Codex", host: .codex, tokenExpiresAt: at + 60 * day, lastUseAt: at - day,
-            usesThisWeek: 21, projects: ["newsletter"],
+            usesThisWeek: 21,
+            days: days([0, 6, 5, 4, 3, 2, 0], asked: [0, 0, 0, 1, 0, 0, 0], notAllowed: [0, 0, 1, 0, 0, 0, 0]),
+            projects: ["newsletter"],
             actions: [FeedActionUse(action: .read, allowed: 20, notAllowed: 1, projects: ["newsletter"])],
             exceptions: [
                 FeedException(
@@ -125,7 +139,7 @@ extension PreviewVaultService {
             ])
         let t3 = FeedAgent(
             id: "9", name: "T3 Code", host: .t3, tokenExpiresAt: at + 30 * day, lastUseAt: at - 3 * day,
-            usesThisWeek: 12, projects: ["apassy"],
+            usesThisWeek: 12, days: days([0, 0, 0, 5, 4, 3, 0], asked: none, notAllowed: none), projects: ["apassy"],
             actions: [FeedActionUse(action: .read, allowed: 12, projects: ["apassy"])],
             recent: [
                 FeedUse(
@@ -152,7 +166,8 @@ extension PreviewVaultService {
             ])
         let workClaude = FeedAgent(
             id: "3", name: "Claude Code", host: .claude, tokenExpiresAt: at + 90 * day, lastUseAt: at - 40 * 60,
-            usesThisWeek: 8, projects: ["edge-worker"], restricted: true,
+            usesThisWeek: 8, days: days([2, 1, 3, 0, 2, 0, 0], asked: [1, 0, 0, 0, 0, 0, 0], notAllowed: none),
+            projects: ["edge-worker"], restricted: true,
             actions: [FeedActionUse(action: .deploy, allowed: 8, projects: ["edge-worker"])],
             exceptions: [
                 FeedException(
@@ -170,14 +185,17 @@ extension PreviewVaultService {
             ])
         let bot = FeedAgent(
             id: "5", name: "Release bot", host: .other, revoked: true, tokenExpiresAt: at - 2 * day,
-            lastUseAt: at - 30 * day)
+            lastUseAt: at - 30 * day, days: days(none, asked: none, notAllowed: none))
         return [
             FeedVault(
                 vaultID: "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", vaultName: "Personal", teamID: "t_7k2m5q4x3c",
                 macs: [
                     FeedMac(
                         device: PreviewMacs.macMini, relayDeviceID: 2, name: "Mac mini", seq: UInt64(at - 120),
-                        generatedAt: at - 120, week: FeedWeek(byYou: 7, automatic: 128),
+                        generatedAt: at - 120,
+                        week: FeedWeek(
+                            byYou: 7, automatic: 128,
+                            days: days([9, 14, 12, 19, 13, 10, 5], asked: [1, 1, 0, 2, 0, 1, 1]), answerP50Seconds: 42),
                         agents: [claude, codex, t3]),
                     FeedMac(
                         device: PreviewMacs.macBookPro, relayDeviceID: 5, name: "MacBook Pro", seq: UInt64(at - 3 * day),
@@ -189,7 +207,10 @@ extension PreviewVaultService {
                     FeedMac(
                         device: PreviewMacs.workMacBookPro, relayDeviceID: 3, name: "MacBook Pro",
                         seq: UInt64(at - 300), generatedAt: at - 300, truncated: true,
-                        week: FeedWeek(byYou: 2, automatic: 31), agents: [workClaude, bot])
+                        week: FeedWeek(
+                            byYou: 2, automatic: 31,
+                            days: days([3, 2, 3, 1, 2, 0, 1], asked: [1, 0, 0, 1, 0, 0, 0]), answerP50Seconds: 185),
+                        agents: [workClaude, bot])
                 ]),
         ]
     }

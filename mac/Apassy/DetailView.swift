@@ -1,10 +1,16 @@
-import AppKit
 import ApassyMacKit
 import SwiftUI
 
+/// The details of an item as one card, in the expanded row of the vault list.
+///
+/// The card takes the full width and its natural height. It has no scroll view: the list scrolls it.
+/// It also draws the identity of the item, so it replaces the collapsed row.
 struct DetailView: View {
     let item: ItemDetails
     let session: SessionModel
+    /// Closes the expanded row. Without it the card has no close control.
+    var onCollapse: (() -> Void)?
+
     @Environment(SharingModel.self) private var sharing: SharingModel?
     @Environment(ItemEditModel.self) private var edit: ItemEditModel?
 
@@ -13,162 +19,99 @@ struct DetailView: View {
         return actions
     }
 
-    private var hiddenDetails: [Detail] { item.details.filter { $0.hidden || $0.totp } }
     private var visibleDetails: [Detail] { item.details.filter { !$0.hidden && !$0.totp } }
+    private var variable: Detail? { visibleDetails.first { $0.name == "var" && $0.value?.isEmpty == false } }
 
     var body: some View {
-        ScrollViewReader { reader in
-            detailForm
-                .onChange(of: edit?.ownerCheck?.checkID) {
-                    if edit?.isConfirmingReview == true, edit?.ownerCheck != nil {
-                        reader.scrollTo(ItemReviewSection.checkAnchor, anchor: .bottom)
-                    }
-                }
+        let template = item.template
+        let secrets = R9DetailSecret.all(of: item)
+        // With one secret the variable belongs to it. With more, the core does not say to which. The
+        // main secret of a file has no row of its own.
+        let noted = template != .file && secrets.count(where: { !$0.isCode }) == 1 ? variable : nil
+        R9Card {
+            R9DetailHeader(
+                item: item, vault: session.session?.vault?.name, production: actions?.production == true,
+                onCollapse: onCollapse
+            )
+            if let actions, let review = actions.review, let edit {
+                ItemReviewSection(actions: actions, settings: review, model: edit)
+            }
+            if let template {
+                ForEach(R9DetailEntry.all(of: item, template: template)) { entry($0, noted: noted) }
+                if template == .file { R9DetailFileActions(item: item) }
+            } else {
+                ForEach(secrets) { secretRow($0, noted: noted) }
+            }
+            ItemActions(session: session, item: item)
+            fields(noted: noted, template: template)
+            R9DetailFolders(item: item)
+            R9DetailSharing(item: item)
+            R9DetailAgentAccess(item: item, session: session)
+            footer
         }
         .task(id: item.id) { await sharing?.inspect(item.id) }
         .modifier(ItemActionsSheets(item: item))
     }
 
-    private var detailForm: some View {
-        Form {
-            Section {
-                ForEach(item.secretFields.filter { field in !hiddenDetails.contains { $0.name == field.name } }) { field in
-                    maskedRow(field.name, label: field.label)
-                }
-                ForEach(hiddenDetails) { detail in maskedRow(detail.name, label: detail.label) }
-                visibleRow("Username", item.username)
-                visibleRow("Website", item.website)
-            } header: {
-                CredentialHeader(item: item, folder: session.folder)
-                    .padding(.bottom, DS.s2)
-                    .textCase(nil)
-            }
-            if let actions, let review = actions.review, let edit {
-                ItemReviewSection(actions: actions, settings: review, model: edit)
-            }
-            Section {
-                ForEach(visibleDetails) { detail in
-                    if let value = detail.value { fieldRow(detail.label, value, mono: detail.name == "var") }
-                }
-                visibleRow("Hosts", item.host)
-                if item.service != item.host { visibleRow("Service", item.service) }
-                visibleRow("Project", item.project)
-                visibleRow("Notes", item.notes, multiline: true)
-                ItemProductionRow(item: item)
-                if item.archived { LabeledContent("Status", value: "Archived") }
-            }
-            if let actions, let edit { ItemAnswersSection(actions: actions, model: edit) }
-            if session.canInteractWithDetail, let vault = session.session?.vault {
-                let context = ScopedAgentAccessSection.Context(vault: vault.path, item: item.id)
-                ScopedAgentAccessSection(context: context, session: session)
-                    .id(context)
-            }
-            AccessSection(item: item)
-            ItemActions(session: session, item: item)
-        }
-        .formStyle(.grouped)
+    private func secretRow(_ secret: R9DetailSecret, noted: Detail?) -> some View {
+        ItemSecretRow(
+            item: item, field: secret.id, label: secret.label,
+            note: secret.isCode ? secret.note : noted?.value ?? secret.note
+        )
     }
 
-    private func maskedRow(_ name: String, label: String) -> some View {
-        ItemSecretRow(item: item, field: name, label: label)
-    }
-
-    @ViewBuilder private func visibleRow(_ label: String, _ value: String, multiline: Bool = false) -> some View {
-        if !value.isEmpty { fieldRow(label, value, multiline: multiline) }
-    }
-
-    private func fieldRow(_ label: String, _ value: String, mono: Bool = false, multiline: Bool = false) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: DS.s0_5) {
-                Text(label).font(.callout).foregroundStyle(.secondary)
-                Text(value).font(mono ? .system(size: 12, design: .monospaced) : .body)
-                    .lineLimit(multiline ? nil : 1)
-                    .help(value)
-                    .textSelection(.enabled)
-            }
-            Spacer()
-        }
-    }
-}
-
-private struct CredentialHeader: View {
-    let item: ItemDetails
-    let folder: FolderFilter?
-    @State private var titleWidth: CGFloat = 0
-
-    private static let titleSize: CGFloat = 20
-    private static let titleFont = NSFont.systemFont(ofSize: titleSize, weight: .bold)
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: DS.s3) {
-                identity(titleLine(item.name).fixedSize(horizontal: true, vertical: false))
-                Spacer(minLength: 0)
-                actions
-            }
-            VStack(alignment: .trailing, spacing: DS.s2) {
-                identity(wrappedTitle)
-                actions
-            }
+    @ViewBuilder private func entry(_ entry: R9DetailEntry, noted: Detail?) -> some View {
+        switch entry.content {
+        case .secret(let secret):
+            secretRow(secret, noted: noted)
+        case .value(let label, let text, let expiry):
+            R9DetailValueRow(label: label, value: text, expiry: expiry)
+        case .custom(let detail):
+            if detail.name != noted?.name { detailRow(detail) }
         }
     }
 
-    private func identity(_ title: some View) -> some View {
-        HStack(alignment: .top, spacing: DS.s3) {
-            Tile(icon: item.kind.icon, size: DS.lead)
-            VStack(alignment: .leading, spacing: 1) {
-                title
-                ItemSubtitle(item: item).lineLimit(1)
-            }
-            .accessibilityElement(children: .combine)
+    @ViewBuilder private func detailRow(_ detail: Detail) -> some View {
+        if let value = detail.value, !value.isEmpty {
+            R9DetailValueRow(
+                label: R9DetailSecret.name(detail.label, fallback: "Detail"), value: value,
+                mono: detail.name == "var"
+            )
         }
     }
 
-    private var actions: some View {
-        HStack(spacing: DS.s2) {
-            ItemHeaderActions(item: item, folder: folder)
+    /// The fields that every kind has. The rows of a structured type already have its details, and its
+    /// service is only the marker of the type.
+    @ViewBuilder private func fields(noted: Detail?, template: R9Template?) -> some View {
+        valueRow("Username", item.username)
+        valueRow("Website", item.website)
+        valueRow("Hosts", item.host)
+        if template == nil, item.service != item.host { valueRow("Service", item.service) }
+        valueRow("Project", item.project)
+        if template == nil {
+            ForEach(visibleDetails.filter { $0.name != noted?.name }) { detailRow($0) }
+            ItemProductionRow(item: item)
         }
-        .fixedSize()
+        if !item.notes.isEmpty { R9DetailValueRow(label: "Notes", value: item.notes, multiline: true) }
     }
 
-    private var wrappedTitle: some View {
+    @ViewBuilder private func valueRow(_ label: String, _ value: String) -> some View {
+        if !value.isEmpty { R9DetailValueRow(label: label, value: value) }
+    }
+
+    private var footer: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let split = titleBreak {
-                titleLine(String(item.name[..<split]))
-                titleLine(String(item.name[split...].drop(while: \.isWhitespace)))
-            } else {
-                titleLine(item.name)
+            R9DetailDivider()
+            HStack(spacing: DS.s1) {
+                ItemHeaderActions(item: item)
+                Spacer(minLength: DS.s2)
+                R9DetailMoveButton(item: item, session: session)
             }
+            .buttonStyle(R9DetailQuietButtonStyle())
+            // The text of the first and last action is on the margin of the card.
+            .padding(.horizontal, R9.inset - DS.s2)
+            .padding(.vertical, DS.s2)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityLabel(item.name)
-        .help(item.name)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { titleWidth = $0 }
-    }
-
-    // Measure the first line at word boundaries. Each rendered line uses native
-    // tail truncation, including when a single word is wider than the column.
-    private var titleBreak: String.Index? {
-        guard titleWidth > 0, width(of: item.name[...]) > titleWidth else { return nil }
-        var lastFit: String.Index?
-        for index in item.name.indices where index != item.name.startIndex && item.name[index].isWhitespace {
-            guard width(of: item.name[..<index]) <= titleWidth else { break }
-            lastFit = index
-        }
-        return lastFit
-    }
-
-    private func width(of text: Substring) -> CGFloat {
-        ceil(String(text).size(withAttributes: [.font: Self.titleFont]).width)
-    }
-
-    private func titleLine(_ text: String) -> some View {
-        Text(verbatim: text)
-            .font(.system(size: Self.titleSize, weight: .bold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(item.name)
     }
 }
 
@@ -181,7 +124,9 @@ private struct ItemRulesPreview: View {
     var body: some View {
         Group {
             if let item = session.selectedItem, let edit {
-                DetailView(item: item, session: session).environment(edit)
+                ScrollView { DetailView(item: item, session: session).padding(R9.inset) }
+                    .background(R9.bg)
+                    .environment(edit)
             }
         }
         .task(id: session.session?.state) {

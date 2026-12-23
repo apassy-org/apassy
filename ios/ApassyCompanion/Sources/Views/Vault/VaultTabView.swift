@@ -1,8 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Daily destinations: credentials, requests through the relay and companion, and Search.
-/// Agent Access is available through Settings and credential context.
+/// Daily destinations: credentials, requests through the relay and companion, the agents, and
+/// Search. Agent Access is also available through Settings and credential context.
 struct VaultTabView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(RootModel.self) private var root
@@ -24,12 +24,24 @@ struct VaultTabView: View {
                         && vault.alert == nil)
             }
             .badge(waitingCount)
+            Tab("Agents", systemImage: "cpu", value: VaultTab.agents) {
+                AgentsView(
+                    model: root.agents, questions: root.questions, companion: root.companion, showsTitle: false)
+            }
             Tab(value: VaultTab.search, role: .search) {
                 SearchView()
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .folderPrompts()
         .environment(ui)
+        .onAppear {
+            if !root.isDemo { ui.libraryOptions = LibraryOptions(from: UserDefaults.standard) }
+        }
+        .onChange(of: ui.libraryOptions) { _, options in
+            // The demo writes nothing on this iPhone.
+            if !root.isDemo { options.save(to: UserDefaults.standard) }
+        }
         .sheet(
             item: $ui.sheet,
             onDismiss: {
@@ -57,17 +69,16 @@ struct VaultTabView: View {
                     GeneratorView(model: GeneratorModel(service: vault.service), onUse: nil)
                 case .exchange:
                     if let exchange = root.exchange {
-                        NavigationStack { CredentialExchangeView(model: exchange, mode: .importing) }
+                        R9VaultDestination(title: "Import", vaultID: vault.library.onlyVaultID) {
+                            NavigationStack { CredentialExchangeView(model: exchange, mode: .importing) }
+                        }
                     }
-                case .newCredential(let folder):
-                    NewCredentialView(folder: folder, onSaved: showSaved)
+                case .newCredential(let folder, let home):
+                    R9VaultDestination(title: "New Credential", vaultID: home) {
+                        NewCredentialView(folder: folder, onSaved: showSaved)
+                    }
                 case .moveItem(let item, let from):
-                    FolderPicker(
-                        title: "Move “\(item.title)”", selected: Set(vault.folderTree.places(of: item).map(\.folder)),
-                        choices: vault.folderTree.choices()
-                    ) { folder in
-                        await vault.moveItem(item.id, from: from, to: folder)
-                    }
+                    R9MoveDestinationView(vault: vault, item: item.id, from: from)
                 case .addItemToFolder(let item):
                     FolderAddPicker(item: item.id, choices: vault.folderTree.choices())
                 case .moveFolder(let folder):
@@ -77,6 +88,12 @@ struct VaultTabView: View {
                     ) { parent in
                         await vault.moveFolder(folder, to: parent)
                     }
+                case .libraryOptions:
+                    R9LibraryOptionsView()
+                case .vaults:
+                    R9VaultPicker()
+                case .sharing(let target):
+                    R9SharingView(vault: vault, target: target)
                 }
             }
             .demoBanner(root)
@@ -101,7 +118,7 @@ struct VaultTabView: View {
             // A Settings destination must not cover the refreshed request list.
             // Creation and edit sheets keep their drafts until the owner dismisses them.
             switch ui.sheet {
-            case .settings?, .syncSettings?, .agentAccess?: ui.sheet = nil
+            case .settings?, .syncSettings?, .agentAccess?, .libraryOptions?, .vaults?, .sharing?: ui.sheet = nil
             default: break
             }
             ui.tab = .decisions
@@ -114,7 +131,7 @@ struct VaultTabView: View {
         }
         // `-ApassyOpen`: in the Simulator, and in the demo of every build (screenshots).
         .task { if LaunchRoutes.enabled(isDemo: root.isDemo) { openFromLaunchArgument() } }
-        // On the tabs, not on Decisions: Settings Agent Access shares the seeded state.
+        // On the tabs, not on Decisions: Agents and Settings share the seeded state.
         #if DEBUG && targetEnvironment(simulator)
             .decisionsPreviewSeed(root.questions)
         #endif
@@ -129,19 +146,22 @@ struct VaultTabView: View {
 
     private func showSaved(_ items: [(id: UInt64, title: String)], folder: String?) {
         guard !items.isEmpty else { return }
+        // The sheet saved into the active vault. The filter may list another one.
+        let home = vault.vault?.id
         ui.sheet = nil
         ui.tab = .vault
         ui.libraryRevealEpoch += 1
         if items.count == 1, let item = items.first {
-            ui.homePath = [.item(item.id)]
+            ui.homePath = [.item(item.id, vault: home)]
         } else {
-            ui.homePath = folder.map { [.folder($0)] } ?? []
+            ui.homePath = folder.map { [.folder($0, vault: home)] } ?? []
         }
         let destination =
             folder.map { vault.folderTree.folder($0) == nil ? "the selected folder" : vault.folderTree.pathLabel($0) }
             ?? FolderTree.noFolder
         let description = items.count == 1 ? "“\(items[0].title)”" : "\(items.count) credentials"
-        Toast.shared.show("\(description) saved in \(destination).")
+        let place = vault.openVaults.count > 1 ? "\(vault.vault?.name ?? "") · \(destination)" : destination
+        Toast.shared.show("\(description) saved in \(place).")
     }
 
     /// The rows of Decisions, as it lists them: a run that a question shows counts once.
@@ -170,17 +190,17 @@ struct VaultTabView: View {
             ui.homePath = [.allCredentials]
         case "watchtower":
             ui.tab = .vault
-            ui.homePath = [.watchtower]
+            ui.homePath = [.watchtower()]
         case "folder":
             ui.tab = .vault
             let wanted = parts.dropFirst().joined(separator: ":")
             Task { await openFolder(wanted) }
-        case "newcredential": ui.sheet = .newCredential(folder: nil)
+        case "newcredential": ui.sheet = .newCredential(folder: nil, vault: vault.library.onlyVaultID)
         case "decisions", "approvals": ui.tab = .decisions
         case "questions": ui.tab = .decisions
         // The detail itself is opened by Requests (`DecisionsView`).
         case "access": ui.tab = .decisions
-        case "agents": ui.sheet = .agentAccess
+        case "agents": ui.tab = .agents
         case "settings": ui.sheet = .settings
         case "generator": ui.sheet = .generator
         case "search":
@@ -195,7 +215,7 @@ struct VaultTabView: View {
                 ui.demoLargeType = parts.count > 2 && parts[2] == "large"
                 ui.demoOptions = parts.count > 2 && parts[2] == "options"
             #endif
-            ui.homePath = [.item(id)]
+            ui.homePath = [.item(id, vault: vault.vault?.id)]
         case "edit":
             guard parts.count > 1, let id = UInt64(parts[1]) else { return }
             Task {
@@ -219,7 +239,7 @@ struct VaultTabView: View {
         var chain: [VaultRoute] = []
         var at: Folder? = target
         while let folder = at, chain.count <= Folder.maxDepth {
-            chain.insert(.folder(folder.uuid), at: 0)
+            chain.insert(.folder(folder.uuid, vault: vault.vault?.id), at: 0)
             at = tree.folder(folder.parent)
         }
         ui.homePath = chain
@@ -240,30 +260,19 @@ enum LaunchRoutes {
 
 // MARK: - Items
 
-/// "All credentials": every credential that is not archived, grouped by folder as on the Mac
-/// (ADR 0026 §1), with filters and a sort. The headers stay at the top while the list scrolls. The
-/// Vault root renders this list directly; Folders also offers its unfiltered destination.
+/// The library: folders and credentials in one list, with a type filter, an order, and the view
+/// options. "All credentials" (`isRoot` false) lists the credentials alone, whatever the options.
 struct ItemsView: View {
     @Environment(VaultModel.self) private var vault
-    @Environment(RootModel.self) private var root
-    var isRoot = false
     @Environment(VaultUI.self) private var ui
-    @State private var kind: ItemKind?
-    @State private var tag: String?
-    @State private var sort = ItemSort.title
-
-    private var shown: [ItemRow] {
-        VaultQuery.filter(vault.activeItems, kind: kind, tag: tag)
-    }
+    var isRoot = false
 
     var body: some View {
-        navigationContent
+        content
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if isRoot {
-                    ToolbarItem(placement: .principal) {
-                        vaultSelector
-                    }
+                    ToolbarItem(placement: .principal) { VaultSelector() }
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
                             ui.sheet = .settings
@@ -277,196 +286,136 @@ struct ItemsView: View {
                         }
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) { filterMenu }
+                ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton() }
                 ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                ToolbarItem(placement: .topBarTrailing) { NewCredentialButton(folder: nil) }
+                ToolbarItem(placement: .topBarTrailing) {
+                    NewCredentialButton(folder: nil, vaultID: vault.library.onlyVaultID)
+                }
             }
     }
 
-    @ContentBuilder
-    private var navigationContent: some View {
+    @ViewBuilder
+    private var content: some View {
         if isRoot {
-            content
-                .navigationTitle(vault.vault?.name ?? "")
+            R9LibraryList(library: vault.library, showsSyncProblem: showsSyncProblem)
+                // The selector stands in its place in the bar; Back of a pushed screen shows it.
+                .navigationTitle(vault.libraryTitle)
         } else {
-            content
-                .navigationTitle(kind?.pluralLabel ?? "All credentials")
-                .navigationSubtitle(subtitle)
+            let count = vault.library.activeCount
+            R9LibraryList(library: vault.library, offersFolders: false)
+                .navigationTitle("All credentials")
+                .navigationSubtitle(count == 1 ? "1 item" : "\(count) items")
         }
     }
 
-    private var vaultSelector: some View {
-        Menu {
-            ForEach(vault.vaults) { entry in
-                Button {
-                    // Use the same transition as Settings: lock before switching,
-                    // then let the normal unlock screen authenticate the owner.
-                    Task { await vault.select(vaultID: entry.id) }
-                } label: {
-                    if entry.id == vault.vault?.id {
-                        Label(entry.name, systemImage: "checkmark")
-                    } else {
-                        Text(entry.name)
-                    }
-                }
-                .disabled(entry.id == vault.vault?.id)
-                .accessibilityIdentifier("vault.select.\(entry.id)")
-            }
-            Divider()
-            Button("Add another vault", systemImage: "plus") {
-                root.addVault()
-            }
-            .accessibilityIdentifier("vault.addAnother")
+    private var showsSyncProblem: Bool {
+        // The status is that of the active vault: it shows with the items of that vault.
+        guard let active = vault.vault, active.syncs, vault.library.vaults.contains(where: { $0.id == active.id })
+        else { return false }
+        return SyncStatusLook.of(vault.syncStatus?.state).isProblem
+    }
+}
+
+extension VaultModel {
+    /// What the library lists: "All unlocked", or the name of the one vault.
+    var libraryTitle: String {
+        let listed = library.vaults
+        return listed.count == 1 ? listed[0].name : listed.isEmpty ? vault?.name ?? "" : "All unlocked"
+    }
+}
+
+/// What the library lists, as the title of the root. It opens the vaults: the filter, Unlock, Lock.
+private struct VaultSelector: View {
+    @Environment(VaultModel.self) private var vault
+    @Environment(VaultUI.self) private var ui
+
+    var body: some View {
+        let count = vault.library.vaults.count
+        Button {
+            ui.sheet = .vaults
         } label: {
             HStack(spacing: 4) {
-                Text(vault.vault?.name ?? "")
+                Text(vault.libraryTitle)
                     .font(.headline)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if count > 1 {
+                    Text(count, format: .number)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(R9.mut)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(R9.edge, lineWidth: 1) }
+                }
                 Image(systemName: "chevron.down")
                     .font(.caption.weight(.semibold))
                     .accessibilityHidden(true)
             }
+            .foregroundStyle(R9.fg)
             // Fill the native inline title host without extending beyond its hit region.
             .frame(minWidth: 36, minHeight: 36)
             .contentShape(.rect)
         }
-        .accessibilityLabel(vault.vault?.name ?? "")
-        .accessibilityHint("Choose a vault")
+        .buttonStyle(.plain)
+        .accessibilityLabel(count > 1 ? "\(vault.libraryTitle), \(count) vaults" : vault.libraryTitle)
+        .accessibilityHint("Filters, unlocks, or locks vaults")
         .accessibilityIdentifier("vault.selector")
-    }
-
-    private var content: some View {
-        List {
-            if isRoot {
-                if showsSyncProblem {
-                    Section { SyncCapsule() }
-                }
-            }
-            if vault.activeItems.isEmpty {
-                ContentUnavailableView {
-                    Label("No credentials yet", systemImage: "key")
-                } description: {
-                    Text("Use New Credential to add a login, paste a key, or import from your Mac.")
-                } actions: {
-                    NewCredentialButton(folder: nil)
-                }
-            } else if shown.isEmpty {
-                ContentUnavailableView {
-                    Label("No items match", systemImage: "line.3.horizontal.decrease.circle")
-                } description: {
-                    Text("No item has this category and this tag.")
-                } actions: {
-                    Button("Show all items") {
-                        kind = nil
-                        tag = nil
-                    }
-                    .buttonStyle(.bordered)
-                }
-            } else if sort == .title {
-                ForEach(vault.folderTree.groups(shown)) { group in
-                    Section(group.title) {
-                        ForEach(group.items) { item in ItemListRow(item: item) }
-                    }
-                }
-            } else {
-                ForEach(VaultQuery.sorted(shown, by: .changed)) { item in ItemListRow(item: item) }
-            }
-        }
-        .listStyle(.plain)
-    }
-
-    private var showsSyncProblem: Bool {
-        guard vault.vault?.syncs == true else { return false }
-        return SyncStatusLook.of(vault.syncStatus?.state).isProblem
-    }
-
-    private var subtitle: String {
-        let count = shown.count
-        return count == 1 ? "1 item" : "\(count) items"
-    }
-
-    private var filterMenu: some View {
-        Menu {
-            Picker("Category", selection: $kind) {
-                Text("All categories").tag(ItemKind?.none)
-                ForEach(ItemKind.allCases) { kind in
-                    Label(kind.pluralLabel, systemImage: kind.symbol).tag(ItemKind?.some(kind))
-                }
-            }
-            let tags = VaultQuery.tags(vault.items)
-            if !tags.isEmpty {
-                Picker("Tag", selection: $tag) {
-                    Text("All tags").tag(String?.none)
-                    ForEach(tags, id: \.self) { tag in
-                        Label(tag, systemImage: "tag").tag(String?.some(tag))
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-            Picker("Sort by", selection: $sort) {
-                ForEach(ItemSort.allCases) { sort in
-                    Text(sort.label).tag(sort)
-                }
-            }
-            .pickerStyle(.menu)
-            if isRoot {
-                Divider()
-                Button("Lock now", systemImage: "lock") { Task { await vault.lock() } }
-            }
-        } label: {
-            Label(
-                "Filter and sort",
-                systemImage: kind == nil && tag == nil
-                    ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
-        }
     }
 }
 
 // MARK: - Search
 
-/// Search by title, username, tag, and website. Archived items in their own section.
+/// Search of every folder and credential of every open vault, whatever the vault filter, by name, username, tag, website, type, and folder path.
+/// Archived credentials have their own section. The tab opens without the keyboard.
 struct SearchView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
 
     var body: some View {
         @Bindable var ui = ui
-        NavigationStack {
+        NavigationStack(path: $ui.searchPath) {
             results
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(R9.bg)
                 .navigationTitle("")
                 .navigationBarTitleDisplayMode(.inline)
                 .vaultDestinations()
         }
-        // Here, not on the TabView: there the field reached the stack of every tab, and on Vault,
-        // Decisions, and Agents it searched nothing.
-        .searchable(text: $ui.searchText, prompt: "Titles, usernames, tags, websites")
+        // On the stack of this tab, not on the TabView: there the field reached every tab.
+        .searchable(text: $ui.searchText, prompt: "Search items and folders")
     }
 
     @ViewBuilder
     private var results: some View {
-        let found = VaultQuery.search(vault.items, text: ui.searchText)
-        if ui.searchText.trimmingCharacters(in: .whitespaces).isEmpty {
+        let library = vault.openLibrary
+        let text = ui.searchText
+        if VaultQuery.words(text).isEmpty {
             Color.clear
-        } else if found.active.isEmpty, found.archived.isEmpty {
-            ContentUnavailableView.search(text: ui.searchText)
         } else {
-            List {
-                if !found.active.isEmpty {
-                    Section("Items") {
-                        ForEach(found.active) { item in
-                            ItemListRow(item: item)
-                        }
+            // Folders are found here also while the Vault list does not show them.
+            let found = library.entries(filter: LibraryFilter(text: text), options: LibraryOptions(sort: .title))
+            let archived = library.archived(matching: text)
+            if found.isEmpty, archived.isEmpty {
+                ContentUnavailableView.search(text: text)
+            } else {
+                List {
+                    rows(found, in: library)
+                    if !archived.isEmpty {
+                        Section("Archive") { rows(archived, in: library) }
                     }
                 }
-                if !found.archived.isEmpty {
-                    Section("Archive") {
-                        ForEach(found.archived) { item in
-                            ItemListRow(item: item)
-                        }
-                    }
-                }
+                .listStyle(.plain)
+                .environment(\.defaultMinListRowHeight, R9.rowHeight)
+                .scrollContentBackground(.hidden)
             }
+        }
+    }
+
+    private func rows(_ entries: [LibraryEntry], in library: VaultLibrary) -> some View {
+        let showsVault = library.vaults.count > 1
+        return ForEach(entries) { entry in
+            R9LibraryRow(entry: entry, place: LibraryPlace(entry, showsVault: showsVault))
         }
     }
 }

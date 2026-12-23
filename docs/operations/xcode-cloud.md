@@ -1,15 +1,35 @@
 # Xcode Cloud
 
 Two products use Xcode Cloud: the iPhone app's Simulator tests (below) and the macOS
-quality pilot (after it).
+quality pilot (after it). GitHub CI checks the iPhone app too, without the watch app.
+
+## Coverage
+
+| What | GitHub CI, job `ios-app` | Xcode Cloud, `Apassy iOS tests` |
+| --- | --- | --- |
+| Status | In `ci.yml`. Its first run is the first pull request that contains it. | Prepared, never run |
+| Starts on | Pull requests that change the iPhone app, drafts included. Never a push. | Pull requests that change `ios/`, or by hand |
+| Tools | Xcode 26.6, one iPhone Simulator with iOS 26 | Xcode 27, one iPhone 17 Simulator with the latest iOS |
+| iPhone app, AutoFill and notification extensions, UI tests | Yes, from a throwaway project | Yes, from the committed project |
+| Vault core | Simulator and macOS slices, dev profile | Simulator and watch Simulator slices, release profile |
+| App models, multi-vault preview and real multi-vault and sharing bridge tests | Yes, on macOS | No |
+| Apple Watch app and its extension | **No** | Compiled only |
+
+The GitHub runner has no watchOS 27 SDK. `scripts/ci-ios-app.sh` therefore copies
+`project.yml` without the two watch targets and generates the project `ApassyCompanionCI`
+on the runner. All other settings stay, such as the deployment target and warnings as
+errors. A green `ios-app` job proves nothing about the watch app, about how the iPhone app
+embeds it, or about the file list of the committed `ApassyCompanion.xcodeproj`. Changes
+only under `Watch/` do not start it, and neither do Rust changes outside `ios/`. No
+Simulator test proves Face ID, the Secure Enclave, push delivery, or signing.
 
 ## iPhone and Apple Watch Simulator tests
 
 Status: prepared, never run. The workflow does not exist yet. The owner creates it in
-Xcode as described below. GitHub CI does not build the iPhone or watch Swift code.
+Xcode as described below. GitHub CI does not build the watch Swift code (see "Coverage").
 
 **What runs.** One Test action of the shared scheme `ApassyCompanion` on one iPhone
-Simulator: the UI tests of `ApassyCompanionUITests` (31 tests, synthetic preview vault
+Simulator: the UI tests of `ApassyCompanionUITests` (synthetic preview vault
 only). The same build compiles the embedded Apple Watch app (`ApassyWatch`) for the watch
 Simulator. The `ApassyWatch` scheme has no test target, so the workflow has no watch Test
 action. The watch rules and models are tested on macOS in `ApassyVaultKitTests`.

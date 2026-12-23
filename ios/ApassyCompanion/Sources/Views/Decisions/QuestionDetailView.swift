@@ -19,7 +19,7 @@ struct QuestionDetailView: View {
                     ConnectRequestDetail(model: model, question: question, connect: connect, now: context.date)
                 }
             } else if let question, let card = question.card {
-                // Each second: the timer, and the bar that gives way to "Expired".
+                // Each second: the bar that gives way to "Expired".
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     content(question, card, outcome: model.outcome(for: question))
                 }
@@ -33,98 +33,75 @@ struct QuestionDetailView: View {
                     description: Text("Refresh Requests to check its current state. It may have ended or its vault may be locked."))
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(R9.bg)
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $commentQuestion) { snapshot in
             DismissCommentSheet { answer in
                 Task { await model.send(.init(answer: answer, label: "Dismiss with comment", destructive: true), for: snapshot) }
             }
         }
-        // The bar takes the place of the tab bar, as in the mockup.
+        // The answers take the place of the tab bar.
         .toolbarVisibility(.hidden, for: .tabBar)
     }
 
     private func content(_ question: RemoteQuestion, _ card: QuestionCard, outcome: QuestionOutcome?) -> some View {
-        let bar = AnswerBar.make(for: card)
         let agent = AgentName.display(card.run.agent)
-        return List {
-            Section {
-                DecisionHeader(
-                    agent: agent, sentence: "\(agent) wants to use \(question.credentialTitle)",
-                    detail: card.question.project?.label,
-                    deadline: outcome == nil
-                        ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil)
-            }
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-            facts(question, card)
+        return DecisionPage(
+            title: "Request", device: question.askerName,
+            deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil
+        ) {
+            DecisionHeader(
+                agent: agent, tile: .credential(card.question.items.first?.name ?? ""),
+                sentence: outcome == nil
+                    ? "Allow \(agent) to use \(question.credentialTitle)?"
+                    : "\(agent) asked to use \(question.credentialTitle)",
+                detail: card.question.action.label, environment: Decisions.environment(card.question.items))
+            warnings(card)
             // What the request is for comes before the command (owner, 2026-11-07: a raw
             // command alone does not say whether to allow it).
-            if !card.run.purpose.isEmpty || !card.run.userRequest.isEmpty || showsAgentRequest(card) {
-                Section("Requests") {
-                    if !card.run.purpose.isEmpty { labeled("Purpose", card.run.purpose) }
-                    if !card.run.userRequest.isEmpty { labeled("You asked", card.run.userRequest) }
-                    if showsAgentRequest(card) { labeled("The agent says", card.run.agentRequest) }
-                }
-            }
-            Section("Command") {
-                DecisionCommand(line: CommandDisplay.line(card.run.command))
-                LabeledContent("Folder") {
-                    Text(card.run.cwd).font(.callout.monospaced()).lineLimit(2).truncationMode(.head)
-                }
-            }
-            Section("Why you are asked") {
-                Text(card.question.why)
-                if !card.run.risk.isEmpty {
-                    Text(card.run.risk).font(.footnote).foregroundStyle(.secondary)
-                }
+            if !card.run.purpose.isEmpty { DecisionText("Purpose", card.run.purpose) }
+            if !card.run.userRequest.isEmpty { DecisionText("You asked", card.run.userRequest) }
+            if showsAgentRequest(card) { DecisionText("The agent says", card.run.agentRequest) }
+            DecisionCommand(line: CommandDisplay.line(card.run.command), folder: card.run.cwd)
+            if !card.question.why.isEmpty { DecisionText("Why you are asked", card.question.why) }
+            facts(question, card)
+        } actions: {
+            if let outcome {
+                DecisionOutcomeBar(outcome: outcome)
+                if model.needsConfirmation(for: question) { CheckAgainButton(model: model) }
+            } else {
+                actions(question, card, AnswerBar.make(for: card))
             }
         }
-        .contentMargins(.bottom, 24, for: .scrollContent)
         // A tap meant for the list or a notification must not answer this question.
         .onAppear { tapGuard.arm(now: Date()) }
         .onChange(of: question.card) { _, _ in tapGuard.arm(now: Date()) }
-        .safeAreaInset(edge: .bottom) {
-            if let outcome {
-                VStack(spacing: 0) {
-                    DecisionOutcomeBar(outcome: outcome)
-                    if model.needsConfirmation(for: question) {
-                        Button("Check Again") { Task { await model.refresh() } }
-                            .buttonStyle(.bordered)
-                            .padding(.bottom, 8)
-                    }
-                }
-            } else {
-                actions(question, card, bar)
-            }
+    }
+
+    /// The risk that the Mac reported, and an environment that nobody confirmed. Without a
+    /// report there is no claim that the request is safe.
+    @ViewBuilder
+    private func warnings(_ card: QuestionCard) -> some View {
+        if !card.run.risk.isEmpty {
+            DecisionNotice(tone: .warning, title: "Check before you allow", text: card.run.risk)
+        }
+        if let text = DecisionWords.unconfirmedNotice(card) {
+            DecisionNotice(tone: .warning, title: "Environment not confirmed", text: text)
         }
     }
 
     private func facts(_ question: RemoteQuestion, _ card: QuestionCard) -> some View {
-        Section {
+        VStack(spacing: 0) {
+            DecisionDivider()
             ForEach(card.question.items) { item in
-                LabeledContent("Credential") {
-                    HStack(spacing: 6) {
-                        Text(item.name).lineLimit(1)
-                        if item.production && !item.unconfirmed {
-                            DecisionTag(text: "Production", tint: .red)
-                        }
-                    }
-                }
+                DecisionFact(item.name, Decisions.environment([item]))
             }
-            LabeledContent("Action", value: card.question.action.label)
-            if let project = card.question.project {
-                LabeledContent("Project", value: project.label)
-            }
-            LabeledContent("Environment", value: Decisions.environment(card.question.items))
+            if let project = card.question.project { DecisionFact("Project", project.label) }
             if !card.run.envNames.isEmpty {
-                LabeledContent("Variables") {
-                    Text(card.run.envNames.joined(separator: ", ")).font(.callout.monospaced())
-                }
+                DecisionFact("Variables", card.run.envNames.joined(separator: ", "), monospaced: true)
             }
-            LabeledContent("Asked on", value: question.askerName)
-            if model.namesVaults, let vault = question.vaultName {
-                LabeledContent("Vault", value: vault)
-            }
+            if let vault = question.vaultName, !vault.isEmpty { DecisionFact("Vault", vault) }
         }
     }
 
@@ -133,55 +110,42 @@ struct QuestionDetailView: View {
         !card.run.agentRequest.isEmpty && card.run.agentRequest != card.run.purpose
     }
 
-    private func labeled(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value)
-        }
-        .accessibilityElement(children: .combine)
-    }
-
-    /// The fixed bottom glass bar of the mockup.
+    /// The answers of `AnswerBar`: the approvals, then the denials.
+    @ViewBuilder
     private func actions(_ question: RemoteQuestion, _ card: QuestionCard, _ bar: AnswerBar) -> some View {
         let busy = model.delivery(for: question) == .sending
-        return DecisionBar {
-            if case .failed(let message) = model.delivery(for: question) {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            if let note = bar.labelNote {
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        Group {
+            DeliveryFailure(delivery: model.delivery(for: question), device: question.askerName)
+            if let note = bar.labelNote { DecisionNote(text: note) }
             if let primary = bar.primary {
                 Button { answer(primary, question) } label: {
-                    Text(primary.label).lineLimit(1).frame(maxWidth: .infinity)
+                    Label(DecisionWords.label(primary, card: card), systemImage: OwnerCheckName.current.symbol)
                 }
-                .decisionButton(primary.destructive ? .production : .primary)
+                .buttonStyle(R9PrimaryButtonStyle())
             }
-            HStack(spacing: 8) {
+            if let secondary = bar.secondaryApproval {
+                Button { answer(secondary, question) } label: {
+                    Label(DecisionWords.label(secondary, card: card), systemImage: OwnerCheckName.current.symbol)
+                }
+                .buttonStyle(R9SecondaryButtonStyle())
+            }
+            ForEach(bar.menu.filter { !$0.destructive }) { choice in
+                Button { answer(choice, question) } label: {
+                    Label(DecisionWords.label(choice, card: card), systemImage: OwnerCheckName.current.symbol)
+                }
+                .buttonStyle(R9SecondaryButtonStyle())
+            }
+            DecisionButtonRow {
                 Button(role: .destructive) { answer(bar.deny, question) } label: {
-                    Text(bar.deny.label).frame(maxWidth: .infinity)
+                    Text(DecisionWords.label(bar.deny, card: card))
                 }
-                .decisionButton(.deny)
-                if let secondary = bar.secondaryApproval {
-                    Button { answer(secondary, question) } label: {
-                        Text(secondary.label).frame(maxWidth: .infinity)
-                    }
-                    .decisionButton(.primary)
+                // Without the role: red marks the plain denial only, as in the design.
+                ForEach(bar.menu.filter(\.destructive)) { choice in
+                    Button { answer(choice, question) } label: { Text(DecisionWords.label(choice, card: card)) }
                 }
             }
-            ForEach(bar.menu) { choice in
-                Button(choice.label, role: choice.destructive ? .destructive : nil) { answer(choice, question) }
-                    .decisionButton(choice.destructive ? .deny : .primary)
-            }
-            if busy {
-                Text("Sending…").font(.caption).foregroundStyle(.secondary)
-            }
+            .buttonStyle(DecisionTextButtonStyle())
+            if busy { ProgressView("Sending answer…").font(.footnote) }
         }
         .disabled(busy)
     }
@@ -193,6 +157,44 @@ struct QuestionDetailView: View {
             return
         }
         Task { await model.send(choice, for: question) }
+    }
+}
+
+/// Why an answer did not go through. The answers stay on the page: the owner can try again, deny,
+/// or answer on the Mac. There is no other check on this iPhone in place of the biometric one.
+struct DeliveryFailure: View {
+    let delivery: QuestionsModel.Delivery?
+    let device: String
+
+    var body: some View {
+        if case .failed(let message) = delivery {
+            DecisionNotice(
+                tone: .failure, title: "Answer not confirmed",
+                text: "\(message)\nYou can also answer on \(device).")
+        }
+    }
+}
+
+/// A quiet line next to the answers.
+struct DecisionNote: View {
+    let text: String
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.footnote)
+            .foregroundStyle(R9.mut)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Asks for the result of an answer that the Mac did not confirm yet.
+struct CheckAgainButton: View {
+    let model: QuestionsModel
+
+    var body: some View {
+        Button("Check Again") { Task { await model.refresh() } }
+            .buttonStyle(R9SecondaryButtonStyle())
     }
 }
 
@@ -211,8 +213,8 @@ struct QuestionDetailView: View {
     }
 #endif
 
-/// A connect request (card v2 `kind = connect`), as in the mockup: "<name> wants to connect", the
-/// Mac and the time left, the Code row, one warning line, and Deny / Allow (Face ID).
+/// A connect request (card v2 `kind = connect`): "Allow <name> to connect?", the Mac and the time
+/// left, the code with its warning, where the code goes back, and Deny / Allow (Face ID).
 struct ConnectRequestDetail: View {
     let model: QuestionsModel
     let question: RemoteQuestion
@@ -222,87 +224,65 @@ struct ConnectRequestDetail: View {
 
     var body: some View {
         let outcome = model.outcome(for: question)
-        List {
-            Section {
-                DecisionHeader(
-                    agent: connect.clientName, sentence: "\(connect.clientName) wants to connect",
-                    detail: connect.macName,
-                    deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil)
+        DecisionPage(
+            title: "Connect request", device: connect.macName,
+            deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil
+        ) {
+            DecisionHeader(
+                agent: connect.clientName, tile: .symbol("desktopcomputer"),
+                sentence: outcome == nil
+                    ? "Allow \(connect.clientName) to connect?" : "\(connect.clientName) asked to connect",
+                detail: connect.macName)
+            VStack(alignment: .leading, spacing: 4) {
+                R9SectionHeader("Code")
+                Text(verbatim: connect.code)
+                    .font(.title2.monospaced())
+                    .tracking(3)
+                    .foregroundStyle(R9.fg)
+                    .textSelection(.enabled)
             }
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-            Section {
-                LabeledContent("Code") {
-                    Text(connect.code).font(.title3.monospaced()).tracking(3).foregroundStyle(.primary)
-                }
-                .accessibilityIdentifier("connect.code")
-            } footer: {
-                Label(QuestionsModel.connectCodeWarning(code: connect.code), systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("connect.code")
+            DecisionNotice(
+                tone: .warning, title: "Compare the code",
+                text: QuestionsModel.connectCodeWarning(code: connect.code))
             // Where the code goes back (review 0.5.16); a program on a computer is a warning.
             if let returnsTo = connect.returnsTo {
-                Section {
-                    Label(
-                        returnsTo,
-                        systemImage: connect.localRedirect ? "exclamationmark.triangle" : "arrow.uturn.backward"
-                    )
-                    .foregroundStyle(connect.localRedirect ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                DecisionNotice(tone: connect.localRedirect ? .warning : .plain, title: returnsTo)
                     .accessibilityIdentifier("connect.returnsTo")
-                }
             }
-            Section {
-                LabeledContent("Asked on", value: question.askerName)
-                if model.namesVaults, let vault = question.vaultName {
-                    LabeledContent("Vault", value: vault)
-                }
+            VStack(spacing: 0) {
+                DecisionDivider()
+                DecisionFact("Asked on", question.askerName)
+                if let vault = question.vaultName, !vault.isEmpty { DecisionFact("Vault", vault) }
             }
-        }
-        .contentMargins(.bottom, 24, for: .scrollContent)
-        .onAppear { tapGuard.arm(now: Date()) }
-        .onChange(of: question.connect) { _, _ in tapGuard.arm(now: Date()) }
-        .safeAreaInset(edge: .bottom) {
+        } actions: {
             if let outcome {
-                VStack(spacing: 0) {
-                    DecisionOutcomeBar(outcome: outcome)
-                    if model.needsConfirmation(for: question) {
-                        Button("Check Again") { Task { await model.refresh() } }
-                            .buttonStyle(.bordered)
-                            .padding(.bottom, 8)
-                    }
-                }
+                DecisionOutcomeBar(outcome: outcome)
+                if model.needsConfirmation(for: question) { CheckAgainButton(model: model) }
             } else {
                 actions
             }
         }
+        .onAppear { tapGuard.arm(now: Date()) }
+        .onChange(of: question.connect) { _, _ in tapGuard.arm(now: Date()) }
     }
 
+    @ViewBuilder
     private var actions: some View {
         let busy = model.delivery(for: question) == .sending
         let enabled = model.canAnswerConnect(question, now: now)
-        return DecisionBar {
-            if case .failed(let message) = model.delivery(for: question) {
-                Text(message)
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        DeliveryFailure(delivery: model.delivery(for: question), device: connect.macName)
+        Group {
+            Button { answer(allow: true) } label: {
+                Label("Allow", systemImage: OwnerCheckName.current.symbol)
             }
-            HStack(spacing: 8) {
-                Button(role: .destructive) { answer(allow: false) } label: {
-                    Text("Deny").frame(maxWidth: .infinity)
-                }
-                .decisionButton(.deny)
-                Button { answer(allow: true) } label: {
-                    Label("Allow", systemImage: "faceid").frame(maxWidth: .infinity)
-                }
-                .decisionButton(.primary)
-            }
-            .disabled(!enabled)
-            if busy {
-                Text("Sending…").font(.caption).foregroundStyle(.secondary)
-            }
+            .buttonStyle(R9PrimaryButtonStyle())
+            Button("Deny", role: .destructive) { answer(allow: false) }
+                .buttonStyle(DecisionTextButtonStyle())
         }
-        .disabled(busy)
+        .disabled(!enabled || busy)
+        if busy { ProgressView("Sending answer…").font(.footnote) }
     }
 
     private func answer(allow: Bool) {

@@ -4,6 +4,7 @@ import SwiftUI
 /// The pairing flow. It shows one screen for each step of `PairingModel`.
 struct PairingFlowView: View {
     let model: PairingModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
@@ -20,59 +21,92 @@ struct PairingFlowView: View {
                 PairedView(model: model, macName: macName)
             case .denied:
                 PairingResultView(
-                    symbol: "xmark.circle.fill", tint: .red, title: "Pairing was closed",
+                    symbol: "xmark.circle.fill", tint: R9.bad, title: "Pairing was closed",
                     message:
                         "Apassy on your Mac closed the pairing: it was cancelled, or the code was typed wrong three times. Nothing is paired.",
                     model: model)
             case .expired:
                 PairingResultView(
-                    symbol: "clock.badge.exclamationmark.fill", tint: .orange, title: "The code has expired",
+                    symbol: "clock.badge.exclamationmark.fill", tint: R9.warn, title: "The code has expired",
                     message:
                         "The pairing window of your Mac ended. Nothing is paired. \(ApassyCode.macPlace)",
                     model: model)
             case .failed(let title, let message):
                 PairingResultView(
-                    symbol: "exclamationmark.triangle.fill", tint: .orange, title: title, message: message,
+                    symbol: "exclamationmark.triangle.fill", tint: R9.warn, title: title, message: message,
                     model: model)
             }
         }
-        .animation(.snappy, value: model.step)
+        .animation(reduceMotion ? nil : .snappy, value: model.step)
         #if targetEnvironment(simulator)
             .task { model.startFromLaunchArgument() }
         #endif
     }
 }
 
-/// The frame of a pairing screen: content that scrolls, and actions that float above it.
+/// The frame of a pairing screen: content that scrolls, and actions pinned below it.
+///
+/// The actions have an opaque background and a separator, so no content shows through them. With
+/// very large text, or on an iPhone on its side, pinned actions would leave no room for the
+/// content: they scroll at its end.
 struct PairingScreen<Content: View, Actions: View>: View {
     @ViewBuilder let content: Content
     @ViewBuilder let actions: Actions
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    private var pinsActions: Bool { !typeSize.isAccessibilitySize && verticalSizeClass != .compact }
+
     var body: some View {
         ScrollView {
-            content
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 32)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .safeAreaInset(edge: .bottom) {
-            GlassEffectContainer(spacing: 12) {
-                VStack(spacing: 12) {
-                    actions
+            VStack(spacing: 24) {
+                content
+                    .frame(maxWidth: .infinity)
+                if !pinsActions {
+                    actionStack(pinned: false)
                 }
-                .controlSize(.large)
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 8)
+            .padding(.vertical, 32)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if pinsActions {
+                actionStack(pinned: true)
+            }
+        }
+        .background(R9.bg)
+    }
+
+    /// Nothing at all for a step without actions: no empty bar and no lone separator.
+    private func actionStack(pinned: Bool) -> some View {
+        Group(subviews: actions) { buttons in
+            if !buttons.isEmpty {
+                VStack(spacing: 12) {
+                    if pinned {
+                        Rectangle().fill(R9.stroke).frame(height: 1)
+                    }
+                    // Some flows still have glass buttons.
+                    GlassEffectContainer(spacing: 12) {
+                        VStack(spacing: 12) { buttons }
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(.horizontal, pinned ? 24 : 0)
+                .padding(.bottom, pinned ? 8 : 0)
+                // The color goes on below the home indicator.
+                .background(R9.bg)
+            }
+        }
+        .controlSize(.large)
     }
 }
 
 /// A big symbol, a title, and a message. The screens of the pairing flow start with it.
 struct PairingHero: View {
     let symbol: String
-    var tint: Color = .accentColor
+    var tint: Color = R9.link
     let title: String
     var message: String?
 
@@ -84,11 +118,13 @@ struct PairingHero: View {
                 .accessibilityHidden(true)
             Text(title)
                 .font(.title.bold())
+                .foregroundStyle(R9.fg)
                 .multilineTextAlignment(.center)
+                .accessibilityAddTraits(.isHeader)
             if let message {
                 Text(message)
                     .font(.body)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .multilineTextAlignment(.center)
             }
         }
@@ -110,15 +146,15 @@ struct PairingResultView: View {
             Button {
                 model.startAgain()
             } label: {
-                Text("Scan a new code").frame(maxWidth: .infinity)
+                Text("Scan a new code")
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
             Button {
                 model.backToWelcome()
             } label: {
-                Text("Back").frame(maxWidth: .infinity)
+                Text("Back")
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 }
@@ -126,13 +162,14 @@ struct PairingResultView: View {
 /// A note in a tinted box: a notice, or the warning of the Simulator.
 struct CalloutView: View {
     let symbol: String
-    var tint: Color = .orange
+    var tint: Color = R9.warn
     let text: String
 
     var body: some View {
         Label {
             Text(text)
                 .font(.callout)
+                .foregroundStyle(R9.fg)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } icon: {
             Image(systemName: symbol)

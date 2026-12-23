@@ -1,0 +1,267 @@
+import ApassyVaultKit
+import SwiftUI
+
+/// "Move item" inside the vault, as a sheet: the folder that the item leaves, the destination with
+/// full paths, then a review with the consequences by name. One folder changes; the others stay.
+struct R9MoveItemView: View {
+    @State private var model: SharingMoveModel
+    /// Opens the move to another vault, which is a separate flow. Nil: the row is not there.
+    private let otherVault: (() -> Void)?
+    @Environment(VaultModel.self) private var vault
+    @Environment(\.dismiss) private var dismiss
+
+    /// `from` is the folder on the screen that opened the move; nil when it shows no folder.
+    init(vault: VaultModel, item: UInt64, from: String?, otherVault: (() -> Void)? = nil) {
+        _model = State(initialValue: SharingMoveModel(vault: vault, item: item, from: from))
+        self.otherVault = otherVault
+    }
+
+    var body: some View {
+        NavigationStack {
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(R9.bg)
+                .navigationTitle(review == nil ? "Move item" : "Review move")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Group {
+                            if review == nil {
+                                Button(role: .close) { dismiss() }
+                            } else {
+                                Button("Back", systemImage: "chevron.backward") { model.back() }
+                            }
+                        }
+                        .disabled(model.isWorking)
+                    }
+                }
+        }
+        .interactiveDismissDisabled(model.isWorking)
+        .onChange(of: vault.itemsVersion) { model.vaultDidChange() }
+        // VoiceOver starts at the top of the new step.
+        .onChange(of: review == nil) { AccessibilityNotification.ScreenChanged().post() }
+        .onChange(of: model.message) { _, message in
+            if let message { AccessibilityNotification.Announcement(message).post() }
+        }
+    }
+
+    /// The review on the screen, also while the vault reloads after the move.
+    private var review: MoveReview? {
+        switch model.step {
+        case .review(let review), .moved(let review): review
+        case .choose, .gone: nil
+        }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if !model.isSupported {
+            ContentUnavailableView(
+                "Moving is not available", systemImage: "folder",
+                description: Text("This version of Apassy cannot review a move."))
+        } else if model.step != .gone, let row = model.row {
+            List {
+                Group {
+                    R9SharingItemIdentity(row: row, detail: CredentialLooks.headerLine(row))
+                        .listRowSeparator(.hidden, edges: .top)
+                    if let review {
+                        R9MoveReview(review: review, people: model.people)
+                    } else {
+                        R9MoveChoice(model: model, vaultName: vault.vault?.name ?? "", otherVault: otherVault)
+                    }
+                }
+                .r9DetailRow()
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, R9.rowHeight)
+            .disabled(model.isWorking)
+            // The two steps are two lists: the review starts at its top.
+            .id(review == nil)
+            .safeAreaInset(edge: .bottom) { footer }
+            .task(id: review) { if review != nil { await model.loadPeople() } }
+        } else {
+            ContentUnavailableView(
+                "This item is not in the vault", systemImage: "trash",
+                description: Text("It was deleted on this iPhone or on a Mac."))
+        }
+    }
+
+    private var footer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let message = model.message {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .foregroundStyle(R9.bad)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                Task { if review == nil { await model.review() } else { await move() } }
+            } label: {
+                if model.isWorking {
+                    ProgressView()
+                        .tint(.white)
+                        .accessibilityLabel(review == nil ? "Reviewing the move" : "Moving the item")
+                } else {
+                    Text(review == nil ? "Review move" : "Move item")
+                }
+            }
+            .buttonStyle(R9PrimaryButtonStyle())
+            .disabled(model.isWorking || (review == nil && !model.canReview))
+        }
+        .padding(.horizontal, R9.inset)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(R9.bg)
+    }
+
+    private func move() async {
+        guard let review, await model.confirm() else { return }
+        Toast.shared.show("Moved to \(SharingText.destination(review))")
+        dismiss()
+    }
+}
+
+/// The folder that the item leaves, and the destination.
+private struct R9MoveChoice: View {
+    let model: SharingMoveModel
+    let vaultName: String
+    let otherVault: (() -> Void)?
+
+    var body: some View {
+        if model.sources.count > 1 {
+            Menu {
+                ForEach(model.sources) { place in
+                    if let folder = place.folder {
+                        Button {
+                            model.choose(source: folder)
+                        } label: {
+                            if model.source == folder {
+                                Label(place.title, systemImage: "checkmark")
+                            } else {
+                                Text(verbatim: place.title)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                R9DetailLinkLabel(symbol: "folder", title: "Move from", value: model.sourceTitle)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .accessibilityHint("The item stays in its other folders")
+        } else {
+            R9SharingFact("Move from", model.sourceTitle)
+        }
+        if let otherVault {
+            R9SharingFact("Destination vault", vaultName)
+            Button(action: otherVault) {
+                R9DetailLinkLabel(symbol: "arrow.right.square", title: "Move to another vault")
+            }
+            .buttonStyle(.plain)
+        }
+        R9SectionHeader("Destination folder")
+            .listRowSeparator(.hidden, edges: .bottom)
+        ForEach(model.choices) { choice in
+            R9MoveDestinationRow(choice: choice, isSelected: model.destination == choice.destination) {
+                model.choose(choice.destination)
+            }
+        }
+    }
+}
+
+/// A destination with its full path. The places of the item are there, but nobody can choose them.
+private struct R9MoveDestinationRow: View {
+    let choice: SharingMoveModel.Choice
+    let isSelected: Bool
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            HStack(spacing: 12) {
+                Image(systemName: choice.destination == .noFolder ? "tray" : "folder")
+                    .foregroundStyle(isSelected ? R9.link : R9.mut)
+                    .frame(minWidth: 24)
+                    .accessibilityHidden(true)
+                Text(verbatim: choice.title)
+                    .foregroundStyle(choice.isCurrent ? R9.mut : R9.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if choice.isCurrent {
+                    Text("Current").font(.subheadline).foregroundStyle(R9.mut)
+                } else if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(R9.link)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minHeight: 40)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(choice.isCurrent)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// The paths and the consequences of the move, all in words.
+private struct R9MoveReview: View {
+    let review: MoveReview
+    let people: SharingPeople
+
+    var body: some View {
+        path("From", SharingText.source(review))
+        path("To", SharingText.destination(review))
+        if !review.stays.isEmpty {
+            path("Also stays in", review.stays.map(\.label).joined(separator: "\n"))
+        }
+        R9SectionHeader("After the move")
+            .listRowSeparator(.hidden, edges: .bottom)
+        ForEach(SharingText.impacts(review, people: people)) { impact in
+            R9SharingState(symbol: impact.symbol, title: impact.title, message: impact.detail)
+        }
+    }
+
+    private func path(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.subheadline).foregroundStyle(R9.mut)
+            Text(verbatim: value).foregroundStyle(R9.fg)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+#if DEBUG
+#Preview("Move item") {
+    R9MovePreview()
+}
+
+#Preview("Move item · Dark") {
+    R9MovePreview().preferredColorScheme(.dark)
+}
+
+/// The screen over the preview vault, with synthetic people and links.
+private struct R9MovePreview: View {
+    @State private var vault: VaultModel?
+
+    var body: some View {
+        Group {
+            if let vault {
+                R9MoveItemView(vault: vault, item: 100, from: nil).environment(vault)
+            } else {
+                ProgressView()
+            }
+        }
+        .task {
+            let service = PreviewVaultService(empty: false, unlocked: true)
+            await service.setSharing(links: R9SharingSamples.links, connect: R9SharingSamples.connect)
+            let model = R9SharingSamples.vault(service)
+            await model.start()
+            vault = model
+        }
+    }
+}
+#endif

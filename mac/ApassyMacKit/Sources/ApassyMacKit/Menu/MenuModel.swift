@@ -15,6 +15,14 @@ public final class MenuModel {
         self.core = core
     }
 
+    /// The snapshot, if it comes from the unlocked vault of `session`. Another vault can have the
+    /// same name, so the paths decide.
+    public func snapshot(for session: Session?) -> MenuSnapshot? {
+        guard session?.state == .unlocked, let path = session?.vault?.path,
+              snapshot?.scope?.path == path else { return nil }
+        return snapshot
+    }
+
     public func show(now: Date = .now, calendar: Calendar = .current) async {
         guard !Task.isCancelled else { return }
         isVisible = true
@@ -33,7 +41,7 @@ public final class MenuModel {
         read += 1
         let currentRead = read
         let midnight = calendar.startOfDay(for: now).timeIntervalSince1970
-        let value = try? await core.menu(since: UInt64(max(0, midnight)))
+        let value = try? await core.scopedMenu(since: UInt64(max(0, midnight)))
         guard read == currentRead, !Task.isCancelled else { return }
         snapshot = value
     }

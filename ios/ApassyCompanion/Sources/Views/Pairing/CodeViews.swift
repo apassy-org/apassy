@@ -19,9 +19,9 @@ struct ConnectingView: View {
             Button {
                 model.backToWelcome()
             } label: {
-                Text("Cancel").frame(maxWidth: .infinity)
+                Text("Cancel")
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 }
@@ -39,24 +39,31 @@ struct CodeView: View {
             VStack(spacing: 24) {
                 Text("Type this code in Apassy on your Mac")
                     .font(.title2.bold())
+                    .foregroundStyle(R9.fg)
                     .multilineTextAlignment(.center)
-                Text(code)
-                    .font(.system(size: codeSize, weight: .semibold, design: .monospaced))
-                    .minimumScaleFactor(0.5)
-                    .lineLimit(1)
-                    .padding(.vertical, 8)
-                    .accessibilityLabel(spoken(code))
+                    .accessibilityAddTraits(.isHeader)
+                R9Card {
+                    Text(code)
+                        .font(.system(size: codeSize, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(R9.fg)
+                        .minimumScaleFactor(0.5)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 20)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityLabel(spoken(code))
+                }
                 VStack(spacing: 8) {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Waiting for you to confirm on \(macName)")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let left = max(0, Int(expiresAt.timeIntervalSince(context.date).rounded(.down)))
                         Text("The code works for \(WaitClock.text(left)) more")
                             .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     if let note = model.waitNote {
                         CalloutView(symbol: "wifi.exclamationmark", text: note)
@@ -66,16 +73,16 @@ struct CodeView: View {
                     "The Mac asks for Touch ID or your password after you type the code. To stop, select Cancel here and in Apassy on your Mac."
                 )
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .multilineTextAlignment(.center)
             }
         } actions: {
             Button {
                 model.backToWelcome()
             } label: {
-                Text("Cancel").frame(maxWidth: .infinity)
+                Text("Cancel")
             }
-            .buttonStyle(.glass)
+            .buttonStyle(R9SecondaryButtonStyle())
         }
     }
 
@@ -94,15 +101,15 @@ struct PairedView: View {
     var body: some View {
         PairingScreen {
             PairingHero(
-                symbol: "checkmark.seal.fill", tint: .green, title: "Paired with \(macName)",
+                symbol: "checkmark.seal.fill", tint: R9.ok, title: "Paired with \(macName)",
                 message: "Runs that wait for you show in the Inbox. Each approval asks for Face ID on this iPhone.")
         } actions: {
             Button {
                 model.finish()
             } label: {
-                Text("Continue").frame(maxWidth: .infinity)
+                Text("Continue")
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(R9PrimaryButtonStyle())
         }
         .onAppear { appeared = true }
         .sensoryFeedback(.success, trigger: appeared)

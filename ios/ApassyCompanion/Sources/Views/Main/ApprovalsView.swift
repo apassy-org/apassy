@@ -12,6 +12,8 @@ struct ApprovalsView: View {
         switch app.phase {
         case .starting:
             ProgressView()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(R9.bg)
                 .task { app.start() }
         case .loadFailed(let message):
             ContentUnavailableView {
@@ -20,8 +22,9 @@ struct ApprovalsView: View {
                 Text(message)
             } actions: {
                 Button("Try again") { app.start() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(R9PrimaryButtonStyle())
             }
+            .background(R9.bg)
         case .pairing(let model):
             PairingFlowView(model: model)
         case .paired(let session):
@@ -67,6 +70,8 @@ struct CompanionView: View {
                     MacView(session: session)
                 }
             }
+            .background(R9.bg)
+            // The picker takes the place of the title; the title names the page for VoiceOver.
             .navigationTitle("Approvals")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

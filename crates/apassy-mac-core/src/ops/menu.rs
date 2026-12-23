@@ -3,10 +3,11 @@ use std::sync::Mutex;
 use apassy::host::question_alerts::PanelPresence;
 use apassy::host::{Host, inbox::EventKey, notify::NotificationDestination};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::lock_host;
 
+use super::session::unlock_id;
 use super::{Error, Reply, Result, parse};
 
 stateless_domain!();
@@ -25,6 +26,8 @@ struct MenuRequest {
     #[serde(rename = "op")]
     _op: String,
     since: u64,
+    #[serde(default)]
+    scope: bool,
 }
 
 #[derive(Deserialize)]
@@ -35,10 +38,23 @@ struct QuickSearchRequest {
     query: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    scope: bool,
 }
 
 fn default_limit() -> usize {
     8
+}
+
+/// The vault and the unlock that a reply came from, `null` while no vault is unlocked. Item and
+/// decision numbers repeat between vaults, and so do vault names. The caller must hold the Host
+/// lock from the read of the rows until this call.
+fn scope(host: &Host) -> Value {
+    let session = host.session();
+    match (session.location(), session.epoch()) {
+        (Some(path), Some(epoch)) => json!({"path": path, "unlock_id": unlock_id(epoch)}),
+        _ => Value::Null,
+    }
 }
 
 #[derive(Deserialize)]
@@ -53,14 +69,22 @@ pub(super) fn call(_state: &State, host: &Mutex<Host>, op: &str, input: &str) ->
     match op {
         "menu" => {
             let request: MenuRequest = parse(input)?;
-            let snapshot = lock_host(host)?.menu_snapshot(request.since)?;
-            let result = serde_json::to_value(snapshot).map_err(|_| Error::internal())?;
+            let host = lock_host(host)?;
+            let snapshot = host.menu_snapshot(request.since)?;
+            let mut result = serde_json::to_value(snapshot).map_err(|_| Error::internal())?;
+            if request.scope {
+                result["scope"] = scope(&host);
+            }
             Ok(Reply::Json(result))
         }
         "quick_search" => {
             let request: QuickSearchRequest = parse(input)?;
-            let results = lock_host(host)?.quick_search(&request.query, request.limit)?;
-            let result = serde_json::to_value(results).map_err(|_| Error::internal())?;
+            let host = lock_host(host)?;
+            let results = host.quick_search(&request.query, request.limit)?;
+            let mut result = serde_json::to_value(results).map_err(|_| Error::internal())?;
+            if request.scope {
+                result["scope"] = scope(&host);
+            }
             Ok(Reply::Json(result))
         }
         "panel_presence" => {

@@ -8,6 +8,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::contracts::CredentialKind;
 
+mod file_item;
+
+pub(super) use file_item::check_file_budget;
+
 pub const MIN_PASSPHRASE_BYTES: usize = 12;
 pub const MAX_PASSPHRASE_BYTES: usize = 1024;
 pub const MAX_TITLE_BYTES: usize = 128;
@@ -16,7 +20,9 @@ pub const MAX_TAG_COUNT: usize = 32;
 pub const MAX_TAG_BYTES: usize = 64;
 pub const MAX_FIELD_COUNT: usize = 64;
 pub const MAX_FIELD_NAME_BYTES: usize = 64;
+/// The longest value of a field. Only the contents of a file may be longer (`file_item`).
 pub const MAX_FIELD_VALUE_BYTES: usize = 65_536;
+/// The largest item as JSON, without the long contents of a file (`file_item`).
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_SEARCH_RESULTS: usize = 1000;
 /// The current vault schema: the newest step of the migration chain (`schema38.rs`).
@@ -275,8 +281,22 @@ pub(crate) fn is_passkey_field(name: &str) -> bool {
     name.starts_with(PASSKEY_FIELD_PREFIX)
 }
 
+/// Validate a draft of the owner. It can be a file with long contents (`file_item`).
 pub(crate) fn validate_draft(draft: ItemDraft) -> VaultResult<ItemDraft> {
     validate_draft_with(draft, &[], false)
+}
+
+/// Validate a draft that a detection or an agent made. No value may be longer than
+/// [`MAX_FIELD_VALUE_BYTES`], whatever the fields say: only the owner stores a file.
+pub(crate) fn validate_ordinary_draft(draft: ItemDraft) -> VaultResult<ItemDraft> {
+    if draft
+        .fields
+        .iter()
+        .any(|field| field.value.expose().len() > MAX_FIELD_VALUE_BYTES)
+    {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    validate_draft(draft)
 }
 
 /// Validate a generic draft. `kept` are the stored passkey fields that the item keeps.
@@ -307,12 +327,13 @@ pub(crate) fn validate_draft_with(
     if draft.fields.len() + kept.len() > MAX_FIELD_COUNT {
         return Err(err(VaultErrorKind::InvalidInput));
     }
+    let contents = file_item::long_contents(draft.kind, &draft.fields, kept);
     let mut names = BTreeSet::new();
     for field in &draft.fields {
         if !field_name_ok(&field.name) || is_passkey_field(&field.name) {
             return Err(err(VaultErrorKind::InvalidInput));
         }
-        if field.value.expose().len() > MAX_FIELD_VALUE_BYTES {
+        if field.value.expose().len() > MAX_FIELD_VALUE_BYTES && !is_field(contents, field) {
             return Err(err(VaultErrorKind::InvalidInput));
         }
         if !names.insert(field.name.as_str()) {
@@ -328,7 +349,14 @@ pub(crate) fn validate_draft_with(
     }
     let title = title.to_owned();
     let all: Vec<&Field> = draft.fields.iter().chain(kept).collect();
-    reject_oversized_payload(&title, draft.kind, &draft.notes, &draft.tags, &all)?;
+    reject_oversized_payload(
+        &title,
+        draft.kind,
+        &draft.notes,
+        &draft.tags,
+        &all,
+        contents,
+    )?;
     Ok(ItemDraft {
         title,
         kind: draft.kind,
@@ -380,6 +408,11 @@ fn find_field<'a>(fields: &'a [Field], name: &str) -> Option<&'a Field> {
     fields.iter().find(|field| field.name == name)
 }
 
+/// Whether `contents` is this `field` itself, not one with the same name.
+fn is_field(contents: Option<&Field>, field: &Field) -> bool {
+    contents.is_some_and(|contents| std::ptr::eq(contents, field))
+}
+
 fn require_nonempty(fields: &[Field], name: &str) -> VaultResult<()> {
     match find_field(fields, name) {
         Some(field) if !field.value.expose().is_empty() => Ok(()),
@@ -413,12 +446,15 @@ impl std::io::Write for PayloadSize {
     }
 }
 
+/// `contents` are the long contents of a file. They have their own limit, so the item is
+/// counted without them.
 fn reject_oversized_payload(
     title: &str,
     kind: CredentialKind,
     notes: &str,
     tags: &[String],
     fields: &[&Field],
+    contents: Option<&Field>,
 ) -> VaultResult<()> {
     let payload = StoredPayload {
         title,
@@ -429,7 +465,11 @@ fn reject_oversized_payload(
             .iter()
             .map(|field| StoredFieldWire {
                 name: &field.name,
-                value: field.value.expose(),
+                value: if is_field(contents, field) {
+                    ""
+                } else {
+                    field.value.expose()
+                },
                 secret: field.secret,
             })
             .collect(),

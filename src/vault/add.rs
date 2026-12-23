@@ -21,6 +21,8 @@
 //!   the same transaction, after the fields are checked against the kind. Way C is on
 //!   only when runs make leases ([`super::LEASES_IN_RUNS`]); until then the row is off,
 //!   and each run gets the static form (`Vault::run_extra_bindings`).
+//! - The sizes: those of an ordinary item. A detection and an agent never store a file
+//!   with long contents, also not with its marker (`validate_ordinary_draft`).
 //! - No owner check: a new item moves no authority that an existing item has. The
 //!   bouncer decides each use of it (ADR 0025 §3).
 
@@ -35,7 +37,7 @@ use super::history::{self, ItemEventKind};
 use super::policy::{DeclarationSource, DeclarationSources};
 use super::types::{
     ItemDraft, ItemSummary, MAX_TITLE_BYTES, VaultErrorKind, VaultResult, err, kind_as_str,
-    validate_draft,
+    validate_ordinary_draft,
 };
 use super::{Vault, insert_tags_and_fields, providers, summary_from_parts};
 use crate::contracts::CredentialKind;
@@ -191,7 +193,7 @@ fn add_one(
     origin: Option<&ItemOrigin>,
 ) -> VaultResult<ItemSummary> {
     let storage = |_| err(VaultErrorKind::Storage);
-    let draft = validate_draft(ItemDraft {
+    let draft = validate_ordinary_draft(ItemDraft {
         title: free_title(tx, &detected.title)?,
         kind: detected.kind,
         notes: String::new(),

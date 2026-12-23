@@ -3,6 +3,9 @@
 Date: 2026-09-28.
 Status: accepted. Shipped in 0.3.0.
 
+The [Apple R9 amendment](#apple-r9-amendment) below revises the single-open-vault rule
+for the native Mac and iPhone apps.
+
 ## Context
 
 Apassy 0.2 has one vault: the file `<data dir>/vault.db`. The owner wants to keep credentials apart, for example a personal vault and a vault for one client. Each group needs its own passphrase, its own agents, and its own rules.
@@ -71,3 +74,27 @@ The launcher fails closed:
 - ADR 0004: the broker and the desktop app still share one slot.
 - ADR 0010: a switch ends waiting runs as a lock does (goal items V3, N3).
 - ADR 0014 and ADR 0015 (sync through a folder, and updates) build on this list. The sync setting of a vault is an optional field of a list entry (`sync`: the folder, the file, and the sync state); the launcher reads it.
+
+## Apple R9 amendment
+
+Decision of 2026-12-22 for the native Apple apps. The owner can unlock additional
+vaults and see their folders and items together. The default scope includes every
+unlocked vault. Selecting a filter changes only the rows on screen. Every record
+is identified by vault, record kind and local ID. An operation that depends on
+an unlock must also validate the session before using its result.
+
+The Mac broker still has a single active vault. Unlocking an additional vault
+does not give the broker or any agent access to it. Activating a different vault
+ends the previous broker session, including its waiting runs and temporary grants.
+The previous vault can remain open for the owner only after its old session has
+been invalidated. On iPhone the home vault remains the one used for AutoFill.
+Locking the app closes all open vaults.
+
+Within a vault a move replaces one folder membership. A transfer to another
+unlocked vault moves the entire credential, including every secret. Direct shares
+and old folder memberships do not follow it. The owner must see the named access
+changes and confirm that exact preview. Missing membership data or a changed
+preview prevents the transfer. Each vault has its own transaction. The destination
+commits first, so an interruption can leave both copies. The app must report that
+state and require a fresh preview to finish removing the source. See the
+[transfer contract](../contracts/vault-transfer.md).

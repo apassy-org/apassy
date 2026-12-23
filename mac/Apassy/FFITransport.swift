@@ -35,15 +35,16 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         let base: Set<String> = [
             "info", "session", "vaults", "lock", "activity", "window_visibility",
             "items", "item", "item_actions", "item_form", "item_attempt", "item_revealed", "item_cancel",
-            "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent",
+            "menu", "quick_search", "panel_presence", "history", "history_entry", "agents", "agent", "agent_report",
             "folders", "item_folders", "links", "link_attempt", "link_cancel",
+            "people", "people_confirm", "people_cancel",
             "questions", "question_items", "question_later",
             "devices", "pair_status", "pair_code", "pair_cancel", "sync", "settings", "settings_visibility",
         ]
         return [
             CardsDomain.readOperations, UpdatesDomain.readOperations, RemoteDomain.readOperations,
             ToolsDomain.readOperations, ConnectDomain.readOperations, ReviewDomain.readOperations,
-            NoticesDomain.readOperations,
+            NoticesDomain.readOperations, MultiVaultDomain.readOperations, VaultTransferDomain.readOperations,
         ].reduce(base) { $0.union($1) }
     }()
 
@@ -166,12 +167,38 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
         return reply
     }
 
+    /// Put the fence before the request, as `split_fence` of the core reads it. The copy can have a
+    /// secret, so it is erased after the call.
+    private static func withFence<Result>(
+        _ unlockID: String?, _ request: UnsafeBufferPointer<UInt8>,
+        _ body: (UnsafePointer<CChar>?) throws -> Result
+    ) rethrows -> Result {
+        guard let unlockID, let source = request.baseAddress else {
+            return try request.withMemoryRebound(to: CChar.self) { try body($0.baseAddress) }
+        }
+        let fence = Array(#"{"in_vault":"\#(unlockID)"}"#.utf8)
+        let count = fence.count + request.count
+        let bytes = UnsafeMutablePointer<UInt8>.allocate(capacity: count)
+        defer {
+            _ = memset_s(bytes, count, 0, count)
+            bytes.deallocate()
+        }
+        bytes.initialize(from: fence, count: fence.count)
+        (bytes + fence.count).initialize(from: source, count: request.count)
+        return try bytes.withMemoryRebound(to: CChar.self, capacity: count) { try body($0) }
+    }
+
     private func call<Result: Sendable>(
         _ request: CoreRequestBytes, ownerCheck: Bool = false,
         copy: @escaping @Sendable (UnsafePointer<CChar>) throws -> Result
     ) async throws -> Result {
         let discardIfCancelled = CoreRequestBytes.discardQueuedOnCancellation
         let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let isInteractive = !ownerCheck
+            && (request.operationName.map(Self.interactiveOperations.contains) ?? false)
+        // Read the fence before the request waits in a queue. The core fences only operations of the
+        // work queue, so a switch of the vault never holds the interactive queue.
+        let fence = ownerCheck || isInteractive ? nil : VaultFence.unlockID
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let run: @Sendable () -> Void = { [self] in
@@ -183,9 +210,7 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
                             throw CoreError.transportFailed("The Apassy core is unavailable.")
                         }
                         let reply = try request.consume { buffer in
-                            let response = buffer.withMemoryRebound(to: CChar.self) {
-                                apassy_mac_call(handle, $0.baseAddress)
-                            }
+                            let response = Self.withFence(fence, buffer) { apassy_mac_call(handle, $0) }
                             guard let response else {
                                 throw CoreError.transportFailed("The core did not return a response.")
                             }
@@ -200,7 +225,6 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
                 if ownerCheck {
                     checkQueue.async(execute: run)
                 } else {
-                    let isInteractive = request.operationName.map(Self.interactiveOperations.contains) ?? false
                     let queue = isInteractive ? interactiveQueue : workQueue
                     admission.withLock {
                         if closing {

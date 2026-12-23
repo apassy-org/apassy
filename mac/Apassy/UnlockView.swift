@@ -25,27 +25,45 @@ struct UnlockView: View {
             && !showsField && !model.isWorking && !showForgot
     }
 
-    var body: some View {
-        VStack(spacing: DS.s2) {
-            if showsField {
-                SecureField("Passphrase", text: $passphrase)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 220)
-                    .focused($passphraseFocused)
-                    .disabled(model.isWorking)
+    private var errorText: String? {
+        guard let error = model.error else { return nil }
+        return model.touchIDUnlockUnavailable
+            ? "Touch ID is not available. Enter your passphrase." : error.userMessage
+    }
 
-                PrimaryButton(title: "Unlock", enabled: !passphrase.isEmpty && !model.isWorking) {
-                    let input = VaultPassphrase(passphrase)
-                    passphrase = ""
-                    Task { await model.unlock(passphrase: input) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: DS.s3) {
+            if showsField {
+                VStack(alignment: .leading, spacing: DS.s1_5) {
+                    Text("Passphrase")
+                        .font(.system(size: 13))
+                        .foregroundStyle(R9.mut)
+                        .accessibilityHidden(true)
+                    SecureField("Passphrase", text: $passphrase, prompt: Text(verbatim: ""))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .focused($passphraseFocused)
+                        .disabled(model.isWorking)
+                        .accessibilityLabel("Passphrase")
                 }
+                errorRow
+                Button(action: unlock) {
+                    Text("Unlock").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(R9PrimaryButtonStyle())
+                .keyboardShortcut(.defaultAction)
+                .disabled(passphrase.isEmpty || model.isWorking)
             } else {
-                touchIDButton.buttonStyle(.borderedProminent)
-                Button("Use Passphrase") {
+                errorRow
+                touchIDButton
+                Button {
                     model.clearError()
                     showPassphrase = true
+                } label: {
+                    Text("Use Passphrase").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.link)
+                .buttonStyle(R9SecondaryButtonStyle())
                 .disabled(model.isWorking)
             }
             if offersRecovery, showsField {
@@ -57,13 +75,8 @@ struct UnlockView: View {
                 OpenVaultEntry(disabled: model.isWorking)
                     .buttonStyle(.link)
             }
-            if let error = model.error {
-                Text(model.touchIDUnlockUnavailable ? "Touch ID is not available. Enter your passphrase." : error.userMessage)
-                    .font(.callout)
-                    .foregroundStyle(Color.productionText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .onDisappear { passphrase = "" }
         .onChange(of: startsTouchID, initial: true) {
             guard startsTouchID, let automaticUnlock else { return }
@@ -78,6 +91,9 @@ struct UnlockView: View {
                 showPassphrase = true
             }
         }
+        .onChange(of: errorText) {
+            if let errorText { AccessibilityNotification.Announcement(errorText).post() }
+        }
         .onChange(of: model.session?.vault?.path) {
             passphrase = ""
             showPassphrase = false
@@ -88,23 +104,50 @@ struct UnlockView: View {
         }
     }
 
-    private var touchIDButton: some View {
-        Button("Unlock with Touch ID") {
-            Task { await model.unlockTouchID() }
+    @ViewBuilder private var errorRow: some View {
+        if let errorText {
+            HStack(alignment: .firstTextBaseline, spacing: DS.s1_5) {
+                Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                Text(errorText).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.system(size: 13))
+            .foregroundStyle(R9.bad)
         }
+    }
+
+    private var touchIDButton: some View {
+        Button {
+            Task { await model.unlockTouchID() }
+        } label: {
+            Label("Unlock with Touch ID", systemImage: "touchid").frame(maxWidth: .infinity)
+        }
+        .buttonStyle(R9PrimaryButtonStyle())
         .disabled(model.isWorking)
+    }
+
+    private func unlock() {
+        guard !passphrase.isEmpty, !model.isWorking else { return }
+        let input = VaultPassphrase(passphrase)
+        passphrase = ""
+        Task {
+            await model.unlock(passphrase: input)
+            // The field was disabled during the check, so it lost the focus: type again at once.
+            if model.error != nil, showsField, !showForgot { passphraseFocused = true }
+        }
     }
 }
 
 #if DEBUG
 #Preview("Unlock · Light") {
     FixturePreview(state: .locked) { UnlockView(model: $0) }
+        .frame(width: 340)
         .padding()
         .preferredColorScheme(.light)
 }
 
 #Preview("Unlock · Dark") {
     FixturePreview(state: .locked) { UnlockView(model: $0) }
+        .frame(width: 340)
         .padding()
         .preferredColorScheme(.dark)
 }

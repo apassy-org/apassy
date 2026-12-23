@@ -2,6 +2,7 @@
 
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 
 use zeroize::Zeroizing;
 
@@ -11,7 +12,9 @@ use super::{Host, Topic};
 use crate::broker::approvals::CheckMethod;
 use crate::native::{AuthCancel, Biometry, NativeHelper};
 use crate::owner::model::{ModelError, ModelResult};
-use crate::owner::owner_store::{ENDED_BY_SWITCH, require_new_passphrase};
+use crate::owner::owner_store::{ENDED_BY_SWITCH, OwnerSession, require_new_passphrase};
+use crate::sync::VaultSync;
+use crate::vault::Vault;
 use crate::vaults::{self, Registry, RegistryError};
 
 /// Folder sync opens a local copy. Resolve aliases before testing the file
@@ -204,6 +207,96 @@ impl Host {
         }
         self.refresh_touch_id_setting();
         setup
+    }
+
+    /// Make the listed vault `id` the active one without its passphrase (design R9). `next`
+    /// has it unlocked: the owner opened it beside the active vault, where no agent could
+    /// reach it. Only an explicit choice of the owner may call this, because the agents of
+    /// that vault can use it from now on.
+    ///
+    /// For everything that follows the active vault, this is a lock and an unlock: owner
+    /// checks, waiting requests, runs, the node, the browser, the account, and shown values
+    /// of the earlier vault end. The owner window does not go on, and the time of auto-lock
+    /// does. The Host lock is held for the whole switch, so a lock comes before or after it.
+    ///
+    /// Returns the earlier vault, still unlocked, in a session that no part of the host
+    /// uses. `None`: it could not start a new session, so it locked. After an error, `next`
+    /// still has its vault and the active vault did not change.
+    pub fn activate_unlocked_vault(
+        &mut self,
+        id: &str,
+        next: &mut OwnerSession,
+    ) -> ModelResult<Option<OwnerSession>> {
+        self.refuse_while_locking()?;
+        if self.session.is_locked() {
+            return Err(error("vault_locked", "Unlock the vault first."));
+        }
+        if next.is_locked() {
+            return Err(error("vault_locked", "This vault is locked."));
+        }
+        let mut registry = self.registry().clone();
+        let listed = registry.get(id).map(|entry| entry.path.clone());
+        let (Some(listed), Some(path)) = (listed, next.vault_path()) else {
+            return Err(not_listed());
+        };
+        if listed.canonicalize().ok().as_ref() != Some(&path) {
+            return Err(not_listed());
+        }
+        if is_synced_copy(&registry, &listed, &path, true, None) {
+            return Err(error(
+                "synced_copy",
+                "Use a Vault from Another Mac to open this synced copy.",
+            ));
+        }
+        // The last step that can fail comes before the first one that changes the session.
+        registry
+            .mark_opened(id, vaults::now())
+            .map_err(registry_error)?;
+        registry
+            .save(&self.vault_list.data_dir)
+            .map_err(registry_error)?;
+        let Some(mut vault) = take_vault(next) else {
+            return Err(error("vault_locked", "This vault is locked."));
+        };
+        // The broker never sees the vault without the end of the access time. The next poll
+        // replaces it.
+        let expiry = self.session.with_vault(|open| open.access_expiry());
+        vault.set_access_expiry(expiry.flatten());
+
+        // The node records the end of its sessions while the vault is open.
+        self.record_remote_sessions_before_lock();
+        self.stop_node();
+        let released = self.release_active_vault();
+        // The slot is empty now, so this ends the services and has no vault to lock.
+        let _ = self.lock_ending_runs(ENDED_BY_SWITCH);
+
+        // The path of the vault list, as at the start: the shells compare the two.
+        self.session.install(vault, listed);
+        self.vault_list.registry = registry;
+        self.mark_vault_opened(id);
+        self.sync_track_open_vault();
+        self.refresh_touch_id_setting();
+        self.notices().set_epoch(self.session.epoch());
+        (self.waker)(Topic::Session);
+        Ok(released)
+    }
+
+    /// Take the unlocked active vault out of the slot that the broker and every service
+    /// share, and give it a new session of its own. `None` when it locked instead.
+    fn release_active_vault(&mut self) -> Option<OwnerSession> {
+        let path = self.session.location()?.to_path_buf();
+        let mut vault = take_vault(&self.session)?;
+        let _ = vault.end_waits(ENDED_BY_SWITCH);
+        // As the step before a lock: a relay gets the change after the next activation.
+        if let Some((id, sync @ VaultSync::Folder(_))) = self.sync_current() {
+            let result = sync.sync(&mut vault);
+            self.sync.worker.record(&id, &sync, &result);
+        }
+        // A vault that failed is locked, and the drop releases its file.
+        vault.renew_session().ok()?;
+        let mut released = OwnerSession::new();
+        released.install(vault, path);
+        Some(released)
     }
 
     fn leave_vault(&mut self) -> ModelResult<()> {
@@ -432,6 +525,17 @@ impl Host {
     }
 }
 
+/// Empty the slot of `session`.
+fn take_vault(session: &OwnerSession) -> Option<Vault> {
+    let slot = session.shared_vault();
+    let mut vault = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    vault.take()
+}
+
+fn not_listed() -> ModelError {
+    error("not_found", "This vault is not in the vault list.")
+}
+
 fn error(code: &'static str, message: impl Into<String>) -> ModelError {
     ModelError {
         code,
@@ -533,6 +637,175 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "owner_check_changed");
         assert!(host.session.is_locked());
+    }
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    use crate::broker::approvals::OwnerFrequency;
+    use crate::vault::{ActivityDecision, NewActivity};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const PASS: &str = "synthetic-passphrase";
+
+    /// "B" is active and unlocked. The session has "A" unlocked beside it.
+    fn two_vaults(dir: &Path) -> (Host, String, OwnerSession) {
+        let mut host = Host::idle();
+        host.load_vault_list(dir.to_path_buf(), false);
+        host.session
+            .owner_window
+            .configure(OwnerFrequency::UntilLock);
+        host.session.owner_window.observe(true);
+        for name in ["A", "B"] {
+            host.create_vault(name, PASS.to_owned().into(), false)
+                .unwrap();
+        }
+        let (id, path) = listed(&host, "A");
+        let mut beside = OwnerSession::new();
+        beside.open_file(&path).unwrap();
+        beside.unlock(PASS).unwrap();
+        (host, id, beside)
+    }
+
+    fn listed(host: &Host, name: &str) -> (String, PathBuf) {
+        let entry = host
+            .registry()
+            .entries()
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        (entry.id.clone(), entry.path.clone())
+    }
+
+    #[test]
+    fn an_unlocked_vault_becomes_active_and_the_earlier_session_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, id, mut beside) = two_vaults(dir.path());
+        let slot = host.session.shared_vault();
+        let earlier = host.session.epoch().unwrap();
+        let beside_epoch = beside.epoch();
+        let (ticket, _) = host.session.owner_window.ticket(earlier).unwrap();
+        let worker = host.session.worker().unwrap();
+        let delivery = host.session.with_vault(|v| v.delivery_fence()).unwrap();
+        host.session
+            .with_vault(|vault| {
+                vault.start_wait(&NewActivity {
+                    agent_id: None,
+                    agent_name: "Synthetic agent".into(),
+                    item_id: None,
+                    operation: "run".into(),
+                    decision: ActivityDecision::Deny,
+                    reason: "Synthetic purpose".into(),
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert!(ticket.valid());
+
+        let released = host
+            .activate_unlocked_vault(&id, &mut beside)
+            .unwrap()
+            .expect("the earlier vault stays unlocked");
+        // One active vault, in the slot that the broker has.
+        assert!(Arc::ptr_eq(&slot, &host.session.shared_vault()));
+        assert_eq!(host.session.epoch(), beside_epoch);
+        assert_eq!(host.registry().last_used_id(), Some(id.as_str()));
+        assert_eq!(host.vault_list.current.as_deref(), Some(id.as_str()));
+        assert!(beside.is_locked(), "one session has the vault");
+
+        assert!(!ticket.valid());
+        assert!(host.session.owner_window.ticket(earlier).is_none());
+        assert!(
+            host.session
+                .owner_window
+                .ticket(beside_epoch.unwrap())
+                .is_none(),
+            "the switch is no owner check"
+        );
+        assert_eq!(delivery.deliver(|| ()), None);
+        assert!(worker.with_vault(|_| ()).is_err());
+
+        assert!(!released.is_locked());
+        assert_ne!(released.epoch(), Some(earlier));
+        let rows = released
+            .with_vault(|vault| vault.recent_activity(5))
+            .unwrap()
+            .unwrap();
+        assert!(rows.iter().any(|row| row.reason.contains(ENDED_BY_SWITCH)));
+    }
+
+    #[test]
+    fn a_vault_can_go_back_and_forth_and_no_earlier_session_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, a, mut beside) = two_vaults(dir.path());
+        let (b, _) = listed(&host, "B");
+        let first = host.session.epoch().unwrap();
+        let worker = host.session.worker().unwrap();
+        let mut released = host
+            .activate_unlocked_vault(&a, &mut beside)
+            .unwrap()
+            .unwrap();
+        host.activate_unlocked_vault(&b, &mut released)
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.vault_list.current.as_deref(), Some(b.as_str()));
+        assert_ne!(host.session.epoch(), Some(first));
+        assert!(worker.with_vault(|_| ()).is_err());
+    }
+
+    #[test]
+    fn the_time_of_auto_lock_goes_on_in_the_new_active_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, id, mut beside) = two_vaults(dir.path());
+        let ended = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&ended);
+        host.session.with_vault(|vault| {
+            vault.set_access_expiry(Some(Arc::new(move || signal.load(Ordering::SeqCst))));
+        });
+        let released = host
+            .activate_unlocked_vault(&id, &mut beside)
+            .unwrap()
+            .unwrap();
+        assert!(!host.session.is_locked());
+        ended.store(true, Ordering::SeqCst);
+        assert!(host.session.is_locked());
+        host.poll();
+        assert!(host.session.is_locked());
+        // The owner of this session locks it (`multi_vault.rs`).
+        assert!(!released.is_locked());
+    }
+
+    #[test]
+    fn a_refused_activation_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, id, mut beside) = two_vaults(dir.path());
+        let (b, _) = listed(&host, "B");
+        let active = host.session.epoch();
+        // The ID of another vault, and an ID that is not in the list.
+        for wrong in [b.as_str(), "unknown"] {
+            let refused = host.activate_unlocked_vault(wrong, &mut beside);
+            assert_eq!(refused.unwrap_err().code, "not_found");
+            assert_eq!(host.session.epoch(), active);
+            assert!(!beside.is_locked());
+        }
+
+        // The access time ended, and the poll did not lock the vault yet.
+        host.session
+            .with_vault(|vault| vault.set_access_expiry(Some(Arc::new(|| true))));
+        let refused = host.activate_unlocked_vault(&id, &mut beside);
+        assert_eq!(refused.unwrap_err().code, "vault_locked");
+        assert!(!beside.is_locked());
+        host.lock().unwrap();
+        let refused = host.activate_unlocked_vault(&id, &mut beside);
+        assert_eq!(refused.unwrap_err().code, "vault_locked");
+        host.unlock_vault(PASS).unwrap();
+        beside.lock().unwrap();
+        let refused = host.activate_unlocked_vault(&id, &mut beside);
+        assert_eq!(refused.unwrap_err().code, "vault_locked");
+        assert_eq!(host.vault_list.current.as_deref(), Some(b.as_str()));
+        assert!(!host.session.is_locked());
     }
 }
 

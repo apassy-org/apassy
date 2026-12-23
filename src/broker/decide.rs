@@ -902,7 +902,7 @@ fn call(
                     }
                     .to_owned();
                 debug_line.millis = super::run::millis(started);
-                super::run::log_decision(ctx, &[item_id], debug_line);
+                super::run::log_decision(ctx, checked.epoch, &[item_id], debug_line);
                 return response;
             }
         }
@@ -910,7 +910,7 @@ fn call(
         "allowed".clone_into(&mut debug_line.outcome);
     }
     debug_line.millis = super::run::millis(started);
-    super::run::log_decision(ctx, &[item_id], debug_line);
+    super::run::log_decision(ctx, checked.epoch, &[item_id], debug_line);
     let decided_by = if asked {
         UseDecidedBy::Owner
     } else {

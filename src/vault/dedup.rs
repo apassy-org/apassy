@@ -1092,6 +1092,7 @@ impl Vault {
         let has_passkey =
             plan.draft.kind == CredentialKind::Login && passkey::is_valid_passkey(&kept_passkey);
         let draft = validate_draft_with(plan.draft, &kept_passkey, has_passkey)?;
+        super::types::check_file_budget(&tx, &draft, Some(keep_sql))?;
         let next = expected.checked_add(1).ok_or_else(|| storage(()))?;
         let changes = edit_changes(&tx, keep_sql, &draft)?;
         tx.execute(

@@ -38,7 +38,11 @@ struct ItemEditorView: View {
                 } header: {
                     Text("Name")
                 }
-                mainFields
+                if model.template != nil {
+                    R9TemplateSections(model: model)
+                } else {
+                    mainFields
+                }
                 if let passkey = model.passkey {
                     Section {
                         LabeledContent("Website", value: passkey.rpID)
@@ -77,9 +81,15 @@ struct ItemEditorView: View {
                     if model.kind == .login { loginExtras }
                     detailsSection
                     tagsSection
-                    Section("Notes") {
+                    Section {
                         TextField("Notes", text: $model.notes, axis: .vertical)
                             .lineLimit(3...12)
+                    } header: {
+                        Text("Notes")
+                    } footer: {
+                        if model.template != nil {
+                            Text("Search finds the notes and the tags. Do not put protected text there.")
+                        }
                     }
                 }
                 if model.isNew, !model.validationMessages.isEmpty {
@@ -105,11 +115,11 @@ struct ItemEditorView: View {
                     Button("Cancel", role: .cancel, action: cancel)
                         .disabled(model.isSaving || closing)
                         .confirmationDialog(
-                            model.moveFailure == nil ? "Discard changes?" : "Leave the saved item?",
+                            model.isUnfinished ? "Leave the saved item?" : "Discard changes?",
                             isPresented: $confirmsDiscard, titleVisibility: .visible
                         ) {
                             Button(
-                                model.moveFailure == nil ? "Discard Changes" : "Close Editor", role: .destructive
+                                model.isUnfinished ? "Close Editor" : "Discard Changes", role: .destructive
                             ) {
                                 leaveEditor()
                             }
@@ -177,7 +187,7 @@ struct ItemEditorView: View {
 
     private var title: String {
         guard model.isNew else { return "Edit “\(model.existing?.title ?? "")”" }
-        return model.kind == .custom ? "New item" : "New \(VaultText.phrase(model.kind.label))"
+        return model.type.newTitle
     }
 
     // MARK: Fields of the kind

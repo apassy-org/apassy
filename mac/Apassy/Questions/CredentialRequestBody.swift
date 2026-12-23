@@ -13,7 +13,8 @@ struct CredentialRequestBody: View {
                 "\(question.agent) can use it in \($0.label) after you save."
             } ?? "\(question.agent) can use it after you save."
             Text(verbatim: [question.purpose, use].compactMap { $0 }.joined(separator: " "))
-                .font(.callout)
+                .font(.system(size: 14))
+                .foregroundStyle(R9.fg)
                 .fixedSize(horizontal: false, vertical: true)
             if (question.fields?.count ?? 0) > 4 {
                 ScrollView { fields }.frame(height: 248)
@@ -22,8 +23,8 @@ struct CredentialRequestBody: View {
             }
             if let source = question.whereToGet, !source.isEmpty {
                 Text(verbatim: "Get it at \(source.prefix(200)). Apassy opens no links.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13))
+                    .foregroundStyle(R9.mut)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -36,7 +37,7 @@ struct CredentialRequestBody: View {
     }
 
     private var fields: some View {
-        VStack(alignment: .leading, spacing: DS.s2) {
+        VStack(alignment: .leading, spacing: DS.s3) {
             ForEach(Array((question.fields ?? []).enumerated()), id: \.offset) { index, field in
                 let value = Binding(get: { values[index, default: ""] }, set: { values[index] = $0 })
                 CredentialFieldBlock(field: field, value: value, focus: $focusedField, index: index)
@@ -59,11 +60,11 @@ private struct CredentialFieldBlock: View {
     let index: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s0_5) {
+        VStack(alignment: .leading, spacing: DS.s1) {
             HStack(spacing: DS.s1) {
-                Text(verbatim: field.label).font(.callout.weight(.medium))
+                Text(verbatim: field.label).font(.system(size: 13, weight: .medium)).foregroundStyle(R9.fg)
                 if let name = field.envName {
-                    Text(verbatim: name).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(verbatim: name).font(.system(size: 12, design: .monospaced)).foregroundStyle(R9.mut)
                 }
             }
             .accessibilityHidden(true)

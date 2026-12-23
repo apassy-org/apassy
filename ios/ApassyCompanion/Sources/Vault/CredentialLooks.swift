@@ -49,7 +49,9 @@ struct ProviderTileStyle: Equatable, Sendable {
     /// SSH key without a public key, and another kind; the subtitle of a login or a database is a
     /// username or a host, and that of an SSH key a public key, which name no provider.
     static func of(_ row: ItemRow) -> ProviderTileStyle {
-        of(provider: row.provider ?? service(row), title: row.title, kind: row.kind)
+        // The service of a structured item is its type, and "Amazon card" is no credential of AWS.
+        if R9TemplateType(row).template != nil { return ProviderTileStyle(mark: .kind(row.kind), rgb: nil) }
+        return of(provider: row.provider ?? service(row), title: row.title, kind: row.kind)
     }
 
     /// The service in the subtitle of a row, or nil when the subtitle is something else.
@@ -78,12 +80,22 @@ enum CredentialLooks {
     /// else the kind.
     static func detailLine(_ row: ItemRow) -> String {
         if row.kind == .login || row.kind == .database, !row.subtitle.isEmpty { return row.subtitle }
-        return row.kind.label
+        return typeLabel(row)
     }
 
-    /// "Stripe · API key" under the name in the header; the kind alone without a provider.
+    /// "Stripe · API key" under the name in the header; the type alone without a provider.
     static func headerLine(_ row: ItemRow) -> String {
-        [row.provider, row.kind.label].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        [row.provider, typeLabel(row)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// "Payment card" for a structured item, else the kind.
+    static func typeLabel(_ row: ItemRow) -> String {
+        R9TemplateType(row).template?.marker ?? row.kind.label
+    }
+
+    /// The SF Symbol of a structured item, else of the kind.
+    static func symbol(_ row: ItemRow) -> String {
+        R9TemplateType(row).template?.symbol ?? row.kind.symbol
     }
 
     /// A small tag of the header.

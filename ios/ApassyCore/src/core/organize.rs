@@ -210,14 +210,14 @@ fn name_taken() -> CoreError {
     CoreError::new("exists", "A folder with this name is already there.")
 }
 
-fn bad_name() -> CoreError {
+pub(super) fn bad_name() -> CoreError {
     CoreError::invalid(format!(
         "Type a name of at most {MAX_FOLDER_NAME_BYTES} bytes, without control characters. Folders nest at most {MAX_FOLDER_DEPTH} levels deep."
     ))
 }
 
 /// What the owner reads when a folder change fails (the Mac's `folder_error`).
-fn folder_error(error: VaultError, invalid: fn() -> CoreError) -> CoreError {
+pub(super) fn folder_error(error: VaultError, invalid: fn() -> CoreError) -> CoreError {
     match error.kind() {
         VaultErrorKind::AlreadyExists => name_taken(),
         VaultErrorKind::InvalidInput => invalid(),
@@ -233,7 +233,7 @@ fn bad_move() -> CoreError {
 }
 
 /// Whether `uuid` is a folder of the vault that is not deleted.
-fn require_folder(vault: &Vault, uuid: &str) -> CoreResult<()> {
+pub(super) fn require_folder(vault: &Vault, uuid: &str) -> CoreResult<()> {
     if vault.folders()?.iter().any(|folder| folder.uuid == uuid) {
         Ok(())
     } else {
@@ -242,11 +242,11 @@ fn require_folder(vault: &Vault, uuid: &str) -> CoreResult<()> {
 }
 
 /// An empty folder parameter is the top level.
-fn place(folder: Option<String>) -> Option<String> {
+pub(super) fn place(folder: Option<String>) -> Option<String> {
     folder.filter(|uuid| !uuid.trim().is_empty())
 }
 
-fn list_out_of_date() -> CoreError {
+pub(super) fn list_out_of_date() -> CoreError {
     CoreError::new(
         "conflict",
         "The credential is not in this folder any more. Another device may have moved it.",

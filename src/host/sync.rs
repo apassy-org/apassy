@@ -31,6 +31,9 @@ pub(crate) struct SyncFlows {
     /// The lock click whose push runs now ([`Host::begin_lock_push`]).
     locking: Option<Locking>,
     lock_pushes: u64,
+    /// Transfers whose destination did not sync yet, with the list ID of the source. No
+    /// sync of that source runs meanwhile ([`Host::hold_transfer`]).
+    pub(crate) transfer_holds: BTreeMap<u64, String>,
 }
 
 /// A lock click whose push runs without the Host lock. The vault is out of the shared
@@ -442,9 +445,13 @@ impl Host {
             self.sync.hook_installed = true;
         }
         let current = self.sync_current();
-        if let Some((_, VaultSync::Relay(relay))) = &current {
-            // The end of a pause of "Turn off".
-            relay.resume();
+        if let Some((id, VaultSync::Relay(relay))) = &current {
+            if self.transfer_is_held(id) {
+                relay.pause();
+            } else {
+                // The end of a pause of "Turn off".
+                relay.resume();
+            }
         }
         {
             let mut hook = self
@@ -498,6 +505,10 @@ impl Host {
         let Some((id, VaultSync::Relay(relay))) = self.sync_current() else {
             return None;
         };
+        if self.transfer_is_held(&id) {
+            // The deletion of a moved credential waits for its copy to sync.
+            return None;
+        }
         // The node records the end of its sessions while the vault is still open.
         self.stop_node();
         self.session.owner_window.invalidate();

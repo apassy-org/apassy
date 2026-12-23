@@ -20,7 +20,7 @@ public actor FakeTransport: CoreTransport {
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
         FakeTransport.cardsHandlers, FakeTransport.updatesHandlers, FakeTransport.toolsHandlers,
         FakeTransport.reviewHandlers, FakeTransport.remoteHandlers, FakeTransport.connectHandlers,
-        FakeTransport.noticesHandlers,
+        FakeTransport.noticesHandlers, FakeTransport.multiVaultHandlers,
     ].reduce(into: [:]) { handlers, domain in
         for (op, handler) in domain {
             precondition(handlers[op] == nil, "Duplicate fake operation: \(op)")
@@ -80,11 +80,21 @@ public actor FakeTransport: CoreTransport {
     private var vaults: [Vault]
     private var active: Vault?
     private var state: Session.State
-    private(set) var syntheticSessionRevision: UInt64 = 0
+    /// Each change ends the vault session, and the additional vaults lock with it.
+    private(set) var syntheticSessionRevision: UInt64 = 0 {
+        didSet { multiVault.lockAll() }
+    }
+    /// Each unlock of a vault, active or additional, has its own number.
+    private var lastUnlockNumber: UInt64 = 0
+    /// The last owner check of a credential action. Its result can wait after the check ends.
+    private var lastItemAttempt: UInt64?
+    var multiVault = SyntheticMultiVault()
+    private var initialScenario: FakeMultiVault.Scenario?
 
     public init(
         state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success,
-        questions: QuestionScript? = nil, answerScopes: [AnswerScope] = AnswerScope.allCases
+        questions: QuestionScript? = nil, answerScopes: [AnswerScope] = AnswerScope.allCases,
+        additionalVault: FakeMultiVault.Scenario? = nil
     ) {
         let settings = Self.settingsDomain()
         callGates = settings.gates
@@ -100,6 +110,7 @@ public actor FakeTransport: CoreTransport {
         (ownerChecks, ownerContinuation) = AsyncStream.makeStream()
         self.touchIDOutcome = touchIDOutcome
         self.state = state
+        initialScenario = state == .unlocked ? additionalVault : nil
         if state == .noVault {
             vaults = []
             active = nil
@@ -135,6 +146,10 @@ public actor FakeTransport: CoreTransport {
             if let attempt { resolve(attempt, state: .failed) }
             emitOwnerCheck(.cancel(check.checkID))
         }
+        cancelSubjectChecks()
+    }
+
+    private func cancelSubjectChecks() {
         for (id, subject) in checkSubjects {
             if let handler = finishHandlers[subject] {
                 let request = CoreRequest(op: "owner_check_finish", checkID: id, outcome: .cancelled)
@@ -179,10 +194,17 @@ public actor FakeTransport: CoreTransport {
 
     public func call(_ bytes: CoreRequestBytes) async throws -> String {
         guard !preparingShutdown else { throw CoreError.unavailable }
+        // The actor can seed the second vault only after init, before the first session read.
+        if let initialScenario {
+            self.initialScenario = nil
+            configureMultiVault(initialScenario)
+        }
         let invocation: Invocation = try bytes.consume { buffer in
             let data = Data(buffer.dropLast())
             if let name = try? JSONDecoder().decode(OperationName.self, from: data),
-               handlers[name.op] != nil, let gate = callGates[name.op] {
+               handlers[name.op] != nil, let gate = callGates[name.op],
+               // A refused operation must not ask for an owner check first.
+               !refusesForActiveVault(name.op) {
                 return .gated(gate, data)
             }
             return .reply(try respond(to: data))
@@ -203,6 +225,9 @@ public actor FakeTransport: CoreTransport {
             guard let name = try? JSONDecoder().decode(OperationName.self, from: data) else {
                 throw CoreError.invalidInput
             }
+            if refusesForActiveVault(name.op) {
+                return SecretReply(Array(try unsupportedForActiveVault().utf8))
+            }
             if let handler = secretHandlers[name.op] {
                 return try handler(self, data)
             }
@@ -212,13 +237,16 @@ public actor FakeTransport: CoreTransport {
         }
     }
 
-    private func respond(to data: Data) throws -> String {
+    func respond(to data: Data) throws -> String {
         let decoder = JSONDecoder()
         guard let name = try? decoder.decode(OperationName.self, from: data) else {
             return try failure("invalid_input", "Invalid request.")
         }
+        // The core does this before the operation, also when the operation then fails.
+        if SyntheticMultiVault.lockAllBefore.contains(name.op) { multiVault.lockAll() }
         if name.op != "owner_check_finish", let handler = handlers[name.op] {
-            return try handler(self, data)
+            if refusesForActiveVault(name.op) { return try unsupportedForActiveVault() }
+            return try scopeToActiveVault(name.op) { try handler(self, data) }
         }
         guard let request = try? decoder.decode(CoreRequest.self, from: data) else {
             return try failure("invalid_input", "Invalid request.")
@@ -310,16 +338,18 @@ public actor FakeTransport: CoreTransport {
             }
 
             let query = request.query ?? ""
-            let matches = active.items.filter { item in
-                (request.kind == nil || request.kind == item.kind)
-                    && (query.isEmpty || [item.name, item.service, item.project, item.username].contains {
-                        $0.localizedCaseInsensitiveContains(query)
-                    })
-            }
+            let matches = active.items.filter { Self.matches($0, query: query, kind: request.kind) }
             return try success(ItemList(items: matches.map(\.summary)))
         default:
             return try failure("invalid_input", "Unknown operation.")
         }
+    }
+
+    static func matches(_ item: ItemDetails, query: String, kind: CredentialKind?) -> Bool {
+        (kind == nil || kind == item.kind)
+            && (query.isEmpty || [item.name, item.service, item.project, item.username].contains {
+                $0.localizedCaseInsensitiveContains(query)
+            })
     }
 
     private static func hash(_ text: String) -> SHA256.Digest {
@@ -344,6 +374,75 @@ public actor FakeTransport: CoreTransport {
         active?.passphraseHash == Self.hash(passphrase)
     }
 
+    /// Every vault of the list, also the locked ones.
+    var syntheticVaults: [(ref: Session.Vault, items: [ItemDetails])] {
+        vaults.map { ($0.ref, $0.items) }
+    }
+
+    func syntheticVaultMatches(_ passphrase: String, at path: String) -> Bool {
+        vaults.first { $0.ref.path == path }?.passphraseHash == Self.hash(passphrase)
+    }
+
+    /// Add a locked vault that opens with `fixturePassphrase`. The active vault does not change.
+    func addSyntheticVault(name: String, items: [ItemDetails]) -> Session.Vault? {
+        let ref = Session.Vault(name: name, path: "/fake/\(name).apassy")
+        guard !vaults.contains(where: { $0.ref.path == ref.path }) else { return nil }
+        vaults.append(Vault(
+            ref: ref, passphraseHash: Self.hash(Self.fixturePassphrase), touchID: false, items: items
+        ))
+        return ref
+    }
+
+    /// Prepare one vault as if it were active and unlocked. The session does not change.
+    func withSyntheticVault(_ path: String, _ body: () throws -> Void) rethrows {
+        let (previous, previousState) = (active?.ref.path, state)
+        active = vaults.first { $0.ref.path == path }
+        state = .unlocked
+        defer {
+            active = vaults.first { $0.ref.path == previous }
+            state = previousState
+        }
+        try body()
+    }
+
+    func nextUnlockNumber() -> UInt64 {
+        lastUnlockNumber += 1
+        return lastUnlockNumber
+    }
+
+    /// Make an unlocked additional vault active. `revision` is the number of its unlock, so it keeps
+    /// its unlock ID. This also locks the additional vaults: the caller restores the ones that stay.
+    func activateSyntheticVault(_ path: String, revision: UInt64) {
+        guard state == .unlocked, let next = vaults.first(where: { $0.ref.path == path }) else { return }
+        endActiveSession()
+        active = next
+        syntheticSessionRevision = revision
+        state = .unlocked
+        eventContinuation.yield(#"{"topics":["session"]}"#)
+    }
+
+    /// End the checks, requests, and shown values of the active vault, as a lock does.
+    private func endActiveSession() {
+        if let attempt = lastItemAttempt {
+            _ = try? respond(to: Data(#"{"op":"item_cancel","attempt":\#(attempt)}"#.utf8))
+            lastItemAttempt = nil
+        }
+        cancelSubjectChecks()
+        if let check {
+            self.check = nil
+            emitOwnerCheck(.cancel(check.checkID))
+        }
+        if let attempt, attempt.state == .checking { resolve(attempt, state: .failed) }
+        for question in waiting { end(question, kind: .vaultLocked) }
+        closed.removeAll()
+        setNotices([])
+        // `showCards` replaces this handler with the cards of one vault.
+        handlers["cards"] = Self.cardsHandlers["cards"]
+        state = .locked
+        // These domains drop their open steps when they see a locked vault.
+        for op in ["questions", "folders"] { _ = try? respond(to: Data(#"{"op":"\#(op)"}"#.utf8)) }
+    }
+
     func syntheticBackup() -> SyntheticVaultBackup? {
         guard state == .unlocked, let active else { return nil }
         return SyntheticVaultBackup(passphraseHash: active.passphraseHash, items: active.items)
@@ -364,7 +463,7 @@ public actor FakeTransport: CoreTransport {
             $0.passphraseHash = Self.hash(passphrase)
             $0.touchID = false
         }
-        syntheticSessionRevision += 1
+        syntheticSessionRevision = nextUnlockNumber()
         emit(topics: ["session"])
     }
 
@@ -382,7 +481,7 @@ public actor FakeTransport: CoreTransport {
 
     private func setState(_ state: Session.State) {
         setNotices([])
-        syntheticSessionRevision += 1
+        syntheticSessionRevision = nextUnlockNumber()
         if state == .locked, self.state == .unlocked {
             for question in waiting { end(question, kind: .vaultLocked) }
             closed.removeAll()
@@ -393,7 +492,7 @@ public actor FakeTransport: CoreTransport {
         eventContinuation.yield(#"{"topics":["session"]}"#)
     }
 
-    func success<Result: Codable>(_ result: Result) throws -> String {
+    func success<Result: Encodable>(_ result: Result) throws -> String {
         let envelope = CoreEnvelope(ok: true, result: result, error: nil)
         return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
     }
@@ -530,6 +629,7 @@ public actor FakeTransport: CoreTransport {
             return
         case .check(let check) where check.subject != "question":
             checkSubjects[check.checkID] = check.subject
+            if check.subject == "item" { lastItemAttempt = check.attempt }
         case .cancel(let checkID):
             checkSubjects.removeValue(forKey: checkID)
         default:
@@ -573,7 +673,7 @@ public actor FakeTransport: CoreTransport {
         fixture(17, "Recovery codes", .custom, details: [Detail(name: "codes", label: "Codes", hidden: true)])
     ]
 
-    private static func fixture(
+    static func fixture(
         _ id: Int64, _ name: String, _ kind: CredentialKind, service: String = "",
         host: String = "", username: String = "", website: String = "",
         secret: String? = nil, details: [Detail] = []

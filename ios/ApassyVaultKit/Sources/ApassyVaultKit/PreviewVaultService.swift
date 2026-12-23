@@ -5,6 +5,9 @@ import Foundation
 /// work before the core is linked. It follows the contract closely enough for the
 /// screens: a join waits for two polls, the passphrase is `passphrase`, and a sync
 /// changes nothing. No value in it is real.
+///
+/// Several vaults can be open, each with its own items, as in the core (`PreviewVaultService+MultiVault.swift`).
+/// `bound(to:)` gives another handle of the same type over the same state (`PreviewStore`).
 public actor PreviewVaultService: VaultService {
     public static let passphrase = "preview passphrase"
 
@@ -24,42 +27,12 @@ public actor PreviewVaultService: VaultService {
         var largeBlob: PasskeyLargeBlob? = nil
     }
 
-    var vaults: [VaultEntry]
-    var selected: String?
-    var unlocked: Bool
-    private var join: JoinInfo?
-    private var joinPolls = 0
-    /// The pin of the link of the join that waits: a node (contract node-pairing-v1).
-    private var joinPin: String?
-    /// Test support: the next `joinStart` fails with this error (a node that does not answer).
-    var nextJoinError: VaultError?
-    var items: [UInt64: Stored] = [:]
-    var nextID: UInt64 = 100
-    private var status: SyncStatus
-    /// Questions through the relay (`PreviewVaultService+Questions.swift`).
-    var questionsState = PreviewQuestions()
-    var accessPreviewRows: [RelayAccessRequest] = []
-    var accessPreviewPosts: [AccessPost] = []
-    var accessPreviewAttempts: [String:Int] = [:]
-    var accessPreviewFailures: [VaultError] = []
-    /// Credential requests (`PreviewVaultService+CredentialRequests.swift`).
-    var credentialPreviewRows: [RelayCredentialRequest] = []
-    var credentialPreviewPosts: [CredentialPost] = []
-    var credentialPreviewAttempts: [String: Int] = [:]
-    var credentialPreviewFailures: [VaultError] = []
-    var credentialPreviewPrepared: [String: [CredentialValue]] = [:]
-    var credentialPreviewHoldsSettle = false
-    /// Folders and the options of each credential (`PreviewVaultService+Organize.swift`).
-    var organizeState = PreviewOrganize()
-    /// The agents of the Macs (`PreviewVaultService+Feed.swift`).
-    var feedState = PreviewFeed()
-    /// Apassy Connect (`PreviewVaultService+Connect.swift`).
-    var connectState = PreviewConnect()
-    /// Test support: answers that the next `passkeyImport` calls give without importing (for
-    /// example the core's "exists" for an attach target that got a passkey meanwhile).
-    var scriptedPasskeyImports: [PasskeyImportResult] = []
-    /// Test support: the accounts of each `passkeyImport` call, in order.
-    var passkeyImportCalls: [[PasskeyImportAccount]] = []
+    /// The state of every handle. The handles run on its one queue.
+    let store: PreviewStore
+    /// The vault that the item and folder calls are for (`bound(to:)`); nil: the active one.
+    let route: String?
+
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { store.queue.asUnownedSerialExecutor() }
 
     /// The passphrase that opens this vault: `passphrase`, or the one of the demo.
     let unlockPassphrase: String
@@ -78,29 +51,32 @@ public actor PreviewVaultService: VaultService {
         passphrase: String = PreviewVaultService.passphrase
     ) {
         unlockPassphrase = passphrase
+        route = nil
         let vault = VaultEntry(
             id: Self.vaultID, name: vaultName,
             relayURL: nil, teamID: nil, deviceID: nil,
             addedAt: 1_791_000_000, syncSource: syncSource)
-        vaults = empty ? [] : [vault]
-        selected = empty ? nil : vault.id
-        self.unlocked = !empty && unlocked
-        status = SyncStatus(
-            enabled: !empty, state: empty ? .off : .ok, message: empty ? "" : "Saved to the iCloud file.", version: 41,
+        store = PreviewStore(vaults: empty ? [] : [vault], unlocked: !empty && unlocked)
+        guard !empty else { return }
+        var contents = PreviewVaultContents()
+        contents.status = SyncStatus(
+            enabled: true, state: .ok, message: "Saved to the iCloud file.", version: 41,
             lastSyncAt: Int64(Date().timeIntervalSince1970) - 60, pushed: false, merged: nil)
-        if !empty {
-            organizeState.folders = PreviewOrganize.sampleFolders
-            for sample in Self.samples() {
-                items[nextID] = Self.make(sample, id: nextID)
-                organizeState.options[nextID] = sample.options
-                nextID += 1
-            }
-        }
+        contents.organize.folders = PreviewOrganize.sampleFolders
+        contents.add(Self.samples())
+        store.contents[vault.id] = contents
+    }
+
+    /// A handle for one vault over the state of another handle.
+    init(_ other: PreviewVaultService, route: String) {
+        store = other.store
+        unlockPassphrase = other.unlockPassphrase
+        self.route = route
     }
 
     // MARK: - Synthetic items
 
-    private struct Sample {
+    struct Sample {
         var title: String
         var kind: ItemKind
         var tags: [String]
@@ -184,13 +160,7 @@ public actor PreviewVaultService: VaultService {
         ]
     }
 
-    private func insert(_ sample: Sample) {
-        items[nextID] = Self.make(sample, id: nextID)
-        organizeState.options[nextID] = sample.options
-        nextID += 1
-    }
-
-    private static func make(_ sample: Sample, id: UInt64) -> Stored {
+    static func make(_ sample: Sample, id: UInt64) -> Stored {
         let now = Int64(Date().timeIntervalSince1970)
         let subtitle =
             sample.fields.first { $0.role == .username }?.value
@@ -247,6 +217,7 @@ public actor PreviewVaultService: VaultService {
 
     func requireUnlocked() throws {
         try requireVault()
+        if let route { try requireOnPhone(route) }
         guard unlocked else { throw VaultError(.locked, "The vault is locked.") }
     }
 
@@ -254,6 +225,39 @@ public actor PreviewVaultService: VaultService {
         try requireUnlocked()
         guard let item = items[id] else { throw VaultError(.notFound, "This item is not in the vault any more.") }
         return item
+    }
+
+    /// The subtitle of a saved item. As in the core, a custom item has the first line of its visible
+    /// service there, which is the marker of a structured type.
+    private static func savedSubtitle(kind: ItemKind, fields: [FieldView]) -> String {
+        if let value = fields.first(where: { $0.role == .username })?.value { return value }
+        if let value = fields.first(where: { $0.role == .host })?.value { return value }
+        guard kind == .custom,
+            let service = fields.first(where: { $0.role == .service && !$0.secret })?.value,
+            let line = service.split(whereSeparator: \.isNewline).first
+        else { return "" }
+        return line.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The structured types that start with "Always ask me" on: the marker in the plain field `service`,
+    /// and the secret main field. The list of the core (`ASKING_TEMPLATES` in `src/vault/policy.rs`),
+    /// which leaves out Wi-Fi.
+    private static let askingTemplates: [(marker: String, main: String)] = [
+        ("Payment card", "card_number"),
+        ("Bank account", "account_number"),
+        ("Secure note", "note"),
+        ("File", "file_data"),
+        ("Identity document", "document_number"),
+    ]
+
+    /// As `asks_from_the_start` of the core: the kind, the exact marker, and the secret main field. One
+    /// of them alone decides nothing.
+    private static func asksFromTheStart(kind: ItemKind, fields: [FieldView]) -> Bool {
+        kind == .custom
+            && askingTemplates.contains { template in
+                fields.contains { $0.name == "service" && !$0.secret && $0.value == template.marker }
+                    && fields.contains { $0.name == template.main && $0.secret }
+            }
     }
 
     private static func label(for name: String) -> (String, FieldRole) {
@@ -275,46 +279,53 @@ public actor PreviewVaultService: VaultService {
     // MARK: - 5.1
 
     public func info() async throws -> CoreInfo {
-        CoreInfo(vaults: vaults, selected: selected, unlocked: unlocked, join: join, schema: 16, version: "0.3.4")
+        CoreInfo(
+            vaults: vaults, selected: store.active, unlocked: store.unlocked, join: store.join, schema: 16,
+            version: "0.3.4")
     }
 
     public func select(vaultID: String) async throws {
-        guard vaults.contains(where: { $0.id == vaultID }) else {
-            throw VaultError(.noVault, "This vault is not on this iPhone.")
-        }
-        selected = vaultID
-        unlocked = false
+        try requireOnPhone(vaultID)
+        closeBeside()
+        makeActive(vaultID)
+        store.unlocked = false
     }
 
-    private var kept = false
-    private var suspended = false
-
     public func suspend() async throws {
-        if unlocked { suspended = true }
-        unlocked = false
+        if store.unlocked { store.suspended = true }
+        store.unlocked = false
+        closeBeside()
         dropQuestionContexts()
     }
 
     public func resume() async throws -> Bool {
-        if suspended && kept { unlocked = true }
-        suspended = false
-        return unlocked
+        if store.suspended && store.kept {
+            store.unlocked = true
+            openQuestionContext(of: store.active)
+        }
+        store.suspended = false
+        return store.unlocked
     }
 
     public func unlock(passphrase: String, keep: Bool) async throws {
-        kept = keep
+        try requireActive()
+        store.kept = keep
         try requireVault()
         try await Task.sleep(for: .milliseconds(300))
         guard passphrase == unlockPassphrase else {
             throw VaultError(.wrongPassphrase, "The passphrase does not open this vault.")
         }
-        unlocked = true
+        // As the core: an unlock opens the home vault alone.
+        closeBeside()
+        store.unlocked = true
+        openQuestionContext(of: store.active)
     }
 
     public func lock() async throws {
-        unlocked = false
-        kept = false
-        suspended = false
+        store.unlocked = false
+        store.kept = false
+        store.suspended = false
+        closeBeside()
         dropQuestionContexts()
     }
 
@@ -330,9 +341,7 @@ public actor PreviewVaultService: VaultService {
         let vault = VaultEntry(
             id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), name: name, relayURL: nil,
             teamID: nil, deviceID: nil, addedAt: Int64(Date().timeIntervalSince1970))
-        vaults.append(vault)
-        selected = vault.id
-        unlocked = true
+        addOpenVault(vault)
         return vault
     }
 
@@ -343,31 +352,37 @@ public actor PreviewVaultService: VaultService {
         let vault = VaultEntry(id: UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(),
             name: name, relayURL: nil, teamID: nil, deviceID: nil,
             addedAt: Int64(Date().timeIntervalSince1970), syncSource: "icloud")
-        vaults.append(vault)
-        selected = vault.id
-        unlocked = true
-        status = SyncStatus(enabled: true, state: .ok, message: "Saved to the iCloud file.",
+        addOpenVault(vault)
+        store.contents[vault.id, default: PreviewVaultContents()].status = SyncStatus(
+            enabled: true, state: .ok, message: "Saved to the iCloud file.",
             version: 1, lastSyncAt: Int64(Date().timeIntervalSince1970), pushed: false, merged: nil)
         return vault
     }
 
     public func reconnectICloudVault(url: URL, vaultID: String) async throws {
-        try requireUnlocked()
-        guard selected == vaultID, vaults.first(where: { $0.id == vaultID })?.isICloud == true else {
+        guard store.unlocked else { throw VaultError(.locked, "The vault is locked.") }
+        guard store.active == vaultID, vaults.first(where: { $0.id == vaultID })?.isICloud == true else {
             throw VaultError(.invalidInput, "Select the iCloud vault first.")
         }
     }
 
     public func removeVault(id: String, force: Bool) async throws -> Bool {
         let leftRelay = vaults.first(where: { $0.id == id })?.isRelay == true
+        // The removal closes the other vaults, and the home vault is active again.
+        closeBeside()
         vaults.removeAll { $0.id == id }
         dropQuestionContexts()
-        if selected == id {
-            selected = vaults.first?.id
-            unlocked = false
-            items = [:]
-            organizeState = PreviewOrganize()
+        if store.active == id {
+            store.unlocked = false
+            if let next = vaults.first?.id {
+                // The questions of the removed vault must not show under the name of the next one.
+                dropOwnQuestions()
+                makeActive(next)
+            } else {
+                store.active = nil
+            }
         }
+        forget(id)
         return leftRelay
     }
 
@@ -377,24 +392,24 @@ public actor PreviewVaultService: VaultService {
         guard link.contains("apassy_lnk_") else {
             throw VaultError(.linkInvalid, "This code does not work.")
         }
-        if let error = nextJoinError {
-            nextJoinError = nil
+        if let error = store.nextJoinError {
+            store.nextJoinError = nil
             throw error
         }
-        joinPolls = 0
+        store.joinPolls = 0
         questionsState.attachAnswerKey = answerKey
         // A pinned link names a node; its pin and name stay with the entry. Nothing is sent.
         let (node, pin) = Self.node(of: link)
-        joinPin = pin
+        store.joinPin = pin
         let info = JoinInfo(
             state: .waiting, team: "Personal", words: ["amber", "marble"],
             expiresAt: Int64(Date().timeIntervalSince1970) + 600, node: node)
-        join = info
+        store.join = info
         return info
     }
 
     /// Test support: make the next `joinStart` fail with `error`.
-    public func failNextJoin(_ error: VaultError) { nextJoinError = error }
+    public func failNextJoin(_ error: VaultError) { store.nextJoinError = error }
 
     /// The node and the pin of a device link with `&pin=` (node-pairing-v1 section 5), as the
     /// core reads them, without its checks: synthetic links only.
@@ -417,38 +432,41 @@ public actor PreviewVaultService: VaultService {
     }
 
     public func joinPoll() async throws -> JoinInfo {
-        guard var info = join else { throw VaultError(.invalidInput, "No join waits.") }
-        joinPolls += 1
-        if joinPolls >= 2 { info.state = .ready }
-        join = info
+        guard var info = store.join else { throw VaultError(.invalidInput, "No join waits.") }
+        store.joinPolls += 1
+        if store.joinPolls >= 2 { info.state = .ready }
+        store.join = info
         return info
     }
 
-    public func joinCancel() async throws { join = nil }
+    public func joinCancel() async throws { store.join = nil }
 
     public func joinFinish(passphrase: String) async throws -> VaultEntry {
-        guard join?.state == .ready else { throw VaultError(.invalidInput, "The Mac did not confirm this iPhone yet.") }
+        guard store.join?.state == .ready else { throw VaultError(.invalidInput, "The Mac did not confirm this iPhone yet.") }
         guard passphrase == unlockPassphrase else {
             throw VaultError(.wrongPassphrase, "The passphrase does not open this vault.")
         }
-        let node = join?.node
-        join = nil
+        let node = store.join?.node
+        store.join = nil
         let vault = VaultEntry(
             id: "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", name: "Personal",
             relayURL: node?.origin ?? "https://apassy-relay.wyderka.cc",
             teamID: "t_7k2m5q4x3c", deviceID: 3, addedAt: Int64(Date().timeIntervalSince1970),
-            pin: node == nil ? nil : joinPin, nodeName: node?.name)
-        joinPin = nil
+            pin: node == nil ? nil : store.joinPin, nodeName: node?.name)
+        store.joinPin = nil
+        closeBeside()
         vaults = [vault]
-        selected = vault.id
-        unlocked = true
-        status = SyncStatus(
+        store.active = vault.id
+        store.unlocked = true
+        var contents = store.contents[vault.id] ?? PreviewVaultContents()
+        contents.status = SyncStatus(
             enabled: true, state: .ok, message: "Up to date.", version: 41,
             lastSyncAt: Int64(Date().timeIntervalSince1970), pushed: false, merged: nil)
-        if items.isEmpty {
-            organizeState.folders = PreviewOrganize.sampleFolders
-            for sample in Self.samples() { insert(sample) }
+        if contents.items.isEmpty {
+            contents.organize.folders = PreviewOrganize.sampleFolders
+            contents.add(Self.samples())
         }
+        store.contents = [vault.id: contents]
         return vault
     }
 
@@ -547,13 +565,17 @@ public actor PreviewVaultService: VaultService {
         let now = Int64(Date().timeIntervalSince1970)
         let row = ItemRow(
             id: newID, revision: (revision ?? 0) + 1, title: title, kind: draft.kind,
-            subtitle: fields.first { $0.role == .username }?.value ?? fields.first { $0.role == .host }?.value ?? "",
+            subtitle: Self.savedSubtitle(kind: draft.kind, fields: fields),
             websites: fields.filter { $0.role == .website }.compactMap(\.value), tags: draft.tags,
             archived: old?.row.archived ?? false, hasTotp: fields.contains { $0.role == .totp },
             conflictOf: old?.row.conflictOf, addedAt: old?.row.addedAt ?? now, changedAt: now, usedAt: nil,
             hasPasskey: old?.passkey != nil, hasPassword: Self.storesPassword(secrets), folder: old?.row.folder,
             folders: old?.row.folders, provider: old?.row.provider, production: old?.row.production ?? false)
         items[newID] = Stored(row: row, notes: draft.notes, fields: fields, secrets: secrets, passkey: old?.passkey)
+        // With the item, not after it. An edit keeps the setting, which the owner may have turned off.
+        if id == nil, Self.asksFromTheStart(kind: draft.kind, fields: fields) {
+            organizeState.options[newID, default: PreviewOrganize.Options()].alwaysAsk = true
+        }
         return SavedItem(id: newID, revision: row.revision)
     }
 
@@ -629,8 +651,13 @@ public actor PreviewVaultService: VaultService {
     // MARK: - 5.5
 
     public func sync() async throws -> SyncStatus {
+        try requireActive()
         try requireUnlocked()
+        let syncing = store.active
         try await Task.sleep(for: .milliseconds(600))
+        guard store.active == syncing else {
+            throw VaultError(.wrongVault, "Another vault is active now. Try again.")
+        }
         status.lastSyncAt = Int64(Date().timeIntervalSince1970)
         return currentSyncStatus()
     }
@@ -646,15 +673,20 @@ public actor PreviewVaultService: VaultService {
         return current
     }
 
-    public func syncStatus() async throws -> SyncStatus { currentSyncStatus() }
+    public func syncStatus() async throws -> SyncStatus {
+        try requireActive()
+        return currentSyncStatus()
+    }
 
     public func syncWait(timeout: Int) async throws -> Bool {
+        try requireActive()
         try requireUnlocked()
         try await Task.sleep(for: .seconds(max(1, min(timeout, 5))))
         return false
     }
 
     public func takeNewPassphrase(_ passphrase: String) async throws -> PassphraseChange {
+        try requireActive()
         guard passphrase == unlockPassphrase else {
             throw VaultError(.wrongPassphrase, "The passphrase does not open this vault.")
         }
@@ -663,6 +695,7 @@ public actor PreviewVaultService: VaultService {
     }
 
     public func useRelayCopy() async throws -> SyncStatus {
+        try requireActive()
         guard vaults.first(where: { $0.id == selected })?.isRelay == true else {
             throw VaultError(.notAllowed, "This vault does not use a relay.")
         }
@@ -671,6 +704,7 @@ public actor PreviewVaultService: VaultService {
     }
 
     public func devices() async throws -> [RelayDevice] {
+        try requireActive()
         guard vaults.first(where: { $0.id == selected })?.isRelay == true else { return [] }
         let now = Int64(Date().timeIntervalSince1970)
         return [

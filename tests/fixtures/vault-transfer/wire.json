@@ -1,0 +1,221 @@
+{
+  "previews": [
+    {
+      "digest": "abababababababababababababababababababababababababababababababab",
+      "item_id": 7,
+      "title": "Mail",
+      "kind": "login",
+      "revision": 3,
+      "fields": [
+        {
+          "name": "username",
+          "secret": false
+        },
+        {
+          "name": "password",
+          "secret": true
+        }
+      ],
+      "has_passkey": true,
+      "archived": false,
+      "always_ask": true,
+      "folder": "f0f0",
+      "folder_path": [
+        "Work",
+        "Servers"
+      ],
+      "access": {
+        "gains": [
+          {
+            "kind": "person",
+            "id": "acc-1",
+            "name": "Alice Example",
+            "access": "reads_vault"
+          },
+          {
+            "kind": "person",
+            "id": "acc-2",
+            "name": "Bob Example",
+            "access": "may_join"
+          },
+          {
+            "kind": "agent",
+            "id": "4",
+            "name": "Builder",
+            "access": "bouncer_decides"
+          },
+          {
+            "kind": "agent",
+            "id": "5",
+            "name": "Reviewer",
+            "access": "always_ask"
+          }
+        ],
+        "keeps": [
+          {
+            "kind": "device",
+            "id": "dev-1",
+            "name": "",
+            "access": "reads_vault"
+          }
+        ],
+        "loses": [
+          {
+            "kind": "approval_device",
+            "id": "dev-2",
+            "name": "Phone",
+            "access": "answers_requests"
+          },
+          {
+            "kind": "agent",
+            "id": "4",
+            "name": "Deployer",
+            "access": "archived"
+          }
+        ]
+      },
+      "warnings": [
+        {
+          "code": "same_title",
+          "count": 2
+        },
+        {
+          "code": "folder_link",
+          "name": "Handover",
+          "expires_at": 1800000000
+        },
+        {
+          "code": "shares_end",
+          "vaults": [
+            "Family"
+          ]
+        },
+        {
+          "code": "previous_value_lost",
+          "field": "password"
+        }
+      ],
+      "finishes_earlier": false
+    },
+    {
+      "digest": "abababababababababababababababababababababababababababababababab",
+      "item_id": 7,
+      "title": "Key",
+      "kind": "api_key",
+      "revision": 1,
+      "fields": [],
+      "has_passkey": false,
+      "archived": true,
+      "always_ask": false,
+      "folder": null,
+      "folder_path": [],
+      "access": {
+        "gains": [],
+        "keeps": [],
+        "loses": []
+      },
+      "warnings": [],
+      "finishes_earlier": true
+    }
+  ],
+  "outcomes": [
+    {
+      "state": "moved",
+      "item_id": 12,
+      "uuid": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "state": "source_remains",
+      "item_id": 12,
+      "uuid": "0123456789abcdef0123456789abcdef"
+    }
+  ],
+  "failures": [
+    {
+      "code": "locked",
+      "message": "the source vault is locked",
+      "side": "source"
+    },
+    {
+      "code": "locked",
+      "message": "the destination vault is locked",
+      "side": "destination"
+    },
+    {
+      "code": "same_vault",
+      "message": "both files are the same vault"
+    },
+    {
+      "code": "folder_gone",
+      "message": "the folder is not in the destination vault"
+    },
+    {
+      "code": "audience",
+      "message": "the people of a shared vault are not known",
+      "side": "destination"
+    },
+    {
+      "code": "refused",
+      "message": "the credential cannot move as it is",
+      "refusals": [
+        {
+          "code": "unsupported_record"
+        },
+        {
+          "code": "unreadable_passkey"
+        },
+        {
+          "code": "mirror"
+        },
+        {
+          "code": "member_key"
+        },
+        {
+          "code": "has_member_keys"
+        },
+        {
+          "code": "needs_review"
+        },
+        {
+          "code": "conflict_copy"
+        },
+        {
+          "code": "has_conflict_copies"
+        },
+        {
+          "code": "public_links",
+          "names": [
+            "Handover"
+          ]
+        },
+        {
+          "code": "variable_taken",
+          "name": "MAIL_PASSWORD"
+        },
+        {
+          "code": "passkey_taken",
+          "title": "Old mail"
+        },
+        {
+          "code": "copy_differs"
+        },
+        {
+          "code": "files_full"
+        }
+      ]
+    },
+    {
+      "code": "changed",
+      "message": "the preview is out of date"
+    },
+    {
+      "code": "unconfirmed",
+      "message": "the result of the transfer is not known"
+    },
+    {
+      "code": "vault",
+      "message": "the vault is busy",
+      "vault_error": "busy"
+    }
+  ]
+}

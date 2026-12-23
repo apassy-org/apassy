@@ -20,7 +20,7 @@ use crate::vault::{
     answers::{AnswerExpiry, OwnerAnswer},
     exceptions::{AgentException, ExceptionKind},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use super::{Host, Topic, Waker};
@@ -48,7 +48,24 @@ struct Attempt {
     epoch: [u8; 32],
     cancel: AuthCancel,
     result: Option<ModelResult<Completed>>,
-    reveal_until: Option<Instant>,
+    reveal: Option<Reveal>,
+}
+
+/// What one passed owner check lets `revealed` give, once and until this time.
+struct Reveal {
+    until: Instant,
+    values: RevealedValues,
+}
+
+enum RevealedValues {
+    /// Every secret field of the item. The owner store holds the values.
+    Item,
+    /// Only the field that the owner check was for. No other value was read, and this is the
+    /// only copy. It is erased on drop.
+    Field {
+        name: String,
+        value: Zeroizing<String>,
+    },
 }
 
 struct Completed {
@@ -100,7 +117,7 @@ impl Attempt {
     }
 
     fn discard_reveal(&mut self, host: &mut Host) {
-        if self.reveal_until.take().is_some() && host.session.epoch() == Some(self.epoch) {
+        if self.reveal.take().is_some() && host.session.epoch() == Some(self.epoch) {
             let _ = host.session.hide(self.item);
         }
     }
@@ -108,7 +125,10 @@ impl Attempt {
 
 pub enum ItemAction {
     Environment(Environment),
+    /// Show every secret field of the item.
     Reveal,
+    /// Show this secret field only.
+    RevealField(String),
     Copy {
         field: String,
         session: Option<String>,
@@ -129,7 +149,7 @@ impl ItemAction {
     fn name(&self) -> &'static str {
         match self {
             Self::Environment(_) => "environment",
-            Self::Reveal => "reveal",
+            Self::Reveal | Self::RevealField(_) => "reveal",
             Self::Copy { .. } => "copy",
             Self::CodeCopy(_) => "code_copy",
             Self::Unarchive => "unarchive",
@@ -144,7 +164,9 @@ impl ItemAction {
     fn owner_action(&self, item_id: u64, revision: u64) -> OwnerAction {
         match self {
             Self::Environment(_) | Self::Unarchive => OwnerAction::ChangeItemRules { item_id },
-            Self::Reveal => OwnerAction::Reveal { item_id },
+            // The proof names the item. The attempt keeps the field, so nothing after the
+            // check can choose another one.
+            Self::Reveal | Self::RevealField(_) => OwnerAction::Reveal { item_id },
             Self::Copy { field, .. } => OwnerAction::CopyField {
                 item_id,
                 field: field.clone(),
@@ -215,13 +237,20 @@ impl ItemDesk {
 
     pub fn tick(&self, host: &Host) {
         let epoch = host.session.epoch();
-        guard(&self.clipboard).tick(Instant::now(), epoch);
+        let now = Instant::now();
+        guard(&self.clipboard).tick(now, epoch);
         let mut state = guard(&self.state);
-        if let Some(attempt) = &mut state.current
-            && epoch != Some(attempt.epoch)
-        {
-            attempt.cancel();
-            attempt.reveal_until = None;
+        if let Some(attempt) = &mut state.current {
+            if epoch != Some(attempt.epoch) {
+                attempt.cancel();
+                attempt.reveal = None;
+            } else if attempt
+                .reveal
+                .as_ref()
+                .is_some_and(|reveal| reveal.until <= now)
+            {
+                attempt.reveal = None;
+            }
         }
     }
 
@@ -231,6 +260,7 @@ impl ItemDesk {
             state.stopped = true;
             if let Some(attempt) = &mut state.current {
                 attempt.cancel();
+                attempt.reveal = None;
             }
             std::mem::take(&mut state.workers)
         };
@@ -289,7 +319,7 @@ impl ItemDesk {
                 epoch,
                 cancel: cancel.clone(),
                 result: None,
-                reveal_until: None,
+                reveal: None,
             };
             if tightening {
                 locked.tighten_item(item, &action)?;
@@ -365,6 +395,8 @@ impl ItemDesk {
         }
     }
 
+    /// Give the values of a passed reveal, once. The attempt decides which: after
+    /// [`ItemAction::RevealField`] it is that field or an error, never the other fields.
     pub fn revealed<T>(
         &self,
         host: &mut Host,
@@ -380,34 +412,36 @@ impl ItemDesk {
                 attempt.number == number && host.session.epoch() == Some(attempt.epoch)
             })
             .ok_or_else(not_found)?;
-        let until = attempt.reveal_until.take().ok_or_else(not_found)?;
+        let reveal = attempt.reveal.take().ok_or_else(not_found)?;
         let id = attempt.item;
         let result = (|| {
-            let remaining = until.saturating_duration_since(Instant::now());
+            let remaining = reveal.until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(not_found());
             }
             let details = host.edit_item(id, Some(attempt.revision))?;
-            let fields: Vec<_> = details
-                .secret_lines
-                .iter()
-                .filter(|line| {
-                    host.session
-                        .can_copy_field(id, &line.name, details.revision)
-                })
-                .filter_map(|line| {
-                    let value = host.session.revealed_value(id, &line.name)?;
-                    Some(RevealedField {
-                        field: &line.name,
-                        label: if line.name == "secret" {
-                            "Secret".to_owned()
-                        } else {
-                            field_label(&line.name)
-                        },
-                        value,
+            let allowed = |name: &str| host.session.can_copy_field(id, name, details.revision);
+            let fields: Vec<_> = match &reveal.values {
+                RevealedValues::Item => details
+                    .secret_lines
+                    .iter()
+                    .filter(|line| allowed(&line.name))
+                    .filter_map(|line| {
+                        let value = host.session.revealed_value(id, &line.name)?;
+                        Some(RevealedField {
+                            field: &line.name,
+                            label: revealed_label(&line.name),
+                            value,
+                        })
                     })
-                })
-                .collect();
+                    .collect(),
+                RevealedValues::Field { name, value } if allowed(name) => vec![RevealedField {
+                    field: name,
+                    label: revealed_label(name),
+                    value: value.as_str(),
+                }],
+                RevealedValues::Field { .. } => Vec::new(),
+            };
             if fields.is_empty() {
                 return Err(not_found());
             }
@@ -547,7 +581,22 @@ impl ItemWork {
                     let _ = host.session.hide(self.id);
                     return Err(error);
                 }
-                attempt.reveal_until = Some(until);
+                attempt.reveal = Some(Reveal {
+                    until,
+                    values: RevealedValues::Item,
+                });
+                ("revealed", None)
+            }
+            ItemAction::RevealField(field) => {
+                let until = Instant::now() + REVEAL_TIME;
+                let value = host.read_revealed_field(self.id, field, proof)?;
+                attempt.reveal = Some(Reveal {
+                    until,
+                    values: RevealedValues::Field {
+                        name: field.clone(),
+                        value,
+                    },
+                });
                 ("revealed", None)
             }
             ItemAction::Copy { field, .. } => {
@@ -615,6 +664,14 @@ impl ItemWork {
 
 fn guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn revealed_label(name: &str) -> String {
+    if name == "secret" {
+        "Secret".to_owned()
+    } else {
+        field_label(name)
+    }
 }
 
 fn clipboard_error(error: clipboard::PasteboardError) -> ModelError {
@@ -733,7 +790,10 @@ impl Host {
         let copyable = |field: &str| self.session.can_copy_field(item.id, field, item.revision);
         let offered = match action {
             ItemAction::Reveal => item.secret_lines.iter().any(|line| copyable(&line.name)),
-            ItemAction::Copy { field, .. } => !item.archived && copyable(field),
+            ItemAction::RevealField(field) => copyable(field),
+            ItemAction::Copy { field, .. } => {
+                !item.archived && self.session.offers_copy(item.id, field, item.revision)
+            }
             ItemAction::CodeCopy(field) => {
                 !item.archived
                     && item
@@ -760,6 +820,32 @@ impl Host {
             return Err(fail("clipboard_unavailable", note));
         }
         Ok(())
+    }
+
+    /// Read one secret field after the owner check of a reveal. No other field is opened, and
+    /// the owner store keeps no copy. The caller checked the field at the revision of the
+    /// attempt, and `ItemDesk::revealed` checks both again before the value leaves the core.
+    fn read_revealed_field(
+        &self,
+        id: u64,
+        field: &str,
+        proof: OwnerProof,
+    ) -> ModelResult<Zeroizing<String>> {
+        unlocked(&self.session)?;
+        self.session
+            .with_vault(|vault| -> ModelResult<Zeroizing<String>> {
+                proof
+                    .check(&OwnerAction::Reveal { item_id: id }, &vault.epoch())
+                    .map_err(|_| cancelled())?;
+                let value = vault
+                    .reveal(id, field)
+                    .map_err(|_| internal())?
+                    .into_zeroizing();
+                // The history says when the owner saw a value of the item (schema 10).
+                vault.record_reveal(id).map_err(|_| internal())?;
+                Ok(value)
+            })
+            .ok_or_else(locked_error)?
     }
 
     pub fn item_rules(&self, id: u64) -> ModelResult<(bool, Vec<OwnerAnswer>)> {
@@ -922,7 +1008,7 @@ impl Host {
             .secret_lines
             .iter()
             .filter(|field| {
-                !item.archived && self.session.can_copy_field(id, &field.name, item.revision)
+                !item.archived && self.session.offers_copy(id, &field.name, item.revision)
             })
             .map(|field| field.name.clone())
             .collect();
@@ -1042,15 +1128,18 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::Value;
-    use zeroize::Zeroizing;
 
     use crate::clipboard::memory::MemoryBoard;
     use crate::host::owner_prompt::{OwnerPromptEvent, PromptOutcome};
+    use crate::owner::model::DetailDraft;
+    use crate::owner::owner_store::detail_field_name;
 
     use super::*;
 
     const PASS: &str = "synthetic S6 passphrase";
     const TOKEN: &str = "synthetic S6 token";
+    const HIDDEN: &str = "synthetic S6 hidden detail";
+    const SETUP_KEY: &str = "JBSWY3DPEHPK3PXP";
     const WAIT: Duration = Duration::from_secs(8);
 
     struct Fixture {
@@ -1105,6 +1194,55 @@ mod tests {
         fn start(&self, action: ItemAction) -> ModelResult<Started> {
             self.desk
                 .start(&self.host, self.item.id, Some(self.item.revision), action)
+        }
+
+        /// An item with a token, a hidden detail, and a setup key. The result is the name of
+        /// the hidden detail.
+        fn with_hidden_detail() -> (Self, String) {
+            let mut fixture = Self::new();
+            let detail = |label: &str| DetailDraft {
+                label: label.to_owned(),
+                hidden: true,
+                ..DetailDraft::default()
+            };
+            let mut secrets = SecretForm::default();
+            secrets.token.push_str(TOKEN);
+            secrets.details[0].push_str(HIDDEN);
+            secrets.details[1].push_str(SETUP_KEY);
+            fixture.item = guard(&fixture.host)
+                .item_create(
+                    &ItemDraft {
+                        name: "Synthetic credential with details".to_owned(),
+                        service: "example.test".to_owned(),
+                        details: vec![detail("Private detail"), detail("OTP")],
+                        ..ItemDraft::default()
+                    },
+                    &secrets,
+                )
+                .unwrap();
+            (fixture, detail_field_name("Private detail"))
+        }
+
+        /// Start a reveal of `field` and pass its owner check.
+        fn reveal_field(&self, field: &str) -> u64 {
+            let started = self
+                .start(ItemAction::RevealField(field.to_owned()))
+                .unwrap();
+            assert!(
+                self.desk
+                    .prompt
+                    .finish(&self.check(), PromptOutcome::Passed)
+            );
+            let view = self.wait(started.attempt);
+            assert_eq!((view.action, view.outcome), ("reveal", Some("revealed")));
+            started.attempt
+        }
+
+        fn has_reveal(&self) -> bool {
+            guard(&self.desk.state)
+                .current
+                .as_ref()
+                .is_some_and(|attempt| attempt.reveal.is_some())
         }
 
         fn check(&self) -> String {
@@ -1249,6 +1387,104 @@ mod tests {
                 .code,
             "not_found"
         );
+    }
+
+    #[test]
+    fn a_field_reveal_opens_and_returns_only_the_field_of_its_check() {
+        let (fixture, hidden) = Fixture::with_hidden_detail();
+        let attempt = fixture.reveal_field(&hidden);
+
+        let mut host = guard(&fixture.host);
+        let id = fixture.item.id;
+        // The owner store opened nothing, so the token is not in memory either.
+        for field in ["token", hidden.as_str()] {
+            assert!(host.session.revealed_value(id, field).is_none());
+        }
+        fixture
+            .desk
+            .revealed(&mut host, attempt, |item, seconds, fields| {
+                assert_eq!(item, id);
+                assert!((1..=30).contains(&seconds));
+                assert_eq!(fields.len(), 1);
+                assert_eq!(fields[0].field, hidden);
+                assert_eq!(fields[0].label, "Private detail");
+                assert!(fields[0].value == HIDDEN);
+            })
+            .unwrap();
+        assert!(!fixture.has_reveal());
+        assert_eq!(
+            fixture
+                .desk
+                .revealed(&mut host, attempt, |_, _, _| ())
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+    }
+
+    #[test]
+    fn a_field_that_cannot_be_shown_starts_no_check_and_no_wider_reveal() {
+        let (fixture, _) = Fixture::with_hidden_detail();
+        let setup_key = detail_field_name("OTP");
+        for field in ["", "missing", "Token", "service", setup_key.as_str()] {
+            let refused = fixture.start(ItemAction::RevealField(field.to_owned()));
+            assert_eq!(refused.err().unwrap().code, "unsupported_field", "{field}");
+        }
+        let stale = fixture.desk.start(
+            &fixture.host,
+            fixture.item.id,
+            Some(fixture.item.revision + 1),
+            ItemAction::RevealField("token".to_owned()),
+        );
+        assert_eq!(stale.err().unwrap().code, "conflict");
+        assert!(fixture.checks.try_recv().is_err());
+        assert!(!fixture.has_reveal());
+    }
+
+    #[test]
+    fn a_field_reveal_ends_with_a_cancel_a_new_revision_and_a_lock() {
+        let (fixture, hidden) = Fixture::with_hidden_detail();
+        let take = |host: &mut Host, attempt| {
+            fixture
+                .desk
+                .revealed(host, attempt, |_, _, _| ())
+                .unwrap_err()
+                .code
+        };
+
+        let attempt = fixture.reveal_field(&hidden);
+        {
+            let mut host = guard(&fixture.host);
+            fixture.desk.cancel(&mut host, attempt);
+            assert!(!fixture.has_reveal());
+            assert_eq!(take(&mut host, attempt), "not_found");
+        }
+
+        let attempt = fixture.reveal_field(&hidden);
+        {
+            let mut host = guard(&fixture.host);
+            let mut draft = host.item_form(fixture.item.id).unwrap().draft;
+            draft.notes = "A newer revision".to_owned();
+            host.item_update(
+                fixture.item.id,
+                fixture.item.revision,
+                &draft,
+                &SecretForm::default(),
+            )
+            .unwrap();
+            assert_eq!(take(&mut host, attempt), "conflict");
+            assert!(!fixture.has_reveal());
+            assert_eq!(take(&mut host, attempt), "not_found");
+        }
+
+        let (fixture, hidden) = Fixture::with_hidden_detail();
+        let attempt = fixture.reveal_field(&hidden);
+        let mut host = guard(&fixture.host);
+        host.session.lock().unwrap();
+        let locked = fixture.desk.revealed(&mut host, attempt, |_, _, _| ());
+        assert_eq!(locked.unwrap_err().code, "vault_locked");
+        fixture.desk.tick(&host);
+        assert!(!fixture.has_reveal());
     }
 
     #[test]

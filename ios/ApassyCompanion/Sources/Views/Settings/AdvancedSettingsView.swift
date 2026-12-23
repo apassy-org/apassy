@@ -26,6 +26,8 @@ struct AdvancedSettingsView: View {
                     Button("Try the Demo", systemImage: "theatermasks") { root.tryDemo() }
                         .accessibilityIdentifier("settings.tryDemo")
                 }
+            } header: {
+                Text("Demo")
             } footer: {
                 Text(
                     root.isDemo

@@ -11,7 +11,11 @@ struct PairSheet: View {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let step = pair.step(at: context.date)
                 VStack(spacing: 0) {
-                    header(pair, step: step)
+                    DeviceFlowHeader(
+                        title: pair.kind == .iphone ? "Add an iPhone" : "Add an Apple Watch",
+                        icon: pair.kind == .iphone ? "smartphone" : "watch",
+                        subtitle: stepNumber(step).map { "Step \($0) of 3" }
+                    )
                     VStack(alignment: .leading, spacing: DS.s2) {
                         detail(pair, step: step, now: context.date)
                         if let failure = model.pairFailure, step != .done || failure.code == "busy" {
@@ -19,34 +23,16 @@ struct PairSheet: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, DS.s5 + DS.lead + DS.s3)
-                    .padding(.trailing, DS.s5)
-                    .padding(.bottom, DS.s5)
-                    tray(step)
-                        .padding(.horizontal, DS.s5)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: DS.tray)
-                        .background(.quaternary.opacity(0.6))
+                    .foregroundStyle(R9.fg)
+                    .padding(.horizontal, R9.inset)
+                    .padding(.vertical, DS.s4)
+                    DeviceFlowTray { tray(step) }
                 }
             }
             .frame(width: DS.sheet)
+            .presentationBackground(R9.panel)
             .interactiveDismissDisabled()
         }
-    }
-
-    private func header(_ pair: PairingMachine, step: PairStep?) -> some View {
-        HStack(spacing: DS.s3) {
-            Tile(icon: pair.kind == .iphone ? "smartphone" : "watch", size: DS.lead)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(pair.kind == .iphone ? "Add an iPhone" : "Add an Apple Watch")
-                    .font(.system(size: 15, weight: .semibold))
-                if let number = stepNumber(step) {
-                    Text("Step \(number) of 3").font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-        }
-        .padding(DS.s5)
     }
 
     private func stepNumber(_ step: PairStep?) -> Int? {
@@ -72,7 +58,7 @@ struct PairSheet: View {
                             Text("On the iPhone, open Apassy and choose Add This iPhone. Scan this code.")
                         } else {
                             Text("On the paired iPhone, open Apassy and choose Add Apple Watch. Scan this code.")
-                            Text("Keep Apassy open on the Apple Watch.").font(.callout).foregroundStyle(.secondary)
+                            Text("Keep Apassy open on the Apple Watch.").font(.callout).foregroundStyle(R9.mut)
                         }
                         if let expiresAt = pair.expiresAt {
                             let seconds = max(0, Int(ceil(Double(expiresAt) - now.timeIntervalSince1970)))
@@ -82,7 +68,7 @@ struct PairSheet: View {
                                     .monospacedDigit()
                             }
                             .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                             .accessibilityAddTraits(.updatesFrequently)
                         }
                     }
@@ -94,13 +80,13 @@ struct PairSheet: View {
                 let device = pair.kind == .iphone ? "iPhone" : "Apple Watch"
                 Text("Check that the \(device) shows the same six words.")
                 Grid(horizontalSpacing: DS.s2, verticalSpacing: DS.s2) {
-                    GridRow { ForEach(0..<3) { wordChip(words[$0]) } }
-                    GridRow { ForEach(3..<6) { wordChip(words[$0]) } }
+                    GridRow { ForEach(0..<3) { DeviceSafetyWord(word: words[$0]) } }
+                    GridRow { ForEach(3..<6) { DeviceSafetyWord(word: words[$0]) } }
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Safety words: \(words.joined(separator: ", "))")
                 Text("If the words are different, choose They Don’t Match.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(R9.mut)
             }
         case .sending:
             ProgressView("Send the pairing keys")
@@ -118,7 +104,7 @@ struct PairSheet: View {
         case .failed:
             if let error = pair.status?.error { Text(error) }
             Text("If the device is in Settings, remove it. Then start again.")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.callout).foregroundStyle(R9.mut)
         }
     }
 
@@ -133,7 +119,6 @@ struct PairSheet: View {
                 }
             case .passphrase:
                 PassphraseRow(action: "Confirm", check: check, model: model).id(check.checkID)
-                    .padding(.vertical, DS.s2)
             case .unknown:
                 Button("Cancel", role: .cancel) { Task { await model.cancel(checkID: check.checkID) } }
             }
@@ -145,25 +130,25 @@ struct PairSheet: View {
                     closeButton("Cancel")
                     Button("They Don’t Match") { Task { await model.refusePairing() } }
                         .disabled(model.pairBusy || model.pairing?.status?.words.count != 6)
-                    PrimaryButton(title: "They Match", enabled: !model.pairBusy && model.pairing?.status?.words.count == 6) {
+                    DevicePrimaryButton(title: "They Match", enabled: !model.pairBusy && model.pairing?.status?.words.count == 6) {
                         Task { await model.confirmPairing() }
                     }
                 case .expired, .refused:
                     closeButton("Cancel")
-                    PrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
+                    DevicePrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
                 case .done, .failed:
-                    PrimaryButton(title: "Done", enabled: !model.pairBusy) { Task { await model.closePairing() } }
+                    DevicePrimaryButton(title: "Done", enabled: !model.pairBusy) { Task { await model.closePairing() } }
                 case .confirming, .sending:
                     ProgressView().controlSize(.small)
                 case .code:
                     closeButton("Cancel")
                     if model.pairFailure != nil, !model.isClosingPairing {
-                        PrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
+                        DevicePrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
                     }
                 case nil:
                     closeButton("Cancel")
                     if !model.pairBusy {
-                        PrimaryButton(title: "Try Again") { Task { await model.newPairingCode() } }
+                        DevicePrimaryButton(title: "Try Again") { Task { await model.newPairingCode() } }
                     }
                 }
             }
@@ -173,13 +158,6 @@ struct PairSheet: View {
     private func closeButton(_ label: String) -> some View {
         Button(label, role: .cancel) { Task { await model.closePairing() } }
             .keyboardShortcut(.cancelAction)
-    }
-
-    private func wordChip(_ word: String) -> some View {
-        Text(word)
-            .font(.system(size: 13, weight: .medium, design: .monospaced))
-            .frame(width: 96, height: 28)
-            .background(RoundedRectangle(cornerRadius: DS.rLg).fill(.quaternary))
     }
 
     private static var simulated: Bool {
