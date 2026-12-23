@@ -14,7 +14,10 @@ import Testing
     private static func draft(_ title: String) -> ItemDraft {
         ItemDraft(
             title: title, kind: .login, notes: "", tags: [],
-            fields: [.named("password", "synthetic-\(title)", secret: true)])
+            fields: [
+                .named("username", "synthetic-user", secret: false),
+                .named("password", "synthetic-\(title)", secret: true),
+            ])
     }
 
     /// Run `body` on a core with "Home" (selected, unlocked) and "Work" (closed), one login each.
