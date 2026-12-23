@@ -132,6 +132,28 @@ final class ScriptedPush: PushPermission {
     func open() { onOpen?() }
 }
 
+/// Cancel the task that runs this call. Not async, so that it takes the synchronous overload.
+private func cancelCurrentTask() {
+    withUnsafeCurrentTask { $0?.cancel() }
+}
+
+/// The time of `QuestionsModel.watch` in a test: only a pause moves it, and no pause really waits.
+@MainActor
+private final class WatchTimeline {
+    private(set) var now = ContinuousClock.now
+    private(set) var pauses: [Duration] = []
+    private let pauseLimit: Int
+
+    init(pauseLimit: Int) { self.pauseLimit = pauseLimit }
+
+    /// Record a pause; the last one cancels the loop.
+    func pause(for duration: Duration) {
+        pauses.append(duration)
+        now = now.advanced(by: duration)
+        if pauses.count >= pauseLimit { cancelCurrentTask() }
+    }
+}
+
 /// A relay start that ignores task cancellation until the test explicitly releases its response.
 /// All unrelated vault operations forward to the in-memory test service.
 private actor SuspendedQuestionsAttachService: VaultService {
@@ -699,19 +721,24 @@ struct QuestionsModelTests {
 
     @Test("a long poll that ends at once without news waits before the next one, longer each time")
     func quickWaitsBackOff() async {
-        let fixture = Fixture()
+        let service = AttemptedAnswerService()
         // This iPhone was removed from the team: the status is still enabled, so the list is
         // ready, and an older core answers each wait at once.
-        await fixture.service.setQuestions(enabled: true, removed: true)
-        await fixture.service.scriptQuestionWaits(Array(repeating: false, count: 1000))
-        let watching = Task { await fixture.model.watch() }
-        try? await Task.sleep(for: .milliseconds(400))
-        watching.cancel()
+        await service.installRemoved()
+        let model = QuestionsModel(
+            service: service, signer: ScriptedSigner(), push: nil, deviceName: "Synthetic iPhone",
+            defaults: Fixture().defaults, retryInterval: .milliseconds(10))
+        // The test owns the time: a wait takes none, and a pause ends at once. The fifth pause
+        // cancels the loop, so the load of the machine cannot change the result.
+        let timeline = WatchTimeline(pauseLimit: 5)
+        model.watchNow = { timeline.now }
+        model.watchSleep = { timeline.pause(for: $0) }
+        // Its own task: the limits cancel the loop, not the test.
+        let watching = Task { await model.watch() }
         await watching.value
-        #expect(fixture.model.phase == .ready)
-        let used = 1000 - (await fixture.service.questionWaitsLeft())
-        // 10, 20, 40, 80, 160 ms of pause: a handful of calls, not a busy loop.
-        #expect(used >= 2 && used <= 10, "\(used) waits in 400 ms")
+        #expect(model.phase == .ready)
+        #expect(timeline.pauses == [10, 20, 40, 80, 160].map { Duration.milliseconds($0) })
+        #expect(await service.waits == 5, "one wait before each pause, not a busy loop")
     }
 
     // MARK: The vault of an answer
@@ -1176,10 +1203,18 @@ private actor AttemptedAnswerService: VaultService {
     private var started: CheckedContinuation<Void, Never>?
     private(set) var payloads: [Payload] = []
     private(set) var preparations = 0
+    private(set) var waits = 0
 
     func install(_ question: RemoteQuestion) async {
         self.question = question
         await inner.setQuestions(enabled: true, questions: [question])
+    }
+    func installRemoved() async { await inner.setQuestions(enabled: true, removed: true) }
+    /// Ends at once without news. The limit stops a watch loop that lost its pause.
+    func questionsWait(timeout: Int) async throws -> Bool {
+        waits += 1
+        if waits >= 50 { cancelCurrentTask() }
+        return false
     }
     func questionsList() async throws -> QuestionsList { try await inner.questionsList() }
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration {
