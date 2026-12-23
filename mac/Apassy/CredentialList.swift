@@ -233,7 +233,7 @@ struct CredentialList: View {
                 R9LibraryDivider()
                 R9LibraryFooter(
                     summary: library.summary, isEnabled: canAct, canCreateFolder: canCreateFolder,
-                    newFolder: presentation == nil || sharing?.tree == nil ? nil : newFolder
+                    newFolder: newFolderAction
                 )
             }
             .defaultFocus($focus, .list)
@@ -283,6 +283,12 @@ struct CredentialList: View {
     private var canCreateFolder: Bool {
         guard let activeFolder, let tree = sharing?.tree else { return true }
         return tree.depth(of: activeFolder.uuid) < tree.maxDepth
+    }
+
+    /// Nil hides the command. Through `? nil : newFolder` the compiler loses the actor of the method.
+    private var newFolderAction: (() -> Void)? {
+        guard presentation != nil, sharing?.tree != nil else { return nil }
+        return { newFolder() }
     }
 
     private func newFolder() {
