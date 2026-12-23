@@ -25,6 +25,34 @@ enum DecisionRoute: Hashable {
     }
 }
 
+/// Tells when its place in the view tree enters a window.
+private struct WindowProbe: UIViewRepresentable {
+    let onEnter: @MainActor () -> Void
+
+    func makeUIView(context: Context) -> ProbeView { ProbeView(onEnter: onEnter) }
+    func updateUIView(_ view: ProbeView, context: Context) {}
+
+    final class ProbeView: UIView {
+        private let onEnter: @MainActor () -> Void
+
+        init(onEnter: @escaping @MainActor () -> Void) {
+            self.onEnter = onEnter
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not available") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            // After the update of SwiftUI that adds this view, not in it.
+            Task { onEnter() }
+        }
+    }
+}
+
 /// Native Waiting / History destinations share the existing Requests navigation and pairing flows.
 struct DecisionsView: View {
     @Environment(RootModel.self) private var root: RootModel?
@@ -37,6 +65,8 @@ struct DecisionsView: View {
     var isPresented = false
     @State private var path: [DecisionRoute] = []
     @State private var showsConnect = false
+    /// The tabs are in a window (`connectSheet`).
+    @State private var isInWindow = false
     /// The device link that another flow read, for "Connect this iPhone" (`RootModel.connectRequest`).
     @State private var connectCode: String?
     @State private var showsMac = false
@@ -74,6 +104,12 @@ struct DecisionsView: View {
     private var scope: RequestsVaultScope? {
         let scopes = self.scopes
         return scopes.count > 1 ? scopes.first { $0.id == scopeID } : nil
+    }
+
+    /// The sheet waits for the window. Requests can be the first tab that shows, after a launch or
+    /// after another flow. UIKit then drops a sheet that opens before the tabs are in the window.
+    private var connectSheet: Binding<Bool> {
+        Binding(get: { showsConnect && isInWindow }, set: { showsConnect = $0 })
     }
 
     /// "Connect this iPhone": the scanner of a Connect code, except in the demo.
@@ -147,7 +183,8 @@ struct DecisionsView: View {
                 }
             }
         }
-        .sheet(isPresented: $showsConnect, onDismiss: {
+        .background { WindowProbe { isInWindow = true }.frame(width: 0, height: 0) }
+        .sheet(isPresented: connectSheet, onDismiss: {
             localSheetPresented = false
             connectCode = nil
             if let root { root.connectSheetDismissed() } else { questions?.dismissAttach() }
