@@ -27,7 +27,7 @@ final class VaultTabsUITests: XCTestCase {
         name.tap()
         let title = "Synthetic unsaved login"
         name.typeText(title)
-        XCTAssertEqual(name.value as? String, title)
+        XCTAssertTrue(name.waitForValue(title), "The field has \(String(describing: name.value))")
         app.buttons["Cancel"].tap()
         let confirmation = app.sheets["Discard changes?"]
         XCTAssertTrue(confirmation.waitForExistence(timeout: 5))

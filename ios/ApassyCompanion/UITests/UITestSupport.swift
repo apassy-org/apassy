@@ -110,6 +110,16 @@ extension XCUIApplication {
     }
 }
 
+@MainActor
+extension XCUIElement {
+    /// Wait until a field has exactly this text. `typeText` can return before the app has handled the
+    /// last keys. A key that the app loses still fails the test.
+    func waitForValue(_ text: String, timeout: TimeInterval = 5) -> Bool {
+        let hasText = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", text), object: self)
+        return XCTWaiter().wait(for: [hasText], timeout: timeout) == .completed
+    }
+}
+
 extension XCTestCase {
     @MainActor
     func keepScreenshot(_ app: XCUIApplication, _ name: String) {
