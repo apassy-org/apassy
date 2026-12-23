@@ -334,7 +334,7 @@ mod tests {
     }
 
     struct Account {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         local: AccountState,
         session: AccountSession,
     }
@@ -371,7 +371,7 @@ mod tests {
             session.open_now(ticket);
         }
         Account {
-            _dir: dir,
+            dir,
             local,
             session,
         }
@@ -525,10 +525,19 @@ mod tests {
             _ => state(vault, file),
         };
         let unsupported = AccountSession::new();
-        let session = if name == "account_unsupported" {
-            &unsupported
-        } else {
-            &account.session
+        // No open vault of this store has the key of the account file.
+        let other_vault = AccountSession::with(
+            Arc::new(crate::connect::vault_key::VaultKeyStore::new(
+                Arc::default(),
+                account.dir.path(),
+                None,
+            )),
+            account.dir.path(),
+        );
+        let session = match name {
+            "account_unsupported" => &unsupported,
+            "account_other_vault" => &other_vault,
+            _ => &account.session,
         };
         match name {
             "account_none"
@@ -540,6 +549,13 @@ mod tests {
             "account_removed" => {
                 state.view = Some(view(&account.local, "active", false));
                 account.session.note(&ConnectError::Revoked);
+            }
+            "account_other_vault" => {
+                state.view = Some(view(&account.local, "active", false));
+                let Follow::Read(ticket) = other_vault.follow(Some(EPOCH)) else {
+                    panic!("a read of the key");
+                };
+                other_vault.open_now(ticket);
             }
             "account_unreachable" => {
                 state.view = Some(view(&account.local, "active", false));
@@ -610,6 +626,6 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 34);
+        assert_eq!(seen, 35);
     }
 }
