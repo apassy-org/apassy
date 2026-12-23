@@ -107,8 +107,8 @@ const SERVE_TCP_PORT_FILE: &str = "serve-tcp-port";
 /// The file in the node directory with the Funnel port that the owner chose ("Use Port
 /// 10000"). Without it the route uses 8443.
 const FUNNEL_PORT_FILE: &str = "funnel-port";
-/// The file in the node directory that says the "Apassy Connect" route is on (plan s7
-/// unit M4). The route is of this Mac (its Connect account), not of a vault.
+/// The file in the node directory with the public route of this Mac ([`PublicRoute`]; plan
+/// s7 unit M4). The route is of this Mac (its Connect account), not of a vault.
 const CONNECT_ROUTE_FILE: &str = "connect-route";
 /// The audit rows of one run that Logs reads at most.
 const RUN_AUDIT_ROWS: u32 = 500;
@@ -381,6 +381,29 @@ pub struct NodeStatus {
     pub tailnet: TailnetStatus,
     /// The "Apassy Connect" route (plan s7 unit M4).
     pub connect: ConnectRouteStatus,
+}
+
+/// How this Mac is reached from outside the tailnet. The owner's choice is one word in
+/// [`CONNECT_ROUTE_FILE`]; without the file only Funnel serves remote access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicRoute {
+    /// Tailscale Funnel only.
+    Funnel,
+    /// Apassy Connect only: the node never turns Funnel on.
+    Connect,
+    /// Apassy Connect beside Funnel: the "Apassy Connect" switch
+    /// ([`Node::set_connect_route`]).
+    Both,
+}
+
+impl PublicRoute {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Funnel => "funnel",
+            Self::Connect => "connect",
+            Self::Both => "on",
+        }
+    }
 }
 
 /// Why remote access does not work, for the remote access block (plan F6).
@@ -955,13 +978,22 @@ impl Node {
         }
         self.check_not_stopping()?;
         let connect = self.connect_wanted();
+        let connect_only = self.public_route() == Some(PublicRoute::Connect);
         let state = Self::vault_state(vault, connect.is_some())?;
         if expected.is_some_and(|epoch| epoch != state.epoch) {
             return Err(remote_request_ended());
         }
         lock(&self.notes).tailnet_notes.clear();
+        // The owner chose Connect: without an account there is no public route. Funnel
+        // never takes its place.
+        if connect_only && connect.is_none() && state.route_on && !state.tailnet_on {
+            return Err(error(
+                "connect_no_account",
+                "This Mac has no Apassy Connect account.",
+            ));
+        }
         // The Funnel route needs the MagicDNS name; the tailnet route its address.
-        let dns_name = if state.route_on {
+        let dns_name = if state.route_on && !connect_only {
             let found = match self.funnel.status() {
                 Tailscale::Missing => Err(funnel_error(&FunnelError::NoTailscale)),
                 Tailscale::NotConnected { state } => {
@@ -1339,10 +1371,35 @@ impl Node {
         lock(&self.connect).is_some()
     }
 
-    /// The owner's "Apassy Connect" switch of this Mac.
+    /// The public route that the owner chose for this Mac. `None`: no choice yet.
+    pub fn public_route(&self) -> Option<PublicRoute> {
+        let text = std::fs::read_to_string(self.data_dir.join(CONNECT_ROUTE_FILE)).ok()?;
+        [PublicRoute::Funnel, PublicRoute::Connect, PublicRoute::Both]
+            .into_iter()
+            .find(|route| route.word() == text.trim())
+    }
+
+    /// Save the public route. The next start of the node uses it: the caller restarts a
+    /// running node.
+    pub fn save_public_route(&self, route: PublicRoute) -> Result<(), NodeError> {
+        std::fs::create_dir_all(&self.data_dir)
+            .and_then(|()| {
+                std::fs::write(
+                    self.data_dir.join(CONNECT_ROUTE_FILE),
+                    format!("{}\n", route.word()),
+                )
+            })
+            .map_err(|_| error("node_failed", "The remote access route cannot be saved."))?;
+        lock(&self.notes).failure = None;
+        Ok(())
+    }
+
+    /// The "Apassy Connect" route of this Mac is on, alone or beside Funnel.
     pub fn connect_route_on(&self) -> bool {
-        std::fs::read_to_string(self.data_dir.join(CONNECT_ROUTE_FILE))
-            .is_ok_and(|text| text.trim() == "on")
+        matches!(
+            self.public_route(),
+            Some(PublicRoute::Connect | PublicRoute::Both)
+        )
     }
 
     /// Turn the "Apassy Connect" route on or off. A running node stops, so the desktop
@@ -1626,6 +1683,18 @@ impl Node {
             .map(|running| format!("{}/mcp", running.shared.public_url))
     }
 
+    /// The MCP URL of remote agents on the running node: Funnel's while Funnel is on, else
+    /// the public name at Connect. The caller checks that remote access is on.
+    #[cfg(feature = "host")]
+    pub(crate) fn remote_mcp_url(&self) -> Option<String> {
+        self.mcp_url().or_else(|| {
+            lock(&self.running)
+                .as_ref()
+                .and_then(|running| running.connect_origin.as_ref())
+                .map(|origin| format!("{origin}/mcp"))
+        })
+    }
+
     /// True while the Funnel route of the running node is on.
     fn funnel_running(&self) -> bool {
         lock(&self.running)
@@ -1645,11 +1714,17 @@ impl Node {
                 .map_or((false, None), |setting| (setting.route_on, setting.port))
         };
         let running = self.is_running();
+        // With Connect alone, the state of Tailscale is no problem of remote access.
+        let connect_only = self.public_route() == Some(PublicRoute::Connect);
         // The MCP URL only while the public route is on: a node that runs for the tailnet
         // only has no address for remote agents.
         let url = self
             .mcp_url()
             .or_else(|| match &tailscale {
+                _ if connect_only => self
+                    .connect_status()
+                    .public_name
+                    .map(|name| format!("https://{name}/mcp")),
                 Tailscale::Connected { dns_name } => {
                     Some(format!("{}/mcp", self.funnel.origin(dns_name)))
                 }
@@ -1667,7 +1742,7 @@ impl Node {
             .filter(|_| route_on && !running)
             .and_then(|failure| RouteProblem::of(failure, self.funnel.port()))
             .or(match &tailscale {
-                _ if !route_on => None,
+                _ if !route_on || connect_only => None,
                 Tailscale::Missing => Some(RouteProblem::NoTailscale),
                 Tailscale::NotConnected { .. } => Some(RouteProblem::NotConnected),
                 Tailscale::Connected { .. } => None,

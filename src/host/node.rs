@@ -56,12 +56,15 @@ use crate::broker::SharedVault;
 use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate};
 use crate::native::AuthCancel;
 use crate::node::backend::NodeError;
+use crate::node::tunnel::{CertState, TunnelState};
 use crate::vault::{ActivityDecision, NewActivity, Vault};
 
 use super::Waker;
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use crate::node::backend::NodeBackend;
-use crate::node::{CloudAgentView, Node, NodeOptions, NodeStatus, connect_name};
+use crate::node::{
+    CloudAgentView, ConnectRouteStatus, Node, NodeOptions, NodeStatus, PublicRoute, connect_name,
+};
 use crate::questions::{
     ConnectAnswer, ConnectApplied, ConnectDecision, ConnectEnd, PendingConnectCard,
 };
@@ -154,8 +157,14 @@ impl NodeFlows {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(data_dir)
         {
+            let node = Node::new(options);
+            let connect = test_connects()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(data_dir);
+            node.set_connect(connect);
             return Self {
-                node: Some(Arc::new(Node::new(options))),
+                node: Some(Arc::new(node)),
                 ..Self::default()
             };
         }
@@ -504,6 +513,8 @@ fn unix_now() -> u64 {
 
 type Epoch = [u8; 32];
 const NATIVE_ACCESS_READ_INTERVAL: Duration = Duration::from_secs(60);
+/// While the Agents page shows, the state of the Connect tunnel is compared this often.
+const TUNNEL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq, Eq)]
 struct NativeAccess {
@@ -525,6 +536,9 @@ pub struct RemoteSnapshot {
     pub status: Option<NodeStatus>,
     pub failure: Option<String>,
     pub agents: Vec<RemoteAgent>,
+    /// Funnel or Connect, never both. `None`: the owner chose none and remote access is off.
+    pub route: Option<PublicRoute>,
+    pub connect: Option<ConnectRouteStatus>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -557,6 +571,8 @@ struct NativeNode {
     read_at: Option<Instant>,
     read_revision: u64,
     retry_revision: u64,
+    /// The tunnel as the shell last heard of it: it changes without a read.
+    tunnel: Option<(TunnelState, CertState)>,
 }
 
 impl NativeNode {
@@ -585,6 +601,19 @@ impl NativeNode {
             read_at: None,
             read_revision: 0,
             retry_revision: 0,
+            tunnel: None,
+        }
+    }
+
+    /// Tell the shell when the tunnel or its certificate changed. Reads no network.
+    fn watch_tunnel(&mut self, node: &Node, waker: &Waker) {
+        let tunnel = node
+            .connect_status()
+            .tunnel
+            .map(|tunnel| (tunnel.state, tunnel.certificate));
+        if self.tunnel != tunnel {
+            self.tunnel = tunnel;
+            waker(Topic::Remote);
         }
     }
 
@@ -769,7 +798,26 @@ impl Host {
                     && native.stopping.is_none()
                     && node.serves() == epoch
             })
-            .and_then(|node| node.public_mcp_url());
+            .and_then(|node| node.remote_mcp_url());
+        let connect = self.node.node.as_ref().map(|node| node.connect_status());
+        let route = match self.node.node.as_ref().and_then(|node| node.public_route()) {
+            // Both routes run: name the one whose address the shell shows.
+            Some(PublicRoute::Both) => {
+                let on_connect = address.as_ref().is_some_and(|address| {
+                    connect
+                        .as_ref()
+                        .and_then(|connect| connect.public_name.as_ref())
+                        .is_some_and(|name| *address == format!("https://{name}/mcp"))
+                });
+                Some(if on_connect {
+                    PublicRoute::Connect
+                } else {
+                    PublicRoute::Funnel
+                })
+            }
+            None if target.route_on => Some(PublicRoute::Funnel),
+            route => route,
+        };
         RemoteSnapshot {
             available,
             unlocked: true,
@@ -780,6 +828,8 @@ impl Host {
             status,
             failure: native.failed.as_ref().map(|(message, _)| message.clone()),
             agents,
+            route,
+            connect,
         }
     }
 
@@ -868,7 +918,11 @@ impl Host {
         }
         native.read(&vault, target.route_on, &self.waker);
         schedule(NATIVE_ACCESS_READ_INTERVAL);
+        native.watch_tunnel(node, &self.waker);
         if node.is_running() {
+            if native.tunnel.is_some() && control.page_visible.load(Ordering::SeqCst) {
+                schedule(TUNNEL_WATCH_INTERVAL);
+            }
             if native
                 .maintained_at
                 .is_none_or(|at| at.elapsed() >= MAINTAIN_INTERVAL)
@@ -999,7 +1053,53 @@ impl RemoteRequest {
         self.control.current(self.revision) && with_epoch(&self.vault, self.epoch, |_| ()).is_some()
     }
 
-    pub fn on(self, prompt: &Arc<OwnerPrompt>) -> Result<(), NodeError> {
+    /// Refuse Connect without an account: it would only turn a working Funnel off.
+    fn check_route(&self, route: PublicRoute) -> Result<(), NodeError> {
+        let node = self.control.node.as_ref().expect("request has a node");
+        if route != PublicRoute::Funnel && !node.connect_status().available {
+            return Err(NodeError::new(
+                "no_account",
+                "This Mac has no Apassy Connect account.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn save_route(&self, route: PublicRoute) -> Result<(), NodeError> {
+        self.control
+            .node
+            .as_ref()
+            .expect("request has a node")
+            .save_public_route(route)
+    }
+
+    /// Choose the public route. Remote access stays on or off, so this needs no owner
+    /// check: turning it on needed one, and each agent still asks the owner. A running
+    /// node starts again on the new route.
+    pub fn choose(&self, route: PublicRoute) -> Result<(), NodeError> {
+        self.check_route(route)?;
+        with_epoch(&self.vault, self.epoch, |_| {
+            if !self.control.current(self.revision) {
+                return Err(changed());
+            }
+            self.save_route(route)?;
+            self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .ok_or_else(changed)??;
+        self.control.refresh();
+        Ok(())
+    }
+
+    /// Turn remote access on, on `route` when the owner chose one.
+    pub fn on(
+        self,
+        prompt: &Arc<OwnerPrompt>,
+        route: Option<PublicRoute>,
+    ) -> Result<(), NodeError> {
+        if let Some(route) = route {
+            self.check_route(route)?;
+        }
         let action = OwnerAction::TurnOnRemoteAccess;
         if prompt.busy() {
             return Err(NodeError::new("busy", "An owner check is active."));
@@ -1037,7 +1137,8 @@ impl RemoteRequest {
         self.set_route(true, |vault| {
             proof
                 .check(&action, &vault.epoch())
-                .map_err(|refusal| NodeError::new("changed", refusal.message()))
+                .map_err(|refusal| NodeError::new("changed", refusal.message()))?;
+            route.map_or(Ok(()), |route| self.save_route(route))
         })?;
         if let Some(seed) = proof.take_window_seed() {
             seed.apply();
@@ -1062,7 +1163,11 @@ impl RemoteRequest {
             let setting = vault.cloud_node_setting().map_err(|_| NodeError::new("vault_error", "Apassy cannot read the route setting."))?;
             vault.set_cloud_route_on(on).map_err(|_| NodeError::new("vault_error", "Apassy cannot save the route setting."))?;
             if setting.route_on != on {
-                let (operation, reason) = if on {
+                let connect = self.control.node.as_ref()
+                    .is_some_and(|node| node.public_route() == Some(PublicRoute::Connect));
+                let (operation, reason) = if on && connect {
+                    (crate::node::ACTIVITY_ROUTE_ON, "Remote access is on through Apassy Connect. Each remote run requires your approval.")
+                } else if on {
                     (crate::node::ACTIVITY_ROUTE_ON, "Remote access is on through Tailscale Funnel. Each remote run requires your approval.")
                 } else {
                     (crate::node::ACTIVITY_ROUTE_OFF, "Remote access is off. Remote agents cannot reach this Mac.")
@@ -1134,14 +1239,14 @@ impl RemoteRequest {
         }
         if let Some(node) = &self.control.node
             && node.serves() == Some(self.epoch)
-            && node.public_mcp_url().is_none()
+            && node.remote_mcp_url().is_none()
             && with_epoch(&self.vault, self.epoch, |vault| {
                 vault
                     .cloud_node_setting()
                     .is_ok_and(|setting| setting.route_on)
             }) == Some(true)
         {
-            // Funnel can fail while a separate route keeps the node running.
+            // The public route can fail while a separate route keeps the node running.
             self.control.route_revision.fetch_add(1, Ordering::SeqCst);
         }
         self.control.retry_revision.fetch_add(1, Ordering::SeqCst);
@@ -1155,6 +1260,29 @@ fn test_nodes() -> &'static std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOp
     static NODES: OnceLock<std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOptions>>> =
         OnceLock::new();
     NODES.get_or_init(Default::default)
+}
+
+#[cfg(debug_assertions)]
+type TestConnects = BTreeMap<std::path::PathBuf, crate::node::tunnel::ConnectSetup>;
+
+#[cfg(debug_assertions)]
+fn test_connects() -> &'static std::sync::Mutex<TestConnects> {
+    static CONNECTS: OnceLock<std::sync::Mutex<TestConnects>> = OnceLock::new();
+    CONNECTS.get_or_init(Default::default)
+}
+
+/// Give the node of [`register_test_remote_node`] a Connect account.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn register_test_remote_connect(
+    data_dir: &std::path::Path,
+    setup: crate::node::tunnel::ConnectSetup,
+) {
+    let old = test_connects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data_dir.to_owned(), setup);
+    assert!(old.is_none(), "test data directories must be unique");
 }
 
 /// Supply local fakes to the next core opened at the given test data directory.

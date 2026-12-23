@@ -4,6 +4,11 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Fixed
+
+- **Remote access through Apassy Connect on the Mac:** Agents › Remote has the choice **Connect through** again: **Apassy Connect** or **Tailscale Funnel**. The native Mac app had only Funnel. With Apassy Connect, cloud agents reach your Mac without Tailscale. It needs an account with a plan. If your plan is active and you did not use remote access before, Apassy Connect is selected. A route that you use now does not change by itself.
+- **Funnel is not permitted:** the message now has **Check Again** beside **Open Admin Console…**.
+
 ## [0.5.29] - 2026-12-23
 
 ### Added

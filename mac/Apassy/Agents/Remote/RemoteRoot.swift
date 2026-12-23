@@ -11,6 +11,8 @@ struct RemoteRoot: View, AppDomain {
     private static let domain = Domain()
 
     @Environment(RemoteModel.self) private var model: RemoteModel?
+    @Environment(AppRouter.self) private var router: AppRouter?
+    @Environment(\.devicesAccount) private var account
 
     static func start(_ context: DomainContext) {
         domain.model = RemoteModel(core: context.core)
@@ -31,13 +33,16 @@ struct RemoteRoot: View, AppDomain {
 
     var body: some View {
         if let model {
-            RemoteSection(model: model)
-                .onAppear { model.setPageVisible(true) }
-                .onDisappear {
-                    model.setPageVisible(false)
-                    let checkID = model.ownerCheck?.checkID
-                    Task { await model.cancel(checkID: checkID) }
-                }
+            RemoteSection(
+                model: model, planActive: account?.snapshot?.plan?.carriesRemoteAccess == true,
+                openConnect: { router?.openSettings(section: "connect") }
+            )
+            .onAppear { model.setPageVisible(true) }
+            .onDisappear {
+                model.setPageVisible(false)
+                let checkID = model.ownerCheck?.checkID
+                Task { await model.cancel(checkID: checkID) }
+            }
         }
     }
 
@@ -51,6 +56,8 @@ struct RemoteRoot: View, AppDomain {
 /// Agents that reach this Mac through remote access. They are separate from the agents of this Mac.
 struct RemoteSection: View {
     let model: RemoteModel
+    var planActive = false
+    var openConnect: () -> Void = {}
 
     private struct Removal {
         let agent: RemoteSnapshot.Agent
@@ -133,21 +140,25 @@ struct RemoteSection: View {
     }
 
     @ViewBuilder private func access(_ state: RemoteSnapshot) -> some View {
+        let route = state.shownRoute(planActive: planActive)
         HStack(alignment: .center, spacing: DS.s3) {
-            Text("Cloud agents can reach this Mac from the internet through Tailscale Funnel while the vault is unlocked. You approve each agent and each run.")
+            Text("Cloud agents can reach this Mac from the internet through \(route.title) while the vault is unlocked. You approve each agent and each run.")
                 .font(.callout)
                 .foregroundStyle(R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: DS.s2)
             Toggle("Remote access", isOn: Binding(
                 get: { state.routeOn },
-                set: { on in Task { await model.setEnabled(on) } }
+                set: { on in Task { await model.setEnabled(on, route: state.route == nil ? route : nil) } }
             ))
             .labelsHidden()
             .toggleStyle(.switch)
-            .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
+            .disabled(model.changing || (!state.routeOn && !state.canEnable(on: route)))
         }
         .modifier(RemoteRow())
+
+        divider
+        routeRow(state, route: route).modifier(RemoteRow())
 
         if state.starting || !state.loaded {
             divider
@@ -157,10 +168,16 @@ struct RemoteSection: View {
                     .font(.callout)
             }
             .modifier(RemoteRow())
-        } else if let problem = state.problem {
+        } else if let problem = state.problem(on: route) {
             divider
             problemRow(problem).modifier(RemoteRow())
-        } else if let address = state.address {
+        } else if route == .connect, let connect = state.connect, state.route == .connect,
+                  let line = connectLine(connect, routeOn: state.routeOn) {
+            divider
+            connectRow(connect, line: line).modifier(RemoteRow())
+        }
+        if state.problem(on: route) == nil, !state.starting, state.connect?.state != .notOnConnect || route == .funnel,
+           let address = state.address {
             divider
             HStack(spacing: DS.s2) {
                 VStack(alignment: .leading, spacing: DS.s1) {
@@ -183,6 +200,61 @@ struct RemoteSection: View {
         if let check = model.ownerCheck {
             divider
             ownerCheck(check).modifier(RemoteRow())
+        }
+    }
+
+    private func routeRow(_ state: RemoteSnapshot, route: RemoteSnapshot.Route) -> some View {
+        HStack(spacing: DS.s3) {
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text("Connect through").font(.callout)
+                if state.connect?.available != true, route == .funnel {
+                    Text("Apassy Connect needs an account and a plan, but no Tailscale.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(R9.mut)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: DS.s2)
+            if state.connect?.available != true, route == .funnel {
+                Button("Set Up Connect…", action: openConnect).fixedSize()
+            } else {
+                Picker("Connect through", selection: Binding(
+                    get: { route },
+                    set: { next in if next != route { Task { await model.choose(next) } } }
+                )) {
+                    ForEach(RemoteSnapshot.Route.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .disabled(model.changing)
+            }
+        }
+    }
+
+    /// What the owner must know about Connect. Nil: it works, and the address says the rest.
+    private func connectLine(_ connect: RemoteSnapshot.Connect, routeOn: Bool) -> String? {
+        if !connect.available { return "This Mac has no Apassy Connect account." }
+        return switch connect.state {
+        case .notOnConnect: "Your Apassy Connect account has no plan for remote access."
+        case .connecting: "Connecting to Apassy Connect…"
+        case .reconnecting: "Reconnecting: \(connect.why ?? "Apassy Connect cannot be reached")."
+        case .on where !routeOn: "This Mac is connected to Apassy Connect. Turn on remote access to let cloud agents reach it."
+        case .on: connect.certificate.map { "Agents cannot connect yet: \($0)." }
+        case .off: nil
+        }
+    }
+
+    private func connectRow(_ connect: RemoteSnapshot.Connect, line: String) -> some View {
+        HStack(spacing: DS.s2) {
+            if connect.available, connect.state == .connecting { ProgressView().controlSize(.small) }
+            Text(line)
+                .font(.callout)
+                .foregroundStyle(connect.state == .notOnConnect ? R9.bad : R9.mut)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: DS.s2)
+            if connect.state == .notOnConnect {
+                Button("Open Connect Settings…", action: openConnect).fixedSize()
+            }
         }
     }
 
@@ -255,16 +327,23 @@ struct RemoteSection: View {
         case .notInstalled:
             Link("Get Tailscale…", destination: URL(string: "https://tailscale.com/download/mac")!)
         case .policy:
-            Link("Open Admin Console…", destination: adminURL(problem.link))
+            HStack(spacing: DS.s2) {
+                Link("Open Admin Console…", destination: adminURL(problem.link))
+                checkAgain
+            }
         case .portTaken where problem.alternative != nil:
             if let port = problem.alternative {
                 Button("Use Port \(String(port))") { Task { await model.retry(port: port) } }
                     .disabled(model.changing)
             }
         default:
-            Button("Check Again") { Task { await model.retry() } }
-                .disabled(model.changing)
+            checkAgain
         }
+    }
+
+    private var checkAgain: some View {
+        Button("Check Again") { Task { await model.retry() } }
+            .disabled(model.changing)
     }
 
     private func adminURL(_ link: String?) -> URL {
@@ -273,6 +352,15 @@ struct RemoteSection: View {
             return url
         }
         return URL(string: "https://login.tailscale.com/admin/acls/file")!
+    }
+}
+
+private extension RemoteSnapshot.Route {
+    var title: String {
+        switch self {
+        case .connect: "Apassy Connect"
+        case .funnel: "Tailscale Funnel"
+        }
     }
 }
 

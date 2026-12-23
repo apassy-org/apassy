@@ -13,7 +13,7 @@ private struct RemotePreview: View {
                     Text(state.rawValue).tag(state)
                 }
             }
-            if let model { RemoteSection(model: model) }
+            if let model { RemoteSection(model: model, planActive: true) }
         }
         .padding(DS.s3)
         .frame(width: 520, height: 300)

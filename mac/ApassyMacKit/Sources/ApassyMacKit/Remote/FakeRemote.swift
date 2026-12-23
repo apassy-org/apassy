@@ -13,6 +13,7 @@ public enum FakeRemote {
     public enum State: String, CaseIterable, Identifiable, Sendable {
         case unavailable, locked, loading, off, starting, on, onWithAgent, onWithThreeAgents, onWithTenAgents
         case notInstalled, notConnected, policy, portTaken, httpsPublic, failed, offWithAgent
+        case connectOff, connectStarting, connectCertificate, connectOn, connectReconnecting, connectNoPlan, connectNoAccount
 
         public var id: String { rawValue }
     }
@@ -20,8 +21,20 @@ public enum FakeRemote {
     static func snapshot(
         _ state: State, unlocked: Bool = true, agents override: [RemoteSnapshot.Agent]? = nil
     ) -> RemoteSnapshot {
-        let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .policy, .portTaken, .httpsPublic, .failed].contains(state)
-        let running = [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
+        let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .policy, .portTaken, .httpsPublic, .failed,
+                  .connectStarting, .connectCertificate, .connectOn, .connectReconnecting, .connectNoPlan, .connectNoAccount].contains(state)
+        let onConnect = [.connectCertificate, .connectOn, .connectReconnecting].contains(state)
+        let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
+        let connect: RemoteSnapshot.Connect? = switch state {
+        case .connectOff: .init(available: true, state: .on)
+        case .connectStarting: .init(available: true, state: .connecting)
+        case .connectCertificate: .init(available: true, state: .on, certificate: "the certificate is on its way")
+        case .connectOn: .init(available: true, state: .on)
+        case .connectReconnecting: .init(available: true, state: .reconnecting, why: "the connection to Apassy Connect ended")
+        case .connectNoPlan: .init(available: true, state: .notOnConnect)
+        case .connectNoAccount: .init(available: false, state: .notOnConnect)
+        default: nil
+        }
         let problem: RemoteSnapshot.Problem? = switch state {
         case .notInstalled: .init(kind: .notInstalled)
         case .notConnected: .init(kind: .notConnected)
@@ -45,8 +58,10 @@ public enum FakeRemote {
         return RemoteSnapshot(
             available: state != .unavailable, unlocked: unlocked && state != .locked,
             routeOn: on, starting: state == .starting, running: running, loaded: state != .loading,
-            address: running ? "https://mac.example.ts.net:8443/mcp" : nil,
-            problem: problem, agents: override ?? agents
+            address: running ? (onConnect ? "https://k7m2q4x3ca.node.example.test/mcp" : "https://mac.example.ts.net:8443/mcp") : nil,
+            problem: problem, agents: override ?? agents,
+            route: connect != nil ? .connect : on ? .funnel : nil,
+            connect: connect ?? .init(available: true, state: .off)
         )
     }
 
@@ -79,6 +94,13 @@ public enum FakeRemote {
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
+            await fake.register(op: "remote_route") { [self] fake, data in
+                let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
+                let on = FakeRemote.snapshot(state).routeOn
+                state = request.route == .connect ? (on ? .connectOn : .connectOff) : (on ? .on : .off)
+                fake.emit(topics: ["remote"])
+                return try fake.success(EmptyResult())
+            }
             await fake.register(op: "remote_agent_remove") { [self] fake, data in
                 let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
                 guard agents.contains(where: { $0.id == request.id }) else {
@@ -94,7 +116,9 @@ public enum FakeRemote {
                 return try fake.success(EmptyResult())
             }
             await fake.register(op: "remote_on") { fake, _ in try fake.success(EmptyResult()) }
-            await fake.registerCallGate(op: "remote_on") { [self] fake, _ in
+            await fake.registerCallGate(op: "remote_on") { [self] fake, data in
+                let chosen = try JSONDecoder().decode(RemoteRequest.self, from: data).route
+                let route = chosen ?? FakeRemote.snapshot(state).route
                 guard active == nil else { return try fake.failure("busy", "An owner check is active.") }
                 next += 1
                 let id = "remote-\(next)"
@@ -127,7 +151,7 @@ public enum FakeRemote {
                 guard fake.syntheticSessionRevision == revision, outcome == .passed || outcome == .passphrase else {
                     return try fake.failure("cancelled", "The owner check ended.")
                 }
-                state = .on
+                state = route == .connect ? .connectOn : .on
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }

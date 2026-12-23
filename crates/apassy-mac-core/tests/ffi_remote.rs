@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use apassy::host::node::register_test_remote_node;
+use apassy::host::node::{register_test_remote_connect, register_test_remote_node};
 use apassy::node::NodeOptions;
 use apassy::node::backend::{
     AuditRow, CatalogItem, CreatedAgent, NewCloudAgent, NodeAgentId, NodeBackend, NodeConfig,
@@ -19,6 +19,7 @@ use apassy::node::backend::{
 };
 use apassy::node::funnel::{CliOutput, TailscaleCli};
 use apassy::node::master_key::NoKeychain;
+use apassy::node::tunnel::{ConnectSetup, Failure, TunnelAuth};
 use apassy::vault::Vault;
 use apassy_mac_core::{
     ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
@@ -751,4 +752,161 @@ fn tailnet_running_with_refused_funnel_has_no_public_address() {
         fx.cli.2.lock().unwrap().is_some(),
         "The fake tailnet route started"
     );
+}
+
+const CONNECT_ADDRESS: &str = "https://aaaaaaaaaa.node.example.test/mcp";
+
+/// An account whose Connect registers the node and closes every other request.
+struct FakeConnect(String);
+
+impl FakeConnect {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                if !head.starts_with("POST /v1/tunnel/nodes ") {
+                    continue;
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let answer = json!({"ok": true, "result": {
+                    "node_id": "node_aaaaaaaaaa", "account_id": "acc_aaaaaaaaaa",
+                    "device_id": "dev_aaaaaaaaaa", "name": request["name"],
+                    "pin": request["pin"], "public_name": "aaaaaaaaaa.node.example.test",
+                    "online": false, "created_at": 1_790_000_000u64,
+                }})
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            }
+        });
+        Self(origin)
+    }
+}
+
+impl TunnelAuth for FakeConnect {
+    fn origin(&self) -> String {
+        self.0.clone()
+    }
+    fn with_token(&self, call: &mut dyn FnMut(&str) -> Result<(), Failure>) -> Result<(), Failure> {
+        call("tok-synthetic")
+    }
+    fn entitled(&self) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn has_account(&self) -> bool {
+        true
+    }
+    fn device_id(&self) -> Option<String> {
+        None
+    }
+    fn sign_out(&self) {}
+}
+
+fn add_connect(fx: &Fixture) {
+    let mut setup = ConnectSetup::new(Arc::new(FakeConnect::start()));
+    setup.acme = None;
+    setup.zone = "node.example.test".into();
+    register_test_remote_connect(fx.dir.path(), setup);
+}
+
+#[test]
+fn connect_replaces_a_refused_funnel_and_funnel_comes_back_on_request() {
+    let fx = Fixture::new(true, false, 0);
+    add_connect(&fx);
+    fx.cli.3.store(true, Ordering::SeqCst);
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    let refused = handle.wait_remote(|state| state["problem"]["kind"] == "policy");
+    assert_eq!(refused["route"], "funnel");
+    assert_eq!(refused["connect"]["available"], true);
+    assert_eq!(refused["connect"]["state"], "off");
+
+    // Funnel would work now: the choice, not the refusal, keeps it off.
+    fx.cli.3.store(false, Ordering::SeqCst);
+    handle.ok(json!({"op":"remote_route", "route":"connect"}));
+    let state = handle.wait_remote(|state| state["address"].is_string());
+    assert_eq!(state["address"], CONNECT_ADDRESS);
+    assert_eq!(state["route"], "connect");
+    assert_eq!(state["route_on"], true);
+    assert!(state["problem"].is_null(), "{state}");
+    assert!(!fx.funnel());
+
+    handle.ok(json!({"op":"remote_route", "route":"funnel"}));
+    let state =
+        handle.wait_remote(|state| state["address"] == format!("https://{DNS}:8443/mcp").as_str());
+    assert_eq!(state["route"], "funnel");
+    assert_eq!(state["connect"]["state"], "off");
+    assert!(fx.funnel());
+}
+
+#[test]
+fn the_first_turn_on_saves_its_route_after_the_owner_check() {
+    let fx = Fixture::new(false, false, 0);
+    add_connect(&fx);
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    let off = handle.wait_remote(|state| state["loaded"] == true);
+    assert!(off["route"].is_null());
+
+    for (outcome, ok) in [("cancelled", false), ("passed", true)] {
+        thread::scope(|scope| {
+            let response =
+                scope.spawn(|| handle.call(json!({"op":"remote_on", "route":"connect"})));
+            let check = next_check(&client.events);
+            handle.ok(json!({
+                "op":"owner_check_finish", "check_id":check["check_id"], "outcome":outcome
+            }));
+            assert_eq!(response.join().unwrap()["ok"], ok);
+        });
+        if !ok {
+            assert!(handle.remote()["route"].is_null());
+        }
+    }
+    let state = handle.wait_remote(|state| state["address"].is_string());
+    assert_eq!(state["address"], CONNECT_ADDRESS);
+    assert!(!fx.funnel());
+
+    // Off for cloud agents: the owner's devices keep the route.
+    handle.ok(json!({"op":"remote_off"}));
+    let state = handle.wait_remote(|state| state["route_on"] == false);
+    assert_eq!(state["route"], "connect");
+    assert!(state["address"].is_null());
+}
+
+#[test]
+fn connect_without_an_account_is_refused_and_keeps_funnel() {
+    let fx = Fixture::new(true, false, 0);
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    handle.wait_remote(|state| state["address"].is_string());
+    let refused = handle.call(json!({"op":"remote_route", "route":"connect"}));
+    assert_eq!(refused["error"]["code"], "no_account");
+    assert_eq!(handle.remote()["route"], "funnel");
+    assert!(fx.funnel());
+    assert_eq!(fx.stops(), 0);
 }

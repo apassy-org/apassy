@@ -74,6 +74,61 @@ import Testing
 }
 
 @MainActor
+@Test func RemoteRouteFollowsTheChoiceOfTheOwner() async throws {
+    let fake = await FakeRemote.transport(.policy)
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    #expect(model.snapshot?.route == .funnel)
+    await model.choose(.connect)
+    #expect(model.snapshot?.route == .connect)
+    #expect(model.snapshot?.routeOn == true)
+    #expect(model.snapshot?.problem == nil)
+    await model.choose(.funnel)
+    #expect(model.snapshot?.route == .funnel)
+}
+
+@MainActor
+@Test func RemoteFirstTurnOnSendsTheShownRoute() async throws {
+    let fake = await FakeRemote.transport(.off)
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    let route = try #require(model.snapshot?.shownRoute(planActive: true))
+    let enabled = Task { await model.setEnabled(true, route: route) }
+    let check = try await remoteCheck(model)
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await enabled.value
+    #expect(model.snapshot?.route == .connect)
+    #expect(model.snapshot?.running == true)
+}
+
+@Test func RemoteShownRouteNeedsAnAccountAndAPlan() {
+    let off = FakeRemote.snapshot(.off)
+    #expect(off.route == nil)
+    #expect(off.shownRoute(planActive: true) == .connect)
+    #expect(off.shownRoute(planActive: false) == .funnel)
+    #expect(FakeRemote.snapshot(.policy).shownRoute(planActive: true) == .funnel, "A saved choice stays.")
+
+    // Connect does not need Tailscale.
+    let missing = FakeRemote.snapshot(.notInstalled)
+    #expect(missing.problem(on: .funnel)?.kind == .notInstalled)
+    #expect(missing.problem(on: .connect) == nil)
+    #expect(!missing.canEnable(on: .funnel))
+    #expect(missing.canEnable(on: .connect))
+    #expect(FakeRemote.snapshot(.failed).problem(on: .connect)?.kind == .failed)
+    #expect(!FakeRemote.snapshot(.connectNoPlan).canEnable(on: .connect))
+    #expect(!FakeRemote.snapshot(.connectNoAccount).canEnable(on: .connect))
+}
+
+@Test func RemoteSnapshotReadsTheRouteOfTheCore() throws {
+    let json = #"{"available":true,"unlocked":true,"route_on":true,"starting":false,"running":true,"loaded":true,"address":"https://a.example.test/mcp","problem":null,"agents":[],"route":"connect","connect":{"available":true,"state":"not_on_connect","why":null,"certificate":null}}"#
+    let state = try JSONDecoder().decode(RemoteSnapshot.self, from: Data(json.utf8))
+    #expect(state.route == .connect)
+    #expect(state.connect == .init(available: true, state: .notOnConnect))
+}
+
+@MainActor
 private func remoteCheck(_ model: RemoteModel, method: OwnerCheck.Method = .touchID) async throws -> OwnerCheck {
     let deadline = ContinuousClock.now + .seconds(2)
     while ContinuousClock.now < deadline {

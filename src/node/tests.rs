@@ -2327,3 +2327,70 @@ fn a_connect_route_beside_funnel_keeps_funnel_and_a_stop_ends_the_tunnel() {
         "a stop ends the tunnel"
     );
 }
+
+/// The owner chose Connect alone: Funnel stays off, also while Tailscale is connected.
+#[test]
+fn connect_alone_serves_remote_agents_without_funnel() {
+    use super::PublicRoute;
+    let fx = fixture();
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(RegisteringConnect::start()));
+    setup.acme = None;
+    setup.zone = "node.example.test".to_owned();
+    fx.node.set_connect(Some(setup));
+    assert_eq!(fx.node.public_route(), None);
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    assert!(fx.node.connect_route_on());
+    fx.running();
+    assert_eq!(
+        fx.state().public_url,
+        "https://aaaaaaaaaa.node.example.test"
+    );
+    assert!(fx.state().public_origins.is_empty());
+    assert!(
+        !fx.cli
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("funnel --bg")),
+        "Connect alone never turns Funnel on"
+    );
+    let status = fx.node.status(&fx.vault);
+    assert_eq!(status.problem, None);
+    assert_eq!(
+        status.url.as_deref(),
+        Some("https://aaaaaaaaaa.node.example.test/mcp")
+    );
+    fx.node.stop();
+}
+
+/// Without an account the chosen Connect route fails. Funnel does not take its place.
+#[test]
+fn connect_alone_without_an_account_does_not_fall_back_to_funnel() {
+    use super::PublicRoute;
+    let fx = fixture();
+    fx.node.set_connect(Some(connect_setup(false)));
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "connect_no_account", "{failure}");
+    assert!(
+        !fx.cli
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("funnel --bg"))
+    );
+}
+
+#[test]
+fn the_public_route_is_one_saved_choice() {
+    use super::PublicRoute;
+    let fx = fixture();
+    for route in [PublicRoute::Funnel, PublicRoute::Connect, PublicRoute::Both] {
+        fx.node.save_public_route(route).unwrap();
+        assert_eq!(fx.node.public_route(), Some(route));
+        assert_eq!(fx.node.connect_route_on(), route != PublicRoute::Funnel);
+    }
+    // The switch of the other shells is Connect beside Funnel.
+    fx.node.set_connect_route(true).unwrap();
+    assert_eq!(fx.node.public_route(), Some(PublicRoute::Both));
+    fx.node.set_connect_route(false).unwrap();
+    assert_eq!(fx.node.public_route(), None);
+}
