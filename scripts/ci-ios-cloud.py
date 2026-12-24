@@ -24,6 +24,13 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True, timeout=60).split()
 
 
+def changes_app(base, head):
+    """The pull request changes the iPhone app. Not a `paths` filter of the workflow: GitHub
+    reads only the first files of a large pull request, and the check would then be absent."""
+    return bool(git('diff', '--name-only', '--no-renames', f'{base}...{head}', '--',
+                    *FILES, ':(exclude,glob)**/*.md'))
+
+
 def same_files(base, head):
     """The commits of the pull request with the iPhone files of `head`, newest first."""
     def files(commit):
@@ -85,6 +92,9 @@ def main():
         return json.loads(subprocess.check_output(
             ['gh', 'api', f'repos/{args.repository}/{path}'], timeout=30))
 
+    if not changes_app(args.base, args.head):
+        print('This pull request does not change the iPhone app.')
+        return 0
     commits = same_files(args.base, args.head)
     print('Commits with these iPhone files: ' + ' '.join(commit[:8] for commit in commits))
     return wait(commits, get, args.minutes * 60, 60)

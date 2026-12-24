@@ -98,6 +98,14 @@ class SameFilesTests(unittest.TestCase):
             docs = commit('docs/a', '1')
             with mock.patch.object(cloud, 'git', lambda *args: git(*args).split()):
                 self.assertEqual(cloud.same_files(base, docs), [docs, app])
+                self.assertTrue(cloud.changes_app(base, docs))
+                self.assertFalse(cloud.changes_app(app, docs))
+                notes = commit('ios/README.md', '1')
+                self.assertFalse(cloud.changes_app(app, notes))
+                # main moves on with another iPhone file: not a change of this pull request.
+                git('checkout', '-qb', 'main2', app)
+                other = commit('ios/b', '1')
+                self.assertFalse(cloud.changes_app(other, docs))
 
 
 class WorkflowTests(unittest.TestCase):
@@ -108,6 +116,7 @@ class WorkflowTests(unittest.TestCase):
         hook = (ROOT / 'ios/ApassyCompanion/ci_scripts/ci_post_clone.sh').read_text()
         self.assertIn('workflow="Apassy iOS tests"', hook)
         self.assertIn('Apassy iOS tests', cloud.CLOUD[1])
+        self.assertNotIn('    paths:', (ROOT / '.github/workflows/ios-cloud.yml').read_text())
 
 
 if __name__ == '__main__':

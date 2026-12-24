@@ -21,7 +21,9 @@ Macs: they took 24 of its 37 minutes, and Xcode Cloud ran the same tests anyway.
 then, for example for `e6d30c91` with 141 changed iPhone files. The workflow `ios-cloud.yml`
 therefore waits up to 50 minutes on Linux for the result on a ready pull request, and fails
 without a green one. The result of an earlier commit counts when `ios/` and
-`scripts/build-ios-core.sh` are the same. When there is no Xcode Cloud result:
+`scripts/build-ios-core.sh` are the same, also after a change of other Rust code: the UI tests
+use the preview vault, and `ios-models` tests the real core on each push. When there is no
+Xcode Cloud result:
 
 1. Start `Apassy iOS tests` for the branch in App Store Connect, or run
    `gh workflow run ios-ui-tests.yml --ref BRANCH`.
