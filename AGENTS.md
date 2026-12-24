@@ -31,9 +31,12 @@
 - Open each pull request as a draft (`gh pr create --draft`) and keep it a draft
   while you still push fixes. Mark it ready (`gh pr ready`) when the work is
   complete; that runs the full suite, macOS test groups included.
-- A draft run skips the macOS test groups because the account has five macOS
-  runners for all runs. A green draft run is not a green PR: merge only after the
+- A draft run skips the macOS jobs `macos`, `extension` and `tests` because macOS
+  runners are scarce. A green draft run is not a green PR: merge only after the
   run of the ready PR succeeds.
+- GitHub cancels a macOS job that gets no runner ("not acquired by Runner"). That is
+  not a failure of the code. `ci-rerun.yml` reruns such jobs of the newest CI run, up
+  to six attempts; do not rerun them by hand before that.
 - CI runs the Rust tests with cargo-nextest (`.config/nextest.toml`): each test in
   its own process, several at a time. Run them the same way:
   `cargo nextest run --all-features --all-targets` and

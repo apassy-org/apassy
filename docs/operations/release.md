@@ -390,10 +390,16 @@ CI runs the quality checks, advisory check, and test groups at the same time.
 macOS uses two test groups. Linux uses four.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
 A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
-A run of a draft pull request uses two: it skips the macOS test groups, and so records no evidence for main (below).
+A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-app`.
+A run of a draft pull request uses only these two, when they apply, and so records no evidence for main (below).
+`extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries, the fifth macOS job.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
 Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.
+
+Since November 2026 GitHub has had [too few arm64 Macs](https://github.com/orgs/community/discussions/211885): it cancels a job that gets no runner, usually after 15 minutes, with "The job was not acquired by Runner of type hosted even after multiple attempts". From 23 to 24 December 2026, 30 of 100 macOS job attempts here ended this way, each while the account had a free place.
+The workflow `ci-rerun.yml` reruns these jobs, after a failed CI run and every 20 minutes. It acts only when no other job of the run failed or was cancelled, on the newest run of an open pull request or of a push to `main`, and for up to six attempts. It never reruns Release. GitHub may not start Release after an automatic rerun of a `main` run turns green. When Release is missing for a release commit, start it by hand with the `ci_run_id` of that run. To see its decisions without a rerun: `python3 scripts/ci-rerun-unassigned.py --repository apassy-org/apassy --dry-run`.
+
 The existing `macos` and `linux` checks remain. Release waits for the complete CI workflow to succeed.
 
 The test groups run the Rust tests of the apassy package with [cargo-nextest](https://nexte.st), version 0.9.150, which `scripts/ci-install-nextest.sh` installs after it checks the SHA-256 of the release archive.
@@ -446,21 +452,24 @@ whose head repository is this repository. The new `reuse-pr` job records
 `github.sha` (the synthetic PR merge commit), its Git tree, PR head, run ID, and
 attempt in a seven-day `ci-tested-tree-RUN-ATTEMPT` artifact, schema 2 with
 `"suite": "full"`. Only a run of a ready (not draft) PR records it; a draft run
-skips the macOS test groups and records nothing. Recording happens in
-the PR run itself; that entire run must subsequently succeed. The lookup checks
+skips macOS jobs and records nothing. Recording happens in
+the PR run itself; that entire run must subsequently succeed. After "Re-run failed
+jobs", the evidence of an earlier attempt counts, because every attempt tests the same
+commit; the newest evidence of the run is used. The lookup checks
 the exact workflow ID/path, run and attempt, GitHub's artifact SHA-256 digest,
 and the tested commit's tree and merge parent through the Git API. The tested
 tree must equal `git rev-parse HEAD^{tree}` on the main push. PR head SHA alone
 is never evidence of what was tested.
 
-A draft PR run skips the macOS test groups; it is never evidence. Missing, expired,
+A draft PR run skips macOS jobs; it is never evidence. Missing, expired,
 malformed, ambiguous, failed, fork, or API evidence runs the full suite. The lookup
-reads every CI run of the PR head: it ignores cancelled runs and draft runs without
-evidence, and every other run must have succeeded. Exactly one run with evidence must
+reads every CI run of the PR head: it ignores cancelled runs, runs in which the only
+problem was a job without a runner, and draft runs without evidence, and every other
+run must have succeeded. Exactly one run with evidence must
 remain; multiple associated PRs or several full runs are conservatively treated as
 ambiguous. A changed main tree also runs the full suite.
 Existing job names stay stable; reused jobs show as skipped, and the successful
-push run remains the Release gate. The lookup job alone adds `actions: read`.
+push run remains the Release gate. The lookup job alone adds `actions: read` and `checks: read`.
 Its summary links the reuse decision to the source run ID and exact tree.
 
 The main push always runs `release-binaries`. Its binaries embed

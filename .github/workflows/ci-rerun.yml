@@ -1,0 +1,41 @@
+name: CI rerun
+
+# GitHub cancels a macOS job when no hosted runner takes it, usually after 15 minutes.
+# This workflow reruns such jobs of CI, and no others: a failed test is never repeated.
+# It never reruns Release. Rules and limits: scripts/ci-rerun-unassigned.py.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  # The end of an automatic rerun may not start a workflow_run event, because the
+  # token of a workflow started that rerun. The schedule finds these runs.
+  schedule:
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-rerun
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      # The code of main, never of the pull request: this job can start workflows.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Rerun the jobs that got no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-rerun-unassigned.py
