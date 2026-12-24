@@ -106,7 +106,7 @@ struct JoinModelTests {
 
     @Test("the approvals instructions name the place of the Mac today, not the Wi-Fi Pair…")
     func approvalsInstructions() {
-        #expect(JoinModel.approvalsInstructions.contains("Settings › Devices › Add a Device…"))
+        #expect(JoinModel.approvalsInstructions.contains("Settings › Devices › Add Device…"))
         #expect(!JoinModel.approvalsInstructions.contains("Add an iPhone or a Mac"))
         #expect(!JoinModel.approvalsInstructions.contains("Pair…"))
         #expect(JoinModel.approvalsICloudNote.contains("Connect this iPhone"))
@@ -262,14 +262,18 @@ struct JoinModelTests {
         #expect(!fixture.model.offersICloud)
         #expect(try await fixture.service.info().join == nil)
 
-        // A join for the vault keeps the core's message and offers only a new code.
+        // A join for the vault: the code is for requests, and only a new code is offered.
         let vault = Fixture()
         await vault.service.failNextJoin(VaultError(.relayEmpty, "The relay has no copy of this vault yet."))
         vault.model.handleCode(link)
         await vault.model.start()
         #expect(!vault.model.offersICloud)
-        guard case .failed(_, let message) = vault.model.step else { Issue.record("no failure"); return }
-        #expect(message == "The relay has no copy of this vault yet.")
+        #expect(
+            vault.model.step
+                == .failed(
+                    title: "This code is for requests",
+                    message:
+                        "It does not add a vault. Open the vault first, then choose Connect this iPhone in Requests."))
         vault.model.startAgain()
         #expect(vault.model.step == .scan)
     }
@@ -427,6 +431,84 @@ struct JoinModelTests {
         hosted.model.handleCode(link)
         await hosted.model.start()
         #expect(hosted.model.step == .failed(title: "The relay does not answer", message: "The relay cannot be reached."))
+    }
+
+    /// The same link with the route through Apassy Connect (node-pairing-v1 section 7a).
+    private static let dialLink = nodeLink + "&alt=wss://connect.example.test/v1/tunnel/dial/node_aaaaaaaaaa&node=node_aaaaaaaaaa"
+
+    @Test("a link with a Connect route names the failure of its dial; a link without one asks for Tailscale")
+    func nodeUnreachableThroughConnect() async {
+        #expect(VaultText.hasConnectRoute(Self.dialLink))
+        #expect(!VaultText.hasConnectRoute(Self.nodeLink))
+        let cases: [(String, ConnectDialState, String, Int)] = [
+            (Self.dialLink, .macOffline, "Your Mac is offline. Open Apassy there and unlock the vault.", 1),
+            (Self.dialLink, .notOnConnect, "Turn on Tailscale, or join the Connect account of your Mac in Settings.", 1),
+            (Self.dialLink, .unused, "Turn on Tailscale on this iPhone to reach your Mac, then try again.", 1),
+            // The state is of another link: this one never dials.
+            (Self.nodeLink, .macOffline, "Turn on Tailscale on this iPhone to reach your Mac, then try again.", 0),
+        ]
+        for (link, state, message, reads) in cases {
+            let fixture = Fixture()
+            await fixture.service.setConnectDial(route: false, state: state)
+            await fixture.service.failNextJoin(VaultError(.relayUnreachable, "The relay cannot be reached."))
+            fixture.model.handleCode(link)
+            await fixture.model.start()
+            #expect(fixture.model.step == .failed(title: "Your Mac does not answer", message: message))
+            #expect(await fixture.service.connectStatusReads() == reads)
+        }
+    }
+
+    @Test("while the Mac is awaited, the dial is read once for a silence, not at each poll")
+    func pollReadsTheDialOnce() async {
+        let fixture = Fixture()
+        let silent = VaultError(.relayUnreachable, "The relay cannot be reached.")
+        await fixture.service.setConnectDial(route: false, state: .macOffline)
+        await fixture.service.failJoinPolls(Array(repeating: silent, count: 5))
+        fixture.model.handleCode(Self.dialLink)
+        await fixture.model.start()
+        #expect(
+            await waitUntil {
+                fixture.model.waitNote == "Mac mini is offline. Open Apassy there and unlock the vault."
+            })
+        #expect(await waitUntil { fixture.model.step == .passphrase(team: "Personal") })
+        #expect(fixture.model.waitNote == nil)
+        #expect(await fixture.service.connectStatusReads() == 1)
+    }
+
+    // MARK: The scan of Settings › Apassy Connect
+
+    @Test("a requests code in the scan of the account sends nothing and names the right menu item")
+    func requestsCodeInTheAccountScan() async throws {
+        for scan in [false, true] {
+            for code in [link, Self.nodeLink, Self.dialLink] {
+                let fixture = Fixture(purpose: .account)
+                if scan { fixture.model.showScanner() }
+                fixture.model.handleCode(code)
+                #expect(fixture.model.step == (scan ? .scan : .instructions))
+                #expect(
+                    fixture.model.scanNote
+                        == "This code is for requests, not for your account. On your Mac, choose Add Device… › iPhone for Connect.")
+                // `start` has no code to send.
+                await fixture.model.start()
+                #expect(try await fixture.service.info().join == nil)
+                #expect(await fixture.service.attachedAnswerKey() == nil)
+                #expect(await fixture.service.connectLinks().isEmpty)
+            }
+        }
+        #expect(JoinModel.accountInstructions.contains("Settings › Devices › Add Device… › iPhone for Connect."))
+    }
+
+    @Test("the scan of the account takes the code of the account")
+    func accountCodeInTheAccountScan() async {
+        let fixture = Fixture(purpose: .account)
+        fixture.model.showScanner()
+        fixture.model.handleCode(Self.nodeLink)
+        fixture.model.handleCode(ConnectJoinModelTests.code)
+        #expect(fixture.model.scanNote == nil)
+        #expect(fixture.model.step == .name(link: ConnectJoinModelTests.code))
+        await fixture.model.start()
+        #expect(await fixture.service.connectLinks() == [ConnectJoinModelTests.code])
+        await fixture.model.cancel()
     }
 
     @Test("a node with another certificate than the pin of the link ends the join")

@@ -411,6 +411,9 @@ public actor PreviewVaultService: VaultService {
     /// Test support: make the next `joinStart` fail with `error`.
     public func failNextJoin(_ error: VaultError) { store.nextJoinError = error }
 
+    /// Test support: make the next `joinPoll` calls fail with `errors`, in order.
+    public func failJoinPolls(_ errors: [VaultError]) { store.joinPollErrors = errors }
+
     /// The node and the pin of a device link with `&pin=` (node-pairing-v1 section 5), as the
     /// core reads them, without its checks: synthetic links only.
     static func node(of link: String) -> (NodeInfo?, String?) {
@@ -433,6 +436,7 @@ public actor PreviewVaultService: VaultService {
 
     public func joinPoll() async throws -> JoinInfo {
         guard var info = store.join else { throw VaultError(.invalidInput, "No join waits.") }
+        if !store.joinPollErrors.isEmpty { throw store.joinPollErrors.removeFirst() }
         store.joinPolls += 1
         if store.joinPolls >= 2 { info.state = .ready }
         store.join = info

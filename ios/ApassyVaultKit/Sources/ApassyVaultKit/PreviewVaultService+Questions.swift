@@ -56,6 +56,10 @@ public struct PreviewQuestions: Sendable {
     var pushToken: Data?
     var attach: AttachInfo?
     var attachPolls = 0
+    /// Test support: the next `joinAttach` fails with this error.
+    var nextAttachError: VaultError?
+    /// Test support: the next `joinAttachPoll` calls fail with these errors, in order.
+    var attachPollErrors: [VaultError] = []
     /// The next `questionAnswer` fails with this error.
     var nextAnswerError: VaultError?
     var waits: [Bool] = []
@@ -207,6 +211,12 @@ extension PreviewVaultService {
 
     /// The answer key that the last `joinAttach` sent.
     public func attachedAnswerKey() -> Data? { questionsState.attachAnswerKey }
+
+    /// Test support: make the next `joinAttach` fail with `error`.
+    public func failNextAttach(_ error: VaultError) { questionsState.nextAttachError = error }
+
+    /// Test support: make the next `joinAttachPoll` calls fail with `errors`, in order.
+    public func failAttachPolls(_ errors: [VaultError]) { questionsState.attachPollErrors = errors }
 
     /// The answers that `questionAnswer` took, in order.
     public func sentAnswers() -> [PreviewQuestions.Sent] { questionsState.sent }
@@ -550,6 +560,10 @@ extension PreviewVaultService {
         guard !questionsState.enabled || questionsState.removed else {
             throw VaultError(.invalidInput, "This vault gets questions through the relay already.")
         }
+        if let error = questionsState.nextAttachError {
+            questionsState.nextAttachError = nil
+            throw error
+        }
         questionsState.attachPolls = 0
         questionsState.attachAnswerKey = answerKey
         let info = AttachInfo(
@@ -564,6 +578,7 @@ extension PreviewVaultService {
         guard var info = questionsState.attach else {
             throw VaultError(.invalidInput, "No connection waits. Scan the code of the Mac again.")
         }
+        if !questionsState.attachPollErrors.isEmpty { throw questionsState.attachPollErrors.removeFirst() }
         questionsState.attachPolls += 1
         if questionsState.attachPolls >= 2 {
             info.state = .attached

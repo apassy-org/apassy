@@ -167,7 +167,7 @@ struct ConnectSettingsView: View {
             } footer: {
                 Text(
                     canJoin
-                        ? "On your Mac, open Apassy › Settings › Devices › Add Device… › Mac or Linux Computer. That code adds this iPhone to the account too. Apassy Connect keeps only encrypted copies of your vaults."
+                        ? "\(JoinModel.accountPlace)."
                         : "Apassy Connect keeps only encrypted copies of your vaults.")
             }
             if isMember {
@@ -221,7 +221,7 @@ struct ConnectSettingsView: View {
 
     private var subtitle: String {
         if isMember { return status?.deviceName.map { "Listed as “\($0)”" } ?? "" }
-        if canJoin { return "Join the account of your Mac to sync through Apassy Connect." }
+        if canJoin { return "Reach your Mac without Tailscale." }
         if status != nil { return "Forget this iPhone below, then use a new code from your Mac." }
         return failed ? "Apassy could not read the account of this iPhone." : ""
     }
@@ -239,7 +239,7 @@ struct ConnectSettingsView: View {
         guard !root.isDemo else { return root.showNotAvailableInDemo() }
         close()
         root.addVault()
-        root.joinTeam()
+        root.joinTeam(purpose: .account)
     }
 
     private func load() async {

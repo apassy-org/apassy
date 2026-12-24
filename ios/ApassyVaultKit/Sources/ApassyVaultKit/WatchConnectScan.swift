@@ -34,7 +34,7 @@ public final class WatchConnectScan {
     public func receive(_ code: String, isReachable: Bool) {
         guard step == .scanning else { return }
         // The one classifier of every scanned code: the watch takes the device link of the Mac's
-        // "Add a Device…" with its handoff; each other kind says why it cannot.
+        // "Add Device…" with its handoff; each other kind says why it cannot.
         let classified = ApassyCode.classify(code)
         let link = code.trimmingCharacters(in: .whitespacesAndNewlines)
         if let problem = WatchConnectLink.problem(classified) {

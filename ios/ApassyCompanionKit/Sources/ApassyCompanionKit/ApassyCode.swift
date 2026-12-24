@@ -46,21 +46,21 @@ public enum ApassyCode: Equatable, Sendable {
 
     // MARK: Texts
 
-    /// Where the Mac makes the code of each kind today (`ADD_DEVICE` of the Mac's Settings ›
-    /// Devices).
-    public static let macPlace = "On your Mac, open Apassy › Settings › Devices › Add a Device…"
+    /// Where the Mac makes the code of each kind today: the menu "Add Device…" of its Settings ›
+    /// Devices.
+    public static let macPlace = "On your Mac, open Apassy › Settings › Devices › Add Device…"
 
     /// The one line for text that is not an Apassy code.
     public static let notApassyText = "This is not an Apassy code. \(macPlace)"
 
     /// A node pairing code is for a Mac; an iPhone joins with the Mac's device link.
     public static let nodePairingText =
-        "This code connects a Mac to a node. On your Mac, add this iPhone with “Add a Device…”, then scan that code."
+        "This code connects a Mac to a node. On your Mac, use Add Device…, then scan that code."
 
     /// The core's reason for a text with the prefix of a Connect code that is not one
     /// (`link_invalid` of `ios/ApassyCore/src/core/connect.rs`; a model test pins it to that file).
     public static let connectInvalidText =
-        "This code does not work: it was used, it expired, or it is not valid. On your Mac, open Apassy > Settings > Connect and make a new code with “Add a device…”."
+        "This code does not work: it was used, it expired, or it is not valid. On your Mac, open Apassy > Settings > Devices > Add Device… and make a new code."
 
     /// The text of a code that a scanner cannot use, or nil for a code that it takes.
     public var problem: String? {

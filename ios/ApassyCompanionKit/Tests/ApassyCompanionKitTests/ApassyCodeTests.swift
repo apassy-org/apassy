@@ -123,11 +123,11 @@ struct ApassyCodeTests {
         #expect(ApassyCode.classify(text, now: Self.now).problem == ApassyCode.notApassyText)
     }
 
-    @Test("the plain line names the Mac's Add a Device…")
+    @Test("the plain line names the Mac's Add Device…")
     func rejectionText() {
         #expect(
             ApassyCode.notApassyText
-                == "This is not an Apassy code. On your Mac, open Apassy › Settings › Devices › Add a Device…")
+                == "This is not an Apassy code. On your Mac, open Apassy › Settings › Devices › Add Device…")
         #expect(PairingLinkError.notAPairingLink.errorDescription == ApassyCode.notApassyText)
     }
 
@@ -139,10 +139,14 @@ struct ApassyCodeTests {
         ]
         let texts =
             errors.compactMap(\.errorDescription) + [
-                ApassyCode.notApassyText, ApassyCode.nodePairingText, CompanionError.linkExpired.errorDescription ?? "",
+                ApassyCode.notApassyText, ApassyCode.nodePairingText, ApassyCode.connectInvalidText,
+                CompanionError.linkExpired.errorDescription ?? "",
             ]
         for text in texts {
-            for gone in ["Pair an iPhone", "iPhone companion", "Pair…", "Apassy relay", "Add an iPhone or a Mac"] {
+            for gone in [
+                "Pair an iPhone", "iPhone companion", "Pair…", "Apassy relay", "Add an iPhone or a Mac", "Add a Device",
+                "Add a device", "Settings > Connect",
+            ] {
                 #expect(!text.contains(gone), "\(gone) in “\(text)”")
             }
         }

@@ -13,7 +13,7 @@ struct AddAppleWatchView: View {
     var body: some View {
         R9Form {
             Section {
-                numbered(1, "On your Mac, open Apassy › Settings › Devices › Add a Device…")
+                numbered(1, "On your Mac, open Apassy › Settings › Devices › Add Device… › Apple Watch for Requests")
                 numbered(2, "Scan the code with this iPhone.")
                 numbered(3, "Check the words on your watch and your Mac.")
             } footer: {

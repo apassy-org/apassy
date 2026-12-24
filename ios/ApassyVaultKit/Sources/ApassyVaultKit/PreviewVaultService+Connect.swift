@@ -23,6 +23,11 @@ struct PreviewConnect {
     var dialState: ConnectDialState = .unused
     /// Test support: the number of `connectForget` calls.
     var forgets = 0
+    /// Test support: the number of `connectStatus` calls.
+    var statusReads = 0
+    /// Test support: the next `connectStatus` waits with its answer for `releaseConnectStatus`.
+    var holdsStatus = false
+    var heldStatus: CheckedContinuation<Void, Never>?
 }
 
 extension PreviewVaultService {
@@ -68,6 +73,16 @@ extension PreviewVaultService {
     public func connectJoinCancel() async throws { connectState.join = nil }
 
     public func connectStatus() async throws -> ConnectStatus {
+        connectState.statusReads += 1
+        let status = currentConnectStatus()
+        if connectState.holdsStatus {
+            connectState.holdsStatus = false
+            await withCheckedContinuation { connectState.heldStatus = $0 }
+        }
+        return status
+    }
+
+    private func currentConnectStatus() -> ConnectStatus {
         guard let account = connectState.accountID else {
             return ConnectStatus(
                 state: .none, dialRoute: false, dialState: connectState.dialState, join: connectState.join)
@@ -120,6 +135,17 @@ extension PreviewVaultService {
     public func setConnectDial(route: Bool, state: ConnectDialState) {
         connectState.dialRoute = route
         connectState.dialState = state
+    }
+
+    /// Test support: the number of `connectStatus` calls.
+    public func connectStatusReads() -> Int { connectState.statusReads }
+
+    /// Test support: the next `connectStatus` keeps its answer until `releaseConnectStatus`.
+    public func holdNextConnectStatus() { connectState.holdsStatus = true }
+
+    public func releaseConnectStatus() {
+        connectState.heldStatus?.resume()
+        connectState.heldStatus = nil
     }
 
     /// Test support: the number of `connectForget` calls.

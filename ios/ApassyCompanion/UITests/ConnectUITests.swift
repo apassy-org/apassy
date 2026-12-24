@@ -35,7 +35,7 @@ final class ConnectUITests: XCTestCase {
         XCTAssertTrue(connect.waitForExistence(timeout: 15))
         connect.tap()
         XCTAssertTrue(app.textFields["Name of this iPhone"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add a Device…")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add Device…")).firstMatch.exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add an iPhone or a Mac…")).firstMatch.exists)
         XCTAssertFalse(app.textFields["Team code"].exists)
         capture(app, "iphone-connect-pairing")
@@ -43,7 +43,7 @@ final class ConnectUITests: XCTestCase {
     }
 
     /// "Approve agent runs" on the first screen points to the place where the Mac makes the code
-    /// now, "Add a Device…", never to the Wi-Fi "Pair…" that the Mac no longer has (review IOS-01).
+    /// now, "Add Device…", never to the Wi-Fi "Pair…" that the Mac no longer has (review IOS-01).
     func testApproveAgentRunsPointsToAddADeviceOnTheMac() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -52,7 +52,7 @@ final class ConnectUITests: XCTestCase {
         let approve = app.buttons["welcome.approve"]
         XCTAssertTrue(approve.waitForExistence(timeout: 15))
         approve.tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add a Device…")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Add Device…")).firstMatch.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Pair…")).firstMatch.exists)
         XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "iPhone companion")).firstMatch.exists)
         XCTAssertTrue(app.buttons["join.scan"].exists)

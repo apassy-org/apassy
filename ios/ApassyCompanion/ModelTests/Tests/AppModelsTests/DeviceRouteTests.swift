@@ -54,6 +54,7 @@ struct DeviceRouteTests {
         #expect(DevicesFooter.text(wifiPaired: true).hasSuffix("Runs of the Mac on Wi-Fi show on the same network."))
         for paired in [false, true] {
             #expect(!DevicesFooter.text(wifiPaired: paired).contains("Apassy relay"))
+            #expect(DevicesFooter.text(wifiPaired: paired).contains("Via your Mac, use Tailscale or Apassy Connect."))
         }
     }
 
@@ -103,5 +104,29 @@ struct DeviceRouteTests {
         #expect(
             DeviceRoute.tailscaleOffLine([node("a", "Mac mini"), node("b", "MacBook Pro")])
                 == "Turn on Tailscale on this iPhone to reach Mac mini and MacBook Pro.")
+        #expect(
+            DeviceRoute.tailscaleOffLine([node("a", "Mac mini"), node("b", "MacBook Pro"), node("c", "iMac")])
+                == "Turn on Tailscale on this iPhone to reach Mac mini, MacBook Pro, and iMac.")
+    }
+
+    @Test("the line takes the reason of the dial; with several Macs it does not say which one is offline")
+    func unreachableLine() {
+        func node(_ id: String, _ name: String?) -> UnreachableNode {
+            UnreachableNode(id: id, vaultName: id, nodeName: name)
+        }
+        func dial(_ state: ConnectDialState) -> ConnectStatus { ConnectStatus(state: .account, dialState: state) }
+        let two = [node("a", "Mac mini"), node("b", "MacBook Pro")]
+        #expect(DeviceRoute.unreachableLine([], connect: dial(.macOffline)) == nil)
+        #expect(DeviceRoute.unreachableLine(two, connect: nil) == DeviceRoute.tailscaleOffLine(two))
+        #expect(DeviceRoute.unreachableLine(two, connect: dial(.unused)) == DeviceRoute.tailscaleOffLine(two))
+        #expect(
+            DeviceRoute.unreachableLine([node("a", nil)], connect: dial(.macOffline))
+                == "Your Mac is offline. Open Apassy there and unlock the vault.")
+        #expect(
+            DeviceRoute.unreachableLine(two, connect: dial(.macOffline))
+                == "One of your Macs is offline. Open Apassy there and unlock the vault.")
+        #expect(
+            DeviceRoute.unreachableLine(two, connect: dial(.notOnConnect))
+                == "Apassy Connect does not reach Mac mini and MacBook Pro now. Turn on Tailscale.")
     }
 }

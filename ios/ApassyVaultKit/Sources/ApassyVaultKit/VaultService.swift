@@ -343,7 +343,7 @@ public protocol VaultService: Sendable {
 
     // 5.14 Apassy Connect (`Connect.swift`). The app only. This iPhone only joins an account of a
     // Mac and shows its plan; it never creates one or starts a purchase.
-    /// Ask to join the account of the code that "Add a device…" shows on the Mac.
+    /// Ask to join the account of the code that "Add Device…" shows on the Mac.
     func connectJoin(link: String, deviceName: String) async throws -> ConnectJoin
     /// Whether the Mac confirmed: `.confirmed` makes this iPhone a device of the account.
     func connectJoinPoll() async throws -> ConnectJoin

@@ -5,7 +5,7 @@ import SwiftUI
 ///
 /// The Mac makes no new Wi-Fi pairing codes (ADR 0028): the Wi-Fi pairing goes on only with a code
 /// that another scanner read (`hasScannedCode`). Without one, this screen offers "Connect this
-/// iPhone", the flow that takes the code of "Add a Device…" on the Mac.
+/// iPhone", the flow that takes the code of "Add Device…" on the Mac.
 struct WelcomeView: View {
     @Bindable var model: PairingModel
     @FocusState private var nameFocused: Bool

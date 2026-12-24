@@ -241,6 +241,11 @@ final class QuestionsModel {
     /// The vaults whose node did not answer at the last read (`UnreachableNode`). Empty when every
     /// node answered, and for the vaults of a hosted relay: their failure keeps its own row.
     private(set) var unreachableNodes: [UnreachableNode] = []
+    /// The Connect dial as it was when the nodes stopped answering (`setUnreachable`); nil: not read.
+    private var dialStatus: ConnectStatus?
+    @ObservationIgnored private var dialTask: Task<Void, Never>?
+    /// Counts the reads of the dial and each end of the silence: a late answer of an earlier one goes.
+    @ObservationIgnored private var dialGeneration = 0
     /// The vault whose passphrase sheet shows; nil closes it.
     var unlockPrompt: LockedVault?
 
@@ -358,13 +363,39 @@ final class QuestionsModel {
     }
 
     /// Whether the failure of `vault` is its node that does not answer: shown by the quiet line of
-    /// `tailscaleOffLine`, not as "unavailable".
+    /// `unreachableLine`, not as "unavailable".
     func isUnreachableNode(_ vault: QuestionsVault) -> Bool {
         vault.status.node != nil && vault.error == VaultError.Code.relayUnreachable.rawValue
     }
 
     /// The quiet line of Requests and Settings > Devices while a node does not answer, or nil.
-    var tailscaleOffLine: String? { DeviceRoute.tailscaleOffLine(unreachableNodes) }
+    var unreachableLine: String? { DeviceRoute.unreachableLine(unreachableNodes, connect: dialStatus) }
+
+    /// Keep the nodes that do not answer. The state of the dial is read when they stop answering
+    /// and when the owner asks again (`manual`), never at each poll.
+    private func setUnreachable(_ nodes: [UnreachableNode], manual: Bool = false) {
+        let began = unreachableNodes.isEmpty
+        unreachableNodes = nodes
+        if nodes.isEmpty {
+            dialGeneration += 1
+            dialTask?.cancel()
+            dialTask = nil
+            dialStatus = nil
+            return
+        }
+        guard began || manual else { return }
+        dialGeneration += 1
+        let generation = dialGeneration
+        dialTask?.cancel()
+        dialTask = Task { [weak self, service] in
+            let status = try? await service.connectStatus()
+            guard let self, generation == self.dialGeneration else { return }
+            self.dialStatus = status
+        }
+    }
+
+    /// Wait for the read of the dial (tests).
+    func dialReadFinished() async { await dialTask?.value }
 
     /// The route of the questions of each vault, for Settings > Devices: "via your Mac" for a team
     /// on a node, else "via Apassy Connect" or "via your own server". Only the vaults with a
@@ -454,7 +485,8 @@ final class QuestionsModel {
 
     /// Read the list. For each vault with a questions team, check the answer key of this iPhone in
     /// its row, then bring the push token to the teams that do not have it, or take it away.
-    func refresh() async {
+    /// `manual`: the owner asked for it.
+    func refresh(manual: Bool = false) async {
         listGeneration += 1
         let request = listGeneration
         isRefreshing = true
@@ -491,7 +523,7 @@ final class QuestionsModel {
             }
             lastUpdated = now()
             refreshError = nil
-            unreachableNodes = unreachable(in: vaults)
+            setUnreachable(unreachable(in: vaults), manual: manual)
             updateLockedVaults()
             let enabled = contexts.contains { $0.status.enabled }
             phase = enabled ? .ready : .off
@@ -510,9 +542,9 @@ final class QuestionsModel {
             guard generation == openGeneration, request == listGeneration else { return }
             refreshError = error.localizedDescription
             if let nodes = unreachableNodesOnly(after: error) {
-                // Tailscale is off on this iPhone: one quiet line, no card and no notice. The
-                // answers wait for the next read (`refreshError`).
-                unreachableNodes = nodes
+                // No route reaches the nodes: one quiet line, no card and no notice. The answers
+                // wait for the next read (`refreshError`).
+                setUnreachable(nodes, manual: manual)
                 phase = .ready
             } else if case .ready = phase {
                 notice = error.localizedDescription
@@ -1139,7 +1171,7 @@ final class QuestionsModel {
         lastUpdated = nil
         refreshError = nil
         vaults = []
-        unreachableNodes = []
+        setUnreachable([])
         phase = .locked
         push?.setRequestsVisible(false)
         guard let vault else {
@@ -1225,7 +1257,7 @@ final class QuestionsModel {
         sentAt = [:]
         lastUpdated = nil
         refreshError = nil
-        unreachableNodes = []
+        setUnreachable([])
         phase = .loading
         reopenTask?.cancel()
         reopenTask = nil
@@ -1432,7 +1464,7 @@ final class QuestionsModel {
         case .permissionRequired: "Notification permission has not been granted. Retry to allow notifications."
         case .denied: "Notifications are off for Apassy in iOS Settings. Open Settings to allow them."
         case .noRelayVault:
-            "No vault on this iPhone sends its requests through the relay, so nothing can notify you. On the Mac, turn on Send questions through the relay in Settings > Devices, then connect this iPhone. Requests over Wi-Fi never notify."
+            "No vault on this iPhone sends its requests through the relay, so nothing can notify you. \(ApassyCode.macPlace) Then connect this iPhone. Requests over Wi-Fi never notify."
         case .registering: "Waiting for Apple to register this iPhone. Requests still appear in Apassy."
         case .waitingForVault: "Not connected to notifications yet. Unlock a connected vault to finish registration."
         case .ready: "Registered for notifications. Focus and scheduled delivery may delay alerts."
@@ -1663,6 +1695,7 @@ final class QuestionsModel {
             return
         }
         let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dials = VaultText.hasConnectRoute(trimmed)
         attach = .starting
         do {
             // Each questions team has its own answer key. The core rejects a key that belonged to a
@@ -1679,10 +1712,15 @@ final class QuestionsModel {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .waiting(info)
             attachTask?.cancel()
-            attachTask = Task { [weak self] in await self?.pollAttach(every: pollInterval, generation: generation) }
+            attachTask = Task { [weak self] in await self?.pollAttach(every: pollInterval, generation: generation, dials: dials) }
         } catch let error as CompanionKeyError {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed("To answer here, Apassy needs Face ID on this iPhone. \(error.localizedDescription)")
+        } catch let error as VaultError where error.code == .relayUnreachable && VaultText.isPinnedLink(trimmed) {
+            // The node of the link did not answer, on Tailscale or through its dial.
+            let message = await MacReach.unreachableNote(mac: nil, dials: dials, service: service)
+            guard isCurrentAttach(generation), attach == .starting else { return }
+            attach = .failed(message)
         } catch {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed(error.localizedDescription)
@@ -1699,7 +1737,9 @@ final class QuestionsModel {
         generation == attachGeneration && !Task.isCancelled
     }
 
-    private func pollAttach(every interval: Duration, generation: Int) async {
+    private func pollAttach(every interval: Duration, generation: Int, dials: Bool) async {
+        // Read once for each time that the node stops answering, not at each poll.
+        var readDial = false
         while isCurrentAttach(generation), case .waiting = attach {
             try? await Task.sleep(for: interval)
             guard isCurrentAttach(generation), case .waiting = attach else { return }
@@ -1707,6 +1747,7 @@ final class QuestionsModel {
                 let info = try await service.joinAttachPoll()
                 guard isCurrentAttach(generation), case .waiting = attach else { return }
                 attachNotice = nil
+                readDial = false
                 if info.state == .attached {
                     attach = .attached
                     await refresh()
@@ -1721,7 +1762,15 @@ final class QuestionsModel {
                 return
             } catch {
                 guard isCurrentAttach(generation), case .waiting = attach else { return }
-                attachNotice = "Waiting for the connection keys. Check your internet connection and keep the pairing screen open on the Mac. Apassy will try again."
+                if readDial { continue }
+                var line: String?
+                if dials, (error as? VaultError)?.code == .relayUnreachable {
+                    readDial = true
+                    line = MacReach.unreachableLine(mac: nil, connect: try? await service.connectStatus())
+                    guard isCurrentAttach(generation), case .waiting = attach else { return }
+                }
+                attachNotice = line
+                    ?? "Waiting for the connection keys. Check your internet connection and keep the pairing screen open on the Mac. Apassy will try again."
             }
         }
     }

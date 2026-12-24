@@ -43,7 +43,8 @@ struct JoinFlowView: View {
     private var instructions: some View {
         PairingScreen {
             VStack(spacing: 20) {
-                if model.purpose == .approvals {
+                switch model.purpose {
+                case .approvals:
                     PairingHero(
                         symbol: "checkmark.seal.fill", title: "Approve agent runs",
                         message: JoinModel.approvalsInstructions)
@@ -51,10 +52,14 @@ struct JoinFlowView: View {
                         .font(.footnote)
                         .foregroundStyle(R9.mut)
                         .multilineTextAlignment(.center)
-                } else {
+                case .vault:
                     PairingHero(
                         symbol: "macbook.and.iphone", title: "Join from your Mac",
                         message: JoinModel.approvalsInstructions)
+                case .account:
+                    PairingHero(
+                        symbol: "person.crop.circle", title: "Join Apassy Connect",
+                        message: JoinModel.accountInstructions)
                 }
                 if let note = model.scanNote {
                     CalloutView(symbol: "exclamationmark.triangle.fill", text: note)

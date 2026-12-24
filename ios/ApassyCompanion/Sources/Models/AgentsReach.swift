@@ -111,7 +111,7 @@ extension AgentsReach {
         switch place {
         case .suggestions, .rules: nil
         // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Connect this iPhone" takes the
-        // code of "Add a Device…".
+        // code of "Add Device…".
         case .requests, .agentUse: action
         }
     }

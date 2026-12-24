@@ -27,9 +27,10 @@
 //! (also `503 busy`, the edge's per-address `429 rate_limited`, and a dial that Connect
 //! closed with 1013 because it could not check the plan) waits 1 s, doubling, at most
 //! 60 s. A dial closed with 4003 (the plan or the
-//! grant definitely ended) is `not_on_connect`. None of them is an error to show, and none names a
-//! plan, a price, or a purchase (plan section 6). `connect_status` reports the state and
-//! whether the Mac is reached through Connect now (`dial_route`).
+//! grant definitely ended) is `not_on_connect`. A join or a forget of the account ends the
+//! waits ([`Transport::account_changed`]): they belong to the account before it. None of the
+//! states names a plan, a price, or a purchase (plan section 6). `connect_status` reports the
+//! state and whether the Mac is reached through Connect now (`dial_route`).
 //!
 //! **The pipe.** One dial for each connection of the relay client. A reader thread turns
 //! the WebSocket messages into bytes and answers Connect's pings; a ping thread pings
@@ -311,6 +312,17 @@ impl Transport {
             node.route = None;
         }
         if memory.state == DialState::Connected {
+            memory.state = DialState::Unused;
+        }
+    }
+
+    /// This iPhone joined an account or forgot its account: the waits and the state of the
+    /// dials before it end, so the next request dials at once. A route that works stays.
+    pub fn account_changed(&self) {
+        let mut memory = guard(&self.routes.memory);
+        memory.hold_until = None;
+        memory.backoff = None;
+        if memory.state != DialState::Connected {
             memory.state = DialState::Unused;
         }
     }
@@ -968,6 +980,32 @@ mod tests {
         // A definite end of the plan still waits long.
         transport.routes.closed_with(close::REVOKED);
         assert_eq!(transport.dial_state(), DialState::NotOnConnect);
+    }
+
+    #[test]
+    fn a_changed_account_ends_the_waits_and_keeps_a_route_that_works() {
+        let accounts = Arc::new(Accounts::new(
+            std::path::PathBuf::from("/nonexistent/account.json"),
+            "https://connect.example.test".to_owned(),
+        ));
+        let transport = Transport::new(accounts, true);
+        for failure in [
+            Failure::NotOnConnect,
+            Failure::Refused,
+            Failure::Limit,
+            Failure::MacOffline,
+            Failure::Unreachable,
+        ] {
+            transport.routes.after_dial(Some(failure));
+            assert!(guard(&transport.routes.memory).hold_until.is_some());
+            transport.account_changed();
+            assert_eq!(transport.dial_state(), DialState::Unused, "{failure:?}");
+            let memory = guard(&transport.routes.memory);
+            assert_eq!((memory.hold_until, memory.backoff), (None, None));
+        }
+        guard(&transport.routes.memory).state = DialState::Connected;
+        transport.account_changed();
+        assert_eq!(transport.dial_state(), DialState::Connected);
     }
 
     #[test]

@@ -203,7 +203,7 @@ struct CheckAgainButton: View {
     let model: QuestionsModel
 
     var body: some View {
-        Button("Check Again") { Task { await model.refresh() } }
+        Button("Check Again") { Task { await model.refresh(manual: true) } }
             .buttonStyle(R9SecondaryButtonStyle())
     }
 }

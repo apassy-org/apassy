@@ -7,8 +7,8 @@ import Testing
 /// The questions of a vault whose team is on a node: the relay inside the Mac app, on the tailnet,
 /// behind a pinned certificate (plan S2–S3 unit N6, contract node-pairing-v1). Settings > Devices
 /// says "via your Mac" with the node's name; a node that does not answer (Tailscale is off on
-/// this iPhone) is one quiet line in Requests, never a card or a notice. Synthetic values only;
-/// nothing leaves the process.
+/// this iPhone, or the dial of Apassy Connect failed) is one quiet line in Requests, never a card or
+/// a notice. Synthetic values only; nothing leaves the process.
 @MainActor
 @Suite("Questions via your Mac")
 struct NodeQuestionsTests {
@@ -66,7 +66,7 @@ struct NodeQuestionsTests {
         #expect(work?.route == .viaYourMac(name: "Mac mini"))
         #expect(work?.route.text == "via your Mac")
         #expect(work?.route.detail == "Through Tailscale to Mac mini.")
-        #expect(fixture.questions.tailscaleOffLine == nil)
+        #expect(fixture.questions.unreachableLine == nil)
     }
 
     @Test("a node that stops answering is one quiet line: no card, no notice, and no Connect")
@@ -83,7 +83,7 @@ struct NodeQuestionsTests {
         #expect(fixture.questions.phase == .ready, "never the failure card")
         #expect(fixture.questions.notice == nil)
         #expect(fixture.questions.unreachableNodes.map(\.id) == [previewVaultID])
-        #expect(fixture.questions.tailscaleOffLine == "Turn on Tailscale on this iPhone to reach your Mac.")
+        #expect(fixture.questions.unreachableLine == "Turn on Tailscale on this iPhone to reach your Mac.")
         #expect(fixture.questions.refreshError != nil, "the answers wait for the next read")
         #expect(!fixture.questions.canConnect)
         #expect(fixture.unavailableRows.isEmpty)
@@ -91,7 +91,7 @@ struct NodeQuestionsTests {
         // Tailscale is on again: the line goes.
         await fixture.service.setQuestionsNode(NodeInfo(origin: Self.origin))
         await fixture.questions.refresh()
-        #expect(fixture.questions.tailscaleOffLine == nil)
+        #expect(fixture.questions.unreachableLine == nil)
         #expect(fixture.questions.unreachableNodes.isEmpty)
         #expect(fixture.questions.refreshError == nil)
         #expect(fixture.questions.waiting.map(\.qid) == [fixture.question.qid])
@@ -111,11 +111,79 @@ struct NodeQuestionsTests {
         await fixture.questions.refresh()
         #expect(fixture.questions.phase == .ready)
         #expect(fixture.questions.unreachableNodes.map(\.id) == [previewVaultID])
-        #expect(fixture.questions.tailscaleOffLine == "Turn on Tailscale on this iPhone to reach your Mac.")
+        #expect(fixture.questions.unreachableLine == "Turn on Tailscale on this iPhone to reach your Mac.")
         // The questions of Work show; the node's question does not.
         #expect(fixture.questions.waiting.map(\.qid) == [workQuestion.qid])
         // Family is on a hosted relay that failed: its own row stays, it is no node.
         #expect(fixture.unavailableRows.map(\.vaultID) == [Self.family.id])
+    }
+
+    static let offline = "Your Mac is offline. Open Apassy there and unlock the vault."
+
+    @Test("the line names the real failure of the dial, read when the silence starts and when the owner asks")
+    func readsTheDialOnce() async {
+        let fixture = await Fixture()
+        let node = NodeInfo(origin: Self.origin)
+        await fixture.service.setQuestionsNode(node)
+        await fixture.questions.refresh()
+        #expect(await fixture.service.connectStatusReads() == 0, "the node answers: no read")
+
+        await fixture.service.setConnectDial(route: false, state: .macOffline)
+        await fixture.service.setQuestionsNode(node, unreachable: true)
+        await fixture.questions.refresh()
+        await fixture.questions.dialReadFinished()
+        #expect(fixture.questions.unreachableLine == Self.offline)
+        #expect(await fixture.service.connectStatusReads() == 1)
+
+        // The polls of the silence keep what was read.
+        await fixture.service.setConnectDial(route: false, state: .unreachable)
+        for _ in 0..<3 { await fixture.questions.refresh() }
+        await fixture.questions.dialReadFinished()
+        #expect(fixture.questions.unreachableLine == Self.offline)
+        #expect(await fixture.service.connectStatusReads() == 1)
+
+        // Pull to refresh and Retry read it again.
+        await fixture.questions.refresh(manual: true)
+        await fixture.questions.dialReadFinished()
+        #expect(
+            fixture.questions.unreachableLine == "Apassy Connect does not answer. Check the internet connection.")
+        #expect(await fixture.service.connectStatusReads() == 2)
+
+        await fixture.service.setQuestionsNode(node)
+        await fixture.questions.refresh(manual: true)
+        #expect(fixture.questions.unreachableLine == nil)
+        #expect(await fixture.service.connectStatusReads() == 2)
+    }
+
+    @Test("a late answer about an earlier silence is ignored")
+    func lateDialAnswer() async {
+        let fixture = await Fixture()
+        let node = NodeInfo(origin: Self.origin)
+        await fixture.service.setQuestionsNode(node)
+        await fixture.questions.refresh()
+
+        // The first read keeps its answer ("busy") until the end of the test.
+        await fixture.service.setConnectDial(route: false, state: .limit)
+        await fixture.service.holdNextConnectStatus()
+        await fixture.service.setQuestionsNode(node, unreachable: true)
+        await fixture.questions.refresh()
+        while await fixture.service.connectStatusReads() == 0 { await Task.yield() }
+        #expect(
+            fixture.questions.unreachableLine == "Turn on Tailscale on this iPhone to reach your Mac.",
+            "the Tailscale text until the state is known")
+
+        // The node answers, then a new silence starts with another reason.
+        await fixture.service.setQuestionsNode(node)
+        await fixture.questions.refresh()
+        await fixture.service.setConnectDial(route: false, state: .macOffline)
+        await fixture.service.setQuestionsNode(node, unreachable: true)
+        await fixture.questions.refresh()
+        await fixture.questions.dialReadFinished()
+        #expect(fixture.questions.unreachableLine == Self.offline)
+
+        await fixture.service.releaseConnectStatus()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(fixture.questions.unreachableLine == Self.offline)
     }
 
     @Test("a lock forgets the nodes that did not answer")
@@ -128,6 +196,6 @@ struct NodeQuestionsTests {
         #expect(!fixture.questions.unreachableNodes.isEmpty)
         await fixture.vault.lock()
         #expect(fixture.questions.unreachableNodes.isEmpty)
-        #expect(fixture.questions.tailscaleOffLine == nil)
+        #expect(fixture.questions.unreachableLine == nil)
     }
 }

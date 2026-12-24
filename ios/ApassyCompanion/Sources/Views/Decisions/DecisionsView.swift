@@ -344,13 +344,13 @@ struct DecisionsView: View {
                         questions.lastUpdated.map { "Last updated \($0.formatted(date: .omitted, time: .shortened))" },
                     ].compactMap { $0 }.joined(separator: "\n")
                 ) {
-                    Button("Retry") { Task { await questions.refresh() } }.buttonStyle(RequestsLinkButtonStyle())
+                    Button("Retry") { Task { await questions.refresh(manual: true) } }.buttonStyle(RequestsLinkButtonStyle())
                 }
             }
             notices
         }
         .refreshable {
-            await questions?.refresh()
+            await questions?.refresh(manual: true)
             await session?.refresh()
         }
     }
@@ -592,7 +592,7 @@ struct DecisionsView: View {
             ContentUnavailableView {
                 Label("Couldn’t refresh", systemImage: "exclamationmark.triangle")
             } description: { Text(message) } actions: {
-                Button("Retry") { Task { await questions?.refresh() } }
+                Button("Retry") { Task { await questions?.refresh(manual: true) } }
                     .buttonStyle(RequestsLinkButtonStyle())
             }
         case .off where session == nil && (questions?.lockedVaults.isEmpty ?? true):
@@ -663,14 +663,14 @@ struct DecisionsView: View {
                 RequestsStatusCard(
                     symbol: "exclamationmark.triangle", title: "\(vault.vaultName) is unavailable", text: vault.error
                 ) {
-                    Button("Retry") { Task { await questions.refresh() } }
+                    Button("Retry") { Task { await questions.refresh(manual: true) } }
                         .buttonStyle(RequestsLinkButtonStyle())
                         .accessibilityLabel("Retry \(vault.vaultName) requests")
                 }
             }
-            // Plan S2–S3 unit N6: a node on the tailnet that does not answer (Tailscale is off on this
-            // iPhone) is one quiet footer line, never a card.
-            if let line = questions.tailscaleOffLine {
+            // Plan S2–S3 unit N6: a node that does not answer, on Tailscale or through Apassy Connect,
+            // is one quiet footer line, never a card.
+            if let line = questions.unreachableLine {
                 DecisionNote(text: line).accessibilityIdentifier("requests.tailscaleOff")
             }
             if questions.phase == .ready {

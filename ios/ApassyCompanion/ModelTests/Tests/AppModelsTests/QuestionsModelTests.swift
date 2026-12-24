@@ -1062,6 +1062,51 @@ struct QuestionsModelTests {
         #expect(await fixture.service.attachedAnswerKey() == fixture.signer.key)
     }
 
+    private static let nodeLink =
+        "https://100.64.0.7:8444/link#apassy_lnk_t_7k2m5q4x3c_00&pin=u7Ri74l_xMBm74XnZDWpOC6Z4p6n4aUqwWmsV6firLE"
+    private static let dialLink =
+        nodeLink + "&alt=wss://connect.example.test/v1/tunnel/dial/node_aaaaaaaaaa&node=node_aaaaaaaaaa"
+
+    @Test("Connect this iPhone names why the Mac does not answer")
+    func attachUnreachable() async {
+        let silent = VaultError(.relayUnreachable, "The relay cannot be reached.")
+        let tailscale = "Turn on Tailscale on this iPhone to reach your Mac, then try again."
+        let cases: [(String, ConnectDialState, String)] = [
+            (Self.dialLink, .notOnConnect, "Turn on Tailscale, or join the Connect account of your Mac in Settings."),
+            (Self.dialLink, .refused, "Apassy Connect refused this iPhone. Check Apassy on your Mac."),
+            (Self.dialLink, .unused, tailscale),
+            (Self.nodeLink, .refused, tailscale),
+            // A hosted relay keeps its own words.
+            ("https://apassy-relay.example/link#apassy_lnk_t_7k2m5q4x3c_00", .refused, silent.message),
+        ]
+        for (link, state, message) in cases {
+            let fixture = Fixture()
+            await fixture.model.refresh()
+            await fixture.service.setConnectDial(route: false, state: state)
+            await fixture.service.failNextAttach(silent)
+            await fixture.model.startAttach(link: link)
+            #expect(fixture.model.attach == .failed(message))
+        }
+    }
+
+    @Test("while the Mac is awaited, Connect this iPhone reads the dial once for a silence")
+    func attachPollReadsTheDialOnce() async {
+        let fixture = Fixture()
+        await fixture.model.refresh()
+        await fixture.service.setConnectDial(route: false, state: .macOffline)
+        await fixture.service.failAttachPolls(
+            Array(repeating: VaultError(.relayUnreachable, "The relay cannot be reached."), count: 5))
+        await fixture.model.startAttach(link: Self.dialLink, pollInterval: .milliseconds(20))
+        #expect(
+            await waitUntil {
+                fixture.model.attachNotice == "Your Mac is offline. Open Apassy there and unlock the vault."
+            })
+        await fixture.model.attachFinished()
+        #expect(fixture.model.attach == .attached)
+        #expect(fixture.model.attachNotice == nil)
+        #expect(await fixture.service.connectStatusReads() == 1)
+    }
+
     @Test("Connect pairing offers push only after confirmation and an explicit notification action")
     func connectPairingPush() async {
         let fixture = Fixture()

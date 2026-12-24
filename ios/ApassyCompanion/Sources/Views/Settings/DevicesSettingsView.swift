@@ -27,7 +27,7 @@ struct DevicesSettingsView: View {
                 QuestionsStateRow()
                 MacPairingRow()
                 // The Mac makes no new Wi-Fi pairing codes (ADR 0028): the one way to connect
-                // takes the code of "Add a Device…" on the Mac.
+                // takes the code of "Add Device…" on the Mac.
                 if !root.companionIsPaired, root.questions?.canConnect == true {
                     Button("Connect this iPhone", systemImage: "qrcode.viewfinder") {
                         if root.isDemo { root.showNotAvailableInDemo() } else { showsConnect = true }
@@ -211,7 +211,7 @@ struct QuestionsStateRow: View {
                 route(title: "Questions of “\(item.vault.vaultName)”", item.route, words: item.nodeWordsLine)
             }
         }
-        if let line = root.questions?.tailscaleOffLine {
+        if let line = root.questions?.unreachableLine {
             Text(line)
                 .font(.footnote)
                 .foregroundStyle(R9.mut)
