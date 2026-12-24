@@ -357,7 +357,7 @@ jobs:
         run: bash scripts/ci-ios-app.sh build
       - name: Run the UI tests on one iPhone Simulator
         id: ui-tests
-        timeout-minutes: 30
+        timeout-minutes: 40
         run: bash scripts/ci-ios-app.sh ui-tests
       # Also after a success: a person compares them with the agreed design.
       - name: Export the pictures of the design scenes

@@ -35,7 +35,7 @@ struct FolderView: View {
             if let folder = tree.folder(uuid) {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        R9LibraryRefreshButton()
+                        R9LibraryRefreshButton(isInMenu: true)
                         FolderMenuItems(folder: folder, vaultID: home, tree: tree)
                     } label: {
                         Label("More", systemImage: "ellipsis")

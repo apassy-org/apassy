@@ -34,7 +34,8 @@ struct VaultTabView: View {
                 SearchView()
             }
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
+        // Always the full bar: it shows how many requests wait, and the end of a refresh counts as a scroll.
+        .tabBarMinimizeBehavior(.never)
         .tint(R9.link)
         .folderPrompts()
         .environment(ui)

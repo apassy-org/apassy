@@ -20,6 +20,8 @@ struct R9LibraryList: View {
     @State private var filter = LibraryFilter()
     @State private var showsSearch = false
     @State private var isEditingSearch = false
+    /// A finger moves the list.
+    @State private var isTouched = false
     @State private var expanded: Set<LibraryID> = []
 
     struct Search {
@@ -41,6 +43,9 @@ struct R9LibraryList: View {
     /// How far past its edge the list must be, when the finger lifts, to show or hide the field.
     private static let searchPull: CGFloat = 24
 
+    /// How long the spinner stays after the finger lifts, so that a fast refresh can be seen too.
+    private static let refreshRest = Duration.milliseconds(600)
+
     private var showsFolderRows: Bool { options.showsFolders || scope != .all }
 
     private var text: Binding<String> { search?.text ?? $filter.text }
@@ -59,7 +64,6 @@ struct R9LibraryList: View {
         VStack(spacing: 0) {
             header(count: entries.count)
             list(entries)
-
         }
         .background(R9.bg)
         .onChange(of: showsFolderRows) { _, shows in filter = filter.resolved(showsFolders: shows) }
@@ -139,12 +143,16 @@ struct R9LibraryList: View {
             defer { ui.isRefreshing = false }
             await vault.refreshLibrary()
             #if DEBUG && targetEnvironment(simulator)
-                // Long enough for the pictures of the scene "refresh".
-                if DesignScenes.isOn { try? await Task.sleep(for: .seconds(14)) }
+                // For the pictures of the scene "refresh": XCTest waits 60 seconds for the spinner to stop.
+                if DesignScenes.isOn { try? await Task.sleep(for: .seconds(75)) }
             #endif
+            // It starts below the finger. When it also ends there, the spinner of the system never stops.
+            while isTouched, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
+            try? await Task.sleep(for: Self.refreshRest)
         }
         // When the finger lifts, not during the pull: the way to the refresh stays that of the system.
         .onScrollPhaseChange { old, new, context in
+            isTouched = new == .interacting
             guard old == .interacting, new != .interacting else { return }
             let offset = context.geometry.contentOffset.y + context.geometry.contentInsets.top
             if offset < -Self.searchPull {
@@ -344,6 +352,8 @@ private struct R9LibraryFilterBar: View {
 
 /// Refresh without the pull.
 struct R9LibraryRefreshButton: View {
+    /// The system sets the size of an icon in a menu.
+    var isInMenu = false
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
 
@@ -351,9 +361,14 @@ struct R9LibraryRefreshButton: View {
         Button {
             Task { await vault.refreshLibrary() }
         } label: {
-            Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
+            if isInMenu {
+                Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
+            } else {
+                Image("icon-refresh").resizable().scaledToFit().frame(width: 18, height: 18)
+            }
         }
         .disabled(vault.isSyncing)
+        .accessibilityLabel("Refresh")
         .accessibilityValue(ui.isRefreshing ? "Refreshing" : "")
     }
 }

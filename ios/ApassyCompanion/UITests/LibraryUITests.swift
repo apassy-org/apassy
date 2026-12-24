@@ -61,7 +61,10 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(app.row("Netflix").exists)
         assertType(type, "Logins")
 
+        let pull = Date()
         app.pullDown(by: 420)
+        // XCTest waits up to 60 seconds for the end of the animations after a gesture.
+        XCTAssertLessThan(Date().timeIntervalSince(pull), 45, "The spinner must stop after the refresh")
         assertNoGestureHint(app)
         XCTAssertTrue(app.row("Netflix").waitForExistence(timeout: 10))
         assertType(type, "Logins")
