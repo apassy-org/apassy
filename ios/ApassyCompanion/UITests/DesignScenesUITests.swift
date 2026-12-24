@@ -79,6 +79,10 @@ final class DesignScenesUITests: XCTestCase {
         XCTAssertTrue(refreshing.firstMatch.waitForNonExistence(timeout: 20))
 
         app.tabBars.buttons["Search"].tap()
+        // The Vault tab has its own field after the pull, so the field alone does not prove the change.
+        XCTAssertTrue(
+            app.tabBars.buttons["Vault"].wait(for: \.isSelected, toEqual: false, timeout: 5),
+            "The tap on Search did not leave the Vault tab")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         // Return closes the keyboard, and the search stays.
