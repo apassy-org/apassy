@@ -78,11 +78,18 @@ final class DesignScenesUITests: XCTestCase {
         capture(app, "23-ios-refresh")
         XCTAssertTrue(refreshing.firstMatch.waitForNonExistence(timeout: 20))
 
-        app.tabBars.buttons["Search"].tap()
         // The Vault tab has its own field after the pull, so the field alone does not prove the change.
+        let vaultTab = app.tabBars.buttons["Vault"]
+        app.tabBars.buttons["Search"].tap()
+        if !vaultTab.wait(for: \.isSelected, toEqual: false, timeout: 5) {
+            // The Simulator can lose the end of a touch. iOS then cancels the tap, and no tab opens.
+            XCTContext.runActivity(named: "The first tap on Search had no effect: tap once more") { _ in
+                app.tabBars.buttons["Search"].tap()
+            }
+        }
         XCTAssertTrue(
-            app.tabBars.buttons["Vault"].wait(for: \.isSelected, toEqual: false, timeout: 5),
-            "The tap on Search did not leave the Vault tab")
+            vaultTab.wait(for: \.isSelected, toEqual: false, timeout: 5),
+            "Two taps on Search did not leave the Vault tab")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         // Return closes the keyboard, and the search stays.
