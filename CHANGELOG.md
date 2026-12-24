@@ -20,7 +20,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 ### Fixed
 
 - **Agents › Remote:** shows why Apassy Connect does not work. Cloud agents still need Tailscale Funnel; Apassy Connect has no public addresses for them yet.
-- **Remote access without Tailscale:** with Apassy Connect, a Mac now starts without Tailscale and adds it when it returns.
+- **iPhone without Tailscale:** with Apassy Connect, a paired iPhone reaches this Mac also while Tailscale is off. The Mac adds Tailscale when it returns.
+- **Settings › Devices:** says why paired devices cannot reach this Mac, with **Try Again**.
 - **Funnel is not permitted:** the message now has **Check Again** beside **Allow Funnel…**, which opens the Tailscale admin console.
 - **Less text in Agents › Remote:** each row now says one short thing. The details are in the tooltips.
 - **iPhone list refresh:** the spinner no longer stays on after a long pull with a fast refresh.

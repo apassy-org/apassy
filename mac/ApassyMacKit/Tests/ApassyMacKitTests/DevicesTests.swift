@@ -44,6 +44,8 @@ struct DevicesTests {
                     #expect(snapshot.pair?.team?.rawValue == pair["team"] as? String)
                     #expect(snapshot.pair?.reason?.rawValue == pair["reason"] as? String)
                 }
+                #expect(snapshot.problem == result?["problem"] as? String)
+                #expect((snapshot.problem != nil) == (name == "devices_not_served"))
                 guard name == "devices" else { continue }
                 #expect(snapshot.canAdd)
                 #expect(snapshot.devices.first?.state == .thisMac)
@@ -435,6 +437,8 @@ func aRefusedStartNamesItsWayOut(
     #expect(model.pairFailure?.pairRecovery == recovery)
     #expect(model.pairing?.started == nil)
     #expect(model.pairing?.route == .thisMac)
+    // The relay is a way out only where Tailscale or Connect is missing.
+    #expect(model.offersRelay == [.noRoute, .connectSetup].contains(state))
     guard state != .otherMac else {
         #expect(model.devices?.addNote == "Another computer holds these requests. Add the iPhone there.")
         return
@@ -442,6 +446,32 @@ func aRefusedStartNamesItsWayOut(
     await model.choosePairRoute(.relay)
     #expect(model.pairing?.step == .code)
     #expect(model.pairFailure == nil)
+    #expect(!model.offersRelay)
+}
+
+@MainActor
+@Test(arguments: [
+    (FakeDevices.State.relayTeam, "To pair with this Mac, remove the paired devices first."),
+    (.removing, "To pair with this Mac, wait for the removal to finish."),
+    (.macTeam, nil), (.both, nil), (.otherMac, nil),
+] as [(FakeDevices.State, String?)])
+func aRelayTeamNamesTheWayToThisMac(_ state: FakeDevices.State, _ note: String?) async throws {
+    let model = DevicesModel(core: MacCore(transport: FakeTransport(state: .unlocked, devices: state)))
+    defer { model.stop() }
+    await model.showDevices()
+    #expect(model.devices?.choices.macRouteNote == note)
+}
+
+@MainActor
+@Test func aNodeThatDoesNotServeItsDevicesStartsAgain() async throws {
+    let model = DevicesModel(core: MacCore(transport: FakeTransport(state: .unlocked, devices: .notServed)))
+    defer { model.stop() }
+    await model.showDevices()
+    #expect(model.devices?.problem == "Turn on Tailscale. Your Connect plan has no remote access.")
+    await model.retryThisMac()
+    #expect(model.devices != nil)
+    #expect(model.devices?.problem == nil)
+    #expect(model.devicesFailure == nil)
 }
 
 @Test func eachPairingCodeSelectsOneButton() {
@@ -484,7 +514,10 @@ func aRefusedStartNamesItsWayOut(
     #expect(AccountDeviceTarget.iphone.instruction == "On the iPhone, open Settings › Apassy Connect and scan this code.")
     #expect(AccountDeviceTarget.iphone.failure == "Apassy could not add this iPhone.")
     #expect(AccountDeviceTarget.iphone.done("Test iPhone")
-        == "“Test iPhone” was added. It can now reach this Mac through Apassy Connect.")
+        == "“Test iPhone” was added to your account.")
+    #expect(AccountDeviceTarget.iphone.doneHelp
+        == "For requests, choose Add Device… › iPhone for Requests, with the route This Mac.")
+    #expect(AccountDeviceTarget.computer.doneHelp == nil)
     #expect(AccountDeviceTarget.computer.title == "Add a Computer to Connect")
     #expect(AccountDeviceTarget.computer.instruction
         == "On the other computer, choose Add This Mac to an Account and enter this code.")

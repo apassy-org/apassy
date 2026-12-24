@@ -159,6 +159,7 @@ struct AccountDeviceSheet: View {
                     }
                 case "done":
                     Text(target.done(approvedName ?? flow.join.map { deviceDisplayText($0.device) }))
+                        .help(target.doneHelp ?? "")
                 case "failed":
                     if flow.error == nil { Text(target.failure) }
                 default:

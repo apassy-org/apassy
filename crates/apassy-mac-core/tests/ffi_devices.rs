@@ -618,7 +618,7 @@ mod this_mac {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
 
     use apassy::connect::set_configured_origin;
@@ -695,6 +695,7 @@ mod this_mac {
     struct SlowRelay {
         relay: EmbeddedRelay,
         pause: Mutex<Option<Pause>>,
+        starts: AtomicUsize,
     }
 
     impl NodeBackend for SlowRelay {
@@ -712,6 +713,7 @@ mod this_mac {
                 entered.send(()).unwrap();
                 let _ = release.recv_timeout(WAIT);
             }
+            self.starts.fetch_add(1, Ordering::SeqCst);
             self.relay.start_on_tailnet(config, tailnet)
         }
     }
@@ -916,6 +918,22 @@ mod this_mac {
             self.vault(|vault| vault.cloud_node_setting().unwrap().tailnet_on)
         }
 
+        /// Tailscale forwards the port of the node to this Mac.
+        fn served(&self) -> bool {
+            self.tailscale.serve.lock().unwrap().is_some()
+        }
+
+        fn starts(&self) -> usize {
+            self.backend.starts.load(Ordering::SeqCst)
+        }
+
+        /// The route file of the node, as an earlier build or the Remote page wrote it.
+        fn public_route(&self, word: &str) {
+            let node = self.dir.path().join("node");
+            std::fs::create_dir_all(&node).unwrap();
+            std::fs::write(node.join("connect-route"), format!("{word}\n")).unwrap();
+        }
+
         fn tailnet_origin(&self) -> String {
             format!("https://{IPV4}:{}", self.port)
         }
@@ -1078,14 +1096,133 @@ mod this_mac {
         assert_eq!(second["via"], json!(["tailscale"]));
         client.ok(json!({"op":"pair_cancel","pairing":second["pairing"]}));
 
+        // The iPhone keeps the direct connection after a quit, without an owner check.
+        drop(client);
+        assert!(!mac.served(), "a quit closes the route");
+        assert!(mac.tailnet_on());
+        let client = mac.open();
+        wait_for(|| mac.served().then_some(()));
+
+        // The last device takes it along: nothing of the pairing stays open.
         remove(&client, &phone);
         assert_eq!(pair(&client), free(Some("this_mac")));
+        wait_for(|| (!mac.served()).then_some(()));
         drop(client);
-        assert!(mac.tailnet_on());
-        assert!(
-            mac.tailscale.serve.lock().unwrap().is_none(),
-            "a quit closes the route"
-        );
+        assert!(!mac.tailnet_on());
+    }
+
+    /// The node runs through Connect before the pairing starts, so it has no Tailscale route
+    /// yet: the code waits for the node with both, and the node does not start again under
+    /// the code.
+    #[test]
+    fn a_node_that_runs_through_connect_takes_tailscale_before_the_code() {
+        for (word, remote_on) in [("on", false), ("connect", true)] {
+            let mac = Mac::with(true, true, |vault, _, _, _| {
+                vault.set_cloud_route_on(remote_on).unwrap();
+            });
+            mac.public_route(word);
+            let client = mac.open();
+            wait_for(|| (mac.account.tunnels() == 1).then_some(()));
+            assert!(!mac.served(), "{word}");
+
+            let (pairing, via) = code(&client, "this_mac");
+            assert_eq!(via, json!(["tailscale", "connect"]), "{word}");
+            let starts = mac.starts();
+            let shown = link(&client, &pairing);
+            assert_eq!(shown.origin, mac.tailnet_origin(), "{word}");
+            assert_eq!(shown.alt, [format!("{DNS}:{}", mac.port)], "{word}");
+            assert!(shown.tunnel.is_some(), "{word}");
+            // Longer than the poller sleeps at most.
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert_eq!(mac.starts(), starts, "{word}: no start under the code");
+            assert!(client.step(&pairing, "code")["error"].is_null(), "{word}");
+            join(&client, &pairing);
+        }
+    }
+
+    /// Connect refuses this Mac while the node runs with its tunnel: Tailscale is enough.
+    #[test]
+    fn a_refused_tunnel_does_not_stop_a_pairing_over_tailscale() {
+        let mac = Mac::with(true, true, |_, _, _, _| {});
+        {
+            let mut vault = Vault::open(&mac.dir.path().join("Personal.apassy")).unwrap();
+            vault.unlock(PASS).unwrap();
+            // The address of an earlier start: the node starts without asking Connect.
+            let origin = format!("https://aaaaaaaaaa.{ZONE}:{}", mac.port);
+            vault.set_cloud_node_origin(Some(&origin)).unwrap();
+        }
+        mac.public_route("on");
+        *mac.account.failure.lock().unwrap() = Some(Failure::NotEntitled);
+        let client = mac.open();
+        wait_for(|| (mac.starts() == 1).then_some(()));
+        std::thread::sleep(Duration::from_millis(500));
+        let (pairing, via) = code(&client, "this_mac");
+        assert_eq!(via, json!(["tailscale"]));
+        assert_eq!(link(&client, &pairing).origin, mac.tailnet_origin());
+        join(&client, &pairing);
+    }
+
+    /// A pairing that ends without a device leaves no direct connection behind.
+    #[test]
+    fn a_pairing_without_a_device_closes_the_direct_connection() {
+        let mac = Mac::new(true, false);
+        let client = mac.open();
+        let (pairing, _) = code(&client, "this_mac");
+        assert!(mac.served());
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        wait_for(|| (!mac.served()).then_some(()));
+
+        // A quit in the middle of a pairing leaves nothing either.
+        code(&client, "this_mac");
+        assert!(mac.served());
+        drop(client);
+        assert!(!mac.tailnet_on());
+        let client = mac.open();
+        let starts = mac.starts();
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(mac.starts(), starts);
+        assert!(!mac.served());
+        drop(client);
+    }
+
+    /// Settings > Devices says why a paired iPhone cannot reach this Mac, also while remote
+    /// access of agents is off, and "Try Again" starts the node.
+    #[test]
+    fn the_devices_name_a_node_that_does_not_serve_them() {
+        let mac = Mac::new(true, false);
+        let client = mac.open();
+        assert!(client.ok(json!({"op":"devices"}))["problem"].is_null());
+        let (pairing, _) = code(&client, "this_mac");
+        join(&client, &pairing);
+        assert!(client.ok(json!({"op":"devices"}))["problem"].is_null());
+        drop(client);
+
+        mac.tailscale.on.store(false, Ordering::SeqCst);
+        let client = mac.open();
+        let problem = |client: &Client| client.ok(json!({"op":"devices"}))["problem"].clone();
+        wait_for(|| {
+            (problem(&client) == "Turn on Tailscale, or set up Apassy Connect.").then_some(())
+        });
+        assert!(client.ok(json!({"op":"remote"}))["problem"]["kind"] != "failed");
+        mac.tailscale.on.store(true, Ordering::SeqCst);
+        client.ok(json!({"op":"remote_retry"}));
+        wait_for(|| (mac.served() && problem(&client).is_null()).then_some(()));
+    }
+
+    #[test]
+    fn the_devices_name_why_connect_refuses_this_mac() {
+        let mac = Mac::new(false, true);
+        let client = mac.open();
+        let (pairing, _) = code(&client, "this_mac");
+        join(&client, &pairing);
+        drop(client);
+        *mac.account.failure.lock().unwrap() = Some(Failure::NotEntitled);
+        let client = mac.open();
+        wait_for(|| {
+            (client.ok(json!({"op":"devices"}))["problem"]
+                == "Turn on Tailscale. Your Connect plan has no remote access.")
+                .then_some(())
+        });
     }
 
     /// Without Tailscale the code carries Connect alone, and the tunnel stays open for the
@@ -1259,6 +1396,40 @@ mod this_mac {
         assert_eq!(via, json!(["relay"]));
         assert_eq!(pair(&client), free(Some("relay")));
         assert_eq!(relay.connect_teams().len(), 1);
+        drop(client);
+        assert!(!mac.tailnet_on());
+    }
+
+    /// The relay can know a device that this vault does not: the requests move only after the
+    /// relay says that there is none, and no device leaves the relay.
+    #[test]
+    fn a_hosted_team_does_not_move_past_a_device_that_only_the_relay_knows() {
+        let relay = FakeRelay::start();
+        let mac = Mac::with(true, false, |vault, _, _, _| {
+            prepare_connect(vault, &relay.url, "Personal", "Test Mac").unwrap();
+        });
+        let client = mac.open();
+        let (pairing, _) = code(&client, "relay");
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        let team = relay.connect_teams()[0].clone();
+        let phone = DeviceKey::generate().unwrap();
+        relay.add_store_device(&team, "Test iPhone", phone.public_key());
+        let before = relay.team_devices(&team);
+        assert_eq!(before.len(), 2);
+
+        let refused = client.pass_check(start("this_mac"), false);
+        assert_eq!(refused["error"]["code"], "remove_first", "{refused}");
+        relay.fail_next("GET /v1/devices", 1_000, 502);
+        let refused = client.pass_check(start("this_mac"), false);
+        assert_eq!(refused["error"]["code"], "network", "{refused}");
+        assert_eq!(pair(&client)["team"], "relay");
+        assert_eq!(relay.team_devices(&team), before);
+        drop(client);
+        assert!(!mac.tailnet_on());
+        mac.vault(|vault| {
+            let member = questions_membership(vault).unwrap().unwrap();
+            assert_eq!(member.team_id, team);
+        });
     }
 
     /// Each state of the vault has its routes and its reason, and a route that it does not

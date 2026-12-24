@@ -40,10 +40,18 @@ public enum AccountDeviceTarget: String, CaseIterable, Sendable {
         }
     }
 
+    /// What the join alone does not do. Nil: nothing is missing.
+    public var doneHelp: String? {
+        switch self {
+        case .iphone: "For requests, choose Add Device… › iPhone for Requests, with the route This Mac."
+        case .computer: nil
+        }
+    }
+
     public func done(_ name: String?) -> String {
         let device = name.map { "“\($0)”" }
         return switch self {
-        case .iphone: "\(device ?? "The iPhone") was added. It can now reach this Mac through Apassy Connect."
+        case .iphone: "\(device ?? "The iPhone") was added to your account."
         case .computer: "\(device ?? "The device") was added. It can now use your synced vaults."
         }
     }

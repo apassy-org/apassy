@@ -74,6 +74,19 @@ public struct PairChoices: Codable, Equatable, Sendable {
 
     /// The route that a new iPhone gets without a choice of the owner.
     public var defaultRoute: PairRoute? { routes.first { $0 == team } ?? routes.first }
+
+    /// How the owner gets the route of this Mac while the team is on the relay. Nil: there is
+    /// nothing to do first.
+    public var macRouteNote: String? {
+        guard team == .relay, !routes.contains(.thisMac) else { return nil }
+        return switch reason {
+        case .removeFirst: "To pair with this Mac, remove the paired devices first."
+        case .removing: "To pair with this Mac, wait for the removal to finish."
+        default: nil
+        }
+    }
+
+    public static let macRouteHelp = "Requests then go directly to this Mac, through Tailscale or Apassy Connect."
 }
 
 public struct DevicesSnapshot: Codable, Equatable, Sendable {
@@ -81,6 +94,8 @@ public struct DevicesSnapshot: Codable, Equatable, Sendable {
     public let canAdd: Bool
     public let addNote: String?
     public var pair: PairChoices? = nil
+    /// Why the devices paired with this Mac cannot reach it now.
+    public var problem: String? = nil
 
     /// The choices that the app can offer. A core without `pair` has only the relay.
     public var choices: PairChoices {
@@ -94,7 +109,7 @@ public struct DevicesSnapshot: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case devices, pair
+        case devices, pair, problem
         case canAdd = "can_add"
         case addNote = "add_note"
     }
@@ -262,6 +277,9 @@ public struct DevicesFailure: Error, Equatable, Sendable {
         default: .retry
         }
     }
+
+    /// This Mac has no way to the iPhone now. The relay needs neither Tailscale nor an account.
+    public var relayHelps: Bool { code == "connect_setup" || code == "no_route" }
 }
 
 struct DevicesRequest: Codable, Sendable {

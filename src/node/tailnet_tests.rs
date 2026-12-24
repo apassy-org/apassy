@@ -248,6 +248,22 @@ fn a_team_keeps_its_origin_while_tailscale_goes_and_comes_back() {
     assert!(fx.node.connect_status().devices);
     fx.node.stop();
 
+    // A pairing code takes Tailscale at once.
+    #[cfg(feature = "host")]
+    {
+        fx.tailscale(false);
+        fx.start();
+        fx.node.take_tailnet();
+        assert!(fx.node.is_running(), "Tailscale is still off");
+        fx.tailscale(true);
+        fx.node.take_tailnet();
+        assert!(!fx.node.is_running());
+        fx.start();
+        fx.node.take_tailnet();
+        assert!(fx.node.tailnet_running(), "the node has the route");
+        fx.node.stop();
+    }
+
     // Without a Connect account a missing Tailscale still fails the start.
     fx.node.set_connect(None);
     fx.tailscale(false);
@@ -732,6 +748,51 @@ fn the_tailnet_off_refuses_the_team_and_the_move() {
     assert_eq!(fx.node.status(&fx.vault).tailnet.port, 8444);
 }
 
+/// A pairing in progress takes the tailnet route without the setting. The setting goes off
+/// with the last device of the team, and never under a pairing or before the revocation.
+#[cfg(feature = "host")]
+#[test]
+fn the_tailnet_route_lives_as_long_as_a_device_or_a_pairing() {
+    let fx = fixture();
+    let on = |fx: &Fixture| fx.with_vault(|vault| vault.cloud_node_setting().unwrap().tailnet_on);
+    let release = |fx: &Fixture| fx.with_vault(|vault| fx.node.release_tailnet(vault));
+    release(&fx);
+    assert!(on(&fx), "without a team it is the choice of the owner");
+    fx.with_vault(|vault| vault.set_cloud_tailnet_on(false).unwrap());
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let hold = fx.node.hold_pairing(epoch);
+    assert_eq!(
+        fx.with_vault(|vault| fx.node.wanted_here(vault)),
+        Some(epoch)
+    );
+    fx.start();
+    assert!(fx.node.tailnet_running());
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert!(!on(&fx));
+    fx.with_vault(|vault| vault.set_cloud_tailnet_on(true).unwrap());
+    release(&fx);
+    assert!(on(&fx), "a pairing is in progress");
+    let uuid = fx.add_phone(&team);
+    drop(hold);
+    release(&fx);
+    assert!(on(&fx), "an iPhone uses it");
+    fx.with_vault(|vault| vault.remove_trusted_device_and_rotate(&uuid).unwrap());
+    release(&fx);
+    assert!(on(&fx), "the node must still revoke the iPhone");
+    fx.with_vault(|vault| {
+        vault
+            .confirm_relay_revocation(&uuid, &team.team_id, 2)
+            .unwrap()
+    });
+    release(&fx);
+    assert!(!on(&fx));
+    assert!(!fx.with_vault(|vault| fx.node.tailnet_wanted(vault)));
+    fx.node.stop();
+}
+
 /// "Move approvals to this Mac": a vault whose questions go through a hosted
 /// notifications-only team (the in-process fake relay) moves them to a team on the node;
 /// the hosted membership goes and the hosted relay gets the `DELETE`.
@@ -817,6 +878,51 @@ fn move_approvals_ends_with_no_hosted_membership_and_a_delete_on_the_hosted_rela
             .unwrap_err()
             .code,
         "not_found"
+    );
+    fx.node.stop();
+}
+
+/// The move of a team that only this Mac is in: a device that joined the hosted team
+/// meanwhile keeps its place there.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_move_of_this_mac_alone_removes_no_other_device_from_the_hosted_relay() {
+    use crate::desktop::fake_relay::FakeRelay;
+    use crate::relay::membership::{adopt_questions_team, new_questions_team};
+
+    let fx = fixture();
+    let relay = FakeRelay::start();
+    let hosted = new_questions_team(
+        &relay.url,
+        &relay.team_code(),
+        "Synthetic vault",
+        "Synthetic Mac",
+    )
+    .unwrap();
+    fx.with_vault(|vault| adopt_questions_team(vault, &hosted, "Synthetic Mac").unwrap());
+    let phone = DeviceKey::generate().unwrap();
+    let other = relay.add_store_device(&hosted.team_id, "Synthetic iPhone", phone.public_key());
+    fx.start();
+    fx.node.move_approvals(&fx.vault, "Synthetic Mac").unwrap();
+    fx.node
+        .finish_move_alone(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert!(
+        relay
+            .team_devices(&hosted.team_id)
+            .iter()
+            .any(|(id, _)| *id == other)
+    );
+    let kept = |id: u64| format!("DELETE /v1/devices/{id}");
+    let log = relay.log();
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with(&kept(hosted.device_id))),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|line| line.starts_with(&kept(other))),
+        "{log:?}"
     );
     fx.node.stop();
 }

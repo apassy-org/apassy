@@ -432,7 +432,7 @@ The app and the watch app declare `ITSAppUsesNonExemptEncryption = NO`. The app 
 
 ### Connect without an account
 
-On the Mac, Settings > Devices > Add Device… > iPhone for Requests creates a questions-only Connect connection. No operator code, paid sync, or account is required. Open the same vault from iCloud Drive on the iPhone, then Requests > Connect this iPhone; scan the Mac's code, compare the safety words and confirm on the Mac. Keep the Mac's pairing screen open while it sends the connection keys. The iPhone then offers Request Notifications and Open Requests. A reinstall needs a new code and confirmation; remove the previous iPhone in the Mac's Devices list.
+On the Mac, Settings > Devices > Add Device… > iPhone for Requests makes the code. The route This Mac sends requests directly, through Tailscale or Apassy Connect. The route Apassy Relay creates a questions-only Connect connection: no Tailscale, operator code, paid sync, or account is required. Open the same vault from iCloud Drive on the iPhone, then Requests > Connect this iPhone; scan the Mac's code, compare the safety words and confirm on the Mac. Keep the Mac's pairing screen open while it sends the connection keys. The iPhone then offers Request Notifications and Open Requests. A reinstall needs a new code and confirmation; remove the previous iPhone in the Mac's Devices list.
 
 Simulator UI fixtures accept `-ApassyConnectLink <synthetic link>` only together with `-ApassyPreviewVault`; the preview service simulates confirmation. These screenshots prove layout, not relay delivery, Face ID, or APNs. Local fake-relay Rust integration tests exercise the actual confirmed key transfer.
 

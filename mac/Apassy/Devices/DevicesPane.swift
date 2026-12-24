@@ -69,6 +69,15 @@ struct DevicesPane: View {
                 } footer: {
                     Text("Requests reach every connected device. The first answer wins.")
                 }
+                if let problem = snapshot.problem {
+                    Section {
+                        LabeledContent {
+                            Button("Try Again") { Task { await model.retryThisMac() } }
+                        } label: {
+                            DeviceFeedback(text: problem).help("Your paired devices cannot reach this Mac now.")
+                        }
+                    }
+                }
                 Section {
                     LabeledContent {
                         Menu {
@@ -85,7 +94,11 @@ struct DevicesPane: View {
                             && account?.snapshot?.state != "none"))
                     } label: {
                         Text(account?.snapshot == nil ? "Another iPhone or Apple Watch" : "What do you want to add?")
-                        if let note = snapshot.addNote { Text(deviceDisplayText(note)) }
+                        if let note = snapshot.addNote {
+                            Text(deviceDisplayText(note))
+                        } else if let note = choices.macRouteNote {
+                            Text(note).help(PairChoices.macRouteHelp)
+                        }
                     }
                 }
                 Section {
@@ -144,7 +157,7 @@ struct DevicesPane: View {
     /// A code for the Connect account. It pairs nothing for requests.
     @ViewBuilder private func accountButtons(_ state: String) -> some View {
         Button("iPhone for Connect") { addToAccount(.iphone, state: state) }
-            .help("The iPhone joins your account. It can then reach this Mac without Tailscale.")
+            .help("The iPhone joins your account. For requests, it also needs the code of iPhone for Requests.")
             .disabled(state != "open" && state != "none")
         // Released iPhone apps name this item.
         Button("Mac or Linux Computer") { addToAccount(.computer, state: state) }

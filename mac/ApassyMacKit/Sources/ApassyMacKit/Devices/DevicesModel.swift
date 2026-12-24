@@ -21,6 +21,10 @@ public final class DevicesModel: OwnerCheckHandling {
     public private(set) var isSending = false
     public var message: String? { pairFailure?.message }
     public var isClosingPairing: Bool { closeRequested }
+    /// This Mac cannot serve the iPhone, and the owner can take the relay instead.
+    public var offersRelay: Bool {
+        pairing?.route == .thisMac && pairFailure?.relayHelps == true && devices?.choices.routes.contains(.relay) == true
+    }
 
     @ObservationIgnored private let core: MacCore
     @ObservationIgnored private var checkReader: Task<Void, Never>?
@@ -171,6 +175,17 @@ public final class DevicesModel: OwnerCheckHandling {
                 syncFailure = failure
             }
         }
+    }
+
+    /// Starts the node of this Mac again for the paired devices.
+    public func retryThisMac() async {
+        devicesFailure = nil
+        do {
+            let _: EmptyResult = try await core.devicesReply(.init(op: "remote_retry"))
+        } catch {
+            devicesFailure = Self.failure(error)
+        }
+        await loadDevices()
     }
 
     public func clearDevicesFeedback() { devicesFailure = nil }

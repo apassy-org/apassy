@@ -200,10 +200,7 @@ struct RemoteSection: View {
             Text("Connect through").font(.callout)
             Spacer(minLength: DS.s2)
             if state.connect?.available != true, route == .funnel {
-                Text(route.title).font(.callout).foregroundStyle(R9.mut)
-                Button("Set Up Connect…", action: openConnect)
-                    .fixedSize()
-                    .help(RemoteSnapshot.funnelNeeded)
+                Text(route.title).font(.callout).foregroundStyle(R9.mut).help(RemoteSnapshot.funnelNeeded)
             } else {
                 Picker("Connect through", selection: Binding(
                     get: { route },

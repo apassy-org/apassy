@@ -5,7 +5,7 @@ public enum FakeDevices {
     /// What Settings › Devices of one `FakeTransport` can pair, and how this Mac answers.
     public enum State: String, CaseIterable, Identifiable, Sendable {
         case both, tailscaleOnly, connectOnly, relayTeam, macTeam, otherMac, removing
-        case noRoute, connectSetup, slowStart, startFailed
+        case noRoute, connectSetup, slowStart, startFailed, notServed
 
         public var id: String { rawValue }
     }
@@ -18,7 +18,7 @@ extension FakeTransport {
         let state = FakeDevicesStorage(scenario)
         let ops = [
             "devices", "device_remove", "pair_start", "pair_status", "pair_confirm", "pair_refuse",
-            "pair_cancel", "pair_new_code", "sync", "sync_now", "sync_passphrase",
+            "pair_cancel", "pair_new_code", "remote_retry", "sync", "sync_now", "sync_passphrase",
         ]
         var handlers: [String: Handler] = [:]
         for op in ops {
@@ -177,13 +177,15 @@ private struct FakeDevicesFixture {
     var waiting: AsyncStream<Bool>.Continuation?
     var rows: [DeviceRow]
     var needsPassphrase = true
+    /// Why this Mac does not serve its devices, until `remote_retry`.
+    var problem: String?
 
     init(_ state: FakeDevices.State) {
         self.state = state
         // `both` also lists devices that answer, so the default fake shows the list and every route.
         rows = switch state {
         case .both, .relayTeam: Self.fixtures
-        case .macTeam: Self.fixtures.filter { $0.kind != .watch }
+        case .macTeam, .notServed: Self.fixtures.filter { $0.kind != .watch }
         case .removing:
             [Self.fixtures[0], DeviceRow(
                 id: "q:fake:7", name: "iPhone 17 Pro", kind: .iphone,
@@ -192,6 +194,7 @@ private struct FakeDevicesFixture {
             )]
         default: [Self.fixtures[0]]
         }
+        problem = state == .notServed ? "Turn on Tailscale. Your Connect plan has no remote access." : nil
     }
 
     private static var fixtures: [DeviceRow] { [
@@ -209,7 +212,7 @@ private struct FakeDevicesFixture {
         case .relayTeam:
             .init(team: .relay, routes: [.relay], watch: true, reason: .removeFirst,
                   text: "To change the route, remove the paired devices first.")
-        case .macTeam:
+        case .macTeam, .notServed:
             .init(team: .thisMac, routes: [.thisMac], watch: false, reason: .removeFirst,
                   text: "To change the route, remove the paired devices first.")
         case .removing:
@@ -244,7 +247,8 @@ private struct FakeDevicesFixture {
             let offered = choices
             return try fake.success(DevicesSnapshot(
                 devices: rows, canAdd: !offered.routes.isEmpty,
-                addNote: offered.routes.isEmpty ? offered.text : nil, pair: offered
+                addNote: offered.routes.isEmpty ? offered.text : nil, pair: offered,
+                problem: problem
             ))
         case "device_remove":
             guard let index = rows.firstIndex(where: { $0.id == request.id && $0.removable }) else {
@@ -252,6 +256,7 @@ private struct FakeDevicesFixture {
             }
             let row = rows.remove(at: index)
             rows.removeAll { $0.parent == row.id && request.watches?.contains($0.id) == true }
+        case "remote_retry": problem = nil
         case "pair_start":
             guard let kind = request.kind else { return try fake.failure("invalid_input", "Select a device.") }
             let route: PairRoute = kind == .watch ? .relay : request.route ?? choices.team ?? .relay

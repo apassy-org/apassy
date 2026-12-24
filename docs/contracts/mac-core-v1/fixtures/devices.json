@@ -58,7 +58,8 @@
           "watch": true,
           "reason": "remove_first",
           "text": "To change the route, remove the paired devices first."
-        }
+        },
+        "problem": null
       }
     }
   },
@@ -92,7 +93,8 @@
           "watch": false,
           "reason": null,
           "text": null
-        }
+        },
+        "problem": null
       }
     }
   },
@@ -123,7 +125,52 @@
           "watch": false,
           "reason": "other_mac",
           "text": "Another computer holds these requests. Add the iPhone there."
-        }
+        },
+        "problem": null
+      }
+    }
+  },
+  "devices_not_served": {
+    "request": {
+      "op": "devices"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "devices": [
+          {
+            "id": "this",
+            "name": "MacBook Pro",
+            "kind": "mac",
+            "answers": "Asks for approvals.",
+            "state": "this_mac",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
+          },
+          {
+            "id": "q:t_7k2m5q4x3c:7",
+            "name": "iPhone 17 Pro",
+            "kind": "iphone",
+            "answers": "Every answer, production and new credentials too.",
+            "state": "offline",
+            "last_seen": 1764875000,
+            "removable": true,
+            "parent": null
+          }
+        ],
+        "can_add": true,
+        "add_note": null,
+        "pair": {
+          "team": "this_mac",
+          "routes": [
+            "this_mac"
+          ],
+          "watch": false,
+          "reason": "remove_first",
+          "text": "To change the route, remove the paired devices first."
+        },
+        "problem": "Turn on Tailscale. Your Connect plan has no remote access."
       }
     }
   },

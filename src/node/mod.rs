@@ -633,7 +633,7 @@ pub enum PairingWay {
 }
 
 /// A pairing of an iPhone with this Mac's node is in progress ([`Node::hold_pairing`]):
-/// the node keeps its tunnel for it and does not restart by itself. Drop ends it.
+/// the node keeps its routes for it and does not restart by itself. Drop ends it.
 pub struct PairingHold {
     node: Arc<Node>,
     epoch: [u8; 32],
@@ -953,9 +953,49 @@ impl Node {
         self.may_run_here(vault)
     }
 
-    /// [`Node::may_run`] with the "Apassy Connect" route of this Mac.
+    /// [`Node::may_run`] with the "Apassy Connect" route of this Mac, and with a pairing in
+    /// progress.
     pub fn may_run_here(&self, vault: &Vault) -> Option<[u8; 32]> {
-        Self::may_run(vault).or_else(|| self.devices_wanted(vault).then(|| vault.epoch()))
+        Self::may_run(vault).or_else(|| {
+            (!vault.is_locked() && (self.held_for(vault) || self.devices_wanted(vault)))
+                .then(|| vault.epoch())
+        })
+    }
+
+    /// A pairing with this node is in progress in the session of `vault`.
+    fn held_for(&self, vault: &Vault) -> bool {
+        lock(&self.pairing_hold).is_some_and(|(epoch, _)| epoch == vault.epoch())
+    }
+
+    /// Whether the node of the open vault takes the tailnet route: the setting is on, or a
+    /// pairing in progress needs it.
+    pub fn tailnet_wanted(&self, vault: &Vault) -> bool {
+        self.held_for(vault)
+            || vault
+                .cloud_node_setting()
+                .is_ok_and(|setting| setting.tailnet_on)
+    }
+
+    /// Turn the tailnet route off once its last device left: only this Mac is in the team of
+    /// this node, no removal waits, and no pairing is in progress. The next pairing asks the
+    /// owner for the route again. A vault that cannot be read keeps it.
+    #[cfg(feature = "host")]
+    pub(crate) fn release_tailnet(&self, vault: &mut Vault) {
+        let on = vault
+            .cloud_node_setting()
+            .is_ok_and(|setting| setting.tailnet_on);
+        if !on || vault.is_locked() || self.held_for(vault) {
+            return;
+        }
+        let alone = self.own_questions_team(vault).is_some_and(|team| {
+            vault.trusted_devices().is_ok()
+                && vault.pending_relay_revocations(&team.team_id).is_ok()
+                && !has_other_device(vault, &team)
+                && !has_pending_removal(vault, &team)
+        });
+        if alone {
+            let _ = vault.set_cloud_tailnet_on(false);
+        }
     }
 
     /// Whether the node serves the paired devices of the open vault through Apassy
@@ -972,7 +1012,7 @@ impl Node {
     /// [`Self::devices_wanted`] for the route `route`, on a Mac with a Connect account.
     fn devices_wanted_on(&self, vault: &Vault, route: Option<PublicRoute>) -> bool {
         route == Some(PublicRoute::Both)
-            || lock(&self.pairing_hold).is_some_and(|(epoch, _)| epoch == vault.epoch())
+            || self.held_for(vault)
             || self.own_questions_team(vault).is_some_and(|team| {
                 has_other_device(vault, &team) || has_pending_removal(vault, &team)
             })
@@ -991,8 +1031,9 @@ impl Node {
     }
 
     /// A pairing with this Mac's node starts in the vault session `epoch`: until the
-    /// returned hold drops, the node keeps the tunnel for it (when this Mac has a Connect
-    /// account) and does not restart by itself to add a route.
+    /// returned hold drops, the node takes the tailnet route and the tunnel (when this Mac
+    /// has a Connect account) for it, and does not restart by itself to add a route. The
+    /// caller passed the owner check for the route.
     pub fn hold_pairing(self: &Arc<Self>, epoch: [u8; 32]) -> PairingHold {
         let mut hold = lock(&self.pairing_hold);
         *hold = Some(match *hold {
@@ -1084,7 +1125,8 @@ impl Node {
         let storage = |_| error("vault_error", "The vault cannot be read for the node.");
         let setting = vault.cloud_node_setting().map_err(storage)?;
         let devices = account && self.devices_wanted_on(vault, route);
-        if !setting.route_on && !setting.tailnet_on && !devices {
+        let tailnet_on = setting.tailnet_on || self.held_for(vault);
+        if !setting.route_on && !tailnet_on && !devices {
             return Err(error(
                 "route_off",
                 "Remote access is off (Bouncer > Agents).",
@@ -1109,7 +1151,7 @@ impl Node {
             team: setting.team_id,
             port,
             route_on: setting.route_on,
-            tailnet_on: setting.tailnet_on,
+            tailnet_on,
             tailnet_port: tailnet::port_or_default(setting.tailnet_port),
             last_origin: setting.node_origin,
             push_gateway: setting
@@ -2055,6 +2097,20 @@ impl Node {
         false
     }
 
+    /// Stop a node that started without Tailscale when Tailscale is back, also during a
+    /// session of an agent: the owner makes a pairing code now, and its address must be
+    /// the tailnet one. The next start takes the route.
+    #[cfg(feature = "host")]
+    pub(crate) fn take_tailnet(&self) {
+        let waiting = lock(&self.running)
+            .as_ref()
+            .filter(|running| running.tailnet_waiting)
+            .map(|running| running.serial);
+        if waiting.is_some() && self.tailnet_here().is_ok() {
+            self.stop_running(waiting);
+        }
+    }
+
     fn shared(&self) -> Option<Arc<host::Shared>> {
         lock(&self.running)
             .as_ref()
@@ -2850,6 +2906,27 @@ impl Node {
         vault: &SharedVault,
         device_name: &str,
     ) -> Result<MoveDone, NodeError> {
+        self.finish_move_with(vault, device_name, true)
+    }
+
+    /// [`Node::finish_move`] for a hosted team that only this Mac is in: only this Mac
+    /// leaves the hosted relay, so a device that this Mac does not know keeps its place
+    /// there.
+    #[cfg(feature = "host")]
+    pub(crate) fn finish_move_alone(
+        &self,
+        vault: &SharedVault,
+        device_name: &str,
+    ) -> Result<MoveDone, NodeError> {
+        self.finish_move_with(vault, device_name, false)
+    }
+
+    fn finish_move_with(
+        &self,
+        vault: &SharedVault,
+        device_name: &str,
+        remove_others: bool,
+    ) -> Result<MoveDone, NodeError> {
         let moving = lock(&self.moving)
             .take()
             .ok_or_else(|| error("not_found", "No move of the approvals runs."))?;
@@ -2878,8 +2955,9 @@ impl Node {
             && let Ok(client) = QuestionsClient::from_membership(&hosted)
         {
             let own = hosted.device_id;
-            let others: Vec<u64> = client
-                .devices()
+            let others: Vec<u64> = remove_others
+                .then(|| client.devices().ok())
+                .flatten()
                 .map(|devices| {
                     devices
                         .into_iter()

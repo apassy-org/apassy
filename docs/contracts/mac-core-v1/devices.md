@@ -13,7 +13,7 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 
 | Operation | Request fields | Result |
 | --- | --- | --- |
-| `devices` | None | `{devices, can_add, add_note, pair}`. `pair` is what a new pairing can use, see [Pairing routes](#pairing-routes). Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, and `parent`. |
+| `devices` | None | `{devices, can_add, add_note, pair, problem}`. `pair` is what a new pairing can use, see [Pairing routes](#pairing-routes). `problem` is a short text that says why the devices paired with this Mac cannot reach it now, else null; it does not depend on remote access for agents. `remote_retry` starts the node again. Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, and `parent`. |
 | `device_remove` | `id`, optional `watches` array of Watch IDs in the same team as the iPhone | `{}`. The vault revokes local trust and changes its question key. A row is `removing` until the relay confirms removal. A failed relay removal shows `not_removed`. Call again with the same ID to retry. This operation uses no owner check. |
 | `pair_start` | `kind`: `iphone` or `watch`; optional `route`: `this_mac` or `relay` | `{pairing, step: "code", expires_at, via}`. Without `route`, the route of the present team, else `relay`. `via` lists the routes that this code carries: `tailscale` and `connect` for `this_mac`, `relay` for `relay`. The iPhone route can turn on this Mac's node or a hosted questions team after an owner check. With `this_mac` it can block up to 60 seconds after that check. The Watch route needs an active hosted questions team and a handoff channel. |
 | `pair_code` | `pairing` | Secret reply `{link}`. Use `callSecret` and keep the link in erasable bytes for QR rendering. |
@@ -71,6 +71,13 @@ ID. Then the owner permits it (`PairWithThisMac`); the core skips this check whe
 on this node already and the direct connection is on. Then the node starts and the core makes
 the team, or moves the questions of a relay team that only this Mac is in. Relay sync of the
 vault stays as it is. A failure before that leaves the vault and its settings as they were.
+A relay team with only this Mac moves after the relay confirms that it has no other device; a
+relay that does not answer gives `network`.
+
+The direct connection runs for the pairing, and its setting goes on with the first paired
+device. It goes off after the relay of this Mac revoked the last device, and when the requests
+move to the Apassy relay. A pairing that ends without a device leaves nothing on. A node that
+runs without Tailscale starts again with it before the code shows.
 
 The code names the pinned address of the node ([node-pairing-v1](../node-pairing-v1.md)
 sections 4 and 7a). With Tailscale off it carries the Connect route alone. The address of a

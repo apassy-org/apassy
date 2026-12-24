@@ -221,7 +221,7 @@ struct ConnectSettingsView: View {
 
     private var subtitle: String {
         if isMember { return status?.deviceName.map { "Listed as “\($0)”" } ?? "" }
-        if canJoin { return "Reach your Mac without Tailscale." }
+        if canJoin { return "Needed to reach your Mac without Tailscale." }
         if status != nil { return "Forget this iPhone below, then use a new code from your Mac." }
         return failed ? "Apassy could not read the account of this iPhone." : ""
     }

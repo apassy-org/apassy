@@ -15,6 +15,7 @@ use super::task::{Task, TaskPoll};
 use super::{Host, Topic};
 use crate::broker::SharedVault;
 use crate::connect::AccountSession;
+use crate::node::{has_other_device, has_pending_removal};
 use crate::relay::membership::{questions_membership, signs_with_account_key};
 use crate::sync::{
     FileStatus, RelayMember, RelayRefusal, SyncError, SyncOutcome, VaultSync, device_name,
@@ -173,6 +174,8 @@ pub struct Snapshot {
     can_add: bool,
     add_note: Option<&'static str>,
     pair: PairChoices,
+    /// Why the devices paired with this Mac cannot reach it now.
+    problem: Option<String>,
 }
 
 fn answers(kind: TrustedDeviceKind) -> &'static str {
@@ -293,12 +296,22 @@ impl Devices {
     pub fn snapshot(&self, host: &Host) -> Result<Snapshot> {
         let session = VaultSession::open(host)?;
         let node = host.pairing_control().and_then(|control| control.node());
-        let (inventory, pair) = session.with(|vault| {
+        let (inventory, pair, on_node) = session.with(|vault| {
+            let on_node = node.as_deref().is_some_and(|node| {
+                node.own_questions_team(vault).is_some_and(|team| {
+                    has_other_device(vault, &team) || has_pending_removal(vault, &team)
+                })
+            });
             Ok((
                 inventory(vault)?,
                 super::pairing::choices(vault, node.as_deref())?,
+                on_node,
             ))
         })?;
+        let problem = on_node
+            .then(|| host.devices_failure())
+            .flatten()
+            .map(super::pairing::node_problem);
         let mut state = lock(&self.state);
         state.reset_for(session.epoch);
         if !state.opened {
@@ -425,6 +438,7 @@ impl Devices {
             can_add: pair.can_add(),
             add_note: pair.add_note(),
             pair,
+            problem,
         })
     }
 

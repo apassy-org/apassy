@@ -35,7 +35,8 @@ use crate::relay::membership::{
 };
 use crate::relay::pairing::{PairingChannel, pairing_route};
 use crate::sync::{
-    DEFAULT_RELAY_URL, LinkCode, PendingLink, RelayUrl, SyncError, TunnelRoute, device_name,
+    DEFAULT_RELAY_URL, LinkCode, PendingLink, RelayRefusal, RelayUrl, SyncError, TunnelRoute,
+    device_name,
 };
 use crate::vault::{RelayMembership, Vault};
 
@@ -481,6 +482,8 @@ impl Start {
                     Some(node_team) => {
                         self.only_this_mac(vault, node_team)?;
                         let member = vault.relay_membership(team)?.ok_or_else(Error::changed)?;
+                        // No device uses the direct connection any more.
+                        vault.set_cloud_tailnet_on(false)?;
                         move_questions_to_relay(vault, &member, node_team, &device)?;
                     }
                 }
@@ -508,6 +511,7 @@ impl Start {
                         Some(node_team) => {
                             self.only_this_mac(vault, node_team)?;
                             vault.keep_connect_result(&member)?;
+                            vault.set_cloud_tailnet_on(false)?;
                             move_questions_to_relay(vault, &member, node_team, &device)?;
                         }
                     }
@@ -559,7 +563,9 @@ impl Start {
     }
 
     /// The team on this Mac's node: the route must be possible, the owner permits it,
-    /// the node gets ready, and then the team is made or moved.
+    /// the node gets ready, and then the team is made or moved. The setting of the direct
+    /// connection goes on only with the first device ([`Worker::confirm`]): until then the
+    /// node runs for the hold of this pairing, so nothing stays on after it.
     fn node_target(
         &self,
         plan: &NodePlan,
@@ -577,34 +583,19 @@ impl Start {
             PairingWay::Opening => return Err(start_timeout()),
             PairingWay::Refused(reason) => return Err(no_route(reason)),
         }
-        let mut turned_on = false;
         if plan.check {
             let action = OwnerAction::PairWithThisMac {
                 team_id: plan.team.clone(),
             };
             let proof = self.owner_check(prompt, attempt, &action, cancel)?;
-            let seed = self.session.with(|vault| {
-                let seed = checked(proof, &action, cancel, vault)?;
-                turned_on = !vault.cloud_node_setting()?.tailnet_on;
-                vault.set_cloud_tailnet_on(true)?;
-                Ok(seed)
-            })?;
+            let seed = self
+                .session
+                .with(|vault| checked(proof, &action, cancel, vault))?;
             if let Some(seed) = seed {
                 seed.apply();
             }
         }
-        let target = self.team_on_node(plan, control, &node, cancel);
-        if target.is_err() && turned_on {
-            // Nothing pairs with this Mac: the route goes off as it was.
-            let _ = self.session.with(|vault| {
-                if node.own_questions_team(vault).is_none() {
-                    vault.set_cloud_tailnet_on(false)?;
-                }
-                Ok(())
-            });
-            control.wake_node();
-        }
-        target
+        self.team_on_node(plan, control, &node, cancel)
     }
 
     fn team_on_node(
@@ -632,21 +623,37 @@ impl Start {
     /// Move the questions from the hosted team `hosted`, which only this Mac is in, to a
     /// new team on the node. Relay sync stays as it is.
     fn swap_to_node(&self, node: &Node, hosted: &str, device: &str) -> Result<()> {
-        // The relay can know a device that this vault has not synced yet. A relay that
-        // does not answer stops nothing: the vault decides below.
+        // The relay can know a device that this vault has not synced yet, and that device
+        // would lose the requests: a relay that does not answer stops the move.
         let member = self.session.with(|vault| {
             self.only_this_mac(vault, hosted)?;
             Ok(questions_membership(vault)?.filter(questions_only))
         })?;
-        if let Some(member) = member
-            && let Ok(client) = QuestionsClient::from_membership(&member)
-        {
-            let others = client.devices().is_ok_and(|devices| {
-                devices
-                    .iter()
-                    .any(|device| device.id != member.device_id && !device.current)
-            });
+        if let Some(member) = member {
+            let client = QuestionsClient::from_membership(&member)?;
+            let devices = client.devices();
             client.close();
+            let others = match devices {
+                Ok(devices) => devices
+                    .iter()
+                    .any(|device| device.id != member.device_id && !device.current),
+                // The relay ended this team, or this Mac's part in it: no request goes
+                // through it any more.
+                Err(
+                    SyncError::RemovedFromRelay
+                    | SyncError::Relay(
+                        RelayRefusal::NotFound
+                        | RelayRefusal::FreeEnded
+                        | RelayRefusal::HostedRetired,
+                    ),
+                ) => false,
+                Err(_) => {
+                    return Err(Error::new(
+                        "network",
+                        "The Apassy relay did not answer. Try again.",
+                    ));
+                }
+            };
             if others {
                 return Err(Reason::RemoveFirst.error());
             }
@@ -657,7 +664,7 @@ impl Start {
             node.cancel_move();
             return Err(error);
         }
-        node.finish_move(slot, device).map_err(node_error)?;
+        node.finish_move_alone(slot, device).map_err(node_error)?;
         Ok(())
     }
 
@@ -717,6 +724,7 @@ fn hold_ready(
     // A node that waits for Tailscale takes it now, before the hold keeps it as it is.
     if node.is_running() {
         node.maintain();
+        node.take_tailnet();
     }
     let hold = node.hold_pairing(session.epoch());
     let wake = control.wake_node();
@@ -724,9 +732,10 @@ fn hold_ready(
     Ok((hold, ready))
 }
 
-/// Wait until the node serves this vault session with a route for a code. It holds no
-/// lock while it waits. It ends early on a cancel, a change of the vault session, a start
-/// that failed after `wake`, or a Connect that refuses this Mac.
+/// Wait until the node serves this vault session with a route for a code. A node that
+/// must start again for this pairing does not count: its routes are the ones of before. It
+/// holds no lock while it waits. It ends early on a cancel, a change of the vault session,
+/// a start that failed after `wake`, or a Connect that refuses this Mac.
 fn wait_ready(
     session: &VaultSession,
     control: &RemoteControl,
@@ -744,7 +753,7 @@ fn wait_ready(
         if !session.is_current() {
             return Err(Error::changed());
         }
-        if node.serves() == Some(session.epoch()) {
+        if node.serves() == Some(session.epoch()) && control.settled_after(wake) {
             let since = serving.get_or_insert_with(Instant::now).elapsed();
             let status = node.connect_status();
             let tailscale = node.tailnet_running();
@@ -829,6 +838,11 @@ fn no_route(reason: ConnectReason) -> Error {
             }
         },
     )
+}
+
+/// The short text for a node that does not serve the paired devices.
+pub(super) fn node_problem(error: NodeError) -> String {
+    node_error(error).message
 }
 
 /// The error of a node step. The message of the node can name an address or a path, so
@@ -1483,6 +1497,9 @@ impl Worker {
         let device = self.client.confirm_link(&challenge.link)?;
         let handoff = self.vault.with(|vault| {
             let member = self.membership(vault)?;
+            if self.route == Route::ThisMac {
+                vault.set_cloud_tailnet_on(true)?;
+            }
             register_linked_device(
                 vault,
                 &member.team_id,

@@ -18,9 +18,14 @@ struct PairSheet: View {
                         subtitle: stepNumber(step).map { "Step \($0) of 3" }
                     )
                     VStack(alignment: .leading, spacing: DS.s2) {
-                        let routes = model.devices?.choices.routes ?? []
-                        if pair.kind == .iphone, routes.count > 1, step == nil || step == .code || step == .expired {
-                            PairRoutePicker(model: model, route: pair.route ?? .relay, routes: routes)
+                        let choices = model.devices?.choices
+                        let routes = choices?.routes ?? []
+                        if pair.kind == .iphone, step == nil || step == .code || step == .expired {
+                            if routes.count > 1 {
+                                PairRoutePicker(model: model, route: pair.route ?? .relay, routes: routes)
+                            } else if let note = choices?.macRouteNote {
+                                Text(note).font(.callout).foregroundStyle(R9.mut).help(PairChoices.macRouteHelp)
+                            }
                         }
                         detail(pair, step: step, now: context.date)
                         if let failure = model.pairFailure, step != .done || failure.code == "busy" {
@@ -161,7 +166,13 @@ struct PairSheet: View {
                     if model.pairFailure != nil, !model.isClosingPairing { retryButton("New Code") }
                 case nil:
                     closeButton(closeLabel)
-                    if !model.pairBusy { retryButton("Try Again") }
+                    if !model.pairBusy {
+                        if model.offersRelay {
+                            Button("Use Apassy Relay") { Task { await model.choosePairRoute(.relay) } }
+                                .help(PairRoute.relay.help)
+                        }
+                        retryButton("Try Again")
+                    }
                 }
             }
         }

@@ -565,6 +565,7 @@ pub struct RemoteAgent {
 struct Target {
     epoch: Epoch,
     route_on: bool,
+    /// The setting, or a pairing in progress (`Node::tailnet_wanted`).
     tailnet_on: bool,
     /// The node serves the paired devices through Connect (`Node::devices_wanted`).
     devices: bool,
@@ -595,6 +596,9 @@ struct NativeNode {
     maintaining: Option<Task<bool>>,
     maintained_at: Option<Instant>,
     failed: Option<NativeFailure>,
+    /// Why the last start failed, until one succeeds or the target changes: `failed` goes
+    /// with each new try.
+    problem: Option<NodeError>,
     access: Option<NativeAccess>,
     reading: Option<Task<NativeAccess>>,
     read_at: Option<Instant>,
@@ -618,6 +622,7 @@ impl NativeNode {
                 active: AtomicBool::new(false),
                 attempt: AtomicU64::new(1),
                 failure: Mutex::new(None),
+                settled: AtomicU64::new(0),
             }),
             target: None,
             revision: 0,
@@ -626,6 +631,7 @@ impl NativeNode {
             maintaining: None,
             maintained_at: None,
             failed: None,
+            problem: None,
             access: None,
             reading: None,
             read_at: None,
@@ -644,11 +650,21 @@ impl NativeNode {
         if self.tunnel != tunnel {
             self.tunnel = tunnel;
             waker(Topic::Remote);
+            waker(Topic::Devices);
+        }
+    }
+
+    /// Keep the end of a start for Settings > Devices.
+    fn note_problem(&mut self, problem: Option<&NodeError>, waker: &Waker) {
+        if self.problem.as_ref() != problem {
+            self.problem = problem.cloned();
+            waker(Topic::Devices);
         }
     }
 
     fn stop(&mut self, waker: &Waker) {
         self.failed = None;
+        self.note_problem(None, waker);
         self.access = None;
         self.read_at = None;
         self.maintained_at = None;
@@ -726,6 +742,9 @@ pub struct RemoteControl {
     attempt: AtomicU64,
     /// The last start that failed, with the `retry_revision` that it answered.
     failure: Mutex<Option<(u64, NodeError)>>,
+    /// The `retry_revision` before the last comparison that found the node running with
+    /// all that the vault wants, and no stop or start on its way.
+    settled: AtomicU64,
 }
 
 impl RemoteControl {
@@ -749,6 +768,13 @@ impl RemoteControl {
             .as_ref()
             .filter(|(answers, _)| *answers >= wake)
             .map(|(_, error)| error.clone())
+    }
+
+    /// The node that runs is the one that the vault wants since the call
+    /// [`Self::wake_node`] that gave `wake`: it does not stop or start again for a change
+    /// before that call.
+    pub(crate) fn settled_after(&self, wake: u64) -> bool {
+        self.settled.load(Ordering::SeqCst) >= wake
     }
 
     fn note_start(&self, answers: u64, failure: Option<&NodeError>) {
@@ -819,6 +845,25 @@ impl Host {
             .get()
             .map(|native| Arc::clone(&native.control))
             .filter(|control| control.node.is_some())
+    }
+
+    /// Why the paired devices cannot reach this Mac's node now: its last start failed, or
+    /// it runs without Tailscale and Connect refuses it. `None`: it serves them, or it is
+    /// on its way.
+    pub(super) fn devices_failure(&self) -> Option<NodeError> {
+        let epoch = self.session.epoch()?;
+        let native = self.node.native.get()?;
+        native.target.filter(|target| target.epoch == epoch)?;
+        let node = self.node.node.as_ref()?;
+        if node.serves() == Some(epoch) {
+            let reason = node.connect_status().tunnel?.reason?;
+            return (!node.tailnet_running()).then(|| NodeError::new(reason.code(), ""));
+        }
+        // These pass by themselves within seconds.
+        native
+            .problem
+            .clone()
+            .filter(|error| !matches!(error.code.as_str(), "connect_not_ready" | "node_stopped"))
     }
 
     pub fn remote_snapshot(&self) -> RemoteSnapshot {
@@ -918,16 +963,19 @@ impl Host {
         }
         self.sync_connects(node);
         let vault = self.session.shared_vault();
+        // Before the target: what changed before a wake is in the comparison for it.
+        let retry_revision = control.retry_revision.load(Ordering::SeqCst);
         let (target, revision) = self
             .session
             .with_vault(|vault| {
+                node.release_tailnet(vault);
                 let setting = (!vault.is_locked())
                     .then(|| vault.cloud_node_setting().ok())
                     .flatten();
                 let target = setting.map(|setting| Target {
                     epoch: vault.epoch(),
                     route_on: setting.route_on,
-                    tailnet_on: setting.tailnet_on,
+                    tailnet_on: node.tailnet_wanted(vault),
                     devices: node.devices_wanted(vault),
                 });
                 (target, control.route_revision.load(Ordering::SeqCst))
@@ -970,6 +1018,7 @@ impl Host {
             native.starting = None;
             if accept {
                 control.note_start(answers, error.as_ref());
+                native.note_problem(error.as_ref(), &self.waker);
                 match error {
                     Some(error) => {
                         tracing::warn!(code = %error.code, "The node did not start.");
@@ -990,7 +1039,6 @@ impl Host {
             return schedule(Duration::from_millis(200));
         }
         let Some(target) = target else { return };
-        let retry_revision = control.retry_revision.load(Ordering::SeqCst);
         if native.retry_revision != retry_revision {
             native.failed = None;
             native.retry_revision = retry_revision;
@@ -1010,6 +1058,7 @@ impl Host {
         schedule(NATIVE_ACCESS_READ_INTERVAL);
         native.watch_tunnel(node, &self.waker);
         if node.is_running() {
+            control.settled.store(retry_revision, Ordering::SeqCst);
             if native.tunnel.is_some() && control.page_visible.load(Ordering::SeqCst) {
                 schedule(TUNNEL_WATCH_INTERVAL);
             }
@@ -1047,6 +1096,7 @@ impl Host {
             );
             tracing::warn!(code = %error.code, "The node did not start.");
             control.note_start(retry_revision, Some(&error));
+            native.note_problem(Some(&error), &self.waker);
             native.failed = Some(NativeFailure {
                 error,
                 retry_at: Some(Instant::now() + RETRY_INTERVAL),
@@ -1066,10 +1116,11 @@ impl Host {
                 let current = || {
                     control.current(revision)
                         && with_epoch(&vault, target.epoch, |vault| {
-                            vault.cloud_node_setting().is_ok_and(|setting| {
-                                setting.route_on == target.route_on
-                                    && setting.tailnet_on == target.tailnet_on
-                            }) && node.devices_wanted(vault) == target.devices
+                            vault
+                                .cloud_node_setting()
+                                .is_ok_and(|setting| setting.route_on == target.route_on)
+                                && node.tailnet_wanted(vault) == target.tailnet_on
+                                && node.devices_wanted(vault) == target.devices
                         })
                         .unwrap_or(false)
                 };
