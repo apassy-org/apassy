@@ -159,7 +159,8 @@ struct DevicesPane: View {
                 } label: {
                     Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
+                .foregroundStyle(R9.mut)
                 .accessibilityLabel("More for \(deviceDisplayText(device.name))")
                 .disabled(account.snapshot?.state != "open")
             }
@@ -219,7 +220,10 @@ private struct SettingsDeviceRow: View {
                     } label: {
                         Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
                     }
-                    .menuStyle(.borderlessButton)
+                    // `.borderlessButton` draws the icon black, also in dark mode.
+                    .menuStyle(.button)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(R9.mut)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .frame(width: DS.iconButton, height: DS.iconButton)

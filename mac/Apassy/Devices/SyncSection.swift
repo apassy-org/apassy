@@ -292,7 +292,8 @@ struct SyncSection: View {
                         } label: {
                             Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
                         }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
+                        .foregroundStyle(R9.mut)
                         .accessibilityLabel("More options for the move")
                     }
                 }
