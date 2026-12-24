@@ -392,7 +392,7 @@ The account has five macOS runners, the [standard macOS concurrency limit](https
 A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
 A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-app`.
 A run of a draft pull request uses only these two, when they apply, and so records no evidence for main (below).
-`extension` runs on an Intel Mac (`macos-15-intel`), because arm64 Macs are the scarce ones.
+`extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries, the fifth macOS job.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
 Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.

@@ -104,11 +104,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # On Intel: GitHub is short of arm64 Macs, and this job builds nothing for arm64.
+  # Not on macos-15-intel: it is half as fast, and the timing of the save offer tests
+  # fails there (run 51571137900).
   extension:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
