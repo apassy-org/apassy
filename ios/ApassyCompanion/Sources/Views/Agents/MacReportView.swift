@@ -503,6 +503,7 @@ struct ReportRefreshButton: View {
                 isRefreshing = false
             }
         }
+        .tint(R9.fg)
         .disabled(isRefreshing)
     }
 }

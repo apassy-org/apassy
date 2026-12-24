@@ -70,6 +70,7 @@ struct RequestsHistoryView: View {
                         }
                     }
                 }
+                .tint(R9.fg)
                 .accessibilityValue(filterText)
             }
         }

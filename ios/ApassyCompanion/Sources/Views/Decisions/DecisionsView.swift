@@ -693,6 +693,7 @@ struct DecisionsView: View {
                 Button(action: onSettings) {
                     Label("Settings", systemImage: "gearshape")
                 }
+                .tint(R9.fg)
             }
         }
         // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Mac on Wi-Fi" shows only while one
@@ -710,6 +711,7 @@ struct DecisionsView: View {
                 } label: {
                     Label("Request options", systemImage: scope == nil ? "ellipsis" : "line.3.horizontal.decrease")
                 }
+                .tint(R9.fg)
                 .accessibilityValue(scope.map { "Only \($0.name)" } ?? "")
             }
         }

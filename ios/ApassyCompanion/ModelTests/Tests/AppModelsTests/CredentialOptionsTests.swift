@@ -77,6 +77,8 @@ struct CredentialOptionsTests {
         @Test("the plain details of the design scenes stand at the end of their rows")
         func trailingValues() async throws {
             let service = PreviewVaultService(designScenesAt: Date())
+            try await service.openAdditionalVault(
+                id: PreviewVaultService.DesignScenes.personal, passphrase: PreviewVaultService.passphrase)
             let personal = service.bound(to: PreviewVaultService.DesignScenes.personal)
             var found: [String: String] = [:]
             for item in try await personal.items(archived: .no) {

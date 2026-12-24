@@ -326,22 +326,24 @@ private struct R9VaultBar: ToolbarContent {
             Button {
                 ui.sheet = .settings
             } label: {
-                Label("Settings", systemImage: "gearshape").foregroundStyle(R9.fg)
+                Label("Settings", systemImage: "gearshape")
             }
+            .tint(R9.fg)
         }
     }
 }
 
-/// Refresh without a surface of its own, then New Credential in a circle.
+/// Refresh without a surface of its own, then New Credential in a circle. A bar gives its buttons the
+/// tint of the tabs, whatever their foreground style, so each button of the screens sets a neutral one.
 private struct R9LibraryActions: ToolbarContent {
     let vaultID: String?
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton().foregroundStyle(R9.mut) }
+        ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton().tint(R9.mut) }
             .sharedBackgroundVisibility(.hidden)
         ToolbarSpacer(.fixed, placement: .topBarTrailing)
         ToolbarItem(placement: .topBarTrailing) {
-            NewCredentialButton(folder: nil, vaultID: vaultID).foregroundStyle(R9.fg)
+            NewCredentialButton(folder: nil, vaultID: vaultID).tint(R9.fg)
         }
     }
 }
