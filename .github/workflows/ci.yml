@@ -3,7 +3,9 @@ name: CI
 # One run for each update of a pull request, and one for each push to main. A push
 # to another branch or a tag runs nothing: its pull request or main runs the same
 # code. The site has its own workflow, and design/ is not part of the app.
-# A draft pull request skips the macOS test groups and the Release builds.
+# A draft pull request skips the macOS jobs macos, extension and tests, and the
+# Release builds: GitHub has too few macOS runners. ci-rerun.yml reruns a job that
+# got no runner.
 # The targeted Swift job still runs its Debug tests, and a PR that changes the
 # iPhone app runs ios-app, draft or not. Marking a PR ready for review runs the
 # full suite. Only that run can be reused on main.
@@ -36,6 +38,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read
     outputs:
       reuse: ${{ steps.select.outputs.reuse }}
       mac-app-changed: ${{ steps.mac-app-paths.outputs.changed }}
@@ -88,7 +91,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-reuse-pr.py select
-      # A draft run skips the macOS tests, so it records no evidence for main.
+      # A draft run skips macOS jobs, so it records no evidence for main.
       - name: Record the actual synthetic merge tree
         if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
         run: python3 scripts/ci-reuse-pr.py record --record "$RUNNER_TEMP/tested-tree.json"
@@ -101,9 +104,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Not on macos-15-intel: it is half as fast, and the timing of the save offer tests
+  # fails there (run 51571137900).
   extension:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -155,7 +160,7 @@ jobs:
 
   macos:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
     steps:
       - name: Check out the repository

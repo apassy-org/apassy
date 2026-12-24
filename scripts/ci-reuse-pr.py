@@ -2,7 +2,7 @@
 """Record PR merge-tree evidence and conservatively select it for main CI reuse.
 
 Only a run of a ready (not draft) pull request runs the full suite and records
-evidence. A draft run skips the macOS test groups and records none.
+evidence. A draft run skips most macOS jobs and records none.
 """
 
 import argparse
@@ -13,7 +13,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_unassigned import only_unassigned  # noqa: E402
 
 WORKFLOW = '.github/workflows/ci.yml'
 SCHEMA = 2
@@ -57,15 +61,25 @@ def validate_run(run, repository, workflow_id, head):
 
 
 def evidence_artifact(run, get):
-    """The evidence artifact of a run, or None: a draft run records no evidence."""
-    name = f"ci-tested-tree-{run['id']}-{run['run_attempt']}"
+    """(attempt, artifact) of the newest evidence of a run, or None: a draft run
+    records no evidence.
+
+    "Re-run failed jobs" does not repeat the successful job that records the evidence,
+    so it can come from an earlier attempt. Each attempt of a run tests the same commit.
+    """
     artifacts = bounded_list(get(f"actions/runs/{run['id']}/artifacts?per_page=100"), 'artifacts')
-    matches = [a for a in artifacts if a['name'] == name]
-    require(len(matches) <= 1, 'ambiguous artifact')
-    return matches[0] if matches else None
+    found = {}
+    for artifact in artifacts:
+        match = re.fullmatch(rf"ci-tested-tree-{run['id']}-([1-9][0-9]*)", artifact['name'])
+        if match:
+            attempt = int(match[1])
+            require(attempt <= run['run_attempt'], 'evidence of a later attempt')
+            require(attempt not in found, 'ambiguous artifact')
+            found[attempt] = artifact
+    return max(found.items()) if found else None
 
 
-def evidence(run, artifact, repository, tree, get):
+def evidence(run, attempt, artifact, repository, tree, get):
     require(artifact['expired'] is False and artifact['size_in_bytes'] < 65536,
             'expired or oversized artifact')
     data = get(f"actions/artifacts/{artifact['id']}/zip", raw=True)
@@ -77,7 +91,7 @@ def evidence(run, artifact, repository, tree, get):
         record = json.loads(archive.read('tested-tree.json'))
     expected = {'schema': SCHEMA, 'suite': FULL_SUITE, 'repository': repository,
                 'workflow': WORKFLOW, 'run_id': str(run['id']),
-                'run_attempt': str(run['run_attempt']), 'head_sha': run['head_sha'], 'tree': tree}
+                'run_attempt': str(attempt), 'head_sha': run['head_sha'], 'tree': tree}
     require(all(record.get(k) == v for k, v in expected.items()), 'conflicting tree evidence')
     tested = record['tested_sha']
     require(re.fullmatch('[0-9a-f]{40}', tested) is not None, 'invalid tested commit')
@@ -110,15 +124,19 @@ def select(repository, commit, tree, get):
         # decides nothing. Every other run of this head must have succeeded.
         if run.get('status') == 'completed' and run.get('conclusion') == 'cancelled':
             continue
+        # Nor does a run in which the only problem was a job without a runner.
+        if (run.get('status') == 'completed' and run.get('conclusion') == 'failure'
+                and only_unassigned(run, get)):
+            continue
         validate_run(run, repository, workflow['id'], head)
-        artifact = evidence_artifact(run, get)
-        if artifact is not None:
-            candidates.append((run, artifact))
+        found = evidence_artifact(run, get)
+        if found is not None:
+            candidates.append((run, *found))
     # Only full-suite runs record evidence. Two of them are conservatively
     # ambiguous, even if they might agree.
     require(len(candidates) == 1, 'missing or conflicting candidate runs')
-    run, artifact = candidates[0]
-    evidence(run, artifact, repository, tree, get)
+    run, attempt, artifact = candidates[0]
+    evidence(run, attempt, artifact, repository, tree, get)
     # A rerun starting during the lookup invalidates our evidence.
     require(get(f"actions/runs/{run['id']}") == run, 'candidate changed during lookup')
     return str(run['id'])

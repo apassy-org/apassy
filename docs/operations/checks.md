@@ -128,7 +128,7 @@ Triggers are `push` to `main` and `pull_request`.
 A change only in `site/` or `design/` does not start the workflow.
 The workflow does not use secrets.
 The workflow does not publish, deploy, or comment on a pull request.
-A draft pull request skips the macOS test groups ([CI duration](release.md#ci-duration-and-binary-artifacts)).
+A draft pull request skips `macos`, `extension` and the macOS test groups ([CI duration](release.md#ci-duration-and-binary-artifacts)).
 
 - `macos` (`macos-15`): the extension version, `cargo fmt --all -- --check`, the Swift typecheck of the native helper, Clippy with all features, `cargo check --features desktop --bin apassy`, `cargo test --features vault --doc`, the Node model tests, the Python fixture, CI helper, bouncer brain, and release-version tests, and `git diff --check`.
 - `linux` (`ubuntu-24.04`): Clippy with all features, Clippy for the relay and the iPhone vault core, `cargo test --features vault --doc`, the Python fixture tests, and the rule packs and provider files two times: with the JSON Schemas in `packs/schema/`, and with `apassy-packs validate`.
