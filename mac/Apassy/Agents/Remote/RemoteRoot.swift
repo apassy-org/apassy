@@ -131,7 +131,7 @@ struct RemoteSection: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { selected in
-            Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
+            Text("\(selected.agent.name) must connect again and get your approval.")
         }
     }
 
@@ -142,10 +142,10 @@ struct RemoteSection: View {
     @ViewBuilder private func access(_ state: RemoteSnapshot) -> some View {
         let route = state.shownRoute(planActive: planActive)
         HStack(alignment: .center, spacing: DS.s3) {
-            Text("Cloud agents can reach this Mac from the internet through \(route.title) while the vault is unlocked. You approve each agent and each run.")
+            Text("Cloud agents can reach this Mac")
                 .font(.callout)
-                .foregroundStyle(R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
+                .help("Only while the vault is unlocked. You approve each agent and each run.")
             Spacer(minLength: DS.s2)
             Toggle("Remote access", isOn: Binding(
                 get: { state.routeOn },
@@ -164,8 +164,9 @@ struct RemoteSection: View {
             divider
             HStack(spacing: DS.s2) {
                 ProgressView().controlSize(.small)
-                Text(state.starting ? "Remote access is starting…" : "Apassy is checking remote access…")
+                Text(state.starting ? "Starting…" : "Checking…")
                     .font(.callout)
+                    .foregroundStyle(R9.mut)
             }
             .modifier(RemoteRow())
         } else if let problem = state.problem(on: route) {
@@ -180,18 +181,16 @@ struct RemoteSection: View {
            let address = state.address {
             divider
             HStack(spacing: DS.s2) {
-                VStack(alignment: .leading, spacing: DS.s1) {
-                    if state.agents.isEmpty {
-                        Text("Give this address to a cloud agent.").foregroundStyle(R9.mut)
-                    }
-                    Text(address).textSelection(.enabled)
-                }
+                Text(address)
+                    .textSelection(.enabled)
+                    .help("Give this address to a cloud agent.")
                 Spacer(minLength: DS.s2)
-                Button("Copy Address") {
+                Button("Copy") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(address, forType: .string)
                 }
                 .fixedSize()
+                .accessibilityLabel("Copy address")
             }
             .font(.callout)
             .modifier(RemoteRow())
@@ -205,18 +204,13 @@ struct RemoteSection: View {
 
     private func routeRow(_ state: RemoteSnapshot, route: RemoteSnapshot.Route) -> some View {
         HStack(spacing: DS.s3) {
-            VStack(alignment: .leading, spacing: DS.s0_5) {
-                Text("Connect through").font(.callout)
-                if state.connect?.available != true, route == .funnel {
-                    Text("Apassy Connect needs an account and a plan, but no Tailscale.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(R9.mut)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            Text("Connect through").font(.callout)
             Spacer(minLength: DS.s2)
             if state.connect?.available != true, route == .funnel {
-                Button("Set Up Connect…", action: openConnect).fixedSize()
+                Text(route.title).font(.callout).foregroundStyle(R9.mut)
+                Button("Set Up Connect…", action: openConnect)
+                    .fixedSize()
+                    .help("Apassy Connect needs an account and a plan, but no Tailscale.")
             } else {
                 Picker("Connect through", selection: Binding(
                     get: { route },
@@ -233,12 +227,12 @@ struct RemoteSection: View {
 
     /// What the owner must know about Connect. Nil: it works, and the address says the rest.
     private func connectLine(_ connect: RemoteSnapshot.Connect) -> String? {
-        if !connect.available { return "This Mac has no Apassy Connect account." }
+        if !connect.available { return "No Apassy Connect account." }
         return switch connect.state {
-        case .notOnConnect: "Your Apassy Connect account has no plan for remote access."
-        case .connecting: "Connecting to Apassy Connect…"
-        case .reconnecting: "Reconnecting: \(connect.why ?? "Apassy Connect cannot be reached")."
-        case .on: connect.certificate.map { "Agents cannot connect yet: \($0)." }
+        case .notOnConnect: "Your plan has no remote access."
+        case .connecting: "Connecting…"
+        case .reconnecting: "Reconnecting…"
+        case .on: connect.certificate.map { _ in "Waiting for a certificate…" }
         case .off: nil
         }
     }
@@ -250,9 +244,10 @@ struct RemoteSection: View {
                 .font(.callout)
                 .foregroundStyle(connect.state == .notOnConnect ? R9.bad : R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
+                .help((connect.state == .on ? connect.certificate : connect.why) ?? "")
             Spacer(minLength: DS.s2)
             if connect.state == .notOnConnect {
-                Button("Open Connect Settings…", action: openConnect).fixedSize()
+                Button("Open Settings…", action: openConnect).fixedSize()
             }
         }
     }
@@ -311,12 +306,12 @@ struct RemoteSection: View {
 
     private func problemLine(_ problem: RemoteSnapshot.Problem) -> String {
         switch problem.kind {
-        case .notInstalled: "Install Tailscale to use remote access."
-        case .notConnected: "Tailscale is not connected. Connect it, then check again."
-        case .policy: "Your Tailscale settings do not permit Funnel. Turn it on in the Tailscale admin console."
-        case .portTaken: "Another app uses port \(String(problem.port ?? 8443))."
-        case .httpsPublic: "Turn off the existing Tailscale Funnel on port 443 before you start remote access."
-        case .failed: "Remote access could not start. \(problem.message ?? "Check that Tailscale is running, then try again.")"
+        case .notInstalled: "Tailscale is not installed."
+        case .notConnected: "Tailscale is not connected."
+        case .policy: "Tailscale blocks Funnel."
+        case .portTaken: "Port \(String(problem.port ?? 8443)) is in use."
+        case .httpsPublic: "Turn off Tailscale Funnel on port 443."
+        case .failed: problem.message ?? "Remote access could not start."
         }
     }
 
@@ -327,7 +322,8 @@ struct RemoteSection: View {
             Link("Get Tailscale…", destination: URL(string: "https://tailscale.com/download/mac")!)
         case .policy:
             HStack(spacing: DS.s2) {
-                Link("Open Admin Console…", destination: adminURL(problem.link))
+                Link("Allow Funnel…", destination: adminURL(problem.link))
+                    .help("Opens the Tailscale admin console.")
                 checkAgain
             }
         case .portTaken where problem.alternative != nil:
