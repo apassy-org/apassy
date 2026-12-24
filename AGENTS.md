@@ -34,6 +34,10 @@
 - A draft run skips the macOS jobs `macos`, `extension` and `tests` because macOS
   runners are scarce. A green draft run is not a green PR: merge only after the
   run of the ready PR succeeds.
+- Xcode Cloud runs the iPhone UI tests. A pull request that changes `ios/` also needs a
+  green `ios-cloud` check. When Xcode Cloud starts no build, run
+  `gh workflow run ios-ui-tests.yml --ref BRANCH`, then rerun `ios-cloud`. Run that
+  workflow before each iPhone release too: only it tests iOS 26.
 - GitHub cancels a macOS job that gets no runner ("not acquired by Runner"). That is
   not a failure of the code. `ci-rerun.yml` reruns such jobs of the newest CI run, up
   to six attempts; do not rerun them by hand before that.

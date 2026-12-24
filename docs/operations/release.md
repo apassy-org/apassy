@@ -390,7 +390,7 @@ CI runs the quality checks, advisory check, and test groups at the same time.
 macOS uses two test groups. Linux uses four.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
 A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
-A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-app`.
+A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-models`. Its UI tests run in [Xcode Cloud](xcode-cloud.md).
 A run of a draft pull request uses only these two, when they apply, and so records no evidence for main (below).
 `extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries, the fifth macOS job.
