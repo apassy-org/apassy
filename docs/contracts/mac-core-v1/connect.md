@@ -28,7 +28,7 @@ the app receives a state it does not know.
 
 ```text
 Account {
-  state: none|loading|locked|signed_out|unreachable|removed|old|open|unsupported,
+  state: none|loading|locked|signed_out|unreachable|other_vault|removed|old|open|unsupported,
   text: string|null, name, account_id, checked_at,
   plan: { id, name, status: none|pending|active|trialing|past_due|read_only|suspended, until, text, can_buy, can_manage }|null,
   devices: [{ id, name, this, added_at, seen_at, removable }],
@@ -45,6 +45,10 @@ Account {
 characters. The values above are the known ones; show `plan.text` for any other.
 `flow.expires_at` is `null` unless the step has a time limit (a shown code, a
 link code, a join, a checkout).
+
+`other_vault` also comes without an account (`account_id` is `null`): an account
+creation or a recovery waits for a key in another vault. `account_forget` drops it
+after an owner check.
 
 For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
 that is not on this Mac. In the `owner_check` step of `sign_out`,

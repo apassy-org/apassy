@@ -5,8 +5,8 @@
 //! - `relay_membership.key_source`: `vault` (every row before this schema) keeps its own
 //!   P-256 key in `key_pkcs8`, as before. `account` is a vault store of Apassy Connect: the
 //!   row names the team, the device number, and the public key, and holds no private key
-//!   (`key_pkcs8` is empty). The account device key of this Mac, one Keychain item
-//!   outside every vault (`crate::connect::device_key`), signs for it. A `CHECK` holds
+//!   (`key_pkcs8` is empty). The account device key of this Mac, kept apart from the
+//!   memberships (`crate::connect::device_key`), signs for it. A `CHECK` holds
 //!   both directions: a `vault` row has a key, and an `account` row has none, so the
 //!   column and the key never disagree (`RelayDevice::uses_account_key` reads the
 //!   column).

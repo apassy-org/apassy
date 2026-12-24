@@ -18,9 +18,13 @@ pub enum ConnectAccess {
 }
 
 impl ConnectAccess {
-    pub(super) fn store(&self, dir: &Path) -> Option<Arc<dyn DeviceKeyStore>> {
+    pub(super) fn store(
+        &self,
+        dir: &Path,
+        vault: &crate::broker::SharedVault,
+    ) -> Option<Arc<dyn DeviceKeyStore>> {
         match self {
-            Self::Platform if platform_directory(dir) => crate::connect::platform_store(dir),
+            Self::Platform if platform_directory(dir) => crate::connect::platform_store(dir, vault),
             Self::Platform | Self::Off => None,
             Self::Test { store, .. } => Some(Arc::clone(store)),
         }
@@ -36,8 +40,8 @@ impl ConnectAccess {
 
 #[cfg(target_os = "macos")]
 fn platform_directory(dir: &Path) -> bool {
-    // The account item is global to the application, not scoped to the data
-    // path. In particular, a debug override must not select the platform item.
+    // The Keychain item of an earlier version is global to the application, not scoped
+    // to the data path: a debug override must not move it.
     std::env::home_dir().is_some_and(|home| dir == home.join("Library/Application Support/Apassy"))
 }
 

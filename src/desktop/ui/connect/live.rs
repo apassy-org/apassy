@@ -2734,6 +2734,13 @@ pub(crate) fn choose(app: &mut DesktopApp, ctx: &egui::Context, choice: SheetCho
             );
         }
         (Sheet::ForgetRemoved, SheetChoice::Go) => {
+            if app.ui.connect.live.session.state()
+                == SessionState::Removed(ConnectError::KeyInOtherVault)
+            {
+                // Connect did not remove this Mac, and its key is safe in another vault.
+                app.ui.connect.live.error = Some(message(&ConnectError::KeyInOtherVault));
+                return;
+            }
             // Only the owner's confirmation deletes the key and the account file here.
             let (Some(store), Some(path)) =
                 (app.ui.connect.live.store(), app.ui.connect.live.path())

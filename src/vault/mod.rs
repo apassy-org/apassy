@@ -59,6 +59,7 @@ mod schema35;
 mod schema36;
 mod schema37;
 mod schema38;
+mod schema39;
 mod short_lived;
 pub mod stats;
 pub use connect::PendingConnect;
@@ -160,6 +161,7 @@ pub use run_bindings::{
     static_variable, static_variable_names,
 };
 pub use schema18::ONLY_MARKER_ITEM;
+pub use schema39::DeviceSecret;
 pub use short_lived::{
     AwsStsSettings, FieldSwap, GithubAppSettings, GithubPermission, GithubPermissions,
     GoogleSettings, KeyManagerKind, KindField, MAX_SETTINGS_BYTES, MemberKey, NewMemberKey,
@@ -1311,6 +1313,7 @@ fn verify_user_version(conn: &Connection) -> VaultResult<i64> {
         | schema35::MULTI_FOLDER_SCHEMA_VERSION
         | schema36::PROGRAM_APPROVAL_SCHEMA_VERSION
         | schema37::ANSWER_EXPIRY_SCHEMA_VERSION
+        | schema38::VERSION
         | SCHEMA_VERSION) => Ok(version),
         _ => Err(err(VaultErrorKind::UnsupportedSchema)),
     }
@@ -1533,6 +1536,11 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
     } else {
         &[]
     };
+    let v39: &[&str] = if version >= schema39::VERSION {
+        &schema39::COLUMNS
+    } else {
+        &[]
+    };
     for sql in v1
         .iter()
         .chain(v2)
@@ -1566,6 +1574,7 @@ fn verify_expected_columns_in(conn: &Connection, schema: &str, version: i64) -> 
         .chain(v36)
         .chain(v37)
         .chain(v38)
+        .chain(v39)
     {
         let sql = sql.replacen(" FROM ", &format!(" FROM {schema}."), 1);
         drop(
@@ -1725,6 +1734,9 @@ fn migrate_to_current(conn: &mut Connection, from: i64) -> VaultResult<()> {
     if from < schema38::VERSION {
         schema38::add_schema(&tx)?;
     }
+    if from < schema39::VERSION {
+        schema39::add_schema(&tx)?;
+    }
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     verify_expected_columns(conn, SCHEMA_VERSION)
 }
@@ -1795,6 +1807,7 @@ fn initialize_new_db(path: &Path, passphrase: &str) -> VaultResult<()> {
     schema36::add_schema_v36(&tx)?;
     schema37::add_schema_v37(&tx)?;
     schema38::add_schema(&tx)?;
+    schema39::add_schema(&tx)?;
     tx.commit().map_err(|_| err(VaultErrorKind::Storage))?;
     close_conn(conn)
 }

@@ -32,7 +32,7 @@ use crate::connect::{AccountSession, DeviceKeyStore, Follow};
 use crate::native::{Biometry, NativeHelper, owner_lifecycle::OwnerLifecycle};
 use crate::node::backend::NodeBackend;
 use crate::owner::model::ModelResult;
-use crate::owner::owner_store::{ENDED_BY_LOCK, ENDED_BY_QUIT, OwnerSession};
+use crate::owner::owner_store::{ENDED_BY_LOCK, ENDED_BY_QUIT, ENDED_BY_SWITCH, OwnerSession};
 use crate::questions::QuestionsWorker;
 use crate::vaults::Registry;
 
@@ -379,12 +379,15 @@ impl Host {
         self.set_waker(waker);
         self.connect_origin = options.connect.origin_override().map(str::to_owned);
         self.configure_connect(
-            options.connect.store(&options.data_dir),
+            options
+                .connect
+                .store(&options.data_dir, &self.session.shared_vault()),
             Some(options.data_dir.clone()),
         );
         self.node = NodeFlows::platform(
             options.node.clone(),
             self.connect_session(),
+            &self.session.shared_vault(),
             &options.data_dir,
         );
         self.sync.services = options.services;
@@ -588,6 +591,9 @@ impl Host {
             questions.forget();
         }
         self.connect.close();
+        if reason != ENDED_BY_SWITCH {
+            self.connect.drop_carried_key();
+        }
         if let Some(mut feed) = self.sync.feed.take() {
             feed.clear(self);
             self.sync.feed = Some(feed);

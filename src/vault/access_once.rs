@@ -1746,7 +1746,7 @@ mod tests {
         adopted.unlock(PASS).unwrap();
         assert_eq!(
             verify_readable_schema(adopted.conn_ref().unwrap()).unwrap(),
-            38
+            super::super::SCHEMA_VERSION
         );
         assert!(adopted.scoped_grants_for_item(item).unwrap().is_empty());
         assert!(adopted.scoped_access_request(id).is_err());

@@ -1,8 +1,7 @@
 //! Where the account device key is kept on each platform (plan s7 decision 2, ADR 0045).
 //!
-//! - **macOS**: the Keychain through the signed helper
-//!   ([`super::device_key::KeychainDeviceKeyStore`]): this device only, not
-//!   synchronizable, unlocked with Touch ID or the Mac login password for new keys.
+//! - **macOS**: the open vault, in a local table that never syncs
+//!   ([`super::vault_key::VaultKeyStore`], ADR 0052).
 //! - **Linux**: [`FileKeyStore`], a private file of the user in the app's data directory:
 //!   `connect/device-key` next to the account file, mode 0600 in a 0700 directory,
 //!   owned by this user, never a symlink, written atomically (a new private file, then a
@@ -45,20 +44,28 @@ pub fn key_file(dir: &Path) -> PathBuf {
     dir.join("connect").join(KEY_FILE)
 }
 
-/// The key store of this platform for the data directory `dir`: the Keychain on macOS
-/// (`None` without the signed helper: a build outside Apassy.app has no account key),
-/// the private file on Linux.
-pub fn platform_store(dir: &Path) -> Option<Arc<dyn DeviceKeyStore>> {
+/// The key store of this platform for the data directory `dir`: the open vault of `vault`
+/// on macOS, with the Keychain item of an earlier version as its source; the private file
+/// on Linux.
+pub fn platform_store(
+    dir: &Path,
+    vault: &crate::broker::SharedVault,
+) -> Option<Arc<dyn DeviceKeyStore>> {
     #[cfg(target_os = "macos")]
     {
-        let _ = dir;
-        crate::native::NativeHelper::locate().ok().map(|helper| {
+        let old = crate::native::NativeHelper::locate().ok().map(|helper| {
             Arc::new(super::device_key::KeychainDeviceKeyStore::new(helper))
                 as Arc<dyn DeviceKeyStore>
-        })
+        });
+        Some(Arc::new(super::vault_key::VaultKeyStore::new(
+            Arc::clone(vault),
+            dir,
+            old,
+        )))
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = vault;
         Some(Arc::new(FileKeyStore::new(key_file(dir))) as Arc<dyn DeviceKeyStore>)
     }
 }
@@ -359,7 +366,7 @@ mod tests {
     #[test]
     fn linux_keeps_the_key_in_the_file_by_default() {
         let dir = tempfile::tempdir().expect("dir");
-        let store = platform_store(dir.path()).expect("a store");
+        let store = platform_store(dir.path(), &Default::default()).expect("a store");
         AccountSigner::open_or_create(store.as_ref()).expect("key");
         assert!(key_file(dir.path()).is_file());
     }

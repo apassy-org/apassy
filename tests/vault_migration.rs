@@ -2996,12 +2996,13 @@ fn remove_changes_after_schema35(conn: &rusqlite::Connection) {
             .expect("drop schema 38 trigger");
     }
     conn.execute_batch(
-        "DROP TABLE scoped_access_grant;
+        "DROP TABLE device_secret;
+         DROP TABLE scoped_access_grant;
          DROP TABLE scoped_access_clock;
          DROP TABLE scoped_access_answer_guard;
          DROP TABLE access_scope_generation;",
     )
-    .expect("drop schema 38 tables");
+    .expect("drop schema 38 and 39 tables");
     conn.execute_batch(AFTER_SCHEMA35)
         .expect("drop changes after schema 35");
 }

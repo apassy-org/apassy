@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use apassy::contracts::CredentialKind;
 use apassy::vault::{
-    Field, ItemDraft, ItemHome, MembershipPurpose, RelayMembership, SecretValue, SyncScope,
-    TrustedDeviceKind, Vault, VaultErrorKind,
+    DeviceSecret, Field, ItemDraft, ItemHome, MembershipPurpose, RelayMembership, SecretValue,
+    SyncScope, TrustedDeviceKind, Vault, VaultErrorKind,
 };
 use tempfile::TempDir;
 use zeroize::Zeroizing;
@@ -314,11 +314,18 @@ fn relay_memberships_stay_on_their_mac() {
     })
     .unwrap();
     assert!(solo.relay_device().unwrap().is_some());
+    solo.set_device_secret(DeviceSecret::ConnectKey, &[0x3e; 138])
+        .unwrap();
+    solo.set_device_secret(DeviceSecret::NodeKey, &[0x3f; 32])
+        .unwrap();
     drop(solo);
     let (mut c, _) = Vault::adopt_sync_copy(&solo_path, &w.dir.path().join("c.db"), PASS).unwrap();
     c.unlock(PASS).unwrap();
     assert!(c.relay_memberships().unwrap().is_empty());
     assert!(c.relay_device().unwrap().is_none());
+    for secret in [DeviceSecret::ConnectKey, DeviceSecret::NodeKey] {
+        assert!(c.device_secret(secret).unwrap().is_none(), "{secret:?}");
+    }
 }
 
 #[test]

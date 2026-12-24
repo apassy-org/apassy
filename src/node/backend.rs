@@ -7,7 +7,7 @@
 //! The model:
 //!
 //! - One node for each Mac user, in its own data directory, opened with a master key
-//!   (the Keychain key of `node::master_key`).
+//!   (`node::master_key`).
 //! - One personal team for each vault (`RunningNode::create_team`). The vault keeps the
 //!   `NodeTeamId`; a restart of the node opens the team again (`has_team`).
 //! - In that team, the catalog mirror: one item of metadata for each vault item that a

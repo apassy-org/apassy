@@ -118,6 +118,7 @@ impl DesktopApp {
     pub(crate) fn leave_vault(&mut self, ctx: Option<&egui::Context>) {
         // The node of cloud agents stops first, while the vault is open for its rows.
         self.stop_node();
+        self.connect_session().carry_key();
         let approvals = self.approvals();
         let _ = self
             .host

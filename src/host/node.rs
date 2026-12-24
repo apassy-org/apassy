@@ -149,6 +149,7 @@ impl NodeFlows {
     pub(crate) fn platform(
         backend: Option<Arc<dyn NodeBackend>>,
         connect: Arc<crate::connect::AccountSession>,
+        vault: &crate::broker::SharedVault,
         data_dir: &std::path::Path,
     ) -> Self {
         #[cfg(debug_assertions)]
@@ -169,7 +170,7 @@ impl NodeFlows {
             };
         }
         let node = backend.map(|backend| {
-            let mut options = NodeOptions::platform(backend);
+            let mut options = NodeOptions::platform(backend, vault);
             options.data_dir = data_dir.join("node");
             Arc::new(Node::new(options))
         });
