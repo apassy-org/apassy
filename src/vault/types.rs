@@ -25,8 +25,8 @@ pub const MAX_FIELD_VALUE_BYTES: usize = 65_536;
 /// The largest item as JSON, without the long contents of a file (`file_item`).
 pub const MAX_PAYLOAD_BYTES: usize = 1_048_576;
 pub const MAX_SEARCH_RESULTS: usize = 1000;
-/// The current vault schema: the newest step of the migration chain (`schema38.rs`).
-pub const SCHEMA_VERSION: i64 = super::schema38::VERSION;
+/// The current vault schema: the newest step of the migration chain (`schema39.rs`).
+pub const SCHEMA_VERSION: i64 = super::schema39::VERSION;
 /// Field names that only the passkey path writes (schema 17). Generic paths refuse,
 /// hide, and keep them.
 pub const PASSKEY_FIELD_PREFIX: &str = "passkey_";

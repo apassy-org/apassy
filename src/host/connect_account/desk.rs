@@ -298,6 +298,8 @@ struct State {
     file: FileState,
     view: Option<View>,
     unreachable: bool,
+    /// Without an account file: a creation or a recovery waits for a key in another vault.
+    step_elsewhere: bool,
     flow: Option<Flow>,
 }
 
@@ -407,6 +409,7 @@ impl AccountDesk {
                 file: FileState::Unknown,
                 view: None,
                 unreachable: false,
+                step_elsewhere: false,
                 flow: None,
             }),
             session: host.connect_session(),

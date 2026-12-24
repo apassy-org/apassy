@@ -1749,6 +1749,51 @@ fn an_account_file_that_cannot_be_read_now_is_never_forgotten() {
     assert!(!a.store.has_key());
 }
 
+/// A recovery that Connect took, with every answer lost, while another vault is open next
+/// (ADR 0052): its key alone opens the account, so nothing takes its place there. Only a
+/// fresh owner check drops it.
+#[test]
+fn a_waiting_step_is_never_replaced_from_a_vault_without_its_key() {
+    use apassy::connect::vault_key::VaultKeyStore;
+    let connect = FakeConnect::start();
+    let first = owner();
+    let second = owner();
+    let dir = TempDir::new().unwrap();
+    let path = account_file(dir.path());
+    let store = |owner: &Owner| VaultKeyStore::new(owner.shared.clone(), dir.path(), None);
+    let key = AccountSigner::open_or_create(&store(&first)).unwrap();
+    let waiting = json!({ "public_key": key.public_key_b64u() }).to_string();
+    let other = store(&second);
+    for step in ["pending-recovery.json", "pending-account.json"] {
+        let step = path.with_file_name(step);
+        std::fs::write(&step, &waiting).unwrap();
+        let refused = ConnectAccount::create(client(&connect), &other, &path, "Rafal", "Mac")
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(refused, ConnectError::KeyInOtherVault);
+        assert!(
+            ConnectAccount::resume_recovery(&other, &path)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_to_string(&step).unwrap(), waiting);
+        assert!(other.read().unwrap().is_none(), "no new key");
+        // The vault with the key still has it.
+        assert!(store(&first).read().unwrap().is_some());
+
+        let (wrong, epoch) = second.proof(OwnerAction::DeleteConnectAccount {
+            account_id: "acc_k7m2q4x3ca".to_owned(),
+        });
+        assert!(apassy::connect::forget_without_key(&other, &path, wrong, &epoch).is_err());
+        assert!(step.exists());
+        let (proof, epoch) = second.proof(OwnerAction::ForgetOldConnectAccount);
+        apassy::connect::forget_without_key(&other, &path, proof, &epoch).unwrap();
+        assert!(!step.exists());
+    }
+    ConnectAccount::create(client(&connect), &other, &path, "Rafal", "Mac")
+        .expect("a new account works");
+}
+
 /// The list hash of the last entry of `list` of `account`, computed as a device does.
 fn head_of(connect: &FakeConnect, account: &str, list: &[Value]) -> String {
     let mut previous = "-".to_owned();

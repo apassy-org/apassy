@@ -2,8 +2,7 @@
 //! [connect-account-v1](../../docs/contracts/connect-account-v1.md)).
 //!
 //! - [`device_key`]: the account device key. One non-exportable-by-Apassy P-256 key for
-//!   each device, kept in the Keychain outside every vault through the signed helper
-//!   (device-only, protected by local authentication). It signs only the twelve
+//!   each device, kept on the device ([`vault_key`] on the Mac). It signs only the twelve
 //!   messages of sections 5 and 16 ([`SIGNING_TAGS`]) and refuses any other.
 //! - [`words`]: the ids, the link code with its key fingerprint and its hash, the six
 //!   safety words, and the recovery code with its Ed25519 key.
@@ -45,6 +44,7 @@ pub mod link;
 pub mod session;
 pub mod share;
 pub mod trust;
+pub mod vault_key;
 pub mod words;
 
 use std::fmt;
@@ -53,7 +53,8 @@ pub use account::{
     AccountState, Clock, ConnectAccount, DeviceLink, Forgotten, JoinPoll, JoinRequest,
     ListedSigners, PendingJoin, PendingRotation, RevokeOutcome, RotatedCode, Sleeper, account_file,
     drop_account_rows, drop_stale_account_rows, forget_old_account_file, forget_this_device,
-    group_invite_code, has_pending_join, has_pending_recovery, is_old_account_file, signer_policy,
+    forget_without_key, group_invite_code, has_pending_join, has_pending_recovery,
+    is_old_account_file, signer_policy, step_in_other_vault,
 };
 pub use client::{
     AccountCreated, AccountDeleted, AccountView, CheckoutAnswer, CheckoutRequest, ConnectClient,
@@ -169,14 +170,16 @@ pub enum ConnectError {
     BadAnswer,
     /// The account key never signs this message: it begins with no tag of section 5.
     TagRefused,
-    /// The Keychain holds no account key for this Mac.
+    /// This device has no account key.
     NoDeviceKey,
     /// The account key left memory with a sign-out (a lock): read it again first.
     SignedOut,
-    /// The account key cannot be read any more (the fingerprints changed), or another
-    /// key is in the Keychain than the account file names.
+    /// The account key cannot be read any more, or it is another key than the account file
+    /// names.
     KeyLost,
-    /// The Keychain is not available to this build (no signed helper).
+    /// The open vault does not keep the account key of this Mac; another vault does.
+    KeyInOtherVault,
+    /// This build has no place for the account key.
     KeychainUnavailable,
     /// The macOS helper could not access the Connect device key.
     KeychainAccess,
@@ -295,6 +298,9 @@ impl fmt::Display for ConnectError {
             }
             Self::KeyLost => {
                 crate::connect_key_lost!()
+            }
+            Self::KeyInOtherVault => {
+                "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need."
             }
             Self::KeychainUnavailable => {
                 crate::connect_key_unavailable!()

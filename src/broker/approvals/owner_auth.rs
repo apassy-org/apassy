@@ -575,8 +575,9 @@ pub enum OwnerAction {
     RecoverConnectAccount {
         account_id: String,
     },
-    /// Forget an account file of an earlier version of Apassy on this Mac, with the account
-    /// key: the device joins its account again after it. Connect is not asked.
+    /// Forget an account file of an earlier version of Apassy on this Mac, or one whose key is
+    /// in a vault that the owner no longer has, with the account key: the device joins its
+    /// account again after it. Connect is not asked.
     ForgetOldConnectAccount,
     /// Delete a vault store of the Apassy Connect account (connect-account-v1 section 8):
     /// the relay copy of one vault and its snapshots go at Connect. The proof names the

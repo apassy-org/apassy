@@ -183,7 +183,8 @@ fn peer(connect: &FakeConnect, name: &str, device: &str) -> Peer {
 
 /// The account of this computer, in its data folder, with the key store of the window.
 fn this_account(connect: &FakeConnect, data: &Path, name: &str, device: &str) -> ConnectAccount {
-    let store = apassy::connect::key_file::platform_store(data).expect("key store");
+    let store =
+        apassy::connect::key_file::platform_store(data, &Default::default()).expect("key store");
     let (account, _code) = ConnectAccount::create(
         client(connect),
         store.as_ref(),
@@ -345,7 +346,8 @@ pub fn setup(name: &str) -> Option<Scene> {
             // Alex's vault goes to Apassy Connect after this computer joined, so its
             // store lists this computer.
             let mut alex = peer(connect, "Alex", "Alex's MacBook Pro");
-            let store = apassy::connect::key_file::platform_store(&data).expect("key store");
+            let store = apassy::connect::key_file::platform_store(&data, &Default::default())
+                .expect("key store");
             let this = join(
                 connect,
                 &mut alex.account,

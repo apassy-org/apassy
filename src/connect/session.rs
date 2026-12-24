@@ -22,13 +22,13 @@
 //!   vault from another Mac" › "Apassy Connect" (or paste a link for the account's origin)
 //!   on the start screen. Only for that explicit step the desktop opens the session with
 //!   [`AccountSession::open_for_start`]: a random epoch of its own stands for the vault
-//!   session. The key is read once. On macOS, Keychain authenticates the owner. The
-//!   Linux key file opens without a prompt. A join of this device in that step installs its
+//!   session. The key is read once, on macOS from
+//!   memory ([`super::vault_key`]: a switch of vaults or a join in this step). A join of this device in that step installs its
 //!   account for the same epoch. [`AccountSession::end_start`] closes it when the owner
 //!   leaves the step, a lock closes it as always, and the first vault session closes it
 //!   ([`AccountSession::follow`] with the vault's epoch): the vault's session then reads
-//!   the key for itself. So the key is in memory while Apassy is locked only during a
-//!   start-screen step that the owner started.
+//!   the key for itself. While Apassy is locked, the key is in memory only for
+//!   such a step, and on the Mac until the vault that must keep it opens.
 //! - **Shared states.** [`SessionState`]: closed (locked), opening, open, signed out
 //!   (the key was not read now: cancelled, or unavailable; "Sign In…" reads it again),
 //!   and removed (Connect said `403 device_removed` to a valid signature, or the key
@@ -39,8 +39,8 @@
 //!   the key. Connect is asked only after it opened, by each part, and an unreachable
 //!   Connect is a state of the part that asked, never of the unlock.
 //!
-//! The session holds no vault: the key is the device's, outside every vault (the
-//! Keychain of the Mac, a private file on Linux: [`super::key_file`]).
+//! The session holds no vault. The store of the key does on the Mac ([`super::vault_key`]);
+//! on Linux the key is a private file ([`super::key_file`]).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,9 @@ impl SessionState {
     /// The state after a failed read or call with `error`.
     fn after(error: ConnectError) -> Self {
         match error {
-            ConnectError::Revoked | ConnectError::KeyLost => Self::Removed(error),
+            ConnectError::Revoked | ConnectError::KeyLost | ConnectError::KeyInOtherVault => {
+                Self::Removed(error)
+            }
             other => Self::SignedOut(other),
         }
     }
@@ -255,17 +257,6 @@ impl AccountSession {
     pub fn with(store: Arc<dyn DeviceKeyStore>, dir: &Path) -> Self {
         let session = Self::new();
         session.configure(Some(store), Some(dir.to_path_buf()));
-        session
-    }
-
-    /// The session of this device: the key store of the platform
-    /// ([`super::key_file::platform_store`]) and the account file of `dir`.
-    pub fn platform(dir: &Path) -> Self {
-        let session = Self::new();
-        session.configure(
-            super::key_file::platform_store(dir),
-            Some(dir.to_path_buf()),
-        );
         session
     }
 
@@ -529,6 +520,7 @@ impl AccountSession {
         if self.epoch() != Some(epoch) {
             self.close();
         }
+        let offered = key.clone();
         let opened = match self.path() {
             Some(path) => ConnectAccount::open(&GivenKey(Mutex::new(Some(key))), &path),
             None => Ok(None),
@@ -541,7 +533,12 @@ impl AccountSession {
                 generation: inner.generation,
             }
         };
-        self.install_opened(ticket, opened);
+        let store = self.store();
+        if self.install_opened(ticket, opened) == SessionState::Open
+            && let Some(store) = store
+        {
+            store.adopt(&offered);
+        }
     }
 
     /// An account that Settings › Connect made, joined, or recovered in the vault session
@@ -558,6 +555,20 @@ impl AccountSession {
         inner.state = SessionState::Open;
         self.put(&mut inner, account);
         true
+    }
+
+    /// The owner leaves the open vault for another one, which gets the key too.
+    pub fn carry_key(&self) {
+        if let Some(store) = self.store() {
+            store.carry();
+        }
+    }
+
+    /// A lock ends what [`Self::carry_key`] kept.
+    pub fn drop_carried_key(&self) {
+        if let Some(store) = self.store() {
+            store.drop_carried();
+        }
     }
 
     /// Close the session: the account, its key, and its token leave memory. It never

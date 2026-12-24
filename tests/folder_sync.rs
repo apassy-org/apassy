@@ -392,14 +392,15 @@ fn agent_side_data_never_syncs_and_is_stripped_from_the_pushed_copy() {
 
     // Inside the pushed copy: no local data, and a default companion setting.
     let (_dir, conn) = peek(&world.file(), PASS);
-    let schema38_only = [
+    let not_in_copies = [
         "scoped_access_grant",
         "scoped_access_clock",
         "scoped_access_answer_guard",
         "access_scope_generation",
+        "device_secret",
     ];
     for table in LOCAL_TABLES {
-        if schema38_only.contains(&table) {
+        if not_in_copies.contains(&table) {
             let present: bool = conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",

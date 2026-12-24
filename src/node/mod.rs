@@ -80,7 +80,7 @@ use self::backend::{
     NodeRunId, NodeSecret, NodeTailnet, NodeTeamId, PendingConnect, TokenIssue,
 };
 use self::funnel::{Funnel, FunnelError, SystemTailscale, Tailscale, TailscaleCli};
-use self::master_key::{KeySource, KeyStore, KeychainStore, NoKeychain};
+use self::master_key::{KeySource, KeyStore, KeychainStore, NoKeychain, VaultKeys};
 use self::tailnet::{TailnetHere, TailnetRoute};
 use self::tunnel::{ConnectSetup, Targets, Tunnel, TunnelHandle, TunnelOptions, TunnelStatus};
 use crate::broker::SharedVault;
@@ -246,12 +246,16 @@ pub struct NodeOptions {
 }
 
 impl NodeOptions {
-    /// The product: the Keychain through the helper in the app bundle (the file when the
-    /// helper cannot be found), the Tailscale command line, and `<app data>/node`.
-    pub fn platform(backend: Arc<dyn NodeBackend>) -> Self {
-        let keys: Arc<dyn KeyStore> = match crate::native::NativeHelper::locate() {
-            Ok(helper) => Arc::new(KeychainStore::new(helper)),
-            Err(_) => Arc::new(NoKeychain),
+    /// The product: the key in the open vault of `vault` on the Mac (ADR 0052) and in the
+    /// file elsewhere, the Tailscale command line, and `<app data>/node`.
+    pub fn platform(backend: Arc<dyn NodeBackend>, vault: &SharedVault) -> Self {
+        let keys: Arc<dyn KeyStore> = if cfg!(target_os = "macos") {
+            let old = crate::native::NativeHelper::locate()
+                .ok()
+                .map(|helper| Arc::new(KeychainStore::new(helper)) as Arc<dyn KeyStore>);
+            Arc::new(VaultKeys::new(Arc::clone(vault), old))
+        } else {
+            Arc::new(NoKeychain)
         };
         Self {
             backend,
@@ -609,8 +613,8 @@ pub struct Node {
     /// Tests only (debug builds): `127.0.0.1` stands in for the tailnet address.
     test_loopback: bool,
     moving: Mutex<Option<Move>>,
-    /// The key, read once in each app process: a node restart (lock and unlock) asks no
-    /// second Touch ID. It opens metadata only.
+    /// The key, read once in each app process. It opens metadata only. Each vault that
+    /// starts the node gets its copy.
     key: Mutex<Option<(Zeroizing<String>, KeySource)>>,
     /// Held for the whole of a start: one start at a time, and a stop waits for the start
     /// on its way, so nothing (no Funnel route) is left after the stop returns.
@@ -797,7 +801,21 @@ impl Node {
     fn master_key(&self) -> Result<(NodeSecret, KeySource, bool), NodeError> {
         let mut cached = lock(&self.key);
         if let Some((key, source)) = cached.as_ref() {
-            return Ok((NodeSecret::new(key.to_string()), *source, false));
+            let current = match (self.keys.vault(), master_key::raw_key(key)) {
+                // Only the key of the node that is there now goes into another vault.
+                (Some(vault), Some(raw)) => {
+                    let opens = master_key::opens_node(&self.data_dir, &raw);
+                    if opens {
+                        let _ = vault.store(&raw);
+                    }
+                    opens
+                }
+                _ => true,
+            };
+            if current {
+                return Ok((NodeSecret::new(key.to_string()), *source, false));
+            }
+            *cached = None;
         }
         let loaded = master_key::open_key(self.keys.as_ref(), &self.data_dir)?;
         *cached = Some((
@@ -1678,7 +1696,7 @@ impl Node {
             warnings.push("The node lost its key or the team of this vault, so Apassy started it empty. Add your cloud agents again.".to_owned());
         }
         if notes.keychain_fallback {
-            warnings.push("The node key is a file in the Apassy folder, because this build cannot use the Keychain.".to_owned());
+            warnings.push("The node key is a file in the Apassy folder. Other programs of your user can read it.".to_owned());
         }
         drop(notes);
         if let Some(shared) = self.shared() {

@@ -49,6 +49,8 @@ impl FileState {
     }
 }
 
+const OTHER_VAULT: &str = "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again.";
+
 pub(super) struct View {
     pub account: AccountView,
     pub checked_at: u64,
@@ -69,6 +71,7 @@ impl State {
             ),
             (_, Scope::Locked, _) => ("locked", Some("Unlock a vault to see your account.")),
             (FileState::Unknown, _, _) => ("loading", Some("Opening your account…")),
+            (FileState::Empty, _, _) if self.step_elsewhere => ("other_vault", Some(OTHER_VAULT)),
             (FileState::Empty, _, _) => ("none", None),
             (FileState::Old(_), _, _) => (
                 "old",
@@ -78,6 +81,9 @@ impl State {
                 "unreachable",
                 Some("Apassy cannot read the account file. Try again."),
             ),
+            (_, _, SessionState::Removed(ConnectError::KeyInOtherVault)) => {
+                ("other_vault", Some(OTHER_VAULT))
+            }
             (_, _, SessionState::Removed(_)) => (
                 "removed",
                 Some("This Mac was removed from the account. Vaults stay here and do not sync."),
@@ -265,6 +271,7 @@ mod tests {
     /// `plan` may differ, and Rust must send one there (so the list stays exact).
     const PLAN_LEFT_OUT: &[&str] = &[
         "account_open",
+        "account_other_vault",
         "account_removed",
         "account_unreachable",
         "flow_checkout_open_url",
@@ -328,7 +335,7 @@ mod tests {
     }
 
     struct Account {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         local: AccountState,
         session: AccountSession,
     }
@@ -365,7 +372,7 @@ mod tests {
             session.open_now(ticket);
         }
         Account {
-            _dir: dir,
+            dir,
             local,
             session,
         }
@@ -417,6 +424,7 @@ mod tests {
             file,
             view: None,
             unreachable: false,
+            step_elsewhere: false,
             flow: None,
         }
     }
@@ -519,10 +527,19 @@ mod tests {
             _ => state(vault, file),
         };
         let unsupported = AccountSession::new();
-        let session = if name == "account_unsupported" {
-            &unsupported
-        } else {
-            &account.session
+        // No open vault of this store has the key of the account file.
+        let other_vault = AccountSession::with(
+            Arc::new(crate::connect::vault_key::VaultKeyStore::new(
+                Arc::default(),
+                account.dir.path(),
+                None,
+            )),
+            account.dir.path(),
+        );
+        let session = match name {
+            "account_unsupported" => &unsupported,
+            "account_other_vault" => &other_vault,
+            _ => &account.session,
         };
         match name {
             "account_none"
@@ -534,6 +551,13 @@ mod tests {
             "account_removed" => {
                 state.view = Some(view(&account.local, "active", false));
                 account.session.note(&ConnectError::Revoked);
+            }
+            "account_other_vault" => {
+                state.view = Some(view(&account.local, "active", false));
+                let Follow::Read(ticket) = other_vault.follow(Some(EPOCH)) else {
+                    panic!("a read of the key");
+                };
+                other_vault.open_now(ticket);
             }
             "account_unreachable" => {
                 state.view = Some(view(&account.local, "active", false));
@@ -561,6 +585,17 @@ mod tests {
             other => panic!("no real state for {other}"),
         }
         serde_json::to_value(state.snapshot(&host, session)).unwrap()
+    }
+
+    #[test]
+    fn a_waiting_step_with_its_key_in_another_vault_shows_that_state() {
+        let account = account(true, false);
+        let mut state = state(Scope::Vault(EPOCH), FileState::Empty);
+        let shown = |state: &State| state.snapshot(&Host::idle(), &account.session);
+        assert_eq!(shown(&state).state, "none");
+        state.step_elsewhere = true;
+        assert_eq!(shown(&state).state, "other_vault");
+        assert!(!shown(&state).can_recover);
     }
 
     #[test]
@@ -604,6 +639,6 @@ mod tests {
             }
             seen += 1;
         }
-        assert_eq!(seen, 34);
+        assert_eq!(seen, 35);
     }
 }
