@@ -65,8 +65,13 @@ extension XCUIApplication {
 
     /// Scroll down, then back up, until `element` can be tapped.
     func scroll(to element: XCUIElement, swipes: Int = 6) {
-        for _ in 0..<swipes where !element.isHittable { swipeUp() }
-        for _ in 0..<(2 * swipes) where !element.isHittable { swipeDown() }
+        for _ in 0..<swipes where !canTap(element) { swipeUp() }
+        for _ in 0..<(2 * swipes) where !canTap(element) { swipeDown() }
+    }
+
+    /// `isHittable` can fail the test for an element far outside the screen, so the frames come first.
+    func canTap(_ element: XCUIElement) -> Bool {
+        element.exists && frame.intersects(element.frame) && element.isHittable
     }
 
     // MARK: The vault picker

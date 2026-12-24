@@ -89,10 +89,10 @@ extension View {
 
     func r9SurfaceBackground() -> some View { modifier(R9SurfaceBackground()) }
 
-    /// The line of the design between the bar and the content of a screen.
-    func r9BarLine() -> some View {
+    /// The line of the design between the bar and the content of a screen. In a sheet it has the full width.
+    func r9BarLine(inset: CGFloat = R9.inset) -> some View {
         safeAreaInset(edge: .top, spacing: 0) {
-            Rectangle().fill(R9.stroke).frame(height: 1).padding(.horizontal, R9.inset).accessibilityHidden(true)
+            Rectangle().fill(R9.stroke).frame(height: 1).padding(.horizontal, inset).accessibilityHidden(true)
         }
     }
 
@@ -230,10 +230,59 @@ struct R9RowIcon: View {
     }
 
     var body: some View {
+        // Small: "person.2" is then not wider than the frame, so the names of the rows are in one line.
         Image(systemName: symbol)
+            .imageScale(.small)
             .foregroundStyle(color)
             .frame(minWidth: 24)
             .accessibilityHidden(true)
+    }
+}
+
+/// The content of a link in a list with the arrow of the design: the one of the system is much darker.
+/// The link needs `navigationLinkIndicatorVisibility(.hidden)`.
+struct R9LinkLabel<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 8) {
+            content().frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.forward")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(R9.mut)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// A disclosure group with the arrow of the design: the style of the system ignores its tint.
+struct R9DisclosureStyle: DisclosureGroupStyle {
+    func makeBody(configuration: Configuration) -> some View { Look(configuration: configuration) }
+
+    private struct Look: View {
+        let configuration: DisclosureGroupStyleConfiguration
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            VStack(spacing: 0) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy) { configuration.isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: 8) {
+                        configuration.label.frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(R9.mut)
+                            .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
+                            .accessibilityHidden(true)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(configuration.isExpanded ? "Expanded" : "Collapsed")
+                if configuration.isExpanded { configuration.content }
+            }
+        }
     }
 }
 

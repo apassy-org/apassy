@@ -119,7 +119,8 @@ struct FolderListRow: View {
             .accessibilityValue(expansion.wrappedValue ? "Expanded" : "Collapsed")
             .accessibilityAction(named: "Open Folder", open)
         } else {
-            NavigationLink(value: VaultRoute.folder(folder.uuid, vault: vaultID)) { label }
+            NavigationLink(value: VaultRoute.folder(folder.uuid, vault: vaultID)) { R9LinkLabel { label } }
+                .navigationLinkIndicatorVisibility(.hidden)
         }
     }
 

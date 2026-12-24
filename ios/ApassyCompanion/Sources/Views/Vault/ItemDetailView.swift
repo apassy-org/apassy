@@ -438,10 +438,9 @@ struct ItemDetailView: View {
     }
 
     private func lastUsed(_ row: ItemRow) -> some View {
-        Label {
+        HStack(spacing: 12) {
+            R9RowIcon("clock")
             lastUsedText(row)
-        } icon: {
-            Image(systemName: "clock")
         }
         .font(.subheadline)
         .foregroundStyle(R9.mut)

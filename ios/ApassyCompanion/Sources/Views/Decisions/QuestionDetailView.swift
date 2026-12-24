@@ -120,7 +120,7 @@ struct QuestionDetailView: View {
             } label: {
                 Text("Details").font(.subheadline).foregroundStyle(R9.mut).frame(minHeight: 44)
             }
-            .tint(R9.mut)
+            .disclosureGroupStyle(R9DisclosureStyle())
         }
     }
 

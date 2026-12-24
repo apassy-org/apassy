@@ -24,6 +24,7 @@ struct R9SharingView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .r9BarLine()
                 .r9SurfaceBackground()
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -134,10 +135,13 @@ private struct R9SharingPeople: View {
         case .people(let people, let complete):
             ForEach(people) { person in
                 NavigationLink(value: person) {
-                    R9SharingPersonRow(
-                        person: person,
-                        source: SharingText.source(person, target: model.target, vaultName: info.vaultName))
+                    R9LinkLabel {
+                        R9SharingPersonRow(
+                            person: person,
+                            source: SharingText.source(person, target: model.target, vaultName: info.vaultName))
+                    }
                 }
+                .navigationLinkIndicatorVisibility(.hidden)
             }
             R9SharingNote([SharingText.peopleNote(target: model.target, complete: complete), SharingText.managePeople])
         case .notShared:
@@ -183,7 +187,8 @@ private struct R9SharingLinks: View {
                     R9SectionHeader(SharingText.relationTitle(relation, target: model.target))
                         .listRowSeparator(.hidden, edges: .bottom)
                     ForEach(links) { link in
-                        NavigationLink(value: link.id) { R9SharingLinkRow(link: link) }
+                        NavigationLink(value: link.id) { R9LinkLabel { R9SharingLinkRow(link: link) } }
+                            .navigationLinkIndicatorVisibility(.hidden)
                     }
                     if let note = SharingText.relationNote(relation) { R9SharingNote([note]) }
                 }

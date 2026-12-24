@@ -20,6 +20,7 @@ struct R9MoveItemView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .r9BarLine(inset: 0)
                 .r9SurfaceBackground()
                 .navigationTitle(review == nil ? "Move item" : "Review move")
                 .navigationBarTitleDisplayMode(.inline)

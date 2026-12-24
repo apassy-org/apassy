@@ -51,6 +51,7 @@ struct R9VaultTransferView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .r9BarLine(inset: 0)
                 .r9SurfaceBackground()
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)

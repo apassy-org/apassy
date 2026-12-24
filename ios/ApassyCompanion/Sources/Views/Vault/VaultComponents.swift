@@ -452,8 +452,11 @@ struct ItemListRow: View {
 
     var body: some View {
         NavigationLink(value: VaultRoute.item(item.id, vault: home)) {
-            ItemRowView(item: item, favorite: isFavorite, place: place, extra: ui.extras.known(record, item))
+            R9LinkLabel {
+                ItemRowView(item: item, favorite: isFavorite, place: place, extra: ui.extras.known(record, item))
+            }
         }
+        .navigationLinkIndicatorVisibility(.hidden)
         .task(id: record.map { RowExtras.Key(id: $0, revision: item.revision) }) {
             await ui.extras.load(record, item, from: vault)
         }

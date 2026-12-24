@@ -138,6 +138,8 @@ struct R9DetailIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
+                // The eye of the system is much wider than its other symbols.
+                .imageScale(symbol.hasPrefix("eye") ? .small : .medium)
                 .foregroundStyle(ink)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(.rect)

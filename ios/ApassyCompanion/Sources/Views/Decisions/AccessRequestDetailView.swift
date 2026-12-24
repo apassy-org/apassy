@@ -82,7 +82,7 @@ struct AccessRequestDetailView: View {
       } label: {
         Text("Details").foregroundStyle(R9.fg).frame(minHeight: 44)
       }
-      .tint(R9.mut)
+      .disclosureGroupStyle(R9DisclosureStyle())
     } actions: {
       actions(r, at: date)
     }

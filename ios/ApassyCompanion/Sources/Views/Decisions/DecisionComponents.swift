@@ -128,7 +128,7 @@ struct DecisionClock: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let left = Decisions.secondsLeft(until: deadline, now: context.date)
             HStack(spacing: 4) {
-                Image(systemName: "clock")
+                Image(systemName: "clock").imageScale(.small)
                 Text(verbatim: Decisions.clock(left)).monospacedDigit()
             }
             .font(.subheadline)

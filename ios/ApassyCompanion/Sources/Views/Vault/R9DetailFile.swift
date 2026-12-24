@@ -53,6 +53,7 @@ struct R9DetailNoteRow: View {
     private func button(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
+                .imageScale(.small)
                 .frame(minHeight: 44)
                 .contentShape(.rect)
         }
@@ -80,13 +81,13 @@ struct R9DetailFileActions: View {
                     Button {
                         Task { await model.previewFile() }
                     } label: {
-                        Label("Preview", systemImage: "eye")
+                        Label("Preview", systemImage: "eye").imageScale(.small)
                     }
                     .buttonStyle(R9PrimaryButtonStyle())
                     .accessibilityLabel("Preview the file")
                 }
                 Button(action: export) {
-                    Label("Export…", systemImage: "square.and.arrow.down")
+                    Label("Export…", systemImage: "square.and.arrow.down").imageScale(.small)
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
                 .accessibilityLabel("Export the file")
