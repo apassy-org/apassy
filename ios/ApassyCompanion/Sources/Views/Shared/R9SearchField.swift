@@ -19,7 +19,7 @@ struct R9SearchField: View {
             NativeSearchField(text: $text, isEditing: $isEditing, prompt: prompt)
                 // Its own height: without this it takes every point that the list offers.
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 8)
                 .frame(minHeight: 44)
                 .background(R9.raised, in: shape)
                 .overlay {
@@ -52,8 +52,17 @@ private struct NativeSearchField: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    /// Outside a search bar the system calls it a plain text field, so VoiceOver would not say "search field".
+    private final class Field: UISearchTextField {
+        override var accessibilityTraits: UIAccessibilityTraits {
+            get { super.accessibilityTraits.union(.searchField) }
+            set { super.accessibilityTraits = newValue }
+        }
+    }
+
     func makeUIView(context: Context) -> UISearchTextField {
-        let field = UISearchTextField()
+        let field = Field()
+        field.accessibilityIdentifier = "library.search.field"
         field.borderStyle = .none
         field.backgroundColor = .clear
         field.font = .preferredFont(forTextStyle: .body)

@@ -65,7 +65,7 @@ final class DesignScenesUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["View options"].waitForNonExistence(timeout: 5))
 
         app.pullDown(by: 110)
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(app.keyboards.count, 0)
         capture(app, "22-ios-pull")
@@ -108,9 +108,12 @@ final class DesignScenesUITests: XCTestCase {
         capture(app, "05-ios-move")
 
         let research = app.buttons["Research"]
-        app.scroll(to: research, swipes: 2)
+        let review = app.buttons["Review move"]
+        // A row below the bar with the button counts as hittable, but the bar takes its tap.
+        for _ in 0..<2 where research.frame.maxY > review.frame.minY { app.swipeUp() }
         research.tap()
-        app.buttons["Review move"].tap()
+        XCTAssertTrue(review.isEnabled, "The folder is not chosen")
+        review.tap()
         XCTAssertTrue(app.navigationBars["Review move"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.anything(containing: "Jan Lis").waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Move item"].exists)

@@ -44,7 +44,14 @@ extension XCUIApplication {
     /// A search field that the owner can use now. The field of a list stays hidden above its first
     /// row until a pull, and can be in the element tree all that time.
     var showsSearchField: Bool {
-        searchFields.allElementsBoundByIndex.contains { $0.isHittable }
+        (searchFields.allElementsBoundByIndex + librarySearchFields.allElementsBoundByIndex).contains { $0.isHittable }
+    }
+
+    /// The search field of the library, on the Vault tab after a pull and on the Search tab.
+    var librarySearchField: XCUIElement { librarySearchFields.firstMatch }
+
+    private var librarySearchFields: XCUIElementQuery {
+        descendants(matching: .any).matching(identifier: "library.search.field")
     }
 
     /// A slow pull of a list by `distance` points, from the middle of the screen. A short one shows

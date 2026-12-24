@@ -95,7 +95,7 @@ struct GeneratorView: View {
     }
 
     private var copyButton: some View {
-        Button("Copy", systemImage: "doc.on.doc") { vault.copyGenerated(model.value) }
+        Button("Copy", systemImage: "square.on.square") { vault.copyGenerated(model.value) }
             .disabled(model.value.isEmpty)
     }
 

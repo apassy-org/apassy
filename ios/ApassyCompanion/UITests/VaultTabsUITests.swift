@@ -79,16 +79,19 @@ final class VaultTabsUITests: XCTestCase {
             NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme / Billing")
         ).firstMatch
         XCTAssertTrue(app.buttons["Move…"].exists)
-        // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
-        // the tab bar (`tabBarMinimizeBehavior(.onScrollDown)`), and Search is tapped next.
+        // The folder row is on the first screen of the detail.
         XCTAssertTrue(
             folder.waitForExistence(timeout: 5), "The saved credential must retain its inherited Billing destination")
 
+        // The detail has the whole screen: the tabs are back with the list.
+        XCTAssertFalse(app.tabBars.firstMatch.isHittable)
+        app.goBack()
         let searchTab = app.tabBars.buttons["Search"]
+        XCTAssertTrue(searchTab.waitForExistence(timeout: 5))
         // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
         if !searchTab.isHittable { app.swipeDown() }
         searchTab.tap()
-        let search = app.searchFields.firstMatch
+        let search = app.librarySearchField
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         search.typeText(username)
@@ -171,7 +174,7 @@ final class VaultTabsUITests: XCTestCase {
     /// The Search tab searches the vault, and opens without the keyboard.
     func testSearchTabFindsAnItem() {
         let app = launch(["-ApassyOpen", "search"])
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 15))
         XCTAssertEqual(app.keyboards.count, 0)
         XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists)
@@ -310,7 +313,7 @@ final class VaultTabsUITests: XCTestCase {
         app.buttons["Cancel"].tap()
         XCTAssertTrue(folderBar.waitForExistence(timeout: 5))
         app.tabBars.buttons["Search"].tap()
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(app.keyboards.count, 0, "The tab must open without the keyboard")
         XCTAssertFalse(app.navigationBars.staticTexts["Search"].exists)

@@ -37,6 +37,9 @@ struct ItemDetailView: View {
             // The identity row has the name of the item.
             .navigationTitle("Item details")
             .navigationBarTitleDisplayMode(.inline)
+            .r9BarLine()
+            // As in the design: the detail has the whole screen, and Back leads to the tabs.
+            .toolbarVisibility(.hidden, for: .tabBar)
             .toolbar { toolbar }
             .task(id: vault.itemsVersion) { await model.load() }
             .onChange(of: vault.revealEpoch) { model.dropSecrets() }
@@ -203,7 +206,7 @@ struct ItemDetailView: View {
         .buttonStyle(.plain)
         .accessibilityHint("Copies the variable")
         .contextMenu {
-            Button("Copy", systemImage: "doc.on.doc") { vault.copyPlain(envName) }
+            Button("Copy", systemImage: "square.on.square") { vault.copyPlain(envName) }
         }
     }
 
@@ -442,6 +445,8 @@ struct ItemDetailView: View {
         }
         .font(.subheadline)
         .foregroundStyle(R9.mut)
+        // The line below the row is as wide as the row.
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func lastUsedText(_ row: ItemRow) -> Text {
@@ -742,7 +747,7 @@ struct FieldRow: View {
         ) {
             if model.isRevealed(field) { model.hide(field) } else { Task { await model.reveal(field) } }
         }
-        R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the \(VaultText.phrase(name))") {
+        R9DetailIconButton(symbol: "square.on.square", label: "Copy the \(VaultText.phrase(name))") {
             Task { await model.copy(field) }
         }
     }
@@ -750,9 +755,9 @@ struct FieldRow: View {
     @ViewBuilder
     private var menu: some View {
         if field.role == .totp {
-            Button("Copy code", systemImage: "doc.on.doc") { Task { await model.copyCode(field) } }
+            Button("Copy code", systemImage: "square.on.square") { Task { await model.copyCode(field) } }
         } else {
-            Button("Copy", systemImage: "doc.on.doc") { Task { await model.copy(field) } }
+            Button("Copy", systemImage: "square.on.square") { Task { await model.copy(field) } }
             if field.secret {
                 if model.isRevealed(field) {
                     Button("Hide", systemImage: "eye.slash") { model.hide(field) }
@@ -798,7 +803,12 @@ struct R9DetailPublicKey: View {
                 Button {
                     Task { await model.copy(field) }
                 } label: {
-                    Label("Copy public key", systemImage: "doc.on.doc").font(.body).padding(.vertical, 6)
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.on.square").accessibilityHidden(true)
+                        Text("Copy public key").fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                    }
+                    .font(.body)
+                    .padding(.vertical, 6)
                 }
                 .buttonStyle(R9SmallButtonStyle())
             }
@@ -811,7 +821,7 @@ struct R9DetailPublicKey: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: 170, alignment: .leading)
-                    R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the fingerprint", ink: R9.fg) {
+                    R9DetailIconButton(symbol: "square.on.square", label: "Copy the fingerprint", ink: R9.fg) {
                         vault.copyPlain(fingerprint)
                     }
                 }
@@ -881,7 +891,7 @@ struct TotpRow: View {
                         Task { await model.showCode(field) }
                     }
                 }
-                R9DetailIconButton(symbol: "doc.on.doc", label: "Copy the one-time password") {
+                R9DetailIconButton(symbol: "square.on.square", label: "Copy the one-time password") {
                     Task { await model.copyCode(field) }
                 }
             }

@@ -23,9 +23,10 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.showsSearchField, "The search field must stay hidden until a pull")
 
         app.pullDown(by: 110)
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertTrue(field.isHittable, "A short pull at the top must show the search field")
+        XCTAssertEqual(field.elementType, .searchField, "VoiceOver must call it a search field")
         XCTAssertEqual(app.keyboards.count, 0, "The pull must not open the keyboard")
         assertNoGestureHint(app)
         let type = app.buttons["library.type"]
@@ -190,7 +191,7 @@ final class LibraryUITests: XCTestCase {
         app.openFamilyVault()
         showAllVaults(app)
         app.tabBars.buttons["Search"].tap()
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         field.typeText("github")

@@ -38,12 +38,12 @@ struct R9DetailNoteRow: View {
         }
         .accessibilityElement(children: .contain)
         // Copy without showing the text first.
-        .contextMenu { Button("Copy note", systemImage: "doc.on.doc") { Task { await model.copy(field) } } }
+        .contextMenu { Button("Copy note", systemImage: "square.on.square") { Task { await model.copy(field) } } }
         .onChange(of: model.isRevealed(field)) { _, shows in focus = shows ? .text : .show }
     }
 
     private var copyButton: some View {
-        button("Copy note", symbol: "doc.on.doc") { Task { await model.copy(field) } }
+        button("Copy note", symbol: "square.on.square") { Task { await model.copy(field) } }
     }
 
     private func actions<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {

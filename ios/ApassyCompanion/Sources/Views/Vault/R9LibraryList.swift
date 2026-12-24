@@ -259,7 +259,7 @@ private struct R9LibraryFilterBar: View {
             sortMenu
             if let onOptions {
                 Button(action: onOptions) {
-                    Image(systemName: "slider.horizontal.3")
+                    Image("icon-options").resizable().scaledToFit().frame(width: 20, height: 20)
                         .foregroundStyle(R9.mut)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(.rect)
@@ -351,7 +351,7 @@ struct R9LibraryRefreshButton: View {
         Button {
             Task { await vault.refreshLibrary() }
         } label: {
-            Label("Refresh", systemImage: "arrow.clockwise")
+            Label("Refresh", systemImage: "arrow.triangle.2.circlepath")
         }
         .disabled(vault.isSyncing)
         .accessibilityValue(ui.isRefreshing ? "Refreshing" : "")

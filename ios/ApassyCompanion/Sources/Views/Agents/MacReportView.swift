@@ -496,7 +496,7 @@ struct ReportRefreshButton: View {
     }
 
     var body: some View {
-        Button("Refresh reports", systemImage: "arrow.clockwise") {
+        Button("Refresh reports", systemImage: "arrow.triangle.2.circlepath") {
             isRefreshing = true
             Task {
                 await model.refresh()

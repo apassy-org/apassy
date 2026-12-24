@@ -311,7 +311,7 @@ struct DecisionCommand: View {
                 .frame(minWidth: 20)
                 .accessibilityLabel(name)
             Text(verbatim: text)
-                .font(.callout.monospaced())
+                .font(.subheadline.monospaced())
                 .foregroundStyle(ink)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -349,6 +349,7 @@ struct DecisionPage<Content: View, Actions: View>: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .r9BarLine()
         .r9SurfaceBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsActions, !inline {

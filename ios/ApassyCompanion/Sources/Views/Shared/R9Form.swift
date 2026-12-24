@@ -34,6 +34,9 @@ private struct R9FormLook: ViewModifier {
         content
             .listStyle(.grouped)
             .scrollContentBackground(.hidden)
+            // The rows bring their own margin of 20, and the system adds one more around a form.
+            .contentMargins(.horizontal, 0, for: .scrollContent)
+            .contentMargins(.top, 8, for: .scrollContent)
             .environment(\.defaultMinListRowHeight, R9.rowHeight)
             .background(surface)
             .tint(R9.link)
@@ -85,6 +88,13 @@ extension View {
     func r9SurfaceRow() -> some View { modifier(R9SurfaceRow()) }
 
     func r9SurfaceBackground() -> some View { modifier(R9SurfaceBackground()) }
+
+    /// The line of the design between the bar and the content of a screen.
+    func r9BarLine() -> some View {
+        safeAreaInset(edge: .top, spacing: 0) {
+            Rectangle().fill(R9.stroke).frame(height: 1).padding(.horizontal, R9.inset).accessibilityHidden(true)
+        }
+    }
 
     func r9Footer<Bar: View>(@ViewBuilder _ bar: () -> Bar) -> some View { modifier(R9Footer(bar: bar())) }
 

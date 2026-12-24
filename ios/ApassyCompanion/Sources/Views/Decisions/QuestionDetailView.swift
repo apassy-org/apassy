@@ -58,6 +58,7 @@ struct QuestionDetailView: View {
                 sentence: outcome == nil
                     ? "Allow \(agent) to use \(name.short)?" : "\(agent) asked to use \(name.short)",
                 detail: name.rest ?? card.question.action.label, environment: Decisions.environment(card.question.items))
+            if card.run.risk.isEmpty { DecisionDivider() }
             warnings(card)
             // What the request is for comes before the command (owner, 2026-11-07: a raw
             // command alone does not say whether to allow it).
