@@ -225,11 +225,11 @@ struct R9VaultTransferView: View {
         vault.openVaults.first { $0.id == request.sourceVaultID }?.items.first { $0.id == request.itemID }
     }
 
-    /// Every folder that the item leaves.
-    private func fromPaths(_ request: VaultTransferRequest) -> [String] {
+    /// Every folder that the item leaves; nil when the item is not here any more.
+    private func fromPaths(_ request: VaultTransferRequest) -> [String]? {
         guard let home = vault.openVaults.first(where: { $0.id == request.sourceVaultID }),
             let row = reviewedRow(request)
-        else { return [] }
+        else { return nil }
         return FolderTree(home.folders).places(of: row).map(\.title)
     }
 

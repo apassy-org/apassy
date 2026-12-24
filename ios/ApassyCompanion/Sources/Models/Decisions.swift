@@ -247,6 +247,22 @@ enum AgentName {
     static func display(_ agent: String) -> String {
         known[agent.lowercased()] ?? agent
     }
+
+    /// The agents with a mark of their own.
+    enum Brand: Sendable {
+        case claude, codex, cursor, t3
+    }
+
+    /// Only for the exact name: "codex-helper" is not Codex, so it gets its letter.
+    static func brand(_ agent: String) -> Brand? {
+        switch display(agent) {
+        case "Claude Code": .claude
+        case "Codex": .codex
+        case "Cursor": .cursor
+        case "T3 Code": .t3
+        default: nil
+        }
+    }
 }
 
 extension RemoteQuestion {

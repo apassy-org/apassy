@@ -8,7 +8,6 @@ struct QuestionDetailView: View {
     let requestIdentity: String
     @State private var tapGuard = AnswerGuard()
     @State private var commentQuestion: RemoteQuestion?
-    @State private var showsDetails = false
 
     private var question: RemoteQuestion? { model.questions.first { $0.requestIdentity == requestIdentity }
         ?? model.receiptQuestions.first { $0.requestIdentity == requestIdentity } }
@@ -48,16 +47,19 @@ struct QuestionDetailView: View {
 
     private func content(_ question: RemoteQuestion, _ card: QuestionCard, outcome: QuestionOutcome?) -> some View {
         let agent = AgentName.display(card.run.agent)
-        let name = DecisionName(question.credentialTitle)
+        let items = card.question.items
+        // "+2" stays in the question: the owner allows all of them.
+        let name = DecisionName(items.first?.name ?? question.credentialTitle)
+        let asked = items.count > 1 ? "\(name.short) +\(items.count - 1)" : name.short
         return DecisionPage(
             title: "Request", device: question.askerName,
             deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil
         ) {
             DecisionHeader(
-                agent: agent, tile: .credential(card.question.items.first?.name ?? ""),
-                sentence: outcome == nil
-                    ? "Allow \(agent) to use \(name.short)?" : "\(agent) asked to use \(name.short)",
-                detail: name.rest ?? card.question.action.label, environment: Decisions.environment(card.question.items))
+                agent: agent, tile: .credential(items.first?.name ?? ""),
+                sentence: outcome == nil ? "Allow \(agent) to use \(asked)?" : "\(agent) asked to use \(asked)",
+                detail: [name.rest, card.question.action.label].compactMap { $0 }.joined(separator: " · "),
+                environment: Decisions.environment(items))
             if card.run.risk.isEmpty { DecisionDivider() }
             warnings(card)
             // What the request is for comes before the command (owner, 2026-11-07: a raw
@@ -69,7 +71,7 @@ struct QuestionDetailView: View {
             if showsAgentRequest(card) { DecisionText("The agent says", card.run.agentRequest) }
             DecisionCommand(line: CommandDisplay.line(card.run.command), folder: card.run.cwd)
             if !card.question.why.isEmpty { DecisionText("Why you are asked", card.question.why) }
-            facts(question, card, showsAction: name.rest != nil)
+            facts(question, card)
         } actions: {
             if let outcome {
                 DecisionOutcomeBar(outcome: outcome)
@@ -95,32 +97,21 @@ struct QuestionDetailView: View {
         }
     }
 
-    /// Several credentials are always on the screen; the rest is behind "Details".
-    private func facts(_ question: RemoteQuestion, _ card: QuestionCard, showsAction: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+    /// What the Mac knows, always on the screen: the texts above are those of the agent, and they can
+    /// name another project. The header has the name and the environment of a single credential.
+    private func facts(_ question: RemoteQuestion, _ card: QuestionCard) -> some View {
+        VStack(spacing: 0) {
+            DecisionDivider()
             if card.question.items.count > 1 {
-                DecisionDivider()
                 ForEach(card.question.items) { item in
                     DecisionFact(item.name, Decisions.environment([item]))
                 }
             }
-            DisclosureGroup(isExpanded: $showsDetails) {
-                VStack(spacing: 0) {
-                    DecisionDivider()
-                    if showsAction { DecisionFact("Action", card.question.action.label) }
-                    if card.question.items.count == 1, let item = card.question.items.first {
-                        DecisionFact(item.name, Decisions.environment([item]))
-                    }
-                    if let project = card.question.project { DecisionFact("Project", project.label) }
-                    if !card.run.envNames.isEmpty {
-                        DecisionFact("Variables", card.run.envNames.joined(separator: ", "), monospaced: true)
-                    }
-                    if let vault = question.vaultName, !vault.isEmpty { DecisionFact("Vault", vault) }
-                }
-            } label: {
-                Text("Details").font(.subheadline).foregroundStyle(R9.mut).frame(minHeight: 44)
+            if let project = card.question.project { DecisionFact("Project", project.label) }
+            if !card.run.envNames.isEmpty {
+                DecisionFact("Variables", card.run.envNames.joined(separator: ", "), monospaced: true)
             }
-            .disclosureGroupStyle(R9DisclosureStyle())
+            if let vault = question.vaultName, !vault.isEmpty { DecisionFact("Vault", vault) }
         }
     }
 

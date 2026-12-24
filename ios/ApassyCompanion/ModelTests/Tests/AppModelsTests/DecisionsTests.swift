@@ -211,6 +211,11 @@ struct DecisionsTests {
     func names() {
         #expect(AgentName.display("claude-code") == "Claude Code")
         #expect(AgentName.display("my-agent") == "my-agent")
+        #expect(AgentName.brand("claude-code") == .claude)
+        #expect(AgentName.brand("Claude Code") == .claude)
+        #expect(AgentName.brand("codex") == .codex)
+        #expect(AgentName.brand("codex-helper") == nil, "Only the agent itself has its mark")
+        #expect(AgentName.brand("Claude deploy bot") == nil)
         let items = PreviewVaultService.sampleQuestion().card!.question.items
         #expect(Decisions.environment(items) == "Production?")
         #expect(Decisions.environment([items[1]]) == "Production?")

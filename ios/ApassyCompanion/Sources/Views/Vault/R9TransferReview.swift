@@ -8,8 +8,8 @@ struct R9TransferReview: View {
     let preview: VaultTransferPreview
     /// The item as the library has it, for its tile.
     var row: ItemRow?
-    /// The folders that the item leaves; empty when they are not known.
-    var fromPaths: [String] = []
+    /// The folders that the item leaves; nil when they are not known.
+    var fromPaths: [String]?
     let sourceName: String
     let destinationName: String
 
@@ -21,7 +21,8 @@ struct R9TransferReview: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let row {
+            // The confirmed name is the one of the preview: a sync can rename the row meanwhile.
+            if let row, row.title == preview.title {
                 R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row))
             } else {
                 R9Identity(symbol: kind.symbol, title: R9TransferText.title(preview), subtitle: kind.label)
@@ -36,7 +37,8 @@ struct R9TransferReview: View {
             }
             TransferRow {
                 R9MovePaths(
-                    title: "From", vaultName: source, paths: fromPaths.isEmpty ? [FolderTree.noFolder] : fromPaths)
+                    title: "From", vaultName: source,
+                    paths: fromPaths.map { $0.isEmpty ? [FolderTree.noFolder] : $0 } ?? [""])
             }
             TransferRow {
                 R9MovePaths(

@@ -2,8 +2,33 @@ import ApassyVaultKit
 import CryptoKit
 import Foundation
 
-/// What the tile of a credential shows, as the Mac's `credential_tile`: the tile of its provider
-/// when the provider (else the service) or the title names a known one, else the tile of its kind.
+/// A name inside a longer text.
+enum WholeWord {
+    /// Where `word` is a word of its own, in any case: in "github.com", "STRIPE_KEY" and "GitHubToken",
+    /// but not "linear" in "Nonlinear" or "app" in "happy".
+    static func ranges(of word: String, in text: String) -> [Range<String.Index>] {
+        guard !word.isEmpty else { return [] }
+        var found: [Range<String.Index>] = []
+        var start = text.startIndex
+        while let range = text.range(of: word, options: .caseInsensitive, range: start..<text.endIndex) {
+            start = range.upperBound
+            let before = range.lowerBound > text.startIndex ? text[text.index(before: range.lowerBound)] : nil
+            let after = range.upperBound < text.endIndex ? text[range.upperBound] : nil
+            let first = text[range.lowerBound]
+            let last = text[text.index(before: range.upperBound)]
+            // "myGitHub", "GitHubToken": a capital after a small letter starts a word.
+            let begins = before.map { !$0.isLetter || ($0.isLowercase && first.isUppercase) } ?? true
+            let ends = after.map { !$0.isLetter || (last.isLowercase && $0.isUppercase) } ?? true
+            if begins, ends { found.append(range) }
+        }
+        return found
+    }
+}
+
+/// What the tile of a credential shows: the tile of its provider when the provider (else the service)
+/// names a known one, or else the title does, or else the tile of its kind. The Mac's
+/// `credential_tile` looks in both at once; here the mark of a company needs its whole name, and the
+/// title does not win over the provider.
 struct ProviderTileStyle: Equatable, Sendable {
     enum Mark: Equatable, Sendable {
         /// The mark of the provider: the name of an image in Assets.xcassets/Marks (Simple Icons).
@@ -40,6 +65,7 @@ struct ProviderTileStyle: Equatable, Sendable {
     /// colors of the design. PostgreSQL is first: a host of another provider does not hide it.
     private static let providers: [Provider] = [
         Provider(needle: "postgres", label: "PostgreSQL", asset: "mark-postgresql", rgb: 0x336791),
+        Provider(needle: "postgresql", label: "PostgreSQL", asset: "mark-postgresql", rgb: 0x336791),
         Provider(needle: "supabase", label: "Supabase", asset: "mark-supabase", rgb: 0x0C3329, ink: 0x53E9B1),
         Provider(needle: "anthropic", label: "Anthropic", asset: "mark-anthropic", rgb: 0xCC785C, ink: 0xFFF4E8),
         Provider(needle: "github", label: "GitHub", asset: "mark-github", rgb: 0xF5F5F5, ink: 0x111111),
@@ -61,11 +87,14 @@ struct ProviderTileStyle: Equatable, Sendable {
     static var assets: [String] { providers.compactMap(\.asset) }
 
     static func of(provider: String?, title: String, kind: ItemKind) -> ProviderTileStyle {
-        let words = "\(provider ?? "") \(title)".lowercased()
-        if let known = providers.first(where: { words.contains($0.needle) }) {
+        if let known = known(in: provider ?? "") ?? known(in: title) {
             return ProviderTileStyle(mark: known.asset.map { .brand($0) } ?? .letter(letter(known.label)), rgb: known.rgb)
         }
         return ProviderTileStyle(mark: .kind(kind), rgb: nil)
+    }
+
+    private static func known(in text: String) -> Provider? {
+        providers.first { !WholeWord.ranges(of: $0.needle, in: text).isEmpty }
     }
 
     /// The tile of a row, as the Mac's `provider.unwrap_or(service)`: the provider of its

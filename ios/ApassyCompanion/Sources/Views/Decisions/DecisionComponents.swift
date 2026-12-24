@@ -267,25 +267,28 @@ struct DecisionText: View {
     }
 }
 
-/// What the request is for, as its first line of text, with the name of the project in bold.
+/// What the request is for, in the words of the agent: the label says so. The name of the project of
+/// the Mac is in bold where the agent uses it.
 struct DecisionPurpose: View {
     let text: String
     var project: String?
 
     var body: some View {
-        Text(marked)
-            .font(.body)
-            .foregroundStyle(R9.fg)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel("Purpose: \(text)")
+        VStack(alignment: .leading, spacing: 4) {
+            R9SectionHeader("Purpose")
+            Text(marked)
+                .font(.body)
+                .foregroundStyle(R9.fg)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var marked: AttributedString {
         // Plain text of an agent: no Markdown is read from it.
         var marked = AttributedString(text)
-        if let project, !project.isEmpty, let range = marked.range(of: project, options: .backwards) {
+        if let project, let word = WholeWord.ranges(of: project, in: text).last, let range = Range(word, in: marked) {
             marked[range].font = .body.weight(.semibold)
         }
         return marked

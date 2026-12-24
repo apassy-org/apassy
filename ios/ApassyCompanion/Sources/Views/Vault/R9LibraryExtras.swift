@@ -62,13 +62,14 @@ final class RowExtras {
     }
 }
 
-/// Who has each open vault, for "Shared with" on the screen of an item: one question to Apassy
-/// Connect for each vault while it is open. The sharing screen always asks again.
+/// Who has each open vault, for "Shared with" on the screen of an item. An answer of Apassy Connect
+/// is good for a minute: a Mac can share the vault meanwhile. The sharing screen always asks again.
 @MainActor
 @Observable
 final class VaultAudiences {
     private var known: [String: [SharingPerson]] = [:]
-    @ObservationIgnored private var asked: Set<String> = []
+    @ObservationIgnored private var asked: [String: ContinuousClock.Instant] = [:]
+    private static let lifetime = Duration.seconds(60)
 
     /// The other people of the vault; nil when they are not known.
     func others(in vaultID: String) -> [SharingPerson]? {
@@ -76,24 +77,27 @@ final class VaultAudiences {
     }
 
     func load(_ vault: VaultModel) async {
-        guard let session = vault.currentSession, let service = vault.service as? any VaultSharingService,
-            asked.insert(session.vaultID).inserted
+        guard let session = vault.currentSession, let service = vault.service as? any VaultSharingService
         else { return }
+        if let last = asked[session.vaultID], .now - last < Self.lifetime { return }
+        asked[session.vaultID] = .now
         let info = try? await service.sharing(vaultID: session.vaultID, target: .vault, connect: true)
         guard vault.isOpen(session), let info, info.vaultID == session.vaultID else {
-            asked.remove(session.vaultID)
+            // An old answer is no answer: "Only you" may be wrong by now.
+            known[session.vaultID] = nil
+            asked[session.vaultID] = nil
             return
         }
         switch SharingPeople(info.connect) {
         // A list that can miss a person gives no number.
-        case .people(let people, let complete): if complete { known[session.vaultID] = people }
+        case .people(let people, let complete): known[session.vaultID] = complete ? people : nil
         case .notShared: known[session.vaultID] = []
-        case .checking, .unknown: break
+        case .checking, .unknown: known[session.vaultID] = nil
         }
     }
 
     func keep(_ open: [String]) {
         known = known.filter { open.contains($0.key) }
-        asked = asked.filter { open.contains($0) }
+        asked = asked.filter { open.contains($0.key) }
     }
 }

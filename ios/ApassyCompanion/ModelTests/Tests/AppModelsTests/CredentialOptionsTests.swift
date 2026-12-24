@@ -41,6 +41,24 @@ struct CredentialOptionsTests {
         #expect(ProviderTileStyle.of(provider: nil, title: "Slack bot", kind: .apiKey).mark == .letter("S"))
     }
 
+    @Test("the provider wins over the title, and a mark needs the whole name of the company")
+    func tileNeedsTheWholeName() {
+        #expect(ProviderTileStyle.of(provider: "Stripe", title: "Stripe · GitHub Sponsors", kind: .apiKey).mark
+            == .brand("mark-stripe"))
+        #expect(ProviderTileStyle.of(provider: nil, title: "Nonlinear Labs", kind: .apiKey).mark == .kind(.apiKey))
+        #expect(ProviderTileStyle.of(provider: nil, title: "GitHubToken", kind: .apiKey).mark == .brand("mark-github"))
+        #expect(ProviderTileStyle.of(provider: nil, title: "api.stripe.com", kind: .custom).mark
+            == .brand("mark-stripe"))
+    }
+
+    @Test("a word is found only where it stands alone")
+    func wholeWords() {
+        #expect(WholeWord.ranges(of: "app", in: "A happy app of the App team").count == 2)
+        #expect(WholeWord.ranges(of: "stripe", in: "STRIPE_SECRET_KEY").count == 1)
+        #expect(WholeWord.ranges(of: "aws", in: "laws and awsome").isEmpty)
+        #expect(WholeWord.ranges(of: "", in: "text").isEmpty)
+    }
+
     @Test("every mark is an image of the app with its vector file")
     func marksAreInTheAssets() throws {
         let marks = URL(filePath: #filePath).deletingLastPathComponent()

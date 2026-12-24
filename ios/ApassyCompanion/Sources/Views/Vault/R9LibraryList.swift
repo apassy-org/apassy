@@ -147,7 +147,9 @@ struct R9LibraryList: View {
                 if DesignScenes.isOn { try? await Task.sleep(for: .seconds(75)) }
             #endif
             // It starts below the finger. When it also ends there, the spinner of the system never stops.
-            while isTouched, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
+            // The limit is for a list that went away below the finger.
+            let limit = ContinuousClock.now + .seconds(60)
+            while isTouched, !Task.isCancelled, .now < limit { try? await Task.sleep(for: .milliseconds(50)) }
             try? await Task.sleep(for: Self.refreshRest)
         }
         // When the finger lifts, not during the pull: the way to the refresh stays that of the system.

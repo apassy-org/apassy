@@ -71,14 +71,7 @@ struct R9AgentMark: View {
         _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
     }
 
-    private enum Brand: String, CaseIterable {
-        case codex, claude, cursor, t3
-    }
-
-    private var brand: Brand? {
-        let words = name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-        return Brand.allCases.first { brand in words.contains { $0 == brand.rawValue } }
-    }
+    private var brand: AgentName.Brand? { AgentName.brand(name) }
 
     var body: some View {
         let side = min(size, 64)

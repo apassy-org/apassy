@@ -199,6 +199,8 @@ final class DesignScenesUITests: XCTestCase {
             XCTAssertTrue(app.buttons["Deny"].exists, scene)
             XCTAssertTrue(app.buttons["Deny with comment"].exists, scene)
             XCTAssertEqual(app.anything(containing: "Mercury is asking for a key from Atlas.").exists, warns, scene)
+            // The project that the Mac reports, without a tap: the purpose is only what the agent says.
+            XCTAssertTrue(app.anything(containing: "Project", project).exists, scene)
             capture(app, scene)
             app.goBack()
             XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5), scene)
