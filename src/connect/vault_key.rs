@@ -5,9 +5,9 @@
 //! asks for nothing.
 //!
 //! One key serves all vaults of the Mac, so each vault that uses the account has a copy.
-//! Only the key that the account file names, or a creation, a join or a recovery that
-//! waits beside it, is the key of this Mac. Any other row came with a backup or stayed
-//! after a "Forget", and is never used.
+//! Only the key that the account file names is the key of this Mac; without that file, the
+//! key that this Mac made last, or one of a creation, a join or a recovery that waits. Any
+//! other row came with a backup or stayed after a "Forget", and is never used.
 //!
 //! - **A switch of vaults** carries the key: [`DeviceKeyStore::carry`] takes it from the
 //!   vault that the owner leaves, and the first read in the next vault writes it there. A
@@ -29,7 +29,7 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::ConnectError;
-use super::account::{AccountState, account_file, pending_keys};
+use super::account::{AccountState, account_file, forget_new_key, note_new_key, pending_keys};
 use super::device_key::{DeviceKeyError, DeviceKeyStore};
 use crate::broker::SharedVault;
 use crate::sync::DeviceKey;
@@ -217,6 +217,12 @@ impl DeviceKeyStore for VaultKeyStore {
     }
 
     fn store(&self, pkcs8: &[u8]) -> Result<(), DeviceKeyError> {
+        // Named first: a join that lost its answer needs the same key again.
+        if let Ok(key) = DeviceKey::from_pkcs8(Zeroizing::new(pkcs8.to_vec())) {
+            note_new_key(&self.account, &key.public_key_b64u()).map_err(|_| {
+                DeviceKeyError::Failed("the folder of the account cannot be written".to_owned())
+            })?;
+        }
         if !self.write(pkcs8)? {
             self.hold(Zeroizing::new(pkcs8.to_vec()), false);
         }
@@ -224,6 +230,7 @@ impl DeviceKeyStore for VaultKeyStore {
     }
 
     fn delete(&self) -> Result<bool, DeviceKeyError> {
+        forget_new_key(&self.account);
         let mut found = lock(&self.held).take().is_some();
         if let Some(vault) = lock(&self.vault)
             .as_mut()
@@ -394,6 +401,10 @@ mod tests {
         store.carry();
         end_carry(&store.held, Some(u64::MAX));
         assert!(lock(&store.held).is_some(), "the limit of another switch");
+        let serial = lock(&store.held).as_ref().map(|held| held.serial);
+        end_carry(&store.held, serial);
+        assert!(lock(&store.held).is_none(), "the limit of this switch");
+        store.carry();
         store.drop_carried();
         *lock(&shared) = Some(vault(dir.path(), "c.db"));
         assert!(store.read().unwrap().is_none());
@@ -448,6 +459,10 @@ mod tests {
         let shared = slot(Some(vault(dir.path(), "a.db")));
         let store = VaultKeyStore::new(shared.clone(), dir.path(), None);
         let earlier = AccountSigner::open_or_create(&store).unwrap();
+        // A join that lost its answer goes again with the same key.
+        let again = AccountSigner::open_or_create(&store).unwrap();
+        assert_eq!(again.public_key_b64u(), earlier.public_key_b64u());
+        forget_new_key(&account_file(dir.path()));
         assert!(row(&shared).is_some());
         assert!(store.read().unwrap().is_none());
         let signer = AccountSigner::open_or_create(&store).unwrap();

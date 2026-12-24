@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use crate::broker::approvals::{OwnerAction, OwnerGate, OwnerProof};
 use crate::connect::{
-    AccountState, CheckoutRequest, ConnectAccount, ConnectClient, DeviceKeyStore, DeviceLink,
-    DeviceView, Follow, Forgotten, JoinPoll, JoinRequest, TypedRecovery, drop_account_rows,
-    forget_old_account_file, forget_this_device, forget_without_key, read_recovery,
+    AccountSigner, AccountState, CheckoutRequest, ConnectAccount, ConnectClient, DeviceKeyStore,
+    DeviceLink, DeviceView, Follow, Forgotten, JoinPoll, JoinRequest, TypedRecovery,
+    drop_account_rows, forget_old_account_file, forget_this_device, forget_without_key,
+    read_recovery, step_in_other_vault,
 };
 use crate::host::owner_prompt::{PromptContext, authorize_prompted};
 use crate::host::sync::controls::sync_before_sign_out;
@@ -415,6 +416,7 @@ impl Worker {
             return;
         }
         self.generation = Some(scope.generation);
+        self.show_step_elsewhere(scope, false);
         self.join = None;
         self.link = None;
         self.checkout = None;
@@ -635,9 +637,14 @@ impl Worker {
         }
         // A step whose key is in another vault waits for that vault, without a failure here.
         if local.store.missing() == ConnectError::KeyInOtherVault
-            && matches!(local.store.read(), Ok(None))
+            && let Ok(signer) = AccountSigner::open(local.store.as_ref())
         {
-            return;
+            let elsewhere = matches!(scope.scope, Scope::Vault(_))
+                && step_in_other_vault(local.store.as_ref(), &local.path, signer.as_ref());
+            self.show_step_elsewhere(scope, elsewhere);
+            if elsewhere || signer.is_none() {
+                return;
+            }
         }
         if !self.suppress_resume && crate::connect::has_pending_join(&local.path) {
             if let Some(attempt) = self.resume_attempt(scope, "join") {
@@ -654,6 +661,29 @@ impl Worker {
             if let Err(error) = result {
                 attempt.complete(Err(error));
             }
+        }
+    }
+
+    fn show_step_elsewhere(&self, scope: Generation, elsewhere: bool) {
+        let mut state = self.shared.state();
+        if scope.matches(&state) && state.step_elsewhere != elsewhere {
+            state.step_elsewhere = elsewhere;
+            drop(state);
+            self.shared.changed();
+        }
+    }
+
+    /// Whether the key of the account, or of a step that waits without an account `file`,
+    /// is in another vault.
+    fn key_elsewhere(&self, file: &FileState, local: &Local) -> bool {
+        match file {
+            FileState::Current(_) => {
+                self.shared.session.state() == SessionState::Removed(ConnectError::KeyInOtherVault)
+            }
+            FileState::Empty => AccountSigner::open(local.store.as_ref()).is_ok_and(|signer| {
+                step_in_other_vault(local.store.as_ref(), &local.path, signer.as_ref())
+            }),
+            _ => false,
         }
     }
 
@@ -1437,17 +1467,12 @@ impl Worker {
                 forgotten
             }
             // Connect did not remove this Mac: only a fresh owner check forgets the account.
-            FileState::Current(_)
-                if self.shared.session.state()
-                    == SessionState::Removed(ConnectError::KeyInOtherVault) =>
-            {
+            _ if self.key_elsewhere(&file, local) => {
                 let gate = lock(host).owner_gate();
                 let mut proof =
                     attempt.authorize(&gate, &OwnerAction::ForgetOldConnectAccount, &[])?;
                 local.check_file(&file)?;
-                if self.shared.session.state()
-                    != SessionState::Removed(ConnectError::KeyInOtherVault)
-                {
+                if !self.key_elsewhere(&file, local) {
                     return Err(DeskError::changed());
                 }
                 attempt.commit()?;
@@ -1459,6 +1484,7 @@ impl Worker {
                 {
                     seed.apply();
                 }
+                self.show_step_elsewhere(attempt.scope, false);
                 forgotten
             }
             FileState::Current(_)

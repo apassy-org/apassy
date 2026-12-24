@@ -49,6 +49,8 @@ impl FileState {
     }
 }
 
+const OTHER_VAULT: &str = "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again.";
+
 pub(super) struct View {
     pub account: AccountView,
     pub checked_at: u64,
@@ -69,6 +71,7 @@ impl State {
             ),
             (_, Scope::Locked, _) => ("locked", Some("Unlock a vault to see your account.")),
             (FileState::Unknown, _, _) => ("loading", Some("Opening your account…")),
+            (FileState::Empty, _, _) if self.step_elsewhere => ("other_vault", Some(OTHER_VAULT)),
             (FileState::Empty, _, _) => ("none", None),
             (FileState::Old(_), _, _) => (
                 "old",
@@ -78,12 +81,9 @@ impl State {
                 "unreachable",
                 Some("Apassy cannot read the account file. Try again."),
             ),
-            (_, _, SessionState::Removed(ConnectError::KeyInOtherVault)) => (
-                "other_vault",
-                Some(
-                    "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again.",
-                ),
-            ),
+            (_, _, SessionState::Removed(ConnectError::KeyInOtherVault)) => {
+                ("other_vault", Some(OTHER_VAULT))
+            }
             (_, _, SessionState::Removed(_)) => (
                 "removed",
                 Some("This Mac was removed from the account. Vaults stay here and do not sync."),
@@ -424,6 +424,7 @@ mod tests {
             file,
             view: None,
             unreachable: false,
+            step_elsewhere: false,
             flow: None,
         }
     }
@@ -584,6 +585,17 @@ mod tests {
             other => panic!("no real state for {other}"),
         }
         serde_json::to_value(state.snapshot(&host, session)).unwrap()
+    }
+
+    #[test]
+    fn a_waiting_step_with_its_key_in_another_vault_shows_that_state() {
+        let account = account(true, false);
+        let mut state = state(Scope::Vault(EPOCH), FileState::Empty);
+        let shown = |state: &State| state.snapshot(&Host::idle(), &account.session);
+        assert_eq!(shown(&state).state, "none");
+        state.step_elsewhere = true;
+        assert_eq!(shown(&state).state, "other_vault");
+        assert!(!shown(&state).can_recover);
     }
 
     #[test]

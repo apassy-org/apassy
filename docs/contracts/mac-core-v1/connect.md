@@ -46,6 +46,10 @@ characters. The values above are the known ones; show `plan.text` for any other.
 `flow.expires_at` is `null` unless the step has a time limit (a shown code, a
 link code, a join, a checkout).
 
+`other_vault` also comes without an account (`account_id` is `null`): an account
+creation or a recovery waits for a key in another vault. `account_forget` drops it
+after an owner check.
+
 For a completed join, `has_remote_vaults` is true if Apassy Connect has a vault
 that is not on this Mac. In the `owner_check` step of `sign_out`,
 `waiting_change_vault` names the first vault whose latest changes are not

@@ -348,6 +348,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sleep_ends_the_wait_of_a_carried_connect_key_also_without_auto_lock() {
+        use crate::connect::{AccountSigner, DeviceKeyStore, vault_key::VaultKeyStore};
+        let mut host = Host::idle();
+        let dir = tempfile::tempdir().unwrap();
+        let create = |host: &mut Host, name: &str| {
+            host.session
+                .create_file(&dir.path().join(name), "synthetic-passphrase")
+                .unwrap();
+            host.session.unlock("synthetic-passphrase").unwrap();
+        };
+        create(&mut host, "a.db");
+        let store = Arc::new(VaultKeyStore::new(
+            host.session.shared_vault(),
+            dir.path(),
+            None,
+        ));
+        host.configure_connect(Some(store.clone()), Some(dir.path().to_path_buf()));
+        AccountSigner::open_or_create(store.as_ref()).unwrap();
+        for sleep in [false, true] {
+            store.carry();
+            assert_eq!(host.auto_lock.policy, LockPolicy::Never);
+            host.auto_lock.source.record(None, sleep);
+            let _ = host.auto_lock_due();
+            let vault = host.session.shared_vault();
+            let open = vault.lock().unwrap().take();
+            // No vault is open: only a key that still waits can answer.
+            assert_eq!(store.read().unwrap().is_some(), !sleep);
+            *vault.lock().unwrap() = open;
+        }
+    }
+
+    #[test]
     fn auto_lock_note_activity_resets_idle_timer() {
         let mut host = Host::idle();
         let dir = tempfile::tempdir().unwrap();

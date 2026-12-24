@@ -534,6 +534,8 @@ fn write_key_id(dir: &Path, key: &[u8]) -> Result<(), NodeError> {
     file.write_all(key_id(key).as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&new, dir.join(KEY_ID_FILE)))
+        // The name must survive a crash as the node and the vault do.
+        .and_then(|()| fs::File::open(dir)?.sync_all())
         .map_err(failed)
 }
 
@@ -550,8 +552,8 @@ fn protected(key: &[u8], retired: Option<PathBuf>) -> MasterKey {
     }
 }
 
-/// [`open_key`] with the open vault. The node directory names its key first, then the
-/// vault gets it: a crash between the two steps repeats the move.
+/// [`open_key`] with the open vault. A key that moves is named in the node directory
+/// first, then the vault gets it: a crash between the two steps repeats the move.
 fn open_vault_key(
     vault: &VaultKeys,
     dir: &Path,
@@ -592,9 +594,10 @@ fn open_vault_key(
                 store(&key)?;
                 return Ok(protected(&key, None));
             }
-            Ok(_) | Err(KeyStoreError::Unavailable) => false,
-            // Before the move, the Keychain had the only copy.
-            Err(KeyStoreError::Lost) => id.is_none(),
+            // Before the move, the Keychain had the only copy: without it (a node folder
+            // from another Mac), no vault has the key either.
+            Ok(_) | Err(KeyStoreError::Lost) => id.is_none(),
+            Err(KeyStoreError::Unavailable) if id.is_some() => false,
             Err(error) => return Err(store_error(&error)),
         };
         if !lost {
@@ -1050,6 +1053,23 @@ pub(crate) mod tests {
             "node_key_in_other_vault"
         );
         assert!(node.join(NODE_FILE).exists());
+    }
+
+    #[test]
+    fn a_node_folder_without_its_keychain_key_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _) = keychain_node(dir.path(), 7);
+        let vault = shared(dir.path(), "a.db");
+        let with = |old: FakeKeys| VaultKeys::new(vault.clone(), Some(Arc::new(old)));
+        // The helper does not answer: nothing is decided.
+        let unavailable = with(FakeKeys::failing(KeyStoreError::Unavailable));
+        assert_eq!(
+            open_key(&unavailable, &node).unwrap_err().code,
+            "key_failed"
+        );
+        assert!(node.join(NODE_FILE).exists());
+        let opened = open_key(&with(FakeKeys::empty()), &node).unwrap();
+        assert!(opened.retired.unwrap().join(NODE_FILE).exists());
     }
 
     #[test]
