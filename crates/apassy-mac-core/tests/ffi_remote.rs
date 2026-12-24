@@ -327,11 +327,16 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path) -> Self {
+        Self::start(dir, true)
+    }
+
+    /// `service`: the agent service runs, so the node can start.
+    fn start(dir: &Path, service: bool) -> Self {
         let (sender, events) = mpsc::channel();
         let mut sender = Box::new(sender);
         let config = CString::new(
             json!({
-                "data_dir":dir, "start_broker":true, "log_decisions":false
+                "data_dir":dir, "start_broker":service, "log_decisions":false
             })
             .to_string(),
         )
@@ -757,10 +762,14 @@ fn tailnet_running_with_refused_funnel_has_no_public_address() {
     );
 }
 
-const CONNECT_ADDRESS: &str = "https://aaaaaaaaaa.node.example.test/mcp";
-
-/// An account whose Connect registers the node and closes every other request.
-struct FakeConnect(String);
+/// An account whose Connect registers the node and closes every other request: the tunnel
+/// never opens, so no address of the Connect route works.
+struct FakeConnect {
+    origin: String,
+    /// Why the account does not work.
+    failure: Mutex<Option<Failure>>,
+    account: AtomicBool,
+}
 
 impl FakeConnect {
     fn start() -> Self {
@@ -804,22 +813,31 @@ impl FakeConnect {
                 );
             }
         });
-        Self(origin)
+        Self {
+            origin,
+            failure: Mutex::new(None),
+            account: AtomicBool::new(true),
+        }
+    }
+
+    fn fail(&self, failure: Option<Failure>) {
+        *self.failure.lock().unwrap() = failure;
     }
 }
 
 impl TunnelAuth for FakeConnect {
     fn origin(&self) -> String {
-        self.0.clone()
+        self.origin.clone()
     }
     fn with_token(&self, call: &mut dyn FnMut(&str) -> Result<(), Failure>) -> Result<(), Failure> {
+        self.entitled()?;
         call("tok-synthetic")
     }
     fn entitled(&self) -> Result<(), Failure> {
-        Ok(())
+        self.failure.lock().unwrap().clone().map_or(Ok(()), Err)
     }
     fn has_account(&self) -> bool {
-        true
+        self.account.load(Ordering::SeqCst)
     }
     fn device_id(&self) -> Option<String> {
         None
@@ -827,11 +845,22 @@ impl TunnelAuth for FakeConnect {
     fn sign_out(&self) {}
 }
 
-fn add_connect(fx: &Fixture) {
-    let mut setup = ConnectSetup::new(Arc::new(FakeConnect::start()));
+fn add_connect(fx: &Fixture) -> Arc<FakeConnect> {
+    let connect = Arc::new(FakeConnect::start());
+    let mut setup = ConnectSetup::new(connect.clone());
     setup.acme = None;
     setup.zone = "node.example.test".into();
     register_test_remote_connect(fx.dir.path(), setup);
+    connect
+}
+
+/// The node serves agents through Connect. No address works while the tunnel is closed.
+fn wait_on_connect(handle: &Handle) -> Value {
+    let state = handle.wait_remote(|state| state["running"] == true && state["route"] == "connect");
+    assert!(state["address"].is_null(), "{state}");
+    assert!(state["problem"].is_null(), "{state}");
+    assert_eq!(state["route_on"], true);
+    state
 }
 
 #[test]
@@ -850,11 +879,7 @@ fn connect_replaces_a_refused_funnel_and_funnel_comes_back_on_request() {
     // Funnel would work now: the choice, not the refusal, keeps it off.
     fx.cli.3.store(false, Ordering::SeqCst);
     handle.ok(json!({"op":"remote_route", "route":"connect"}));
-    let state = handle.wait_remote(|state| state["address"].is_string());
-    assert_eq!(state["address"], CONNECT_ADDRESS);
-    assert_eq!(state["route"], "connect");
-    assert_eq!(state["route_on"], true);
-    assert!(state["problem"].is_null(), "{state}");
+    wait_on_connect(handle);
     assert!(!fx.funnel());
 
     handle.ok(json!({"op":"remote_route", "route":"funnel"}));
@@ -889,15 +914,13 @@ fn the_first_turn_on_saves_its_route_after_the_owner_check() {
             assert!(handle.remote()["route"].is_null());
         }
     }
-    let state = handle.wait_remote(|state| state["address"].is_string());
-    assert_eq!(state["address"], CONNECT_ADDRESS);
+    wait_on_connect(handle);
 
     // A new session keeps the route.
     handle.ok(json!({"op":"lock"}));
     fx.wait_stopped(1);
     handle.unlock();
-    let state = handle.wait_remote(|state| state["address"].is_string());
-    assert_eq!(state["address"], CONNECT_ADDRESS);
+    wait_on_connect(handle);
 
     // Off is off: no tunnel stays open.
     handle.ok(json!({"op":"remote_off"}));
@@ -922,8 +945,7 @@ fn choosing_connect_during_a_funnel_start_never_turns_funnel_on() {
     started.recv_timeout(WAIT).unwrap();
     handle.ok(json!({"op":"remote_route", "route":"connect"}));
     release.send(()).unwrap();
-    let state = handle.wait_remote(|state| state["address"].is_string());
-    assert_eq!(state["address"], CONNECT_ADDRESS);
+    wait_on_connect(handle);
     assert_eq!(fx.cli.5.load(Ordering::SeqCst), 0);
 }
 
@@ -939,4 +961,154 @@ fn connect_without_an_account_is_refused_and_keeps_funnel() {
     assert_eq!(handle.remote()["route"], "funnel");
     assert!(fx.funnel());
     assert_eq!(fx.stops(), 0);
+}
+
+/// Each reason that Connect does not work has its word, and never a problem of its own or
+/// an address. Funnel does not take the place of Connect.
+#[test]
+fn each_connect_failure_names_its_reason() {
+    let refused = |status: u16, code: &str| Failure::Refused {
+        status,
+        code: code.to_owned(),
+    };
+    for (failure, reason, shown) in [
+        (Failure::NoAccount, "no_account", "not_on_connect"),
+        (Failure::NotEntitled, "no_plan", "not_on_connect"),
+        (Failure::Removed, "removed", "not_on_connect"),
+        (Failure::SignedOut, "signed_out", "reconnecting"),
+        (
+            Failure::Offline("synthetic".to_owned()),
+            "offline",
+            "reconnecting",
+        ),
+        (
+            refused(403, "account_limit"),
+            "too_many_macs",
+            "reconnecting",
+        ),
+        (
+            Failure::KeyInOtherVault,
+            "key_in_other_vault",
+            "reconnecting",
+        ),
+        (
+            Failure::Failed("synthetic".to_owned()),
+            "failed",
+            "reconnecting",
+        ),
+    ] {
+        let fx = Fixture::new(true, false, 0);
+        let connect = add_connect(&fx);
+        connect.fail(Some(failure));
+        let client = fx.open();
+        let handle = &client.handle;
+        handle.unlock();
+        handle.wait_remote(|state| state["address"].is_string());
+        let funnels = fx.cli.5.load(Ordering::SeqCst);
+
+        handle.ok(json!({"op":"remote_route", "route":"connect"}));
+        // The text comes with the end of the start, just after the reason.
+        let state = handle.wait_remote(|state| {
+            state["connect"]["reason"] == reason
+                && state["loaded"] == true
+                && state["starting"] == false
+                && state["connect"]["why"].is_null() == (shown == "not_on_connect")
+        });
+        assert_eq!(state["connect"]["state"], shown, "{state}");
+        assert_eq!(state["connect"]["available"], true);
+        assert!(state["connect"]["certificate"].is_null());
+        assert_eq!(state["route"], "connect");
+        assert_eq!(state["route_on"], true);
+        assert_eq!(state["running"], false);
+        assert!(state["address"].is_null() && state["problem"].is_null());
+        assert_eq!(fx.cli.5.load(Ordering::SeqCst), funnels);
+        assert!(!fx.funnel());
+
+        // The way back: Try Again after the owner settled it.
+        if reason == "offline" {
+            connect.fail(None);
+            handle.ok(json!({"op":"remote_retry"}));
+            wait_on_connect(handle);
+        }
+    }
+}
+
+/// The account left this Mac while Connect is the route.
+#[test]
+fn a_connect_route_without_an_account_says_so() {
+    let fx = Fixture::new(true, false, 0);
+    let connect = add_connect(&fx);
+    connect.fail(Some(Failure::NotEntitled));
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    handle.ok(json!({"op":"remote_route", "route":"connect"}));
+    handle.wait_remote(|state| state["connect"]["reason"] == "no_plan");
+    connect.account.store(false, Ordering::SeqCst);
+    let state = handle.wait_remote(|state| state["connect"]["reason"] == "no_account");
+    assert_eq!(state["connect"]["available"], false);
+    assert_eq!(state["connect"]["state"], "not_on_connect");
+    assert!(state["address"].is_null() && state["problem"].is_null());
+}
+
+/// After an unlock the account opens a moment later: that is no failure to show, and the
+/// node starts by itself.
+#[test]
+fn an_account_that_still_opens_is_no_failure() {
+    let fx = Fixture::new(true, false, 0);
+    let connect = add_connect(&fx);
+    connect.fail(Some(Failure::NotReady));
+    let client = fx.open();
+    let handle = &client.handle;
+    handle.unlock();
+    handle.ok(json!({"op":"remote_route", "route":"connect"}));
+    let state = handle.wait_remote(|state| {
+        state["route"] == "connect" && state["loaded"] == true && state["starting"] == false
+    });
+    assert_eq!(state["connect"]["state"], "connecting", "{state}");
+    assert!(state["connect"]["reason"].is_null());
+    assert!(state["problem"].is_null());
+    connect.fail(None);
+    wait_on_connect(handle);
+}
+
+/// With remote access off, the node runs for the devices only: its failure is no problem
+/// of the agents' route.
+#[test]
+fn a_failure_is_hidden_while_remote_access_is_off() {
+    let fx = Fixture::new(false, true, 0);
+    fx.update_vault(|vault| vault.set_cloud_tailnet_on(true).unwrap());
+    let client = fx.open();
+    client.handle.unlock();
+    let deadline = Instant::now() + WAIT;
+    while fx.backend.counts.starts.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "The node did not try to start.");
+        thread::sleep(Duration::from_millis(15));
+    }
+    // The poller takes the result of the start.
+    thread::sleep(Duration::from_millis(650));
+    let state = client.handle.wait_remote(|state| state["loaded"] == true);
+    assert_eq!(state["route_on"], false);
+    assert!(state["problem"].is_null(), "{state}");
+    assert_eq!(state["starting"], false);
+    assert_eq!(state["running"], false);
+    assert!(!fx.funnel());
+}
+
+#[test]
+fn a_stopped_agent_service_is_named() {
+    let fx = Fixture::new(true, false, 0);
+    let client = Client::start(fx.dir.path(), false);
+    client
+        .handle
+        .ok(json!({"op":"vault_open","path":fx.dir.path().join("test.vault")}));
+    client.handle.unlock();
+    let state = client
+        .handle
+        .wait_remote(|state| state["problem"]["kind"] == "failed");
+    assert_eq!(
+        state["problem"]["message"],
+        "Apassy’s agent service is off. Start the service, then check again."
+    );
+    assert_eq!(fx.backend.counts.starts.load(Ordering::SeqCst), 0);
 }

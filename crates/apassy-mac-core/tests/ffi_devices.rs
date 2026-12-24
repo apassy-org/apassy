@@ -51,9 +51,14 @@ struct Client {
 
 impl Client {
     fn new(dir: &Path) -> Self {
+        Self::start(dir, false)
+    }
+
+    /// `broker`: the agent service runs, so this Mac's node can start.
+    fn start(dir: &Path, broker: bool) -> Self {
         let config = CString::new(
             json!({
-                "data_dir":dir, "host_home":dir, "start_broker":false, "log_decisions":false,
+                "data_dir":dir, "host_home":dir, "start_broker":broker, "log_decisions":false,
             })
             .to_string(),
         )
@@ -117,6 +122,20 @@ impl Client {
         for event in self.events.try_iter() {
             self.check_bytes(event.as_bytes());
         }
+    }
+
+    /// The core refuses `request` with `code`, and it asks the owner for nothing.
+    /// Returns the message.
+    fn refused(&self, request: Value, code: &str) -> String {
+        self.drain();
+        let reply = call(self.core, request, |bytes| self.check_bytes(bytes));
+        for event in self.events.try_iter() {
+            self.check_bytes(event.as_bytes());
+            let event: Value = serde_json::from_str(&event).unwrap();
+            assert_ne!(event["type"], "check", "An owner check for a dead end.");
+        }
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        reply["error"]["message"].as_str().unwrap().to_owned()
     }
 
     fn pass_check(&self, request: Value, cancel: bool) -> Value {
@@ -586,4 +605,903 @@ fn relay_passphrase_recovery_leaves_other_ffi_calls_available() {
     });
     client.ok(json!({"op":"lock"}));
     client.ok(json!({"op":"unlock","passphrase":NEW_PASS}));
+}
+
+/// Pairings with this Mac's own node: the real embedded relay, a fake Tailscale command
+/// line, and a loopback Connect. The phone runs in this process, so it reaches the node
+/// over the local route of the node origin; each test has a port, thus an origin, of its
+/// own.
+#[cfg(debug_assertions)]
+mod this_mac {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::Permissions;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+
+    use apassy::connect::set_configured_origin;
+    use apassy::host::node::{register_test_remote_connect, register_test_remote_node};
+    use apassy::node::NodeOptions;
+    use apassy::node::backend::{NodeBackend, NodeConfig, NodeError, NodeTailnet, RunningNode};
+    use apassy::node::funnel::{CliOutput, TailscaleCli};
+    use apassy::node::master_key::NoKeychain;
+    use apassy::node::tunnel::{ConnectSetup, Failure, TunnelAuth, ws};
+    use apassy::relay::membership::{adopt_questions_team, new_device_uuid, questions_membership};
+    use apassy::vault::{MembershipPurpose, RelayMembership, TrustedDeviceKind};
+    use apassy_relay::embedded::EmbeddedRelay;
+
+    use super::*;
+
+    const IPV4: &str = "100.64.9.9";
+    const DNS: &str = "mac.example.ts.net";
+    const ZONE: &str = "node.example.test";
+    /// A relay that nothing answers for: no test asks a real one.
+    const NO_RELAY: &str = "http://127.0.0.1:9";
+    const REMOVE_FIRST: &str = "To change the route, remove the paired devices first.";
+
+    /// Tailscale without an interface on this computer, so the front uses Serve in TCP
+    /// mode.
+    #[derive(Default)]
+    struct FakeTailscale {
+        on: AtomicBool,
+        serve: Mutex<Option<(String, String)>>,
+    }
+
+    impl TailscaleCli for FakeTailscale {
+        fn run(&self, args: &[&str]) -> Option<CliOutput> {
+            let stdout = match args {
+                ["status", "--json"] if self.on.load(Ordering::SeqCst) => json!({
+                    "BackendState": "Running", "TailscaleIPs": [IPV4],
+                    "Self": {"DNSName": format!("{DNS}."), "TailscaleIPs": [IPV4]},
+                }),
+                ["status", "--json"] => {
+                    json!({"BackendState": "Stopped", "Self": {"DNSName": ""}})
+                }
+                ["serve", "status", "--json"] => match self.serve.lock().unwrap().as_ref() {
+                    Some((port, target)) => {
+                        json!({"TCP": {port: {"TCPForward": target, "ProxyProtocol": 1}}})
+                    }
+                    None => json!({}),
+                },
+                ["serve", "--bg", tcp, _, target] => {
+                    *self.serve.lock().unwrap() = Some((
+                        tcp.trim_start_matches("--tcp=").to_owned(),
+                        target.trim_start_matches("tcp://").to_owned(),
+                    ));
+                    json!({})
+                }
+                ["serve", _, "off"] => {
+                    *self.serve.lock().unwrap() = None;
+                    json!({})
+                }
+                // A pairing never opens a public route.
+                ["funnel", "--bg", ..] => panic!("A pairing turned Funnel on: {args:?}"),
+                _ => json!({}),
+            };
+            Some(CliOutput {
+                success: true,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    type Pause = (Sender<()>, Receiver<()>);
+
+    /// The embedded relay, whose next start can wait for the test.
+    #[derive(Default)]
+    struct SlowRelay {
+        relay: EmbeddedRelay,
+        pause: Mutex<Option<Pause>>,
+    }
+
+    impl NodeBackend for SlowRelay {
+        fn start(&self, config: NodeConfig) -> Result<Box<dyn RunningNode>, NodeError> {
+            self.start_on_tailnet(config, None)
+        }
+
+        fn start_on_tailnet(
+            &self,
+            config: NodeConfig,
+            tailnet: Option<NodeTailnet>,
+        ) -> Result<Box<dyn RunningNode>, NodeError> {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.send(()).unwrap();
+                let _ = release.recv_timeout(WAIT);
+            }
+            self.relay.start_on_tailnet(config, tailnet)
+        }
+    }
+
+    /// The open tunnels of the loopback Connect, by account token.
+    static TUNNELS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    /// The one loopback Connect of this process, which is also its configured Connect:
+    /// it registers every node, and keeps the WebSocket of a node open.
+    fn connect_origin() -> &'static str {
+        static ORIGIN: OnceLock<String> = OnceLock::new();
+        ORIGIN.get_or_init(|| {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || serve_connect(stream));
+                }
+            });
+            set_configured_origin(&origin);
+            origin
+        })
+    }
+
+    fn serve_connect(mut stream: TcpStream) -> Option<()> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut first = String::new();
+        reader.read_line(&mut first).ok()?;
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).ok()?;
+            let Some((name, value)) = line.trim().split_once(':') else {
+                break;
+            };
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        if first.starts_with("POST /v1/tunnel/nodes ") {
+            let mut body = vec![0; headers.get("content-length")?.parse().ok()?];
+            reader.read_exact(&mut body).ok()?;
+            let request: Value = serde_json::from_slice(&body).ok()?;
+            let answer = json!({"ok": true, "result": {
+                "node_id": "node_aaaaaaaaaa", "account_id": "acc_aaaaaaaaaa",
+                "device_id": "dev_aaaaaaaaaa", "name": request["name"],
+                "pin": request["pin"], "public_name": format!("aaaaaaaaaa.{ZONE}"),
+                "online": false, "created_at": 1_790_000_000u64,
+            }})
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .ok()?;
+        } else if first.starts_with("GET /v1/tunnel/node ") {
+            let accept = ws::accept_key(headers.get("sec-websocket-key")?);
+            let token = headers
+                .get("authorization")?
+                .trim_start_matches("Bearer ")
+                .to_owned();
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {}\r\n\r\n",
+                ws::SUBPROTOCOL
+            )
+            .ok()?;
+            *TUNNELS.lock().unwrap().entry(token.clone()).or_default() += 1;
+            let mut bytes = [0; 256];
+            while reader.read(&mut bytes).is_ok_and(|read| read > 0) {}
+            *TUNNELS.lock().unwrap().entry(token).or_default() -= 1;
+        }
+        Some(())
+    }
+
+    /// The account of one test: a token of its own, and a failure that it can have.
+    struct Account {
+        token: String,
+        failure: Mutex<Option<Failure>>,
+    }
+
+    impl Account {
+        fn check(&self) -> Result<(), Failure> {
+            self.failure.lock().unwrap().clone().map_or(Ok(()), Err)
+        }
+
+        fn tunnels(&self) -> usize {
+            TUNNELS
+                .lock()
+                .unwrap()
+                .get(&self.token)
+                .copied()
+                .unwrap_or_default()
+        }
+    }
+
+    impl TunnelAuth for Account {
+        fn origin(&self) -> String {
+            connect_origin().to_owned()
+        }
+        fn with_token(
+            &self,
+            call: &mut dyn FnMut(&str) -> Result<(), Failure>,
+        ) -> Result<(), Failure> {
+            self.check()?;
+            call(&self.token)
+        }
+        fn entitled(&self) -> Result<(), Failure> {
+            self.check()
+        }
+        fn has_account(&self) -> bool {
+            true
+        }
+        fn device_id(&self) -> Option<String> {
+            None
+        }
+        fn sign_out(&self) {}
+    }
+
+    struct Mac {
+        dir: tempfile::TempDir,
+        tailscale: Arc<FakeTailscale>,
+        account: Arc<Account>,
+        /// This Mac has the account.
+        connect: bool,
+        backend: Arc<SlowRelay>,
+        port: u16,
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    impl Mac {
+        /// `tailscale`: Tailscale is on. `connect`: this Mac has a Connect account.
+        fn new(tailscale: bool, connect: bool) -> Self {
+            Self::with(tailscale, connect, |_, _, _, _| {})
+        }
+
+        fn with(
+            tailscale: bool,
+            connect: bool,
+            work: impl FnOnce(&mut Vault, &mut Registry, &str, &Path),
+        ) -> Self {
+            let dir = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .tempdir_in("/private/tmp")
+                .unwrap();
+            let port = free_port();
+            seed(dir.path(), |vault, registry, id, path| {
+                vault.set_cloud_tailnet_port(Some(port)).unwrap();
+                work(vault, registry, id, path);
+            });
+            let cli = Arc::new(FakeTailscale::default());
+            cli.on.store(tailscale, Ordering::SeqCst);
+            Self {
+                dir,
+                tailscale: cli,
+                account: Arc::new(Account {
+                    token: format!("tok-synthetic-{port}"),
+                    failure: Mutex::new(None),
+                }),
+                connect,
+                backend: Arc::new(SlowRelay::default()),
+                port,
+            }
+        }
+
+        /// Start the core with the fakes of this Mac, and unlock the vault.
+        fn open(&self) -> Client {
+            register_test_remote_node(
+                self.dir.path(),
+                NodeOptions {
+                    backend: self.backend.clone(),
+                    cli: self.tailscale.clone(),
+                    keys: Arc::new(NoKeychain),
+                    data_dir: self.dir.path().join("node"),
+                },
+            );
+            if self.connect {
+                let mut setup = ConnectSetup::new(self.account.clone());
+                setup.acme = None;
+                setup.zone = ZONE.to_owned();
+                register_test_remote_connect(self.dir.path(), setup);
+            }
+            let client = Client::start(self.dir.path(), true);
+            client.ok(json!({"op":"unlock","passphrase":PASS}));
+            client
+        }
+
+        /// Read the vault after the core closed it.
+        fn vault<T>(&self, read: impl FnOnce(&Vault) -> T) -> T {
+            let mut vault = Vault::open(&self.dir.path().join("Personal.apassy")).unwrap();
+            vault.unlock(PASS).unwrap();
+            read(&vault)
+        }
+
+        fn tailnet_on(&self) -> bool {
+            self.vault(|vault| vault.cloud_node_setting().unwrap().tailnet_on)
+        }
+
+        fn tailnet_origin(&self) -> String {
+            format!("https://{IPV4}:{}", self.port)
+        }
+
+        /// The next start of the node waits for the returned sender.
+        fn pause_start(&self) -> (Receiver<()>, Sender<()>) {
+            let (entered, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            *self.backend.pause.lock().unwrap() = Some((entered, wait));
+            (started, release)
+        }
+    }
+
+    fn start(route: &str) -> Value {
+        json!({"op":"pair_start","kind":"iphone","route":route})
+    }
+
+    fn pair(client: &Client) -> Value {
+        client.ok(json!({"op":"devices"}))["pair"].clone()
+    }
+
+    fn choices(team: Option<&str>, routes: &[&str], why: Option<(&str, &str)>) -> Value {
+        json!({
+            "team": team, "routes": routes, "watch": team == Some("relay"),
+            "reason": why.map(|(reason, _)| reason), "text": why.map(|(_, text)| text),
+        })
+    }
+
+    fn free(team: Option<&str>) -> Value {
+        choices(team, &["this_mac", "relay"], None)
+    }
+
+    /// Make a code after the owner check. Returns the pairing and its routes.
+    fn code(client: &Client, route: &str) -> (String, Value) {
+        let reply = client.pass_check(start(route), false);
+        assert_eq!(reply["ok"], true, "{reply}");
+        (
+            reply["result"]["pairing"].as_str().unwrap().to_owned(),
+            reply["result"]["via"].clone(),
+        )
+    }
+
+    fn link(client: &Client, pairing: &str) -> PairedLink {
+        let reply = client.qr(pairing);
+        PairedLink::parse(reply["result"]["link"].as_str().unwrap()).unwrap()
+    }
+
+    fn ask(client: &Client, pairing: &str) -> PendingJoin {
+        let reply = client.qr(pairing);
+        let answer = DeviceKey::generate().unwrap();
+        let name = link_device_name("Test iPhone", answer.public_key()).unwrap();
+        let pending =
+            PendingJoin::request(reply["result"]["link"].as_str().unwrap(), "", &name).unwrap();
+        assert_eq!(
+            client.step(pairing, "words")["words"],
+            json!(pending.safety.split_whitespace().collect::<Vec<_>>())
+        );
+        pending
+    }
+
+    /// An iPhone joins with the code of `pairing`. Returns the ID of its row.
+    fn join(client: &Client, pairing: &str) -> String {
+        let pending = ask(client, pairing);
+        let confirm = json!({"op":"pair_confirm","pairing":pairing});
+        assert_eq!(client.pass_check(confirm, false)["ok"], true);
+        client.step(pairing, "done");
+        let joined = pending.poll().unwrap().unwrap();
+        let member = joined.member();
+        format!("q:{}:{}", member.team_id(), joined.device_id())
+    }
+
+    fn remove(client: &Client, phone: &str) {
+        client.ok(json!({"op":"device_remove","id":phone}));
+        wait_for(|| {
+            let snapshot = client.ok(json!({"op":"devices"}));
+            (snapshot["devices"].as_array().unwrap().len() == 1).then_some(())
+        });
+    }
+
+    /// The hosted membership of a vault on a relay that does not answer.
+    fn hosted(vault: &mut Vault) -> RelayMembership {
+        let key = DeviceKey::generate().unwrap();
+        let member = RelayMembership {
+            team_id: "t_hostedaaaa".to_owned(),
+            relay_url: NO_RELAY.to_owned(),
+            device_id: 1,
+            public_key: key.public_key().to_vec(),
+            key_pkcs8: key.pkcs8().unwrap().clone(),
+            purposes: BTreeSet::from([MembershipPurpose::Questions]),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        };
+        adopt_questions_team(vault, &member, "Test Mac").unwrap();
+        member
+    }
+
+    fn add_phone(vault: &mut Vault, team: &str) -> String {
+        let uuid = new_device_uuid().unwrap();
+        let (sign, answer) = (
+            DeviceKey::generate().unwrap(),
+            DeviceKey::generate().unwrap(),
+        );
+        vault
+            .register_trusted_device(
+                &uuid,
+                "Test iPhone",
+                TrustedDeviceKind::Iphone,
+                sign.public_key(),
+                Some(answer.public_key()),
+            )
+            .unwrap();
+        vault.set_trusted_device_relay_id(&uuid, team, 2).unwrap();
+        uuid
+    }
+
+    #[test]
+    fn pairs_an_iphone_over_tailscale_and_removes_it() {
+        let mac = Mac::new(true, false);
+        let client = mac.open();
+        assert_eq!(pair(&client), free(None));
+        let (pairing, via) = code(&client, "this_mac");
+        assert_eq!(via, json!(["tailscale"]));
+        assert_eq!(client.step(&pairing, "code")["via"], via);
+        let shown = link(&client, &pairing);
+        assert_eq!(shown.origin, mac.tailnet_origin());
+        assert_eq!(shown.alt, [format!("{DNS}:{}", mac.port)]);
+        assert!(shown.pin.is_some() && shown.tunnel.is_none());
+        assert_eq!(
+            pair(&client),
+            free(Some("this_mac")),
+            "only this Mac is in the team"
+        );
+
+        let phone = join(&client, &pairing);
+        let snapshot = client.ok(json!({"op":"devices"}));
+        assert!(
+            snapshot["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == phone && row["removable"] == true)
+        );
+        assert_eq!(
+            snapshot["pair"],
+            choices(
+                Some("this_mac"),
+                &["this_mac"],
+                Some(("remove_first", REMOVE_FIRST))
+            )
+        );
+        assert_eq!(client.refused(start("relay"), "remove_first"), REMOVE_FIRST);
+        // The team stays on this Mac: a Watch needs the relay, a second iPhone does not
+        // ask for the route again.
+        client.refused(
+            json!({"op":"pair_start","kind":"watch"}),
+            "watch_needs_relay",
+        );
+        let second = client.ok(json!({"op":"pair_start","kind":"iphone"}));
+        assert_eq!(second["via"], json!(["tailscale"]));
+        client.ok(json!({"op":"pair_cancel","pairing":second["pairing"]}));
+
+        remove(&client, &phone);
+        assert_eq!(pair(&client), free(Some("this_mac")));
+        drop(client);
+        assert!(mac.tailnet_on());
+        assert!(
+            mac.tailscale.serve.lock().unwrap().is_none(),
+            "a quit closes the route"
+        );
+    }
+
+    /// Without Tailscale the code carries Connect alone, and the tunnel stays open for the
+    /// iPhone while remote access of agents is off.
+    #[test]
+    fn pairs_an_iphone_through_connect_alone_and_keeps_its_tunnel() {
+        let mac = Mac::new(false, true);
+        let client = mac.open();
+        let (pairing, via) = code(&client, "this_mac");
+        assert_eq!(via, json!(["connect"]));
+        let shown = link(&client, &pairing);
+        assert_eq!(
+            shown.origin,
+            format!("https://aaaaaaaaaa.{ZONE}:{}", mac.port)
+        );
+        assert!(
+            shown.pin.is_some() && shown.alt.is_empty(),
+            "{:?}",
+            shown.alt
+        );
+        let tunnel = shown.tunnel.expect("The Connect route.");
+        assert_eq!(tunnel.node(), "node_aaaaaaaaaa");
+        assert!(tunnel.is_through(connect_origin()));
+
+        let phone = join(&client, &pairing);
+        assert_eq!(mac.account.tunnels(), 1);
+        let remote = client.ok(json!({"op":"remote"}));
+        assert_eq!(remote["route_on"], false);
+        assert_eq!(remote["running"], false);
+        assert!(remote["address"].is_null() && remote["problem"].is_null());
+        assert_eq!(remote["connect"]["state"], "off");
+        assert!(remote["connect"]["reason"].is_null());
+
+        // The iPhone keeps it in the next session too, without an owner check.
+        client.ok(json!({"op":"lock"}));
+        wait_for(|| (mac.account.tunnels() == 0).then_some(()));
+        client.ok(json!({"op":"unlock","passphrase":PASS}));
+        wait_for(|| (mac.account.tunnels() == 1).then_some(()));
+
+        remove(&client, &phone);
+        wait_for(|| (mac.account.tunnels() == 0).then_some(()));
+    }
+
+    #[test]
+    fn a_code_with_both_routes_keeps_its_address_and_pin_as_a_new_code() {
+        let mac = Mac::new(true, true);
+        let client = mac.open();
+        let started = client.pass_check(start("this_mac"), false)["result"].clone();
+        assert_shape(&started, &fixture("pair_start_this_mac"), "pair_start");
+        assert_eq!(started["via"], json!(["tailscale", "connect"]));
+        let pairing = started["pairing"].as_str().unwrap();
+        let first = link(&client, pairing);
+        assert_eq!(first.origin, mac.tailnet_origin());
+        assert_eq!(first.alt, [format!("{DNS}:{}", mac.port)]);
+        assert!(first.tunnel.is_some());
+
+        // The owner refuses the device that asks, and makes a new code.
+        let refused = ask(&client, pairing);
+        client.ok(json!({"op":"pair_refuse","pairing":pairing}));
+        client.step(pairing, "refused");
+        assert!(refused.poll().is_err());
+        let again = client.ok(json!({"op":"pair_new_code","pairing":pairing}));
+        assert_shape(&again, &fixture("pair_start_this_mac"), "pair_new_code");
+        assert_eq!(again["via"], started["via"]);
+        let second = link(&client, again["pairing"].as_str().unwrap());
+        assert_ne!(*second.code, *first.code);
+        assert_eq!(second.origin, first.origin);
+        assert_eq!(second.pin, first.pin);
+        assert_eq!(second.alt, first.alt);
+        assert_eq!(second.tunnel, first.tunnel);
+        join(&client, again["pairing"].as_str().unwrap());
+    }
+
+    #[test]
+    fn a_hosted_team_with_only_this_mac_moves_to_the_node() {
+        let relay = FakeRelay::start();
+        let mac = Mac::with(true, false, |vault, _, _, _| {
+            prepare_connect(vault, &relay.url, "Personal", "Test Mac").unwrap();
+        });
+        let client = mac.open();
+        let (pairing, via) = code(&client, "relay");
+        assert_eq!(via, json!(["relay"]));
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        assert_eq!(pair(&client), free(Some("relay")));
+
+        let (pairing, _) = code(&client, "this_mac");
+        assert_eq!(link(&client, &pairing).origin, mac.tailnet_origin());
+        assert_eq!(pair(&client), free(Some("this_mac")));
+        join(&client, &pairing);
+        drop(client);
+        mac.vault(|vault| {
+            let members = vault.relay_memberships().unwrap();
+            assert_eq!(members.len(), 1, "the notifications-only team is gone");
+            assert_eq!(members[0].relay_url, mac.tailnet_origin());
+        });
+    }
+
+    /// A relay that syncs the vault goes on when the questions move to the node.
+    #[test]
+    fn a_hosted_team_that_syncs_the_vault_moves_and_keeps_the_sync() {
+        let relay = FakeRelay::start();
+        let dir_of = |path: &Path| path.parent().unwrap().to_owned();
+        let mac = Mac::with(true, false, |vault, registry, id, path| {
+            let sync = RelaySync::new(RelayConfig::in_data_dir(
+                &dir_of(path),
+                path,
+                &relay.url,
+                id,
+            ));
+            let report = sync
+                .create_team(vault, "Personal", &relay.team_code(), "Test Mac")
+                .unwrap();
+            registry.entry_mut(id).unwrap().sync = Some(SyncLink::relay(id, report.link));
+        });
+        let client = mac.open();
+        let (pairing, _) = code(&client, "relay");
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        assert_eq!(pair(&client), free(Some("relay")));
+        assert!(relay.connect_teams().is_empty(), "the sync team is used");
+
+        let (pairing, _) = code(&client, "this_mac");
+        assert_eq!(pair(&client), free(Some("this_mac")));
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        assert_eq!(
+            client.ok(json!({"op":"sync"}))["vaults"][0]["kind"],
+            "relay"
+        );
+        drop(client);
+        mac.vault(|vault| {
+            let device = vault.relay_device().unwrap().expect("Relay sync.");
+            let member = vault.relay_membership(&device.team_id).unwrap().unwrap();
+            assert_eq!(member.purposes, BTreeSet::from([MembershipPurpose::Sync]));
+            let questions = questions_membership(vault).unwrap().unwrap();
+            assert_eq!(questions.relay_url, mac.tailnet_origin());
+        });
+    }
+
+    #[test]
+    fn a_node_team_with_only_this_mac_goes_to_the_relay_or_stays_as_it_is() {
+        let relay = FakeRelay::start();
+        let mac = Mac::with(true, false, |vault, _, _, _| {
+            prepare_connect(vault, &relay.url, "Personal", "Test Mac").unwrap();
+        });
+        let client = mac.open();
+        let (pairing, _) = code(&client, "this_mac");
+        client.ok(json!({"op":"pair_cancel","pairing":pairing}));
+        drop(client);
+        let (team, pending) = mac.vault(|vault| {
+            (
+                questions_membership(vault).unwrap().unwrap().team_id,
+                vault.pending_connect().unwrap().map(|kept| kept.relay_url),
+            )
+        });
+        // Else the next step would ask a real relay.
+        assert_eq!(pending.as_deref(), Some(relay.url.as_str()));
+
+        let client = mac.open();
+        relay.fail_next("POST /v1/connect", 2, 502);
+        let failed = client.pass_check(start("relay"), false);
+        assert_eq!(failed["error"]["code"], "network", "{failed}");
+        assert_eq!(pair(&client), free(Some("this_mac")));
+        assert!(relay.connect_teams().is_empty());
+        drop(client);
+        assert_eq!(
+            mac.vault(|vault| questions_membership(vault).unwrap().unwrap().team_id),
+            team
+        );
+
+        let client = mac.open();
+        let (_, via) = code(&client, "relay");
+        assert_eq!(via, json!(["relay"]));
+        assert_eq!(pair(&client), free(Some("relay")));
+        assert_eq!(relay.connect_teams().len(), 1);
+    }
+
+    /// Each state of the vault has its routes and its reason, and a route that it does not
+    /// have asks the owner for nothing.
+    #[test]
+    fn each_vault_state_has_its_routes_and_its_reason() {
+        type Seed = fn(&mut Vault);
+        let other_mac: Seed = |vault| vault.set_questions_team("t_otheraaaaa").unwrap();
+        let removed_here: Seed = |vault| {
+            let member = hosted(vault);
+            let uuid = vault
+                .trusted_devices()
+                .unwrap()
+                .into_iter()
+                .find(|device| device.sign_key == member.public_key)
+                .unwrap()
+                .uuid;
+            vault.remove_trusted_device_and_rotate(&uuid).unwrap();
+        };
+        let paired: Seed = |vault| {
+            let team = hosted(vault).team_id;
+            add_phone(vault, &team);
+        };
+        let removing: Seed = |vault| {
+            let team = hosted(vault).team_id;
+            let uuid = add_phone(vault, &team);
+            vault.remove_trusted_device_and_rotate(&uuid).unwrap();
+        };
+        for (seed, team, reason, text) in [
+            (
+                other_mac,
+                None,
+                "other_mac",
+                "Another computer holds these requests. Add the iPhone there.",
+            ),
+            (
+                removed_here,
+                None,
+                "removed_here",
+                "This Mac was removed. Add it again from another Mac.",
+            ),
+            (paired, Some("relay"), "remove_first", REMOVE_FIRST),
+            (
+                removing,
+                Some("relay"),
+                "removing",
+                "A device is still being removed. Try again soon.",
+            ),
+        ] {
+            let mac = Mac::with(true, false, |vault, _, _, _| seed(vault));
+            let before = mac.vault(|vault| vault.questions_team().unwrap());
+            let client = mac.open();
+            let snapshot = client.ok(json!({"op":"devices"}));
+            let routes: &[&str] = if team.is_some() { &["relay"] } else { &[] };
+            assert_eq!(
+                snapshot["pair"],
+                choices(team, routes, Some((reason, text)))
+            );
+            assert_eq!(snapshot["can_add"], team.is_some());
+            assert_eq!(
+                snapshot["add_note"],
+                if team.is_some() {
+                    Value::Null
+                } else {
+                    json!(text)
+                }
+            );
+            assert_eq!(client.refused(start("this_mac"), reason), text);
+            drop(client);
+            // Nothing moved by itself.
+            assert_eq!(mac.vault(|vault| vault.questions_team().unwrap()), before);
+            assert!(!mac.tailnet_on());
+        }
+    }
+
+    /// A route that cannot work says so before the owner touches the sensor.
+    #[test]
+    fn a_dead_end_names_its_way_out_without_an_owner_check() {
+        let refused = |status: u16, code: &str| Failure::Refused {
+            status,
+            code: code.to_owned(),
+        };
+        let mac = Mac::new(false, true);
+        let client = mac.open();
+        for (failure, message) in [
+            (
+                Failure::NotEntitled,
+                "Turn on Tailscale. Your Connect plan has no remote access.",
+            ),
+            (
+                Failure::SignedOut,
+                "Turn on Tailscale. Apassy Connect is signed out.",
+            ),
+            (
+                Failure::Offline("synthetic".to_owned()),
+                "Turn on Tailscale. Apassy Connect does not answer.",
+            ),
+            (
+                refused(403, "account_limit"),
+                "Turn on Tailscale. Your Connect account has too many Macs.",
+            ),
+            (
+                Failure::KeyInOtherVault,
+                "Turn on Tailscale. The Connect key is in another vault.",
+            ),
+            (
+                Failure::Removed,
+                "Turn on Tailscale. This Mac was removed from your Connect account.",
+            ),
+            (
+                Failure::Failed("synthetic".to_owned()),
+                "Turn on Tailscale. Apassy Connect did not accept this Mac.",
+            ),
+        ] {
+            *mac.account.failure.lock().unwrap() = Some(failure);
+            assert_eq!(client.refused(start("this_mac"), "no_route"), message);
+        }
+        *mac.account.failure.lock().unwrap() = Some(Failure::NoAccount);
+        client.refused(start("this_mac"), "connect_setup");
+        assert_eq!(pair(&client), free(None));
+        drop(client);
+        assert!(!mac.tailnet_on());
+
+        let mac = Mac::new(false, false);
+        let client = mac.open();
+        assert_eq!(
+            client.refused(start("this_mac"), "connect_setup"),
+            "Turn on Tailscale, or set up Apassy Connect."
+        );
+    }
+
+    #[test]
+    fn a_cancelled_owner_check_changes_nothing() {
+        let mac = Mac::new(true, false);
+        let client = mac.open();
+        assert_eq!(
+            client.pass_check(start("this_mac"), true)["error"]["code"],
+            "cancelled"
+        );
+        assert_eq!(pair(&client), free(None));
+        assert!(mac.tailscale.serve.lock().unwrap().is_none());
+        drop(client);
+        assert!(!mac.tailnet_on());
+        mac.vault(|vault| assert!(vault.relay_memberships().unwrap().is_empty()));
+    }
+
+    /// `pair_cancel` without a pairing ends the start that waits, in its owner check and
+    /// while the node starts, and leaves the vault as it was.
+    #[test]
+    fn a_waiting_start_can_be_cancelled() {
+        let mac = Mac::new(true, false);
+        let client = mac.open();
+        let address = client.core as usize;
+        // No start waits: nothing happens.
+        assert_eq!(client.ok(json!({"op":"pair_cancel"})), json!({}));
+
+        let reply = std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(move || call(address as *mut ApassyMac, start("this_mac"), |_| {}));
+            wait_check(&client);
+            client.ok(json!({"op":"pair_cancel"}));
+            waiting.join().unwrap()
+        });
+        assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
+
+        let (started, release) = mac.pause_start();
+        std::thread::scope(|scope| {
+            let client = &client;
+            let waiting =
+                scope.spawn(move || call(client_core(address), start("this_mac"), |_| {}));
+            finish_check(client);
+            started.recv_timeout(WAIT).unwrap();
+            client.ok(json!({"op":"pair_cancel"}));
+            let reply = waiting.join().unwrap();
+            assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
+        });
+        release.send(()).unwrap();
+        assert_eq!(pair(&client), free(None));
+        drop(client);
+        assert!(!mac.tailnet_on(), "the route goes off as it was");
+    }
+
+    /// A lock and a quit do not wait for a code that is being made.
+    #[test]
+    fn a_lock_and_a_quit_end_a_waiting_start() {
+        for op in ["lock", "prepare_shutdown"] {
+            let mac = Mac::new(true, false);
+            let client = mac.open();
+            let address = client.core as usize;
+            let (started, release) = mac.pause_start();
+            std::thread::scope(|scope| {
+                let waiting =
+                    scope.spawn(move || call(client_core(address), start("this_mac"), |_| {}));
+                finish_check(&client);
+                started.recv_timeout(WAIT).unwrap();
+                client.ok(json!({"op":op}));
+                let reply = waiting.join().unwrap();
+                let code = reply["error"]["code"].as_str().unwrap_or_default();
+                assert!(matches!(code, "cancelled" | "changed"), "{op}: {reply}");
+            });
+            release.send(()).unwrap();
+            drop(client);
+            mac.vault(|vault| assert!(questions_membership(vault).unwrap().is_none()));
+        }
+    }
+
+    fn client_core(address: usize) -> *mut ApassyMac {
+        address as *mut ApassyMac
+    }
+
+    fn wait_check(client: &Client) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let event = client
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("An owner check.");
+            client.check_bytes(event.as_bytes());
+            let event: Value = serde_json::from_str(&event).unwrap();
+            if event["type"] == "check" {
+                return event;
+            }
+        }
+    }
+
+    /// Answer the owner check of a start on another thread.
+    fn finish_check(client: &Client) {
+        loop {
+            let check = wait_check(client);
+            let touch_id = check["method"] == "touch_id";
+            let reply = call(
+                client.core,
+                json!({
+                    "op":"owner_check_finish", "check_id":check["check_id"],
+                    "outcome":if touch_id { "use_passphrase" } else { "passphrase" },
+                    "passphrase":(!touch_id).then_some(PASS),
+                }),
+                |bytes| client.check_bytes(bytes),
+            );
+            assert_eq!(reply["ok"], true);
+            if !touch_id {
+                return;
+            }
+        }
+    }
 }

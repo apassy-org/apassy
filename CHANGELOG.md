@@ -6,6 +6,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [0.5.30] - 2026-12-24
 
+### Added
+
+- **Add an iPhone through your Mac:** Settings › Devices can pair an iPhone with this Mac. Requests reach it through Tailscale, or through Apassy Connect when Tailscale does not answer. Apassy Connect needs a plan, and the iPhone must be on the same account. The Apassy relay stays a choice. An Apple Watch still needs the relay.
+
 ### Changed
 
 - **iPhone design:** colors, icons, rows, sheets and the tab bar now follow the agreed design, with service logos and clearer agent marks. **Folders and tools** is now in the first group of Settings.
@@ -15,7 +19,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Fixed
 
-- **Remote access through Apassy Connect on the Mac:** Agents › Remote has the choice **Connect through** again: **Apassy Connect** or **Tailscale Funnel**. The native Mac app had only Funnel. With Apassy Connect, cloud agents reach your Mac without Tailscale. It needs an account with a plan. If your plan is active and you have no remote agents, Apassy Connect is selected. A route that you use now does not change by itself.
+- **Agents › Remote:** shows why Apassy Connect does not work. Cloud agents still need Tailscale Funnel; Apassy Connect has no public addresses for them yet.
+- **Remote access without Tailscale:** with Apassy Connect, a Mac now starts without Tailscale and adds it when it returns.
 - **Funnel is not permitted:** the message now has **Check Again** beside **Allow Funnel…**, which opens the Tailscale admin console.
 - **Less text in Agents › Remote:** each row now says one short thing. The details are in the tooltips.
 - **iPhone list refresh:** the spinner no longer stays on after a long pull with a fast refresh.

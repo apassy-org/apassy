@@ -4,10 +4,10 @@
 //! The TLS front ends the TLS of every tunnel stream on this Mac. It picks the
 //! certificate by the kind of the stream and by the server name of the ClientHello:
 //!
-//! - A `device` stream (a dial of a device of the account) gets the pinned node
-//!   certificate (`crate::net::certificate`), the one of the tailnet front: the device
-//!   checks its pin. A ClientHello that names the public name gets no certificate: the
-//!   node certificate is never served to the public name.
+//! - A `device` stream (a dial of a device of the account) always gets the pinned node
+//!   certificate (`crate::net::certificate`), the one of the tailnet front, for any server
+//!   name and without one: the device checks its pin, not the name. The origin of a node
+//!   that was paired without Tailscale is its public name, so that name gets it too.
 //! - A `public` stream (a cloud agent through the SNI ingress) gets the publicly trusted
 //!   certificate of `<node>.node.<zone>` that ACME issued (`super::acme`), and only for a
 //!   ClientHello that names exactly that name. Any other name, no name, or no certificate
@@ -167,7 +167,7 @@ impl CertPicker {
     /// none (the handshake fails). The rules of the module text.
     pub fn pick(&self, kind: Kind, server_name: Option<&str>) -> Option<Arc<CertifiedKey>> {
         match kind {
-            Kind::Device => (!self.is_public_name(server_name)).then(|| Arc::clone(&self.node)),
+            Kind::Device => Some(Arc::clone(&self.node)),
             Kind::Public => {
                 if !self.is_public_name(server_name) {
                     return None;
@@ -543,6 +543,55 @@ mod tests {
         write_private(&connect.join("public-key.sealed"), &pkcs8).unwrap();
         assert!(load_public(dir.path(), &seal).unwrap().is_none());
         assert_eq!(fs::read_dir(&connect).unwrap().count(), 0);
+    }
+
+    /// The rule of connect-tunnel-v1 section 1: the kind of the stream decides, not the
+    /// server name of a dial.
+    #[test]
+    fn a_device_stream_always_gets_the_node_certificate_and_a_public_stream_never() {
+        let node = NodeCertificate::generate("Synthetic Studio").unwrap();
+        let picker = CertPicker::new(&node, NAME).unwrap();
+        let der = |picked: Option<Arc<CertifiedKey>>| {
+            picked.map(|certified| certified.cert[0].as_ref().to_vec())
+        };
+        let names = [
+            Some(NAME),
+            Some("AAAAAAAAAA.node.example.test."),
+            Some("mac.tailnet.ts.net"),
+            Some("another.node.example.test"),
+            None,
+        ];
+        let device_gets_the_node_certificate = |picker: &CertPicker| {
+            for name in names {
+                assert_eq!(
+                    der(picker.pick(Kind::Device, name)).as_deref(),
+                    Some(node.der.as_slice()),
+                    "{name:?}"
+                );
+            }
+        };
+        device_gets_the_node_certificate(&picker);
+        for name in names {
+            assert!(picker.pick(Kind::Public, name).is_none(), "{name:?}");
+            assert!(picker.pick(Kind::Acme, name).is_none(), "{name:?}");
+        }
+        // With a public certificate: each kind keeps its own.
+        let (_, public, key) = certificate();
+        picker
+            .install_public(std::slice::from_ref(&public), &key)
+            .unwrap();
+        device_gets_the_node_certificate(&picker);
+        for name in names {
+            let picked = der(picker.pick(Kind::Public, name));
+            assert_ne!(picked.as_deref(), Some(node.der.as_slice()), "{name:?}");
+        }
+        assert_eq!(der(picker.pick(Kind::Public, Some(NAME))), Some(public));
+        assert!(picker.pick(Kind::Public, None).is_none());
+        assert!(
+            picker
+                .pick(Kind::Public, Some("mac.tailnet.ts.net"))
+                .is_none()
+        );
     }
 
     #[test]

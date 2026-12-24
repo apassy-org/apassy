@@ -2183,7 +2183,7 @@ fn a_start_on_connect_alone_without_connect_fails_and_is_tried_again() {
     fx.node.set_connect(Some(connect_setup(true)));
     fx.node.set_connect_route(true).unwrap();
     let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
-    assert_eq!(failure.code, "connect_unavailable", "{failure}");
+    assert_eq!(failure.code, "connect_offline", "{failure}");
     assert!(!fx.node.is_running());
     assert!(fx.node.retry_soon(), "Apassy tries again by itself");
     let notes = fx.node.status(&fx.vault).warnings;
@@ -2278,6 +2278,132 @@ impl super::tunnel::TunnelAuth for RegisteringConnect {
     }
 
     fn sign_out(&self) {}
+}
+
+/// The setup of a Connect that registers this Mac ([`RegisteringConnect`]).
+pub(crate) fn registering_setup() -> super::tunnel::ConnectSetup {
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(RegisteringConnect::start()));
+    setup.acme = None;
+    setup.zone = "node.example.test".to_owned();
+    setup
+}
+
+/// An account seam that always fails with one failure.
+struct FailingConnect(super::tunnel::Failure);
+
+impl super::tunnel::TunnelAuth for FailingConnect {
+    fn origin(&self) -> String {
+        "http://127.0.0.1:9".to_owned()
+    }
+
+    fn with_token(
+        &self,
+        _call: &mut dyn FnMut(&str) -> Result<(), super::tunnel::Failure>,
+    ) -> Result<(), super::tunnel::Failure> {
+        Err(self.0.clone())
+    }
+
+    fn entitled(&self) -> Result<(), super::tunnel::Failure> {
+        Err(self.0.clone())
+    }
+
+    fn has_account(&self) -> bool {
+        true
+    }
+
+    fn device_id(&self) -> Option<String> {
+        None
+    }
+
+    fn sign_out(&self) {}
+}
+
+/// The setup of an account that always fails with `failure`.
+pub(crate) fn failing_setup(failure: super::tunnel::Failure) -> super::tunnel::ConnectSetup {
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(FailingConnect(failure)));
+    setup.acme = None;
+    setup
+}
+
+/// A start that needs Connect says why Connect does not work, each reason with a code of
+/// its own, and is tried again; an account that still opens is tried again soon.
+#[test]
+fn a_start_that_needs_connect_fails_with_the_code_of_its_reason() {
+    use super::tunnel::{ConnectReason, Failure};
+    use super::{PairingWay, PublicRoute};
+    let fx = fixture();
+    *fx.cli.status.lock().unwrap() =
+        r#"{"BackendState":"NeedsLogin","Self":{"DNSName":""}}"#.to_owned();
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    let normal = Duration::from_secs(60);
+    let refused = |status: u16, code: &str| Failure::Refused {
+        status,
+        code: code.to_owned(),
+    };
+    for (failure, code, reason) in [
+        (
+            Failure::NoAccount,
+            "connect_no_account",
+            ConnectReason::NoAccount,
+        ),
+        (
+            Failure::NotEntitled,
+            "connect_no_plan",
+            ConnectReason::NoPlan,
+        ),
+        (
+            Failure::SignedOut,
+            "connect_signed_out",
+            ConnectReason::SignedOut,
+        ),
+        (
+            Failure::Offline("synthetic".to_owned()),
+            "connect_offline",
+            ConnectReason::Offline,
+        ),
+        (
+            refused(403, "account_limit"),
+            "connect_too_many_macs",
+            ConnectReason::TooManyMacs,
+        ),
+        (
+            Failure::KeyInOtherVault,
+            "connect_key_in_other_vault",
+            ConnectReason::KeyInOtherVault,
+        ),
+        (Failure::Removed, "connect_removed", ConnectReason::Removed),
+        (Failure::WrongNode, "connect_failed", ConnectReason::Failed),
+    ] {
+        fx.node.set_connect(Some(failing_setup(failure.clone())));
+        let failed = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+        assert_eq!(failed.code, code, "{failure:?}");
+        assert_eq!(fx.node.connect_status().reason, Some(reason));
+        assert_eq!(fx.node.retry_in(normal), Some(normal), "{failure:?}");
+        let way = match failure {
+            Failure::NoAccount => PairingWay::NoAccount,
+            _ => PairingWay::Refused(reason),
+        };
+        assert_eq!(fx.node.pairing_way(&|| false), way);
+    }
+    // The account still opens: no reason yet, and the next try comes soon.
+    fx.node.set_connect(Some(failing_setup(Failure::NotReady)));
+    let failed = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failed.code, "connect_not_ready");
+    assert_eq!(fx.node.connect_status().reason, None);
+    assert_eq!(fx.node.retry_in(normal), Some(super::NOT_READY_RETRY));
+    assert_eq!(fx.node.pairing_way(&|| true), PairingWay::Opening);
+    // It opened: the node starts.
+    fx.node.set_connect(Some(registering_setup()));
+    assert_eq!(fx.node.pairing_way(&|| false), PairingWay::Ready);
+    fx.running();
+    assert_eq!(fx.node.connect_status().reason, None);
+    fx.node.stop();
+    // A code that no wait solves is not tried again by itself: a cancelled key read
+    // would ask the owner again and again.
+    for code in ["cancelled", "key_failed"] {
+        super::lock(&fx.node.notes).failure = Some(NodeError::new(code, "synthetic"));
+        assert_eq!(fx.node.retry_in(normal), None, "{code}");
+    }
 }
 
 /// With Funnel up and the Connect route on, the node has two public origins: Funnel's

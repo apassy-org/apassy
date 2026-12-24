@@ -87,7 +87,7 @@ use self::ws::{Message, client, close};
 use super::acme::{self, AcmeOptions, Challenges};
 use super::public_cert::{self, CertPicker};
 use crate::broker::http::{DestinationUrl, TlsClient, parse_destination};
-use crate::connect::{AccountSession, ConnectClient, ConnectError, Feature};
+use crate::connect::{AccountSession, ConnectClient, ConnectError, Feature, SessionState};
 use crate::net::certificate::NodeCertificate;
 use crate::net::sealed_key::SealKey;
 use crate::net::tls_front::{self, Conn, FrontLimits};
@@ -276,8 +276,18 @@ pub enum Failure {
     Unauthenticated,
     /// `403 plan_required`, or the entitlement has no `tunnel`.
     NotEntitled,
-    /// This Mac has no Connect account, or is no longer a device of it.
+    /// The account of this vault session is not open: its key is still being read, or
+    /// the vault is locked. No reason to show: the next try comes soon.
+    NotReady,
+    /// The account key was not read for this vault session (cancelled, or the store
+    /// cannot be used now): the owner signs in again in Settings › Connect.
+    SignedOut,
+    /// Another vault of this Mac keeps the account key.
+    KeyInOtherVault,
+    /// This Mac has no Connect account.
     NoAccount,
+    /// `403 device_removed`: this Mac is no longer a device of its account.
+    Removed,
     /// `404 node_unknown`: the node is not registered (any more).
     NodeUnknown,
     /// Another refusal of Connect, with its status and code.
@@ -288,6 +298,98 @@ pub enum Failure {
     WrongNode,
     /// Connect could not be reached, or the connection broke.
     Offline(String),
+    /// Any other failure, with its text.
+    Failed(String),
+}
+
+/// Why the Connect route of this Mac does not work, as the apps show it
+/// (`docs/contracts/mac-core-v1/remote.md`, `connect.reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectReason {
+    NoAccount,
+    NoPlan,
+    SignedOut,
+    Offline,
+    TooManyMacs,
+    KeyInOtherVault,
+    Removed,
+    Failed,
+}
+
+impl ConnectReason {
+    /// The word of the reason on the wire.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::NoAccount => "no_account",
+            Self::NoPlan => "no_plan",
+            Self::SignedOut => "signed_out",
+            Self::Offline => "offline",
+            Self::TooManyMacs => "too_many_macs",
+            Self::KeyInOtherVault => "key_in_other_vault",
+            Self::Removed => "removed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The code of a start of the node that failed for this reason.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NoAccount => "connect_no_account",
+            Self::NoPlan => "connect_no_plan",
+            Self::SignedOut => "connect_signed_out",
+            Self::Offline => "connect_offline",
+            Self::TooManyMacs => "connect_too_many_macs",
+            Self::KeyInOtherVault => "connect_key_in_other_vault",
+            Self::Removed => "connect_removed",
+            Self::Failed => "connect_failed",
+        }
+    }
+
+    /// The reason of a code of [`Self::code`].
+    pub fn of_code(code: &str) -> Option<Self> {
+        [
+            Self::NoAccount,
+            Self::NoPlan,
+            Self::SignedOut,
+            Self::Offline,
+            Self::TooManyMacs,
+            Self::KeyInOtherVault,
+            Self::Removed,
+            Self::Failed,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    }
+
+    /// This Mac has no place on Connect: a retry alone never helps.
+    pub fn not_on_connect(self) -> bool {
+        matches!(self, Self::NoAccount | Self::NoPlan | Self::Removed)
+    }
+}
+
+impl Failure {
+    /// The reason that the apps show; `None` for a step that the next try settles.
+    pub fn reason(&self) -> Option<ConnectReason> {
+        Some(match self {
+            Self::NotReady | Self::NodeUnknown => return None,
+            Self::NotEntitled => ConnectReason::NoPlan,
+            Self::NoAccount => ConnectReason::NoAccount,
+            Self::SignedOut => ConnectReason::SignedOut,
+            Self::KeyInOtherVault => ConnectReason::KeyInOtherVault,
+            Self::Removed => ConnectReason::Removed,
+            Self::Refused { status: 403, code } if code == "account_limit" => {
+                ConnectReason::TooManyMacs
+            }
+            Self::Refused { status: 429, code } if code == "tunnel_limit" => ConnectReason::Failed,
+            Self::Refused { status, .. } if *status == 429 || *status >= 500 => {
+                ConnectReason::Offline
+            }
+            Self::Offline(_) => ConnectReason::Offline,
+            Self::Unauthenticated | Self::Refused { .. } | Self::WrongNode | Self::Failed(_) => {
+                ConnectReason::Failed
+            }
+        })
+    }
 }
 
 impl std::fmt::Display for Failure {
@@ -295,10 +397,25 @@ impl std::fmt::Display for Failure {
         match self {
             Self::Unauthenticated => f.write_str("Apassy Connect did not accept the sign-in"),
             Self::NotEntitled => f.write_str("the account has no plan with Apassy Connect"),
+            Self::NotReady => f.write_str("the Apassy Connect account is not open yet"),
+            Self::SignedOut => f.write_str(concat!(
+                "Apassy Connect is signed out on this ",
+                crate::computer!()
+            )),
+            Self::KeyInOtherVault => f.write_str(concat!(
+                "the Apassy Connect key of this ",
+                crate::computer!(),
+                " is in another vault"
+            )),
             Self::NoAccount => f.write_str(concat!(
                 "this ",
                 crate::computer!(),
                 " has no Apassy Connect account"
+            )),
+            Self::Removed => f.write_str(concat!(
+                "this ",
+                crate::computer!(),
+                " was removed from its Apassy Connect account"
             )),
             Self::NodeUnknown => f.write_str(concat!(
                 "Apassy Connect does not know this ",
@@ -314,6 +431,7 @@ impl std::fmt::Display for Failure {
                 "'s node"
             )),
             Self::Offline(why) => write!(f, "Apassy Connect could not be reached: {why}"),
+            Self::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -322,14 +440,25 @@ fn from_connect(error: ConnectError) -> Failure {
     match error {
         ConnectError::Unauthenticated => Failure::Unauthenticated,
         ConnectError::PlanRequired => Failure::NotEntitled,
-        ConnectError::Revoked
-        | ConnectError::NoAccount
-        | ConnectError::KeyLost
-        | ConnectError::NoDeviceKey
-        | ConnectError::AccountRequired => Failure::NoAccount,
+        ConnectError::NoAccount | ConnectError::NoDeviceKey | ConnectError::AccountRequired => {
+            Failure::NoAccount
+        }
+        ConnectError::Revoked => Failure::Removed,
+        ConnectError::AccountLimit => Failure::Refused {
+            status: 403,
+            code: "account_limit".to_owned(),
+        },
+        ConnectError::SignedOut
+        | ConnectError::Cancelled
+        | ConnectError::KeychainAccess
+        | ConnectError::KeychainUnavailable => Failure::SignedOut,
+        ConnectError::KeyInOtherVault => Failure::KeyInOtherVault,
         ConnectError::NotFound => Failure::NodeUnknown,
         ConnectError::Refused { status, code } => Failure::Refused { status, code },
-        other => Failure::Offline(other.to_string()),
+        error @ (ConnectError::Offline | ConnectError::Broken | ConnectError::RateLimited(_)) => {
+            Failure::Offline(error.to_string())
+        }
+        other => Failure::Failed(other.to_string()),
     }
 }
 
@@ -340,8 +469,8 @@ pub trait TunnelAuth: Send + Sync {
     /// loopback.
     fn origin(&self) -> String;
     /// Run `call` with a fresh account token. After [`Failure::Unauthenticated`] the seam
-    /// signs in again and runs it once more; a second one means this Mac is no longer a
-    /// device of the account ([`Failure::NoAccount`]).
+    /// signs in again and runs it once more; Connect then says when this Mac is no longer
+    /// a device of the account ([`Failure::Removed`]).
     fn with_token(&self, call: &mut dyn FnMut(&str) -> Result<(), Failure>) -> Result<(), Failure>;
     /// `Ok` when the account's entitlement has the `tunnel` feature now.
     fn entitled(&self) -> Result<(), Failure>;
@@ -357,7 +486,7 @@ pub trait TunnelAuth: Send + Sync {
 /// (`crate::connect::AccountSession`, plan s7 unit M5b): the tunnel never reads the key
 /// store itself. The session opens with the vault unlock and closes at a lock and a
 /// quit; while it is closed or opening, a sign-in of the tunnel waits for the next try
-/// ([`Failure::Offline`]), and a removal of this device is [`Failure::NoAccount`] here
+/// ([`Failure::NotReady`]), and a removal of this device is [`Failure::Removed`] here
 /// as in Settings › Connect and the sync.
 pub struct AccountAuth {
     session: Arc<AccountSession>,
@@ -377,6 +506,18 @@ impl AccountAuth {
     pub fn new(session: Arc<AccountSession>) -> Self {
         Self { session }
     }
+
+    /// The session has this vault session's account, or knows why it has none.
+    fn ready(&self) -> Result<(), Failure> {
+        match self.session.state() {
+            SessionState::Opening | SessionState::Closed => Err(if self.session.has_account() {
+                Failure::NotReady
+            } else {
+                Failure::NoAccount
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl TunnelAuth for AccountAuth {
@@ -387,6 +528,7 @@ impl TunnelAuth for AccountAuth {
     }
 
     fn with_token(&self, call: &mut dyn FnMut(&str) -> Result<(), Failure>) -> Result<(), Failure> {
+        self.ready()?;
         let mut kept: Option<Failure> = None;
         let result = self.session.with_account(|account| {
             account.with_token(|_, token| match call(token) {
@@ -406,6 +548,7 @@ impl TunnelAuth for AccountAuth {
     }
 
     fn entitled(&self) -> Result<(), Failure> {
+        self.ready()?;
         self.session
             .with_account(|account| {
                 account
@@ -1475,7 +1618,8 @@ pub enum TunnelState {
     On,
     /// The connection ended or was refused; the next try waits for the backoff.
     Reconnecting { why: String },
-    /// This Mac has no Connect account, or the account has no plan with the tunnel.
+    /// This Mac has no Connect account or was removed from it, or the account has no plan
+    /// with the tunnel.
     NotOnConnect,
 }
 
@@ -1494,6 +1638,8 @@ pub enum CertState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelStatus {
     pub state: TunnelState,
+    /// Why the tunnel is not on; `None` while it is on, and before the first answer.
+    pub reason: Option<ConnectReason>,
     /// `k7m2q4x3ca.node.apassy.wyderka.cc`, once registered.
     pub public_name: Option<String>,
     /// The MCP URL of cloud agents: `https://<public name>/mcp`.
@@ -1512,6 +1658,7 @@ impl TunnelStatus {
     fn new() -> Self {
         Self {
             state: TunnelState::Connecting,
+            reason: None,
             public_name: None,
             url: None,
             certificate: CertState::Missing("the node is not registered yet".to_owned()),
@@ -1603,8 +1750,23 @@ struct Shared {
 }
 
 impl Shared {
-    fn set_state(&self, state: TunnelState) {
-        lock(&self.status).state = state;
+    fn set_state(&self, state: TunnelState, reason: Option<ConnectReason>) {
+        let mut status = lock(&self.status);
+        status.state = state;
+        status.reason = reason;
+    }
+
+    /// The state after a try that failed.
+    fn set_failure(&self, failure: &Failure) {
+        let reason = failure.reason();
+        let state = match failure {
+            Failure::NotReady => TunnelState::Connecting,
+            _ if reason.is_some_and(ConnectReason::not_on_connect) => TunnelState::NotOnConnect,
+            _ => TunnelState::Reconnecting {
+                why: failure.to_string(),
+            },
+        };
+        self.set_state(state, reason);
     }
 
     fn set_cert(&self, certificate: CertState) {
@@ -1746,7 +1908,7 @@ impl TunnelHandle {
         }
         self.shared.challenges.clear();
         self.auth.sign_out();
-        self.shared.set_state(TunnelState::Off);
+        self.shared.set_state(TunnelState::Off, None);
     }
 }
 
@@ -1823,10 +1985,28 @@ pub fn after_link(end: LinkEnd) -> NextTry {
     }
 }
 
+/// What the owner reads after an open WebSocket ended with `code`, and the reason when
+/// the next try waits long.
+fn after_end(code: Option<u16>) -> (&'static str, Option<ConnectReason>) {
+    match code {
+        Some(close::REPLACED) => (
+            "another Apassy of this Mac connected to Apassy Connect",
+            Some(ConnectReason::Failed),
+        ),
+        Some(close::TUNNEL_LIMIT) => (
+            "a tunnel limit of the account is reached",
+            Some(ConnectReason::Failed),
+        ),
+        _ => ("the connection to Apassy Connect ended", None),
+    }
+}
+
 /// The wait after a refusal before a WebSocket opened.
 pub fn after_refusal(failure: &Failure) -> NextTry {
     match failure {
-        Failure::NotEntitled | Failure::NoAccount => NextTry::Wait(NOT_ON_CONNECT_WAIT),
+        Failure::NotEntitled | Failure::NoAccount | Failure::Removed => {
+            NextTry::Wait(NOT_ON_CONNECT_WAIT)
+        }
         // Only the relay's own limit of the account waits long; the edge's per-address
         // `rate_limited` (other clients behind the same address) takes the backoff.
         Failure::Refused { status: 429, code } if code == "tunnel_limit" => {
@@ -1854,9 +2034,9 @@ fn run(
     let auth = setup.auth.as_ref();
     let origin = auth.origin();
     let Ok(destination) = parse_destination(&origin) else {
-        shared.set_state(TunnelState::Reconnecting {
-            why: "the Connect address is not valid".to_owned(),
-        });
+        shared.set_failure(&Failure::Failed(
+            "the Connect address is not valid".to_owned(),
+        ));
         return;
     };
     let tls = match &setup.tls {
@@ -1864,9 +2044,7 @@ fn run(
         None => match TlsClient::platform() {
             Ok(tls) => tls,
             Err(error) => {
-                shared.set_state(TunnelState::Reconnecting {
-                    why: format!("TLS is not available: {error}"),
-                });
+                shared.set_failure(&Failure::Failed(format!("TLS is not available: {error}")));
                 return;
             }
         },
@@ -1920,34 +2098,20 @@ fn run(
         }
         let next = match &outcome {
             Ok(end) => {
-                shared.set_state(TunnelState::Reconnecting {
-                    why: match end.code {
-                        Some(close::REPLACED) => {
-                            "another Apassy of this Mac connected to Apassy Connect".to_owned()
-                        }
-                        Some(close::TUNNEL_LIMIT) => {
-                            "a tunnel limit of the account is reached".to_owned()
-                        }
-                        _ => "the connection to Apassy Connect ended".to_owned(),
+                let (why, reason) = after_end(end.code);
+                shared.set_state(
+                    TunnelState::Reconnecting {
+                        why: why.to_owned(),
                     },
-                });
+                    reason,
+                );
                 after_link(*end)
             }
             Err(failure) => {
-                match failure {
-                    Failure::NotEntitled | Failure::NoAccount => {
-                        shared.set_state(TunnelState::NotOnConnect);
-                    }
-                    Failure::NodeUnknown => {
-                        registered = false;
-                        shared.set_state(TunnelState::Reconnecting {
-                            why: Failure::NodeUnknown.to_string(),
-                        });
-                    }
-                    failure => shared.set_state(TunnelState::Reconnecting {
-                        why: failure.to_string(),
-                    }),
+                if *failure == Failure::NodeUnknown {
+                    registered = false;
                 }
+                shared.set_failure(failure);
                 after_refusal(failure)
             }
         };
@@ -2000,6 +2164,7 @@ fn serve_link(
     {
         let mut status = lock(&shared.status);
         status.state = TunnelState::On;
+        status.reason = None;
         status.connects += 1;
         status.connected_at = Some(opened_at);
     }
@@ -2234,6 +2399,196 @@ mod tests {
             after_refusal(&Failure::Offline("x".to_owned())),
             NextTry::Backoff { reset: false }
         );
+    }
+
+    #[test]
+    fn each_connect_error_has_its_own_failure_and_reason() {
+        let refused = |status: u16, code: &str| Failure::Refused {
+            status,
+            code: code.to_owned(),
+        };
+        let long = NextTry::Wait(NOT_ON_CONNECT_WAIT);
+        let soon = NextTry::Backoff { reset: false };
+        for (error, failure, reason, wait) in [
+            (
+                ConnectError::PlanRequired,
+                Failure::NotEntitled,
+                "no_plan",
+                long,
+            ),
+            (
+                ConnectError::NoAccount,
+                Failure::NoAccount,
+                "no_account",
+                long,
+            ),
+            (
+                ConnectError::NoDeviceKey,
+                Failure::NoAccount,
+                "no_account",
+                long,
+            ),
+            (
+                ConnectError::AccountRequired,
+                Failure::NoAccount,
+                "no_account",
+                long,
+            ),
+            (ConnectError::Revoked, Failure::Removed, "removed", long),
+            (
+                ConnectError::AccountLimit,
+                refused(403, "account_limit"),
+                "too_many_macs",
+                NextTry::Wait(LIMIT_WAIT),
+            ),
+            (
+                ConnectError::SignedOut,
+                Failure::SignedOut,
+                "signed_out",
+                soon,
+            ),
+            (
+                ConnectError::Cancelled,
+                Failure::SignedOut,
+                "signed_out",
+                soon,
+            ),
+            (
+                ConnectError::KeychainAccess,
+                Failure::SignedOut,
+                "signed_out",
+                soon,
+            ),
+            (
+                ConnectError::KeychainUnavailable,
+                Failure::SignedOut,
+                "signed_out",
+                soon,
+            ),
+            (
+                ConnectError::KeyInOtherVault,
+                Failure::KeyInOtherVault,
+                "key_in_other_vault",
+                soon,
+            ),
+            (
+                ConnectError::Unauthenticated,
+                Failure::Unauthenticated,
+                "failed",
+                soon,
+            ),
+            (
+                ConnectError::Refused {
+                    status: 503,
+                    code: String::new(),
+                },
+                refused(503, ""),
+                "offline",
+                soon,
+            ),
+            (
+                ConnectError::Refused {
+                    status: 418,
+                    code: "other".to_owned(),
+                },
+                refused(418, "other"),
+                "failed",
+                soon,
+            ),
+        ] {
+            let got = from_connect(error.clone());
+            assert_eq!(got, failure, "{error:?}");
+            assert_eq!(
+                got.reason().map(ConnectReason::word),
+                Some(reason),
+                "{error:?}"
+            );
+            assert_eq!(after_refusal(&got), wait, "{error:?}");
+        }
+        for error in [
+            ConnectError::Offline,
+            ConnectError::Broken,
+            ConnectError::RateLimited(5),
+        ] {
+            let got = from_connect(error.clone());
+            assert!(matches!(got, Failure::Offline(_)), "{error:?}");
+            assert_eq!(got.reason(), Some(ConnectReason::Offline));
+        }
+        for error in [
+            ConnectError::KeyLost,
+            ConnectError::BadAnswer,
+            ConnectError::AccountFileUnreadable,
+            ConnectError::Local,
+        ] {
+            let got = from_connect(error.clone());
+            assert!(matches!(got, Failure::Failed(_)), "{error:?}");
+            assert_eq!(got.reason(), Some(ConnectReason::Failed));
+        }
+        assert_eq!(from_connect(ConnectError::NotFound), Failure::NodeUnknown);
+        assert_eq!(Failure::NodeUnknown.reason(), None);
+        assert_eq!(Failure::WrongNode.reason(), Some(ConnectReason::Failed));
+        assert_eq!(
+            refused(429, "tunnel_limit").reason(),
+            Some(ConnectReason::Failed)
+        );
+        assert_eq!(
+            refused(429, "rate_limited").reason(),
+            Some(ConnectReason::Offline)
+        );
+    }
+
+    /// An account that still opens (or a locked vault) is a transient failure without a
+    /// reason, and a WebSocket that opens clears the last reason.
+    #[test]
+    fn a_failure_gives_the_state_and_the_reason_and_on_clears_it() {
+        let shared = Shared {
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Mutex::new(TunnelStatus::new()),
+            link: Mutex::new(None),
+            connecting: Mutex::new(None),
+            picker: Mutex::new(None),
+            challenges: Arc::new(Challenges::default()),
+            workers: Mutex::new(Vec::new()),
+        };
+        let shown = || {
+            let status = lock(&shared.status).clone();
+            (status.state, status.reason)
+        };
+        shared.set_failure(&Failure::NotReady);
+        assert_eq!(shown(), (TunnelState::Connecting, None));
+        assert_eq!(
+            after_refusal(&Failure::NotReady),
+            NextTry::Backoff { reset: false }
+        );
+        for (failure, reason) in [
+            (Failure::NotEntitled, ConnectReason::NoPlan),
+            (Failure::NoAccount, ConnectReason::NoAccount),
+            (Failure::Removed, ConnectReason::Removed),
+        ] {
+            shared.set_failure(&failure);
+            assert_eq!(shown(), (TunnelState::NotOnConnect, Some(reason)));
+        }
+        shared.set_failure(&Failure::SignedOut);
+        let (state, reason) = shown();
+        assert!(matches!(state, TunnelState::Reconnecting { .. }));
+        assert_eq!(reason, Some(ConnectReason::SignedOut));
+        shared.set_state(TunnelState::On, None);
+        assert_eq!(shown(), (TunnelState::On, None));
+        // The close codes with a long wait have a reason too; any other end has none.
+        for code in [close::REPLACED, close::TUNNEL_LIMIT] {
+            assert_eq!(after_end(Some(code)).1, Some(ConnectReason::Failed));
+        }
+        assert_eq!(after_end(Some(close::NORMAL)).1, None);
+        assert_eq!(after_end(None).1, None);
+    }
+
+    #[test]
+    fn an_account_that_is_not_open_yet_gives_no_reason() {
+        let auth = AccountAuth::new(Arc::new(AccountSession::new()));
+        // No account file: that is the reason, open or not.
+        assert_eq!(auth.entitled(), Err(Failure::NoAccount));
+        assert_eq!(auth.with_token(&mut |_| Ok(())), Err(Failure::NoAccount));
+        assert_eq!(Failure::NotReady.reason(), None);
     }
 
     #[test]

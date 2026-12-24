@@ -691,6 +691,7 @@ fn the_apassy_connect_row_has_a_line_for_each_state() {
     const NAME: &str = "k7m2q4x3ca.node.apassy.wyderka.cc";
     let tunnel = |state: TunnelState, certificate: CertState| TunnelStatus {
         state,
+        reason: None,
         public_name: Some(NAME.to_owned()),
         url: Some(format!("https://{NAME}/mcp")),
         certificate,
@@ -704,7 +705,10 @@ fn the_apassy_connect_row_has_a_line_for_each_state() {
         on,
         running: tunnel.is_some(),
         public_name: Some(NAME.to_owned()),
+        devices: tunnel.is_some(),
         tunnel,
+        reason: None,
+        origin: None,
     };
     let valid = CertState::Valid {
         not_after: 1_802_044_800,

@@ -120,6 +120,20 @@ impl TailnetHere {
         }
         list
     }
+
+    /// [`Self::alternatives`] for a node whose devices sign the origin `origin`. An
+    /// origin of an earlier address, or of the public name at Apassy Connect, does not
+    /// lead here, so the address of now comes first. The destination of the origin itself
+    /// is never in the list.
+    pub fn alternatives_beside(&self, origin: &str, port: u16) -> Vec<String> {
+        let mut list = self.alternatives(port);
+        if origin != self.origin(port) {
+            list.insert(0, format!("{}:{port}", self.ipv4));
+        }
+        let own = origin.strip_prefix("https://").unwrap_or(origin);
+        list.retain(|entry| entry != own);
+        list
+    }
 }
 
 /// The tailnet of this Mac through `cli` (`tailscale status --json`), or why there is
@@ -267,6 +281,17 @@ pub fn certificate(
     }
 }
 
+/// The pin of the certificate that [`certificate`] keeps in `node_dir`, without its key.
+/// `None` before the first start.
+pub fn kept_pin(node_dir: &Path) -> Option<Pin> {
+    let path = node_dir
+        .join(FRONT_DIR)
+        .join(crate::net::certificate::CERT_FILE);
+    std::fs::read(path)
+        .ok()
+        .map(|der| Pin::of_certificate(&der))
+}
+
 fn front_error(error: &FrontError, port: u16) -> NodeError {
     match error {
         FrontError::Bind(_) => NodeError::new(
@@ -293,6 +318,8 @@ pub struct RouteOptions<'a> {
     pub here: &'a TailnetHere,
     /// The port of the node origin.
     pub port: u16,
+    /// The origin that the paired devices sign; `None`: the address of now.
+    pub origin: Option<String>,
     pub certificate: NodeCertificate,
     /// The relay's tailnet listener on the loopback (`RunningNode::tailnet_addr`).
     pub target: SocketAddr,
@@ -318,6 +345,9 @@ pub struct TailnetRoute {
     local_route: bool,
     /// The node origin, the value that every device stores and signs.
     pub origin: String,
+    /// The address of this start, `https://<ipv4>:<port>`. It is the origin too, unless
+    /// the devices paired with another one.
+    pub address: String,
     pub port: u16,
     pub pin: Pin,
     /// The alternative destinations of the pairing links.
@@ -350,6 +380,7 @@ impl TailnetRoute {
         let RouteOptions {
             here,
             port,
+            origin,
             certificate,
             target,
             local_target,
@@ -358,7 +389,8 @@ impl TailnetRoute {
             name,
         } = options;
         let pin = certificate.pin;
-        let origin = here.origin(port);
+        let address = here.origin(port);
+        let origin = origin.unwrap_or_else(|| address.clone());
         let mut front_options =
             FrontOptions::new(here.addresses.clone(), port, certificate, target);
         front_options.route = here.route;
@@ -408,9 +440,10 @@ impl TailnetRoute {
             alt: if here.test_loopback {
                 Vec::new()
             } else {
-                here.alternatives(port)
+                here.alternatives_beside(&origin, port)
             },
             origin,
+            address,
             port,
             pin,
             name,
@@ -523,6 +556,39 @@ mod tests {
         assert!(here.addresses.iter().all(|ip| !ip.is_unspecified()));
     }
 
+    /// Node-pairing-v1 section 7: a code names at most four alternatives, and the Connect
+    /// route is the last one, so three are left for the tailnet.
+    #[test]
+    fn another_origin_puts_the_address_of_now_first() {
+        let json = status(&["100.64.0.7", "fd7a:115c:a1e0::7"]);
+        let here = find_in(&json, |ips| ips.to_vec()).unwrap();
+        let own = here.origin(8444);
+        assert_eq!(
+            here.alternatives_beside(&own, 8444),
+            here.alternatives(8444)
+        );
+        for origin in [
+            "https://100.64.0.9:8444",
+            "https://aaaaaaaaaa.node.example.test:8444",
+        ] {
+            assert_eq!(
+                here.alternatives_beside(origin, 8444),
+                [
+                    "100.64.0.7:8444",
+                    "apassy-mini.tail0123.ts.net:8444",
+                    "[fd7a:115c:a1e0::7]:8444"
+                ],
+                "{origin}"
+            );
+        }
+        // The origin's own destination is no alternative.
+        assert_eq!(
+            here.alternatives_beside("https://apassy-mini.tail0123.ts.net:8444", 8444),
+            ["100.64.0.7:8444", "[fd7a:115c:a1e0::7]:8444"]
+        );
+        assert_eq!(kept_pin(Path::new("/nonexistent/synthetic")), None);
+    }
+
     #[test]
     fn no_assigned_address_falls_back_to_serve_tcp() {
         let json = status(&["100.64.0.7"]);
@@ -607,6 +673,7 @@ mod tests {
         let mut route = TailnetRoute::start(RouteOptions {
             here: &here,
             port,
+            origin: None,
             certificate: again,
             target: target_addr,
             local_target: local_addr,
@@ -616,6 +683,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(route.origin, format!("https://127.0.0.1:{port}"));
+        assert_eq!(route.address, route.origin);
+        assert_eq!(kept_pin(dir.path()), Some(pin));
         assert_eq!(route.pin, pin);
         assert!(route.alt.is_empty());
         assert_eq!(

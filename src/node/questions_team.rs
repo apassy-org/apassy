@@ -12,9 +12,9 @@
 //! - The questions worker, the feed, and the access requests then use that membership as
 //!   any other: they reach the node over the loopback through the local route of the
 //!   origin, and sign the node origin (plan D1).
-//! - [`device_link`] makes the device link that an iPhone scans: the node origin, the
-//!   pin, the alternatives, and the node name (node-pairing-v1 section 6). The ADR 0032
-//!   handoff is appended by the pairing channel of the sheet, as for a hosted link.
+//! - `Node::pairing_client` gives what the device link of an iPhone names: the node
+//!   origin, the pin, the alternatives, and the node name (node-pairing-v1 section 6). The
+//!   ADR 0032 handoff is appended by the pairing channel of the sheet, as for a hosted link.
 //! - The team of the personal cloud agents (`Node::start`) is another team in the same
 //!   node: one node hosts several teams (ADR 0037 §2).
 //!
@@ -28,8 +28,7 @@ use zeroize::Zeroizing;
 
 use super::backend::{NodeError, RunningNode};
 use super::tailnet::{QUESTIONS_TEAM_NAME, TailnetRoute};
-use crate::questions::QuestionsClient;
-use crate::sync::{DeviceKey, LinkCode, SyncError, membership_relay_url};
+use crate::sync::{DeviceKey, SyncError};
 use crate::vault::{MembershipPurpose, RelayMembership, Vault};
 
 /// A node error for a relay call that failed.
@@ -102,28 +101,10 @@ pub fn new_node_team_at(
     })
 }
 
-/// A device link of the questions team of `membership` through `client` (the client of
-/// that membership): `POST /v1/devices/links`, then the link text with the origin of the
-/// membership. A membership of a node gives the pinned form with its alternatives and the
-/// node name `name` (node-pairing-v1 section 6: "the Mac's own device links name the node
-/// origin"); a hosted one gives today's link.
-pub fn device_link(
-    client: &QuestionsClient,
-    membership: &RelayMembership,
-    name: Option<&str>,
-) -> Result<LinkCode, SyncError> {
-    let code = client.create_link()?;
-    if membership.pin.is_none() {
-        return Ok(code);
-    }
-    let url = membership_relay_url(membership)?;
-    code.for_origin(&url, name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::{LinkKind, PairedLink};
+    use crate::sync::{LinkCode, LinkKind, PairedLink};
 
     #[test]
     fn a_node_membership_needs_the_origin_and_a_pin() {

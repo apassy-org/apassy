@@ -1,4 +1,9 @@
 //! Pair an iPhone or Apple Watch through the vault's questions team.
+//!
+//! The team lives on this Mac's own node ([`Route::ThisMac`]: an iPhone reaches it over
+//! Tailscale, else through Apassy Connect) or on the hosted Apassy relay
+//! ([`Route::Relay`]). [`choices`] says what the open vault allows; a team with a device
+//! never changes its route.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, mpsc};
@@ -9,26 +14,40 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use super::devices::{Error, Result, VaultSession, lock};
+use super::node::RemoteControl;
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use super::{Host, Topic, Waker};
 use crate::broker::approvals::{
     LocalWindowSource, OwnerAction, OwnerAuthError, OwnerGate, OwnerProof,
 };
 use crate::native::AuthCancel;
+use crate::node::backend::NodeError;
+use crate::node::tunnel::{ConnectReason, TunnelState};
+use crate::node::{Node, PairingHold, PairingWay, has_other_device, has_pending_removal};
 use crate::questions::device_link::{LinkedDeviceKind, split_linked_device_name};
 use crate::questions::envelope::Sealed;
 use crate::questions::{QuestionsClient, QuestionsError};
 use crate::relay::connect::{self, ConnectError};
 use crate::relay::membership::{
-    QuestionsAvailability, adopt_questions_team, enable_questions, on_hosted_relay,
-    questions_availability, questions_membership, register_linked_device,
+    QuestionsAvailability, adopt_questions_team, enable_questions, existing_questions_team,
+    move_questions_to_relay, on_hosted_relay, questions_availability, questions_membership,
+    questions_only, register_linked_device,
 };
-use crate::relay::pairing::PairingChannel;
-use crate::sync::{DEFAULT_RELAY_URL, LinkCode, PendingLink, SyncError, device_name};
+use crate::relay::pairing::{PairingChannel, pairing_route};
+use crate::sync::{
+    DEFAULT_RELAY_URL, LinkCode, PendingLink, RelayUrl, SyncError, TunnelRoute, device_name,
+};
 use crate::vault::{RelayMembership, Vault};
 
 const POLL: Duration = Duration::from_secs(1);
 const REFUSED_SEND_RETRY: Duration = Duration::from_secs(15);
+/// The node of this Mac is ready for a code within this, or the start fails.
+const READY_LIMIT: Duration = Duration::from_secs(60);
+const READY_STEP: Duration = Duration::from_millis(200);
+/// With the Tailscale route ready, a code waits this long for the tunnel to answer.
+const TUNNEL_WAIT: Duration = Duration::from_secs(10);
+/// A node that runs without its tunnel starts again within this.
+const RESTART_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +91,7 @@ pub struct Status {
     device: Option<Device>,
     expires_at: u64,
     error: Option<&'static str>,
+    via: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +99,143 @@ pub struct Started<'a> {
     pairing: &'a str,
     step: Step,
     expires_at: u64,
+    via: &'a [&'static str],
+}
+
+/// Where the questions team of a pairing lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    /// This Mac's own node, over Tailscale or Apassy Connect.
+    ThisMac,
+    /// The hosted Apassy relay.
+    Relay,
+}
+
+/// Why a route is missing in [`PairChoices`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    OtherMac,
+    RemovedHere,
+    RemoveFirst,
+    Removing,
+}
+
+impl Reason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::OtherMac => "other_mac",
+            Self::RemovedHere => "removed_here",
+            Self::RemoveFirst => "remove_first",
+            Self::Removing => "removing",
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::OtherMac => "Another computer holds these requests. Add the iPhone there.",
+            Self::RemovedHere => "This Mac was removed. Add it again from another Mac.",
+            Self::RemoveFirst => "To change the route, remove the paired devices first.",
+            Self::Removing => "A device is still being removed. Try again soon.",
+        }
+    }
+
+    fn error(self) -> Error {
+        Error::new(self.code(), self.text())
+    }
+}
+
+/// What the open vault allows for a new pairing (contract mac-core-v1 devices.md, `pair`).
+/// It reads the vault and small files only: it says nothing about Tailscale or Connect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PairChoices {
+    /// Where the team of the vault is now.
+    team: Option<Route>,
+    routes: Vec<Route>,
+    /// An Apple Watch can pair with the team of now.
+    watch: bool,
+    reason: Option<&'static str>,
+    text: Option<&'static str>,
+    #[serde(skip)]
+    why: Option<Reason>,
+}
+
+impl PairChoices {
+    fn new(team: Option<Route>, routes: &[Route], why: Option<Reason>, has_node: bool) -> Self {
+        Self {
+            team,
+            routes: routes
+                .iter()
+                .copied()
+                .filter(|route| has_node || *route != Route::ThisMac)
+                .collect(),
+            watch: team == Some(Route::Relay),
+            reason: why.map(Reason::code),
+            text: why.map(Reason::text),
+            why,
+        }
+    }
+
+    pub(super) fn can_add(&self) -> bool {
+        !self.routes.is_empty()
+    }
+
+    pub(super) fn add_note(&self) -> Option<&'static str> {
+        self.text.filter(|_| self.routes.is_empty())
+    }
+}
+
+/// The routes that a new pairing of the open vault can take, by the table of the
+/// contract: the first row that matches. `node`: this Mac's node, when this build has one.
+pub(super) fn choices(vault: &Vault, node: Option<&Node>) -> Result<PairChoices> {
+    use Route::{Relay, ThisMac};
+    let row = |team, routes: &[Route], why| Ok(PairChoices::new(team, routes, why, node.is_some()));
+    let member = questions_membership(vault)?;
+    let own = node.and_then(|node| node.own_questions_team(vault));
+    // A team that this Mac is not in: the one that the vault names, and without a
+    // membership also the one that its devices are in.
+    let elsewhere = existing_questions_team(vault)?.filter(|team| {
+        member.is_none() || vault.questions_team().ok().flatten().as_ref() == Some(team)
+    });
+    if let Some(team) = elsewhere {
+        let mine = vault
+            .pending_connect()?
+            .and_then(|pending| pending.created)
+            .is_some_and(|(created, _)| created == team);
+        return if mine {
+            row(None, &[Relay], None)
+        } else {
+            row(None, &[], Some(Reason::OtherMac))
+        };
+    }
+    if own.is_none() && member.as_ref().is_some_and(|member| !hosted_member(member)) {
+        return row(None, &[], Some(Reason::OtherMac));
+    }
+    if matches!(
+        questions_availability(vault)?,
+        QuestionsAvailability::Removed { .. }
+    ) {
+        return row(None, &[], Some(Reason::RemovedHere));
+    }
+    if let Some(own) = own {
+        return if has_other_device(vault, &own) {
+            row(Some(ThisMac), &[ThisMac], Some(Reason::RemoveFirst))
+        } else if has_pending_removal(vault, &own) {
+            row(Some(ThisMac), &[ThisMac], Some(Reason::Removing))
+        } else {
+            row(Some(ThisMac), &[ThisMac, Relay], None)
+        };
+    }
+    if let Some(hosted) = member {
+        return if has_pending_removal(vault, &hosted) {
+            row(Some(Relay), &[Relay], Some(Reason::Removing))
+        } else if has_other_device(vault, &hosted) {
+            row(Some(Relay), &[Relay], Some(Reason::RemoveFirst))
+        } else {
+            row(Some(Relay), &[ThisMac, Relay], None)
+        };
+    }
+    row(None, &[ThisMac, Relay], None)
 }
 
 pub struct Start {
@@ -87,12 +244,51 @@ pub struct Start {
     wake: Waker,
     name: String,
     plan: Plan,
+    /// This Mac's node, when this build has one.
+    control: Option<Arc<RemoteControl>>,
+}
+
+/// A hosted team for the questions, when the vault has none there.
+enum Hosted {
+    /// The relay sync team of the vault gets the questions too. No relay call.
+    Sync { team: String, relay: String },
+    /// A new notifications-only team.
+    New { relay: String },
+}
+
+impl Hosted {
+    fn action(&self) -> OwnerAction {
+        let (relay_url, team_id) = match self {
+            Self::Sync { team, relay } => (relay.clone(), Some(team.clone())),
+            Self::New { relay } => (relay.clone(), None),
+        };
+        OwnerAction::EnableRelayQuestions { relay_url, team_id }
+    }
 }
 
 enum Plan {
+    /// The hosted team of now.
     Existing,
-    EnableSync { team: String, relay: String },
-    Create { relay: String },
+    /// The vault has no team: one on the hosted relay.
+    Relay(Hosted),
+    /// Only this Mac is in the team `node_team` of its node: the questions go to the
+    /// hosted relay.
+    RelayFromNode {
+        node_team: String,
+        hosted: Hosted,
+    },
+    Node(NodePlan),
+}
+
+/// A pairing with this Mac's node.
+struct NodePlan {
+    /// The team of the vault now, on the node or on the hosted relay.
+    team: Option<String>,
+    /// The team is on the hosted relay, with only this Mac in it: the questions move to
+    /// the node.
+    swap: bool,
+    /// The owner did not permit this route yet.
+    check: bool,
 }
 
 fn hosted_url(url: &str) -> bool {
@@ -107,55 +303,96 @@ fn hosted_member(member: &RelayMembership) -> bool {
     member.pin.is_none() && !member.key_pkcs8.is_empty() && hosted_url(&member.relay_url)
 }
 
-fn plan(vault: &mut Vault, kind: Kind) -> Result<Plan> {
-    let unavailable = || {
-        Error::new(
-            "unavailable",
-            "Pair from a Mac that uses the hosted questions team.",
-        )
-    };
-    match questions_availability(vault)? {
-        QuestionsAvailability::On { .. } => questions_membership(vault)?
-            .filter(hosted_member)
-            .map(|_| Plan::Existing)
-            .ok_or_else(unavailable),
-        QuestionsAvailability::CanTurnOn { team_id } if kind == Kind::Iphone => {
-            let device = vault.relay_device()?.ok_or_else(unavailable)?;
-            if device.uses_account_key()
-                || vault
-                    .relay_membership(&team_id)?
-                    .is_none_or(|member| member.pin.is_some())
-                || !hosted_url(&device.relay_url)
-            {
-                return Err(unavailable());
-            }
-            Ok(Plan::EnableSync {
-                team: team_id,
-                relay: device.relay_url,
-            })
-        }
-        QuestionsAvailability::NeedsTeam if kind == Kind::Iphone => {
-            let relay = vault.pending_connect()?.map(|pending| pending.relay_url);
-            Ok(Plan::Create {
-                relay: relay
-                    .filter(|relay| hosted_url(relay))
-                    .unwrap_or_else(|| DEFAULT_RELAY_URL.to_owned()),
-            })
-        }
-        _ if kind == Kind::Watch => Err(Error::new(
-            "unavailable",
-            "Turn on the questions team before you pair an Apple Watch.",
-        )),
-        _ => Err(unavailable()),
-    }
+/// The membership of the questions of the vault, when it is one of `route`.
+fn member_of(route: Route, vault: &Vault) -> Result<Option<RelayMembership>> {
+    Ok(questions_membership(vault)?.filter(|member| match route {
+        Route::ThisMac => member.pin.is_some(),
+        Route::Relay => hosted_member(member),
+    }))
 }
 
-pub(super) fn available(vault: &mut Vault) -> Result<()> {
-    plan(vault, Kind::Iphone).map(|_| ())
+fn unavailable() -> Error {
+    Error::new("unavailable", "This Mac cannot pair a device now.")
+}
+
+/// The hosted team that the questions of the vault can use: its relay sync team with a
+/// key of its own, else a new one.
+fn hosted_team(vault: &Vault) -> Result<Hosted> {
+    if let Some(device) = vault.relay_device()?
+        && !device.uses_account_key()
+        && hosted_url(&device.relay_url)
+        && vault
+            .relay_membership(&device.team_id)?
+            .is_some_and(|member| member.pin.is_none())
+    {
+        return Ok(Hosted::Sync {
+            team: device.team_id,
+            relay: device.relay_url,
+        });
+    }
+    let relay = vault.pending_connect()?.map(|pending| pending.relay_url);
+    Ok(Hosted::New {
+        relay: relay
+            .filter(|relay| hosted_url(relay))
+            .unwrap_or_else(|| DEFAULT_RELAY_URL.to_owned()),
+    })
+}
+
+fn plan(vault: &Vault, node: Option<&Node>, kind: Kind, route: Option<Route>) -> Result<Plan> {
+    let choices = choices(vault, node)?;
+    if kind == Kind::Watch {
+        if route == Some(Route::ThisMac) || choices.team == Some(Route::ThisMac) {
+            return Err(Error::new(
+                "watch_needs_relay",
+                "An Apple Watch needs the Apassy relay.",
+            ));
+        }
+        return match choices.why {
+            _ if choices.watch => Ok(Plan::Existing),
+            Some(why) => Err(why.error()),
+            None => Err(Error::new(
+                "unavailable",
+                "Turn on the questions team before you pair an Apple Watch.",
+            )),
+        };
+    }
+    let route = route.or(choices.team).unwrap_or(Route::Relay);
+    if !choices.routes.contains(&route) {
+        return Err(choices.why.map_or_else(unavailable, Reason::error));
+    }
+    let team = questions_membership(vault)?.map(|member| member.team_id);
+    Ok(match (route, choices.team, team) {
+        (Route::ThisMac, now, team) => Plan::Node(NodePlan {
+            swap: now == Some(Route::Relay),
+            check: now != Some(Route::ThisMac) || !vault.cloud_node_setting()?.tailnet_on,
+            team,
+        }),
+        (Route::Relay, Some(Route::Relay), _) => Plan::Existing,
+        (Route::Relay, Some(Route::ThisMac), Some(node_team)) => Plan::RelayFromNode {
+            node_team,
+            hosted: hosted_team(vault)?,
+        },
+        (Route::Relay, _, _) => Plan::Relay(hosted_team(vault)?),
+    })
+}
+
+/// What one pairing talks to, and what its codes name.
+struct Target {
+    client: QuestionsClient,
+    route: Route,
+    via: Vec<&'static str>,
+    /// The address and the name of this Mac's node in the code; `None`: the hosted relay,
+    /// whose link names itself.
+    address: Option<(RelayUrl, String)>,
+    /// The node keeps its tunnel for this pairing.
+    hold: Option<PairingHold>,
+    control: Option<Arc<RemoteControl>>,
 }
 
 impl Start {
-    pub fn prepare(host: &Host, kind: Kind) -> Result<Self> {
+    /// `route`: the choice of the owner. `None`: the route of the team of now, else the
+    /// hosted relay.
+    pub fn prepare(host: &Host, kind: Kind, route: Option<Route>) -> Result<Self> {
         let session = VaultSession::open(host)?;
         let name = host
             .registry()
@@ -163,7 +400,9 @@ impl Start {
             .ok_or_else(Error::changed)?
             .name
             .clone();
-        let plan = session.with(|vault| plan(vault, kind))?;
+        let control = host.pairing_control();
+        let node = control.as_ref().and_then(|control| control.node());
+        let plan = session.with(|vault| plan(vault, node.as_deref(), kind, route))?;
         let host_wake = host.waker.clone();
         let questions_wake = host
             .questions
@@ -183,41 +422,71 @@ impl Start {
             wake,
             name,
             plan,
+            control,
         })
     }
 
+    /// Make the first code. It blocks for the owner check, a relay call, and the start of
+    /// this Mac's node; `cancel` ends each of them.
     pub fn run(
         self,
         id: String,
         attempt: u64,
         kind: Kind,
         prompt: &Arc<OwnerPrompt>,
+        cancel: &AuthCancel,
     ) -> Result<Pairing> {
-        let device = device_name();
-        let changed_team = !matches!(self.plan, Plan::Existing);
-        match &self.plan {
-            Plan::Existing => {}
-            Plan::EnableSync { team, relay } => {
-                let action = OwnerAction::EnableRelayQuestions {
-                    relay_url: relay.clone(),
-                    team_id: Some(team.clone()),
-                };
-                let (proof, cancel) = self.owner_check(prompt, attempt, &action)?;
-                let seed = self.session.with(|vault| {
-                    let seed = checked(proof, &action, &cancel, vault)?;
-                    enable_sync_team(vault, relay, team, &device)?;
-                    Ok(seed)
-                })?;
-                if let Some(seed) = seed {
-                    seed.apply();
-                }
+        let target = match &self.plan {
+            Plan::Node(plan) => self.node_target(plan, attempt, prompt, cancel)?,
+            Plan::Existing => self.hosted_target()?,
+            Plan::Relay(hosted) => {
+                self.use_relay(hosted, None, attempt, prompt, cancel)?;
+                self.hosted_target()?
             }
-            Plan::Create { relay } => {
-                let action = OwnerAction::EnableRelayQuestions {
-                    relay_url: relay.clone(),
-                    team_id: None,
-                };
-                let (proof, cancel) = self.owner_check(prompt, attempt, &action)?;
+            Plan::RelayFromNode { node_team, hosted } => {
+                self.use_relay(hosted, Some(node_team), attempt, prompt, cancel)?;
+                self.hosted_target()?
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(Error::cancelled());
+        }
+        Pairing::start(id, kind, self.session, target, self.wake)
+    }
+
+    fn team_changed(&self) {
+        (self.wake)(Topic::Devices);
+        (self.wake)(Topic::Questions);
+    }
+
+    /// Put the questions of the vault on `hosted` after the owner check: in place of the
+    /// team `node_team` of this Mac's node, or as the first team. A relay that does not
+    /// answer changes nothing.
+    fn use_relay(
+        &self,
+        hosted: &Hosted,
+        node_team: Option<&str>,
+        attempt: u64,
+        prompt: &Arc<OwnerPrompt>,
+        cancel: &AuthCancel,
+    ) -> Result<()> {
+        let device = device_name();
+        let action = hosted.action();
+        let proof = self.owner_check(prompt, attempt, &action, cancel)?;
+        let seed = match hosted {
+            Hosted::Sync { team, relay } => self.session.with(|vault| {
+                let seed = checked(proof, &action, cancel, vault)?;
+                match node_team {
+                    None => enable_sync_team(vault, relay, team, &device)?,
+                    Some(node_team) => {
+                        self.only_this_mac(vault, node_team)?;
+                        let member = vault.relay_membership(team)?.ok_or_else(Error::changed)?;
+                        move_questions_to_relay(vault, &member, node_team, &device)?;
+                    }
+                }
+                Ok(seed)
+            })?,
+            Hosted::New { relay } => {
                 let pending = self.session.with(|vault| {
                     if cancel.is_cancelled() {
                         return Err(Error::cancelled());
@@ -225,29 +494,52 @@ impl Start {
                     proof
                         .check(&action, &vault.epoch())
                         .map_err(|_| Error::changed())?;
-                    connect::prepare_connect(vault, relay, &self.name, &device)
-                        .map_err(connect_error)
+                    match node_team {
+                        None => connect::prepare_connect(vault, relay, &self.name, &device),
+                        Some(_) => connect::prepare_connect_move(vault, relay, &self.name, &device),
+                    }
+                    .map_err(connect_error)
                 })?;
                 let member = connect::create_connect(&pending).map_err(connect_error)?;
-                let seed = self.session.with(|vault| {
-                    let seed = checked(proof, &action, &cancel, vault)?;
-                    keep_questions_team(vault, &member, &device, true)?;
+                self.session.with(|vault| {
+                    let seed = checked(proof, &action, cancel, vault)?;
+                    match node_team {
+                        None => keep_questions_team(vault, &member, &device, true)?,
+                        Some(node_team) => {
+                            self.only_this_mac(vault, node_team)?;
+                            vault.keep_connect_result(&member)?;
+                            move_questions_to_relay(vault, &member, node_team, &device)?;
+                        }
+                    }
                     Ok(seed)
-                })?;
-                if let Some(seed) = seed {
-                    seed.apply();
-                }
+                })?
             }
+        };
+        if let Some(seed) = seed {
+            seed.apply();
         }
-        if changed_team {
-            (self.wake)(Topic::Devices);
-            (self.wake)(Topic::Questions);
-        }
+        self.team_changed();
+        Ok(())
+    }
 
+    /// The questions are still on `team`, and only this Mac is in it: its route can
+    /// change.
+    fn only_this_mac(&self, vault: &Vault, team: &str) -> Result<()> {
+        let member = questions_membership(vault)?
+            .filter(|member| member.team_id == team)
+            .ok_or_else(Error::changed)?;
+        if has_other_device(vault, &member) {
+            return Err(Reason::RemoveFirst.error());
+        }
+        if has_pending_removal(vault, &member) {
+            return Err(Reason::Removing.error());
+        }
+        Ok(())
+    }
+
+    fn hosted_target(&self) -> Result<Target> {
         let client = self.session.with(|vault| {
-            let member = questions_membership(vault)?
-                .filter(hosted_member)
-                .ok_or_else(Error::changed)?;
+            let member = member_of(Route::Relay, vault)?.ok_or_else(Error::changed)?;
             if !matches!(
                 questions_availability(vault)?,
                 QuestionsAvailability::On { .. }
@@ -256,7 +548,117 @@ impl Start {
             }
             Ok(QuestionsClient::from_membership(&member)?)
         })?;
-        Pairing::start(id, kind, self.session, client, self.wake)
+        Ok(Target {
+            client,
+            route: Route::Relay,
+            via: vec!["relay"],
+            address: None,
+            hold: None,
+            control: self.control.clone(),
+        })
+    }
+
+    /// The team on this Mac's node: the route must be possible, the owner permits it,
+    /// the node gets ready, and then the team is made or moved.
+    fn node_target(
+        &self,
+        plan: &NodePlan,
+        attempt: u64,
+        prompt: &Arc<OwnerPrompt>,
+        cancel: &AuthCancel,
+    ) -> Result<Target> {
+        let control = self.control.as_ref().ok_or_else(unavailable)?;
+        let node = control.node().ok_or_else(unavailable)?;
+        // No Touch ID for a route that cannot work.
+        match node.pairing_way(&|| cancel.is_cancelled() || !self.session.is_current()) {
+            PairingWay::Ready => {}
+            PairingWay::NoAccount => return Err(connect_setup()),
+            _ if cancel.is_cancelled() => return Err(Error::cancelled()),
+            PairingWay::Opening => return Err(start_timeout()),
+            PairingWay::Refused(reason) => return Err(no_route(reason)),
+        }
+        let mut turned_on = false;
+        if plan.check {
+            let action = OwnerAction::PairWithThisMac {
+                team_id: plan.team.clone(),
+            };
+            let proof = self.owner_check(prompt, attempt, &action, cancel)?;
+            let seed = self.session.with(|vault| {
+                let seed = checked(proof, &action, cancel, vault)?;
+                turned_on = !vault.cloud_node_setting()?.tailnet_on;
+                vault.set_cloud_tailnet_on(true)?;
+                Ok(seed)
+            })?;
+            if let Some(seed) = seed {
+                seed.apply();
+            }
+        }
+        let target = self.team_on_node(plan, control, &node, cancel);
+        if target.is_err() && turned_on {
+            // Nothing pairs with this Mac: the route goes off as it was.
+            let _ = self.session.with(|vault| {
+                if node.own_questions_team(vault).is_none() {
+                    vault.set_cloud_tailnet_on(false)?;
+                }
+                Ok(())
+            });
+            control.wake_node();
+        }
+        target
+    }
+
+    fn team_on_node(
+        &self,
+        plan: &NodePlan,
+        control: &Arc<RemoteControl>,
+        node: &Arc<Node>,
+        cancel: &AuthCancel,
+    ) -> Result<Target> {
+        let device = device_name();
+        let (hold, ready) = hold_ready(&self.session, control, node, cancel)?;
+        if plan.swap {
+            let hosted = plan.team.as_deref().ok_or_else(Error::changed)?;
+            self.swap_to_node(node, hosted, &device)?;
+        } else {
+            node.ensure_questions_team(self.session.slot(), &device)
+                .map_err(node_error)?;
+        }
+        if plan.swap || plan.team.is_none() {
+            self.team_changed();
+        }
+        ready.target(&self.session, control, node, hold)
+    }
+
+    /// Move the questions from the hosted team `hosted`, which only this Mac is in, to a
+    /// new team on the node. Relay sync stays as it is.
+    fn swap_to_node(&self, node: &Node, hosted: &str, device: &str) -> Result<()> {
+        // The relay can know a device that this vault has not synced yet. A relay that
+        // does not answer stops nothing: the vault decides below.
+        let member = self.session.with(|vault| {
+            self.only_this_mac(vault, hosted)?;
+            Ok(questions_membership(vault)?.filter(questions_only))
+        })?;
+        if let Some(member) = member
+            && let Ok(client) = QuestionsClient::from_membership(&member)
+        {
+            let others = client.devices().is_ok_and(|devices| {
+                devices
+                    .iter()
+                    .any(|device| device.id != member.device_id && !device.current)
+            });
+            client.close();
+            if others {
+                return Err(Reason::RemoveFirst.error());
+            }
+        }
+        let slot = self.session.slot();
+        node.move_approvals(slot, device).map_err(node_error)?;
+        if let Err(error) = self.session.with(|vault| self.only_this_mac(vault, hosted)) {
+            node.cancel_move();
+            return Err(error);
+        }
+        node.finish_move(slot, device).map_err(node_error)?;
+        Ok(())
     }
 
     fn owner_check(
@@ -264,11 +666,193 @@ impl Start {
         prompt: &Arc<OwnerPrompt>,
         attempt: u64,
         action: &OwnerAction,
-    ) -> Result<(OwnerProof, AuthCancel)> {
-        let cancel = AuthCancel::new();
-        let proof = authorize(prompt, &self.gate, attempt, action, &self.session, &cancel)?;
-        Ok((proof, cancel))
+        cancel: &AuthCancel,
+    ) -> Result<OwnerProof> {
+        authorize(prompt, &self.gate, attempt, action, &self.session, cancel)
     }
+}
+
+/// This Mac's node serves the vault session, and these are the routes of a code now.
+struct Ready {
+    tailscale: bool,
+    tunnel: Option<TunnelRoute>,
+}
+
+impl Ready {
+    fn target(
+        self,
+        session: &VaultSession,
+        control: &Arc<RemoteControl>,
+        node: &Node,
+        hold: PairingHold,
+    ) -> Result<Target> {
+        let via = [
+            self.tailscale.then_some("tailscale"),
+            self.tunnel.as_ref().map(|_| "connect"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let (client, url, name) = node
+            .pairing_client(session.slot(), self.tunnel)
+            .map_err(node_error)?;
+        Ok(Target {
+            client,
+            route: Route::ThisMac,
+            via,
+            address: Some((url, name)),
+            hold: Some(hold),
+            control: Some(Arc::clone(control)),
+        })
+    }
+}
+
+/// Hold the node for a pairing and wait until it is ready for a code.
+fn hold_ready(
+    session: &VaultSession,
+    control: &RemoteControl,
+    node: &Arc<Node>,
+    cancel: &AuthCancel,
+) -> Result<(PairingHold, Ready)> {
+    // A node that waits for Tailscale takes it now, before the hold keeps it as it is.
+    if node.is_running() {
+        node.maintain();
+    }
+    let hold = node.hold_pairing(session.epoch());
+    let wake = control.wake_node();
+    let ready = wait_ready(session, control, node, wake, cancel)?;
+    Ok((hold, ready))
+}
+
+/// Wait until the node serves this vault session with a route for a code. It holds no
+/// lock while it waits. It ends early on a cancel, a change of the vault session, a start
+/// that failed after `wake`, or a Connect that refuses this Mac.
+fn wait_ready(
+    session: &VaultSession,
+    control: &RemoteControl,
+    node: &Node,
+    wake: u64,
+    cancel: &AuthCancel,
+) -> Result<Ready> {
+    let began = Instant::now();
+    // Since when the node serves without an answer of the tunnel.
+    let mut serving: Option<Instant> = None;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Error::cancelled());
+        }
+        if !session.is_current() {
+            return Err(Error::changed());
+        }
+        if node.serves() == Some(session.epoch()) {
+            let since = serving.get_or_insert_with(Instant::now).elapsed();
+            let status = node.connect_status();
+            let tailscale = node.tailnet_running();
+            let origin = node.pairing_origin().is_some();
+            let tunnel = status.tunnel.as_ref();
+            let on = tunnel.is_some_and(|tunnel| tunnel.state == TunnelState::On);
+            let wait = match tunnel {
+                // It starts again for this pairing, with the tunnel.
+                None if status.available => since < RESTART_WAIT,
+                None => false,
+                Some(tunnel) => {
+                    tunnel.state == TunnelState::Connecting && (!tailscale || since < TUNNEL_WAIT)
+                }
+            };
+            if on && !origin {
+                // Connect named this Mac after the start: start again with that name.
+                node.maintain();
+            } else if origin && !wait && (tailscale || on) {
+                let tunnel = on
+                    .then(|| pairing_route(&status, &crate::connect::configured_origin()))
+                    .flatten();
+                if tailscale || tunnel.is_some() {
+                    return Ok(Ready { tailscale, tunnel });
+                }
+                return Err(no_route(ConnectReason::Failed));
+            } else if !tailscale
+                && let Some(reason) = tunnel.and_then(|tunnel| tunnel.reason)
+                && (reason != ConnectReason::Offline || since >= TUNNEL_WAIT)
+            {
+                return Err(match reason {
+                    ConnectReason::NoAccount => connect_setup(),
+                    reason => no_route(reason),
+                });
+            }
+        } else {
+            serving = None;
+            if let Some(error) = control.failure_after(wake)
+                && !matches!(error.code.as_str(), "connect_not_ready" | "node_stopped")
+            {
+                return Err(node_error(error));
+            }
+        }
+        if began.elapsed() >= READY_LIMIT {
+            return Err(start_timeout());
+        }
+        thread::sleep(READY_STEP);
+    }
+}
+
+fn connect_setup() -> Error {
+    Error::new(
+        "connect_setup",
+        "Turn on Tailscale, or set up Apassy Connect.",
+    )
+}
+
+fn start_timeout() -> Error {
+    Error::new(
+        "start_timeout",
+        "This Mac did not get ready in time. Try again.",
+    )
+}
+
+fn no_route(reason: ConnectReason) -> Error {
+    Error::new(
+        "no_route",
+        match reason {
+            ConnectReason::NoPlan => "Turn on Tailscale. Your Connect plan has no remote access.",
+            ConnectReason::SignedOut => "Turn on Tailscale. Apassy Connect is signed out.",
+            ConnectReason::Offline => "Turn on Tailscale. Apassy Connect does not answer.",
+            ConnectReason::TooManyMacs => {
+                "Turn on Tailscale. Your Connect account has too many Macs."
+            }
+            ConnectReason::KeyInOtherVault => {
+                "Turn on Tailscale. The Connect key is in another vault."
+            }
+            ConnectReason::Removed => {
+                "Turn on Tailscale. This Mac was removed from your Connect account."
+            }
+            ConnectReason::NoAccount | ConnectReason::Failed => {
+                "Turn on Tailscale. Apassy Connect did not accept this Mac."
+            }
+        },
+    )
+}
+
+/// The error of a node step. The message of the node can name an address or a path, so
+/// the owner reads a short text for its code.
+fn node_error(error: NodeError) -> Error {
+    if let Some(reason) = ConnectReason::of_code(&error.code) {
+        return match reason {
+            ConnectReason::NoAccount => connect_setup(),
+            reason => no_route(reason),
+        };
+    }
+    let text = match error.code.as_str() {
+        "vault_locked" | "conflict" | "not_found" => return Error::changed(),
+        "vault_error" => return Error::new("io", "Apassy cannot read or save the vault."),
+        "no_tailscale" | "tailscale_not_connected" | "tailscale_no_address" => {
+            return connect_setup();
+        }
+        "service_off" => "Apassy’s agent service is off. Start it, then try again.",
+        "tailnet_port_taken" => "Another program uses the port of this Mac.",
+        "tailnet_serve_failed" => "Tailscale did not open the port of this Mac.",
+        "cancelled" | "key_failed" | "node_key" => "Apassy could not read the key of this Mac.",
+        _ => "This Mac could not start the direct connection.",
+    };
+    Error::new("start_failed", text)
 }
 
 pub(crate) fn enable_sync_team(
@@ -434,6 +1018,12 @@ struct Worker {
     vault: VaultSession,
     client: QuestionsClient,
     kind: Kind,
+    route: Route,
+    /// The routes that the code carries.
+    via: Vec<&'static str>,
+    /// Until the device is paired, or the pairing closes.
+    hold: Mutex<Option<PairingHold>>,
+    control: Option<Arc<RemoteControl>>,
     state: Mutex<Session>,
     cancel: AuthCancel,
     wake: Waker,
@@ -451,9 +1041,17 @@ impl Pairing {
         id: String,
         kind: Kind,
         vault: VaultSession,
-        client: QuestionsClient,
+        target: Target,
         wake: Waker,
     ) -> Result<Self> {
+        let Target {
+            client,
+            route,
+            via,
+            address,
+            hold,
+            control,
+        } = target;
         // The relay can list pending requests from other sheets or an older code.
         // Keep those out even if the relay's coarse expiry filter includes them.
         let existing_requests = client
@@ -461,7 +1059,10 @@ impl Pairing {
             .into_iter()
             .map(|link| link.id)
             .collect();
-        let link = client.create_link()?;
+        let mut link = client.create_link()?;
+        if let Some((url, name)) = &address {
+            link = link.for_origin(url, Some(name))?;
+        }
         let channel = code_channel(&link).ok_or_else(|| {
             Error::new(
                 "unavailable",
@@ -476,6 +1077,9 @@ impl Pairing {
             vault,
             client,
             kind,
+            route,
+            hold: Mutex::new(hold),
+            control,
             wake,
             state: Mutex::new(Session {
                 status: Status {
@@ -484,6 +1088,7 @@ impl Pairing {
                     device: None,
                     expires_at: link.expires_at,
                     error: None,
+                    via: via.clone(),
                 },
                 code: Some(Arc::new(Code {
                     link,
@@ -496,6 +1101,7 @@ impl Pairing {
                 send_after: None,
                 committing: false,
             }),
+            via,
             cancel: AuthCancel::new(),
         });
         let (stop, inbox) = mpsc::channel();
@@ -536,6 +1142,7 @@ impl Pairing {
             pairing: &self.id,
             step: Step::Code,
             expires_at: lock(&self.worker.state).status.expires_at,
+            via: &self.worker.via,
         }
     }
 
@@ -631,12 +1238,7 @@ impl Pairing {
 
     pub fn cancel(&self) -> Result<()> {
         let mut state = lock(&self.worker.state);
-        if state.committing || state.status.step == Step::Sending {
-            return Err(Error::new(
-                "busy",
-                "Apassy is completing the device confirmation.",
-            ));
-        }
+        self.can_cancel(&state)?;
         self.worker.cancel.cancel();
         state.finish(Step::Failed, None);
         drop(state);
@@ -659,22 +1261,53 @@ impl Pairing {
         let _ = self.stop.send(());
     }
 
-    pub fn restart(&self, id: String) -> Result<Self> {
+    /// A new code on the same route, also after the old one expired. This Mac's node can
+    /// have stopped or lost a route meanwhile: it waits for it again.
+    pub fn restart(&self, id: String, cancel: &AuthCancel) -> Result<Self> {
         let worker = &self.worker;
-        // Closing the old session also closes its relay client. Read a fresh client.
-        let client = worker.vault.with(|vault| {
-            Ok(QuestionsClient::from_membership(
-                &worker.membership(vault)?,
-            )?)
-        })?;
+        self.can_cancel(&lock(&worker.state))?;
+        let target = match worker.route {
+            Route::Relay => Target {
+                // Closing the old session also closes its relay client: a fresh one.
+                client: worker.vault.with(|vault| {
+                    Ok(QuestionsClient::from_membership(
+                        &worker.membership(vault)?,
+                    )?)
+                })?,
+                route: worker.route,
+                via: worker.via.clone(),
+                address: None,
+                hold: None,
+                control: worker.control.clone(),
+            },
+            Route::ThisMac => {
+                let control = worker.control.as_ref().ok_or_else(unavailable)?;
+                let node = control.node().ok_or_else(unavailable)?;
+                let (hold, ready) = hold_ready(&worker.vault, control, &node, cancel)?;
+                // The team must still be the one of this pairing.
+                worker.vault.with(|vault| worker.membership(vault))?;
+                ready.target(&worker.vault, control, &node, hold)?
+            }
+        };
         self.cancel()?;
         Self::start(
             id,
             worker.kind,
             worker.vault.clone(),
-            client,
+            target,
             worker.wake.clone(),
         )
+    }
+
+    /// A confirmation that is on its way must end first.
+    fn can_cancel(&self, state: &Session) -> Result<()> {
+        if state.committing || state.status.step == Step::Sending {
+            return Err(Error::new(
+                "busy",
+                "Apassy is completing the device confirmation.",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -690,10 +1323,9 @@ impl Worker {
     }
 
     fn membership(&self, vault: &Vault) -> Result<RelayMembership> {
-        questions_membership(vault)?
+        member_of(self.route, vault)?
             .filter(|member| {
-                hosted_member(member)
-                    && member.team_id == self.client.team_id()
+                member.team_id == self.client.team_id()
                     && Some(member.device_id) == self.client.device_id()
                     && member.public_key == self.client.public_key()
             })
@@ -750,6 +1382,8 @@ impl Worker {
                 state.finish(Step::Done, None);
                 drop(state);
                 self.client.close();
+                // The device itself keeps the tunnel of the node now.
+                lock(&self.hold).take();
                 (self.wake)(Topic::Questions);
                 self.wake();
             } else if matches!(
@@ -776,9 +1410,10 @@ impl Worker {
         if state.status.step != Step::Code {
             return;
         }
-        let error = links
-            .is_err()
-            .then_some("The relay did not answer. Apassy will try again.");
+        let error = links.is_err().then_some(match self.route {
+            Route::ThisMac => "This Mac did not answer. Apassy will try again.",
+            Route::Relay => "The relay did not answer. Apassy will try again.",
+        });
         let changed = state.status.error != error || next.is_some();
         state.status.error = error;
         if let Some(challenge) = next {

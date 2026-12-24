@@ -1332,10 +1332,11 @@ fn the_tunnel_carries_dials_public_agents_and_acme_and_ends_with_the_node() {
         "a dial gets the pinned node certificate"
     );
     assert_ne!(device_leaf, public_leaf);
-    let refused = served_leaf(connect.dial().expect("dial"), PUBLIC_NAME);
+    let device_leaf = served_leaf(connect.dial().expect("dial"), PUBLIC_NAME)
+        .expect("a dial that names the public name has a certificate");
     assert!(
-        refused.is_err(),
-        "a dial that names the public name gets no certificate at all: {refused:?}"
+        node_pin.matches(&device_leaf),
+        "a dial that names the public name gets the pinned node certificate too"
     );
 
     // Pairing over the tailnet front (phase A).

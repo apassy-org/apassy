@@ -75,6 +75,7 @@ impl From<SealError> for CertificateError {
 }
 
 /// The certificate of the front and its private key.
+#[derive(Clone)]
 pub struct NodeCertificate {
     /// The certificate, DER.
     pub der: Vec<u8>,

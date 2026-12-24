@@ -72,6 +72,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -82,9 +83,12 @@ use self::backend::{
 use self::funnel::{Funnel, FunnelError, SystemTailscale, Tailscale, TailscaleCli};
 use self::master_key::{KeySource, KeyStore, KeychainStore, NoKeychain, VaultKeys};
 use self::tailnet::{TailnetHere, TailnetRoute};
-use self::tunnel::{ConnectSetup, Targets, Tunnel, TunnelHandle, TunnelOptions, TunnelStatus};
+use self::tunnel::{
+    ConnectReason, ConnectSetup, Targets, Tunnel, TunnelHandle, TunnelOptions, TunnelStatus,
+};
 use crate::broker::SharedVault;
 use crate::broker::decide::BrokerContext;
+use crate::net::NodeCertificate;
 use crate::net::tls_front::FrontRoute;
 use crate::questions::feed::note_remote_access_problem;
 use crate::questions::{ConnectEnd, QuestionsClient};
@@ -560,8 +564,21 @@ struct Running {
     tailnet: Option<TailnetRoute>,
     /// The tunnel to Apassy Connect, when its route is on (plan s7 unit M4).
     tunnel: Option<TunnelHandle>,
-    /// `https://<public name>` that this start used, when it knew it.
+    /// `https://<public name>` that this start serves to cloud agents, when it knew it.
     connect_origin: Option<String>,
+    /// Connect is the agents' route of this start: the tunnel serves public streams.
+    /// Otherwise it serves the paired devices only.
+    connect_agents: bool,
+    /// The tailnet route is on, but Tailscale was not there at the start.
+    tailnet_waiting: bool,
+    /// Funnel is the agents' route, but Tailscale was not there at the start.
+    funnel_waiting: bool,
+    /// The tunnel runs, but no origin for the devices was known at the start: Connect
+    /// had not named this Mac yet.
+    origin_waiting: bool,
+    /// Where the streams of the tunnel go, for the tests.
+    #[cfg(test)]
+    connect_targets: Targets,
     /// The pairing route of a node that runs with only the Connect route (no tailnet
     /// route): the devices pair with it and reach the node through the Connect dial
     /// (plan s7 unit M5). The Mac's own clients reach it through a local route.
@@ -590,14 +607,64 @@ pub struct ConnectRouteStatus {
     pub running: bool,
     /// The public name, from the tunnel or the kept registration.
     pub public_name: Option<String>,
-    /// The tunnel, while the node runs with the route on.
+    /// The tunnel, while the node runs with it: for the route, or for the paired devices.
     pub tunnel: Option<TunnelStatus>,
+    /// The tunnel runs and takes the dials of the paired devices, also while the route
+    /// is off.
+    pub devices: bool,
+    /// Why Connect does not work for this Mac; `None` while it works, or while it is not
+    /// known yet.
+    pub reason: Option<ConnectReason>,
+    /// The Connect origin of the account.
+    pub origin: Option<String>,
+}
+
+/// What a new pairing code of this Mac can use now ([`Node::pairing_way`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingWay {
+    /// Tailscale is connected, or the account has the tunnel.
+    Ready,
+    /// No Tailscale, and no Connect account.
+    NoAccount,
+    /// No Tailscale, and the account did not open in time.
+    Opening,
+    /// No Tailscale, and Connect does not work for this Mac.
+    Refused(ConnectReason),
+}
+
+/// A pairing of an iPhone with this Mac's node is in progress ([`Node::hold_pairing`]):
+/// the node keeps its tunnel for it and does not restart by itself. Drop ends it.
+pub struct PairingHold {
+    node: Arc<Node>,
+    epoch: [u8; 32],
+}
+
+impl std::fmt::Debug for PairingHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairingHold")
+    }
+}
+
+impl Drop for PairingHold {
+    fn drop(&mut self) {
+        let mut hold = lock(&self.node.pairing_hold);
+        if let Some((epoch, count)) = hold.as_mut()
+            && *epoch == self.epoch
+        {
+            *count -= 1;
+            if *count == 0 {
+                *hold = None;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Notes {
     /// Why the last start failed.
     failure: Option<NodeError>,
+    /// Why the last start left Funnel off while the node runs for another route.
+    funnel_failure: Option<NodeError>,
     keychain_fallback: bool,
     /// The node key was new and the older node moved aside, or the node lost the team
     /// of the vault: the cloud agents must be added again.
@@ -617,16 +684,30 @@ struct Move {
 }
 
 /// The failure codes after which the desktop tries a start again by itself
-/// ([`Node::retry_soon`]): Tailscale was not there yet, or a port was taken.
-const RETRY_CODES: [&str; 7] = [
+/// ([`Node::retry_soon`]): Tailscale was not there yet, a port was taken, or Connect did
+/// not take this Mac now.
+const RETRY_CODES: [&str; 14] = [
     "no_tailscale",
     "tailscale_not_connected",
     "tailscale_no_address",
     "tailnet_port_taken",
     "tailnet_serve_failed",
-    "connect_unavailable",
     "connect_no_account",
+    "connect_no_plan",
+    "connect_signed_out",
+    "connect_offline",
+    "connect_too_many_macs",
+    "connect_key_in_other_vault",
+    "connect_removed",
+    "connect_failed",
+    CONNECT_NOT_READY,
 ];
+/// The Connect account of this vault session still opens: the next start comes after
+/// [`NOT_READY_RETRY`].
+const CONNECT_NOT_READY: &str = "connect_not_ready";
+const NOT_READY_RETRY: Duration = Duration::from_secs(5);
+/// How long [`Node::pairing_way`] waits for the account to open.
+const ACCOUNT_WAIT: Duration = Duration::from_secs(5);
 
 /// The node service. Every method can be called from any thread.
 pub struct Node {
@@ -637,7 +718,12 @@ pub struct Node {
     data_dir: PathBuf,
     /// Tests only (debug builds): `127.0.0.1` stands in for the tailnet address.
     test_loopback: bool,
+    /// Tests only: Tailscale is off now, also with `test_loopback`.
+    #[cfg(test)]
+    test_tailnet_off: std::sync::atomic::AtomicBool,
     moving: Mutex<Option<Move>>,
+    /// The vault session with pairings in progress, and how many ([`PairingHold`]).
+    pairing_hold: Mutex<Option<([u8; 32], usize)>>,
     /// The key, read once in each app process. It opens metadata only. Each vault that
     /// starts the node gets its copy.
     key: Mutex<Option<(Zeroizing<String>, KeySource)>>,
@@ -671,8 +757,53 @@ struct VaultState {
     tailnet_port: u16,
     last_origin: Option<String>,
     push_gateway: String,
-    /// The questions membership of the vault names a node origin (it has a pin).
-    node_questions: bool,
+    /// The origin and the pin of the questions membership of the vault, when it is a team
+    /// of a node (it has a pin).
+    node_questions: Option<(String, String)>,
+    /// The node serves the paired devices through Connect ([`Node::devices_wanted`]).
+    devices: bool,
+}
+
+/// The error of a start that needed Connect.
+fn connect_error(failure: &tunnel::Failure) -> NodeError {
+    error(
+        failure
+            .reason()
+            .map_or(CONNECT_NOT_READY, ConnectReason::code),
+        format!("Apassy Connect: {failure}."),
+    )
+}
+
+/// Whether `origin` is a Tailscale address, `https://<ipv4>:<port>`, and not a name.
+fn names_an_address(origin: &str) -> bool {
+    origin
+        .strip_prefix("https://")
+        .and_then(|rest| rest.rsplit_once(':'))
+        .is_some_and(|(host, _)| host.parse::<Ipv4Addr>().is_ok())
+}
+
+/// Whether the relay of `membership` must still revoke a device that the owner removed.
+pub(crate) fn has_pending_removal(vault: &Vault, membership: &RelayMembership) -> bool {
+    vault
+        .pending_relay_revocations(&membership.team_id)
+        .is_ok_and(|pending| {
+            pending.iter().any(|row| {
+                row.relay_device_id != membership.device_id && row.sign_key != membership.public_key
+            })
+        })
+}
+
+/// Whether the team of `membership` has a live trusted device beside this Mac.
+pub(crate) fn has_other_device(vault: &Vault, membership: &RelayMembership) -> bool {
+    vault.trusted_devices().is_ok_and(|devices| {
+        devices.iter().any(|device| {
+            device.sign_key != membership.public_key
+                && device
+                    .relay_devices
+                    .get(&membership.team_id)
+                    .is_some_and(|number| *number != membership.device_id)
+        })
+    })
 }
 
 fn remote_request_ended() -> NodeError {
@@ -698,7 +829,10 @@ impl Node {
             cli: options.cli,
             data_dir: options.data_dir,
             test_loopback: false,
+            #[cfg(test)]
+            test_tailnet_off: std::sync::atomic::AtomicBool::new(false),
             moving: Mutex::new(None),
+            pairing_hold: Mutex::new(None),
             key: Mutex::new(None),
             start_lock: Mutex::new(()),
             running: Mutex::new(None),
@@ -775,6 +909,18 @@ impl Node {
             .is_some_and(|failure| RETRY_CODES.contains(&failure.code.as_str()))
     }
 
+    /// When to start again after a failure that can pass by itself: after `normal`, or
+    /// sooner while the Connect account of this vault session still opens. `None`: only
+    /// a change starts the node again.
+    pub fn retry_in(&self, normal: Duration) -> Option<Duration> {
+        let not_ready = lock(&self.notes)
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.code == CONNECT_NOT_READY);
+        self.retry_soon()
+            .then_some(if not_ready { NOT_READY_RETRY } else { normal })
+    }
+
     /// The vault session that the node serves, while it runs.
     pub fn serves(&self) -> Option<[u8; 32]> {
         lock(&self.running)
@@ -802,15 +948,89 @@ impl Node {
     }
 
     /// [`Node::wanted`] with the "Apassy Connect" route of this Mac: an unlocked vault
-    /// also wants the node while that route is on.
+    /// also wants the node while its paired devices need the tunnel.
     pub fn wanted_here(&self, vault: &Vault) -> Option<[u8; 32]> {
         self.may_run_here(vault)
     }
 
     /// [`Node::may_run`] with the "Apassy Connect" route of this Mac.
     pub fn may_run_here(&self, vault: &Vault) -> Option<[u8; 32]> {
-        Self::may_run(vault)
-            .or_else(|| (!vault.is_locked() && self.connect_for_devices()).then(|| vault.epoch()))
+        Self::may_run(vault).or_else(|| self.devices_wanted(vault).then(|| vault.epoch()))
+    }
+
+    /// Whether the node serves the paired devices of the open vault through Apassy
+    /// Connect, whatever the route of the agents is: this Mac has a Connect account, and
+    /// "Apassy Connect" is on beside Funnel, a pairing is in progress, or another live
+    /// device is in the team of this node (or must still be revoked there, which needs the
+    /// node). It reads the vault and small files only.
+    pub fn devices_wanted(&self, vault: &Vault) -> bool {
+        !vault.is_locked()
+            && self.connect_account().is_some()
+            && self.devices_wanted_on(vault, self.public_route())
+    }
+
+    /// [`Self::devices_wanted`] for the route `route`, on a Mac with a Connect account.
+    fn devices_wanted_on(&self, vault: &Vault, route: Option<PublicRoute>) -> bool {
+        route == Some(PublicRoute::Both)
+            || lock(&self.pairing_hold).is_some_and(|(epoch, _)| epoch == vault.epoch())
+            || self.own_questions_team(vault).is_some_and(|team| {
+                has_other_device(vault, &team) || has_pending_removal(vault, &team)
+            })
+    }
+
+    /// The questions membership of the open vault, when its team is on this Mac's node: it
+    /// has the pin of the certificate that this node keeps, or the origin that the vault
+    /// keeps for this node.
+    pub fn own_questions_team(&self, vault: &Vault) -> Option<RelayMembership> {
+        let membership = crate::relay::membership::questions_membership(vault).ok()??;
+        let pin = membership.pin.as_deref()?;
+        let origin = vault.cloud_node_setting().ok()?.node_origin;
+        (origin.as_deref() == Some(membership.relay_url.as_str())
+            || tailnet::kept_pin(&self.data_dir).is_some_and(|kept| kept.text() == pin))
+        .then_some(membership)
+    }
+
+    /// A pairing with this Mac's node starts in the vault session `epoch`: until the
+    /// returned hold drops, the node keeps the tunnel for it (when this Mac has a Connect
+    /// account) and does not restart by itself to add a route.
+    pub fn hold_pairing(self: &Arc<Self>, epoch: [u8; 32]) -> PairingHold {
+        let mut hold = lock(&self.pairing_hold);
+        *hold = Some(match *hold {
+            Some((held, count)) if held == epoch => (epoch, count + 1),
+            _ => (epoch, 1),
+        });
+        PairingHold {
+            node: Arc::clone(self),
+            epoch,
+        }
+    }
+
+    /// What a new pairing code of this Mac can use now. It asks Tailscale, then the
+    /// Connect account, which can still open after an unlock: it waits up to 5 s, or
+    /// until `cancelled`. It holds no lock: call it off the UI thread.
+    pub fn pairing_way(&self, cancelled: &dyn Fn() -> bool) -> PairingWay {
+        if self.tailnet_here().is_ok() {
+            return PairingWay::Ready;
+        }
+        let Some(setup) = self.connect_account() else {
+            return PairingWay::NoAccount;
+        };
+        let until = Instant::now() + ACCOUNT_WAIT;
+        loop {
+            match setup.auth.entitled() {
+                Ok(()) => return PairingWay::Ready,
+                Err(tunnel::Failure::NoAccount) => return PairingWay::NoAccount,
+                Err(failure) => {
+                    if let Some(reason) = failure.reason() {
+                        return PairingWay::Refused(reason);
+                    }
+                }
+            }
+            if cancelled() || Instant::now() >= until {
+                return PairingWay::Opening;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Serve the new session of the same vault file (a passphrase change or a backup
@@ -849,7 +1069,13 @@ impl Node {
         Ok((loaded.secret, loaded.source, loaded.retired.is_some()))
     }
 
-    fn vault_state(vault: &SharedVault, connect_on: bool) -> Result<VaultState, NodeError> {
+    /// `route`: the public route of this start. `account`: this Mac has a Connect account.
+    fn vault_state(
+        &self,
+        vault: &SharedVault,
+        route: Option<PublicRoute>,
+        account: bool,
+    ) -> Result<VaultState, NodeError> {
         let mut guard = lock(vault);
         let vault = guard
             .as_mut()
@@ -857,7 +1083,8 @@ impl Node {
             .ok_or_else(|| error("vault_locked", "The vault is locked."))?;
         let storage = |_| error("vault_error", "The vault cannot be read for the node.");
         let setting = vault.cloud_node_setting().map_err(storage)?;
-        if !setting.route_on && !setting.tailnet_on && !connect_on {
+        let devices = account && self.devices_wanted_on(vault, route);
+        if !setting.route_on && !setting.tailnet_on && !devices {
             return Err(error(
                 "route_off",
                 "Remote access is off (Bouncer > Agents).",
@@ -875,7 +1102,7 @@ impl Node {
         let node_questions = crate::relay::membership::questions_membership(vault)
             .ok()
             .flatten()
-            .is_some_and(|membership| membership.pin.is_some());
+            .and_then(|membership| Some((membership.relay_url, membership.pin?)));
         Ok(VaultState {
             epoch: vault.epoch(),
             file: vault.path().to_path_buf(),
@@ -889,11 +1116,16 @@ impl Node {
                 .push_gateway
                 .unwrap_or_else(|| tailnet::DEFAULT_PUSH_GATEWAY.to_owned()),
             node_questions,
+            devices,
         })
     }
 
     /// The tailnet of this Mac now, or the stand-in of the tests.
     fn tailnet_here(&self) -> Result<TailnetHere, NodeError> {
+        #[cfg(test)]
+        if self.test_tailnet_off.load(Ordering::SeqCst) {
+            return Err(funnel_error(&FunnelError::NoTailscale));
+        }
         if self.test_loopback {
             return Ok(TailnetHere::test_loopback());
         }
@@ -963,9 +1195,20 @@ impl Node {
             .as_ref()
             .err()
             .and_then(|failure| RouteProblem::of(failure, port));
-        note_remote_access_problem(problem.is_some());
+        // Only remote access of agents has a problem to show: with its route off, the
+        // node runs for the paired devices.
+        note_remote_access_problem(problem.is_some() && Self::route_is_on(vault));
         lock(&self.notes).failure = result.as_ref().err().cloned();
         result
+    }
+
+    /// Remote access of agents is on for the open vault.
+    fn route_is_on(vault: &SharedVault) -> bool {
+        lock(vault)
+            .as_ref()
+            .filter(|vault| !vault.is_locked())
+            .and_then(|vault| vault.cloud_node_setting().ok())
+            .is_some_and(|setting| setting.route_on)
     }
 
     /// At the start of the app, before any vault opens: turn off a Funnel route of this
@@ -999,21 +1242,38 @@ impl Node {
         // One read: the owner can change the route during the start.
         let chosen = self.public_route();
         let connect_only = chosen == Some(PublicRoute::Connect);
-        let connect = self.connect_wanted(chosen);
-        let state = Self::vault_state(vault, connect.is_some() && !connect_only)?;
+        let account = self.connect_account();
+        let state = self.vault_state(vault, chosen, account.is_some())?;
         if expected.is_some_and(|epoch| epoch != state.epoch) {
             return Err(remote_request_ended());
         }
-        lock(&self.notes).tailnet_notes.clear();
+        {
+            let mut notes = lock(&self.notes);
+            notes.tailnet_notes.clear();
+            notes.funnel_failure = None;
+        }
         // The owner chose Connect: without an account there is no public route. Funnel
         // never takes its place.
-        if connect_only && connect.is_none() && state.route_on && !state.tailnet_on {
+        if connect_only && account.is_none() && state.route_on && !state.tailnet_on {
             return Err(error(
                 "connect_no_account",
                 "This Mac has no Apassy Connect account.",
             ));
         }
-        let connect = connect.filter(|_| state.route_on || !connect_only);
+        // The tunnel has two sides. The agents' side (public streams, the public name as an
+        // origin, the certificate order) opens only for the owner's choice; the devices'
+        // side also for the paired devices.
+        let connect_agents = state.route_on
+            && account.is_some()
+            && matches!(chosen, Some(PublicRoute::Connect | PublicRoute::Both));
+        let connect = account
+            .filter(|_| connect_agents || state.devices)
+            .map(|mut setup| {
+                if !connect_agents {
+                    setup.acme = None;
+                }
+                setup
+            });
         // The Funnel route needs the MagicDNS name; the tailnet route its address.
         let dns_name = if state.route_on && !connect_only {
             let found = match self.funnel.status() {
@@ -1031,18 +1291,23 @@ impl Node {
             Ok(name) => name,
             // With the tailnet route or the Connect route on, the node starts without Funnel.
             Err(failure) if state.tailnet_on || connect.is_some() => {
-                lock(&self.notes).tailnet_notes.push(format!(
-                    "The public route for cloud agents is off: {}",
-                    failure.message
-                ));
+                self.note_funnel_failure(failure);
                 None
             }
             Err(failure) => return Err(failure),
         };
-        let here = if state.tailnet_on {
-            Some(self.tailnet_here()?)
-        } else {
-            None
+        let funnel_waiting = state.route_on && !connect_only && dns_name.is_none();
+        let mut tailnet_waiting = false;
+        let here = match state.tailnet_on.then(|| self.tailnet_here()) {
+            None => None,
+            Some(Ok(here)) => Some(here),
+            // Connect carries the devices until Tailscale is back ([`Node::maintain`]).
+            Some(Err(failure)) if connect.is_some() => {
+                lock(&self.notes).tailnet_notes.push(failure.message);
+                tailnet_waiting = true;
+                None
+            }
+            Some(Err(failure)) => return Err(failure),
         };
         self.check_not_stopping()?;
         let (key, source, retired) = self.master_key()?;
@@ -1060,52 +1325,81 @@ impl Node {
         self.check_not_stopping()?;
         // The certificate key is sealed under the node key, which moves into the config.
         let certificate_key = Zeroizing::new(key.expose().as_bytes().to_vec());
-        // The Connect route: the node certificate (its pin), the public name, and the key
-        // that seals the Connect files (derived from the node key, which is not kept).
-        let (connect_certificate, connect_origin) = match &connect {
-            Some(setup) => {
-                let (certificate, name) = self.connect_name(setup, &certificate_key)?;
-                let seal = crate::net::sealed_key::SealKey::derive(
+        // The node certificate of the device routes: the tailnet front and the device
+        // streams of the tunnel serve the same one.
+        let certificate = if here.is_some() || connect.is_some() {
+            Some(self.node_certificate(&state, &certificate_key)?)
+        } else {
+            None
+        };
+        // The key that seals the Connect files (derived from the node key, which is not
+        // kept).
+        let seal = match &connect {
+            Some(_) => Some(Arc::new(
+                crate::net::sealed_key::SealKey::derive(
                     &certificate_key,
                     crate::net::sealed_key::CONNECT_INFO,
                 )
-                .map_err(|failure| error("node_key", failure.to_string()))?;
-                (
-                    Some((certificate, Arc::new(seal))),
-                    name.map(|name| format!("https://{name}")),
-                )
+                .map_err(|failure| error("node_key", failure.to_string()))?,
+            )),
+            None => None,
+        };
+        drop(certificate_key);
+        self.check_not_stopping()?;
+        // The devices sign in with the node origin, and it never changes for a team of this
+        // node: a paired device keeps its identity, and reaches the node at another
+        // address (an alternative of its code, or the Connect dial). The team is this
+        // node's when its pin is the pin of the certificate, or its origin is the one that
+        // the vault keeps for the node. Before the first team: the tailnet address, else
+        // the last origin.
+        let own_origin = state
+            .node_questions
+            .as_ref()
+            .filter(|(origin, pin)| {
+                state.last_origin.as_ref() == Some(origin)
+                    || certificate
+                        .as_ref()
+                        .is_some_and(|certificate| certificate.pin.text() == *pin)
+            })
+            .map(|(origin, _)| origin.clone())
+            .filter(|_| certificate.is_some());
+        let known_origin = own_origin
+            .clone()
+            .or_else(|| here.as_ref().map(|here| here.origin(state.tailnet_port)))
+            .or_else(|| connect.as_ref().and(state.last_origin.clone()));
+        // The public name, when something of this start needs it; else the tunnel
+        // registers by itself.
+        let (public_name, refused) = match (&connect, &certificate) {
+            (Some(setup), Some(certificate)) if connect_agents || known_origin.is_none() => {
+                match self.connect_name(setup, &certificate.pin.text()) {
+                    Ok(name) => (Some(name), None),
+                    Err(failure) => (None, Some(failure)),
+                }
             }
-            None => (None, None),
+            _ => (None, None),
         };
         self.check_not_stopping()?;
-        let origin = here.as_ref().map(|here| here.origin(state.tailnet_port));
-        // The devices sign in with the node origin. With the tailnet route: the tailnet
-        // origin. With only the Connect route: the origin that the devices paired with
-        // (kept in the vault), so a paired device keeps its identity and dials the node
-        // through Connect instead of the tailnet; before any pairing, the public name with
-        // the node port (a pinned origin names a port; Connect is the transport).
-        let device_origin = origin
-            .clone()
-            .or_else(|| connect.as_ref().and(state.last_origin.clone()))
-            .or_else(|| {
-                connect_origin
-                    .as_ref()
-                    .map(|connect_origin| format!("{connect_origin}:{}", state.tailnet_port))
-            });
+        // A node that never had an address: its public name with the node port (a pinned
+        // origin names a port; Connect is the transport).
+        let device_origin = known_origin.or_else(|| {
+            public_name
+                .as_ref()
+                .map(|name| format!("https://{name}:{}", state.tailnet_port))
+        });
+        let connect_origin = public_name
+            .filter(|_| connect_agents)
+            .map(|name| format!("https://{name}"));
         // The first public origin: Funnel's when Funnel is up, else the public name at
         // Connect while remote access is on. With both, the public name at Connect is a
         // further origin: the node answers each request with the origin it arrived on
         // (relay docs/SPEC.md section 31.1).
         let public_url = match (&dns_name, &connect_origin, &device_origin) {
             (Some(name), _, _) => self.funnel.origin(name),
-            (None, Some(connect_origin), _) if state.route_on => connect_origin.clone(),
+            (None, Some(connect_origin), _) => connect_origin.clone(),
             // No public route: the node origin is the only origin.
             (None, _, Some(device_origin)) => device_origin.clone(),
             (None, _, None) if connect.is_some() => {
-                return Err(error(
-                    "connect_unavailable",
-                    "Apassy Connect did not register this Mac yet. Apassy tries again.",
-                ));
+                return Err(connect_error(&refused.unwrap_or(tunnel::Failure::NotReady)));
             }
             (None, _, None) => {
                 return Err(error(
@@ -1116,13 +1410,13 @@ impl Node {
         };
         let public_origins: Vec<String> = connect_origin
             .iter()
-            .filter(|origin| dns_name.is_some() && state.route_on && **origin != public_url)
+            .filter(|origin| dns_name.is_some() && **origin != public_url)
             .cloned()
             .collect();
         let funnel_wanted = dns_name.is_some();
         // The public listener serves Funnel, and the public streams of Connect while
         // remote access is on.
-        let public_wanted = funnel_wanted || (state.route_on && connect_origin.is_some());
+        let public_wanted = funnel_wanted || connect_origin.is_some();
         let tailnet_config = device_origin.as_ref().map(|origin| NodeTailnet {
             node_origin: origin.clone(),
             tailnet_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -1153,7 +1447,10 @@ impl Node {
         let tailnet_target = node.tailnet_addr().zip(node.local_route_addr());
         let connect_targets = Targets {
             device: node.tailnet_addr(),
-            public: public_wanted.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, state.port))),
+            // Without the agents' side no public stream reaches the node, also beside
+            // Funnel.
+            public: (connect_agents && public_wanted)
+                .then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, state.port))),
         };
         let team = match team_id.map(NodeTeamId) {
             Some(team) if node.has_team(&team) => team,
@@ -1207,19 +1504,37 @@ impl Node {
             return Err(failure);
         }
         // The front, after the relay: it forwards to the relay's tailnet listener.
-        let mut route = match &here {
-            None => None,
-            Some(here) => match self.start_route(here, &state, tailnet_target, &certificate_key) {
-                Ok(route) => Some(route),
-                Err(failure) => {
-                    Self::teardown(&shared, None);
-                    return Err(failure);
+        let mut route = match (&here, &certificate) {
+            (Some(here), Some(certificate)) => {
+                match self.start_route(
+                    here,
+                    &state,
+                    tailnet_target,
+                    certificate.clone(),
+                    own_origin.clone(),
+                ) {
+                    Ok(route) => Some(route),
+                    Err(failure) => {
+                        Self::teardown(&shared, None);
+                        return Err(failure);
+                    }
                 }
-            },
+            }
+            _ => None,
         };
-        drop(certificate_key);
-        if let Some(route) = &route {
-            self.note_origin(vault, &state, route);
+        if let Some(origin) = device_origin
+            .as_deref()
+            .filter(|_| route.is_some() || connect.is_some())
+        {
+            self.note_origin(
+                vault,
+                &state,
+                origin,
+                route
+                    .as_ref()
+                    .filter(|_| own_origin.is_some())
+                    .map(|route| route.address.as_str()),
+            );
         }
         let mut funnel_on = false;
         if funnel_wanted {
@@ -1237,11 +1552,8 @@ impl Node {
                     funnel_on = true;
                     self.note_target(state.port);
                 }
-                Err(failure) if route.is_some() => {
-                    lock(&self.notes).tailnet_notes.push(format!(
-                        "The public route for cloud agents is off: {}",
-                        failure.message()
-                    ));
+                Err(failure) if route.is_some() || connect.is_some() => {
+                    self.note_funnel_failure(funnel_error(&failure));
                 }
                 Err(failure) => {
                     Self::teardown(&shared, None);
@@ -1285,18 +1597,17 @@ impl Node {
             return Err(failure);
         }
         // The tunnel last: it connects by itself, and a stop closes it first.
-        let connect_pin = connect_certificate
-            .as_ref()
-            .map(|(certificate, _)| certificate.pin);
-        let tunnel = match (connect, connect_certificate) {
-            (Some(setup), Some((certificate, seal))) => {
+        let node_pin = certificate.as_ref().map(|certificate| certificate.pin);
+        let tunnel = match (connect, certificate, seal) {
+            (Some(setup), Some(certificate), Some(seal)) => {
                 self.start_tunnel(setup, certificate, seal, connect_targets)
             }
             _ => None,
         };
         // Only the Connect route: the devices pair with the device origin and reach the
         // node through the dial; this Mac's own clients take a local route to it.
-        let connect_pairing = match (&route, &tunnel, &device_origin, connect_pin) {
+        let origin_waiting = tunnel.is_some() && device_origin.is_none();
+        let connect_pairing = match (&route, &tunnel, &device_origin, node_pin) {
             (None, Some(_), Some(origin), Some(pin)) => tailnet_target
                 .and_then(|(_, local)| crate::sync::relay_http::set_local_route(origin, local).ok())
                 .map(|()| ConnectPairing {
@@ -1315,66 +1626,84 @@ impl Node {
             tailnet: route,
             tunnel,
             connect_origin,
+            connect_agents,
+            tailnet_waiting,
+            funnel_waiting,
+            origin_waiting,
+            #[cfg(test)]
+            connect_targets,
             connect_pairing,
         });
         Ok(())
     }
 
-    /// The Connect account of this build, when the owner turned its route on.
-    fn connect_wanted(&self, route: Option<PublicRoute>) -> Option<ConnectSetup> {
-        if !matches!(route, Some(PublicRoute::Connect | PublicRoute::Both)) {
-            return None;
-        }
+    /// The Connect account of this Mac, for the tunnel.
+    fn connect_account(&self) -> Option<ConnectSetup> {
         lock(&self.connect)
             .clone()
             .filter(|setup| setup.auth.has_account())
     }
 
-    /// The Connect route wants the node also while remote access is off.
-    pub(crate) fn connect_for_devices(&self) -> bool {
-        let route = self.public_route();
-        route == Some(PublicRoute::Both) && self.connect_wanted(route).is_some()
+    /// Funnel stays off while the node runs for another route: why.
+    fn note_funnel_failure(&self, failure: NodeError) {
+        let mut notes = lock(&self.notes);
+        notes.tailnet_notes.push(format!(
+            "The public route for cloud agents is off: {}",
+            failure.message
+        ));
+        notes.funnel_failure = Some(failure);
     }
 
-    /// The node certificate and the public name of the Connect route: the kept
-    /// registration when it has this pin, else a registration now. A Connect that cannot
-    /// be reached gives no name (the tunnel registers later, and [`Node::maintain`]
-    /// starts the node again with it).
-    fn connect_name(
+    /// The node certificate of this start. A new one changes the pin.
+    fn node_certificate(
         &self,
-        setup: &ConnectSetup,
+        state: &VaultState,
         certificate_key: &[u8],
-    ) -> Result<(crate::net::NodeCertificate, Option<String>), NodeError> {
-        let name = crate::sync::device_name();
-        let (certificate, _) = tailnet::certificate(&self.data_dir, certificate_key, &name)?;
-        let pin = certificate.pin.text();
+    ) -> Result<NodeCertificate, NodeError> {
+        let (certificate, new) =
+            tailnet::certificate(&self.data_dir, certificate_key, &crate::sync::device_name())?;
+        if new && state.node_questions.is_some() {
+            lock(&self.notes).tailnet_notes.push(
+                concat!(
+                    "The node certificate of this ",
+                    crate::computer!(),
+                    " is new, so its pin changed. Pair your iPhone again."
+                )
+                .to_owned(),
+            );
+        }
+        Ok(certificate)
+    }
+
+    /// The public name of the node with the certificate of `pin`: the kept registration
+    /// when it has this pin, else a registration now. After a failure the tunnel registers
+    /// later, and [`Node::maintain`] starts the node again with the name.
+    fn connect_name(&self, setup: &ConnectSetup, pin: &str) -> Result<String, tunnel::Failure> {
         let origin = setup.auth.origin();
         if let Some(file) = tunnel::load_node_file(&self.data_dir, &origin, &setup.zone)
             .filter(|file| file.pin == pin)
         {
-            return Ok((certificate, Some(file.public_name)));
+            return Ok(file.public_name);
         }
-        match tunnel::register_now(
+        tunnel::register_now(
             setup.auth.as_ref(),
             &self.data_dir,
-            &name,
-            &pin,
+            &crate::sync::device_name(),
+            pin,
             &setup.zone,
-        ) {
-            Ok(view) => Ok((certificate, Some(view.public_name))),
-            Err(failure) => {
-                lock(&self.notes)
-                    .tailnet_notes
-                    .push(format!("Apassy Connect: {failure}."));
-                Ok((certificate, None))
-            }
-        }
+        )
+        .map(|view| view.public_name)
+        .inspect_err(|failure| {
+            lock(&self.notes)
+                .tailnet_notes
+                .push(format!("Apassy Connect: {failure}."));
+        })
     }
 
     fn start_tunnel(
         &self,
         setup: ConnectSetup,
-        certificate: crate::net::NodeCertificate,
+        certificate: NodeCertificate,
         seal: Arc<crate::net::sealed_key::SealKey>,
         targets: Targets,
     ) -> Option<TunnelHandle> {
@@ -1468,17 +1797,27 @@ impl Node {
             .as_ref()
             .and_then(|running| running.tunnel.as_ref())
             .map(TunnelHandle::status);
-        let setup = lock(&self.connect)
-            .clone()
-            .filter(|setup| setup.auth.has_account());
+        let setup = self.connect_account();
+        let on = self.connect_route_on();
+        let reason = match &tunnel {
+            Some(tunnel) => tunnel.reason,
+            None if setup.is_none() => on.then_some(ConnectReason::NoAccount),
+            None => lock(&self.notes)
+                .failure
+                .as_ref()
+                .and_then(|failure| ConnectReason::of_code(&failure.code)),
+        };
         let kept = setup.as_ref().and_then(|setup| {
             tunnel::load_node_file(&self.data_dir, &setup.auth.origin(), &setup.zone)
                 .map(|file| file.public_name)
         });
         ConnectRouteStatus {
             available: setup.is_some(),
-            on: self.connect_route_on(),
+            on,
             running: self.is_running(),
+            devices: tunnel.is_some(),
+            reason,
+            origin: setup.as_ref().map(|setup| setup.auth.origin()),
             public_name: tunnel
                 .as_ref()
                 .and_then(|status| status.public_name.clone())
@@ -1487,15 +1826,17 @@ impl Node {
         }
     }
 
-    /// The tailnet route of a start: the certificate, then the front on the relay's
-    /// tailnet listener, then the local route of the origin to the local route listener.
-    /// `targets`: the tailnet listener and the local route listener.
+    /// The tailnet route of a start: the front on the relay's tailnet listener, then the
+    /// local route of the origin to the local route listener. `targets`: the tailnet
+    /// listener and the local route listener. `origin`: the origin of the team of this
+    /// node, when it has one.
     fn start_route(
         &self,
         here: &TailnetHere,
         state: &VaultState,
         targets: Option<(SocketAddr, SocketAddr)>,
-        certificate_key: &[u8],
+        certificate: NodeCertificate,
+        origin: Option<String>,
     ) -> Result<TailnetRoute, NodeError> {
         let (target, local_target) = targets.ok_or_else(|| {
             error(
@@ -1503,18 +1844,6 @@ impl Node {
                 "The relay of the node has no tailnet listener.",
             )
         })?;
-        let name = crate::sync::device_name();
-        let (certificate, new) = tailnet::certificate(&self.data_dir, certificate_key, &name)?;
-        if new && state.node_questions {
-            lock(&self.notes).tailnet_notes.push(
-                concat!(
-                    "The node certificate of this ",
-                    crate::computer!(),
-                    " is new, so its pin changed. Pair your iPhone again."
-                )
-                .to_owned(),
-            );
-        }
         self.check_not_stopping()?;
         let previous_local_port = std::fs::read_to_string(self.data_dir.join(SERVE_TCP_PORT_FILE))
             .ok()
@@ -1522,12 +1851,13 @@ impl Node {
         let route = TailnetRoute::start(tailnet::RouteOptions {
             here,
             port: state.tailnet_port,
+            origin,
             certificate,
             target,
             local_target,
             previous_local_port,
             cli: Arc::clone(&self.cli),
-            name,
+            name: crate::sync::device_name(),
         })?;
         if let Some(local_port) = route.serve_local_port() {
             let _ = std::fs::write(
@@ -1538,30 +1868,35 @@ impl Node {
         Ok(route)
     }
 
-    /// Keep the node origin in the vault; a changed one means a new pairing.
-    fn note_origin(&self, vault: &SharedVault, state: &VaultState, route: &TailnetRoute) {
-        if state.last_origin.as_deref() == Some(route.origin.as_str()) {
-            return;
-        }
-        if let Some(last) = &state.last_origin
-            && state.node_questions
-        {
-            lock(&self.notes).tailnet_notes.push(format!(
+    /// Keep the node origin in the vault. `address`: the Tailscale address of now, for a
+    /// team of this node, whose origin never changes: an iPhone that paired at an earlier
+    /// address, without another way in its code, must pair again.
+    fn note_origin(
+        &self,
+        vault: &SharedVault,
+        state: &VaultState,
+        origin: &str,
+        address: Option<&str>,
+    ) {
+        if address.is_some_and(|address| address != origin) && names_an_address(origin) {
+            lock(&self.notes).tailnet_notes.push(
                 concat!(
-                    "The address of this ",
+                    "The Tailscale address of this ",
                     crate::computer!(),
-                    " on the tailnet changed from {last} to {}. Pair your iPhone again."
-                ),
-                route.origin,
-                last = last
-            ));
+                    " changed. If an iPhone cannot connect, pair it again."
+                )
+                .to_owned(),
+            );
+        }
+        if state.last_origin.as_deref() == Some(origin) {
+            return;
         }
         let mut guard = lock(vault);
         if let Some(vault) = guard
             .as_mut()
             .filter(|vault| !vault.is_locked() && vault.epoch() == state.epoch)
         {
-            let _ = vault.set_cloud_node_origin(Some(&route.origin));
+            let _ = vault.set_cloud_node_origin(Some(origin));
         }
     }
 
@@ -1649,23 +1984,30 @@ impl Node {
     }
 
     /// Check the routes of a running node: when the tailnet name changed or the Funnel
-    /// handler is gone, or the Tailscale address of the node origin changed, stop it (the
-    /// desktop starts it again with the new origin; the sessions end). A tailnet that is
-    /// down keeps the node: the front follows the addresses. Only the node that it checked
-    /// is stopped. Returns true when it stopped the node.
+    /// handler is gone, or the Tailscale address of this Mac changed, stop it (the desktop
+    /// starts it again with the new address; the sessions end). It also stops a node that
+    /// started without Tailscale once Tailscale is back, so that it gets that route, but
+    /// not during a pairing or a session of an agent. A tailnet that is down keeps the
+    /// node: the front follows the addresses. Only the node that it checked is stopped.
+    /// Returns true when it stopped the node.
     pub fn maintain(&self) -> bool {
-        let Some((serial, port, public_url, funnel_on, on_tailnet, connect_late)) =
+        let held = lock(&self.pairing_hold).map(|(epoch, _)| epoch);
+        let Some((serial, port, public_url, funnel_on, on_tailnet, connect_late, waiting)) =
             lock(&self.running).as_ref().map(|running| {
+                let held = held == Some(running.shared.epoch());
                 // The tunnel registered after a start without the public name: start
                 // again with it.
-                let connect_late = running.tunnel.as_ref().is_some_and(|tunnel| {
-                    tunnel
-                        .status()
-                        .public_name
-                        .map(|name| format!("https://{name}"))
-                        != running.connect_origin
-                        && tunnel.status().public_name.is_some()
-                });
+                let connect_late = running
+                    .tunnel
+                    .as_ref()
+                    .and_then(|tunnel| tunnel.status().public_name)
+                    .is_some_and(|name| {
+                        running.origin_waiting
+                            || (!held
+                                && running.connect_agents
+                                && running.connect_origin != Some(format!("https://{name}")))
+                    });
+                let free = !held && running.shared.live_sessions().is_empty();
                 (
                     running.serial,
                     running.port,
@@ -1674,14 +2016,21 @@ impl Node {
                     running
                         .tailnet
                         .as_ref()
-                        .map(|route| (route.origin.clone(), route.port)),
+                        .map(|route| (route.address.clone(), route.port)),
                     connect_late,
+                    (
+                        free && running.tailnet_waiting,
+                        free && running.funnel_waiting,
+                    ),
                 )
             })
         else {
             return false;
         };
-        let mut stop = connect_late;
+        let (tailnet_waiting, funnel_waiting) = waiting;
+        let mut stop = connect_late
+            || (tailnet_waiting && self.tailnet_here().is_ok())
+            || (funnel_waiting && matches!(self.funnel.status(), Tailscale::Connected { .. }));
         if funnel_on {
             let name_changed = match self.funnel.status() {
                 Tailscale::Connected { dns_name } => self.funnel.origin(&dns_name) != public_url,
@@ -1693,11 +2042,11 @@ impl Node {
                 .is_ok_and(|state| state.funnel_port != funnel::PortUse::Ours);
             stop |= name_changed || route_gone;
         }
-        if let Some((origin, tailnet_port)) = on_tailnet
+        if let Some((address, tailnet_port)) = on_tailnet
             && !self.test_loopback
             && let Ok(here) = tailnet::find(self.cli.as_ref())
         {
-            stop |= here.origin(tailnet_port) != origin;
+            stop |= here.origin(tailnet_port) != address;
         }
         if stop {
             self.stop_running(Some(serial));
@@ -1721,7 +2070,8 @@ impl Node {
     }
 
     /// The MCP URL of remote agents on the running node: Funnel's while Funnel is on, else
-    /// the public name at Connect. The caller checks that remote access is on.
+    /// the public name at Connect while Connect is their route. The caller checks that
+    /// remote access is on.
     #[cfg(feature = "host")]
     pub(crate) fn remote_mcp_url(&self) -> Option<String> {
         self.mcp_url().or_else(|| {
@@ -1730,6 +2080,14 @@ impl Node {
                 .and_then(|running| running.connect_origin.as_ref())
                 .map(|origin| format!("{origin}/mcp"))
         })
+    }
+
+    /// True while the running node serves cloud agents through Connect.
+    #[cfg(feature = "host")]
+    pub(crate) fn agents_on_connect(&self) -> bool {
+        lock(&self.running)
+            .as_ref()
+            .is_some_and(|running| running.connect_agents)
     }
 
     /// True while the Funnel route of the running node is on.
@@ -1751,6 +2109,7 @@ impl Node {
                 .map_or((false, None), |setting| (setting.route_on, setting.port))
         };
         let running = self.is_running();
+        let funnel_running = self.funnel_running();
         // With Connect alone, the state of Tailscale is no problem of remote access.
         let connect_only = self.public_route() == Some(PublicRoute::Connect);
         // The MCP URL only while the public route is on: a node that runs for the tailnet
@@ -1778,6 +2137,21 @@ impl Node {
             .as_ref()
             .filter(|_| route_on && !running)
             .and_then(|failure| RouteProblem::of(failure, self.funnel.port()))
+            // The node runs for the devices, and Funnel did not come on beside it.
+            .or_else(|| {
+                notes
+                    .funnel_failure
+                    .as_ref()
+                    .filter(|_| route_on && running && !connect_only && !funnel_running)
+                    .and_then(|failure| RouteProblem::of(failure, self.funnel.port()))
+                    .map(|problem| match problem {
+                        // Another port is only for a node that does not run.
+                        RouteProblem::PortTaken { .. } => {
+                            RouteProblem::PortTaken { alternative: None }
+                        }
+                        problem => problem,
+                    })
+            })
             .or(match &tailscale {
                 _ if !route_on || connect_only => None,
                 Tailscale::Missing => Some(RouteProblem::NoTailscale),
@@ -1916,17 +2290,26 @@ impl Node {
             None => {}
         }
         // The questions team of the vault, on this node or elsewhere.
-        let membership = {
+        let (membership, own) = {
             let guard = lock(vault);
-            guard
-                .as_ref()
-                .filter(|vault| !vault.is_locked())
-                .and_then(|vault| crate::relay::membership::questions_membership(vault).ok())
-                .flatten()
+            let open = guard.as_ref().filter(|vault| !vault.is_locked());
+            (
+                open.and_then(|vault| {
+                    crate::relay::membership::questions_membership(vault)
+                        .ok()
+                        .flatten()
+                }),
+                open.and_then(|vault| self.own_questions_team(vault))
+                    .is_some(),
+            )
         };
         let Some(membership) = membership else {
             return status;
         };
+        // The next start keeps the origin of the team.
+        if own && !status.running && status.origin.is_some() {
+            status.origin = Some(membership.relay_url.clone());
+        }
         // A node with only the Connect route pairs with its own origin (plan s7 unit M5).
         let connect_origin = lock(&self.running)
             .as_ref()
@@ -2164,6 +2547,8 @@ impl Node {
         let shared = self
             .shared()
             .ok_or_else(|| error("node_stopped", "The node is not running."))?;
+        // The team of an earlier directory of this node, which the new one replaces.
+        let mut lost: Option<String> = None;
         match found {
             (Some(mut membership), _) if questions_team::on_node(&membership, &origin) => {
                 let team = NodeTeamId(membership.team_id.clone());
@@ -2172,14 +2557,8 @@ impl Node {
                     return Ok(membership);
                 }
                 // The node lost the team (its directory is new): the membership names
-                // nothing. It goes, and a new team takes its place.
-                let mut guard = lock(vault);
-                if let Some(open) = guard
-                    .as_mut()
-                    .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
-                {
-                    let _ = crate::relay::membership::disable_questions(open);
-                }
+                // nothing. A new team takes its place in one vault step, below.
+                lost = Some(membership.team_id);
             }
             (Some(_), _) => {
                 return Err(error(
@@ -2221,8 +2600,19 @@ impl Node {
             .as_mut()
             .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
             .ok_or_else(|| error("vault_locked", "The vault was locked."))?;
-        crate::relay::membership::adopt_node_team(open, &membership, device_name)
-            .map_err(questions_team::sync_error)?;
+        match lost {
+            Some(old) => crate::relay::membership::move_questions_to_node(
+                open,
+                &membership,
+                &old,
+                device_name,
+            )
+            .map(drop),
+            None => {
+                crate::relay::membership::adopt_node_team(open, &membership, device_name).map(drop)
+            }
+        }
+        .map_err(questions_team::sync_error)?;
         Ok(membership)
     }
 
@@ -2235,6 +2625,23 @@ impl Node {
         &self,
         vault: &SharedVault,
     ) -> Result<(QuestionsClient, LinkCode), NodeError> {
+        let (client, url, name) = self.pairing_client(vault, None)?;
+        let link = client
+            .create_link()
+            .and_then(|code| code.for_origin(&url, Some(&name)))
+            .map_err(questions_team::sync_error)?;
+        Ok((client, link))
+    }
+
+    /// The client of this Mac's device in the questions team of the open vault on this
+    /// node, and what its pairing codes name: the node origin with the pin and the
+    /// alternatives of now, `tunnel` as the last alternative (node-pairing-v1 section 7a),
+    /// and the node name. No relay call.
+    pub fn pairing_client(
+        &self,
+        vault: &SharedVault,
+        tunnel: Option<crate::sync::TunnelRoute>,
+    ) -> Result<(QuestionsClient, crate::sync::RelayUrl, String), NodeError> {
         let (origin, name, epoch) = self.route_info()?;
         let mut membership = {
             let guard = lock(vault);
@@ -2259,9 +2666,10 @@ impl Node {
         self.take_route_trust(vault, epoch, &mut membership)?;
         let client =
             QuestionsClient::from_membership(&membership).map_err(questions_team::sync_error)?;
-        let link = questions_team::device_link(&client, &membership, Some(&name))
+        let url = crate::sync::membership_relay_url(&membership)
+            .and_then(|url| url.with_tunnel(tunnel))
             .map_err(questions_team::sync_error)?;
-        Ok((client, link))
+        Ok((client, url, name))
     }
 
     /// Revoke a device of the questions team of the open vault on this node: its tokens
@@ -2359,7 +2767,7 @@ impl Node {
     /// "Move approvals to this Mac", step 1 (ADR 0037, Migration; plan D6): a new team of
     /// devices on this node for the questions of the open vault, while they still go
     /// through the hosted relay. Returns the client of this Mac's device in it: the sheet
-    /// shows its pairing link ([`questions_team::device_link`]) and confirms the iPhone
+    /// shows its pairing link (`LinkCode::for_origin`) and confirms the iPhone
     /// with it (a new device key and a new confirmation are unavoidable: identity is per
     /// team, ADR 0019 §4). Then [`Node::finish_move`]. A move that runs is replaced. The
     /// caller passed the owner check for `OwnerAction::EnableRelayQuestions` with the node

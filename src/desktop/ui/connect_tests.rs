@@ -1449,7 +1449,7 @@ fn one_session_for_each_unlock_shared_by_settings_the_sync_and_the_tunnel() {
     assert!(session.slot().lock().unwrap().is_none());
     assert!(matches!(
         tunnel.with_token(&mut |_| Ok(())),
-        Err(Failure::Offline(_))
+        Err(Failure::NotReady)
     ));
     assert!(matches!(live::view(&app).shown, Shown::SignedOut { .. }));
 
@@ -1505,7 +1505,7 @@ fn a_removal_that_the_tunnel_meets_reaches_settings_and_the_sync() {
     connect.revoke(&this.id);
     // The cached token of the refresh is refused at the next call, then the sign-in.
     let result = tunnel.with_token(&mut |_| Err(Failure::Unauthenticated));
-    assert_eq!(result.unwrap_err(), Failure::NoAccount);
+    assert_eq!(result.unwrap_err(), Failure::Removed);
     assert_eq!(
         session.state(),
         SessionState::Removed(ConnectError::Revoked)
@@ -1514,7 +1514,7 @@ fn a_removal_that_the_tunnel_meets_reaches_settings_and_the_sync() {
     assert!(matches!(live::view(&app).shown, Shown::Removed { .. }));
     assert!(app.ui.connect.live.sync_account().is_none());
     assert!(session.signer().is_none());
-    assert_eq!(tunnel.entitled().unwrap_err(), Failure::NoAccount);
+    assert_eq!(tunnel.entitled().unwrap_err(), Failure::Removed);
     assert!(has_key(&app), "nothing is deleted");
     assert!(dir.path().join("data/connect/account.json").exists());
 }
@@ -1915,6 +1915,10 @@ fn linux_connect_texts_name_nothing_of_the_mac() {
     .chain([
         Failure::NoAccount.to_string(),
         Failure::NodeUnknown.to_string(),
+        Failure::NotReady.to_string(),
+        Failure::SignedOut.to_string(),
+        Failure::KeyInOtherVault.to_string(),
+        Failure::Removed.to_string(),
     ])
     .collect();
     for text in TEXTS

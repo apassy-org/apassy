@@ -13,15 +13,15 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 
 | Operation | Request fields | Result |
 | --- | --- | --- |
-| `devices` | None | `{devices, can_add, add_note}`. Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, and `parent`. |
+| `devices` | None | `{devices, can_add, add_note, pair}`. `pair` is what a new pairing can use, see [Pairing routes](#pairing-routes). Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, and `parent`. |
 | `device_remove` | `id`, optional `watches` array of Watch IDs in the same team as the iPhone | `{}`. The vault revokes local trust and changes its question key. A row is `removing` until the relay confirms removal. A failed relay removal shows `not_removed`. Call again with the same ID to retry. This operation uses no owner check. |
-| `pair_start` | `kind`: `iphone` or `watch` | `{pairing, step: "code", expires_at}`. The iPhone route can turn on a hosted questions team after an owner check. The Watch route needs an active questions team and a handoff channel. |
+| `pair_start` | `kind`: `iphone` or `watch`; optional `route`: `this_mac` or `relay` | `{pairing, step: "code", expires_at, via}`. Without `route`, the route of the present team, else `relay`. `via` lists the routes that this code carries: `tailscale` and `connect` for `this_mac`, `relay` for `relay`. The iPhone route can turn on this Mac's node or a hosted questions team after an owner check. With `this_mac` it can block up to 60 seconds after that check. The Watch route needs an active hosted questions team and a handoff channel. |
 | `pair_code` | `pairing` | Secret reply `{link}`. Use `callSecret` and keep the link in erasable bytes for QR rendering. |
-| `pair_status` | `pairing` | `{step, words, device, expires_at, error}`. The device, when present, has `name` and `kind`. |
+| `pair_status` | `pairing` | `{step, words, device, expires_at, error, via}`. The device, when present, has `name` and `kind`. |
 | `pair_confirm` | `pairing` | `{}`. The owner confirms the six words for this device. The relay confirms the device, then accepts its encrypted keys. |
 | `pair_refuse` | `pairing` | `{}`. Refuse the device that shows the words. |
-| `pair_cancel` | `pairing` | `{}`. Close the session and erase the code. |
-| `pair_new_code` | `pairing` | The same result as `pair_start`, with a new session ID. |
+| `pair_cancel` | Optional `pairing` | `{}`. Close the session and erase the code. Without `pairing`, end a `pair_start` or `pair_new_code` that waits: that call then answers `cancelled`. It is never `busy`. |
+| `pair_new_code` | `pairing` | The same result as `pair_start` on the same route, with a new session ID. With `this_mac` it can wait for the node again. |
 | `sync` | None | `{vaults, current}`. Each row has `id`, `name`, `kind`, `place`, `status`, `tag`, `text`, `at`, `since`, and `can_sync_now`. `current` is the ID of the vault that is open in the app, also while it is locked, or `null`. Find the open vault's row by this ID, never by its name. |
 | `sync_now` | `vault` | `{}`. Sync the unlocked open vault through its current place. A folder sync runs in the call. A relay or Connect sync starts the next round of the sync worker at once, also after a failure, and returns without waiting for the network; the row shows the result. A round of an earlier vault session never sets the row. Errors: `locked`, `changed`, and `unavailable` for `store_deleted`. |
 | `sync_passphrase` | `vault`, `passphrase` | `{}`. Use the new passphrase when the unlocked vault reports `needs_passphrase`. |
@@ -34,6 +34,48 @@ An operation in the relay confirmation or handoff step can return `busy` on canc
 or replacement. The owner checks have subject `devices` and can use the global
 Touch ID window. Subscribe to owner checks before you call an operation that needs
 one.
+
+### Pairing routes
+
+`pair` is `{team, routes, watch, reason, text}`. It reads the vault and small files only: it makes
+no network call and says nothing about Tailscale or Apassy Connect.
+
+- `team` is where the questions team of the vault is now: `this_mac` (the node of this Mac),
+  `relay` (the Apassy relay), or null.
+- `routes` are the routes that a new iPhone can take, `this_mac` before `relay`. A core without a
+  node never lists `this_mac`.
+- `watch` is true when an Apple Watch can pair. It needs the relay.
+- `reason` says why a route is missing, and `text` is its text. Both are null when nothing is
+  missing.
+
+`can_add` is true when `routes` has an entry. `add_note` is `text` when it has none, else null.
+The first row that matches applies:
+
+| Vault | `team` | `routes` | `watch` | `reason` |
+| --- | --- | --- | --- | --- |
+| The questions team is one that this Mac is not in, or is on the node of another computer | null | none | false | `other_mac` |
+| The same, but the team is the one that this Mac's own unfinished setup made | null | `relay` | false | null |
+| This Mac was removed from the team | null | none | false | `removed_here` |
+| Own node, with paired devices | `this_mac` | `this_mac` | false | `remove_first` |
+| Own node, a removal is not confirmed | `this_mac` | `this_mac` | false | `removing` |
+| Own node, only this Mac | `this_mac` | `this_mac`, `relay` | false | null |
+| Relay, a removal is not confirmed | `relay` | `relay` | true | `removing` |
+| Relay, with paired devices | `relay` | `relay` | true | `remove_first` |
+| Relay, only this Mac, with or without vault sync | `relay` | `this_mac`, `relay` | true | null |
+| No team | null | `this_mac`, `relay` | false | null |
+
+A team with a paired device never changes its route. The relay stays a choice.
+
+`pair_start` with `this_mac` checks first that the route can work. A dead end asks for no Touch
+ID. Then the owner permits it (`PairWithThisMac`); the core skips this check when the team is
+on this node already and the direct connection is on. Then the node starts and the core makes
+the team, or moves the questions of a relay team that only this Mac is in. Relay sync of the
+vault stays as it is. A failure before that leaves the vault and its settings as they were.
+
+The code names the pinned address of the node ([node-pairing-v1](../node-pairing-v1.md)
+sections 4 and 7a). With Tailscale off it carries the Connect route alone. The address of a
+team never changes, so paired devices stay valid. The iPhone needs an account on the same
+Apassy Connect to use the `connect` route.
 
 Sync kinds are `off`, `folder`, `relay`, and `connect`. Sync statuses are `off`,
 `up_to_date`, `syncing`, `waiting`, `needs_passphrase`, `folder_unavailable`,
@@ -60,6 +102,18 @@ The last six come from the engine of a relay or Connect copy, except
 Common errors include `invalid_input`, `no_vault`, `locked`, `cancelled`,
 `owner_check_failed`, `changed`, `expired`, `unavailable`, `busy`,
 `wrong_passphrase`, `io`, and `network`.
+
+`pair_start` and `pair_new_code` can also return these codes. Show the message. It never
+contains a link, a token, a key, an address, or an account ID.
+
+| Code | Message |
+| --- | --- |
+| `connect_setup` | Turn on Tailscale, or set up Apassy Connect. |
+| `no_route` | "Turn on Tailscale." and why Apassy Connect cannot replace it: no plan, signed out, no answer, too many Macs, the key is in another vault, this Mac was removed, or not accepted. |
+| `start_failed` | Why the node of this Mac did not start. |
+| `start_timeout` | This Mac did not get ready in time. Try again. |
+| `other_mac`, `removed_here`, `remove_first`, `removing` | The `text` of the reason above. |
+| `watch_needs_relay` | An Apple Watch needs the Apassy relay. |
 
 [Fixtures](fixtures/devices.json)
 
