@@ -132,6 +132,38 @@ class ReuseTests(unittest.TestCase):
                 self.runs_of_head(self.draft_run(**changes), self.run)
                 self.assertFalse(self.decision())
 
+    def lose_a_runner(self, number, message):
+        self.responses[f'actions/runs/{number}/jobs?filter=latest&per_page=100'] = {
+            'total_count': 1, 'jobs': [dict(id=7, name='mac-app', status='completed',
+                                            conclusion='cancelled', runner_name='', steps=[])]}
+        self.responses['check-runs/7/annotations?per_page=100'] = [{'message': message}]
+
+    def test_a_draft_run_that_only_got_no_runner_is_ignored(self):
+        self.runs_of_head(self.draft_run(conclusion='failure'), self.run)
+        self.lose_a_runner(11, 'The job was not acquired by Runner of type hosted')
+        self.assertTrue(self.decision())
+        self.lose_a_runner(11, 'The run was canceled by @someone.')
+        self.assertFalse(self.decision())
+
+    def test_a_full_run_that_got_no_runner_is_no_evidence(self):
+        self.run['conclusion'] = 'failure'
+        self.lose_a_runner(12, 'The job was not acquired by Runner of type hosted')
+        self.assertFalse(self.decision())
+
+    def test_evidence_of_an_earlier_attempt_counts_after_a_rerun_of_failed_jobs(self):
+        self.run['run_attempt'] = 4
+        self.assertTrue(self.decision())
+
+    def test_the_newest_evidence_counts_after_a_rerun_of_all_jobs(self):
+        listing = self.responses['actions/runs/12/artifacts?per_page=100']
+        listing['artifacts'].append(dict(self.artifact, id=55, name='ci-tested-tree-12-1'))
+        listing['total_count'] = 2
+        self.assertTrue(self.decision())
+
+    def test_evidence_of_a_later_attempt_is_refused(self):
+        self.run['run_attempt'] = 1
+        self.assertFalse(self.decision())
+
     def test_two_full_runs_of_the_same_head_are_ambiguous(self):
         other = dict(copy.deepcopy(self.run), id=13)
         self.responses['actions/runs/13/artifacts?per_page=100'] = {
