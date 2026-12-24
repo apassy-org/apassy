@@ -92,9 +92,9 @@ struct R9VaultTransferView: View {
     @ViewBuilder private var leading: some View {
         switch stage {
         case .choose:
-            Button("Back", systemImage: "chevron.backward", action: onBack)
+            R9BackButton(action: onBack)
         case .review:
-            Button("Back", systemImage: "chevron.backward") { Task { await service.cancel() } }
+            R9BackButton { Task { await service.cancel() } }
                 .disabled(isMoving)
         case .finished, .failed: EmptyView()
         }

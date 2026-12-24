@@ -123,14 +123,30 @@ struct R9CloseButton: ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Button(action: action) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(R9.fg)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(R9.mut)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(.rect)
             }
             .accessibilityLabel(label)
         }
         .sharedBackgroundVisibility(.hidden)
+    }
+}
+
+/// Back, at the left of the title of a sheet, in the look of `R9CloseButton`.
+struct R9BackButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.backward")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(R9.mut)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .accessibilityLabel("Back")
     }
 }
 
@@ -223,6 +239,10 @@ struct R9Segments<Value: Hashable>: View {
 struct R9RowIcon: View {
     let symbol: String
     var color = R9.mut
+    /// Between the icon and the name of the row.
+    static let spacing: CGFloat = 9
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 14.5
+    @ScaledMetric(relativeTo: .body) private var column: CGFloat = 18
 
     init(_ symbol: String, color: Color = R9.mut) {
         self.symbol = symbol
@@ -230,12 +250,48 @@ struct R9RowIcon: View {
     }
 
     var body: some View {
-        // Small: "person.2" is then not wider than the frame, so the names of the rows are in one line.
         Image(systemName: symbol)
-            .imageScale(.small)
+            .font(.system(size: size))
             .foregroundStyle(color)
-            .frame(minWidth: 24)
+            // One width for all: "person.2" is wider than the others, and the names stay in one line.
+            .frame(width: column)
             .accessibilityHidden(true)
+    }
+}
+
+/// The arrow of the design at the end of a row: small, in the middle of 16 points.
+struct R9Arrow: View {
+    var isExpanded = false
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 10.5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: "chevron.forward")
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(R9.mut)
+            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isExpanded)
+            .frame(minWidth: 16)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The symbol and the text of a button. In a list row, `Label` gives the symbol a size of its own.
+struct R9ButtonLabel: View {
+    let title: String
+    let symbol: String
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 13
+
+    init(_ title: String, symbol: String) {
+        self.title = title
+        self.symbol = symbol
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).font(.system(size: size, weight: .medium)).accessibilityHidden(true)
+            Text(verbatim: title)
+        }
     }
 }
 
@@ -247,10 +303,7 @@ struct R9LinkLabel<Content: View>: View {
     var body: some View {
         HStack(spacing: 8) {
             content().frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "chevron.forward")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(R9.mut)
-                .accessibilityHidden(true)
+            R9Arrow()
         }
     }
 }
@@ -270,11 +323,7 @@ struct R9DisclosureStyle: DisclosureGroupStyle {
                 } label: {
                     HStack(spacing: 8) {
                         configuration.label.frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: "chevron.forward")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(R9.mut)
-                            .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
-                            .accessibilityHidden(true)
+                        R9Arrow(isExpanded: configuration.isExpanded)
                     }
                     .contentShape(.rect)
                 }

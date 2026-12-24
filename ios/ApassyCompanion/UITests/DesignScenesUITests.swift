@@ -20,6 +20,8 @@ final class DesignScenesUITests: XCTestCase {
     private func capture(_ app: XCUIApplication, _ scene: String, line: UInt = #line) {
         for name in ["dark", "light"] {
             XCTAssertTrue(app.setAppearance(dark: name == "dark"), "\(scene) is not \(name)", line: line)
+            // The glass of the buttons and the status bar change their look after the surface.
+            _ = app.otherElements["appearance.never"].waitForExistence(timeout: 0.7)
             // As PNG: the exact pixels, under the name of the design.
             let picture = XCTAttachment(data: app.screenshot().pngRepresentation, uniformTypeIdentifier: "public.png")
             picture.name = "\(scene)-\(name)"

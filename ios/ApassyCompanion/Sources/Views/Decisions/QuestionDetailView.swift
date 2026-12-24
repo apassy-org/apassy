@@ -145,7 +145,7 @@ struct QuestionDetailView: View {
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
             }
-            DecisionButtonRow {
+            DecisionDenyRow {
                 Button(role: .destructive) { answer(bar.deny, question) } label: {
                     Text(DecisionWords.label(bar.deny, card: card))
                 }

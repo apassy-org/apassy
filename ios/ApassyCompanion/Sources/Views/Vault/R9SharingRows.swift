@@ -43,7 +43,7 @@ struct R9SharingArtIdentity<Art: View>: View {
             }
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
@@ -69,6 +69,8 @@ struct R9VaultTile: View {
 struct R9SharingItemIdentity: View {
     let row: ItemRow
     let detail: String
+    /// 15 points above and below the tile: a list row has 8 of them.
+    var margin: CGFloat = 7
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .headline) private var titleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 14
@@ -91,7 +93,7 @@ struct R9SharingItemIdentity: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, margin)
         .accessibilityElement(children: .combine)
     }
 }
@@ -167,11 +169,8 @@ struct R9SharingLinkRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: link.root == .folder ? "folder" : "link")
-                .foregroundStyle(R9.mut)
-                .frame(minWidth: 24)
-                .accessibilityHidden(true)
+        HStack(spacing: R9RowIcon.spacing) {
+            R9RowIcon(link.root == .folder ? "folder" : "link")
             let layout =
                 typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -236,11 +235,8 @@ struct R9SharingState: View {
     let message: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: symbol)
-                .foregroundStyle(R9.mut)
-                .frame(minWidth: 24)
-                .accessibilityHidden(true)
+        HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
+            R9RowIcon(symbol)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).foregroundStyle(R9.fg)
                 Text(message).font(.subheadline).foregroundStyle(R9.mut)
@@ -256,8 +252,8 @@ struct R9SharingProgress: View {
     let title: String
 
     var body: some View {
-        HStack(spacing: 12) {
-            ProgressView().frame(minWidth: 24)
+        HStack(spacing: R9RowIcon.spacing) {
+            ProgressView().frame(minWidth: 18)
             Text(title).foregroundStyle(R9.mut)
         }
         .accessibilityElement(children: .combine)

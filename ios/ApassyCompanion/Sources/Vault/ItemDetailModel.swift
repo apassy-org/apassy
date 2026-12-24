@@ -494,6 +494,10 @@ extension ItemDetail {
             }
             rows.append(issuer)
         }
+        // The order on the card: the number, the name, then the date.
+        if template == .card, let index = parts.firstIndex(where: { $0.field.label == "Cardholder" }) {
+            parts.insert(parts.remove(at: index), at: 0)
+        }
         if template != .file, let main { rows.append(main) }
         return rows + parts + rest.map { ItemDetailRow(field: $0) }
     }

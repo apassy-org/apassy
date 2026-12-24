@@ -20,7 +20,8 @@ struct R9LibraryRow: View {
                     trailing: R9.inset))
             .listRowBackground(R9.bg)
             .listRowSeparatorTint(R9.stroke)
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+            // 16 points from the edge, as at the other end.
+            .alignmentGuide(.listRowSeparatorLeading) { _ in -4 }
     }
 
     @ViewBuilder
@@ -108,11 +109,7 @@ struct FolderListRow: View {
             } label: {
                 HStack(spacing: 8) {
                     label
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(R9.mut)
-                        .rotationEffect(.degrees(expansion.wrappedValue ? 90 : 0))
-                        .accessibilityHidden(true)
+                    R9Arrow(isExpanded: expansion.wrappedValue)
                 }
                 .contentShape(.rect)
             }
@@ -133,7 +130,7 @@ struct FolderListRow: View {
         let large = dynamicTypeSize.isAccessibilitySize
         return HStack(spacing: 11) {
             R9FolderArt()
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(folder.name)
                     .font(.system(size: titleSize, weight: .medium))
                     .foregroundStyle(R9.fg)

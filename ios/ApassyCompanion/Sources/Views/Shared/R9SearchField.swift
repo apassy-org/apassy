@@ -77,7 +77,7 @@ struct R9SearchField: View {
         }
         .padding(.leading, 13)
         .padding(.trailing, text.isEmpty ? 13 : 0)
-        .background(R9.raised, in: shape)
+        .background(isActive ? R9.panel : R9.raised, in: shape)
         .overlay {
             shape.strokeBorder(isActive ? R9.outline : .clear, lineWidth: 1).allowsHitTesting(false)
         }

@@ -141,9 +141,9 @@ private struct R9VaultRowLabel: View {
     let isSelected: Bool
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: R9RowIcon.spacing) {
             if let dot {
-                R9VaultDot(index: dot).frame(minWidth: 24)
+                R9VaultDot(index: dot).frame(minWidth: 18)
             } else {
                 R9RowIcon(symbol)
             }

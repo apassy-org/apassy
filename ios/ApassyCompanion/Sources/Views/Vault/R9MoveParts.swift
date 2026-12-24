@@ -50,7 +50,7 @@ struct R9MovePaths: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             Text(verbatim: title).font(.subheadline).foregroundStyle(R9.mut)
             ForEach(paths, id: \.self) { path in
                 let layout =

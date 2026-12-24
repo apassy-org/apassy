@@ -23,7 +23,7 @@ struct R9TransferReview: View {
         VStack(alignment: .leading, spacing: 0) {
             // The confirmed name is the one of the preview: a sync can rename the row meanwhile.
             if let row, row.title == preview.title {
-                R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row))
+                R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row), margin: 15)
             } else {
                 R9Identity(symbol: kind.symbol, title: R9TransferText.title(preview), subtitle: kind.label)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -212,11 +212,11 @@ private struct TransferNoteRow: View {
 
     var body: some View {
         TransferRow {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
+            HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
                 Image(systemName: symbol)
-                    .modifier(TransferFont(.body))
+                    .modifier(TransferFont(.detail))
                     .foregroundStyle(color)
-                    .frame(minWidth: 24)
+                    .frame(minWidth: 18)
                     .accessibilityLabel(spoken ?? "")
                     .accessibilityHidden(spoken == nil)
                 VStack(alignment: .leading, spacing: 2) {

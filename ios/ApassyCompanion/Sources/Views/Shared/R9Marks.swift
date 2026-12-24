@@ -50,7 +50,7 @@ struct R9AvatarStack: View {
     @Environment(\.r9Surface) private var surface
 
     var body: some View {
-        HStack(spacing: -6) {
+        HStack(spacing: -10) {
             ForEach(Array(names.prefix(3).enumerated()), id: \.offset) { _, name in
                 R9Avatar(name: name, size: 26)
                     .padding(2)

@@ -89,7 +89,8 @@ struct R9LibraryList: View {
                     }
                 )
                 .padding(.horizontal, R9.inset)
-                .padding(.vertical, 8)
+                .padding(.top, 5)
+                .padding(.bottom, 8)
                 .transition(.opacity)
             }
         }
@@ -280,7 +281,8 @@ private struct R9LibraryFilterBar: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, R9.inset)
-        .padding(.trailing, onOptions == nil ? R9.inset : 8)
+        // The icon is in the middle of 44 points, below the "+" of the bar.
+        .padding(.trailing, onOptions == nil ? R9.inset : 18)
     }
 
     private var typeLabel: String {
@@ -309,9 +311,7 @@ private struct R9LibraryFilterBar: View {
                 Text(typeLabel)
                     .font(.system(size: typeSize, weight: .medium))
                     .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(R9.mut)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
             }
             .foregroundStyle(filter.narrows ? R9.link : R9.fg)
             .frame(minHeight: 44)

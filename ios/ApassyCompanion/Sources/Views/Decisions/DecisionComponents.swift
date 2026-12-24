@@ -299,6 +299,7 @@ struct DecisionPurpose: View {
 struct DecisionCommand: View {
     let line: String
     var folder: String?
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 13.5
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -308,13 +309,14 @@ struct DecisionCommand: View {
     }
 
     private func row(_ symbol: String, _ text: String, _ name: String, _ ink: Color) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
             Image(systemName: symbol)
+                .font(.system(size: size))
                 .foregroundStyle(R9.mut)
-                .frame(minWidth: 20)
+                .frame(minWidth: 18)
                 .accessibilityLabel(name)
             Text(verbatim: text)
-                .font(.subheadline.monospaced())
+                .font(.system(size: size, design: .monospaced))
                 .foregroundStyle(ink)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -407,6 +409,40 @@ struct DecisionButtonRow<Content: View>: View {
     }
 }
 
+/// "Deny" has a third of the width and "Deny with comment" the rest, as their texts need it.
+struct DecisionDenyRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(Columns())
+        layout { content() }
+    }
+
+    private struct Columns: Layout {
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 0)).width
+            let heights = zip(subviews, widths(width, subviews.count)).map { view, width in
+                view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+            }
+            return CGSize(width: width, height: heights.max() ?? 0)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            var x = bounds.minX
+            for (view, width) in zip(subviews, widths(bounds.width, subviews.count)) {
+                view.place(
+                    at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: width, height: bounds.height))
+                x += width
+            }
+        }
+
+        private func widths(_ total: CGFloat, _ count: Int) -> [CGFloat] {
+            count == 2 ? [total / 3, total * 2 / 3] : Array(repeating: total / CGFloat(max(count, 1)), count: count)
+        }
+    }
+}
+
 /// An answer without a surface, as "Deny" under the main answer: red with the `.destructive` role.
 struct DecisionTextButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
@@ -417,7 +453,7 @@ struct DecisionTextButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.body)
+                .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(configuration.role == .destructive ? R9.bad : R9.mut)
                 .padding(.horizontal, 8)

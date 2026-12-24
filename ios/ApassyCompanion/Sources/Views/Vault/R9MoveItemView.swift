@@ -27,7 +27,7 @@ struct R9MoveItemView: View {
                 .toolbar {
                     if review != nil {
                         ToolbarItem(placement: .topBarLeading) {
-                            Button("Back", systemImage: "chevron.backward") { model.back() }
+                            R9BackButton { model.back() }
                                 .disabled(model.isWorking)
                         }
                         .sharedBackgroundVisibility(.hidden)
@@ -199,31 +199,36 @@ private struct R9MoveDestinationRow: View {
     let select: () -> Void
 
     var body: some View {
-        Button(action: select) {
-            HStack(spacing: 12) {
-                Image(systemName: "folder")
-                    .foregroundStyle(isSelected ? R9.link : R9.mut)
-                    .frame(minWidth: 24)
-                    .accessibilityHidden(true)
+        if choice.isCurrent {
+            // No button: a disabled one is too pale to read.
+            row.accessibilityElement(children: .combine)
+        } else {
+            Button(action: select) { row.contentShape(.rect) }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+        }
+    }
+
+    private var row: some View {
+        HStack(spacing: R9RowIcon.spacing) {
+            Group {
+                R9RowIcon("folder", color: isSelected ? R9.link : R9.fg)
                 Text(verbatim: choice.title)
-                    .foregroundStyle(choice.isCurrent ? R9.mut : R9.fg)
+                    .foregroundStyle(R9.fg)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if choice.isCurrent {
-                    Text("Current").font(.subheadline).foregroundStyle(R9.mut)
-                } else if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(R9.link)
-                        .accessibilityHidden(true)
-                }
             }
-            .frame(minHeight: 40)
-            .contentShape(.rect)
+            .opacity(choice.isCurrent ? 0.7 : 1)
+            if choice.isCurrent {
+                Text("Current").font(.subheadline).foregroundStyle(R9.mut)
+            } else if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(R9.link)
+                    .accessibilityHidden(true)
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(choice.isCurrent)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .frame(minHeight: 40)
     }
 }
 

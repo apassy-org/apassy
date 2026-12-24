@@ -351,7 +351,7 @@ struct ItemRowView: View {
         let large = dynamicTypeSize.isAccessibilitySize
         HStack(spacing: 11) {
             ProviderTile(item)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     title
                         .lineLimit(large ? nil : 1)
@@ -559,12 +559,14 @@ enum SecretText {
 
 /// The dots of a hidden secret. VoiceOver reads "hidden".
 struct HiddenSecret: View {
+    /// On a line of its own, below the name.
+    var isLarge = false
     @ScaledMetric(relativeTo: .body) private var size: CGFloat = 15
 
     var body: some View {
-        Text(verbatim: String(repeating: "·", count: 12))
-            .font(.system(size: size, weight: .bold))
-            .tracking(2.2)
+        Text(verbatim: String(repeating: "·", count: isLarge ? 12 : 10))
+            .font(.system(size: isLarge ? size * 1.2 : size, weight: .bold))
+            .tracking(isLarge ? 3 : 2.2)
             .lineLimit(1)
             .foregroundStyle(R9.mut)
             .accessibilityLabel("hidden")

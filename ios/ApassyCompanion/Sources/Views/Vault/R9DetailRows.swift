@@ -36,10 +36,10 @@ struct R9DetailHeader: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             if let environment = CredentialLooks.environmentCap(detail) {
-                EnvironmentMark(label: environment.label, isProduction: environment.red, size: 14).fixedSize()
+                EnvironmentMark(label: environment.label, isProduction: environment.red, size: 13).fixedSize()
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 7)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -71,10 +71,9 @@ struct R9DetailLinkLabel: View {
     /// Nil for a row that opens a menu or a sheet.
     var isExpanded: Bool?
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: R9RowIcon.spacing) {
             R9RowIcon(symbol, color: ink)
             let layout =
                 typeSize.isAccessibilitySize
@@ -91,17 +90,12 @@ struct R9DetailLinkLabel: View {
                 if !people.isEmpty { R9AvatarStack(names: people) }
                 if !value.isEmpty {
                     Text(verbatim: value)
-                        .font(.subheadline)
+                        .modifier(R9SmallText())
                         .foregroundStyle(R9.mut)
                         .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
                 }
             }
-            Image(systemName: "chevron.forward")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(R9.mut)
-                .rotationEffect(.degrees(isExpanded == true ? 90 : 0))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isExpanded)
-                .accessibilityHidden(true)
+            R9Arrow(isExpanded: isExpanded == true)
         }
         .frame(minHeight: 40)
         .contentShape(.rect)
@@ -150,6 +144,20 @@ struct R9DetailIconButton: View {
     }
 }
 
+/// The name of a field: 16 points, a little stronger than its value.
+struct R9FieldName: ViewModifier {
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 16
+
+    func body(content: Content) -> some View { content.font(.system(size: size, weight: .medium)) }
+}
+
+/// The value at the end of a row and the lines about the use: 14 points.
+struct R9SmallText: ViewModifier {
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 14
+
+    func body(content: Content) -> some View { content.font(.system(size: size)) }
+}
+
 /// How the screen names the fields of an item.
 struct R9DetailFields {
     let detail: ItemDetail
@@ -167,7 +175,14 @@ struct R9DetailFields {
     var primary: [ItemDetailRow] { rows.filter(isPrimary) }
 
     /// Plain facts about the item, below the last use.
-    var secondary: [ItemDetailRow] { rows.filter { !isPrimary($0) } }
+    var secondary: [ItemDetailRow] { rows.filter { !isPrimary($0) && !isFileName($0) } }
+
+    /// The protected name of a stored file, below its other facts.
+    var fileName: [ItemDetailRow] { rows.filter(isFileName) }
+
+    private func isFileName(_ row: ItemDetailRow) -> Bool {
+        detail.template == .file && row.part != nil && row.field.secret
+    }
 
     private func isPrimary(_ row: ItemDetailRow) -> Bool {
         if detail.template == .file { return row.part != nil && !row.field.secret }

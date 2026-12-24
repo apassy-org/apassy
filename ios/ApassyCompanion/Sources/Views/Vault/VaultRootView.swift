@@ -137,7 +137,7 @@ private struct PlaceRow: View {
     var count: Int?
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: R9RowIcon.spacing) {
             R9RowIcon(symbol)
             Text(title).foregroundStyle(R9.fg)
             Spacer(minLength: 4)

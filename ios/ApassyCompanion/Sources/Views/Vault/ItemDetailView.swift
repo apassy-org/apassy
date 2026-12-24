@@ -113,8 +113,9 @@ struct ItemDetailView: View {
                         rows(fields.primary, of: detail, fields)
                         if detail.template == .file {
                             if let added = VaultText.date(detail.row.addedAt) {
-                                LabeledContent("Added") { Text(added, format: .dateTime.day().month().year()) }
+                                addedRow(added)
                             }
+                            rows(fields.fileName, of: detail, fields)
                             R9DetailFileActions(model: model) { choosesExportFolder = true }
                         }
                         if let passkey = detail.passkey { passkeyRows(passkey) }
@@ -178,6 +179,18 @@ struct ItemDetailView: View {
                     note: fields.note(of: row.field), row: row, isCompact: fields.isCompact)
             }
         }
+    }
+
+    /// As the facts of the file above it.
+    private func addedRow(_ date: Date) -> some View {
+        HStack(spacing: 12) {
+            Text("Added").modifier(R9FieldName())
+            Spacer(minLength: 0)
+            Text(date, format: .dateTime.day().month().year())
+        }
+        .foregroundStyle(R9.fg)
+        .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 
     /// The name of the folder for the header; nil for none and for several.
@@ -275,13 +288,13 @@ struct ItemDetailView: View {
             Button {
                 showsAgentAccess.toggle()
             } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
                     R9RowIcon("checkmark.shield")
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Agent access  \(Text(agentSummary(detail)).foregroundStyle(R9.fg))")
                         lastUsedText(detail.row)
                     }
-                    .font(.subheadline)
+                    .modifier(R9SmallText())
                     .foregroundStyle(R9.mut)
                     Spacer(minLength: 0)
                 }
@@ -438,11 +451,11 @@ struct ItemDetailView: View {
     }
 
     private func lastUsed(_ row: ItemRow) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: R9RowIcon.spacing) {
             R9RowIcon("clock")
             lastUsedText(row)
         }
-        .font(.subheadline)
+        .modifier(R9SmallText())
         .foregroundStyle(R9.mut)
         // The line below the row is as wide as the row.
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -503,8 +516,8 @@ struct ItemDetailView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { move(detail.row) } label: {
                         HStack(spacing: 7) {
-                            Image("icon-move").resizable().scaledToFit().frame(width: 18, height: 18)
-                            Text("Move…").font(.system(size: 15))
+                            Image("icon-move").resizable().scaledToFit().frame(width: 17, height: 17)
+                            Text("Move…").font(.system(size: 14))
                         }
                         .foregroundStyle(R9.link)
                         .frame(minHeight: 44)
@@ -633,7 +646,7 @@ struct FieldRow: View {
 
     @ViewBuilder
     private var label: some View {
-        Text(verbatim: name).foregroundStyle(R9.fg)
+        Text(verbatim: name).modifier(R9FieldName()).foregroundStyle(R9.fg)
         if let note {
             Text(verbatim: note).font(.footnote).foregroundStyle(R9.mut)
         }
@@ -654,6 +667,20 @@ struct FieldRow: View {
 
     private func shown(_ value: String) -> String { row?.display(value) ?? value }
 
+    /// The value, then what belongs to it: the network of a card stands after its issuer as its mark.
+    private var plainValue: Text {
+        let value = Text(verbatim: shown(field.value ?? "")).foregroundStyle(ink)
+        guard let aside = row?.aside, !aside.isEmpty else { return value }
+        let mark = Text(verbatim: aside.uppercased()).font(.subheadline.weight(.heavy)).foregroundStyle(R9.mut)
+        return Text("\(value)  \(mark)")
+    }
+
+    private var spokenValue: String {
+        [shown(field.value ?? ""), row?.aside ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    private var ink: Color { field.role == .website ? R9.link : R9.fg }
+
     /// A short value stands at the right of its name; a key, and large text, go below it.
     private var plainRow: some View {
         let below = field.multiline || typeSize.isAccessibilitySize
@@ -672,9 +699,8 @@ struct FieldRow: View {
                         if field.multiline {
                             KeyBlock(text: field.value ?? "")
                         } else {
-                            Text(verbatim: [shown(field.value ?? ""), row?.aside ?? ""].filter { !$0.isEmpty }
-                                .joined(separator: " · "))
-                                .foregroundStyle(field.role == .website ? R9.link : isCompact ? R9.fg : R9.mut)
+                            plainValue
+                                .accessibilityLabel(spokenValue)
                                 .multilineTextAlignment(below ? .leading : .trailing)
                                 .lineLimit(3)
                         }
@@ -689,6 +715,12 @@ struct FieldRow: View {
             if field.role == .website, let url = VaultText.websiteURL(field.value ?? "") {
                 R9DetailIconButton(symbol: "safari", label: "Open \(VaultText.host(field.value ?? ""))") {
                     openURL(url)
+                }
+            }
+            // The date of a card is typed into forms as often as its number.
+            if row?.part?.format == .month {
+                R9DetailIconButton(symbol: "square.on.square", label: "Copy the \(VaultText.phrase(name))") {
+                    Task { await model.copy(field) }
                 }
             }
         }
@@ -732,7 +764,7 @@ struct FieldRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
-            HiddenSecret()
+            HiddenSecret(isLarge: true)
         }
     }
 
@@ -790,10 +822,11 @@ struct R9DetailPublicKey: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
         VStack(alignment: .leading, spacing: 8) {
             layout {
-                HStack(spacing: 10) {
-                    Image(systemName: "key").foregroundStyle(R9.link).accessibilityHidden(true)
+                HStack(spacing: 9) {
+                    Image("icon-vault").resizable().scaledToFit().frame(width: 20, height: 20)
+                        .foregroundStyle(R9.link).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Public key").foregroundStyle(R9.fg)
+                        Text("Public key").fontWeight(.semibold).foregroundStyle(R9.fg)
                         Text(verbatim: type).font(.subheadline).foregroundStyle(R9.mut)
                     }
                 }
@@ -802,15 +835,12 @@ struct R9DetailPublicKey: View {
                 Button {
                     Task { await model.copy(field) }
                 } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.on.square").accessibilityHidden(true)
-                        Text("Copy public key").fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
-                    }
-                    .font(.body)
-                    .padding(.vertical, 6)
+                    R9ButtonLabel("Copy public key", symbol: "square.on.square")
                 }
-                .buttonStyle(R9SmallButtonStyle())
+                .buttonStyle(R9SecondaryButtonStyle())
+                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
             }
+            .padding(.top, 8)
             if let fingerprint = CredentialLooks.fingerprint(publicKey: field.value ?? "") {
                 HStack(spacing: 8) {
                     Text("Fingerprint").foregroundStyle(R9.mut)

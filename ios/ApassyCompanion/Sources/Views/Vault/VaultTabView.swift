@@ -375,7 +375,7 @@ private struct VaultSelector: View {
                         .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(R9.edge, lineWidth: 1) }
                 }
                 Image(systemName: "chevron.down")
-                    .font(.caption.weight(.medium))
+                    .font(.system(size: 8.5, weight: .semibold))
                     .foregroundStyle(R9.mut)
                     .accessibilityHidden(true)
             }

@@ -27,9 +27,12 @@ struct R9DetailNoteRow: View {
                     typeSize.isAccessibilitySize
                     ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
                 layout {
-                    Label("Protected text", systemImage: "lock")
-                        .foregroundStyle(R9.mut)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock").font(.system(size: 18)).accessibilityHidden(true)
+                        Text("Protected text").font(.subheadline)
+                    }
+                    .foregroundStyle(R9.mut)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if model.working.contains(field.name) { ProgressView() }
                     button("Show note", symbol: "eye") { Task { await model.reveal(field) } }
                         .accessibilityFocused($focus, equals: .show)
@@ -52,8 +55,8 @@ struct R9DetailNoteRow: View {
 
     private func button(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol)
-                .imageScale(.small)
+            R9ButtonLabel(title, symbol: symbol)
+                .font(.callout.weight(.semibold))
                 .frame(minHeight: 44)
                 .contentShape(.rect)
         }
@@ -81,13 +84,13 @@ struct R9DetailFileActions: View {
                     Button {
                         Task { await model.previewFile() }
                     } label: {
-                        Label("Preview", systemImage: "eye").imageScale(.small)
+                        R9ButtonLabel("Preview", symbol: "eye")
                     }
                     .buttonStyle(R9PrimaryButtonStyle())
                     .accessibilityLabel("Preview the file")
                 }
                 Button(action: export) {
-                    Label("Export…", systemImage: "square.and.arrow.down").imageScale(.small)
+                    R9ButtonLabel("Export…", symbol: "square.and.arrow.down")
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
                 .accessibilityLabel("Export the file")
