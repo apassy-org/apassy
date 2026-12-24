@@ -69,9 +69,23 @@ extension XCUIApplication {
         for _ in 0..<(2 * swipes) where !canTap(element) { swipeDown() }
     }
 
-    /// `isHittable` can fail the test for an element far outside the screen, so the frames come first.
+    /// `isHittable` fails the test, and does not return false, for an element without a point to tap:
+    /// one outside the screen, or one that shows only its edge. So the middle must be on the screen first.
     func canTap(_ element: XCUIElement) -> Bool {
-        element.exists && frame.intersects(element.frame) && element.isHittable
+        guard element.exists else { return false }
+        let place = element.frame
+        return frame.contains(CGPoint(x: place.midX, y: place.midY)) && element.isHittable
+    }
+
+    /// Go down in steps shorter than half a screen, without a fling, until `element` can be tapped.
+    /// A fling can jump over a row at the accessibility text sizes.
+    func stepDown(to element: XCUIElement, steps: Int = 15) {
+        let start = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+        let end = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        for _ in 0..<steps {
+            if canTap(element) { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.1)
+        }
     }
 
     // MARK: The vault picker

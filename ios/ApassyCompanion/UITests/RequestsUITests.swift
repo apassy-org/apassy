@@ -181,12 +181,12 @@ final class RequestsUITests: XCTestCase {
 
     private func accessDetail(_ app: XCUIApplication) {
         let row=app.buttons.matching(NSPredicate(format:"label CONTAINS %@", "Synthetic API key")).firstMatch
-        for _ in 0..<10 where !app.canTap(row) { app.swipeUp() }
+        app.stepDown(to: row)
         XCTAssertTrue(row.waitForExistence(timeout:10));row.tap()
         XCTAssertTrue(app.navigationBars["Access request"].waitForExistence(timeout:5))
     }
     private func accessActions(_ app: XCUIApplication) {
-        for _ in 0..<12 where !app.canTap(app.buttons["access.deny"]) { app.swipeUp() }
+        app.stepDown(to: app.buttons["access.deny"])
         XCTAssertTrue(app.buttons["access.deny"].isHittable)
     }
     func testAccessDenyIsSeparateFromExecutionAndHistoryIsReadOnly() {
