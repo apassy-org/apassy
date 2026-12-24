@@ -290,6 +290,21 @@ impl PendingRecovery {
     }
 }
 
+/// The public keys of the creation, the recovery and the join that wait beside
+/// `account_file` for an answer of Connect. Nothing is changed.
+pub(super) fn pending_keys(account_file: &Path) -> Vec<String> {
+    [
+        PendingCreation::path(account_file),
+        PendingRecovery::path(account_file),
+        PendingJoinFile::path(account_file),
+    ]
+    .iter()
+    .filter_map(|path| fs::read(path).ok())
+    .filter_map(|text| serde_json::from_slice::<serde_json::Value>(&text).ok())
+    .filter_map(|pending| Some(pending.get("public_key")?.as_str()?.to_owned()))
+    .collect()
+}
+
 /// Whether the account file `account_file` has a recovery of this device beside it that
 /// Connect did not answer ([`ConnectAccount::resume_recovery`] settles it).
 pub fn has_pending_recovery(account_file: &Path) -> bool {
@@ -708,6 +723,23 @@ pub fn forget_old_account_file(
         Err(_) => forget_this_device(store, path),
         Ok(_) => Err(ConnectError::Invalid),
     }
+}
+
+/// Forget an account whose key is in a vault that the owner no longer has
+/// ([`ConnectError::KeyInOtherVault`]), after a fresh owner check for
+/// [`OwnerAction::ForgetOldConnectAccount`] in the vault session `epoch`. Connect still
+/// lists this device, so it is never done without the owner. The proof is used up.
+pub fn forget_without_key(
+    store: &dyn DeviceKeyStore,
+    path: &Path,
+    proof: OwnerProof,
+    epoch: &[u8; 32],
+) -> Result<Forgotten, ConnectError> {
+    proof
+        .check(&OwnerAction::ForgetOldConnectAccount, epoch)
+        .map_err(ConnectError::OwnerCheck)?;
+    drop(proof);
+    forget_this_device(store, path)
 }
 
 /// Remove the vault store rows of `vault` (schema 34, `key_source = 'account'`) of
@@ -3481,6 +3513,8 @@ impl JoinRequest {
         let client = ConnectClient::new(&pending.origin)?;
         let signer = match AccountSigner::open(store)? {
             Some(signer) if signer.public_key_b64u() == pending.public_key => signer,
+            // The key can be in another vault: the join waits for that vault.
+            None if store.missing() != ConnectError::KeyLost => return Err(store.missing()),
             _ => {
                 PendingJoinFile::remove(path);
                 return Ok(None);

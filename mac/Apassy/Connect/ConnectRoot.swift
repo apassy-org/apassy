@@ -299,7 +299,7 @@ struct AccountPane: View {
                 if model.snapshot == nil { await model.reload() }
                 else { await model.refresh() }
             }
-            case .forget: show(.forget)
+            case .forget, .forgetOtherVault: show(.forget)
             case .forgetOld: model.showForgetOld()
             case .choosePlan:
                 show(.plans)

@@ -177,6 +177,7 @@ fn storage<T>(result: Result<T, rusqlite::Error>) -> VaultResult<T> {
 pub(super) fn prepare_adopted(tx: &Transaction<'_>) -> VaultResult<()> {
     storage(tx.execute("DELETE FROM relay_membership", []))?;
     storage(tx.execute("DELETE FROM relay_connect_pending", []))?;
+    storage(tx.execute("DELETE FROM device_secret", []))?;
     Ok(())
 }
 

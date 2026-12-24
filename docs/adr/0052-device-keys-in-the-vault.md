@@ -17,14 +17,21 @@ already proved who they are to Apassy, and the second prompt protected little: t
 1. **One place.** Vault schema 39 adds the local table `device_secret`. It keeps both keys, encrypted
    with the vault. An unlock of Apassy is enough to use them.
 2. **Never synced.** A sync copy has no row and no table, and still uses schema 37. An adopted copy has no row.
-3. **The Keychain keeps one thing:** the key of the Touch ID unlock, which must be outside the vault.
-4. **The move.** The first use reads the Keychain item, writes the copy in the vault, and only then deletes
-   the item. macOS can ask one last time. A cancel changes nothing, and the next unlock tries again.
+3. **The Keychain keeps one key:** the key of the Touch ID unlock, which must be outside the vault. Three
+   settings without a secret and without a prompt also stay there for now: how often Apassy asks for the
+   owner, the auto-lock, and the trusted browser profiles.
+4. **The move.** The first use reads the Keychain item and writes the copy in the vault. The item goes when
+   a later unlock reads that copy. macOS can ask one last time. A cancel changes nothing, and the next unlock
+   tries again.
 5. **Several vaults.** The keys belong to the Mac, so each vault has its copy. A switch from a vault that
-   has the Connect key gives it to the next one; a lock drops a key that waits for a vault. The node gives
-   its key to each vault that starts it while the app runs.
+   has the Connect key gives it to the next one. A key that waits for the next vault goes at a lock, a sleep
+   or a screen lock, and after 5 minutes. The node gives its key to each vault that starts it while the app runs.
 6. **A vault without a key is not a loss.** Connect shows that the key is in another vault. The node does
-   not start (`node_key_in_other_vault`) and is never replaced by an empty one for this reason.
+   not start (`node_key_in_other_vault`) and is never replaced by an empty one for this reason. Only a fresh
+   owner check forgets an account whose key is in another vault.
+7. **Only the right key.** A vault can hold an old key: a backup, or a vault that was closed at a "Forget".
+   The Connect key counts only when the account file, or a step that waits for Connect, names it. The node
+   directory has the hash of its key (`key.id`), and another key never opens or changes the node.
 
 ## Consequences
 

@@ -255,6 +255,10 @@ impl Host {
             .with_vault(|v| v.access_expired())
             .unwrap_or(false);
         let (idle, session, generation) = self.auto_lock.source.take();
+        if session {
+            // A key that waits for the next vault does not outlive a sleep or a screen lock.
+            self.connect_session().drop_carried_key();
+        }
         // A sleep held by the Linux delay inhibitor may go once this pass decided.
         let sleep_held = session;
         let unlocked = fenced || !self.session.is_locked();

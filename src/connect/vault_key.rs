@@ -4,27 +4,32 @@
 //! syncs ([`DeviceSecret::ConnectKey`]). An unlock of Apassy is enough to read it: macOS
 //! asks for nothing.
 //!
-//! One key serves all vaults of the Mac, so each vault that uses the account has a copy:
+//! One key serves all vaults of the Mac, so each vault that uses the account has a copy.
+//! Only the key that the account file names, or a creation, a join or a recovery that
+//! waits beside it, is the key of this Mac. Any other row came with a backup or stayed
+//! after a "Forget", and is never used.
 //!
 //! - **A switch of vaults** carries the key: [`DeviceKeyStore::carry`] takes it from the
 //!   vault that the owner leaves, and the first read in the next vault writes it there. A
-//!   lock drops a carried key ([`DeviceKeyStore::drop_carried`]).
+//!   lock, a sleep and [`CARRY_LIMIT`] end the wait ([`DeviceKeyStore::drop_carried`]).
 //! - **The start screen** has no vault yet. A key that is made there stays in memory until
 //!   a vault opens. If Apassy quits before that, this Mac must join again.
-//! - **A vault without the key** of the account file says so
-//!   ([`ConnectError::KeyInOtherVault`]). The key is not lost.
+//! - **A vault without the key** says so ([`ConnectError::KeyInOtherVault`]). The key is
+//!   not lost.
 //!
-//! Before ADR 0052 the key was a Keychain item. The first read that needs it moves it: the
-//! vault has its copy before the item is deleted. A cancelled macOS prompt changes nothing.
+//! Before ADR 0052 the key was a Keychain item. The first read that needs it copies it into
+//! the vault, and the item goes when a later read finds that copy. A cancelled macOS
+//! prompt changes nothing.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
 use super::ConnectError;
-use super::account::{AccountState, account_file};
+use super::account::{AccountState, account_file, pending_keys};
 use super::device_key::{DeviceKeyError, DeviceKeyStore};
 use crate::broker::SharedVault;
 use crate::sync::DeviceKey;
@@ -32,11 +37,16 @@ use crate::vault::DeviceSecret;
 
 type Key = Zeroizing<Vec<u8>>;
 
+/// How long a key waits for the next vault after a switch.
+const CARRY_LIMIT: Duration = Duration::from_secs(5 * 60);
+
 /// A key in memory that waits for a vault.
 struct Held {
     key: Key,
-    /// It came from a vault that the owner left, not from the start screen.
+    /// It is also in a vault or in the Keychain, so it can go at any time. A key from the
+    /// start screen has no other copy.
     carried: bool,
+    serial: u64,
 }
 
 /// The account device key in the open vault. See the module text.
@@ -47,7 +57,8 @@ pub struct VaultKeyStore {
     old: Option<Arc<dyn DeviceKeyStore>>,
     /// Nothing is left in `old`.
     moved: Arc<AtomicBool>,
-    held: Mutex<Option<Held>>,
+    held: Arc<Mutex<Option<Held>>>,
+    serial: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -58,10 +69,9 @@ fn storage<E>(_: E) -> DeviceKeyError {
     DeviceKeyError::Failed("the vault cannot keep the Connect key".to_owned())
 }
 
-/// Whether `key` is a device key, and the one of the account file when there is one.
-fn fits(key: &Key, expected: Option<&str>) -> bool {
-    DeviceKey::from_pkcs8(key.clone())
-        .is_ok_and(|key| expected.is_none_or(|expected| key.public_key_b64u() == expected))
+/// Whether `key` is one of the keys `expected` of this Mac.
+fn fits(key: &Key, expected: &[String]) -> bool {
+    DeviceKey::from_pkcs8(key.clone()).is_ok_and(|key| expected.contains(&key.public_key_b64u()))
 }
 
 fn delete_old(old: &dyn DeviceKeyStore, moved: &AtomicBool) {
@@ -79,16 +89,21 @@ impl VaultKeyStore {
             account: account_file(dir),
             moved: Arc::new(AtomicBool::new(old.is_none())),
             old,
-            held: Mutex::new(None),
+            held: Arc::default(),
+            serial: AtomicU64::new(0),
         }
     }
 
-    /// The public key that the account file names.
-    fn expected(&self) -> Option<String> {
-        AccountState::load(&self.account)
-            .ok()
-            .flatten()
-            .map(|state| state.public_key)
+    /// The public keys that are the key of this Mac: the one of the account file, else
+    /// those of the steps that wait for an answer of Connect.
+    fn expected(&self) -> Result<Vec<String>, DeviceKeyError> {
+        match AccountState::load(&self.account) {
+            Ok(Some(state)) => Ok(vec![state.public_key]),
+            Ok(None) => Ok(pending_keys(&self.account)),
+            Err(_) => Err(DeviceKeyError::Failed(
+                "the account file cannot be read".to_owned(),
+            )),
+        }
     }
 
     fn is_open(&self) -> bool {
@@ -131,33 +146,53 @@ impl VaultKeyStore {
     }
 
     fn hold(&self, key: Key, carried: bool) {
-        *lock(&self.held) = Some(Held { key, carried });
-    }
-
-    fn clear_old(&self) {
-        if let Some(old) = &self.old {
-            delete_old(old.as_ref(), &self.moved);
+        let serial = self.serial.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.held) = Some(Held {
+            key,
+            carried,
+            serial,
+        });
+        if carried {
+            let held = Arc::downgrade(&self.held);
+            std::thread::spawn(move || {
+                std::thread::sleep(CARRY_LIMIT);
+                if let Some(held) = held.upgrade() {
+                    end_carry(&held, Some(serial));
+                }
+            });
         }
+    }
+}
+
+/// Forget a carried key; with `serial`, only that one.
+fn end_carry(held: &Mutex<Option<Held>>, serial: Option<u64>) {
+    let mut held = lock(held);
+    if held
+        .as_ref()
+        .is_some_and(|held| held.carried && serial.is_none_or(|serial| held.serial == serial))
+    {
+        *held = None;
     }
 }
 
 impl DeviceKeyStore for VaultKeyStore {
     fn read(&self) -> Result<Option<Key>, DeviceKeyError> {
         let was_open = self.is_open();
-        let expected = self.expected();
-        let expected = expected.as_deref();
-        if let Some(key) = self.row()?.filter(|key| fits(key, expected)) {
+        let expected = self.expected()?;
+        if expected.is_empty() {
+            return Ok(None);
+        }
+        if let Some(key) = self.row()?.filter(|key| fits(key, &expected)) {
             *lock(&self.held) = None;
-            if expected.is_some() {
-                self.clear_old();
+            // The copy in the vault opened after the move.
+            if let Some(old) = &self.old {
+                delete_old(old.as_ref(), &self.moved);
             }
             return Ok(Some(key));
         }
         let held = lock(&self.held).as_ref().map(|held| held.key.clone());
-        if let Some(key) = held.filter(|key| fits(key, expected)) {
-            if self.write(&key)? && expected.is_some() {
-                self.clear_old();
-            }
+        if let Some(key) = held.filter(|key| fits(key, &expected)) {
+            self.write(&key)?;
             return Ok(Some(key));
         }
         let old = self
@@ -169,12 +204,10 @@ impl DeviceKeyStore for VaultKeyStore {
         };
         // macOS can ask the owner here: the vault is not held.
         match old.read() {
-            Ok(Some(key)) if fits(&key, expected) => {
-                if self.write(&key)? {
-                    self.clear_old();
-                } else if !was_open {
+            Ok(Some(key)) if fits(&key, &expected) => {
+                if !self.write(&key)? && !was_open {
                     // The start screen: the first vault that opens gets the key.
-                    self.hold(key.clone(), false);
+                    self.hold(key.clone(), true);
                 }
                 Ok(Some(key))
             }
@@ -227,7 +260,12 @@ impl DeviceKeyStore for VaultKeyStore {
     }
 
     fn adopt(&self, pkcs8: &[u8]) {
-        if !matches!(self.write(pkcs8), Ok(true)) {
+        let kept = self
+            .row()
+            .is_ok_and(|row| row.is_some_and(|row| row.as_slice() == pkcs8));
+        if !kept {
+            // The Keychain item goes when a later unlock finds this copy.
+            let _ = self.write(pkcs8);
             return;
         }
         if let Some(old) = self.old.clone() {
@@ -238,19 +276,15 @@ impl DeviceKeyStore for VaultKeyStore {
     }
 
     fn carry(&self) {
-        let expected = self.expected();
-        if let Ok(Some(key)) = self.row()
-            && fits(&key, expected.as_deref())
+        if let (Ok(expected), Ok(Some(key))) = (self.expected(), self.row())
+            && fits(&key, &expected)
         {
             self.hold(key, true);
         }
     }
 
     fn drop_carried(&self) {
-        let mut held = lock(&self.held);
-        if held.as_ref().is_some_and(|held| held.carried) {
-            *held = None;
-        }
+        end_carry(&self.held, None);
     }
 }
 
@@ -320,15 +354,18 @@ mod tests {
         let store = VaultKeyStore::new(vault.clone(), dir.path(), Some(old.clone()));
         let key = store.read().unwrap().expect("the key");
         assert_eq!(row(&vault).as_deref(), Some(key.as_slice()));
-        assert!(!old.has_key(), "deleted after the copy");
+        assert!(old.has_key(), "kept until the copy opened");
         assert_eq!(old.reads(), reads + 1);
         assert!(store.read().unwrap().is_some());
+        assert!(!old.has_key());
         assert_eq!(old.reads(), reads + 1, "no second read");
     }
 
     #[test]
     fn a_cancelled_prompt_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
+        let signer = AccountSigner::open_or_create(&MemoryKeyStore::new()).unwrap();
+        account(dir.path(), &signer);
         let vault = slot(Some(vault(dir.path(), "a.db")));
         let old = Arc::new(Refusing(DeviceKeyError::Cancelled));
         let store = VaultKeyStore::new(vault.clone(), dir.path(), Some(old));
@@ -355,6 +392,8 @@ mod tests {
         assert!(row(&shared).is_some(), "the next vault has its copy");
 
         store.carry();
+        end_carry(&store.held, Some(u64::MAX));
+        assert!(lock(&store.held).is_some(), "the limit of another switch");
         store.drop_carried();
         *lock(&shared) = Some(vault(dir.path(), "c.db"));
         assert!(store.read().unwrap().is_none());
@@ -402,6 +441,33 @@ mod tests {
         assert!(lock(&store.held).is_none());
     }
 
+    /// A backup of another Mac, or a vault that kept the key after a "Forget".
+    #[test]
+    fn a_key_that_nothing_on_this_mac_names_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = slot(Some(vault(dir.path(), "a.db")));
+        let store = VaultKeyStore::new(shared.clone(), dir.path(), None);
+        let earlier = AccountSigner::open_or_create(&store).unwrap();
+        assert!(row(&shared).is_some());
+        assert!(store.read().unwrap().is_none());
+        let signer = AccountSigner::open_or_create(&store).unwrap();
+        assert_ne!(signer.public_key_b64u(), earlier.public_key_b64u());
+        // A step that waits for an answer names its key.
+        let connect = account_file(dir.path());
+        std::fs::create_dir_all(connect.parent().unwrap()).unwrap();
+        std::fs::write(
+            connect.with_file_name("pending-recovery.json"),
+            format!("{{\"public_key\":\"{}\"}}", signer.public_key_b64u()),
+        )
+        .unwrap();
+        assert!(store.read().unwrap().is_some());
+        // An account file that cannot be read decides nothing.
+        store.carry();
+        std::fs::write(&connect, b"{").unwrap();
+        assert!(store.read().is_err());
+        assert!(lock(&store.held).is_some());
+    }
+
     #[test]
     fn a_vault_without_the_key_says_so_and_a_vault_with_it_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,12 +497,17 @@ mod tests {
         account(dir.path(), &signer);
         let key = old.read().unwrap().unwrap();
         let shared = slot(Some(vault(dir.path(), "a.db")));
-        let store = Arc::new(VaultKeyStore::new(shared.clone(), dir.path(), Some(old)));
+        let store = Arc::new(VaultKeyStore::new(
+            shared.clone(),
+            dir.path(),
+            Some(old.clone()),
+        ));
         let session = AccountSession::with(store, dir.path());
         session.offer_key(key.clone());
         assert!(session.open_offered([1; 32]));
         assert_eq!(session.state(), SessionState::Open);
         assert_eq!(row(&shared).as_deref(), Some(key.as_slice()));
+        assert!(old.has_key(), "kept until the copy opened");
     }
 
     #[test]

@@ -25,7 +25,7 @@
   },
   "account_other_vault": {
     "request": {"op": "account"},
-    "response": {"ok": true, "result": {"state": "other_vault", "text": "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need.", "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": null}}
+    "response": {"ok": true, "result": {"state": "other_vault", "text": "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again.", "name": "Test Account", "account_id": "example-account", "checked_at": 1764875000, "plan": null, "devices": [], "recovery": "ok", "group": null, "shared_vaults": 0, "synced_vaults": 0, "only_device": false, "can_recover": false, "flow": null}}
   },
   "account_old": {
     "request": {"op": "account"},

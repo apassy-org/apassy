@@ -4,7 +4,7 @@ use crate::broker::approvals::{OwnerAction, OwnerGate, OwnerProof};
 use crate::connect::{
     AccountState, CheckoutRequest, ConnectAccount, ConnectClient, DeviceKeyStore, DeviceLink,
     DeviceView, Follow, Forgotten, JoinPoll, JoinRequest, TypedRecovery, drop_account_rows,
-    forget_old_account_file, forget_this_device, read_recovery,
+    forget_old_account_file, forget_this_device, forget_without_key, read_recovery,
 };
 use crate::host::owner_prompt::{PromptContext, authorize_prompted};
 use crate::host::sync::controls::sync_before_sign_out;
@@ -631,6 +631,12 @@ impl Worker {
             return;
         };
         if !scope.live(&self.shared) || self.shared.state().file != FileState::Empty {
+            return;
+        }
+        // A step whose key is in another vault waits for that vault, without a failure here.
+        if local.store.missing() == ConnectError::KeyInOtherVault
+            && matches!(local.store.read(), Ok(None))
+        {
             return;
         }
         if !self.suppress_resume && crate::connect::has_pending_join(&local.path) {
@@ -1423,6 +1429,31 @@ impl Worker {
                 let seed = proof.take_window_seed();
                 let forgotten =
                     forget_old_account_file(local.store.as_ref(), &local.path, proof, &epoch)?;
+                if attempt.check().is_ok()
+                    && let Some(seed) = seed
+                {
+                    seed.apply();
+                }
+                forgotten
+            }
+            // Connect did not remove this Mac: only a fresh owner check forgets the account.
+            FileState::Current(_)
+                if self.shared.session.state()
+                    == SessionState::Removed(ConnectError::KeyInOtherVault) =>
+            {
+                let gate = lock(host).owner_gate();
+                let mut proof =
+                    attempt.authorize(&gate, &OwnerAction::ForgetOldConnectAccount, &[])?;
+                local.check_file(&file)?;
+                if self.shared.session.state()
+                    != SessionState::Removed(ConnectError::KeyInOtherVault)
+                {
+                    return Err(DeskError::changed());
+                }
+                attempt.commit()?;
+                let seed = proof.take_window_seed();
+                let forgotten =
+                    forget_without_key(local.store.as_ref(), &local.path, proof, &epoch)?;
                 if attempt.check().is_ok()
                     && let Some(seed) = seed
                 {

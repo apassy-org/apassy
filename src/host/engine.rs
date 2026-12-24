@@ -32,7 +32,7 @@ use crate::connect::{AccountSession, DeviceKeyStore, Follow};
 use crate::native::{Biometry, NativeHelper, owner_lifecycle::OwnerLifecycle};
 use crate::node::backend::NodeBackend;
 use crate::owner::model::ModelResult;
-use crate::owner::owner_store::{ENDED_BY_LOCK, ENDED_BY_QUIT, OwnerSession};
+use crate::owner::owner_store::{ENDED_BY_LOCK, ENDED_BY_QUIT, ENDED_BY_SWITCH, OwnerSession};
 use crate::questions::QuestionsWorker;
 use crate::vaults::Registry;
 
@@ -575,7 +575,6 @@ impl Host {
         // The node records the end of its sessions while the vault is still open.
         self.record_remote_sessions_before_lock();
         self.stop_node();
-        self.connect.drop_carried_key();
         self.lock_ending_runs(ENDED_BY_LOCK)
     }
 
@@ -592,6 +591,9 @@ impl Host {
             questions.forget();
         }
         self.connect.close();
+        if reason != ENDED_BY_SWITCH {
+            self.connect.drop_carried_key();
+        }
         if let Some(mut feed) = self.sync.feed.take() {
             feed.clear(self);
             self.sync.feed = Some(feed);

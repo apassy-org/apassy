@@ -81,7 +81,7 @@ impl State {
             (_, _, SessionState::Removed(ConnectError::KeyInOtherVault)) => (
                 "other_vault",
                 Some(
-                    "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need.",
+                    "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again.",
                 ),
             ),
             (_, _, SessionState::Removed(_)) => (

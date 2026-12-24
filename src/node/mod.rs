@@ -614,7 +614,7 @@ pub struct Node {
     test_loopback: bool,
     moving: Mutex<Option<Move>>,
     /// The key, read once in each app process. It opens metadata only. Each vault that
-    /// starts the node gets its copy ([`KeyStore::share`]).
+    /// starts the node gets its copy.
     key: Mutex<Option<(Zeroizing<String>, KeySource)>>,
     /// Held for the whole of a start: one start at a time, and a stop waits for the start
     /// on its way, so nothing (no Funnel route) is left after the stop returns.
@@ -801,10 +801,21 @@ impl Node {
     fn master_key(&self) -> Result<(NodeSecret, KeySource, bool), NodeError> {
         let mut cached = lock(&self.key);
         if let Some((key, source)) = cached.as_ref() {
-            if let Some(raw) = master_key::raw_key(key) {
-                self.keys.share(&raw);
+            let current = match (self.keys.vault(), master_key::raw_key(key)) {
+                // Only the key of the node that is there now goes into another vault.
+                (Some(vault), Some(raw)) => {
+                    let opens = master_key::opens_node(&self.data_dir, &raw);
+                    if opens {
+                        let _ = vault.store(&raw);
+                    }
+                    opens
+                }
+                _ => true,
+            };
+            if current {
+                return Ok((NodeSecret::new(key.to_string()), *source, false));
             }
-            return Ok((NodeSecret::new(key.to_string()), *source, false));
+            *cached = None;
         }
         let loaded = master_key::open_key(self.keys.as_ref(), &self.data_dir)?;
         *cached = Some((

@@ -1,7 +1,7 @@
 import Foundation
 
 public enum AccountAction: Equatable, Sendable {
-    case unlock, signIn, refresh, forget, forgetOld
+    case unlock, signIn, refresh, forget, forgetOld, forgetOtherVault
     case choosePlan, reopenPayment, checkAgain, manageBilling, newCode, acknowledgeCode, syncAgain
 
     public var title: String {
@@ -11,6 +11,7 @@ public enum AccountAction: Equatable, Sendable {
         case .refresh: "Try Again"
         case .forget: "Forget Account…"
         case .forgetOld: "Forget and Add Again…"
+        case .forgetOtherVault: "I No Longer Have That Vault…"
         case .choosePlan: "Choose a Plan…"
         case .reopenPayment: "Open the Page Again"
         case .checkAgain: "Check Again"
@@ -54,7 +55,7 @@ public extension AccountSnapshot {
         case "other_vault":
             .init(
                 text: "The Apassy Connect key of this Mac is in a vault that is not open.",
-                instruction: "Unlock that vault first, then switch to the one you need.", action: .forget
+                instruction: "Unlock that vault first, then switch to the one you need.", action: .forgetOtherVault
             )
         case "removed":
             .init(

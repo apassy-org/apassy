@@ -180,6 +180,10 @@ struct AccountFlowSheet: View {
             case .forget:
                 Text("Apassy removes the account from this Mac. Vaults stay here.")
                 if model.isForgettingOldAccount { Text("Then add this Mac to the account again.") }
+                if model.snapshot?.state == "other_vault" {
+                    Text("The account still lists this Mac, and its key stays in the other vault. If this is the only device of the account, you need the recovery code to come back.")
+                        .foregroundStyle(R9.bad)
+                }
             }
         }
     }

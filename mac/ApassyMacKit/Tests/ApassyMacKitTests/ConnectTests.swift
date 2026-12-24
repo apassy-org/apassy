@@ -38,7 +38,7 @@ import Testing
     @Test(arguments: [
         ("account_none", nil), ("account_loading", nil), ("account_locked", AccountAction.unlock),
         ("account_signed_out", .signIn), ("account_unreachable", .refresh), ("account_removed", .forget),
-        ("account_other_vault", .forget),
+        ("account_other_vault", .forgetOtherVault),
         ("account_old", .forgetOld), ("account_open", nil), ("account_unsupported", nil),
         ("account_future_state", nil), ("plan_none", .choosePlan), ("plan_pending", .checkAgain),
         ("plan_active", .manageBilling), ("plan_trialing", .manageBilling), ("plan_past_due", .manageBilling),

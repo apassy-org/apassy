@@ -9,8 +9,10 @@
 //! the key seals, so it protects them only by the file modes (`crate::net::sealed_key`,
 //! "What the seal protects").
 //!
-//! One node serves all vaults of the Mac. A vault without the key never starts a new node
-//! in place of the old one: the start fails with `node_key_in_other_vault`.
+//! One node serves all vaults of the Mac. The file [`KEY_ID_FILE`] names its key by a hash,
+//! and a key of another node (an older backup, a node that was moved away) is never used:
+//! it would replace the node certificate. A vault without the right key never starts a new
+//! node in place of the old one: the start fails with `node_key_in_other_vault`.
 //!
 //! A key file that moved into the vault is removed, and a failed removal is an
 //! error, not a success. A plaintext file left beside a protected key (a crash
@@ -41,6 +43,9 @@ use crate::vault::{DeviceSecret, Vault, VaultResult};
 pub const KEYCHAIN_ACCOUNT: &str = "node-master-key";
 /// The file of the key when the Keychain is unavailable, in the node directory.
 pub const KEY_FILE: &str = "master.key";
+/// The hash of the key of this node, in the node directory (the Mac). It is no secret: the
+/// key has 32 random bytes.
+pub const KEY_ID_FILE: &str = "key.id";
 /// The relay file of a node. A new key next to it means the old node cannot be opened.
 const NODE_FILE: &str = "relay.db";
 const KEY_BYTES: usize = 32;
@@ -70,11 +75,9 @@ pub trait KeyStore: Send + Sync {
     fn delete(&self) -> Result<(), KeyStoreError> {
         Ok(())
     }
-    /// The key of the running app opened the node: keep it for the open vault too.
-    fn share(&self, _key: &[u8]) {}
-    /// Whether another place of this kind can hold the key when this one has none.
-    fn has_others(&self) -> bool {
-        false
+    /// This store when it is the open vault: other vaults can hold the key too.
+    fn vault(&self) -> Option<&VaultKeys> {
+        None
     }
 }
 
@@ -108,14 +111,12 @@ impl KeyStore for KeychainStore {
         }
         if state.biometry_changed {
             // The item cannot be read any more: the fingerprints changed. A new node.
-            let _ = self.helper.keychain_delete(KEYCHAIN_ACCOUNT);
             return Err(KeyStoreError::Lost);
         }
         match self.helper.keychain_read(KEYCHAIN_ACCOUNT, READ_REASON) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret.expose().to_vec()))),
             Err(error) if error.code() == Some(HelperErrorCode::NotFound) => Ok(None),
             Err(error) if error.code() == Some(HelperErrorCode::BiometryChanged) => {
-                let _ = self.helper.keychain_delete(KEYCHAIN_ACCOUNT);
                 Err(KeyStoreError::Lost)
             }
             Err(error) => Err(keychain_error(&error)),
@@ -138,7 +139,7 @@ impl KeyStore for KeychainStore {
     }
 }
 
-/// The key in the open vault, moved once from `old` (ADR 0052).
+/// The key in the open vault (ADR 0052). `old` is where the key was before.
 pub struct VaultKeys {
     vault: SharedVault,
     old: Option<Arc<dyn KeyStore>>,
@@ -163,44 +164,15 @@ impl VaultKeys {
 
 impl KeyStore for VaultKeys {
     fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeyStoreError> {
-        if let Some(key) = self.with(|vault| vault.device_secret(DeviceSecret::NodeKey))? {
-            return Ok(Some(key));
-        }
-        let Some(old) = &self.old else {
-            return Ok(None);
-        };
-        // macOS can ask the owner here: the vault is not held.
-        match old.read() {
-            Ok(Some(key)) => {
-                self.store(&key)?;
-                // A failed delete leaves an unused item, never a node without its key.
-                let _ = old.delete();
-                Ok(Some(key))
-            }
-            Ok(None) | Err(KeyStoreError::Unavailable) => Ok(None),
-            Err(error) => Err(error),
-        }
+        self.with(|vault| vault.device_secret(DeviceSecret::NodeKey))
     }
 
     fn store(&self, key: &[u8]) -> Result<(), KeyStoreError> {
         self.with(|vault| vault.set_device_secret(DeviceSecret::NodeKey, key))
     }
 
-    fn share(&self, key: &[u8]) {
-        let _ = self.with(|vault| {
-            let same = vault
-                .device_secret(DeviceSecret::NodeKey)?
-                .is_some_and(|kept| same_key(&kept, key));
-            if same {
-                Ok(())
-            } else {
-                vault.set_device_secret(DeviceSecret::NodeKey, key)
-            }
-        });
-    }
-
-    fn has_others(&self) -> bool {
-        true
+    fn vault(&self) -> Option<&VaultKeys> {
+        Some(self)
     }
 }
 
@@ -522,6 +494,126 @@ fn retire(dir: &Path) -> Result<Option<PathBuf>, NodeError> {
     Ok(Some(lost))
 }
 
+/// The name of `key` in [`KEY_ID_FILE`].
+fn key_id(key: &[u8]) -> String {
+    let mut input = Zeroizing::new(b"apassy-node-key-id v1\0".to_vec());
+    input.extend_from_slice(key);
+    crate::sync::sha256_hex(&input)
+}
+
+/// The name of the key of the node in `dir`; `None` before the key moved into a vault.
+fn read_key_id(dir: &Path) -> Result<Option<String>, NodeError> {
+    match fs::read_to_string(dir.join(KEY_ID_FILE)) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(node_error(
+            "key_failed",
+            "The file key.id of the node cannot be read.",
+        )),
+    }
+}
+
+fn write_key_id(dir: &Path, key: &[u8]) -> Result<(), NodeError> {
+    let failed = |_| {
+        node_error(
+            "key_failed",
+            "The file key.id of the node cannot be written.",
+        )
+    };
+    let new = dir.join("key.id.new");
+    match fs::remove_file(&new) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(failed(error)),
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new)
+        .map_err(failed)?;
+    file.write_all(key_id(key).as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&new, dir.join(KEY_ID_FILE)))
+        .map_err(failed)
+}
+
+/// Whether `key` is the key of the node in `dir`.
+pub(super) fn opens_node(dir: &Path, key: &[u8]) -> bool {
+    matches!(read_key_id(dir), Ok(Some(id)) if id == key_id(key))
+}
+
+fn protected(key: &[u8], retired: Option<PathBuf>) -> MasterKey {
+    MasterKey {
+        secret: NodeSecret::new(hex(key).to_string()),
+        source: KeySource::Protected,
+        retired,
+    }
+}
+
+/// [`open_key`] with the open vault. The node directory names its key first, then the
+/// vault gets it: a crash between the two steps repeats the move.
+fn open_vault_key(
+    vault: &VaultKeys,
+    dir: &Path,
+    unlink: Unlink<'_>,
+) -> Result<MasterKey, NodeError> {
+    let store = |key: &[u8]| vault.store(key).map_err(|error| store_error(&error));
+    let file = dir.join(KEY_FILE);
+    let id = read_key_id(dir)?;
+    let row = vault.read().map_err(|error| store_error(&error))?;
+    if let Some(key) = row.filter(|key| id.as_ref().is_some_and(|id| *id == key_id(key))) {
+        clear_leftover(&file, &key, unlink)?;
+        // The copy in the vault opened after the move: the Keychain item can go. A
+        // failed delete leaves an unused item.
+        if let Some(old) = &vault.old {
+            let _ = old.delete();
+        }
+        return Ok(protected(&key, None));
+    }
+    let known = |key: &[u8]| id.as_ref().is_none_or(|id| *id == key_id(key));
+    if let Some(plain) = read_key_file(&file)? {
+        if !known(&plain.bytes) {
+            return Err(mixed(
+                &file,
+                "holds another key. Apassy leaves it as it is: move it out of the node folder, then start the node again.",
+            ));
+        }
+        write_key_id(dir, &plain.bytes)?;
+        store(&plain.bytes)?;
+        remove_plain(&file, plain.id, unlink)?;
+        return Ok(protected(&plain.bytes, None));
+    }
+    if fs::symlink_metadata(dir.join(NODE_FILE)).is_ok() {
+        // macOS can ask the owner here: the vault is not held.
+        let old = vault.old.as_ref().map_or(Ok(None), |old| old.read());
+        let lost = match old {
+            Ok(Some(key)) if key.len() == KEY_BYTES && known(&key) => {
+                write_key_id(dir, &key)?;
+                store(&key)?;
+                return Ok(protected(&key, None));
+            }
+            Ok(_) | Err(KeyStoreError::Unavailable) => false,
+            // Before the move, the Keychain had the only copy.
+            Err(KeyStoreError::Lost) => id.is_none(),
+            Err(error) => return Err(store_error(&error)),
+        };
+        if !lost {
+            return Err(node_error(
+                "node_key_in_other_vault",
+                format!(
+                    "Another vault on this Mac keeps the node key. Unlock that vault, then switch to this one. If you no longer have that vault, move the folder {} away; Apassy then starts an empty node.",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    let retired = retire(dir)?;
+    let key = fresh_key()?;
+    store(&key)?;
+    write_key_id(dir, &key)?;
+    Ok(protected(&key, retired))
+}
+
 /// The key of the node in `dir`, made at the first start: from the protected store, or from
 /// the file when there is none. A key file of an earlier fallback moves into the store
 /// once there is one.
@@ -535,6 +627,9 @@ fn open_key_with(
     unlink: Unlink<'_>,
 ) -> Result<MasterKey, NodeError> {
     ensure_private_dir(dir)?;
+    if let Some(vault) = store.vault() {
+        return open_vault_key(vault, dir, unlink);
+    }
     let file = dir.join(KEY_FILE);
     match store.read() {
         Ok(Some(key)) if key.len() == KEY_BYTES => {
@@ -545,7 +640,7 @@ fn open_key_with(
                 retired: None,
             })
         }
-        read @ (Ok(_) | Err(KeyStoreError::Lost)) => {
+        Ok(_) => {
             if let Some(plain) = read_key_file(&file)? {
                 store
                     .store(&plain.bytes)
@@ -558,18 +653,6 @@ fn open_key_with(
                     source: KeySource::Protected,
                     retired: None,
                 });
-            }
-            if read.is_ok()
-                && store.has_others()
-                && fs::symlink_metadata(dir.join(NODE_FILE)).is_ok()
-            {
-                return Err(node_error(
-                    "node_key_in_other_vault",
-                    format!(
-                        "Another vault on this Mac keeps the node key. Unlock that vault, then switch to this one. If you no longer have that vault, move the folder {} away; Apassy then starts an empty node.",
-                        dir.display()
-                    ),
-                ));
             }
             let key = fresh_key()?;
             store.store(&key).map_err(|error| store_error(&error))?;
@@ -856,22 +939,40 @@ pub(crate) mod tests {
         Arc::new(Mutex::new(Some(vault)))
     }
 
+    /// A node with the key `key` that Apassy kept in the Keychain.
+    fn keychain_node(dir: &Path, key: u8) -> (PathBuf, Arc<FakeKeys>) {
+        let node = dir.join("node");
+        ensure_private_dir(&node).unwrap();
+        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let old = Arc::new(FakeKeys::empty());
+        old.store(&[key; KEY_BYTES]).unwrap();
+        (node, old)
+    }
+
+    fn row(vault: &SharedVault) -> Option<Vec<u8>> {
+        VaultKeys::new(vault.clone(), None)
+            .read()
+            .unwrap()
+            .map(|key| key.to_vec())
+    }
+
     #[test]
     fn the_keychain_key_moves_into_the_vault_and_the_node_stays() {
         let dir = tempfile::tempdir().unwrap();
-        let node = dir.path().join("node");
-        let old = Arc::new(FakeKeys::empty());
-        let first = open_key(old.as_ref(), &node).unwrap();
-        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let (node, old) = keychain_node(dir.path(), 7);
         let vault = shared(dir.path(), "a.db");
         let keys = VaultKeys::new(vault.clone(), Some(old.clone()));
         let moved = open_key(&keys, &node).unwrap();
-        assert_eq!(moved.secret.expose(), first.secret.expose());
+        assert_eq!(moved.secret.expose(), &*hex(&[7; KEY_BYTES]));
         assert_eq!(moved.retired, None);
-        assert!(old.key.lock().unwrap().is_none(), "deleted after the copy");
-        // The vault alone opens the node now.
-        let again = open_key(&VaultKeys::new(vault, None), &node).unwrap();
-        assert_eq!(again.secret.expose(), first.secret.expose());
+        assert_eq!(row(&vault), Some(vec![7; KEY_BYTES]));
+        assert!(
+            old.key.lock().unwrap().is_some(),
+            "kept until the copy opened"
+        );
+        let again = open_key(&keys, &node).unwrap();
+        assert_eq!(again.secret.expose(), moved.secret.expose());
+        assert!(old.key.lock().unwrap().is_none());
     }
 
     #[test]
@@ -880,29 +981,59 @@ pub(crate) mod tests {
         let node = dir.path().join("node");
         let first = open_key(&VaultKeys::new(shared(dir.path(), "a.db"), None), &node).unwrap();
         fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
-        let other = VaultKeys::new(shared(dir.path(), "b.db"), None);
+        let vault = shared(dir.path(), "b.db");
+        let other = VaultKeys::new(vault.clone(), None);
         let error = open_key(&other, &node).unwrap_err();
         assert_eq!(error.code, "node_key_in_other_vault");
         assert!(node.join(NODE_FILE).exists());
-        assert!(other.read().unwrap().is_none(), "no new key");
+        assert_eq!(row(&vault), None, "no new key");
         // A switch from the vault that has the key gives it to this one.
-        other.share(&raw_key(first.secret.expose()).unwrap());
+        other
+            .store(&raw_key(first.secret.expose()).unwrap())
+            .unwrap();
         let opened = open_key(&other, &node).unwrap();
         assert_eq!(opened.secret.expose(), first.secret.expose());
     }
 
+    /// A vault that kept the key of a node that was moved away, or an older backup.
     #[test]
-    fn a_lost_keychain_key_starts_an_empty_node_and_a_locked_vault_starts_none() {
+    fn a_key_of_another_node_is_refused_and_stays() {
         let dir = tempfile::tempdir().unwrap();
         let node = dir.path().join("node");
-        ensure_private_dir(&node).unwrap();
+        let new = VaultKeys::new(shared(dir.path(), "b.db"), None);
+        open_key(&new, &node).unwrap();
         fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
         let vault = shared(dir.path(), "a.db");
+        let earlier = VaultKeys::new(vault.clone(), None);
+        earlier.store(&[9; KEY_BYTES]).unwrap();
+        assert_eq!(
+            open_key(&earlier, &node).unwrap_err().code,
+            "node_key_in_other_vault"
+        );
+        assert_eq!(row(&vault), Some(vec![9; KEY_BYTES]));
+        assert!(!opens_node(&node, &[9; KEY_BYTES]));
+        // Before the move, the Keychain key wins over a key that a backup brought.
+        let dir = tempfile::tempdir().unwrap();
+        let (node, old) = keychain_node(dir.path(), 7);
+        let vault = shared(dir.path(), "a.db");
+        let keys = VaultKeys::new(vault.clone(), Some(old));
+        keys.store(&[9; KEY_BYTES]).unwrap();
+        open_key(&keys, &node).unwrap();
+        assert_eq!(row(&vault), Some(vec![7; KEY_BYTES]));
+    }
+
+    #[test]
+    fn a_lost_keychain_key_retires_only_a_node_that_never_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _) = keychain_node(dir.path(), 7);
+        let vault = shared(dir.path(), "a.db");
         vault.lock().unwrap().as_mut().unwrap().lock().unwrap();
-        let lost = Arc::new(FakeKeys::failing(KeyStoreError::Lost));
-        let keys = VaultKeys::new(vault.clone(), Some(lost));
+        let lost = || -> Option<Arc<dyn KeyStore>> {
+            Some(Arc::new(FakeKeys::failing(KeyStoreError::Lost)))
+        };
+        let keys = VaultKeys::new(vault.clone(), lost());
         assert_eq!(open_key(&keys, &node).unwrap_err().code, "key_failed");
-        assert!(node.join(NODE_FILE).exists());
+        assert!(node.join(NODE_FILE).exists(), "a locked vault");
         vault
             .lock()
             .unwrap()
@@ -911,5 +1042,24 @@ pub(crate) mod tests {
             .unlock(PASS)
             .unwrap();
         assert!(open_key(&keys, &node).unwrap().retired.is_some());
+        // The node has its key in that vault now: a leftover item retires nothing.
+        fs::write(node.join(NODE_FILE), b"synthetic node").unwrap();
+        let other = VaultKeys::new(shared(dir.path(), "b.db"), lost());
+        assert_eq!(
+            open_key(&other, &node).unwrap_err().code,
+            "node_key_in_other_vault"
+        );
+        assert!(node.join(NODE_FILE).exists());
+    }
+
+    #[test]
+    fn a_key_file_moves_into_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        file_key(&node, &[5; KEY_BYTES]);
+        let vault = shared(dir.path(), "a.db");
+        open_key(&VaultKeys::new(vault.clone(), None), &node).unwrap();
+        assert_eq!(row(&vault), Some(vec![5; KEY_BYTES]));
+        assert!(!node.join(KEY_FILE).exists());
     }
 }

@@ -53,7 +53,8 @@ pub use account::{
     AccountState, Clock, ConnectAccount, DeviceLink, Forgotten, JoinPoll, JoinRequest,
     ListedSigners, PendingJoin, PendingRotation, RevokeOutcome, RotatedCode, Sleeper, account_file,
     drop_account_rows, drop_stale_account_rows, forget_old_account_file, forget_this_device,
-    group_invite_code, has_pending_join, has_pending_recovery, is_old_account_file, signer_policy,
+    forget_without_key, group_invite_code, has_pending_join, has_pending_recovery,
+    is_old_account_file, signer_policy,
 };
 pub use client::{
     AccountCreated, AccountDeleted, AccountView, CheckoutAnswer, CheckoutRequest, ConnectClient,
@@ -299,7 +300,7 @@ impl fmt::Display for ConnectError {
                 crate::connect_key_lost!()
             }
             Self::KeyInOtherVault => {
-                "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need."
+                "The Apassy Connect key of this Mac is in a vault that is not open. Unlock that vault first, then switch to the one you need. If you no longer have that vault, forget the account here and add this Mac again."
             }
             Self::KeychainUnavailable => {
                 crate::connect_key_unavailable!()

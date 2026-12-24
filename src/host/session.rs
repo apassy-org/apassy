@@ -739,6 +739,43 @@ mod activation_tests {
     }
 
     #[test]
+    fn a_switch_takes_the_connect_key_along_and_a_lock_ends_that() {
+        use crate::connect::{AccountSigner, DeviceKeyStore, account_file, vault_key};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, a, mut beside) = two_vaults(dir.path());
+        let store = Arc::new(vault_key::VaultKeyStore::new(
+            host.session.shared_vault(),
+            dir.path(),
+            None,
+        ));
+        host.configure_connect(Some(store.clone()), Some(dir.path().to_path_buf()));
+        let signer = AccountSigner::open_or_create(store.as_ref()).unwrap();
+        let pending = account_file(dir.path()).with_file_name("pending-recovery.json");
+        std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        std::fs::write(
+            &pending,
+            serde_json::json!({ "public_key": signer.public_key_b64u() }).to_string(),
+        )
+        .unwrap();
+
+        // To a vault that is open beside, and to one that opens in place of the active one.
+        host.activate_unlocked_vault(&a, &mut beside).unwrap();
+        assert!(store.read().unwrap().is_some());
+        host.create_vault("C", PASS.to_owned().into(), false)
+            .unwrap();
+        assert!(store.read().unwrap().is_some());
+
+        // The key waits at the unlock screen of A, and the lock ends the wait.
+        let (_, path) = listed(&host, "A");
+        host.open_vault(&path).unwrap();
+        host.lock().unwrap();
+        host.create_vault("D", PASS.to_owned().into(), false)
+            .unwrap();
+        assert!(store.read().unwrap().is_none());
+    }
+
+    #[test]
     fn a_vault_can_go_back_and_forth_and_no_earlier_session_returns() {
         let dir = tempfile::tempdir().unwrap();
         let (mut host, a, mut beside) = two_vaults(dir.path());

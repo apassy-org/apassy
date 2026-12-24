@@ -77,7 +77,7 @@ allows it on the Mac (Touch ID) or the iPhone (Face ID) after comparing the code
 | The access and refresh tokens of the flow | The cloud agent's vendor; the node keeps only their hashes | The items that the owner chose for that agent (names, variables, hosts) and the agent's own runs | A value, another agent's items, the owner API. An access token lives 24 h; a refresh token 90 days, rotated at each use, and a reused one revokes the family. A disconnect revokes the agent, its family, and the open requests of its client at the next request |
 | The fallback agent token (`apassy_tagt_…`, `apassy agent add-remote`) | The cloud agent's vendor holds it, in its MCP server setting | As the tokens of the flow | As the tokens of the flow. It lives 1 to 365 days (default 90); a disconnect counts at the next request |
 | The cloud agent's vendor (xAI, …) | The token; for a ready run, the session key, placeholders, and base URLs, until the session ends (at most 600 s) | Its runs, and the API answers with the placeholders back in them | A value. The node puts a placeholder back where the API echoes the value |
-| The node's store at rest (`<data dir>/node`, SQLCipher under a Keychain key) | Team and item metadata (names, variables, hosts, declarations), agent token hashes, run rows (masked command, purpose, user request), the audit | — | It never holds a value or an item key: the value stays in the vault and goes into a session only in memory |
+| The node's store at rest (`<data dir>/node`, SQLCipher under a key in the vault, or in a private file on Linux) | Team and item metadata (names, variables, hosts, declarations), agent token hashes, run rows (masked command, purpose, user request), the audit | — | It never holds a value or an item key: the value stays in the vault and goes into a session only in memory |
 
 Known limits of the connect flow. Each is a denial of service only: none gives a token, an agent, or a
 credential.
@@ -210,13 +210,13 @@ already finishes opening. The one owner check of that step, taking the
 copy that a removed device left on a vault store, is Touch ID, or system authentication on Linux, bound
 to the session of the step: no unlocked vault holds a passphrase to check. A join of this device that
 waits keeps public values on disk (`connect/pending-join.json`, mode 0600: ids, names, keys, the link
-hash, the safety words; never the link code), so a restart can finish it after a late confirmation. On the Mac the key
-opens with the vault, without a prompt. Between a switch of vaults and the next unlock it stays in memory; a
-lock drops it. A key that a join on the start screen made stays in memory until the first vault opens. A Connect that cannot be reached never
+hash, the safety words; never the link code), so a restart can finish it after a late confirmation. On the Mac that needs the vault that was open when the join started; a join of the start screen does not survive a quit before the first vault opens. On the Mac the key
+opens with the vault, without a prompt. Between a switch of vaults and the next unlock it stays in memory, at most
+5 minutes; a lock, a sleep and a screen lock drop it. A key that a join on the start screen made stays in memory until the first vault opens. A Connect that cannot be reached never
 blocks the unlock: the session needs only the account file and the key, and each part shows its own
 "Connect unreachable". `apassy owner serve` opens no account session. The key and the vault rows that sign with it go only
 when the owner confirms "Forget This Mac" (or iPhone, or Computer on Linux) on that device, after a revoke of it, a
-deletion, or Connect's signed-in answer that the device was removed. A refused sign-in, a missing
+deletion, or Connect's signed-in answer that the device was removed, or after a fresh owner check when the key is in a vault that the owner no longer has. A closed vault or a backup keeps its copy of the key, which Apassy does not use again: remove this Mac from the account to end what the key can do. A refused sign-in, a missing
 answer, or a missing or unreadable account file removes nothing. Adding a device to a vault store
 by hand and deleting a vault store need a fresh owner check on this Mac, as adding or revoking an
 account device does; the sync through Apassy Connect adds the other verified devices of the same

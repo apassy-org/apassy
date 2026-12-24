@@ -6,7 +6,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Changed
 
-- **One unlock on the Mac:** after you unlock Apassy with your passphrase, macOS no longer asks for your Mac password to open Apassy Connect or remote access for agents. Their keys are now encrypted in your vault and never sync. Only Touch ID unlock still uses the Keychain. macOS can ask one last time while Apassy moves the existing keys.
+- **One unlock on the Mac:** after you unlock Apassy with your passphrase, macOS no longer asks for your Mac password to open Apassy Connect or remote access for agents. Their keys are now encrypted in your vault and never sync. The Keychain keeps only the key for Touch ID unlock and a few settings that need no password. macOS can ask one last time while Apassy moves the existing keys.
 - Local vaults upgrade to schema 39. Sync copies still use schema 37, so your other devices can stay on their version.
 - If you use several vaults, unlock the one you used with Apassy Connect first, then switch to the others. Each vault gets its own copy of the key.
 
