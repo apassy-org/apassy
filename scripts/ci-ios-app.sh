@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The iPhone checks of GitHub CI (job `ios-app` in .github/workflows/ci.yml;
-# docs/operations/xcode-cloud.md, "Coverage"). One phase for each CI step:
+# The iPhone checks on GitHub: the job `ios-models` of ci.yml and the manual workflow
+# ios-ui-tests.yml (docs/operations/xcode-cloud.md, "Coverage"). One phase for each step:
 #
-#   scripts/ci-ios-app.sh core      # the real vault core: iOS Simulator and macOS slices
+#   scripts/ci-ios-app.sh core mac  # the real vault core for swift test; `core sim`: for the Simulator
 #   scripts/ci-ios-app.sh models    # swift test: the app models, preview and core bridge
 #   scripts/ci-ios-app.sh build     # build the app, its two extensions, and the UI tests
 #   scripts/ci-ios-app.sh ui-tests  # run the UI tests on one iPhone Simulator (iOS 26)
@@ -87,10 +87,11 @@ print(udid)
 }
 
 phase_core() {
+    case "${1:-}" in mac | sim) ;; *) echo "ci-ios-app: core needs mac or sim" >&2; exit 2 ;; esac
     cargo fetch --locked
     # Offline after the locked fetch, so the build uses exactly Cargo.lock. The dev profile is
     # enough here: the UI tests use the preview vault. The macOS slice is for swift test.
-    CARGO_NET_OFFLINE=true APASSY_CORE_PROFILE=dev bash scripts/build-ios-core.sh sim mac
+    CARGO_NET_OFFLINE=true APASSY_CORE_PROFILE=dev bash scripts/build-ios-core.sh "$1"
 }
 
 phase_models() {
@@ -148,12 +149,12 @@ if not counts["passedTests"]:
 }
 
 case "${1:-}" in
-core) phase_core ;;
+core) phase_core "${2:-}" ;;
 models) phase_models ;;
 build) phase_build ;;
 ui-tests) phase_ui_tests ;;
 *)
-    echo "usage: scripts/ci-ios-app.sh core|models|build|ui-tests" >&2
+    echo "usage: scripts/ci-ios-app.sh core mac|core sim|models|build|ui-tests" >&2
     exit 2
     ;;
 esac

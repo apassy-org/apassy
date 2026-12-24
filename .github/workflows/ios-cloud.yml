@@ -1,0 +1,36 @@
+name: iPhone UI tests
+
+# Xcode Cloud runs the iPhone UI tests (docs/operations/xcode-cloud.md). This Linux job
+# waits for their result on a ready pull request that changes the iPhone app, and fails
+# without a green one. It is not a job of CI: ci-rerun.yml can rerun jobs only after the whole CI run has ended.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ios-cloud-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ios-cloud:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Wait for the result of Xcode Cloud
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The branch, not base.sha: that commit can be older than a merge of main.
+          BASE: origin/${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/ci-ios-cloud.py --base "$BASE" --head "$HEAD"

@@ -7,7 +7,7 @@ name: CI
 # Release builds: GitHub has too few macOS runners. ci-rerun.yml reruns a job that
 # got no runner.
 # The targeted Swift job still runs its Debug tests, and a PR that changes the
-# iPhone app runs ios-app, draft or not. Marking a PR ready for review runs the
+# iPhone app runs ios-models, draft or not. Marking a PR ready for review runs the
 # full suite. Only that run can be reused on main.
 on:
   workflow_dispatch:
@@ -71,7 +71,7 @@ jobs:
           if [ -n "$paths" ]; then
             echo 'changed=true' >>"$GITHUB_OUTPUT"
           fi
-      # ios-app does not build the watch app or run the Xcode Cloud hook.
+      # ios-models does not build the watch app or run the Xcode Cloud hook.
       - name: Check for iPhone app changes
         if: github.event_name == 'pull_request'
         id: ios-app-paths
@@ -320,16 +320,14 @@ jobs:
           python3 scripts/ci-release-artifact.py create "${args[@]}"
           python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
-  # The iPhone app with the real vault core: the model tests on macOS, then the build and
-  # the UI tests on one iPhone Simulator (scripts/ci-ios-app.sh). Pull requests that change
-  # the iPhone app only, drafts included; never a push. The runner has no watchOS 27 SDK,
-  # so the Apple Watch app is not built here (docs/operations/xcode-cloud.md).
-  # One more macOS job: on a ready PR it can wait for one of the five macOS runners.
-  ios-app:
+  # The model tests of the iPhone app with the real vault core, on macOS. Pull requests that
+  # change the iPhone app only, drafts included; never a push. Xcode Cloud builds the app and
+  # runs its UI tests (docs/operations/xcode-cloud.md), and ios-cloud.yml requires its result.
+  ios-models:
     needs: reuse-pr
     if: github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true'
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -345,33 +343,17 @@ jobs:
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
           echo "iOS Simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version), $(xcodebuild -version | tr '\n' ' ')"
-      - uses: ./.github/actions/setup-xcodegen
       # No Rust cache: only a push to main may save one, and this job never runs there.
       - name: Install Rust 1.97.0
         run: >-
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-          --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      - name: Build the iPhone vault core (Simulator and macOS)
+          --target aarch64-apple-darwin
+      - name: Build the iPhone vault core (macOS)
         timeout-minutes: 25
-        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core
+        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core mac
       - name: Test the iPhone models, multi-vault preview and core bridge
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh models
-      - name: Build the iPhone app, its extensions, and the UI tests
-        timeout-minutes: 15
-        run: bash scripts/ci-ios-app.sh build
-      - name: Run the UI tests on one iPhone Simulator
-        timeout-minutes: 30
-        run: bash scripts/ci-ios-app.sh ui-tests
-      # Synthetic preview data only.
-      - name: Save the UI test results after a failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-ui-tests-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ios-ui-tests.xcresult
-          if-no-files-found: ignore
-          retention-days: 7
 
   portable:
     needs: reuse-pr

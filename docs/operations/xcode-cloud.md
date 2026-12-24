@@ -1,32 +1,50 @@
 # Xcode Cloud
 
 Two products use Xcode Cloud: the iPhone app's Simulator tests (below) and the macOS
-quality pilot (after it). GitHub CI checks the iPhone app too, without the watch app.
+quality pilot (after it). GitHub CI runs the model tests of the iPhone app.
 
 ## Coverage
 
-| What | GitHub CI, job `ios-app` | Xcode Cloud, `Apassy iOS tests` |
-| --- | --- | --- |
-| Status | In `ci.yml`. Its first run is the first pull request that contains it. | Prepared, never run |
-| Starts on | Pull requests that change the iPhone app, drafts included. Never a push. | Pull requests that change `ios/`, or by hand |
-| Tools | Xcode 26.6, one iPhone Simulator with iOS 26 | Xcode 27, one iPhone 17 Simulator with the latest iOS |
-| iPhone app, AutoFill and notification extensions, UI tests | Yes, from a throwaway project | Yes, from the committed project |
-| Vault core | Simulator and macOS slices, dev profile | Simulator and watch Simulator slices, release profile |
-| App models, multi-vault preview and real multi-vault and sharing bridge tests | Yes, on macOS | No |
-| Apple Watch app and its extension | **No** | Compiled only |
+| What | GitHub CI, job `ios-models` | Xcode Cloud, `Apassy iOS tests` | GitHub, `ios-ui-tests.yml` |
+| --- | --- | --- | --- |
+| Starts on | Pull requests that change the iPhone app, drafts included. Never a push. | Pull requests that change `ios/`, or by hand | By hand only |
+| Tools | Xcode 26.6 | Xcode 27, one iPhone 17 Simulator with the latest iOS | Xcode 26.6, one iPhone Simulator with iOS 26 |
+| iPhone app, AutoFill and notification extensions, UI tests | No | Yes, from the committed project | Yes, from a throwaway project |
+| Vault core | macOS slice, dev profile | Simulator and watch Simulator slices, release profile | Simulator slice, dev profile |
+| App models, multi-vault preview and real multi-vault and sharing bridge tests | Yes, on macOS | No | No |
+| Apple Watch app and its extension | No | Compiled only | **No** |
 
-The GitHub runner has no watchOS 27 SDK. `scripts/ci-ios-app.sh` therefore copies
-`project.yml` without the two watch targets and generates the project `ApassyCompanionCI`
-on the runner. All other settings stay, such as the deployment target and warnings as
-errors. A green `ios-app` job proves nothing about the watch app, about how the iPhone app
-embeds it, or about the file list of the committed `ApassyCompanion.xcodeproj`. Changes
-only under `Watch/` do not start it, and neither do Rust changes outside `ios/`. No
-Simulator test proves Face ID, the Secure Enclave, push delivery, or signing.
+The UI tests left the automatic GitHub job in December 2026, because GitHub has too few
+Macs: they took 24 of its 37 minutes, and Xcode Cloud ran the same tests anyway.
+
+**The check `ios-cloud`.** Xcode Cloud starts no build for some commits and reports nothing
+then, for example for `e6d30c91` with 141 changed iPhone files. The workflow `ios-cloud.yml`
+therefore waits up to 50 minutes on Linux for the result on a ready pull request, and fails
+without a green one. The result of an earlier commit counts when `ios/` and
+`scripts/build-ios-core.sh` are the same, also after a change of other Rust code: the UI tests
+use the preview vault, and `ios-models` tests the real core on each push. When there is no
+Xcode Cloud result:
+
+1. Start `Apassy iOS tests` for the branch in App Store Connect, or run
+   `gh workflow run ios-ui-tests.yml --ref BRANCH`.
+2. When it is green, rerun `ios-cloud`.
+
+A red Xcode Cloud result always counts: a green manual run does not replace it. A manual run
+does not build the watch app.
+
+**iOS 26.** The app supports iOS 26, and Xcode Cloud tests only the latest iOS. Run
+`ios-ui-tests.yml` before each iPhone release.
+
+The GitHub runner has no watchOS 27 SDK. For the manual workflow, `scripts/ci-ios-app.sh`
+therefore copies `project.yml` without the two watch targets and generates the project
+`ApassyCompanionCI` on the runner. All other settings stay, such as the deployment target and
+warnings as errors. No Simulator test proves Face ID, the Secure Enclave, push delivery, or
+signing.
 
 ## iPhone and Apple Watch Simulator tests
 
-Status: prepared, never run. The workflow does not exist yet. The owner creates it in
-Xcode as described below. GitHub CI does not build the watch Swift code (see "Coverage").
+Status: in use since 2026-12-02. GitHub CI does not build the watch Swift code (see
+"Coverage").
 
 **What runs.** One Test action of the shared scheme `ApassyCompanion` on one iPhone
 Simulator: the UI tests of `ApassyCompanionUITests` (synthetic preview vault
@@ -55,12 +73,13 @@ a time limit: 5 or 10 minutes for downloads, 30 minutes for the core build. The 
 no secrets, no signing and no uploads. GitHub CI tests it with inert tools in
 `scripts/tests/test_ci_ios_tests_hook.py`.
 
-**Cost.** This is an estimate; nothing has been measured. One run takes about 20 to 30
-compute minutes: 1 to 2 for Rust, 5 to 8 for the two core slices (nothing is cached),
-4 to 6 to build for testing, and 7 to 12 for the UI tests. The 25 free hours a month cover
-about 50 to 75 runs. Each extra Simulator destination adds another test phase.
+**Cost.** Measured from the GitHub checks: from 1 to 24 December 2026, 71 builds took about
+20 hours, 15 cancelled ones included. A green build took about 17 minutes, and up to 35 with
+the tests of 0.5.30. The Apple Developer Program includes 25 compute hours a month; 100 hours
+cost US$49.99 a month. App Store Connect shows the exact use. Each push to a pull request with
+iPhone changes starts a build, drafts included, so push such changes together.
 
-### Create the workflow (once, in Xcode)
+### How the workflow was created (once, in Xcode)
 
 1. Open `ios/ApassyCompanion/ApassyCompanion.xcodeproj` in Xcode 27, signed in to the
    account of team `7S3F9767BM`.

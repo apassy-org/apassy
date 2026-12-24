@@ -27,7 +27,7 @@ class RerunTests(unittest.TestCase):
         self.run = dict(id=12, run_attempt=1, path=rerun.WORKFLOW, event='pull_request',
                         head_sha=HEAD, head_branch='feat/x', status='completed', conclusion='failure',
                         repository={'full_name': REPO}, head_repository={'full_name': REPO})
-        self.jobs = [job(1, 'linux'), job(2, 'ios-app', 'skipped', '', 0),
+        self.jobs = [job(1, 'linux'), job(2, 'ios-models', 'skipped', '', 0),
                      job(3, 'macos', 'cancelled', '', 0)]
         self.notes = {3: [LOST]}
         self.pulls = [{'head': {'sha': HEAD}}]

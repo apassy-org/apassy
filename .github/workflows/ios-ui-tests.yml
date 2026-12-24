@@ -1,0 +1,58 @@
+name: iPhone UI tests on GitHub
+
+# By hand only: gh workflow run ios-ui-tests.yml --ref BRANCH
+# The iPhone UI tests on iOS 26, the oldest version that the app supports. Xcode Cloud runs
+# them on the newest iOS for each pull request. Use this one before a release, and when Xcode
+# Cloud starts no build or has no compute hours left. ios-cloud.yml accepts its result.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ui-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-ui-tests:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select Xcode 26.6
+        env:
+          XCODE_APP: /Applications/Xcode_26.6.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          echo "iOS Simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version), $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
+      - name: Install Rust 1.97.0
+        run: >-
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+          --target aarch64-apple-ios-sim
+      - name: Build the iPhone vault core (Simulator)
+        timeout-minutes: 25
+        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core sim
+      - name: Build the iPhone app, its extensions, and the UI tests
+        timeout-minutes: 15
+        run: bash scripts/ci-ios-app.sh build
+      - name: Run the UI tests on one iPhone Simulator
+        timeout-minutes: 30
+        run: bash scripts/ci-ios-app.sh ui-tests
+      # Synthetic preview data only.
+      - name: Save the UI test results after a failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-ui-tests-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios-ui-tests.xcresult
+          if-no-files-found: ignore
+          retention-days: 7
