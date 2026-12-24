@@ -1,6 +1,6 @@
 # Relay questions wire contract v1
 
-Date: 2026-10-12. Gate 3 fixes (device removal, registration by the confirming Mac, answer ordering, a second Mac, an old relay, the relay limits of feat/questions 9851d33) 2026-10-12. Card v2 `kind = connect` (sections 7.4, 8.1, 12.7, 20.6) 2026-11-03.
+Date: 2026-10-12. Gate 3 fixes (device removal, registration by the confirming Mac, answer ordering, a second Mac, an old relay, the relay limits of feat/questions 9851d33) 2026-10-12. Card v2 `kind = connect` (sections 7.4, 8.1, 12.7, 20.6) 2026-11-03. The Apple Watch answers run questions (sections 5.3, 9.4, 10.2 to 10.4, 13, 15, 17, 20.7, and 22; [ADR 0051](../adr/0051-watch-run-questions.md)) 2026-12-18: a contract for review, not implemented.
 Status: implemented, for stage 5 of [ADR 0025](../adr/0025-low-friction-access.md) (§3d, §3e) and section A of the [stage 5 plan](../design/stage5-plan.md). The app side (stream N3: `src/questions/`, `src/vault/questions.rs`, `src/relay/membership.rs`, `src/companion/digest.rs`, `src/broker/approvals/owner_auth.rs`), the iPhone side (stream M3: `ios/ApassyCore`, contract [ios-core-v1](ios-core-v1.md)), and the relay side (stream R4: `apassy-relay`, `docs/SPEC.md` section 25) implement it. A change to this document changes every side, one pull request on each; a change to a tag, to the AAD, to the answer string, to the digest, or to a check bumps its version. The app implements the client itself and does not depend on the relay crate (FSL license): everything the app needs is in this document.
 
 ## 1. Purpose
@@ -98,7 +98,7 @@ A new Face ID enrollment makes the `answer_key` unusable: the iPhone makes a new
 | `approve_once`, `approve_in_project`, `allow_production`, `correct_environment` to `development` | `answer_key`, after Face ID for this answer | `sign_key`, after a local Touch ID for `OwnerAction::AnswerRemoteQuestion` on the answering Mac | `OwnerGate::authorize` with `OwnerCheck::Remote`: the gate verifies the signature with the key of this table (section 12.4). A signature by the other key of the device is invalid. |
 | `deny`, `never_for_agent`, `always_ask_for_agent`, `disconnect`, `correct_environment` to `production` | `sign_key`, no Face ID | `sign_key`, no Touch ID | None: these answers take authority away (`ApprovalQueue::deny_stricter`, `mark_production`). The signature still must verify with `sign_key`, so the relay cannot make one. |
 
-**An Apple Watch answers no run question.** A `watch` row is refused for every answer kind of this table, signed with either of its keys, and for every feed action ([relay-feed-v1](relay-feed-v1.md)): the asker treats it as an unknown device (`verify_remote_answer`, `remote_key` gives no key; the questions waiter refuses it as "not a device of this vault"). Fail closed: no kind is accepted, also not one that takes authority away. A watch answers access requests only ([relay-access-request-v1](relay-access-request-v1.md) section 4, ADR 0039 §3).
+**An Apple Watch answers a run question only with answer v2** (section 22, [ADR 0051](../adr/0051-watch-run-questions.md)): `deny` signed with its `sign_key`, and `approve` (one run) signed with its `answer_key` under a signed `allow_once` policy of the asking Mac. A `watch` row is refused for every answer kind of this table (answer v1), signed with either of its keys, and for every feed action ([relay-feed-v1](relay-feed-v1.md)): the asker treats it as an unknown device for answer v1 (`verify_remote_answer`, `remote_key` gives no key). Fail closed: no v1 kind is accepted, also not one that takes authority away. A watch also answers access requests ([relay-access-request-v1](relay-access-request-v1.md) section 4, ADR 0039 §3). Until the code of section 22 lands, a watch answers access requests only.
 
 Each `answer_key` signature uses a new `LAContext` with `touchIDAuthenticationAllowableReuseDuration = 0`. The prompt reason is `answer a question of agent "NAME"`, where NAME is the agent name with control characters and `"` removed, at most 40 characters. The Touch ID reason on a Mac is the reason of the matching local answer with ` on <asker name>` added.
 
@@ -419,7 +419,7 @@ The asker seals one settle when its question ends, whatever ended it:
 | `at` | the asker's clock |
 | `replaced_by` | only with `outcome: "replaced"`: the `qid` of the new question |
 
-The other devices show "Answered on Test iPhone", "Expired", or the new question. The settle is not signed: it is sealed with the question key, so only a device of the vault can make it, and it changes nothing but the display.
+The other devices show "Answered on Test iPhone", "Expired", or the new question. Settle v1 is not signed: it is sealed with the question key, so only a device of the vault can make it, and it changes nothing but the display. A question posted with a card extension gets the signed settle v2 instead (section 22.7), and its readers confirm a result only from a verified settle v2.
 
 ## 10. Relay endpoints
 
@@ -435,7 +435,7 @@ The other devices show "Answered on Test iPhone", "Expired", or the new question
 
 | Status | Code | When |
 | --- | --- | --- |
-| 400 | `invalid_request` | Malformed JSON, an unknown field, `v` not 1; a `qid`, `key_id`, `nonce`, or `ciphertext` out of its form; an empty ciphertext; `to` not `member` or `approvers`; `expires_at` not in `(now + 10, now + 600]` on the relay clock; an answer or settle whose `key_id` differs from the question's; `since`, `after`, or `wait` not a number, `wait` over 25; a push token, environment, or bundle id out of its form. |
+| 400 | `invalid_request` | Malformed JSON, an unknown field, `v` not 1 (`POST /v1/questions` on a relay with `card_ext_v`: `v` 1 or 2, section 22.2; a `card_ext` whose `key_id` differs or whose nonce equals the card's); a `qid`, `key_id`, `nonce`, or `ciphertext` out of its form; an empty ciphertext; `to` not `member` or `approvers`; `expires_at` not in `(now + 10, now + 600]` on the relay clock; an answer or settle whose `key_id` differs from the question's; `since`, `after`, or `wait` not a number, `wait` over 25; a push token, environment, or bundle id out of its form. |
 | 401 | `unauthenticated` / `token_expired` | As relay-sync-v1 section 4. |
 | 403 | `not_routed` | An answer from a device outside the routing set (section 11), or from the asking device itself. |
 | 403 | `not_routed` | `POST /v1/questions` with `to: "approvers"`: refused by default until shared vaults (V3). The app always sends `to: "member"`. |
@@ -447,7 +447,7 @@ The other devices show "Answered on Test iPhone", "Expired", or the new question
 | 409 | `question_settled` | An answer to a settled question; a settle of a settled question with another envelope, or a repeated settle after the question left the list. The asker treats it as a normal end. |
 | 409 | `question_expired` | An answer or a settle after `expires_at`. |
 | 409 | `push_unavailable` | `PUT /v1/push/token` on a relay without push (section 14). |
-| 413 | `payload_too_large` | A body over 64 KiB, or a ciphertext over section 6.3. |
+| 413 | `payload_too_large` | A body over 64 KiB, or a ciphertext over section 6.3, or a `card_ext` ciphertext over 1040 bytes (section 22.2). |
 | 503 | `busy` | As relay-sync-v1. `Retry-After: 2`. |
 
 Which code wins on `POST /v1/questions/{qid}/answers`, in order: 400 (shape) → 413 → 401 → 404 → 403 `not_routed` → 409 `question_settled` / `question_expired` → 400 (`key_id`) → 403 `too_many_answers`.
@@ -459,6 +459,8 @@ Which code wins on `POST /v1/questions/{qid}/answers`, in order: 400 (shape) →
 ```
 
 Answer: `{"qid":"oKGio6SlpqeoqaqrrK2urw","seq":41,"created_at":1790000001,"expires_at":1790000300}`. The relay stores the question with the caller's device and member, gives it the next `seq` of the team, wakes the question long polls, and triggers a push to the routing set (section 14). A retry after a network error with the same body gets `409 conflict` when the first one landed; the asker then treats the question as posted.
+
+The asker posts body `v: 2` only when the relay announced `card_ext_v` 1, the questions team has a live `watch` row, and the question has a policy (section 22.2): the same fields and `card_ext {key_id, nonce, ciphertext}`, the signed watch policy. Else it posts body v1. The answer is the same.
 
 ### 10.4 `GET /v1/questions?since=N&wait=S`
 
@@ -478,6 +480,7 @@ The questions whose routing set holds the caller, except its own, with `seq > si
 
 - `seq` (top level) is the team's current question sequence. A question gets a new `seq` when it is posted, settled, and expired, so a device that polls with its last `seq` sees each change once.
 - `state` is `open`, `settled`, or `expired`. `settled_at` and `settle` are present only when settled.
+- A relay with team schema 9 adds the top-level `card_ext_v: 1`, and the record field `card_ext {key_id, nonce, ciphertext}` for a question posted with one and not purged (section 22.2).
 - A top-level `seq` below `since` (a relay restored from a backup) means: the device sets `since` to 0 and reads again.
 
 ### 10.5 `POST /v1/questions/{qid}/answers`
@@ -565,7 +568,7 @@ The one exception is a connect card: an iPhone's Allow of a connect request is c
 
 ### 12.5 A correction, and a changed question
 
-`correct_environment` does not settle: the question still waits, and the device may answer again (at most 3 answers per device per question). A correction applies only when it is newer than the last change of the environment of the credential: after a correction through the relay, its `time` must be later than the `time` of the answer that made that change; after any other change (the newest declaration event of the credential is not the one of that correction), later than the change on the asker's clock. Else it is refused and logged ("the environment of the credential changed after this answer"). So "Development", "Production", and a replayed or late "Development" leave the credential production. When the waiting run changes after a correction or a new evaluation, so that its digest v2 differs from the posted card, the asker settles the old `qid` with `outcome: "replaced"` and `replaced_by`, and posts a new question with a new `qid` and the rest of the old expiry. The devices show the new one.
+`correct_environment` does not settle: the question still waits, and the device may answer again (at most 3 answers per device per question). A correction applies only when it is newer than the last change of the environment of the credential: after a correction through the relay, its `time` must be later than the `time` of the answer that made that change; after any other change (the newest declaration event of the credential is not the one of that correction), later than the change on the asker's clock. Else it is refused and logged ("the environment of the credential changed after this answer"). So "Development", "Production", and a replayed or late "Development" leave the credential production. When the waiting run changes after a correction or a new evaluation, so that its digest v2 differs from the posted card, the asker settles the old `qid` with `outcome: "replaced"` and `replaced_by`, and posts a new question with a new `qid` and the rest of the old expiry. The devices show the new one. The watch policy of a question with a card extension never replaces it: the policy is fixed at publication (section 22.3), and a policy that would differ at the answer only refuses an `approve` (section 22.6 step 6).
 
 ### 12.6 One questions team per vault
 
@@ -588,7 +591,7 @@ The first answer that passes goes to the node, once (`QuestionsWorker::set_on_co
 
 1. **Find.** It long-polls `GET /v1/questions?since=<last seq>&wait=25` while it runs in the foreground (an iPhone), or always while the vault is unlocked (a Mac with the feature on). A push wakes the iPhone app only when the owner opens the notification; the app then reads the list.
 2. **Show.** It opens and checks each open card (section 7.3), and shows it as on the asking Mac, with "Asked on <asker.name>". A Mac shows a remote question in Decisions next to its own, marked with the asking Mac. A settled or expired question leaves the list; the device shows "Answered on <device_name>" or "Expired" when it was open on the screen.
-3. **Answer.** The owner selects an answer. The device sets `time`, builds the answer string, asks for Face ID (iPhone, `answer_key`) or Touch ID (Mac, `OwnerAction::AnswerRemoteQuestion`) for the approving kinds of section 5.3, signs, seals, and posts. An accepted post shows “Sent. Waiting for the Mac to confirm.” Until a readable settle arrives it is not Allowed or Denied. After 60 seconds or the question expiry, an unsettled answer shows “Not confirmed. The Mac may be offline. Check again for the result.” Timeout or absence is not proof of refusal; the asking Mac logs each refused answer in Activity with the device and the reason (section 12.3).
+3. **Answer.** The owner selects an answer. The device sets `time`, builds the answer string, asks for Face ID (iPhone, `answer_key`) or Touch ID (Mac, `OwnerAction::AnswerRemoteQuestion`) for the approving kinds of section 5.3, signs, seals, and posts. An accepted post shows “Sent. Waiting for the Mac to confirm.” Until a readable settle arrives it is not Allowed or Denied. After 60 seconds or the question expiry, an unsettled answer shows “Not confirmed. The Mac may be offline. Check again for the result.” Timeout or absence is not proof of refusal; the asking Mac logs each refused answer in Activity with the device and the reason (section 12.3). An Apple Watch answers with answer v2 only (section 22): Deny, and Allow Once after a fresh wrist check when the signed policy is `allow_once`.
 4. **Retries.** After a network error or a `500`/`503`, it posts the same answer again (a new nonce and envelope, the same signature) while `time` is less than 55 s old; after that it asks again. A `409 question_settled` or `question_expired` shows "Already answered" or "Expired", with the settle text when it has it. A `403 not_routed` shows "This device cannot answer this question".
 5. The relay accepting an answer does not mean that it counted: only the settle says what happened.
 6. **A connect card** (section 7.4): an iPhone offers Deny and Allow. Allow asks for Face ID for this answer and is signed with the answer key, as "Allow once" of a run; Deny is signed with the relay key. A Mac leaves connect cards out of its list; an Apple Watch never shows one.
@@ -626,6 +629,7 @@ The relay side of the push (`POST /internal/push` on the Worker with the edge se
 | Answers per device per question | 3 | relay: `403 too_many_answers` |
 | Answers per question | 20, and a byte budget of the team for answers | relay: `403 too_many_answers` |
 | Card / answer / settle ciphertext | 32784 / 8208 / 1040 bytes | relay: `413` |
+| Card extension ciphertext | 1040 bytes, counted in `question_bytes` (section 22.9) | relay: `413` |
 | Question long polls | 1 per device for the list, 1 per device for answers; `wait` 0 to 25 s | relay |
 | Questions in one list answer | 100 | relay |
 | Push tokens | 1 per device | relay |
@@ -650,6 +654,7 @@ The relay side of the push (`POST /internal/push` on the Worker with the edge se
 - Card v2 has `kind`; its only kind is `connect` (section 7.4). Run cards stay card v1, so an old reader shows the update text for connect cards only. A connect answer is an answer v1 with the kind `allow_connect` or `deny`, and its settle is a settle v1: no new field.
 - The tags `apassy-question-v1` (AAD), `apassy-question-answer-v1` (answer string), and `apassy-question-v2` (digest; v2 because it extends the companion digest v1) change with any change of their bytes. The vault secret name `question-key-v1` changes with the key's meaning.
 - New optional fields in a relay result are ignored by the app. A new field in a card, answer, or settle is a new `v`.
+- Section 22 adds `POST /v1/questions` body v2 (with `card_ext`), the relay capability `card_ext_v`, the extension v1 (tag `apassy-question-ext-v1`, signed policy tag `apassy-watch-run-policy-v1`), answer v2 for a watch (tag `apassy-question-answer-v2`), and settle v2 (tag `apassy-question-settle-v2`). Card v1, its AAD, the answer v1 string, and digest v2 do not change.
 - The local-network companion keeps contract companion-v1 and digest v1.
 
 ## 18. What this does not protect
@@ -816,6 +821,69 @@ The same card with `"redirect_host":"grok.example"` after `expires_at` (since 0.
 
 The suites show: the Mac's card and the iPhone's parser agree on the digest and the bytes, with and without `redirect_host`; a card v1 reader refuses the connect card as "update"; an Allow signed with the relay key, a stale or moved answer, a run kind, and an answer of a Mac or an Apple Watch do not count; run cards are still the bytes of section 20.2.
 
+### 20.7 The Apple Watch: extension, answer v2, settle v2 (section 22)
+
+Computed on 2026-12-18 with a throwaway Python 3 standard-library program (`struct`, `hashlib`), not committed. These are the exact byte strings of section 22; the signature vectors (and the sealed extension, answer, and settle) come with the code pull request, computed with `ring` and checked as in section 20.
+
+Inputs: the team, `qid`, `key_id`, `to`, `expires_at`, and asker of section 20; the watch `by` `9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d`. Policy A uses the third digest of section 20.1 (`QuestionInfo::default()`: `change`, no item, `["once"]`, so `allow_once`), `action_known` false, flags `["secret_output"]`. Policy B uses the digest of section 7.1 (an unconfirmed item and `correct_environment`, so `deny_only`), `action_known` true, no flag.
+
+| Name | Value |
+| --- | --- |
+| Digest A | `0807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf274` |
+| Digest B | `f3b3231d5e65efa3edf428f34bb446d0b6d81ac964256e973c2ebf1d517f267d` |
+| `policy_hash` A | `af451031685fa0d415d07db94c036548c926a9be99655db6b6a1dc102d54bbad` |
+| `policy_hash` B | `aa34b4ca0303523a1429e816c0e02f92687171d2cfb2e7b3bb067464664208bf` |
+
+`ext_aad` (103 bytes; SHA-256 `e1635986c4d7471f051cf00ff36f011bf53b13d3d12a42f736c1c5134988e664`):
+
+```
+6170617373792d7175657374696f6e2d6578742d7631000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b327572770000001036333064636432393636633433333636000000066d656d626572000000006ab13cac
+```
+
+`policy_message` A (215 bytes; SHA-256 = `policy_hash` A):
+
+```
+6170617373792d77617463682d72756e2d706f6c6963792d7631000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b327572770000001036333064636432393636633433333636000000066d656d6265720000002430623765356333612d396431662d346132622d386336642d3465306631613262336334640807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf274000000006ab13cac0000000a616c6c6f775f6f6e636500000000010000000d7365637265745f6f7574707574
+```
+
+`policy_message` B (197 bytes; SHA-256 = `policy_hash` B):
+
+```
+6170617373792d77617463682d72756e2d706f6c6963792d7631000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b327572770000001036333064636432393636633433333636000000066d656d6265720000002430623765356333612d396431662d346132622d386336642d346530663161326233633464f3b3231d5e65efa3edf428f34bb446d0b6d81ac964256e973c2ebf1d517f267d000000006ab13cac0000000964656e795f6f6e6c790100000000
+```
+
+`answer_message`, `approve` under policy A at `time` `1790000030` (273 bytes; SHA-256 `854f412b8d9ef95cef91130b6a760e6953049c7c0c6b9b2c3f4a6a888b84e3c1`):
+
+```
+6170617373792d7175657374696f6e2d616e737765722d7632000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b3275727700000010363330646364323936366334333336360000002430623765356333612d396431662d346132622d386336642d3465306631613262336334640000002439613862376336642d356534662d346133622d396332642d31653066396138623763366400000007617070726f76650807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf2740000000a616c6c6f775f6f6e6365af451031685fa0d415d07db94c036548c926a9be99655db6b6a1dc102d54bbad000000006ab13cac000000006ab13b9e
+```
+
+`answer_message`, `deny` under policy B at `time` `1790000030` (269 bytes; SHA-256 `240f29fff2217e60158450757a74bffff8c45ca400b90e2c3d2ea79d95568d55`):
+
+```
+6170617373792d7175657374696f6e2d616e737765722d7632000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b3275727700000010363330646364323936366334333336360000002430623765356333612d396431662d346132622d386336642d3465306631613262336334640000002439613862376336642d356534662d346133622d396332642d3165306639613862376336640000000464656e79f3b3231d5e65efa3edf428f34bb446d0b6d81ac964256e973c2ebf1d517f267d0000000964656e795f6f6e6c79aa34b4ca0303523a1429e816c0e02f92687171d2cfb2e7b3bb067464664208bf000000006ab13cac000000006ab13b9e
+```
+
+`settle_message`, policy A, `approved` by the watch (`Test Watch`, `watch`, `approve`) at `1790000031`, `replaced_by` null (300 bytes; SHA-256 `fe6d6a54a642ce67fa5d072f6f9b662b58a8ecdba5ad0d080521685e45c70fdb`):
+
+```
+6170617373792d7175657374696f6e2d736574746c652d7632000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b3275727700000010363330646364323936366334333336360000002430623765356333612d396431662d346132622d386336642d3465306631613262336334640807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf27401af451031685fa0d415d07db94c036548c926a9be99655db6b6a1dc102d54bbad000000006ab13cac00000008617070726f766564010000002439613862376336642d356534662d346133622d396332642d316530663961386237633664010000000a54657374205761746368010000000577617463680100000007617070726f7665000000006ab13b9f00
+```
+
+`settle_message`, policy B, `timed_out` at `1790000300`, every device field and `kind` null (227 bytes; SHA-256 `860640a144afae00f4207877bde3fc49ab93238b68cb380c35f3ac4f8d1e92dd`):
+
+```
+6170617373792d7175657374696f6e2d736574746c652d7632000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b3275727700000010363330646364323936366334333336360000002430623765356333612d396431662d346132622d386336642d346530663161326233633464f3b3231d5e65efa3edf428f34bb446d0b6d81ac964256e973c2ebf1d517f267d01aa34b4ca0303523a1429e816c0e02f92687171d2cfb2e7b3bb067464664208bf000000006ab13cac0000000974696d65645f6f757400000000000000006ab13cac00
+```
+
+`settle_message` with the reserved `policy_hash` null (section 22.7: no sender uses it in this version; the vector fixes the encoding of `P`), digest B, `denied` by the answering iPhone of section 20 (`Test iPhone`, `iphone`, `deny`) at `1790000031` (265 bytes; SHA-256 `78a25b06eafbd653908d581bc6c592576422f7ae81f50d349f5d42111e432f8e`):
+
+```
+6170617373792d7175657374696f6e2d736574746c652d7632000000000c745f376b326d357134783363000000166f4b47696f36536c7071656f71617172724b3275727700000010363330646364323936366334333336360000002430623765356333612d396431662d346132622d386336642d346530663161326233633464f3b3231d5e65efa3edf428f34bb446d0b6d81ac964256e973c2ebf1d517f267d00000000006ab13cac0000000664656e696564010000002436663163306532612d336234642d346535662d386139622d306331643265336634613562010000000b54657374206950686f6e6501000000066970686f6e65010000000464656e79000000006ab13b9f00
+```
+
+The suites show, with the code: the Mac and the watch core build these bytes from the inputs; the predicate of section 22.4 gives A `allow_once` and B `deny_only`; one changed flag, `action_known`, or `watch_policy` changes `policy_hash`; an `approve` under policy B, an `approve` signed with `sign_key`, an answer v1 from a `watch` row, an answer v2 from an `iphone` row, a stale `time`, another `policy_hash`, and a mapping of `by` to another device do not count; a settle v2 whose signature, digest, or `policy_hash` differs, and a settle v2 with `policy_hash` null on a record with an extension, are not confirmed; a settle v2 with a non-null `policy_hash` on a record listed without an extension is confirmed when its signature, `qid`, digest, and `expires_at` verify; a mail question has `real_recipient` in its policy flags; an extension that fails a check shows the run with Open on iPhone only; the asker posts body v1 when the team has no live `watch` row, when the latest list has no `card_ext_v`, and when the flags do not fit; a joined call does not change the published policy.
+
 ## Integrator decisions on the open questions (2026-10-12)
 
 1. **Team approvers.** Until shared vaults (V3) give approvers the question key, their device entries and roles, every question goes to the asking member's own devices only. A production question about a team item cannot be answered remotely until then; it waits on the asking Mac.
@@ -836,3 +904,233 @@ The Mac makes a fresh P-256 key; only its uncompressed X9.63 public key enters t
 A retry uses the same qid and exact sealed bytes. Relay 0.5.8 returns `409 conflict` for an existing qid; the Mac treats that as an already-sent transfer, while the iPhone still requires successful decryption and validation before showing success. Unsupported/malformed handoffs cannot enable approvals. The phone waits through transient network errors, and an expired link requires a new pairing. The Mac must stay open until it has sent the keys. Reinstalling the phone requires a new device key, code, and confirmation; remove the old device separately.
 
 This is an app extension over the existing opaque transport, not a production relay change. Connect creation and F06 recovery are specified in [ADR 0032](../adr/0032-connect-onboarding.md). Physical APNs receipt and cellular approval remain device acceptance checks.
+
+## 22. The Apple Watch: card extension, answer v2, and signed settle v2
+
+Added 2026-12-18 for [ADR 0051](../adr/0051-watch-run-questions.md) (owner amendment of 2026-12-18). Status: contract for review, not implemented. A run card stays card v1, byte for byte; its AAD and digest v2 do not change: an iPhone reads a card with exactly the fields of section 7.1, so no field may be added inside it. What a watch may answer travels in a separate sealed extension, signed by the asking Mac.
+
+### 22.1 Encodings
+
+As section 4, and for the signed bytes of this section:
+
+| Name | Bytes |
+| --- | --- |
+| `F(x)` | `u32_be(byte length of x)` then the exact UTF-8 bytes of `x` |
+| `U64(n)` | 8 bytes, big-endian |
+| `B(x)` | one byte, `00` for false, `01` for true |
+| `D` | the 32 bytes of the digest v2 (section 8), decoded from its hex |
+| `L(flags)` | `u32_be(count)` then `F` of each flag, in the order of the list |
+| `N(x)` | `00` for null, or `01 || F(x)` |
+| `H` | the 32 bytes of `SHA-256(policy_message)` (section 22.3) |
+| `P(H)` | `00` without a policy, or `01 || H` |
+
+Signatures are ECDSA P-256 with SHA-256 over the exact bytes, in ASN.1 DER (at most 72 bytes), sent as canonical unpadded b64u. Only the tag of each message ends with a zero byte (`\0`); no terminator is added after the last field. The receivers never parse the signed bytes: they rebuild them from their own values and the JSON fields, then verify.
+
+### 22.2 The relay capability and `POST /v1/questions` body v2
+
+- **Capability.** A relay that stores the extension (team schema 9, relay SPEC section 25.13) adds the top-level field `"card_ext_v": 1` to every result of `GET /v1/questions`. A relay without it has no such field; the app reads its absence as `0`.
+- **What the asker keeps.** The asker keeps, for the membership, the `card_ext_v` of its latest `GET /v1/questions` result: every result replaces it, so a relay that is downgraded or upgraded is seen at the next list. Before its first post in a process, and again after a `404` wait (section 12.1) or a change of the relay origin, it reads `GET /v1/questions?since=<last seq>&wait=0` first.
+- **When the asker posts body v2.** For each run question, only when all of these hold at the post: the kept `card_ext_v` is 1; the questions team has a live `watch` row (a `trusted_device` of kind `watch`, not removed, with a device number in this team, `relay_devices[team id]`); and the question has a policy (none for a capture command before the change of section 22.4, a connector operation without a declared action, or a run whose policy flags do not fit section 22.3). Else it posts body v1, as before: the question has no policy and gets settle v1. So a user without a watch keeps body v1 and settle v1 exactly as today, also on an old iPhone.
+- **Body v2:**
+
+```json
+{"v":2,"qid":"oKGio6SlpqeoqaqrrK2urw","to":"member","expires_at":1790000300,"key_id":"630dcd2966c43366","nonce":"AAECAwQFBgcICQoL","ciphertext":"<b64u>","card_ext":{"key_id":"630dcd2966c43366","nonce":"MDEyMzQ1Njc4OTo7","ciphertext":"<b64u>"}}
+```
+
+| Field | Rule |
+| --- | --- |
+| `v` | `2`. Body v2 always has `card_ext`. |
+| `qid`, `to`, `expires_at`, `key_id`, `nonce`, `ciphertext` | as body v1 (section 10.3) |
+| `card_ext.key_id` | equal to `key_id` (else `400 invalid_request`): the extension is sealed with the question key of the card |
+| `card_ext.nonce` | 12 bytes, b64u, new for this envelope, and not equal to `nonce` (else `400`) |
+| `card_ext.ciphertext` | b64u, not empty, at most 1040 bytes decoded (else `413 payload_too_large`) |
+
+- The relay stores the card and the extension in the same transaction, counts the extension's bytes in `question_bytes`, purges it with the card, and deletes it with the question (section 15). It never opens it.
+- `POST /v1/questions` with `v: 2` on a relay without the capability is `400 invalid_request` (an unknown `v` and an unknown field). The asker then drops `card_ext_v` and posts the same question again as body v1 with the same `qid`, card, and nonce: a `400` stored nothing.
+- An answer post and a settle post stay `v: 1` (sections 10.5 and 10.7).
+- **The list.** A record of `GET /v1/questions` has the optional field `card_ext: {key_id, nonce, ciphertext}` when the question was posted with one and is not purged. Older apps ignore it (section 17).
+
+### 22.3 The extension plaintext and the policy
+
+The extension is sealed like a card (section 6) with its own AAD:
+
+```text
+ext_aad = "apassy-question-ext-v1\0" || F(team_id) || F(qid) || F(key_id) || F(to) || U64(expires_at)
+```
+
+`team_id`, `qid`, `key_id`, `to`, and `expires_at` are the values that the relay returned with the record. The part `ext` does not exist in section 6.1: an extension never opens as a card, an answer, or a settle, and none of them opens as an extension.
+
+The plaintext is one JSON object, UTF-8, with exactly these fields, followed by ASCII spaces (0x20) to exactly 1024 bytes, so that every extension has the same size (1040 bytes sealed) whatever its flags. A reader refuses a plaintext of another size, or any other byte after the object:
+
+```json
+{"v":1,"qid":"oKGio6SlpqeoqaqrrK2urw","asker":"0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d","digest":"0807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf274","expires_at":1790000300,"watch_policy":"allow_once","action_known":false,"flags":["secret_output"],"signature":"<b64u DER>"}
+```
+
+| Field | Rule |
+| --- | --- |
+| `v` | `1` |
+| `qid` | the `qid` of the record |
+| `asker` | the asker's `trusted_device.uuid`, equal to `asker.device` of the card |
+| `digest` | the `digest` of the card |
+| `expires_at` | the `expires_at` of the record |
+| `watch_policy` | `allow_once` or `deny_only` (section 22.4) |
+| `action_known` | the certainty of the argv alone, with no flags: `classify_certain(command, &Analysis::default()).is_some()` (`src/broker/action_kind.rs`; `Analysis` derives `Default`, `src/broker/shell_risk.rs:53`: no flags, and `known_safe`, `known_command`, `known_write` false). With the empty analysis this is `Some` exactly when `certain_command` is true, so no flag changes it: `git log` with `hook_unverified` is `true`. `false` for an unknown or unclear command, and for a program by a path outside the system folders (section 22.4). `true` for a file read (`Ask::File`), a connector operation with a declared action, and mail. A warning on the watch only; it never changes the policy. |
+| `flags` | the policy flags: the rule flags of the run (`QuestionInfo.flags`), and `real_recipient` for a mail question (section 22.4), sorted by their bytes, without duplicates: at most 24, each 1 to 24 bytes of `a-z0-9_`. Every one of the 18 names of section 22.4 fits. When the flags of a run do not fit, the asker posts the question without a policy (body v1): it never cuts the list. |
+| `signature` | the asking Mac's signature of `policy_message` with its `sign_key` |
+
+```text
+policy_message = "apassy-watch-run-policy-v1\0" || F(team_id) || F(qid) || F(key_id) || F(to)
+                 || F(asker) || D || U64(expires_at) || F(watch_policy) || B(action_known) || L(flags)
+policy_hash    = lowercase hex of SHA-256(policy_message)
+```
+
+- **Size.** The asker writes the object without whitespace. Its worst case is 1013 bytes: a 22-character `qid`, a 36-character `asker`, a 64-character `digest`, an `expires_at` of 20 digits, `allow_once`, `false`, 24 flags of 24 bytes (no flag needs a JSON escape), and a signature of 72 DER bytes (96 b64u characters). So the padding is never negative. With the 18 names of this version the object is at most 650 bytes.
+- A reader refuses a duplicate field, an unknown or missing field, an unknown `watch_policy`, a flag out of its form, more than 24 flags, an unsorted or repeated flag, a non-canonical b64u, and any value that differs from the card or the record. An extension that fails any check of this section or of section 22.8 has one result everywhere: the record shows as having no extension. The watch offers Open on iPhone only, with no answer controls; the iPhone and the Mac read the record as one without `card_ext`.
+- **The policy is fixed when the question is published.** The flags are not in the digest v2. A later call that joins the waiting run (`QuestionRefusal::Superseded`, section 12.1 step 4) keeps the first run: the queue compares calls without their flags (`template_of`, `src/broker/approvals.rs`), so it does not change the flags, `action_known`, or the policy (`template_of` clears `action_known` as it clears the flags). The asking Mac keeps the published `policy_message` and its hash next to the digest of the posted question. When an answer arrives, it builds `policy_message` again from the run as it waits (the snapshot in the queue; the vault is not read for it) and needs the same hash for an `approve` (section 22.6 step 6). A correction (section 12.5) changes the digest and replaces the question as today; the new `qid` gets its own policy.
+
+### 22.4 `watch_policy`
+
+The asking Mac computes it from the run as it waits, when it posts and again when a watch answer arrives:
+
+- `deny_only` when `valid_answers` has no `once`, when `question.action` is `delete`, when a flag is `data_loss` or `irreversible`, when an item has `unconfirmed: true`, or when `valid_answers` has `correct_environment`;
+- else `allow_once`.
+
+Production (the run or an item), every other flag, and `action_known: false` do not change it. A team production question is not posted (section 5.4, `TEAM_PRODUCTION`).
+
+**The action of every question with a policy is classified.** A run has the action of `classify` (`src/broker/action_kind.rs`). Two other kinds of question carry a constant action today, and the asker posts them with a policy only as follows:
+
+- **A capture command** (`Ask::Command`, `src/broker/agent_items.rs`) has the constant action `read`, no flags, and no classifier, although the command runs outside the sandbox with the network. This is a change to the asking Mac in PR 1: it classifies the argv of the capture, as the card shows it, with the classifier of a run: `classify` over `analyze_run(&argv, purpose, &[], &[])`, the call form of `src/broker/run.rs:3072`, with no env names and no provider hosts. `purpose` is the capture's own purpose text (the `purpose` argument of `ask_first`, `agent_items.rs:2347`: the trimmed `purpose` of the request, `""` when it has none, `agent_items.rs:2946`; on the card it is `agent_request`), not `PendingRun.purpose`, which holds the question text. The question carries the resulting action and flags; a `delete` (also from `data_loss` or `irreversible`) makes it `deny_only`; `action_known` is computed as for a run (section 22.3). Until the asking Mac has this change, it posts a capture question without a policy (body v1).
+  - `argv[0]` of a capture question is the resolved path of the program (`agent_items.rs:2840-2841`). Outside `/bin`, `/usr/bin`, `/sbin`, and `/usr/sbin`, `certain_command` is false (`action_kind.rs:286-288`) and a read becomes `change` (`action_kind.rs:1132-1135`: a path can name a program that the agent wrote). So `/opt/homebrew/bin/gh auth status` is `change` with `action_known: false`, where `gh auth status` is a certain read; `/opt/homebrew/bin/gh auth token` is `change` with `action_known: false` too. This is conservative: it adds a warning and never makes a Deny-only question eligible. Delete detection still works: the classifier reads the base name of the program (`program_name`) and the delete words, so `/opt/homebrew/bin/rm -rf build` is `delete` and `deny_only`.
+- **A file read** (`Ask::File`, `src/broker/agent_items.rs:2396-2441`, the argv `["read", <path>]`) keeps the action `read` and no flags, and has `action_known: true`. It is not classified: Apassy itself reads one file that it already opened, and no program runs.
+- **A connector operation** (`src/broker/decide.rs`) has the constant action `read`. Each connector operation must declare its real action. The two operations of this version (`get_sales_summary` and `get_report_job_status`, `src/broker/profile.rs`) are reads. A new operation without a declared action is posted without a policy.
+- **A mail send** (`src/broker/mail_policy.rs`) has the action `change` and the flags of its check: `resolved.flags` (`hook_unverified`, `hook_ambiguous`) and `injection_phrase` from the task, the intent, the subject, or the body (`mail_policy.rs:142-151`, in `QuestionInfo.flags` at `:279`). A mail question sends to real people, so the asking Mac adds `real_recipient` to the policy flags of every mail question that it publishes, and again when it builds the policy at the answer. The watch then asks for the second tap and shows "The command sends to real people.".
+
+**Policy flags.** The flags of a policy may be a superset of the flags of the run: in this version only by `real_recipient` on a mail question. The flags are not in digest v2 (section 8) and not in the card, so this changes no digest and no card byte; `real_recipient` does not change `watch_policy`.
+
+**The flags.** The policy never depends on a flag except `data_loss` and `irreversible`. The watch uses the flags for its warnings and for the second tap (ADR 0051 decision 5). This table is the same in ADR 0051 and ios-core-v1 section 5.13:
+
+| Rule | Flags |
+| --- | --- |
+| Second tap (serious risk) | `secret_output`, `foreign_host` ("The secret would go to an unknown host"), `remote_code`, `production`, `privilege`, `system_change`, `real_recipient`, `remote_access`, `new_dependency`, `hook_channel` ("touches the agent's prompt hook") |
+| Deny-only (they make the action `Delete`) | `data_loss`, `irreversible` |
+| Warning only, one tap | `db_host_from_command`, `ask_owner`, `rule_pack_error`, `hook_unverified`, `hook_ambiguous`, `injection_phrase` |
+| A flag name that the watch does not know | Second tap, with "Another warning: <name>" |
+
+The warning text of each flag is the sentence of the broker's `FLAGS` table (`src/broker/reasons.rs`), listed in ADR 0051 decision 5. These are the 18 names of this version.
+
+### 22.5 The watch answer v2
+
+The answer post (section 10.5), its body, and its AAD (section 6.1, with the stamped device id) stay v1. The sealed plaintext is answer v2, sent only by a `watch` device:
+
+```json
+{"v":2,"qid":"oKGio6SlpqeoqaqrrK2urw","asker":"0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d","by":"9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d","kind":"approve","digest":"0807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf274","watch_policy":"allow_once","policy_hash":"af451031685fa0d415d07db94c036548c926a9be99655db6b6a1dc102d54bbad","expires_at":1790000300,"time":1790000030,"signature":"<b64u DER>"}
+```
+
+| Field | Rule |
+| --- | --- |
+| `v` | `2` |
+| `qid`, `asker`, `digest`, `expires_at` | of the card and the record |
+| `by` | the watch's `trusted_device.uuid` |
+| `kind` | `deny` or `approve`. `approve_once` and every other kind of section 9.1 are refused in v2. |
+| `watch_policy`, `policy_hash` | of the extension that the watch verified |
+| `time` | the watch's clock when it prepares the answer, before the wrist check |
+| `signature` | see below |
+
+```text
+answer_message = "apassy-question-answer-v2\0" || F(team_id) || F(qid) || F(key_id) || F(asker)
+                 || F(by) || F(kind) || D || F(watch_policy) || H || U64(expires_at) || U64(time)
+```
+
+| `kind` | Signed with | `watch_policy` | Effect at the asker |
+| --- | --- | --- | --- |
+| `deny` | the watch's `sign_key`, no local check | `deny_only` or `allow_once` | `ApprovalQueue::deny` |
+| `approve` | the watch's `answer_key`, which must differ from its `sign_key`, after a fresh wrist check (ADR 0039 §3) | `allow_once` only | `OwnerAction::ApproveRun(run)`, one run |
+
+The iPhone and the Mac keep answer v1. A Mac refuses answer v2 from a row that is not `watch`, and answer v1 from a `watch` row (section 5.3).
+
+### 22.6 What the asker checks for answer v2
+
+In order; the first failure skips the answer with an Activity line, as section 12.3:
+
+1. It opens with the question's key and the answer AAD with the stamped `device_id`.
+2. The JSON has exactly the fields of section 22.5, `v` is 2, `qid` is this question's, and `asker` is this Mac's own `trusted_device.uuid`.
+3. `by` is a live `trusted_device` of kind `watch`, and its device number in the questions team (`relay_devices[team id]`) is set and equals the stamped `device_id`. A missing mapping refuses it.
+4. The question was posted with a policy, `policy_hash` equals the hash that this Mac published for this `qid`, and `watch_policy` and `expires_at` equal the published ones.
+5. `digest` equals the digest v2 of the run as it waits now ("the request changed" otherwise).
+6. `kind` is `deny`; or `kind` is `approve`, the published `watch_policy` is `allow_once`, and the `policy_message` built again now from the run as it waits (section 22.4: `watch_policy`, `action_known`, and the flags) has the published `policy_hash`. A run whose policy would now differ refuses the `approve` ("the request changed"); a `deny` still counts.
+7. `now - 60 <= time <= now + 60` on the Mac clock, `time < expires_at`, and the queue deadline has not passed. Making a proof never renews the age of the signature.
+8. The signature verifies over the rebuilt `answer_message`: `deny` with the row's `sign_key`; `approve` with the row's `answer_key` (a NULL `answer_key`, or one equal to `sign_key`, refuses it), through `OwnerGate::authorize` with a new check for a watch (`OwnerCheck::RemoteWatch`), which can make a proof only for `ApproveRun` of this waiting run.
+9. Section 12.3 steps 6 (`to: "approvers"`) and 7a (newer than the answers of this device that took effect).
+10. The queue takes it. The first valid terminal answer from any device wins: the winner is chosen and recorded under the queue's lock, so a late Touch ID on the Mac and a watch answer cannot both take effect. The asker builds the settle from that record and posts it after the lock is released (as `Verdict::Settled` in `src/questions/worker.rs` today).
+
+### 22.7 The signed settle v2
+
+For a question posted with an extension, the asker seals settle v2 and never settle v1, also when the relay was downgraded after the post and lists the question without `card_ext`. For a question posted as body v1, it keeps settle v1 (section 9.4) in this version.
+
+```json
+{"v":2,"qid":"oKGio6SlpqeoqaqrrK2urw","asker":"0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d","digest":"0807a3e555dbde9f82b73ab8a6660911c1a28149eb1fe6382460166a798bf274","policy_hash":"af451031685fa0d415d07db94c036548c926a9be99655db6b6a1dc102d54bbad","expires_at":1790000300,"outcome":"approved","answered_by":"9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d","device_name":"Test Watch","device_kind":"watch","kind":"approve","at":1790000031,"replaced_by":null,"signature":"<b64u DER>"}
+```
+
+| Field | Rule |
+| --- | --- |
+| `v` | `2` |
+| `qid`, `asker`, `digest`, `expires_at` | of the posted question |
+| `policy_hash` | the published policy hash. `null` is reserved: no sender uses it in this version (a question without a policy gets settle v1), and a reader refuses a settle v2 with `policy_hash: null` on a question that it received with a valid extension. On a record without a valid extension, the reader does not check `policy_hash` (below). |
+| `outcome`, `answered_by`, `device_name`, `at`, `replaced_by` | as section 9.4. `replaced_by` is always present: a `qid`, or `null`. |
+| `device_kind` | `mac`, `iphone`, or `watch`, or `null` as section 9.4 |
+| `kind` | the answer kind of section 9.1 or of section 22.5 (`approve`, `deny`), or `null`. The v1 kind `approve` (`Choice::Approve`, `src/questions/envelope.rs`) is an answer v1 of an iPhone or a Mac; a watch's Allow Once is told apart only by `device_kind: "watch"` together with `kind: "approve"`. |
+| `signature` | the asking Mac's signature of `settle_message` with its `sign_key` |
+
+```text
+settle_message = "apassy-question-settle-v2\0" || F(team_id) || F(qid) || F(key_id) || F(asker)
+                 || D || P(H) || U64(expires_at) || F(outcome) || N(answered_by) || N(device_name)
+                 || N(device_kind) || N(kind) || U64(at) || N(replaced_by)
+```
+
+- The asker signs, then seals with the settle AAD of section 6.1. The plaintext limit stays 1024 bytes: the asker shortens `device_name` to fit before it signs (at most 64 bytes, on a UTF-8 boundary). Identifiers, the digest, the hash, and the times are never shortened.
+- The asker keeps the sealed settle and sends the same envelope again on a retry (section 10.7).
+- A reader verifies the settle before it shows "Answered on …", "Denied", "Expired", or the new question: the asker row is the live `mac` row of `asker` whose device number in the team equals the record's `from_device_id`; the signature verifies with its `sign_key`; `qid`, `digest`, `expires_at` equal the card and the record; and, on a record that the reader received with a valid extension, `policy_hash` equals the hash of that extension. On a record without one (no `card_ext`, or one that failed its checks), the reader accepts a settle v2 whose signature, `qid`, digest, and `expires_at` verify against the asking Mac, with `policy_hash` null or not: it has no policy to check a non-null hash against, and does not check it. This is the case of a relay downgraded after the post. Any failure: the result stays "Not confirmed".
+- A record with an extension and a settle v1, or a settle v2 without a valid signature, is never confirmed. A reader never downgrades a record that it received with a valid extension.
+- **Residual risk.** The reader cannot know that a record should have had an extension. A relay that works with a holder of the question key can list the question without its `card_ext` and serve a forged, unsigned settle v1: old and new iPhones and Macs then show a false "Answered on …". This is display only, as it is today for every question. The asking Mac's decision and the watch are not affected: without an extension the watch shows no answer controls. No pinning is added.
+
+### 22.8 What the watch checks and shows
+
+For each run record, in order:
+
+1. The checks of section 7.3 for the card (card v1 only; a connect card is never shown on a watch). A failure shows "This question could not be read" with no control.
+2. The asker row has kind `mac`, and its device number in the team is set and equals `from_device_id`. A failure shows "This question could not be read" with no control.
+3. The record has an extension; it opens with `ext_aad`, parses with exactly the fields of section 22.3, and its values equal the card and the record.
+4. The policy signature verifies with the asker row's `sign_key`.
+5. The watch checks the policy against the card and the flags: when the card's `action` is `delete`, a flag is `data_loss` or `irreversible`, an item is unconfirmed, `valid_answers` has no `once`, or it has `correct_environment`, an `allow_once` policy is read as `deny_only`.
+
+A failure of check 3 or 4 has the result of a record without an extension (section 22.3): the card shows, with **Open on iPhone** only and no answer controls. The same holds for a record without an extension, from an old Mac, through an old relay, or from a Mac whose team had no watch: an old Mac refuses every watch answer to a run, so the watch offers no Deny there. The card, the second tap, and the redaction are in ADR 0051 ("The watch card"). The second tap is watch UX: the answer does not claim it, and the Mac cannot verify it.
+
+### 22.9 Limits
+
+| Limit | Value | Where |
+| --- | --- | --- |
+| Extension plaintext / ciphertext | exactly 1024 bytes with the padding / 1040 bytes (the relay refuses more with `413`) | asker; readers; relay |
+| Flags in an extension | 24, each 1 to 24 bytes of `a-z0-9_` (worst-case object 1013 bytes, section 22.3); more: no policy, never a cut list | asker; readers |
+| Answer v2 plaintext | the answer limit of section 6.3 (8192 bytes) | relay: `413` |
+| Settle v2 plaintext | the settle limit (1024 bytes) | asker; relay: `413` |
+| Watch answers per question | the relay's 3 per device (section 15); the watch reserves each POST in its guard storage first | relay; watch core |
+
+A list page of 100 records grows by at most 100 extensions (about 140 KB of b64u); the client body limits of the app and the core (2 MiB) are not changed by this section.
+
+### 22.10 Compatibility
+
+| Combination | Behavior |
+| --- | --- |
+| New Mac, no live `watch` row in the questions team | Body v1 and settle v1, exactly as today. |
+| New Mac with a watch, old iPhone | The iPhone reads card v1, answers v1, and ignores `card_ext`. It cannot read settle v2: a question with an extension that it answers, or sees answered, shows "Not confirmed". Display only: its answer counts. |
+| New Mac with a watch, new iPhone | The iPhone answers v1 and verifies settle v2 before "Answered on …". |
+| New Mac, old watch | The watch lists access requests only. |
+| Old Mac, new watch | No extension: Open on iPhone only. |
+| New Mac, old relay | No `card_ext_v`: body v1, no policy, settle v1. Open on iPhone only. |
+| A relay that refuses body v2 | `400`: the asker posts body v1 with the same `qid`. |
+| A relay downgraded after the post | The list has no `card_ext`: the watch offers Open on iPhone only. The asker still sends settle v2; a new reader confirms it with the checks of section 22.7 for a record without an extension. |
+| Old Mac as an answering device | It ignores `card_ext` and answers v1. It cannot read settle v2, so it does not show who answered a question with an extension. |
+
+### 22.11 Test vectors
+
+In section 20.7.
