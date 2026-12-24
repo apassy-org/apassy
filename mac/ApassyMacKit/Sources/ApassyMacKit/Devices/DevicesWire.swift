@@ -26,13 +26,75 @@ public struct DeviceRow: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// How requests reach a paired iPhone.
+public enum PairRoute: String, Codable, Identifiable, Sendable {
+    case thisMac = "this_mac"
+    case relay, unknown
+
+    public var id: String { rawValue }
+
+    // A word of a newer core must not fail the whole snapshot.
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
+}
+
+/// A route that one pairing code carries.
+public enum PairVia: String, Codable, Sendable {
+    case tailscale, connect, relay, unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
+}
+
+/// Why the core offers fewer routes.
+public enum PairReason: String, Codable, Sendable {
+    case otherMac = "other_mac"
+    case removedHere = "removed_here"
+    case removeFirst = "remove_first"
+    case removing, unknown
+
+    public init(from decoder: any Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: raw) ?? .unknown
+    }
+}
+
+/// What the owner can pair now, and through which routes.
+public struct PairChoices: Codable, Equatable, Sendable {
+    /// The route of the present team. Nil: there is none.
+    public let team: PairRoute?
+    public let routes: [PairRoute]
+    public let watch: Bool
+    public var reason: PairReason? = nil
+    public var text: String? = nil
+
+    /// The route that a new iPhone gets without a choice of the owner.
+    public var defaultRoute: PairRoute? { routes.first { $0 == team } ?? routes.first }
+}
+
 public struct DevicesSnapshot: Codable, Equatable, Sendable {
     public let devices: [DeviceRow]
     public let canAdd: Bool
     public let addNote: String?
+    public var pair: PairChoices? = nil
+
+    /// The choices that the app can offer. A core without `pair` has only the relay.
+    public var choices: PairChoices {
+        guard let pair else {
+            return PairChoices(team: nil, routes: canAdd ? [.relay] : [], watch: canAdd, text: addNote)
+        }
+        return PairChoices(
+            team: pair.team, routes: pair.routes.filter { $0 != .unknown }, watch: pair.watch,
+            reason: pair.reason, text: pair.text
+        )
+    }
 
     enum CodingKeys: String, CodingKey {
-        case devices
+        case devices, pair
         case canAdd = "can_add"
         case addNote = "add_note"
     }
@@ -50,9 +112,10 @@ public struct PairStarted: Codable, Equatable, Sendable {
     public let pairing: String
     public let step: PairStep
     public let expiresAt: UInt64
+    public var via: [PairVia]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case pairing, step
+        case pairing, step, via
         case expiresAt = "expires_at"
     }
 }
@@ -68,9 +131,10 @@ public struct PairStatus: Codable, Equatable, Sendable {
     public let device: PairDevice?
     public let expiresAt: UInt64
     public let error: String?
+    public var via: [PairVia]? = nil
 
     enum CodingKeys: String, CodingKey {
-        case step, words, device, error
+        case step, words, device, error, via
         case expiresAt = "expires_at"
     }
 }
@@ -185,11 +249,25 @@ public enum PairCodeWire {
 public struct DevicesFailure: Error, Equatable, Sendable {
     public let code: String
     public let message: String
+
+    /// The way out of a failed pairing. The code selects it; the sheet shows the message as it is.
+    public enum PairRecovery: Equatable, Sendable {
+        case retry, openSettings, close
+    }
+
+    public var pairRecovery: PairRecovery {
+        switch code {
+        case "connect_setup": .openSettings
+        case "other_mac", "removed_here", "remove_first", "removing", "watch_needs_relay": .close
+        default: .retry
+        }
+    }
 }
 
 struct DevicesRequest: Codable, Sendable {
     let op: String
     var kind: PairKind? = nil
+    var route: PairRoute? = nil
     var pairing: String? = nil
     var id: String? = nil
     var watches: [String]? = nil

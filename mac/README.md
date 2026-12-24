@@ -75,6 +75,10 @@ Personal together. Both have a GitHub item with the same number and a folder nam
 Use these fixtures to exercise search, filters and switching. Moves between vaults require
 the real core and two temporary vaults.
 
+Set `APASSY_FAKE_DEVICES` to select what Settings › Devices can pair: `both`, `tailscaleOnly`,
+`connectOnly`, `relayTeam`, `macTeam`, `otherMac`, `removing`, `noRoute`, `connectSetup`,
+`slowStart` or `startFailed`.
+
 Quit the app when the check is complete. Remove the temporary build directory after the app and build tools stop.
 
 To show a sample request, set `APASSY_FAKE_QUESTION` with the fake core.

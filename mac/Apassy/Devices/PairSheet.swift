@@ -5,6 +5,7 @@ import SwiftUI
 
 struct PairSheet: View {
     let model: DevicesModel
+    var openConnect: () -> Void = {}
 
     var body: some View {
         if let pair = model.pairing {
@@ -17,6 +18,10 @@ struct PairSheet: View {
                         subtitle: stepNumber(step).map { "Step \($0) of 3" }
                     )
                     VStack(alignment: .leading, spacing: DS.s2) {
+                        let routes = model.devices?.choices.routes ?? []
+                        if pair.kind == .iphone, routes.count > 1, step == nil || step == .code || step == .expired {
+                            PairRoutePicker(model: model, route: pair.route ?? .relay, routes: routes)
+                        }
                         detail(pair, step: step, now: context.date)
                         if let failure = model.pairFailure, step != .done || failure.code == "busy" {
                             DeviceFeedback(text: failure.message)
@@ -46,16 +51,27 @@ struct PairSheet: View {
 
     @ViewBuilder
     private func detail(_ pair: PairingMachine, step: PairStep?, now: Date) -> some View {
-        switch step {
+        switch model.issuingCode ? nil : step {
         case nil:
-            if model.pairBusy { ProgressView("Prepare a pairing code") }
+            if model.pairBusy {
+                ProgressView(pair.route == .thisMac ? "Getting this Mac ready…" : "Prepare a pairing code")
+            }
         case .code:
             if let started = pair.started {
                 HStack(alignment: .top, spacing: DS.s5) {
-                    PairQRView(model: model, id: started.pairing)
+                    // The code of this Mac holds more routes, so it needs more room.
+                    PairQRView(model: model, id: started.pairing, size: pair.route == .thisMac ? 200 : 148)
                     VStack(alignment: .leading, spacing: DS.s2) {
                         if pair.kind == .iphone {
-                            Text("On the iPhone, open Apassy and choose Add This iPhone. Scan this code.")
+                            if pair.via.contains(.connect) {
+                                Text("First add the iPhone to your Connect account.")
+                                    .help("Add Device… › iPhone for Connect. Without it, the iPhone needs Tailscale.")
+                            }
+                            Text("On the iPhone, choose Connect this iPhone and scan this code.")
+                            if let via = pair.viaText {
+                                Text(via).font(.callout).foregroundStyle(R9.mut)
+                                    .help(model.devices?.choices.text ?? "")
+                            }
                         } else {
                             Text("On the paired iPhone, open Apassy and choose Add Apple Watch. Scan this code.")
                             Text("Keep Apassy open on the Apple Watch.").font(.callout).foregroundStyle(R9.mut)
@@ -134,24 +150,42 @@ struct PairSheet: View {
                         Task { await model.confirmPairing() }
                     }
                 case .expired, .refused:
-                    closeButton("Cancel")
-                    DevicePrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
+                    closeButton(closeLabel)
+                    retryButton("New Code")
                 case .done, .failed:
                     DevicePrimaryButton(title: "Done", enabled: !model.pairBusy) { Task { await model.closePairing() } }
                 case .confirming, .sending:
                     ProgressView().controlSize(.small)
                 case .code:
-                    closeButton("Cancel")
-                    if model.pairFailure != nil, !model.isClosingPairing {
-                        DevicePrimaryButton(title: "New Code", enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
-                    }
+                    closeButton(closeLabel)
+                    if model.pairFailure != nil, !model.isClosingPairing { retryButton("New Code") }
                 case nil:
-                    closeButton("Cancel")
-                    if !model.pairBusy {
-                        DevicePrimaryButton(title: "Try Again") { Task { await model.newPairingCode() } }
-                    }
+                    closeButton(closeLabel)
+                    if !model.pairBusy { retryButton("Try Again") }
                 }
             }
+        }
+    }
+
+    private var recovery: DevicesFailure.PairRecovery { model.pairFailure?.pairRecovery ?? .retry }
+
+    private var closeLabel: String { recovery == .close ? "Close" : "Cancel" }
+
+    /// The way out that the failure needs. Without a failure it asks for a code.
+    @ViewBuilder
+    private func retryButton(_ title: String) -> some View {
+        switch recovery {
+        case .retry:
+            DevicePrimaryButton(title: title, enabled: !model.pairBusy) { Task { await model.newPairingCode() } }
+        case .openSettings:
+            DevicePrimaryButton(title: "Open Settings…", enabled: !model.pairBusy) {
+                Task {
+                    await model.closePairing()
+                    openConnect()
+                }
+            }
+        case .close:
+            EmptyView()
         }
     }
 
@@ -171,9 +205,37 @@ struct PairSheet: View {
     }
 }
 
+/// The route of the requests. It is a view of its own: the clock of the sheet does not redraw it
+/// while its menu is open.
+private struct PairRoutePicker: View {
+    let model: DevicesModel
+    let route: PairRoute
+    let routes: [PairRoute]
+
+    var body: some View {
+        Picker("Route", selection: Binding(
+            get: { route },
+            set: { next in Task { await model.choosePairRoute(next) } }
+        )) {
+            ForEach(routes) { Text($0.title).help($0.help).tag($0) }
+        }
+        .fixedSize()
+        .help(route.help)
+    }
+}
+
+private extension PairRoute {
+    var title: String { self == .thisMac ? "This Mac" : "Apassy Relay" }
+
+    var help: String {
+        self == .thisMac ? "Requests go directly to this Mac." : "Requests go encrypted through the Apassy server."
+    }
+}
+
 private struct PairQRView: View {
     let model: DevicesModel
     let id: String
+    let size: CGFloat
     @State private var image: CGImage?
 
     var body: some View {
@@ -188,7 +250,7 @@ private struct PairQRView: View {
                 Icon(name: "circle-alert").foregroundStyle(Color.productionText)
             }
         }
-        .frame(width: 148, height: 148)
+        .frame(width: size, height: size)
         .padding(DS.s2)
         .background(.white, in: RoundedRectangle(cornerRadius: DS.rLg))
         .task(id: id) {
@@ -236,11 +298,22 @@ private struct PairQRView: View {
 }
 
 private struct PairPreview: View {
-    @State private var model = DevicesModel.preview()
+    @State private var state: FakeDevices.State = .both
+    @State private var model: DevicesModel?
 
     var body: some View {
-        PairSheet(model: model)
-            .task { await model.startPairing(.iphone) }
+        VStack {
+            Picker("Preview", selection: $state) {
+                ForEach(FakeDevices.State.allCases) { Text($0.rawValue).tag($0) }
+            }
+            if let model { PairSheet(model: model) }
+        }
+        .task(id: state) {
+            let next = DevicesModel.preview(state)
+            model = next
+            await next.showDevices()
+            await next.startPairing(.iphone)
+        }
     }
 }
 #endif

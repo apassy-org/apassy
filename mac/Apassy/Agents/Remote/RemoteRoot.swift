@@ -12,7 +12,6 @@ struct RemoteRoot: View, AppDomain {
 
     @Environment(RemoteModel.self) private var model: RemoteModel?
     @Environment(AppRouter.self) private var router: AppRouter?
-    @Environment(\.devicesAccount) private var account
 
     static func start(_ context: DomainContext) {
         domain.model = RemoteModel(core: context.core)
@@ -33,10 +32,7 @@ struct RemoteRoot: View, AppDomain {
 
     var body: some View {
         if let model {
-            RemoteSection(
-                model: model, planActive: account?.snapshot?.plan?.carriesRemoteAccess == true,
-                openConnect: { router?.openSettings(section: "connect") }
-            )
+            RemoteSection(model: model, openConnect: { router?.openSettings(section: "connect") })
             .onAppear { model.setPageVisible(true) }
             .onDisappear {
                 model.setPageVisible(false)
@@ -56,7 +52,6 @@ struct RemoteRoot: View, AppDomain {
 /// Agents that reach this Mac through remote access. They are separate from the agents of this Mac.
 struct RemoteSection: View {
     let model: RemoteModel
-    var planActive = false
     var openConnect: () -> Void = {}
 
     private struct Removal {
@@ -140,7 +135,7 @@ struct RemoteSection: View {
     }
 
     @ViewBuilder private func access(_ state: RemoteSnapshot) -> some View {
-        let route = state.shownRoute(planActive: planActive)
+        let route = state.shownRoute
         HStack(alignment: .center, spacing: DS.s3) {
             Text("Cloud agents can reach this Mac")
                 .font(.callout)
@@ -172,13 +167,11 @@ struct RemoteSection: View {
         } else if let problem = state.problem(on: route) {
             divider
             problemRow(problem).modifier(RemoteRow())
-        } else if route == .connect, let connect = state.connect, state.route == .connect,
-                  let line = connectLine(connect) {
+        } else if let note = state.connectNote {
             divider
-            connectRow(connect, line: line).modifier(RemoteRow())
+            connectRow(note, connecting: state.connect?.state == .connecting).modifier(RemoteRow())
         }
-        if state.problem(on: route) == nil, !state.starting, state.connect?.state != .notOnConnect || route == .funnel,
-           let address = state.address {
+        if let address = state.shownAddress {
             divider
             HStack(spacing: DS.s2) {
                 Text(address)
@@ -210,44 +203,37 @@ struct RemoteSection: View {
                 Text(route.title).font(.callout).foregroundStyle(R9.mut)
                 Button("Set Up Connect…", action: openConnect)
                     .fixedSize()
-                    .help("Apassy Connect needs an account and a plan, but no Tailscale.")
+                    .help(RemoteSnapshot.funnelNeeded)
             } else {
                 Picker("Connect through", selection: Binding(
                     get: { route },
                     set: { next in if next != route { Task { await model.choose(next) } } }
                 )) {
-                    ForEach(RemoteSnapshot.Route.allCases) { Text($0.title).tag($0) }
+                    ForEach(RemoteSnapshot.Route.allCases) { choice in
+                        Text(choice.title).help(choice == .connect ? RemoteSnapshot.funnelNeeded : "").tag(choice)
+                    }
                 }
                 .labelsHidden()
                 .fixedSize()
+                .help(route == .connect ? RemoteSnapshot.funnelNeeded : "")
                 .disabled(model.changing)
             }
         }
     }
 
-    /// What the owner must know about Connect. Nil: it works, and the address says the rest.
-    private func connectLine(_ connect: RemoteSnapshot.Connect) -> String? {
-        if !connect.available { return "No Apassy Connect account." }
-        return switch connect.state {
-        case .notOnConnect: "Your plan has no remote access."
-        case .connecting: "Connecting…"
-        case .reconnecting: "Reconnecting…"
-        case .on: connect.certificate.map { _ in "Waiting for a certificate…" }
-        case .off: nil
-        }
-    }
-
-    private func connectRow(_ connect: RemoteSnapshot.Connect, line: String) -> some View {
+    private func connectRow(_ note: RemoteSnapshot.ConnectNote, connecting: Bool) -> some View {
         HStack(spacing: DS.s2) {
-            if connect.available, connect.state == .connecting { ProgressView().controlSize(.small) }
-            Text(line)
+            if connecting, !note.isProblem { ProgressView().controlSize(.small) }
+            Text(note.line)
                 .font(.callout)
-                .foregroundStyle(connect.state == .notOnConnect ? R9.bad : R9.mut)
+                .foregroundStyle(note.isProblem ? R9.bad : R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
-                .help((connect.state == .on ? connect.certificate : connect.why) ?? "")
+                .help(note.help ?? "")
             Spacer(minLength: DS.s2)
-            if connect.state == .notOnConnect {
-                Button("Open Settings…", action: openConnect).fixedSize()
+            switch note.action {
+            case .openSettings: Button("Open Settings…", action: openConnect).fixedSize()
+            case .checkAgain: checkAgain.fixedSize()
+            case nil: EmptyView()
             }
         }
     }

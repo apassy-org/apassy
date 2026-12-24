@@ -4,12 +4,12 @@ import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 enum AccountDeviceSheetKind: Identifiable {
-    case add
+    case add(AccountDeviceTarget)
     case remove(AccountDevice)
 
     var id: String {
         switch self {
-        case .add: "add"
+        case .add(let target): "add:\(target.rawValue)"
         case .remove(let device): "remove:\(device.id)"
         }
     }
@@ -31,7 +31,7 @@ struct AccountDeviceSheet: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let expired = flow?.expiresAt.map { Double($0) <= context.date.timeIntervalSince1970 } == true
-            DeviceFlowSheet(title: title, icon: "laptop") {
+            DeviceFlowSheet(title: title, icon: icon) {
                 content(expired: expired)
                 if let error = model.failureText(account, action: action) {
                     DeviceFeedback(text: deviceDisplayText(error))
@@ -83,11 +83,16 @@ struct AccountDeviceSheet: View {
         return .remove
     }
 
+    private var icon: String {
+        if case .add(let target) = kind { return target.icon }
+        return "laptop"
+    }
+
     private var title: String {
         // Same question as the account sheet of PR 5.
         if model.paymentWait != nil { return "Stop Waiting for the Payment?" }
         return switch kind {
-        case .add: "Add a Mac"
+        case .add(let target): target.title
         case .remove(let device): "Remove “\(deviceDisplayText(device.name))”?"
         }
     }
@@ -110,17 +115,17 @@ struct AccountDeviceSheet: View {
 
     @ViewBuilder private func actionContent(expired: Bool) -> some View {
         switch kind {
-        case .add:
+        case .add(let target):
             if expired {
                 Text("The code expired.")
             } else if let flow {
                 switch flow.step {
                 case "show_code", "waiting":
-                    Text("On the other Mac, choose Add This Mac to an Account and enter this code.")
+                    Text(target.instruction)
                     if !code.isEmpty {
                         HStack(alignment: .top, spacing: DS.s4) {
                             if let qr {
-                                Image(qr, scale: 1, label: Text("Code to scan on the other Mac"))
+                                Image(qr, scale: 1, label: Text(target.codeLabel))
                                     .interpolation(.none).resizable().frame(width: 120, height: 120)
                                     .padding(DS.s2).background(.white, in: RoundedRectangle(cornerRadius: DS.rLg))
                             }
@@ -153,11 +158,9 @@ struct AccountDeviceSheet: View {
                         .accessibilityLabel("Safety words, \(words.map { deviceDisplayText($0) }.joined(separator: ", "))")
                     }
                 case "done":
-                    Text((approvedName ?? flow.join.map { deviceDisplayText($0.device) })
-                        .map { "“\($0)” was added. It can now use your synced vaults." }
-                         ?? "The device was added. It can now use your synced vaults.")
+                    Text(target.done(approvedName ?? flow.join.map { deviceDisplayText($0.device) }))
                 case "failed":
-                    if flow.error == nil { Text("Apassy could not add this Mac.") }
+                    if flow.error == nil { Text(target.failure) }
                 default:
                     ProgressView("Prepare the code…").controlSize(.small)
                 }

@@ -29,8 +29,26 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
         public let available: Bool
         public let state: State
         public var why: String? = nil
+        /// Why Connect does not work now. Nil while the account still opens.
+        public var reason: Reason? = nil
         /// Why agents cannot use the address yet.
         public var certificate: String? = nil
+
+        public enum Reason: String, Codable, CaseIterable, Sendable {
+            case noAccount = "no_account"
+            case noPlan = "no_plan"
+            case signedOut = "signed_out"
+            case offline
+            case tooManyMacs = "too_many_macs"
+            case keyInOtherVault = "key_in_other_vault"
+            case removed, failed, unknown
+
+            // A reason of a newer core must not fail the whole snapshot.
+            public init(from decoder: any Decoder) throws {
+                let raw = try decoder.singleValueContainer().decode(String.self)
+                self = Self(rawValue: raw) ?? .unknown
+            }
+        }
 
         public enum State: String, Codable, Sendable {
             case off, connecting, on, reconnecting
@@ -75,11 +93,48 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
         case routeOn = "route_on"
     }
 
-    /// The route that the page shows: the owner's choice, else Connect when a plan pays for it.
-    /// Agents of an earlier use know only the address of Funnel, so they keep it.
-    public func shownRoute(planActive: Bool) -> Route {
-        route ?? (planActive && connect?.available == true && agents.isEmpty ? .connect : .funnel)
+    /// The route that the page shows: the owner's choice, else Funnel. Connect has no public
+    /// addresses for cloud agents yet, so the page never preselects it.
+    public var shownRoute: Route { route ?? .funnel }
+
+    /// The address that a cloud agent can use now.
+    public var shownAddress: String? {
+        guard !starting, problem(on: shownRoute) == nil else { return nil }
+        if shownRoute == .connect {
+            guard let connect, connect.state == .on, connect.reason == nil, connect.certificate == nil else { return nil }
+        }
+        return address
     }
+
+    /// The Connect row of the page: one short line, with details in the tooltip.
+    public struct ConnectNote: Equatable, Sendable {
+        public enum Action: Equatable, Sendable {
+            case openSettings, checkAgain
+        }
+
+        public let line: String
+        public var help: String? = nil
+        public var action: Action? = nil
+        public var isProblem = false
+    }
+
+    /// Nil: Connect is not the agents' route, or it works and the address says the rest.
+    public var connectNote: ConnectNote? {
+        guard route == .connect, let connect else { return nil }
+        if let reason = connect.reason { return reason.note(why: connect.why) }
+        if !connect.available { return Connect.Reason.noAccount.note(why: nil) }
+        if connect.state == .notOnConnect { return Connect.Reason.noPlan.note(why: nil) }
+        guard routeOn else { return nil }
+        switch connect.state {
+        case .connecting: return ConnectNote(line: "Connecting…")
+        case .reconnecting: return ConnectNote(line: "Reconnecting…", help: connect.why)
+        case .on where shownAddress == nil:
+            return ConnectNote(line: "No public address yet.", help: Self.funnelNeeded)
+        default: return nil
+        }
+    }
+
+    public static let funnelNeeded = "Cloud agents need Tailscale Funnel for now."
 
     /// The problem of `route`. Connect does not use Tailscale, so Tailscale's problems are not its own.
     public func problem(on route: Route) -> Problem? {
@@ -95,10 +150,28 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     }
 }
 
-extension AccountPlan {
-    /// Apassy Connect carries remote access for this plan now.
-    public var carriesRemoteAccess: Bool {
-        ["active", "trialing", "past_due"].contains(status)
+private extension RemoteSnapshot.Connect.Reason {
+    func note(why: String?) -> RemoteSnapshot.ConnectNote {
+        switch self {
+        case .noAccount:
+            .init(line: "No Apassy Connect account.", action: .openSettings, isProblem: true)
+        case .noPlan:
+            .init(line: "Your plan has no remote access.", action: .openSettings, isProblem: true)
+        case .signedOut:
+            .init(line: "Apassy Connect is signed out.", action: .openSettings, isProblem: true)
+        case .offline:
+            .init(line: "Apassy Connect does not answer.", help: why, action: .checkAgain, isProblem: true)
+        case .tooManyMacs:
+            .init(line: "Too many Macs on this account.", help: "Remove a computer in Settings › Connect.",
+                  action: .openSettings, isProblem: true)
+        case .keyInOtherVault:
+            .init(line: "The Connect key is in another vault.",
+                  help: "Unlock the vault that you used with Apassy Connect, then switch back.", isProblem: true)
+        case .removed:
+            .init(line: "This Mac was removed from the account.", action: .openSettings, isProblem: true)
+        case .failed, .unknown:
+            .init(line: "Apassy Connect did not accept this Mac.", help: why, action: .checkAgain, isProblem: true)
+        }
     }
 }
 

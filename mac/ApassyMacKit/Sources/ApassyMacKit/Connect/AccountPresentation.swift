@@ -121,7 +121,7 @@ public extension AccountFlow {
     }
 }
 
-/// The account action of a device sheet (Add a Mac, Remove a device). They are not account sheets.
+/// The account action of a device sheet (add a device, remove a device). They are not account sheets.
 public enum AccountDeviceAction: Sendable {
     case link, remove
 }
@@ -152,13 +152,13 @@ public enum AccountFailure {
         }
     }
 
-    /// The sentence of the Add a Mac and Remove sheets: the same codes, with the device's own words where they differ.
+    /// The sentence of the add and remove sheets: the same codes, with the device's own words where they differ.
     public static func text(device action: AccountDeviceAction, code: String, text: String?) -> String {
         switch (action, code) {
         case (.link, "expired"):
             return "The code expired. Get a new code."
         case (.link, "cancelled"):
-            return "The Mac was not added. Get a new code to try again."
+            return "The device was not added. Get a new code to try again."
         case (.remove, "invalid_input"):
             return "Apassy cannot remove this device here."
         case (.remove, "not_found"):

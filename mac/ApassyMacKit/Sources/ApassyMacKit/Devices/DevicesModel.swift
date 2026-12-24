@@ -15,6 +15,8 @@ public final class DevicesModel: OwnerCheckHandling {
     public private(set) var syncAction: String?
     public private(set) var pairing: PairingMachine?
     public private(set) var pairBusy = false
+    /// A new code is on its way. For the route of this Mac it can take a minute after the owner check.
+    public private(set) var issuingCode = false
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
     public var message: String? { pairFailure?.message }
@@ -31,6 +33,11 @@ public final class DevicesModel: OwnerCheckHandling {
     @ObservationIgnored private var syncRead = 0
     @ObservationIgnored private var pairRead = 0
     private var closeRequested = false
+    /// The owner chose another route while a pairing action ran. The new route starts after it.
+    @ObservationIgnored private var routeChanged = false
+    /// The session of the earlier route. It ends before the new route starts.
+    @ObservationIgnored private var replacedPairing: String?
+    @ObservationIgnored private var waitCancelled = false
     @ObservationIgnored private var expectsOwnerCheck = false
 
     public init(core: MacCore) {
@@ -214,11 +221,37 @@ public final class DevicesModel: OwnerCheckHandling {
         }
     }
 
-    public func startPairing(_ kind: PairKind) async {
+    /// `route`: for an iPhone only. Nil takes the route of the present team, else the first one.
+    public func startPairing(_ kind: PairKind, route: PairRoute? = nil) async {
         guard pairing == nil else { return }
         start()
-        pairing = PairingMachine(kind: kind)
-        await issueCode(.init(op: "pair_start", kind: kind))
+        let machine = PairingMachine(
+            kind: kind, route: kind == .iphone ? route ?? devices?.choices.defaultRoute : nil
+        )
+        pairing = machine
+        await issueCode(Self.startRequest(machine))
+    }
+
+    /// Ends the code of the present route, then asks for one of `route`.
+    public func choosePairRoute(_ route: PairRoute) async {
+        guard let pairing, pairing.kind == .iphone, pairing.route != route, !closeRequested,
+              devices?.choices.routes.contains(route) == true else { return }
+        switch pairing.step(at: .now) {
+        case nil, .code, .expired: break
+        default: return
+        }
+        replacedPairing = pairing.started?.pairing ?? replacedPairing
+        let machine = PairingMachine(kind: .iphone, route: route)
+        self.pairing = machine
+        pairFailure = nil
+        pairRead += 1
+        guard !pairBusy else {
+            routeChanged = true
+            if let id = ownerCheck?.checkID { await cancel(checkID: id) }
+            await cancelPairWait()
+            return
+        }
+        await issueCode(Self.startRequest(machine))
     }
 
     public func newPairingCode() async {
@@ -226,27 +259,65 @@ public final class DevicesModel: OwnerCheckHandling {
         if let id = pairing.started?.pairing, pairing.step != .failed {
             await issueCode(.init(op: "pair_new_code", pairing: id))
         } else {
-            await issueCode(.init(op: "pair_start", kind: pairing.kind))
+            await issueCode(Self.startRequest(pairing))
         }
+    }
+
+    private static func startRequest(_ pairing: PairingMachine) -> DevicesRequest {
+        .init(op: "pair_start", kind: pairing.kind, route: pairing.route)
     }
 
     private func issueCode(_ request: DevicesRequest) async {
         guard beginPairAction(expectsCheck: request.op == "pair_start") else { return }
         pairRead += 1
-        do {
-            let started: PairStarted = try await core.devicesReply(request)
-            pairing?.begin(started)
-        } catch {
-            pairFailure = Self.failure(error)
-            if let failure = pairFailure, failure.code == "changed", request.op == "pair_new_code" {
-                if let kind = pairing?.kind { pairing = PairingMachine(kind: kind) }
-            }
-        }
+        let ready = await endReplacedPairing()
+        if ready, !closeRequested, !routeChanged { await requestCode(request) }
         await finishPairAction()
     }
 
+    private func requestCode(_ request: DevicesRequest) async {
+        issuingCode = true
+        waitCancelled = false
+        defer { issuingCode = false }
+        do {
+            let started: PairStarted = try await core.devicesReply(request)
+            if routeChanged { replacedPairing = started.pairing } else { pairing?.begin(started) }
+        } catch {
+            guard !routeChanged else { return }
+            pairFailure = Self.failure(error)
+            if pairFailure?.code == "changed", request.op == "pair_new_code" { resetPairing() }
+        }
+    }
+
+    /// False: the core still uses the session. It keeps its ID, and the next try ends it.
+    private func endReplacedPairing() async -> Bool {
+        guard let id = replacedPairing else { return true }
+        do {
+            let _: EmptyResult = try await core.devicesReply(.init(op: "pair_cancel", pairing: id))
+        } catch {
+            if let failure = Self.failure(error), failure.code == "busy" {
+                pairFailure = failure
+                return false
+            }
+        }
+        replacedPairing = nil
+        return true
+    }
+
+    /// Stops a code request that waits for this Mac. The request then answers `cancelled`.
+    private func cancelPairWait() async {
+        guard issuingCode, !waitCancelled else { return }
+        waitCancelled = true
+        let _: EmptyResult? = try? await core.devicesReply(.init(op: "pair_cancel"))
+    }
+
+    /// Forgets the session and keeps what the owner chose.
+    private func resetPairing() {
+        if let current = pairing { pairing = PairingMachine(kind: current.kind, route: current.route) }
+    }
+
     public func refreshPairing() async {
-        guard let id = pairing?.started?.pairing, !closeRequested else { return }
+        guard let id = pairing?.started?.pairing, !closeRequested, !issuingCode else { return }
         pairRead += 1
         let read = pairRead
         do {
@@ -255,7 +326,7 @@ public final class DevicesModel: OwnerCheckHandling {
         } catch {
             guard read == pairRead, !Task.isCancelled, let failure = Self.failure(error) else { return }
             if failure.code == "changed" || failure.code == "locked" || failure.code == "no_vault" {
-                if let kind = pairing?.kind { pairing = PairingMachine(kind: kind) }
+                resetPairing()
             }
             pairFailure = failure
         }
@@ -310,10 +381,13 @@ public final class DevicesModel: OwnerCheckHandling {
         closeRequested = true
         // Reject checks emitted after the window closes, even if the request has no session ID yet.
         if let id = ownerCheck?.checkID { await cancel(checkID: id) }
-        guard !pairBusy else { return }
+        guard !pairBusy else {
+            await cancelPairWait()
+            return
+        }
         pairBusy = true
         defer { pairBusy = false }
-        if let id = pairing?.started?.pairing {
+        if let id = pairing?.started?.pairing ?? replacedPairing {
             do {
                 let _: EmptyResult = try await core.devicesReply(.init(op: "pair_cancel", pairing: id))
             } catch {
@@ -325,7 +399,9 @@ public final class DevicesModel: OwnerCheckHandling {
         }
         pairRead += 1
         pairing = nil
+        replacedPairing = nil
         pairFailure = nil
+        routeChanged = false
         closeRequested = false
     }
 
@@ -340,9 +416,14 @@ public final class DevicesModel: OwnerCheckHandling {
     private func finishPairAction() async {
         expectsOwnerCheck = false
         clearCheck()
-        if !closeRequested { await refreshPairing() }
+        if !closeRequested, !routeChanged { await refreshPairing() }
         pairBusy = false
-        if closeRequested { await closePairing() }
+        if closeRequested {
+            await closePairing()
+        } else if routeChanged {
+            routeChanged = false
+            if let pairing { await issueCode(Self.startRequest(pairing)) }
+        }
     }
 
     private static func failure(_ error: any Error) -> DevicesFailure? {
@@ -363,7 +444,7 @@ public final class DevicesModel: OwnerCheckHandling {
             await openVault.receiveCheck(event)
             if case .cancel(let id) = event, ownerCheck?.checkID == id { clearCheck() }
         case .check(let check) where check.subject == "devices":
-            guard expectsOwnerCheck, !closeRequested else {
+            guard expectsOwnerCheck, !closeRequested, !routeChanged else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)
                 return
             }

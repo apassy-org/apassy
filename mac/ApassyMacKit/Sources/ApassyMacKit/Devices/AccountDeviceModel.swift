@@ -1,6 +1,54 @@
 import Foundation
 import Observation
 
+/// The device that an account code adds. The code is the same for both; only the words differ.
+public enum AccountDeviceTarget: String, CaseIterable, Sendable {
+    case iphone, computer
+
+    public var title: String {
+        switch self {
+        case .iphone: "Add an iPhone to Connect"
+        case .computer: "Add a Computer to Connect"
+        }
+    }
+
+    public var icon: String {
+        switch self {
+        case .iphone: "smartphone"
+        case .computer: "laptop"
+        }
+    }
+
+    public var instruction: String {
+        switch self {
+        case .iphone: "On the iPhone, open Settings › Apassy Connect and scan this code."
+        case .computer: "On the other computer, choose Add This Mac to an Account and enter this code."
+        }
+    }
+
+    public var codeLabel: String {
+        switch self {
+        case .iphone: "Code to scan on the iPhone"
+        case .computer: "Code to scan on the other computer"
+        }
+    }
+
+    public var failure: String {
+        switch self {
+        case .iphone: "Apassy could not add this iPhone."
+        case .computer: "Apassy could not add this computer."
+        }
+    }
+
+    public func done(_ name: String?) -> String {
+        let device = name.map { "“\($0)”" }
+        return switch self {
+        case .iphone: "\(device ?? "The iPhone") was added. It can now reach this Mac through Apassy Connect."
+        case .computer: "\(device ?? "The device") was added. It can now use your synced vaults."
+        }
+    }
+}
+
 @MainActor @Observable
 public final class AccountDeviceModel {
     public private(set) var attempt: UInt64?
