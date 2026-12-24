@@ -112,7 +112,8 @@ class RerunTests(unittest.TestCase):
 
     def test_other_runs_are_left_alone(self):
         for changes in [dict(conclusion='success'), dict(status='in_progress', conclusion=None),
-                        dict(path='.github/workflows/release.yml'), dict(event='schedule'),
+                        dict(path='.github/workflows/release.yml'),
+                        dict(event='schedule'), dict(event='workflow_dispatch'),
                         dict(head_repository={'full_name': 'fork/apassy'})]:
             with self.subTest(changes=changes):
                 original = copy.deepcopy(self.run)

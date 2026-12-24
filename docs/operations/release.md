@@ -398,7 +398,7 @@ On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jo
 Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.
 
 Since November 2026 GitHub has had [too few arm64 Macs](https://github.com/orgs/community/discussions/211885): it cancels a job that gets no runner, usually after 15 minutes, with "The job was not acquired by Runner of type hosted even after multiple attempts". From 23 to 24 December 2026, 30 of 100 macOS job attempts here ended this way, each while the account had a free place.
-The workflow `ci-rerun.yml` reruns these jobs, after a failed CI run and every 20 minutes. It acts only when no other job of the run failed or was cancelled, on the newest run of an open pull request or a branch head, and for up to six attempts. It never reruns Release. To see its decisions without a rerun: `python3 scripts/ci-rerun-unassigned.py --repository apassy-org/apassy --dry-run`.
+The workflow `ci-rerun.yml` reruns these jobs, after a failed CI run and every 20 minutes. It acts only when no other job of the run failed or was cancelled, on the newest run of an open pull request or of a push to `main`, and for up to six attempts. It never reruns Release. GitHub may not start Release after an automatic rerun of a `main` run turns green. When Release is missing for a release commit, start it by hand with the `ci_run_id` of that run. To see its decisions without a rerun: `python3 scripts/ci-rerun-unassigned.py --repository apassy-org/apassy --dry-run`.
 
 The existing `macos` and `linux` checks remain. Release waits for the complete CI workflow to succeed.
 

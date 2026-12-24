@@ -35,7 +35,8 @@ def current(run, repository, get):
     """The result of the run still matters.
 
     The runs of one pull request share a concurrency group that cancels the older
-    run. A rerun of an old run would thus cancel the run of the newest commit.
+    run. A rerun of an old run would thus cancel the run of the newest commit. A push
+    in the second between this check and the rerun can still lose its run.
     """
     branch = quote(run['head_branch'], safe='')
     if run['event'] == 'pull_request':
@@ -52,8 +53,9 @@ def decide(run, repository, get):
     if (run['repository']['full_name'] != repository
             or run['head_repository']['full_name'] != repository or run['path'] != WORKFLOW):
         return False, 'not a CI run of this repository'
-    if run['event'] not in ('pull_request', 'push', 'workflow_dispatch'):
-        return False, 'other event'
+    # A person watches a manual run, and it can be on a tag.
+    if run['event'] not in ('pull_request', 'push'):
+        return False, 'not a pull request or a push'
     if run['status'] != 'completed' or run['conclusion'] not in ('failure', 'cancelled'):
         return False, 'nothing to rerun'
     if run['run_attempt'] >= MAX_ATTEMPTS:
