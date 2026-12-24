@@ -6,6 +6,7 @@
 #   scripts/ci-ios-app.sh models    # swift test: the app models, preview and core bridge
 #   scripts/ci-ios-app.sh build     # build the app, its two extensions, and the UI tests
 #   scripts/ci-ios-app.sh ui-tests  # run the UI tests on one iPhone Simulator (iOS 26)
+#   scripts/ci-ios-app.sh scenes    # export the pictures of the design scenes from its results
 #
 # The runner has no watchOS 27 SDK, and the shipping project embeds the Apple Watch app. The
 # build phase therefore generates a throwaway project, ApassyCompanionCI, from a copy of
@@ -26,6 +27,7 @@ work="${RUNNER_TEMP:?}"
 app=ios/ApassyCompanion
 derived="$work/ios-dd"
 results="$work/ios-ui-tests.xcresult"
+scenes="$work/ios-design-scenes"
 
 # Write the spec of the throwaway project next to project.yml: its paths are relative.
 # Fail when project.yml no longer has the expected form.
@@ -147,13 +149,58 @@ if not counts["passedTests"]:
 '
 }
 
+# The pictures of DesignScenesUITests as `21-ios-list-dark.png`, for a person to compare with the
+# design. After failed UI tests it exports what there is. Only when they passed must none be missing.
+phase_scenes() {
+    if [ ! -d "$results" ]; then
+        echo "ci-ios-app: no UI test results, so no pictures"
+        return 0
+    fi
+    rm -rf "$work/ios-attachments" "$scenes"
+    mkdir -p "$scenes"
+    xcrun xcresulttool export attachments --path "$results" --output-path "$work/ios-attachments"
+    python3 -I - "$work/ios-attachments" "$scenes" "${UI_TESTS_OUTCOME:-success}" <<'PYTHON'
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+
+source, destination, outcome = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+expected = {
+    f"{scene}-{appearance}"
+    for scene in (
+        "01-ios-options 05-ios-move 06-ios-folder 07-ios-vault 09-ios-stripe 10-ios-share 11-ios-card "
+        "12-ios-passport 13-ios-file 14-ios-keys 15-ios-request 16-ios-risk 17-ios-ssh 18-ios-note "
+        "19-ios-folderaccess 20-ios-vaultaccess 21-ios-list 22-ios-pull 23-ios-refresh 24-ios-search"
+    ).split()
+    for appearance in ("dark", "light")
+}
+found = set()
+for test in json.loads((source / "manifest.json").read_text(encoding="utf-8")):
+    for attachment in test.get("attachments", []):
+        # XCTest adds "_<index>_<UUID>.png" to the name of the attachment.
+        name = re.sub(r"(_\d+_[0-9A-Fa-f-]{36})?\.png$", "", attachment.get("suggestedHumanReadableName", ""))
+        if name in expected:
+            shutil.copyfile(source / attachment["exportedFileName"], destination / f"{name}.png")
+            found.add(name)
+print(f"ci-ios-app: {len(found)} of {len(expected)} pictures of the design scenes")
+missing = sorted(expected - found)
+if missing:
+    print("ci-ios-app: missing: " + ", ".join(missing))
+    if outcome == "success":
+        sys.exit(1)
+PYTHON
+}
+
 case "${1:-}" in
 core) phase_core ;;
 models) phase_models ;;
 build) phase_build ;;
 ui-tests) phase_ui_tests ;;
+scenes) phase_scenes ;;
 *)
-    echo "usage: scripts/ci-ios-app.sh core|models|build|ui-tests" >&2
+    echo "usage: scripts/ci-ios-app.sh core|models|build|ui-tests|scenes" >&2
     exit 2
     ;;
 esac

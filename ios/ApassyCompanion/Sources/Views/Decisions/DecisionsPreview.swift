@@ -96,6 +96,22 @@ import SwiftUI
 
             func body(content: Content) -> some View {
                 content.task {
+                    if DesignScenes.isOn, root?.isDemo != true, let model,
+                        let service = vault?.service as? PreviewVaultService
+                    {
+                        await service.setQuestionsReportVaultScope(true)
+                        await service.setQuestions(
+                            enabled: true, questions: DesignScenes.questions(),
+                            answerKey: try? root?.answerSigners.joinKey(team: "t_7k2m5q4x3c"))
+                        await model.refresh()
+                        // The second vault opens as the owner opens it: the model reads its rows then.
+                        for _ in 0..<50 where vault?.isUnlocked != true {
+                            try? await Task.sleep(for: .milliseconds(100))
+                        }
+                        _ = await vault?.openVault(
+                            PreviewVaultService.DesignScenes.personal, passphrase: PreviewVaultService.passphrase)
+                        return
+                    }
                     // The demo has its own content (`DemoVault`): no fixture replaces it.
                     guard root?.isDemo != true,
                         let mode = UserDefaults.standard.string(forKey: "ApassyPreviewDecisions"),

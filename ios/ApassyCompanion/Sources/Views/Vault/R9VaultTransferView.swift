@@ -10,6 +10,8 @@ struct R9VaultTransferView: View {
     /// The vault of `item`.
     let sourceID: String
     let item: UInt64
+    /// The vault that the owner chose in the first step.
+    var chosen: String?
     /// Back to the move inside the vault.
     let onBack: () -> Void
 
@@ -49,11 +51,16 @@ struct R9VaultTransferView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(R9.bg)
+                .r9BarLine(inset: 0)
+                .r9SurfaceBackground()
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { leading }
+                    if stage == .choose || stage == .review {
+                        ToolbarItem(placement: .topBarLeading) { leading }
+                            .sharedBackgroundVisibility(.hidden)
+                    }
+                    R9CloseButton { if !isMoving { dismiss() } }
                 }
         }
         .interactiveDismissDisabled(isMoving)
@@ -64,6 +71,7 @@ struct R9VaultTransferView: View {
                 self.destinationID = nil
                 place = nil
             }
+            if destinationID == nil, let chosen, open.contains(chosen) { destinationID = chosen }
             if destinationID == nil, open.count == 1 { destinationID = open[0] }
         }
         // It does nothing to a move that runs: its result shows when the owner comes back here.
@@ -75,8 +83,8 @@ struct R9VaultTransferView: View {
 
     private var title: String {
         switch stage {
-        case .choose: "Move to another vault"
-        case .review: "Review move"
+        case .choose: "Move item"
+        case .review: "Move between vaults"
         case .finished, .failed: "Move item"
         }
     }
@@ -84,12 +92,11 @@ struct R9VaultTransferView: View {
     @ViewBuilder private var leading: some View {
         switch stage {
         case .choose:
-            Button("Back", systemImage: "chevron.backward", action: onBack)
+            R9BackButton(action: onBack)
         case .review:
-            Button("Back", systemImage: "chevron.backward") { Task { await service.cancel() } }
+            R9BackButton { Task { await service.cancel() } }
                 .disabled(isMoving)
-        case .finished, .failed:
-            Button(role: .close) { dismiss() }
+        case .finished, .failed: EmptyView()
         }
     }
 
@@ -108,10 +115,11 @@ struct R9VaultTransferView: View {
         if let source, let row, !destinations.isEmpty {
             List {
                 Group {
-                    R9SharingItemIdentity(row: row, detail: source.name)
+                    R9SharingItemIdentity(row: row, detail: CredentialLooks.moveLine(row))
                         .listRowSeparator(.hidden, edges: .top)
                     R9VaultTransferChoice(
-                        source: source, destinations: destinations, destinationID: $destinationID, place: $place)
+                        source: source, destinations: destinations, destinationID: $destinationID, place: $place,
+                        onSource: onBack)
                     if let iCloudNote {
                         Label(iCloudNote, systemImage: "icloud.slash")
                             .foregroundStyle(R9.warn)
@@ -123,7 +131,7 @@ struct R9VaultTransferView: View {
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, R9.rowHeight)
             .disabled(isPreparing)
-            .safeAreaInset(edge: .bottom) {
+            .r9Footer {
                 footer {
                     Button {
                         if let request = chosenRequest { Task { await service.prepare(request) } }
@@ -186,7 +194,8 @@ struct R9VaultTransferView: View {
             }
         return ScrollView {
             R9TransferReview(
-                preview: review.preview, sourceName: review.request.sourceVaultName,
+                preview: review.preview, row: reviewedRow(review.request),
+                fromPaths: fromPaths(review.request), sourceName: review.request.sourceVaultName,
                 destinationName: review.request.destinationVaultName
             )
             .padding(.horizontal, R9.inset)
@@ -194,7 +203,7 @@ struct R9VaultTransferView: View {
         }
         // Another review starts at its top.
         .id(review.preview.digest)
-        .safeAreaInset(edge: .bottom) {
+        .r9Footer {
             footer {
                 if isMoving {
                     Text("Keep Apassy open until the move ends.").font(.subheadline).foregroundStyle(R9.mut)
@@ -202,13 +211,26 @@ struct R9VaultTransferView: View {
                 Button {
                     Task { await service.confirm(review) }
                 } label: {
-                    label(finishing ? "Finish move" : "Move item", working: working)
+                    label(finishing ? "Finish move" : "Move entire item", working: working)
                 }
                 .buttonStyle(R9PrimaryButtonStyle())
                 .disabled(working != nil)
                 .accessibilityIdentifier("transfer.confirm")
             }
         }
+    }
+
+    /// The row of the reviewed item, for its tile; nil when it is not here any more.
+    private func reviewedRow(_ request: VaultTransferRequest) -> ItemRow? {
+        vault.openVaults.first { $0.id == request.sourceVaultID }?.items.first { $0.id == request.itemID }
+    }
+
+    /// Every folder that the item leaves; nil when the item is not here any more.
+    private func fromPaths(_ request: VaultTransferRequest) -> [String]? {
+        guard let home = vault.openVaults.first(where: { $0.id == request.sourceVaultID }),
+            let row = reviewedRow(request)
+        else { return nil }
+        return FolderTree(home.folders).places(of: row).map(\.title)
     }
 
     // MARK: The result
@@ -373,15 +395,12 @@ struct R9VaultTransferView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(R9.inset)
         }
-        .safeAreaInset(edge: .bottom) { footer(actions) }
+        .r9Footer { footer(actions) }
     }
 
     private func footer<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 12) { content() }
-            .padding(.horizontal, R9.inset)
-            .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(R9.bg)
     }
 
     @ViewBuilder private func label(_ title: String, working: String?) -> some View {

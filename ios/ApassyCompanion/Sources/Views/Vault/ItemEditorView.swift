@@ -31,12 +31,12 @@ struct ItemEditorView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            R9Form {
                 Section {
                     TextField("Name (required)", text: $model.title)
                         .font(.headline)
                 } header: {
-                    Text("Name")
+                    R9SectionHeader("Name")
                 }
                 if model.template != nil {
                     R9TemplateSections(model: model)
@@ -64,7 +64,7 @@ struct ItemEditorView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     } header: {
-                        Text("Website (optional)")
+                        R9SectionHeader("Website (optional)")
                     } footer: {
                         Text("Add a website to find this login in AutoFill and browser suggestions.")
                     }
@@ -85,7 +85,7 @@ struct ItemEditorView: View {
                         TextField("Notes", text: $model.notes, axis: .vertical)
                             .lineLimit(3...12)
                     } header: {
-                        Text("Notes")
+                        R9SectionHeader("Notes")
                     } footer: {
                         if model.template != nil {
                             Text("Search finds the notes and the tags. Do not put protected text there.")
@@ -93,16 +93,16 @@ struct ItemEditorView: View {
                     }
                 }
                 if model.isNew, !model.validationMessages.isEmpty {
-                    Section("Still needed") {
+                    Section(r9: "Still needed") {
                         ForEach(model.validationMessages, id: \.self) { message in
-                            Text(message).foregroundStyle(.secondary)
+                            Text(message).foregroundStyle(R9.mut)
                         }
                     }
                 }
                 if let error = model.error {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
+                            .foregroundStyle(R9.bad)
                     }
                 }
             }
@@ -153,8 +153,9 @@ struct ItemEditorView: View {
                     model.values[target.name] = value
                 }
                 .environment(vault)
+                .r9Sheet()
             }
-            .sheet(isPresented: $scanningCode) { otpScanner }
+            .sheet(isPresented: $scanningCode) { otpScanner.r9Sheet() }
         }
         .interactiveDismissDisabled(model.preventsDismissal)
         .task {
@@ -213,11 +214,11 @@ struct ItemEditorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(spec.required ? "\(spec.label) (required)" : spec.label)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                         if model.removedSecrets.contains(spec.name) {
                             HStack {
                                 Text("Removed on save")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(R9.mut)
                                 Spacer()
                                 Button("Undo") { model.removedSecrets.remove(spec.name) }
                                     .buttonStyle(.borderless)
@@ -244,7 +245,7 @@ struct ItemEditorView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(spec.required ? "\(spec.label) (required)" : spec.label)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                         TextField(
                             spec.label, text: value(spec.name), axis: spec.multiline ? .vertical : .horizontal
                         )
@@ -269,7 +270,7 @@ struct ItemEditorView: View {
             if model.otpRemoved {
                 HStack {
                     Text("Removed on save")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                     Spacer()
                     Button("Undo") { model.otpRemoved = false }
                         .buttonStyle(.borderless)
@@ -290,7 +291,7 @@ struct ItemEditorView: View {
                 }
             }
         } header: {
-            Text("One-time password")
+            R9SectionHeader("One-time password")
         } footer: {
             Text("The setup code of the website: the QR code, or the key under it.")
         }
@@ -349,7 +350,7 @@ struct ItemEditorView: View {
             Button("Add a detail", systemImage: "plus.circle") { model.addDetail() }
                 .disabled(!model.canAddDetail)
         } header: {
-            Text("Custom details")
+            R9SectionHeader("Custom details")
         } footer: {
             Text("At most 10. A hidden detail shows only after Face ID or the passphrase.")
         }
@@ -378,10 +379,10 @@ struct ItemEditorView: View {
             if let message = model.tagMessage {
                 Text(message)
                     .font(.footnote)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(R9.bad)
             }
         } header: {
-            Text("Tags")
+            R9SectionHeader("Tags")
         }
     }
 

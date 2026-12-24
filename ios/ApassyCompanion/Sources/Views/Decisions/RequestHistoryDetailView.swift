@@ -17,7 +17,7 @@ struct RequestHistoryDetailView: View {
             } else {
                 ContentUnavailableView("History unavailable", systemImage: "lock", description: Text("The vault may be locked or this local record was removed."))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(R9.bg)
+                    .r9SurfaceBackground()
             }
         }
         .navigationTitle("Request history")

@@ -318,7 +318,7 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// "Acme › Billing", "2 folders", or nil at the top level.
+    /// "Acme / Billing", "2 folders", or nil at the top level.
     var placeLabel: String? {
         places.count > 1 ? "\(places.count) folders" : places.first
     }

@@ -4,26 +4,19 @@ import SwiftUI
 extension View {
     /// A row of the item screen: the full width, the margin of a card, and a line across it. The
     /// screen is one surface, so a row has no card of its own.
-    func r9DetailRow() -> some View {
-        listRowInsets(EdgeInsets(top: 8, leading: R9.inset, bottom: 8, trailing: R9.inset))
-            .listRowBackground(R9.bg)
-            .listRowSeparatorTint(R9.stroke)
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-            .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
-    }
+    func r9DetailRow() -> some View { r9SurfaceRow() }
 }
 
 /// The identity of the item and its status: the environment, then Passkey, Archived, and Favorite.
 struct R9DetailHeader: View {
     let detail: ItemDetail
     let vaultName: String?
+    /// The folder of the item, when it is in one only: the row of the folders names several.
+    var folder: String?
     let isFavorite: Bool
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .headline) private var titleSize: CGFloat = 16
     @ScaledMetric(relativeTo: .subheadline) private var subtitleSize: CGFloat = 14
-
-    /// `ProviderTile` is 38 pt wide; the tile of an identity is 40 pt.
-    private static let tileScale: CGFloat = 40 / 38
 
     var body: some View {
         let layout =
@@ -31,11 +24,7 @@ struct R9DetailHeader: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
         layout {
-            if let template = detail.template {
-                R9DetailTemplateTile(symbol: template.symbol)
-            } else {
-                ProviderTile(detail.row, scale: Self.tileScale)
-            }
+            ProviderTile(detail.row, size: 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text(verbatim: detail.row.title)
                     .font(.system(size: titleSize, weight: .semibold))
@@ -47,18 +36,10 @@ struct R9DetailHeader: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             if let environment = CredentialLooks.environmentCap(detail) {
-                HStack(spacing: 6) {
-                    if environment.red {
-                        Circle().fill(R9.warn).frame(width: 6, height: 6)
-                    }
-                    Text(verbatim: environment.label)
-                }
-                .font(.system(size: subtitleSize))
-                .foregroundStyle(environment.red ? R9.warn : R9.mut)
-                .fixedSize()
+                EnvironmentMark(label: environment.label, isProduction: environment.red, size: 13).fixedSize()
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 7)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isHeader)
     }
@@ -66,29 +47,15 @@ struct R9DetailHeader: View {
     private var subtitle: String {
         var parts = [vaultName ?? ""]
         if let template = detail.template {
-            parts += [detail.row.provider ?? "", template.marker]
+            parts.append(template.marker)
         } else {
             parts.append(CredentialLooks.headerLine(detail.row))
         }
+        if let folder { parts.append(folder) }
         if detail.row.hasPasskey || detail.passkey != nil { parts.append("Passkey") }
         if detail.row.archived { parts.append("Archived") }
         if isFavorite { parts.append("Favorite") }
         return parts.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-}
-
-/// The tile of a structured item, as the one of `R9Identity`.
-private struct R9DetailTemplateTile: View {
-    let symbol: String
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 40
-
-    var body: some View {
-        RoundedRectangle(cornerRadius: size / 4, style: .continuous)
-            .fill(R9.raised)
-            .frame(width: size, height: size)
-            .overlay { Image(systemName: symbol).font(.system(size: size * 0.46, weight: .medium)) }
-            .foregroundStyle(R9.mut)
-            .accessibilityHidden(true)
     }
 }
 
@@ -98,17 +65,16 @@ struct R9DetailLinkLabel: View {
     let title: String
     var subtitle = ""
     var value = ""
+    /// The names of the people before the value.
+    var people: [String] = []
+    var ink = R9.mut
     /// Nil for a row that opens a menu or a sheet.
     var isExpanded: Bool?
     @Environment(\.dynamicTypeSize) private var typeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .foregroundStyle(R9.mut)
-                .frame(minWidth: 24)
-                .accessibilityHidden(true)
+        HStack(spacing: R9RowIcon.spacing) {
+            R9RowIcon(symbol, color: ink)
             let layout =
                 typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -121,19 +87,15 @@ struct R9DetailLinkLabel: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                if !people.isEmpty { R9AvatarStack(names: people) }
                 if !value.isEmpty {
                     Text(verbatim: value)
-                        .font(.subheadline)
+                        .modifier(R9SmallText())
                         .foregroundStyle(R9.mut)
                         .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
                 }
             }
-            Image(systemName: "chevron.forward")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(R9.mut)
-                .rotationEffect(.degrees(isExpanded == true ? 90 : 0))
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isExpanded)
-                .accessibilityHidden(true)
+            R9Arrow(isExpanded: isExpanded == true)
         }
         .frame(minHeight: 40)
         .contentShape(.rect)
@@ -146,13 +108,14 @@ struct R9DetailDisclosureRow: View {
     let symbol: String
     let title: String
     var subtitle = ""
+    var ink = R9.mut
     @Binding var isExpanded: Bool
 
     var body: some View {
         Button {
             isExpanded.toggle()
         } label: {
-            R9DetailLinkLabel(symbol: symbol, title: title, subtitle: subtitle, isExpanded: isExpanded)
+            R9DetailLinkLabel(symbol: symbol, title: title, subtitle: subtitle, ink: ink, isExpanded: isExpanded)
         }
         .buttonStyle(.plain)
         .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
@@ -163,12 +126,15 @@ struct R9DetailDisclosureRow: View {
 struct R9DetailIconButton: View {
     let symbol: String
     let label: String
+    var ink = R9.link
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .foregroundStyle(R9.link)
+                // The eye of the system is much wider than its other symbols.
+                .imageScale(symbol.hasPrefix("eye") ? .small : .medium)
+                .foregroundStyle(ink)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(.rect)
         }
@@ -176,6 +142,20 @@ struct R9DetailIconButton: View {
         .buttonStyle(.borderless)
         .accessibilityLabel(label)
     }
+}
+
+/// The name of a field: 16 points, a little stronger than its value.
+struct R9FieldName: ViewModifier {
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 16
+
+    func body(content: Content) -> some View { content.font(.system(size: size, weight: .medium)) }
+}
+
+/// The value at the end of a row and the lines about the use: 14 points.
+struct R9SmallText: ViewModifier {
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 14
+
+    func body(content: Content) -> some View { content.font(.system(size: size)) }
 }
 
 /// How the screen names the fields of an item.
@@ -186,6 +166,33 @@ struct R9DetailFields {
     init(detail: ItemDetail) {
         self.detail = detail
         rows = detail.detailRows
+    }
+
+    /// A structured item and an SSH key: each value stands beside its name.
+    var isCompact: Bool { detail.template != nil || detail.row.kind == .sshKey }
+
+    /// The rows above the folders: what the owner opens the item for.
+    var primary: [ItemDetailRow] { rows.filter(isPrimary) }
+
+    /// Plain facts about the item, below the last use.
+    var secondary: [ItemDetailRow] { rows.filter { !isPrimary($0) && !isFileName($0) } }
+
+    /// The protected name of a stored file, below its other facts.
+    var fileName: [ItemDetailRow] { rows.filter(isFileName) }
+
+    private func isFileName(_ row: ItemDetailRow) -> Bool {
+        detail.template == .file && row.part != nil && row.field.secret
+    }
+
+    private func isPrimary(_ row: ItemDetailRow) -> Bool {
+        if detail.template == .file { return row.part != nil && !row.field.secret }
+        if detail.template != nil { return row.part != nil || row.field.secret }
+        if row.field.secret { return true }
+        switch row.field.role {
+        case .service, .project: return false
+        case .username, .host, .database, .website, .publicKey, .totp: return true
+        default: return detail.row.kind == .login || detail.row.kind == .database
+        }
     }
 
     /// The variable of the item, when it has exactly one secret to belong to. With more secrets the

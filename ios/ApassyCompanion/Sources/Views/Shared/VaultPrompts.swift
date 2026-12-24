@@ -150,7 +150,7 @@ struct OwnerPromptView: View {
                 .font(.headline)
             Text(prompt.reason)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
             SecureField("Passphrase", text: $passphrase)
                 .textFieldStyle(.roundedBorder)
                 .focused($focused)
@@ -160,34 +160,31 @@ struct OwnerPromptView: View {
             if let message = prompt.message {
                 Text(message)
                     .font(.footnote)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(R9.bad)
             }
             if let hint = gate.passphraseHint {
                 Text(hint)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             HStack(spacing: 12) {
                 Button {
                     gate.cancel()
                 } label: {
-                    Text("Cancel").frame(maxWidth: .infinity)
+                    Text("Cancel")
                 }
-                .buttonStyle(.glass)
+                .buttonStyle(R9SecondaryButtonStyle())
                 Button(action: submit) {
-                    Group {
-                        if prompt.isChecking { ProgressView() } else { Text("Continue") }
-                    }
-                    .frame(maxWidth: .infinity)
+                    if prompt.isChecking { ProgressView().tint(.white) } else { Text("Continue") }
                 }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(R9PrimaryButtonStyle())
                 .disabled(prompt.isChecking)
             }
-            .controlSize(.large)
         }
         .padding(20)
         .frame(maxWidth: 420)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28, style: .continuous))
+        .background(R9.panel, in: .rect(cornerRadius: R9.sheetRadius, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: R9.sheetRadius, style: .continuous).strokeBorder(R9.edge, lineWidth: 1) }
         .accessibilityAddTraits(.isModal)
     }
 

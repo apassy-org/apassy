@@ -18,7 +18,7 @@ struct DevicesSettingsView: View {
     @State private var showsConnect = false
 
     var body: some View {
-        Form {
+        R9Form {
             if let vault = root.vault, vault.hasVault, vault.isUnlocked {
                 SyncSettingsSections(vault: vault)
             }
@@ -41,7 +41,7 @@ struct DevicesSettingsView: View {
                     }
                 }
             } header: {
-                Text("Approve agent runs")
+                R9SectionHeader("Approve agent runs")
             } footer: {
                 Text(
                     root.isDemo
@@ -54,13 +54,13 @@ struct DevicesSettingsView: View {
                     // The demo pairs nothing: no watch, no relay.
                     Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
                 } header: {
-                    Text("Apple Watch")
+                    R9SectionHeader("Apple Watch")
                 }
             } else if AppleWatchLink.shared.isSupported {
                 Section {
                     AppleWatchRow()
                 } header: {
-                    Text("Apple Watch")
+                    R9SectionHeader("Apple Watch")
                 }
             }
             // The line of a removal or an old account file names this page: its control is here too.
@@ -119,14 +119,14 @@ struct ConnectAccountSection: View {
             if let line = ConnectDevicesText.stateLine(status) {
                 Text(verbatim: line)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .accessibilityIdentifier("devices.connectState")
             }
             // One line: the devices that are not verified, or the device list that did not verify.
             if let line = ConnectDevicesText.notVerifiedLine(status) {
                 Text(verbatim: line)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .accessibilityIdentifier("devices.connectNotVerified")
             }
             Button(ConnectDevicesText.forgetButton, role: .destructive) { confirming = true }
@@ -178,14 +178,14 @@ struct MacReachRow: View {
         if let line = MacReach.line(routes) {
             Text(verbatim: line)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .accessibilityIdentifier("devices.macReach")
         }
         // A quiet state of the dial: no error, no hint (section 5.15).
         if let line = MacReach.dialLine(connect) {
             Text(verbatim: line)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .accessibilityIdentifier("devices.macReachDial")
         }
     }
@@ -214,7 +214,7 @@ struct QuestionsStateRow: View {
         if let line = root.questions?.tailscaleOffLine {
             Text(line)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .accessibilityIdentifier("devices.tailscaleOff")
         }
         // ADR 0037 D14: the free approvals through the hosted relay end. Text only (3.1). A team
@@ -222,13 +222,13 @@ struct QuestionsStateRow: View {
         if routes.contains(where: { $0.route == .viaServer(hosted: true) }) {
             Text(FreeRelayNotice.questions)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
         }
         // Plan s7 R3: the hosted relay ended them. One calm line: no price, no link (3.1).
         if ended {
             Text(verbatim: RelayEndedNotice.line)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .accessibilityIdentifier("devices.relayEnded")
         }
     }
@@ -239,12 +239,12 @@ struct QuestionsStateRow: View {
             if let detail = route.detail {
                 Text(detail)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             if let words {
                 Text(words)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
         }
         .accessibilityElement(children: .combine)
@@ -274,7 +274,7 @@ struct AppleWatchRow: View {
             if watch.isPaired, !watch.isWatchAppInstalled {
                 Text(verbatim: AppleWatchLink.installHint)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             if watch.canAddWatch, !isConnected {
                 NavigationLink(value: SettingsView.Page.addAppleWatch) {
@@ -312,7 +312,7 @@ struct MacPairingRow: View {
                 LabeledContent("\(session.macName) on Wi-Fi", value: session.state.wifiText)
                 if session.state != .connected, let fetchedAt = session.fetchedAt {
                     Text("Last updated \(fetchedAt.formatted(date: .omitted, time: .shortened))")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundStyle(R9.mut)
                 }
             }
             .accessibilityElement(children: .combine)
@@ -367,12 +367,12 @@ private struct SyncSettingsSections: View {
                 if let entry = vault.vault, let detail = DeviceRoute.of(entry)?.detail {
                     Text(detail)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
                 if let notice = FreeRelayNotice.relaySyncLine(for: vault.vault) {
                     Text(notice)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
                 LabeledContent("Sync") {
                     Text(vault.syncStatus?.message ?? "Not synced yet")
@@ -411,14 +411,14 @@ private struct SyncSettingsSections: View {
                     .disabled(reconnectModel?.isWorking == true)
                     Text("If sync cannot find the file, select the same .apassy file in Files > iCloud Drive > Apassy.")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                     if let message = reconnectModel?.message {
                         Text(message).font(.footnote).foregroundStyle(R9.bad)
                     }
                 }
             } else {
                 Text("This vault is only on this iPhone.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
         } header: {
             Text("Sync of “\(vault.vault?.name ?? "")”")
@@ -463,7 +463,7 @@ private struct SyncSettingsSections: View {
                 Button("Use the new passphrase") { takeNewPassphrase() }
                     .disabled(newPassphrase.isEmpty || working)
             } header: {
-                Text("The passphrase changed on a Mac")
+                R9SectionHeader("The passphrase changed on a Mac")
             }
         case (.staleCopy?, true), (.forkedCopy?, true):
             Section {
@@ -478,7 +478,7 @@ private struct SyncSettingsSections: View {
                     Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
                 }
             } header: {
-                Text("The relay copy differs")
+                R9SectionHeader("The relay copy differs")
             } footer: {
                 Text("Changes on this iPhone that are not in the relay copy are lost.")
             }
@@ -494,7 +494,7 @@ private struct SyncSettingsSections: View {
                     "This iPhone does not sync any more. Remove the vault in General, then add it again from the Mac if you need it."
                 )
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
             }
         default:
             EmptyView()

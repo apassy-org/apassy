@@ -1,14 +1,40 @@
 import ApassyVaultKit
+import CryptoKit
 import Foundation
 
-/// What the tile of a credential shows, as the Mac's `credential_tile`: the tile of its provider
-/// when the provider (else the service) or the title names a known one, else the tile of its kind.
+/// A name inside a longer text.
+enum WholeWord {
+    /// Where `word` is a word of its own, in any case: in "github.com", "STRIPE_KEY" and "GitHubToken",
+    /// but not "linear" in "Nonlinear" or "app" in "happy".
+    static func ranges(of word: String, in text: String) -> [Range<String.Index>] {
+        guard !word.isEmpty else { return [] }
+        var found: [Range<String.Index>] = []
+        var start = text.startIndex
+        while let range = text.range(of: word, options: .caseInsensitive, range: start..<text.endIndex) {
+            start = range.upperBound
+            let before = range.lowerBound > text.startIndex ? text[text.index(before: range.lowerBound)] : nil
+            let after = range.upperBound < text.endIndex ? text[range.upperBound] : nil
+            let first = text[range.lowerBound]
+            let last = text[text.index(before: range.upperBound)]
+            // "myGitHub", "GitHubToken": a capital after a small letter starts a word.
+            let begins = before.map { !$0.isLetter || ($0.isLowercase && first.isUppercase) } ?? true
+            let ends = after.map { !$0.isLetter || (last.isLowercase && $0.isUppercase) } ?? true
+            if begins, ends { found.append(range) }
+        }
+        return found
+    }
+}
+
+/// What the tile of a credential shows: the tile of its provider when the provider (else the service)
+/// names a known one, or else the title does, or else the tile of its kind. The Mac's
+/// `credential_tile` looks in both at once; here the mark of a company needs its whole name, and the
+/// title does not win over the provider.
 struct ProviderTileStyle: Equatable, Sendable {
     enum Mark: Equatable, Sendable {
-        /// The first letter of the provider, in white.
+        /// The mark of the provider: the name of an image in Assets.xcassets/Marks (Simple Icons).
+        case brand(String)
+        /// The first letter of a provider without a mark in Simple Icons.
         case letter(String)
-        /// A database symbol (PostgreSQL).
-        case database
         /// The symbol of the kind on the color of the kind.
         case kind(ItemKind)
     }
@@ -17,31 +43,58 @@ struct ProviderTileStyle: Equatable, Sendable {
     /// The color of the tile as 0xRRGGBB; nil for a kind tile (the color of the kind).
     let rgb: UInt32?
 
-    /// The providers of the Mac, in its order: a word to look for, the label, the color.
-    private static let providers: [(needle: String, label: String, rgb: UInt32)] = [
-        ("anthropic", "Anthropic", 0xCC785C),
-        ("github", "GitHub", 0x1F2328),
-        ("stripe", "Stripe", 0x635BFF),
-        ("cloudflare", "Cloudflare", 0xF48120),
-        ("fly.io", "Fly.io", 0x7B3FE4),
-        ("openai", "OpenAI", 0x10A37F),
-        ("aws", "AWS", 0x232F3E),
-        ("amazon", "AWS", 0x232F3E),
-        ("slack", "Slack", 0x4A154B),
-        ("sentry", "Sentry", 0x362D59),
-        ("resend", "Resend", 0x111111),
-        ("netflix", "Netflix", 0xE50914),
+    /// The color at the lower right corner; nil for a tile of one color.
+    var endRGB: UInt32? { mark == .brand("mark-stripe") ? 0x1D5DE3 : nil }
+
+    /// The color of the mark.
+    var ink: UInt32 {
+        guard case .brand(let name) = mark else { return 0xFFFFFF }
+        return Self.providers.first { $0.asset == name }?.ink ?? 0xFFFFFF
+    }
+
+    private struct Provider {
+        let needle: String
+        let label: String
+        /// nil: Simple Icons has no mark, so the tile shows the letter.
+        let asset: String?
+        let rgb: UInt32
+        var ink: UInt32 = 0xFFFFFF
+    }
+
+    /// The providers of the Mac, in its order: a word to look for, the label, the mark, and the
+    /// colors of the design. PostgreSQL is first: a host of another provider does not hide it.
+    private static let providers: [Provider] = [
+        Provider(needle: "postgres", label: "PostgreSQL", asset: "mark-postgresql", rgb: 0x336791),
+        Provider(needle: "postgresql", label: "PostgreSQL", asset: "mark-postgresql", rgb: 0x336791),
+        Provider(needle: "supabase", label: "Supabase", asset: "mark-supabase", rgb: 0x0C3329, ink: 0x53E9B1),
+        Provider(needle: "anthropic", label: "Anthropic", asset: "mark-anthropic", rgb: 0xCC785C, ink: 0xFFF4E8),
+        Provider(needle: "github", label: "GitHub", asset: "mark-github", rgb: 0xF5F5F5, ink: 0x111111),
+        Provider(needle: "stripe", label: "Stripe", asset: "mark-stripe", rgb: 0x428DFF),
+        Provider(needle: "cloudflare", label: "Cloudflare", asset: "mark-cloudflare", rgb: 0xFFF3E6, ink: 0xEF700C),
+        Provider(needle: "vercel", label: "Vercel", asset: "mark-vercel", rgb: 0x111111),
+        Provider(needle: "linear", label: "Linear", asset: "mark-linear", rgb: 0x384554, ink: 0xF4F7FF),
+        Provider(needle: "fly.io", label: "Fly.io", asset: "mark-flydotio", rgb: 0x24175B),
+        Provider(needle: "openai", label: "OpenAI", asset: nil, rgb: 0x10A37F),
+        Provider(needle: "aws", label: "AWS", asset: nil, rgb: 0x232F3E),
+        Provider(needle: "amazon", label: "AWS", asset: nil, rgb: 0x232F3E),
+        Provider(needle: "slack", label: "Slack", asset: nil, rgb: 0x4A154B),
+        Provider(needle: "sentry", label: "Sentry", asset: "mark-sentry", rgb: 0x402322, ink: 0xFF967E),
+        Provider(needle: "resend", label: "Resend", asset: "mark-resend", rgb: 0x111111),
+        Provider(needle: "netflix", label: "Netflix", asset: "mark-netflix", rgb: 0x141414, ink: 0xE50914),
     ]
 
-    static let postgres: UInt32 = 0x336791
+    /// Every image that a tile can ask for.
+    static var assets: [String] { providers.compactMap(\.asset) }
 
     static func of(provider: String?, title: String, kind: ItemKind) -> ProviderTileStyle {
-        let words = "\(provider ?? "") \(title)".lowercased()
-        if words.contains("postgres") { return ProviderTileStyle(mark: .database, rgb: postgres) }
-        if let known = providers.first(where: { words.contains($0.needle) }) {
-            return ProviderTileStyle(mark: .letter(letter(known.label)), rgb: known.rgb)
+        if let known = known(in: provider ?? "") ?? known(in: title) {
+            return ProviderTileStyle(mark: known.asset.map { .brand($0) } ?? .letter(letter(known.label)), rgb: known.rgb)
         }
         return ProviderTileStyle(mark: .kind(kind), rgb: nil)
+    }
+
+    private static func known(in text: String) -> Provider? {
+        providers.first { !WholeWord.ranges(of: $0.needle, in: text).isEmpty }
     }
 
     /// The tile of a row, as the Mac's `provider.unwrap_or(service)`: the provider of its
@@ -83,9 +136,73 @@ enum CredentialLooks {
         return typeLabel(row)
     }
 
-    /// "Stripe · API key" under the name in the header; the type alone without a provider.
+    /// "Stripe · API key" under the name in the header; the type alone without a provider, or when
+    /// the name says the provider already.
     static func headerLine(_ row: ItemRow) -> String {
-        [row.provider, typeLabel(row)].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        let named = row.provider.map { row.title.range(of: $0, options: .caseInsensitive) != nil } ?? false
+        return [named ? nil : row.provider, typeLabel(row)].compactMap { $0 }.filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
+    /// "API key · Production" under the name in a move.
+    static func moveLine(_ row: ItemRow) -> String {
+        [headerLine(row), row.production == true ? "Production" : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// "Stripe · Payments" as its name and the rest, for the two inks of a list.
+    static func titleParts(_ title: String) -> (name: String, rest: String?) {
+        guard let dot = title.range(of: " · "), dot.lowerBound != title.startIndex, dot.upperBound != title.endIndex
+        else { return (title, nil) }
+        return (String(title[..<dot.lowerBound]), String(title[dot.upperBound...]))
+    }
+
+    /// The line under the title in a list beside its place: the username of a login or a database.
+    /// The type shows only without a place, because the tile says it.
+    static func rowDetail(_ row: ItemRow, hasPlace: Bool) -> String? {
+        let named = (row.kind == .login || row.kind == .database) && !row.subtitle.isEmpty
+        return named || !hasPlace ? detailLine(row) : nil
+    }
+
+    /// The type of an SSH key, from the public key that its row has: "Ed25519".
+    static func sshKeyType(_ row: ItemRow) -> String? {
+        row.kind == .sshKey ? sshKeyType(publicKey: row.subtitle) : nil
+    }
+
+    static func sshKeyType(publicKey: String) -> String? {
+        switch publicKey.split(separator: " ").first {
+        case "ssh-ed25519"?: "Ed25519"
+        case "ssh-rsa"?: "RSA"
+        case "sk-ssh-ed25519@openssh.com"?: "Ed25519-SK"
+        case let word? where word.hasPrefix("ecdsa-"): "ECDSA"
+        case let word? where word.hasPrefix("sk-ecdsa-"): "ECDSA-SK"
+        default: nil
+        }
+    }
+
+    /// "SHA256:…" of an OpenSSH public key, as `ssh-keygen -l` writes it.
+    static func fingerprint(publicKey: String) -> String? {
+        let words = publicKey.split(separator: " ")
+        guard sshKeyType(publicKey: publicKey) != nil, words.count > 1, let blob = Data(base64Encoded: String(words[1]))
+        else { return nil }
+        let digest = Data(SHA256.hash(data: blob)).base64EncodedString()
+        return "SHA256:" + digest.replacingOccurrences(of: "=", with: "")
+    }
+
+    /// The short plain value at the end of a row: the last month of a card, the last year of a
+    /// document. Protected fields never come here.
+    static func trailing(_ detail: ItemDetail) -> String? {
+        switch detail.template {
+        case .card?: shown("Expiry", of: detail)
+        // The stored date starts with its year.
+        case .identity?: detail.templateValue("Expires").flatMap { Int($0.prefix(4)) }.map(String.init)
+        case .file?: shown(R9TemplateFile.sizeLabel, of: detail)
+        default: nil
+        }
+    }
+
+    private static func shown(_ label: String, of detail: ItemDetail) -> String? {
+        guard let value = detail.templateValue(label), !value.isEmpty else { return nil }
+        return detail.template?.fields.first { $0.label == label }?.display(value)
     }
 
     /// "Payment card" for a structured item, else the kind.

@@ -33,7 +33,7 @@ final class SharingMoveModel {
 
     struct Choice: Identifiable, Equatable, Sendable {
         let destination: Destination
-        /// "Acme › Billing", or what "no folder" means for this item.
+        /// "Acme / Billing", or what "no folder" means for this item.
         let title: String
         /// The item is there now, so it is no destination.
         let isCurrent: Bool

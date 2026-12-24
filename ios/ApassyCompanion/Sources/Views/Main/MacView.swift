@@ -8,7 +8,7 @@ struct MacView: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        List {
+        R9Form {
             connection
             macSection
             iPhoneSection
@@ -26,12 +26,12 @@ struct MacView: View {
     // MARK: Sections
 
     private var connection: some View {
-        Section("Connection") {
+        Section(r9: "Connection") {
             Label(stateTitle, systemImage: stateSymbol)
             if let detail = stateDetail {
                 Text(detail)
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
             if session.state == .localNetworkDenied {
                 Button("Open Settings") {
@@ -42,7 +42,7 @@ struct MacView: View {
     }
 
     private var macSection: some View {
-        Section("Your Mac") {
+        Section(r9: "Your Mac") {
             LabeledContent("Name", value: session.macName)
             LabeledContent("Last address that answered", value: session.lastGoodHost ?? "None yet")
             if let status = session.status {
@@ -61,7 +61,7 @@ struct MacView: View {
                     .formatted(date: .abbreviated, time: .shortened))
             LabeledContent("Keys", value: session.keysInSecureEnclave ? "In the Secure Enclave" : "Software (Simulator)")
         } header: {
-            Text("This iPhone")
+            R9SectionHeader("This iPhone")
         } footer: {
             if session.keysInSecureEnclave {
                 Text("The keys never leave this iPhone. Each approval needs Face ID.")

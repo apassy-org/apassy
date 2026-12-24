@@ -17,7 +17,7 @@ struct CredentialRequestDetailView: View {
       } else {
         ContentUnavailableView("This request is unavailable", systemImage: "clock")
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(R9.bg)
+          .r9SurfaceBackground()
       }
     }
     .navigationTitle("Credential request")
@@ -112,7 +112,7 @@ struct CredentialRequestDetailView: View {
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
       .frame(minHeight: R9.buttonHeight)
-      .background(R9.raised, in: .rect(cornerRadius: 9, style: .continuous))
+      .background(R9.raised, in: .rect(cornerRadius: 12, style: .continuous))
       .textInputAutocapitalization(.never)
       .autocorrectionDisabled()
       .disabled(!model.actionable(r))

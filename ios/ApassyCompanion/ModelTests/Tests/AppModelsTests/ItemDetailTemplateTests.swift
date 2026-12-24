@@ -60,13 +60,14 @@ struct ItemDetailTemplateTests {
             details: [
                 .detail("Shop", "Synthetic", secret: false), .detail("Security code", "123", secret: true),
                 .detail("Expiry", "2028-09", secret: false), .detail("Network", "Visa", secret: false),
+                .detail("Cardholder", "Synthetic Owner", secret: true),
                 .detail("Issuer", "Atlas", secret: false),
             ])
         #expect(model.detail?.template == .card)
-        #expect(labels(model) == ["Issuer", "Card number", "Expiry", "Security code", "Shop"])
+        #expect(labels(model) == ["Issuer", "Card number", "Cardholder", "Expiry", "Security code", "Shop"])
         let rows = try #require(model.detail?.detailRows)
         #expect(rows[0].aside == "Visa")
-        #expect(rows[2].display(rows[2].field.value ?? "") == "09/28")
+        #expect(rows[3].display(rows[3].field.value ?? "") == "09/28")
     }
 
     @Test("the number of a document has the name of its type")

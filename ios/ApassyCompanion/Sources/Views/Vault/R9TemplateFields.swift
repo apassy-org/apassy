@@ -118,13 +118,13 @@ private struct R9TemplateRow<Content: View>: View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
                 .accessibilityHidden(true)
             content.focused($isFocused)
             if !isFocused, let problem {
                 Text(verbatim: problem)
                     .font(.footnote)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(R9.bad)
             }
         }
     }
@@ -153,7 +153,7 @@ private struct R9TemplateFieldRow: View {
             if form.isRemoved(field) {
                 R9TemplateRow(label: label, problem: nil) {
                     HStack {
-                        Text("Removed on save").foregroundStyle(.secondary)
+                        Text("Removed on save").foregroundStyle(R9.mut)
                         Spacer()
                         Button("Undo") { form.keep(field) }
                             .buttonStyle(.borderless)
@@ -266,7 +266,7 @@ private struct R9TemplateNoteSection: View {
                 .disabled(isChecking)
             }
         } header: {
-            Text("Secure note")
+            R9SectionHeader("Secure note")
         } footer: {
             Text(
                 model.keepsMain
@@ -315,10 +315,10 @@ private struct R9TemplateFileSection: View {
                 }
             if isReading { ProgressView() }
             if let error {
-                Text(verbatim: error).font(.footnote).foregroundStyle(.red)
+                Text(verbatim: error).font(.footnote).foregroundStyle(R9.bad)
             }
         } header: {
-            Text("File")
+            R9SectionHeader("File")
         } footer: {
             Text(verbatim: R9TemplateFile.help)
         }

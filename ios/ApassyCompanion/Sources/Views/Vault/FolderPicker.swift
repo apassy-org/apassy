@@ -140,7 +140,7 @@ extension View {
         listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, R9.rowHeight)
-            .background(R9.bg)
+            .r9SurfaceBackground()
     }
 }
 

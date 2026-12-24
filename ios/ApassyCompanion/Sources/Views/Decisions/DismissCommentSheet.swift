@@ -15,7 +15,7 @@ struct DismissCommentSheet: View {
                         .lineLimit(3...8)
                         .foregroundStyle(R9.fg)
                         .padding(12)
-                        .background(R9.raised, in: .rect(cornerRadius: 9, style: .continuous))
+                        .background(R9.raised, in: .rect(cornerRadius: 12, style: .continuous))
                         .onChange(of: comment) { _, value in
                             comment = String(String.UnicodeScalarView(value.unicodeScalars.prefix(500)))
                         }
@@ -25,15 +25,12 @@ struct DismissCommentSheet: View {
                 .padding(R9.inset)
             }
             .background(R9.panel)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+            .r9Footer {
                 Button("Deny", role: .destructive) {
                     send(RemoteAnswer(kind: .denyWithComment, comment: comment))
                     dismiss()
                 }
                 .buttonStyle(R9PrimaryButtonStyle())
-                .padding(.horizontal, R9.inset)
-                .padding(.vertical, 8)
-                .background(R9.panel)
             }
             .navigationTitle("Deny with comment")
             .navigationBarTitleDisplayMode(.inline)
@@ -43,6 +40,7 @@ struct DismissCommentSheet: View {
                 }
             }
         }
+        .r9Sheet()
         .presentationDetents([.medium, .large])
     }
 }

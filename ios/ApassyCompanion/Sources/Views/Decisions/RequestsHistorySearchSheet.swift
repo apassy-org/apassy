@@ -40,6 +40,7 @@ struct RequestsHistorySearchSheet: View {
                     }
                 }
         }
+        .r9Sheet()
         .presentationDragIndicator(.visible)
     }
 }

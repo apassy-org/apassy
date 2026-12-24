@@ -135,7 +135,7 @@ private struct R9ButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ScaledMetric(relativeTo: .headline) private var textSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .headline) private var textSize: CGFloat = 16.5
 
     init(configuration: ButtonStyleConfiguration, primary: Bool) {
         self.configuration = configuration
@@ -143,7 +143,7 @@ private struct R9ButtonBody: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: R9.buttonRadius, style: .continuous)
         configuration.label
             .font(.system(size: textSize, weight: .semibold))
             .multilineTextAlignment(.center)
@@ -173,7 +173,7 @@ private struct R9ButtonBody: View {
 
     private var fill: Color {
         if primary { return destructive ? R9.dangerBg : R9.blue }
-        return isEnabled && configuration.isPressed ? R9.raised : R9.panel
+        return R9.raised
     }
 
     private var border: Color? {

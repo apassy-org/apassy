@@ -100,6 +100,11 @@ final class VaultUI {
     var searchText = ""
     /// How the lists look. `VaultTabView` keeps it on this iPhone, except in the demo.
     var libraryOptions = LibraryOptions()
+    /// The plain details that rows show at their end, and who has each vault.
+    let extras = RowExtras()
+    let audiences = VaultAudiences()
+    /// The refresh that a long pull started runs.
+    var isRefreshing = false
     /// A completed save clears transient list filters before revealing its result.
     var libraryRevealEpoch = 0
     #if targetEnvironment(simulator)
@@ -124,73 +129,102 @@ final class VaultUI {
     func prunePaths(_ library: VaultLibrary) {
         if let gone = homePath.firstIndex(where: { !$0.isValid(in: library) }) { homePath.removeSubrange(gone...) }
         if let gone = searchPath.firstIndex(where: { !$0.isValid(in: library) }) { searchPath.removeSubrange(gone...) }
+        let open = library.vaults.map(\.id)
+        extras.keep(open)
+        audiences.keep(open)
     }
 }
 
-/// A provider tile (Stripe, GitHub, Postgres…) as on the Mac, or the symbol of the type when no
-/// provider is known: a rounded square with a letter or symbol. A type, and a provider whose color
-/// is purple, have the neutral tile of R9.
+/// The tile of a credential: the mark of its provider on the color of the provider, a letter for a
+/// provider without a mark, or the symbol of the type on the color of the type.
 struct ProviderTile: View {
     let style: ProviderTileStyle
-    /// The symbol of a structured type; nil: that of the kind.
-    private var symbol: String?
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 38
-    var scale: CGFloat = 1
+    /// The structured type; nil: the kind of `style`.
+    private var type: R9TemplateType?
+    @ScaledMetric private var size: CGFloat
 
-    init(_ row: ItemRow, scale: CGFloat = 1) {
-        self.init(style: ProviderTileStyle.of(row), scale: scale)
-        symbol = CredentialLooks.symbol(row)
+    init(_ row: ItemRow, size: CGFloat = 39) {
+        self.init(style: ProviderTileStyle.of(row), size: size)
+        type = R9TemplateType(row)
     }
 
-    init(style: ProviderTileStyle, scale: CGFloat = 1) {
+    init(style: ProviderTileStyle, size: CGFloat = 39) {
         self.style = style
-        self.scale = scale
+        _size = ScaledMetric(wrappedValue: size, relativeTo: .body)
     }
 
     var body: some View {
-        let side = size * scale
-        Group {
-            switch style.mark {
-            case .letter(let letter):
-                Text(verbatim: letter)
-                    .font(.system(size: side * 0.45, weight: .bold))
-            case .database:
-                Image(systemName: "cylinder.split.1x2")
-                    .font(.system(size: side * 0.46, weight: .medium))
-            case .kind(let kind):
-                Image(systemName: symbol ?? kind.symbol)
-                    .font(.system(size: side * 0.46, weight: .medium))
+        let shape = RoundedRectangle(cornerRadius: size / 4, style: .continuous)
+        mark
+            .foregroundStyle(ink)
+            .frame(width: size, height: size)
+            .background(fill, in: shape)
+            .overlay { shape.strokeBorder(Color(rgb: 0x808080).opacity(0.24), lineWidth: 1) }
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var mark: some View {
+        switch style.mark {
+        case .brand(let name):
+            // The wide marks need more room to look as large as the others.
+            let side = size * (name == "mark-github" || name == "mark-cloudflare" ? 0.72 : 0.6)
+            Image(name).resizable().scaledToFit().frame(width: side, height: side)
+        case .letter(let letter):
+            Text(verbatim: letter).font(.system(size: size * 0.45, weight: .bold))
+        case .kind(let kind):
+            if type == .template(.identity) {
+                Image("icon-passport").resizable().scaledToFit().frame(width: size * 0.6, height: size * 0.6)
+            } else {
+                Image(systemName: type?.template?.symbol ?? kind.symbol)
+                    .font(.system(size: size * 0.44, weight: .medium))
             }
         }
-        .foregroundStyle(color == nil ? R9.mut : .white)
-        .frame(width: side, height: side)
-        .background(
-            color.map { AnyShapeStyle($0.gradient) } ?? AnyShapeStyle(R9.raised),
-            in: .rect(cornerRadius: side * 0.26, style: .continuous))
-        .accessibilityHidden(true)
     }
 
-    /// The color of the provider; nil for the neutral tile.
-    private var color: Color? {
-        guard let rgb = style.rgb, !Self.isPurple(rgb) else { return nil }
-        return Color(rgb: rgb)
+    private var ink: Color {
+        if case .kind(let kind) = style.mark { return TypeColors.of(type, kind: kind).ink }
+        return Color(rgb: style.ink)
     }
 
-    /// Indigo to magenta (a hue of 240° to 310°).
-    private static func isPurple(_ rgb: UInt32) -> Bool {
-        let red = Double((rgb >> 16) & 0xFF), green = Double((rgb >> 8) & 0xFF), blue = Double(rgb & 0xFF)
-        let low = min(red, green, blue), spread = max(red, green, blue) - low
-        // Nearly gray: black and white tiles stay.
-        guard spread > 24 else { return false }
-        let hue: Double
-        if blue >= red, blue >= green {
-            hue = 240 + 60 * (red - green) / spread
-        } else if red >= green {
-            hue = 360 + 60 * (green - blue) / spread
-        } else {
-            hue = 120 + 60 * (blue - red) / spread
+    private var fill: AnyShapeStyle {
+        if case .kind(let kind) = style.mark { return AnyShapeStyle(TypeColors.of(type, kind: kind).fill) }
+        let color = Color(rgb: style.rgb ?? 0x808080)
+        guard let end = style.endRGB else { return AnyShapeStyle(color) }
+        return AnyShapeStyle(
+            LinearGradient(colors: [color, Color(rgb: end)], startPoint: .topLeading, endPoint: .bottomTrailing))
+    }
+}
+
+/// The colors of the tile of a type.
+private struct TypeColors {
+    let fill: Color
+    let ink: Color
+
+    private static let blue = TypeColors(fill: R9.dynamic(0xE2EEFF, 0x112E55), ink: R9.dynamic(0x185BCC, 0x99CAFF))
+    private static let amber = TypeColors(fill: R9.dynamic(0xFFF1CF, 0x3A2A12), ink: R9.dynamic(0x975500, 0xFFD27B))
+    private static let red = TypeColors(fill: R9.dynamic(0xFFEAEB, 0x411C1F), ink: R9.dynamic(0xCC4043, 0xFF9190))
+    private static let passport = TypeColors(fill: R9.dynamic(0xE9EEF6, 0x232F43), ink: R9.dynamic(0x7A5410, 0xFFDC95))
+    private static let green = TypeColors(fill: R9.dynamic(0xDCF7EE, 0x12352C), ink: R9.dynamic(0x066754, 0x6BDFBD))
+    private static let cyan = TypeColors(fill: R9.dynamic(0xE0F6FF, 0x0B3642), ink: R9.dynamic(0x086581, 0x8CE5F8))
+    private static let gray = TypeColors(fill: R9.dynamic(0xECEEF1, 0x292C32), ink: R9.dynamic(0x424751, 0xD9DFEA))
+
+    static func of(_ type: R9TemplateType?, kind: ItemKind) -> TypeColors {
+        switch type?.template {
+        case .card?: return blue
+        case .note?: return amber
+        case .file?: return red
+        case .identity?: return passport
+        case .bank?: return green
+        case .wifi?: return cyan
+        case nil: break
         }
-        return (240...310).contains(hue)
+        switch kind {
+        case .apiKey: return blue
+        case .database: return green
+        case .login: return cyan
+        case .sshKey, .custom: return gray
+        }
     }
 }
 
@@ -202,24 +236,6 @@ extension Color {
             blue: Double(rgb & 0xFF) / 255)
     }
 
-    /// The color of a folder tile.
-    static let folderTile = Color(rgb: 0x5AC8FA)
-}
-
-/// A symbol in a small rounded square, as in System Settings: the rows of the Vault root.
-struct SymbolTile: View {
-    let symbol: String
-    let color: Color
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 30
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.5, weight: .medium))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(color.gradient, in: .rect(cornerRadius: size * 0.27, style: .continuous))
-            .accessibilityHidden(true)
-    }
 }
 
 /// A small tag of the credential header: "Production" in red, the others in gray.
@@ -238,26 +254,36 @@ struct CapView: View {
             Text(label)
         }
         .font(.caption.weight(.semibold))
-        .foregroundStyle(red ? Color.red : Color.secondary)
+        .foregroundStyle(red ? R9.warn : R9.mut)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(
-            red ? AnyShapeStyle(Color.red.opacity(0.12)) : AnyShapeStyle(.fill.tertiary),
+            red ? R9.warningBg : R9.raised,
             in: .rect(cornerRadius: 7, style: .continuous))
     }
 }
 
-/// Production in a list: the word with its dot, so it does not depend on the color.
-struct ProductionMark: View {
+/// The environment in a list: the word with its dot, so it does not depend on the color.
+struct EnvironmentMark: View {
+    let label: String
+    var isProduction = false
+    @ScaledMetric private var size: CGFloat
+
+    init(label: String, isProduction: Bool = false, size: CGFloat = 12) {
+        self.label = label
+        self.isProduction = isProduction
+        _size = ScaledMetric(wrappedValue: size, relativeTo: .footnote)
+    }
+
     var body: some View {
         HStack(spacing: 5) {
             Circle()
-                .fill(R9.warn)
-                .frame(width: 7, height: 7)
+                .fill(isProduction ? R9.warn : R9.mut)
+                .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
-            Text("Production")
-                .font(.footnote)
-                .foregroundStyle(R9.warn)
+            Text(verbatim: label)
+                .font(.system(size: size))
+                .foregroundStyle(isProduction ? R9.warn : R9.mut)
                 .lineLimit(1)
         }
     }
@@ -265,10 +291,12 @@ struct ProductionMark: View {
 
 /// Where a record is, for the line under its name.
 struct LibraryPlace: Equatable {
-    /// "Studio · Acme › Billing", or "Studio · 2 folders".
+    /// "Studio · Atlas / Billing", or "Studio · 2 folders".
     var label: String
     /// The same with every path, for VoiceOver.
     var spoken: String
+    /// The vault, when the line names it: the row then has its dot.
+    var vaultID: String?
 
     /// nil for an item at the top level of the only vault.
     init?(_ entry: LibraryEntry, showsVault: Bool) {
@@ -277,42 +305,66 @@ struct LibraryPlace: Equatable {
         guard !label.isEmpty else { return nil }
         self.label = label
         spoken = ([vault].compactMap { $0 } + entry.places.map { "in \($0)" }).joined(separator: ", ")
+        vaultID = showsVault ? entry.id.vault : nil
     }
 }
 
-/// A credential in a list: its provider tile, its title, one line with its place and its detail,
-/// and marks for production, a code, and a conflict copy.
+/// The line under a name in a list, after the dot of its vault.
+struct R9RowLine: View {
+    let text: String
+    let spoken: String
+    var vaultID: String?
+    @Environment(VaultModel.self) private var vault
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 14
+
+    var body: some View {
+        let large = dynamicTypeSize.isAccessibilitySize
+        HStack(spacing: 6) {
+            if let vaultID, let index = vault.vaults.firstIndex(where: { $0.id == vaultID }) {
+                R9VaultDot(index: index)
+            }
+            Text(verbatim: text)
+                .font(.system(size: size))
+                .foregroundStyle(R9.mut)
+                .lineLimit(large ? nil : 1)
+                .fixedSize(horizontal: false, vertical: large)
+                .accessibilityLabel(spoken)
+        }
+    }
+}
+
+/// A credential in a list: its tile, its title, one line with its place and its detail, and one
+/// short value or mark at the end.
 struct ItemRowView: View {
     let item: ItemRow
     var favorite = false
     var place: LibraryPlace?
+    /// The plain details of the item, when the list has read them.
+    var extra: RowExtra?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var titleSize: CGFloat = 16.5
+    @ScaledMetric(relativeTo: .body) private var restSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .subheadline) private var trailingSize: CGFloat = 14
 
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
-        HStack(spacing: 12) {
+        HStack(spacing: 11) {
             ProviderTile(item)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
-                    Text(item.title)
-                        .font(.body)
-                        .foregroundStyle(R9.fg)
+                    title
                         .lineLimit(large ? nil : 1)
                         .fixedSize(horizontal: false, vertical: large)
                     if favorite {
                         Image(systemName: "star.fill")
                             .font(.caption2)
-                            .foregroundStyle(.yellow)
+                            .foregroundStyle(R9.warn)
                             .accessibilityLabel("Favorite")
                     }
                 }
-                Text(line(place?.label))
-                    .font(.subheadline)
-                    .foregroundStyle(R9.mut)
-                    .lineLimit(large ? nil : 1)
-                    .fixedSize(horizontal: false, vertical: large)
-                    .accessibilityLabel(line(place?.spoken))
-                if large, item.production == true { ProductionMark() }
+                R9RowLine(text: line(place?.label), spoken: line(place?.spoken), vaultID: place?.vaultID)
+                if large { trailing }
             }
             Spacer(minLength: 4)
             if item.conflictOf != nil {
@@ -322,16 +374,42 @@ struct ItemRowView: View {
             }
             if item.hasTotp {
                 Image(systemName: "clock.badge.checkmark")
+                    .font(.footnote)
                     .foregroundStyle(R9.mut)
                     .accessibilityLabel("Has a one-time password")
             }
-            if !large, item.production == true { ProductionMark() }
+            if !large { trailing }
         }
         .accessibilityElement(children: .combine)
     }
 
+    private var title: Text {
+        let parts = CredentialLooks.titleParts(item.title)
+        let name = Text(verbatim: parts.name)
+            .font(.system(size: titleSize, weight: .medium))
+            .foregroundStyle(R9.fg)
+        guard let rest = parts.rest else { return name }
+        let second = Text(verbatim: " · \(rest)").font(.system(size: restSize)).foregroundStyle(R9.mut)
+        return Text("\(name)\(second)")
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        if item.production == true {
+            EnvironmentMark(label: "Production", isProduction: true)
+        } else if let environment = extra?.environment {
+            EnvironmentMark(label: environment)
+        } else if let text = CredentialLooks.sshKeyType(item) ?? extra?.trailing {
+            Text(verbatim: text)
+                .font(.system(size: trailingSize))
+                .monospacedDigit()
+                .foregroundStyle(R9.mut)
+                .lineLimit(1)
+        }
+    }
+
     private func line(_ place: String?) -> String {
-        [place, CredentialLooks.detailLine(item)].compactMap { $0 }.joined(separator: " · ")
+        [place, CredentialLooks.rowDetail(item, hasPlace: place != nil)].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -374,7 +452,13 @@ struct ItemListRow: View {
 
     var body: some View {
         NavigationLink(value: VaultRoute.item(item.id, vault: home)) {
-            ItemRowView(item: item, favorite: isFavorite, place: place)
+            R9LinkLabel {
+                ItemRowView(item: item, favorite: isFavorite, place: place, extra: ui.extras.known(record, item))
+            }
+        }
+        .navigationLinkIndicatorVisibility(.hidden)
+        .task(id: record.map { RowExtras.Key(id: $0, revision: item.revision) }) {
+            await ui.extras.load(record, item, from: vault)
         }
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if offersCopy {
@@ -383,7 +467,7 @@ struct ItemListRow: View {
                 } label: {
                     Label("Copy \(VaultText.phrase(VaultModel.mainSecretLabel(item.kind)))", systemImage: "key.fill")
                 }
-                .tint(.blue)
+                .tint(R9.blue)
             }
             if !item.subtitle.isEmpty, item.kind == .login || item.kind == .database {
                 Button {
@@ -391,7 +475,7 @@ struct ItemListRow: View {
                 } label: {
                     Label("Copy username", systemImage: "person.fill")
                 }
-                .tint(.gray)
+                .tint(Color(rgb: 0x64646C))
             }
         }
         .swipeActions(edge: .trailing) {
@@ -402,7 +486,7 @@ struct ItemListRow: View {
                     item.archived ? "Restore" : "Archive",
                     systemImage: item.archived ? "tray.and.arrow.up" : "archivebox")
             }
-            .tint(.orange)
+            .tint(Color(rgb: 0x945000))
             if !item.archived {
                 Button {
                     toggleFavorite()
@@ -411,7 +495,7 @@ struct ItemListRow: View {
                         isFavorite ? "Remove from favorites" : "Favorite",
                         systemImage: isFavorite ? "star.slash" : "star")
                 }
-                .tint(.yellow)
+                .tint(Color(rgb: 0x7A5410))
             }
         }
         .contextMenu {
@@ -463,8 +547,8 @@ enum SecretText {
         for character in value {
             var piece = AttributedString(String(character))
             switch VaultText.characterClass(character) {
-            case .digit: piece.foregroundColor = .blue
-            case .symbol: piece.foregroundColor = .orange
+            case .digit: piece.foregroundColor = R9.link
+            case .symbol: piece.foregroundColor = R9.warn
             case .letter, .space: break
             }
             text += piece
@@ -475,10 +559,16 @@ enum SecretText {
 
 /// The dots of a hidden secret. VoiceOver reads "hidden".
 struct HiddenSecret: View {
+    /// On a line of its own, below the name.
+    var isLarge = false
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 15
+
     var body: some View {
-        Text(verbatim: "••••••••••")
-            .font(.body.monospaced())
-            .foregroundStyle(.secondary)
+        Text(verbatim: String(repeating: "·", count: isLarge ? 12 : 10))
+            .font(.system(size: isLarge ? size * 1.2 : size, weight: .bold))
+            .tracking(isLarge ? 3 : 2.2)
+            .lineLimit(1)
+            .foregroundStyle(R9.mut)
             .accessibilityLabel("hidden")
     }
 }
@@ -506,12 +596,12 @@ struct SyncCapsule: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(R9.fg)
                         .fixedSize(horizontal: false, vertical: true)
                     if showsProblem {
                         Text("Open sync settings")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -556,9 +646,9 @@ struct SyncCapsule: View {
 
     private var tint: Color? {
         switch SyncStatusLook.of(vault.syncStatus?.state) {
-        case .ok: .green
-        case .busy, .attention: .orange
-        case .critical: .red
+        case .ok: R9.ok
+        case .busy, .attention: R9.warn
+        case .critical: R9.bad
         case .plain: nil
         }
     }
@@ -577,7 +667,6 @@ struct NewCredentialButton: View {
         } label: {
             Label("New Credential", systemImage: "plus")
         }
-        .buttonStyle(.glassProminent)
     }
 }
 
@@ -620,9 +709,13 @@ struct CategoryListView: View {
             } else {
                 List(items) { entry in
                     R9LibraryItemRow(entry: entry, showsVault: library.vaults.count > 1)
+                        .r9SurfaceRow()
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
+        .r9SurfaceBackground()
         .navigationTitle(category.label)
         .navigationBarTitleDisplayMode(.inline)
     }

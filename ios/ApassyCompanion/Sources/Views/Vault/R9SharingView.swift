@@ -24,14 +24,12 @@ struct R9SharingView: View {
         NavigationStack {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(R9.bg)
-                .navigationTitle("Sharing")
+                .r9BarLine(inset: 0)
+                .r9SurfaceBackground()
+                .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(role: .close) { dismiss() }
-                    }
-                }
+                .toolbar { R9CloseButton { dismiss() } }
+                .r9Footer { Button("Done") { dismiss() }.buttonStyle(R9SecondaryButtonStyle()) }
                 .navigationDestination(for: SharedLink.ID.self) { uuid in
                     R9SharingLinkView(model: model, uuid: uuid)
                 }
@@ -52,6 +50,14 @@ struct R9SharingView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(model.alert ?? "")
+        }
+    }
+
+    private var title: String {
+        switch model.target {
+        case .vault: "Share vault"
+        case .folder: "Share folder"
+        case .item: "Share item"
         }
     }
 
@@ -83,11 +89,14 @@ struct R9SharingView: View {
             Group {
                 R9SharingIdentity(target: model.target, info: info)
                     .listRowSeparator(.hidden, edges: .top)
-                Picker("Show", selection: $page) {
-                    Text("People").tag(Page.people)
-                    Text(info.links.isEmpty ? "Links" : "Links (\(info.links.count))").tag(Page.links)
-                }
-                .pickerStyle(.segmented)
+                R9Segments(
+                    options: [
+                        .init(value: Page.people, title: "People", symbol: "person.2"),
+                        .init(
+                            value: Page.links, title: info.links.isEmpty ? "Link" : "Links (\(info.links.count))",
+                            symbol: "link"),
+                    ], selection: page
+                ) { page = $0 }
                 .listRowSeparator(.hidden, edges: .bottom)
                 switch page {
                 case .people: R9SharingPeople(model: model, info: info)
@@ -126,10 +135,13 @@ private struct R9SharingPeople: View {
         case .people(let people, let complete):
             ForEach(people) { person in
                 NavigationLink(value: person) {
-                    R9SharingPersonRow(
-                        person: person,
-                        source: SharingText.source(person, target: model.target, vaultName: info.vaultName))
+                    R9LinkLabel {
+                        R9SharingPersonRow(
+                            person: person,
+                            source: SharingText.source(person, target: model.target, vaultName: info.vaultName))
+                    }
                 }
+                .navigationLinkIndicatorVisibility(.hidden)
             }
             R9SharingNote([SharingText.peopleNote(target: model.target, complete: complete), SharingText.managePeople])
         case .notShared:
@@ -175,7 +187,8 @@ private struct R9SharingLinks: View {
                     R9SectionHeader(SharingText.relationTitle(relation, target: model.target))
                         .listRowSeparator(.hidden, edges: .bottom)
                     ForEach(links) { link in
-                        NavigationLink(value: link.id) { R9SharingLinkRow(link: link) }
+                        NavigationLink(value: link.id) { R9LinkLabel { R9SharingLinkRow(link: link) } }
+                            .navigationLinkIndicatorVisibility(.hidden)
                     }
                     if let note = SharingText.relationNote(relation) { R9SharingNote([note]) }
                 }

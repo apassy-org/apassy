@@ -138,7 +138,7 @@ final class NewCredentialModel {
         return rows.map(\.maskedLine).joined(separator: "\n")
     }
 
-    /// "Acme › Billing", or "No folder".
+    /// "Acme / Billing", or "No folder".
     var folderLabel: String { FolderMenu.label(folders, folder) }
 
     // MARK: Detection
@@ -330,7 +330,7 @@ enum FolderMenu {
             }
     }
 
-    /// "Acme › Billing", as the Mac's path label; "No folder" for nil or a folder that is gone
+    /// "Acme / Billing", as the Mac's path label; "No folder" for nil or a folder that is gone
     /// (`FolderTree.pathLabel`).
     static func label(_ folders: [Folder], _ uuid: String?) -> String {
         FolderTree(folders).pathLabel(uuid)

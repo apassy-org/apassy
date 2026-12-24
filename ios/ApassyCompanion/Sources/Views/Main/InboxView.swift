@@ -11,9 +11,10 @@ struct InboxView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .sheet(item: $opened) { run in
                 RunDetailView(session: session, run: run)
+                    .r9Sheet()
             }
     }
 

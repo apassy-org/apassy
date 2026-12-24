@@ -8,35 +8,25 @@ import SwiftUI
 
 // MARK: Identity
 
-/// The tile of an agent: its first letter on its color.
+/// The tile of an agent: its mark, or its first letter when Apassy does not know the agent.
 struct AgentAvatar: View {
     /// The name as the owner knows it (`AgentName.display`).
     let agent: String
     var large = false
 
-    @ScaledMetric(relativeTo: .headline) private var tileSize: CGFloat = 40
+    var body: some View { R9AgentMark(name: agent, size: large ? 64 : 40) }
+}
 
-    private static let known: [String: Color] = [
-        "Claude Code": Color(red: 0.85, green: 0.47, blue: 0.34),
-        "Codex": Color(red: 0.06, green: 0.64, blue: 0.50),
-        "T3 Code": R9.blue,
-    ]
-    private static let palette: [Color] = [R9.blue, .teal, .orange, .brown, .cyan]
+/// "Stripe · Payments" in the question of a request: "Allow Codex to use Stripe?", then "Payments"
+/// below it. The whole name is always on the screen.
+struct DecisionName {
+    let short: String
+    let rest: String?
 
-    private var color: Color {
-        if let color = Self.known[agent] { return color }
-        let sum = agent.unicodeScalars.reduce(0) { $0 + Int($1.value) }
-        return Self.palette[sum % Self.palette.count]
-    }
-
-    var body: some View {
-        let side: CGFloat = large ? 72 : min(tileSize, 64)
-        Text(verbatim: agent.first.map { String($0).uppercased() } ?? "?")
-            .font(.system(size: side * 0.42, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: side, height: side)
-            .background(color, in: .rect(cornerRadius: side / 4, style: .continuous))
-            .accessibilityHidden(true)
+    init(_ name: String) {
+        let parts = CredentialLooks.titleParts(name)
+        short = parts.name
+        rest = parts.rest
     }
 }
 
@@ -58,10 +48,9 @@ struct DecisionTileView: View {
         case .credential(let name):
             let style = ProviderTileStyle.of(provider: nil, title: name, kind: .custom)
             if case .kind = style.mark {
-                symbol("key.horizontal.fill")
+                symbol("key")
             } else {
-                // `ProviderTile` is 38 pt and grows with the text itself.
-                ProviderTile(style: style, scale: 40 / 38)
+                ProviderTile(style: style, size: 40)
             }
         case .symbol(let name):
             symbol(name)
@@ -90,13 +79,7 @@ struct DecisionHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 16) {
-                AgentAvatar(agent: agent)
-                Image(systemName: "ellipsis")
-                    .foregroundStyle(R9.mut)
-                    .accessibilityHidden(true)
-                DecisionTileView(tile: tile)
-            }
+            R9RequestMarks(agent: agent) { DecisionTileView(tile: tile) }
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: sentence)
                     .font(.title3.weight(.semibold))
@@ -145,7 +128,7 @@ struct DecisionClock: View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let left = Decisions.secondsLeft(until: deadline, now: context.date)
             HStack(spacing: 4) {
-                Image(systemName: "clock")
+                Image(systemName: "clock").imageScale(.small)
                 Text(verbatim: Decisions.clock(left)).monospacedDigit()
             }
             .font(.subheadline)
@@ -284,10 +267,39 @@ struct DecisionText: View {
     }
 }
 
+/// What the request is for, in the words of the agent: the label says so. The name of the project of
+/// the Mac is in bold where the agent uses it.
+struct DecisionPurpose: View {
+    let text: String
+    var project: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            R9SectionHeader("Purpose")
+            Text(marked)
+                .font(.body)
+                .foregroundStyle(R9.fg)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var marked: AttributedString {
+        // Plain text of an agent: no Markdown is read from it.
+        var marked = AttributedString(text)
+        if let project, let word = WholeWord.ranges(of: project, in: text).last, let range = Range(word, in: marked) {
+            marked[range].font = .body.weight(.semibold)
+        }
+        return marked
+    }
+}
+
 /// The whole command as `CommandDisplay` writes it, and the folder where it runs.
 struct DecisionCommand: View {
     let line: String
     var folder: String?
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 13.5
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -297,13 +309,14 @@ struct DecisionCommand: View {
     }
 
     private func row(_ symbol: String, _ text: String, _ name: String, _ ink: Color) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
             Image(systemName: symbol)
+                .font(.system(size: size))
                 .foregroundStyle(R9.mut)
-                .frame(minWidth: 20)
+                .frame(minWidth: 18)
                 .accessibilityLabel(name)
             Text(verbatim: text)
-                .font(.callout.monospaced())
+                .font(.system(size: size, design: .monospaced))
                 .foregroundStyle(ink)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -341,13 +354,14 @@ struct DecisionPage<Content: View, Actions: View>: View {
             .padding(.vertical, 20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(R9.bg)
+        .r9BarLine()
+        .r9SurfaceBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsActions, !inline {
                 DecisionBar(content: actions)
                     .padding(.horizontal, R9.inset)
                     .padding(.bottom, 8)
-                    .background(R9.bg)
+                    .r9SurfaceBackground()
             }
         }
         .navigationTitle(title)
@@ -395,6 +409,40 @@ struct DecisionButtonRow<Content: View>: View {
     }
 }
 
+/// "Deny" has a third of the width and "Deny with comment" the rest, as their texts need it.
+struct DecisionDenyRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(Columns())
+        layout { content() }
+    }
+
+    private struct Columns: Layout {
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 0)).width
+            let heights = zip(subviews, widths(width, subviews.count)).map { view, width in
+                view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+            }
+            return CGSize(width: width, height: heights.max() ?? 0)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            var x = bounds.minX
+            for (view, width) in zip(subviews, widths(bounds.width, subviews.count)) {
+                view.place(
+                    at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: width, height: bounds.height))
+                x += width
+            }
+        }
+
+        private func widths(_ total: CGFloat, _ count: Int) -> [CGFloat] {
+            count == 2 ? [total / 3, total * 2 / 3] : Array(repeating: total / CGFloat(max(count, 1)), count: count)
+        }
+    }
+}
+
 /// An answer without a surface, as "Deny" under the main answer: red with the `.destructive` role.
 struct DecisionTextButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
@@ -405,7 +453,7 @@ struct DecisionTextButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.body)
+                .font(.callout)
                 .multilineTextAlignment(.center)
                 .foregroundStyle(configuration.role == .destructive ? R9.bad : R9.mut)
                 .padding(.horizontal, 8)

@@ -27,7 +27,7 @@ struct AddVaultChoiceView: View {
             Button("Cancel") { root.cancelAddVault() }
                 .buttonStyle(R9SecondaryButtonStyle())
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
     }
 }
 
@@ -133,7 +133,7 @@ struct ICloudVaultFlowView: View {
                 EmptyView()
             }
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .sheet(isPresented: $showsPicker) {
             ICloudVaultFilePicker { url in
                 showsPicker = false

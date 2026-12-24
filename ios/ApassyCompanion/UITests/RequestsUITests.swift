@@ -168,7 +168,7 @@ final class RequestsUITests: XCTestCase {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
         // The request with the shortest time left is first, so this card is the second one.
-        for _ in 0..<30 where !allow.isHittable {
+        for _ in 0..<30 where !app.canTap(allow) {
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         attach(app, "native-accessibility-text")
@@ -181,12 +181,12 @@ final class RequestsUITests: XCTestCase {
 
     private func accessDetail(_ app: XCUIApplication) {
         let row=app.buttons.matching(NSPredicate(format:"label CONTAINS %@", "Synthetic API key")).firstMatch
-        for _ in 0..<10 where !row.isHittable { app.swipeUp() }
+        app.stepDown(to: row)
         XCTAssertTrue(row.waitForExistence(timeout:10));row.tap()
         XCTAssertTrue(app.navigationBars["Access request"].waitForExistence(timeout:5))
     }
     private func accessActions(_ app: XCUIApplication) {
-        for _ in 0..<12 where !app.buttons["access.deny"].isHittable { app.swipeUp() }
+        app.stepDown(to: app.buttons["access.deny"])
         XCTAssertTrue(app.buttons["access.deny"].isHittable)
     }
     func testAccessDenyIsSeparateFromExecutionAndHistoryIsReadOnly() {
@@ -194,7 +194,7 @@ final class RequestsUITests: XCTestCase {
         accessDetail(app)
         XCTAssertTrue(app.buttons["access.deny"].isHittable, "the answer shows without a scroll")
         attach(app,"iphone-access-card")
-        for _ in 0..<5 where !app.staticTexts["api.example.test:8443"].isHittable {app.swipeUp()}
+        for _ in 0..<5 where !app.canTap(app.staticTexts["api.example.test:8443"]) {app.swipeUp()}
         XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)
         XCTAssertTrue(app.staticTexts["xn--bcher-kva.example"].exists)
         // What the agent says is above the hosts.
@@ -234,11 +234,13 @@ final class RequestsUITests: XCTestCase {
         attach(app,"iphone-access-allowed-once")
     }
     func testAccessExpiryAndAccessibilitySizeDisableControls() {
-        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL","-AppleInterfaceStyle","Dark"])
+        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"])
         accessDetail(app);accessActions(app)
         XCTAssertTrue(app.staticTexts["Access expired"].exists)
         XCTAssertFalse(app.buttons["access.deny"].isEnabled)
         XCTAssertFalse(app.buttons["access.allow-once"].isEnabled)
+        // iOS has no launch argument for the appearance: `-AppleInterfaceStyle` is one of macOS.
+        XCTAssertTrue(app.setAppearance(dark: true), "The picture must be dark, as its name says")
         attach(app,"iphone-access-expired-accessibility-dark")
     }
 

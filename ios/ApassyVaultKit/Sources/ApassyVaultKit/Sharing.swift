@@ -22,8 +22,8 @@ public struct SharingPlace: Codable, Sendable, Hashable, Identifiable {
     public var path: [String]
 
     public var id: String { uuid }
-    /// "Acme › Billing".
-    public var label: String { path.joined(separator: " › ") }
+    /// "Acme / Billing".
+    public var label: String { path.joined(separator: " / ") }
 
     public init(uuid: String, path: [String]) {
         self.uuid = uuid

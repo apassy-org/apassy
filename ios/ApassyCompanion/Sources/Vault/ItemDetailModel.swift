@@ -363,10 +363,10 @@ final class ItemDetailModel {
 
     // MARK: Folder and options
 
-    /// The folder path on the screen: "Acme › Billing", or "No folder".
+    /// The folder path on the screen: "Acme / Billing", or "No folder".
     var folderLabel: String {
         guard let detail else { return FolderTree.noFolder }
-        if let path = detail.folderPath, !path.isEmpty { return path.joined(separator: " › ") }
+        if let path = detail.folderPath, !path.isEmpty { return path.joined(separator: " / ") }
         return vault.folderTree.pathLabel(detail.folder)
     }
 
@@ -493,6 +493,10 @@ extension ItemDetail {
                 issuer.aside = parts.remove(at: network).field.value
             }
             rows.append(issuer)
+        }
+        // The order on the card: the number, the name, then the date.
+        if template == .card, let index = parts.firstIndex(where: { $0.field.label == "Cardholder" }) {
+            parts.insert(parts.remove(at: index), at: 0)
         }
         if template != .file, let main { rows.append(main) }
         return rows + parts + rest.map { ItemDetailRow(field: $0) }

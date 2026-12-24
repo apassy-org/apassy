@@ -19,7 +19,7 @@ import Testing
     private static let account = SharingConnect(
         state: .account, linksCheckedAt: 100, vault: VaultShare(state: .notShared))
 
-    /// GitHub (100) is in "Acme", Stripe (101) in "Acme › Billing", OpenAI (102) in no folder.
+    /// GitHub (100) is in "Acme", Stripe (101) in "Acme / Billing", OpenAI (102) in no folder.
     private func service(links: [PreviewLink] = [], connect: SharingConnect? = SharingTests.account) async
         -> PreviewVaultService
     {
@@ -57,7 +57,7 @@ import Testing
                                                "this": false, "ending": false, "fingerprint": "0000 1111"}]}}}
             """
         let info = try JSONDecoder().decode(SharingInfo.self, from: Data(json.utf8))
-        #expect(info.places.map(\.label) == ["Acme › Billing"])
+        #expect(info.places.map(\.label) == ["Acme / Billing"])
         let link = try #require(info.links.first)
         #expect(link.relation == .inherited)
         #expect(link.state == .notListed)
@@ -129,7 +129,7 @@ import Testing
         try await service.addItemToFolder(id: 101, folder: FolderID.personal)
         let move = move(101, from: FolderID.billing, to: FolderID.acme)
         let review = try await service.reviewMove(move)
-        #expect(review.from?.label == "Acme › Billing")
+        #expect(review.from?.label == "Acme / Billing")
         #expect(review.to?.label == "Acme")
         #expect(review.stays.map(\.uuid) == [FolderID.personal])
         #expect(Set(review.after.map(\.uuid)) == [FolderID.acme, FolderID.personal])

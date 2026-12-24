@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// The vaults of `-ApassyPreviewVault -ApassyPreviewDecisions locked`: Personal is the home vault, and
@@ -43,7 +44,14 @@ extension XCUIApplication {
     /// A search field that the owner can use now. The field of a list stays hidden above its first
     /// row until a pull, and can be in the element tree all that time.
     var showsSearchField: Bool {
-        searchFields.allElementsBoundByIndex.contains { $0.isHittable }
+        (searchFields.allElementsBoundByIndex + librarySearchFields.allElementsBoundByIndex).contains { $0.isHittable }
+    }
+
+    /// The search field of the library, on the Vault tab after a pull and on the Search tab.
+    var librarySearchField: XCUIElement { librarySearchFields.firstMatch }
+
+    private var librarySearchFields: XCUIElementQuery {
+        descendants(matching: .any).matching(identifier: "library.search.field")
     }
 
     /// A slow pull of a list by `distance` points, from the middle of the screen. A short one shows
@@ -57,8 +65,27 @@ extension XCUIApplication {
 
     /// Scroll down, then back up, until `element` can be tapped.
     func scroll(to element: XCUIElement, swipes: Int = 6) {
-        for _ in 0..<swipes where !element.isHittable { swipeUp() }
-        for _ in 0..<(2 * swipes) where !element.isHittable { swipeDown() }
+        for _ in 0..<swipes where !canTap(element) { swipeUp() }
+        for _ in 0..<(2 * swipes) where !canTap(element) { swipeDown() }
+    }
+
+    /// `isHittable` fails the test, and does not return false, for an element without a point to tap:
+    /// one outside the screen, or one that shows only its edge. So the middle must be on the screen first.
+    func canTap(_ element: XCUIElement) -> Bool {
+        guard element.exists else { return false }
+        let place = element.frame
+        return frame.contains(CGPoint(x: place.midX, y: place.midY)) && element.isHittable
+    }
+
+    /// Go down in steps shorter than half a screen, without a fling, until `element` can be tapped.
+    /// A fling can jump over a row at the accessibility text sizes.
+    func stepDown(to element: XCUIElement, steps: Int = 15) {
+        let start = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
+        let end = coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        for _ in 0..<steps {
+            if canTap(element) { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.1)
+        }
     }
 
     // MARK: The vault picker
@@ -98,6 +125,41 @@ extension XCUIApplication {
     /// The plain username field of the item screen, one button that copies its value.
     func usernameField(_ username: String) -> XCUIElement {
         buttons.matching(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Username", username)).firstMatch
+    }
+
+    /// Change the look of the running app (`PreviewAppearance`) and wait for it. True when it shows.
+    func setAppearance(dark: Bool) -> Bool {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName("com.wydrox.apassy.preview.\(dark ? "dark" : "light")" as CFString), nil, nil, true)
+        return waitForAppearance(dark: dark)
+    }
+
+    /// Wait until the screen shows this appearance. It looks at a strip near the lower
+    /// edge, which every screen and every sheet covers with its own surface.
+    func waitForAppearance(dark: Bool, timeout: TimeInterval = 6) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let light = Self.brightness(of: screenshot()), dark ? light < 0.4 : light > 0.6 { return true }
+            _ = otherElements["appearance.never"].waitForExistence(timeout: 0.3)
+        } while Date() < deadline
+        return false
+    }
+
+    /// The mean brightness of the strip, from 0 (black) to 1 (white).
+    private static func brightness(of screenshot: XCUIScreenshot) -> Double? {
+        guard let image = screenshot.image.cgImage else { return nil }
+        let height = CGFloat(image.height)
+        let strip = CGRect(x: 0, y: height * 0.96, width: CGFloat(image.width), height: height * 0.015)
+        guard let part = image.cropping(to: strip),
+            let context = CGContext(
+                data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(part, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        guard let pixel = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        return (Double(pixel[0]) + Double(pixel[1]) + Double(pixel[2])) / (3 * 255)
     }
 
     func goBack() {

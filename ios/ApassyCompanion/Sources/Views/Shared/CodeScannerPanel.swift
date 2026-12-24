@@ -78,7 +78,7 @@ struct CodeScannerPanel: View {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(R9SmallButtonStyle())
             }
         }
     }

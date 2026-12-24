@@ -22,7 +22,7 @@ struct MacReportView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .navigationTitle(model.section(id)?.macLabel ?? "Mac")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -496,13 +496,14 @@ struct ReportRefreshButton: View {
     }
 
     var body: some View {
-        Button("Refresh reports", systemImage: "arrow.clockwise") {
+        Button("Refresh reports", systemImage: "arrow.triangle.2.circlepath") {
             isRefreshing = true
             Task {
                 await model.refresh()
                 isRefreshing = false
             }
         }
+        .tint(R9.fg)
         .disabled(isRefreshing)
     }
 }

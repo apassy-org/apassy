@@ -30,7 +30,7 @@ struct JoinFlowView: View {
         }
         .animation(reduceMotion ? nil : .snappy, value: model.step)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .tint(R9.link)
         #if targetEnvironment(simulator)
             .task { await startFromLaunchArgument() }
@@ -49,7 +49,7 @@ struct JoinFlowView: View {
                         message: JoinModel.approvalsInstructions)
                     Text(JoinModel.approvalsICloudNote)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                         .multilineTextAlignment(.center)
                 } else {
                     PairingHero(
@@ -124,7 +124,7 @@ struct JoinFlowView: View {
                     } else {
                         Text("iOS may give apps a generic name such as “iPhone”. Change it if you have more than one.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                 }
             }
@@ -172,12 +172,12 @@ struct JoinFlowView: View {
                         if let line = model.nodeLine {
                             Text(line)
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(R9.mut)
                         }
                         if let words = model.nodeWordsLine {
                             Text(words)
                                 .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(R9.mut)
                                 .accessibilityIdentifier("join.nodeWords")
                         }
                     }
@@ -189,12 +189,12 @@ struct JoinFlowView: View {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Waiting for your Mac")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text("The code works for \(WaitClock.text(model.secondsLeft(join, at: context.date))) more")
                             .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     if let note = model.waitNote {
                         CalloutView(symbol: "wifi.exclamationmark", text: note)
@@ -202,7 +202,7 @@ struct JoinFlowView: View {
                 }
                 Text("If the words differ, select Cancel here and on the Mac. Another device may have read the code.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .multilineTextAlignment(.center)
             }
         } actions: {
@@ -291,7 +291,7 @@ struct JoinFlowView: View {
                 if let words = model.nodeWordsLine {
                     Text(words)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                         .multilineTextAlignment(.center)
                         .accessibilityIdentifier("join.doneNodeWords")
                 }
@@ -328,12 +328,12 @@ struct JoinFlowView: View {
                     HStack(spacing: 10) {
                         ProgressView()
                         Text("Waiting for your Mac")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         Text("The code works for \(WaitClock.text(model.secondsLeft(join, at: context.date))) more")
                             .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(R9.mut)
                     }
                     if let note = model.waitNote {
                         CalloutView(symbol: "wifi.exclamationmark", text: note)
@@ -341,7 +341,7 @@ struct JoinFlowView: View {
                 }
                 Text("If the words differ, select Cancel here and Refuse on the Mac. Another device may have read the code.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .multilineTextAlignment(.center)
             }
             .accessibilityIdentifier("join.connectWaiting")
@@ -372,7 +372,7 @@ struct JoinFlowView: View {
         PairingScreen {
             PairingHero(
                 symbol: model.offersICloud ? "icloud" : "exclamationmark.triangle.fill",
-                tint: model.offersICloud ? .accentColor : R9.warn, title: title, message: message)
+                tint: model.offersICloud ? R9.link : R9.warn, title: title, message: message)
         } actions: {
             if model.offersICloud {
                 Button {
@@ -405,7 +405,7 @@ struct JoinFlowView: View {
         PasteButton(payloadType: String.self) { strings in
             model.handleCode(strings.first ?? "")
         }
-        .buttonBorderShape(.roundedRectangle(radius: 9))
+        .buttonBorderShape(.roundedRectangle(radius: R9.buttonRadius))
         .tint(R9.blue)
         .labelStyle(.titleAndIcon)
         .accessibilityHint("Pastes the link that the Mac shows under the QR code")
