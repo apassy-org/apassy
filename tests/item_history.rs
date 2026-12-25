@@ -129,10 +129,50 @@ fn the_history_names_each_change_and_never_a_value() {
     let events = vault.item_events(item.id, 50).expect("history");
     assert_eq!(times[&item.id].changed, Some(events[0].at));
     assert_eq!(times[&item.id].used, None);
+    let revealed = events
+        .iter()
+        .find(|event| event.kind == ItemEventKind::Revealed)
+        .expect("reveal");
+    assert_eq!(times[&item.id].shown, Some(revealed.at));
 
     // A delete removes the history.
     vault.delete(item.id, updated.revision).expect("delete");
     assert!(vault.item_events(item.id, 50).expect("history").is_empty());
+}
+
+#[test]
+fn a_reveal_and_a_fill_are_the_last_time_shown_and_an_export_is_not() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut vault = vault(&dir);
+    let mut add = |title: &str| vault.add(draft(title, "alice", SECRET_1)).expect("add").id;
+    let (idle, revealed, filled, exported) =
+        (add("Idle"), add("Revealed"), add("Filled"), add("Exported"));
+    let before = vault.item_times().expect("times");
+    assert!(before.values().all(|times| times.shown.is_none()));
+
+    vault.record_reveal(revealed).expect("reveal");
+    vault
+        .record_fill(filled, "https://example.test")
+        .expect("fill");
+    vault.record_export(exported).expect("export");
+    let times = vault.item_times().expect("times");
+    for item in [revealed, filled] {
+        let newest = vault.item_events(item, 1).expect("history")[0].at;
+        assert_eq!(times[&item].shown, Some(newest), "item {item}");
+    }
+    assert_eq!(times[&idle].shown, None);
+    assert_eq!(times[&exported].shown, None, "an export is no use");
+    // The other times keep their meaning.
+    for (item, times) in &times {
+        assert_eq!(times.used, None);
+        assert_eq!(times.added, before[item].added);
+        assert_eq!(times.changed, before[item].changed);
+    }
+
+    // An export after a reveal does not hide the reveal.
+    vault.record_export(revealed).expect("export");
+    let after = vault.item_times().expect("times");
+    assert_eq!(after[&revealed].shown, times[&revealed].shown);
 }
 
 #[test]

@@ -228,7 +228,7 @@ impl EditChange {
     }
 }
 
-/// When an item was added, last changed, and last used by an agent.
+/// When an item was added, last changed, last used by an agent, and last shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ItemTimes {
     /// The first event: the add, or the start of the history.
@@ -237,6 +237,9 @@ pub struct ItemTimes {
     pub changed: Option<u64>,
     /// The newest agent request with the item that Apassy allowed.
     pub used: Option<u64>,
+    /// The newest time that a secret value left the vault here for its owner: a show, a copy, or a
+    /// fill. A Credential Exchange export is not one: it reads every item at once.
+    pub shown: Option<u64>,
 }
 
 fn now_unix() -> i64 {
@@ -537,7 +540,7 @@ impl Vault {
         Ok(times)
     }
 
-    /// When each item was added, last changed, and last used, for sorting.
+    /// When each item was added, last changed, last used, and last shown, for sorting.
     pub fn item_times(&self) -> VaultResult<BTreeMap<u64, ItemTimes>> {
         let conn = self.conn_ref()?;
         let mut times: BTreeMap<u64, ItemTimes> = BTreeMap::new();
@@ -545,24 +548,28 @@ impl Vault {
         {
             let mut stmt = conn
                 .prepare(
-                    "SELECT item_id, MIN(at), MAX(CASE WHEN kind != 'revealed' THEN at END)
+                    "SELECT item_id, MIN(at), MAX(CASE WHEN kind != 'revealed' THEN at END),
+                         MAX(CASE WHEN kind = 'revealed' AND detail != ?1 THEN at END)
                      FROM item_event GROUP BY item_id",
                 )
                 .map_err(|_| err(VaultErrorKind::Storage))?;
             let rows = stmt
-                .query_map([], |row| {
+                .query_map([super::passkey::EXPORT_DETAIL], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, Option<i64>>(1)?,
                         row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
                     ))
                 })
                 .map_err(|_| err(VaultErrorKind::Storage))?;
             for row in rows {
-                let (item, added, changed) = row.map_err(|_| err(VaultErrorKind::Storage))?;
+                let (item, added, changed, shown) =
+                    row.map_err(|_| err(VaultErrorKind::Storage))?;
                 let entry = times.entry(to_public_id(item)?).or_default();
                 entry.added = time(added);
                 entry.changed = time(changed);
+                entry.shown = time(shown);
             }
         }
         let mut stmt = conn

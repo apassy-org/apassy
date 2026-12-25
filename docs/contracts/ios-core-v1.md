@@ -287,6 +287,8 @@ Swift refuses unresolved provider conflict versions before publication. It keeps
 
 - `folder`: the first folder of the item (by the time it was added); null at the top level. `folders`: every folder of the item, `folder` first; `[]` at the top level (schema 35: a credential is in any number of folders).
 
+- `added_at`, `changed_at`: the first event of the history, and the newest one that is not a reveal.
+- `used_at`: the newest use on this device: an agent request that Apassy allowed, or a secret that the owner showed, copied (`reveal`), or filled (`autofill_credential`). Null without one. A one-time code (`totp`), a passkey sign-in, and a Credential Exchange export set nothing. It does not sync.
 - `kind`: `login`, `api_key`, `ssh_key`, `database`, or `custom`.
 - `subtitle`: the username of a login or a database, the host of a database without a username, the public key label of an SSH key, else the service, else empty.
 - `websites`: the values of the website fields (section 8), as stored.

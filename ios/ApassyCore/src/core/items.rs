@@ -396,7 +396,8 @@ fn row_of(vault: &Vault, context: &Context, details: &ItemDetails) -> CoreResult
         conflict_of: context.conflicts.get(&id).copied().flatten(),
         added_at: times.and_then(|times| times.added),
         changed_at: times.and_then(|times| times.changed),
-        used_at: times.and_then(|times| times.used),
+        // On this device: an agent request, or the owner who showed, copied, or filled a secret.
+        used_at: times.and_then(|times| times.used.max(times.shown)),
         folder: folders.first().cloned(),
         folders,
         provider: super::organize::provider_label(vault.declaration_provider(id)?.as_deref()),
