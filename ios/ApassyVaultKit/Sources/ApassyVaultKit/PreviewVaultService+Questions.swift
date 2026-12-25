@@ -45,6 +45,12 @@ public struct PreviewQuestions: Sendable {
         }
     }
 
+    /// One `joinAttach`.
+    public struct AttachCall: Sendable, Equatable {
+        public let link: String
+        public let answerKey: Data
+    }
+
     var history: [RequestHistoryVault] = []
     var enabled = false
     /// The hosted relay ended the questions of the selected vault's team (410, plan s7 R3).
@@ -68,8 +74,12 @@ public struct PreviewQuestions: Sendable {
     var registered = true
     /// The owner removed this iPhone on a Mac.
     var removed = false
+    /// The relay removed this iPhone from the team of the selected vault, and the vault does not know.
+    var relayRemoved = false
     /// The answer key that the last `joinAttach` / `joinStart` sent.
     var attachAnswerKey: Data?
+    /// The link and the answer key of each `joinAttach`, in order, also of a refused one.
+    var attachCalls: [AttachCall] = []
     var others: [Other] = []
     /// The selected vault keeps its context after a selection, until a lock or a suspend.
     var ownOpen = false
@@ -211,6 +221,13 @@ extension PreviewVaultService {
 
     /// The answer key that the last `joinAttach` sent.
     public func attachedAnswerKey() -> Data? { questionsState.attachAnswerKey }
+
+    /// Each `joinAttach`, in order, also a refused one.
+    public func attachCalls() -> [PreviewQuestions.AttachCall] { questionsState.attachCalls }
+
+    /// The relay removed this iPhone from the team of the selected vault, but the removal is not in the
+    /// vault: the list says `removed` as the core does, and `joinAttach` proves it.
+    public func setQuestionsRelayRemoved(_ removed: Bool) { questionsState.relayRemoved = removed }
 
     /// Test support: make the next `joinAttach` fail with `error`.
     public func failNextAttach(_ error: VaultError) { questionsState.nextAttachError = error }
@@ -377,7 +394,12 @@ extension PreviewVaultService {
         if ownUnreachable, openOthers.allSatisfy({ $0.error != nil }) {
             throw VaultError(.relayUnreachable, "The relay cannot be reached. Check the connection.")
         }
-        let own = ownContext && questionsState.enabled && !questionsState.removed && !ownUnreachable
+        // The same rule for a relay that removed this iPhone.
+        let ownRemoved = questionsState.enabled && !questionsState.removed && questionsState.relayRemoved
+        if ownRemoved, openOthers.allSatisfy({ $0.error != nil }) {
+            throw VaultError(.removed, "A Mac removed this iPhone from the vault.")
+        }
+        let own = ownContext && questionsState.enabled && !questionsState.removed && !ownUnreachable && !ownRemoved
             ? questionsState.questions : []
         if let selected { observeHistory(own, vaultID: selected) }
         for other in openOthers where !other.removed { observeHistory(other.questions, vaultID: other.id) }
@@ -391,7 +413,9 @@ extension PreviewVaultService {
             vaults.append(
                 QuestionsVault(
                     vaultID: id, vaultName: name, status: questionsStatus,
-                    error: ownUnreachable ? VaultError.Code.relayUnreachable.rawValue : nil))
+                    error: ownRemoved
+                        ? VaultError.Code.removed.rawValue
+                        : ownUnreachable ? VaultError.Code.relayUnreachable.rawValue : nil))
         }
         var questions = Self.tagged(own, id, name)
         for other in openOthers {
@@ -557,12 +581,19 @@ extension PreviewVaultService {
         guard link.contains("apassy_lnk_") else {
             throw VaultError(.linkInvalid, "This code does not work.")
         }
-        guard !questionsState.enabled || questionsState.removed else {
-            throw VaultError(.invalidInput, "This vault gets questions through the relay already.")
+        questionsState.attachCalls.append(.init(link: link, answerKey: answerKey))
+        guard !questionsState.enabled || questionsState.removed || questionsState.relayRemoved else {
+            throw VaultError(
+                .invalidInput,
+                "This iPhone is still connected. On the Mac, open Settings > Devices, remove the iPhone in the row “Answers requests”, then make a new code.")
         }
         if let error = questionsState.nextAttachError {
             questionsState.nextAttachError = nil
             throw error
+        }
+        // As the core: the answer key of the removed row, before the link is used.
+        if questionsState.enabled, questionsState.answerKey == answerKey {
+            throw VaultError(.removed, "This device was removed from questions.")
         }
         questionsState.attachPolls = 0
         questionsState.attachAnswerKey = answerKey
@@ -588,6 +619,7 @@ extension PreviewVaultService {
             questionsState.answerKey = questionsState.attachAnswerKey
             questionsState.registered = true
             questionsState.removed = false
+            questionsState.relayRemoved = false
         } else {
             questionsState.attach = info
         }

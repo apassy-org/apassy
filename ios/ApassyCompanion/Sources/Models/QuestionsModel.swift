@@ -191,6 +191,11 @@ final class QuestionsModel {
     private(set) var phase = Phase.loading
     /// The selected vault.
     private(set) var status = QuestionsStatus.off
+    /// The last list was read: `status` is of `statusVaultID`, not of an earlier read or a default.
+    @ObservationIgnored private var statusIsRead = false
+    @ObservationIgnored private var statusVaultID: String?
+    /// The last list failed because a relay refused this iPhone as removed.
+    private var readSaysRemoved = false
     /// The questions of every vault in the list.
     private(set) var questions: [RemoteQuestion] = []
     let access: AccessRequestsModel
@@ -352,13 +357,31 @@ final class QuestionsModel {
     var namesVaults: Bool { vaults.count >= 2 }
 
     /// Whether "Connect this iPhone" is offered: the selected vault has no questions team, or this
-    /// iPhone was removed from it.
+    /// iPhone was removed from it (its row in the vault says so, or its relay).
     var canConnect: Bool {
         switch phase {
         case .off, .failed: true
         // A node that does not answer is no missing team: the list did not read it.
-        case .ready: unreachableNodes.isEmpty && (!status.enabled || status.removed)
+        case .ready: selectedIsRemoved || readSaysRemoved || (unreachableNodes.isEmpty && !status.enabled)
         case .loading, .locked: false
+        }
+    }
+
+    /// Whether this iPhone was removed from the questions team of the selected vault. The removal
+    /// may never reach the vault on this iPhone: then only the relay's refusal of that vault says it.
+    private var selectedIsRemoved: Bool {
+        if status.removed { return true }
+        guard status.enabled, let id = vault?.vault?.id ?? vaults.first(where: { $0.status == status })?.vaultID
+        else { return false }
+        return vaults.contains { $0.vaultID == id && $0.error == VaultError.Code.removed.rawValue }
+    }
+
+    /// Whether `team` is the questions team of another vault that still works: its answer key stays.
+    private func isTeamOfAnotherVault(_ team: String?) -> Bool {
+        guard let team, let selected = vault?.vault?.id else { return false }
+        return vaults.contains {
+            $0.vaultID != selected && $0.status.teamID == team && !$0.status.removed
+                && $0.error != VaultError.Code.removed.rawValue
         }
     }
 
@@ -497,6 +520,9 @@ final class QuestionsModel {
             // A lock while the list was read: its questions must not show again.
             guard generation == openGeneration, request == listGeneration else { return }
             status = list.status
+            statusIsRead = true
+            statusVaultID = vault?.vault?.id
+            readSaysRemoved = false
             vaults = list.vaults ?? []
             listsEveryVault = list.vaults != nil
             for question in list.questions where question.settle != nil {
@@ -541,6 +567,8 @@ final class QuestionsModel {
         } catch {
             guard generation == openGeneration, request == listGeneration else { return }
             refreshError = error.localizedDescription
+            statusIsRead = false
+            readSaysRemoved = (error as? VaultError)?.code == .removed
             if let nodes = unreachableNodesOnly(after: error) {
                 // No route reaches the nodes: one quiet line, no card and no notice. The answers
                 // wait for the next read (`refreshError`).
@@ -1171,6 +1199,8 @@ final class QuestionsModel {
         lastUpdated = nil
         refreshError = nil
         vaults = []
+        statusIsRead = false
+        readSaysRemoved = false
         setUnreachable([])
         phase = .locked
         push?.setRequestsVisible(false)
@@ -1698,16 +1728,20 @@ final class QuestionsModel {
         let dials = VaultText.hasConnectRoute(trimmed)
         attach = .starting
         do {
-            // Each questions team has its own answer key. The core rejects a key that belonged to a
-            // removed row: a removed iPhone gets a new key for that team only.
             let team = VaultText.linkTeam(trimmed) ?? status.teamID
-            // iOS can retain Keychain keys after reinstall. A fresh Connect pairing of an
-            // unconnected vault gets a new answer key, so removing the old device cannot also
-            // revoke this one. Keep a currently connected vault's key until a valid re-pair.
-            let freshConnect = trimmed.contains("&handoff=") && (!status.enabled || status.removed)
-            let renews = freshConnect || (status.removed && (status.teamID == nil || team == status.teamID))
+            let renews = renewsBeforeAttach(team: team, handoff: trimmed.contains("&handoff="))
             let key = try renews ? signers.renew(team: team) : signers.joinKey(team: team)
-            let info = try await service.joinAttach(link: trimmed, deviceName: name, answerKey: key)
+            let info: AttachInfo
+            do {
+                info = try await service.joinAttach(link: trimmed, deviceName: name, answerKey: key)
+            } catch let error as VaultError where error.code == .removed {
+                // The core proved the removal, and this is the answer key of the removed row. It did
+                // not use the link: a new key, once, and the same link again.
+                guard isCurrentAttach(generation), attach == .starting else { return }
+                guard !renews, team != nil, !isTeamOfAnotherVault(team) else { throw error }
+                info = try await service.joinAttach(
+                    link: trimmed, deviceName: name, answerKey: signers.renew(team: team))
+            }
             onDeviceName(name)
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .waiting(info)
@@ -1725,6 +1759,20 @@ final class QuestionsModel {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed(error.localizedDescription)
         }
+    }
+
+    /// Whether a connection to `team` gets a new answer key before the core sees the link. Each
+    /// questions team has its own key, and a new one ends the old: only when the last list was read
+    /// for the vault that is open now, and it shows no team or the removal of this iPhone. After any
+    /// other read the connection may still work, and the core decides (`removed`).
+    private func renewsBeforeAttach(team: String?, handoff: Bool) -> Bool {
+        guard statusIsRead, statusVaultID == vault?.vault?.id, vault?.isUnlocked ?? true,
+            team != nil, !isTeamOfAnotherVault(team)
+        else { return false }
+        // iOS can keep Keychain keys after a reinstall. A handoff to a vault without a connection gets
+        // a new key, so removing the old device cannot also revoke this one.
+        if handoff { return !status.enabled || status.removed }
+        return status.removed && (status.teamID == nil || team == status.teamID)
     }
 
     /// Whether the sheet hands a Connect code to the join of Apassy Connect.
