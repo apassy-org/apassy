@@ -78,7 +78,7 @@ struct DecisionsView: View {
     @State private var position = ScrollPosition(edge: .top)
     /// A finger moves the list, or it still runs on.
     @State private var isScrolling = false
-    /// The cards, or the row that says that nothing waits, are on the screen.
+    /// All the cards, or the row that says that nothing waits, are on the screen, with room for one more.
     @State private var waitingIsOnScreen = true
     /// The history that the list shows (`takeHistory`).
     @State private var history = RequestsHistoryIndex()
@@ -371,8 +371,11 @@ struct DecisionsView: View {
             notificationsOffRow
             RequestsFilterStrip(filters: filters)
             VStack(alignment: .leading, spacing: 12) { waiting(feed, filter: active, now: now) }
-                .onGeometryChange(for: Bool.self) {
-                    $0.frame(in: .named("requests.list")).maxY > R9.rowHeight
+                .onGeometryChange(for: Bool.self) { waiting in
+                    // The deadline decides the place of a new card, so all of this part must be on
+                    // the screen, with room for the name of one more card below it.
+                    guard let screen = waiting.bounds(of: .named("requests.list")) else { return false }
+                    return screen.minY <= 0 && screen.maxY >= waiting.size.height + 2 * R9.rowHeight
                 } action: {
                     waitingIsOnScreen = $0
                 }

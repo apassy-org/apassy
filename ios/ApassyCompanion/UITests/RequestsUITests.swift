@@ -114,7 +114,8 @@ final class RequestsUITests: XCTestCase {
         XCTAssertTrue(clear.waitForExistence(timeout: 5))
         clear.tap()
         XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 5), "What waits stays")
-        for _ in 0..<3 { app.swipeUp() }
+        // The first row of the history: a longer way could pass it, and a lazy list then drops it.
+        app.stepDown(to: approved, steps: 5)
         XCTAssertTrue(unknown.waitForNonExistence(timeout: 5))
         XCTAssertFalse(approved.exists)
     }
@@ -136,7 +137,8 @@ final class RequestsUITests: XCTestCase {
         choose(app, "Waiting")
         XCTAssertTrue(app.buttons["Remove filter Waiting"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Allow Stripe live"].exists)
-        for _ in 0..<3 { app.swipeUp() }
+        // The first row of the history: a longer way could pass it, and a lazy list then drops it.
+        app.stepDown(to: historyRow(app, "GitHub read token"), steps: 5)
         XCTAssertFalse(historyRow(app, "GitHub read token").exists)
     }
 

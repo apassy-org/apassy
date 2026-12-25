@@ -110,8 +110,14 @@ struct RequestsHistorySource: Equatable, Sendable {
     var vaults: [RequestHistoryVault] = []
     var access: [RelayAccessRequest] = []
 
+    /// Without the rows of a vault that locked: the model keeps its last access rows when a read fails.
+    var openAccess: [RelayAccessRequest] {
+        let locked = Set(vaults.filter { $0.availability == .locked }.map(\.vaultID))
+        return locked.isEmpty ? access : access.filter { !locked.contains($0.vault_id) }
+    }
+
     private var openVaults: Set<String> {
-        Set(vaults.filter { $0.availability == .available }.map(\.vaultID)).union(access.map(\.vault_id))
+        Set(vaults.filter { $0.availability == .available }.map(\.vaultID)).union(openAccess.map(\.vault_id))
     }
 
     /// Whether the list can keep `shown` until the finger leaves it. Never when a vault left: the
@@ -135,7 +141,7 @@ final class RequestsHistoryIndex: Sendable {
 
     init(_ source: RequestsHistorySource = RequestsHistorySource()) {
         self.source = source
-        let all = source.access.map(RequestHistoryItem.access)
+        let all = source.openAccess.map(RequestHistoryItem.access)
             + source.vaults.filter { $0.availability == .available }.flatMap(\.entries)
             .map(RequestHistoryItem.question)
         byKey = Dictionary(all.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })

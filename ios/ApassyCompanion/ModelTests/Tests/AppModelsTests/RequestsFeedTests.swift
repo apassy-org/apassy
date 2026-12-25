@@ -212,4 +212,21 @@ struct RequestsFeedTests {
         #expect(!RequestsHistorySource(vaults: [open])
             .canWait(shown: RequestsHistorySource(vaults: [open], access: [PreviewVaultService.sampleAccessRequest()])))
     }
+
+    @Test("The access rows of a vault that locked go too, also when their last read failed")
+    func accessRowsOfALockedVault() {
+        let request = PreviewVaultService.sampleAccessRequest()
+        func source(_ availability: RequestHistoryAvailability) -> RequestsHistorySource {
+            let entries = availability == .available ? [row("q1", vault: request.vault_id)] : []
+            return RequestsHistorySource(
+                vaults: [RequestHistoryVault(
+                    vaultID: request.vault_id, vaultName: "Personal", availability: availability, entries: entries)],
+                access: [request])
+        }
+        #expect(RequestsHistoryIndex(source(.available)).items.count == 2)
+        #expect(!source(.locked).canWait(shown: source(.available)))
+        #expect(RequestsHistoryIndex(source(.locked)).items.isEmpty)
+        // Only the question history of this vault could not be read.
+        #expect(RequestsHistoryIndex(source(.unavailable)).items.count == 1)
+    }
 }
