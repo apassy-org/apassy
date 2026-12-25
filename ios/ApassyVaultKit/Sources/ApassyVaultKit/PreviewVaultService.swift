@@ -90,6 +90,10 @@ public actor PreviewVaultService: VaultService {
         /// The provider label of the declaration.
         var provider: String? = nil
         var options = PreviewOrganize.Options()
+        /// When it was added; never after its last change.
+        var addedDaysAgo: Int64 = 400
+        /// The last use on this iPhone; nil: never.
+        var usedMinutesAgo: Int64? = nil
     }
 
     private static func samples() -> [Sample] {
@@ -105,7 +109,8 @@ public actor PreviewVaultService: VaultService {
                         "otpauth://totp/GitHub:octocat?secret=JBSWY3DPEHPK3PXP", true, true
                     ),
                 ], folder: PreviewOrganize.FolderID.acme, provider: "GitHub",
-                options: .init(envName: "APASSY_ITEM_100", environment: .development, source: .owner)),
+                options: .init(envName: "APASSY_ITEM_100", environment: .development, source: .owner),
+                usedMinutesAgo: 3 * 1440),
             Sample(
                 title: "Stripe live key", kind: .apiKey, tags: ["billing", "production"], notes: "",
                 fields: [
@@ -113,11 +118,12 @@ public actor PreviewVaultService: VaultService {
                     ("project", "Project", .project, "shop", false, false),
                     ("token", "Token", .token, "sk_synthetic_4eC39HqLyjWDarjtT1zdp7dc", true, false),
                 ], folder: PreviewOrganize.FolderID.billing, provider: "Stripe",
-                options: .init(envName: "STRIPE_SECRET_KEY", environment: .production, source: .signal)),
+                options: .init(envName: "STRIPE_SECRET_KEY", environment: .production, source: .signal),
+                usedMinutesAgo: 12),
             Sample(
                 title: "OpenAI", kind: .apiKey, tags: ["ai"], notes: "",
                 fields: [("token", "Token", .token, "synthetic-openai-key-0000", true, false)],
-                options: .init(envName: "APASSY_ITEM_102")),
+                options: .init(envName: "APASSY_ITEM_102"), addedDaysAgo: 3),
             Sample(
                 title: "Production Postgres", kind: .database, tags: ["production"], notes: "Read replica: db-ro.internal",
                 fields: [
@@ -126,7 +132,8 @@ public actor PreviewVaultService: VaultService {
                     ("username", "Username", .username, "app", false, false),
                     ("password", "Password", .password, "short1", true, false),
                 ], folder: PreviewOrganize.FolderID.billing, provider: "PostgreSQL",
-                options: .init(envName: "DATABASE_PASSWORD", environment: .production, source: .default)),
+                options: .init(envName: "DATABASE_PASSWORD", environment: .production, source: .default),
+                usedMinutesAgo: 26 * 60),
             Sample(
                 title: "Deploy key", kind: .sshKey, tags: [], notes: "",
                 fields: [
@@ -136,18 +143,18 @@ public actor PreviewVaultService: VaultService {
                         false
                     ),
                     ("public_key", "Public key", .publicKey, "deploy@ci", false, false),
-                ], folder: PreviewOrganize.FolderID.acme, options: .init(envName: "APASSY_ITEM_104")),
+                ], folder: PreviewOrganize.FolderID.acme, options: .init(envName: "APASSY_ITEM_104"), addedDaysAgo: 5),
             Sample(
                 title: "Netflix", kind: .login, tags: ["home"], notes: "",
                 fields: [
                     ("username", "Username", .username, "family@example.com", false, false),
                     ("password", "Password", .password, "short1", true, false),
                     ("x_75726c", "url", .website, "netflix.com", false, true),
-                ], daysOld: 500, folder: PreviewOrganize.FolderID.personal),
+                ], daysOld: 500, folder: PreviewOrganize.FolderID.personal, addedDaysAgo: 520),
             Sample(
                 title: "Wi-Fi at home", kind: .custom, tags: ["home"], notes: "Guest network: Apassy-Guest",
                 fields: [("wifi_password", "wifi_password", .other, "synthetic wifi words", true, false)],
-                folder: PreviewOrganize.FolderID.personal),
+                folder: PreviewOrganize.FolderID.personal, addedDaysAgo: 9),
             Sample(
                 title: "GitHub (conflict copy, MacBook Pro)", kind: .login, tags: ["work"], notes: "",
                 fields: [
@@ -177,8 +184,9 @@ public actor PreviewVaultService: VaultService {
             id: id, revision: 1, title: sample.title, kind: sample.kind, subtitle: subtitle,
             websites: sample.fields.filter { $0.role == .website }.map(\.value), tags: sample.tags,
             archived: sample.archived, hasTotp: sample.fields.contains { $0.role == .totp },
-            conflictOf: sample.conflictOf, addedAt: now - 86_400 * 400, changedAt: now - 86_400 * sample.daysOld,
-            usedAt: nil, hasPassword: Self.storesPassword(secrets), folder: sample.folder, provider: sample.provider,
+            conflictOf: sample.conflictOf, addedAt: now - 86_400 * sample.addedDaysAgo,
+            changedAt: now - 86_400 * sample.daysOld, usedAt: sample.usedMinutesAgo.map { now - $0 * 60 },
+            hasPassword: Self.storesPassword(secrets), folder: sample.folder, provider: sample.provider,
             production: sample.options.production)
         return Stored(row: row, notes: sample.notes, fields: fields, secrets: secrets)
     }
@@ -497,9 +505,22 @@ public actor PreviewVaultService: VaultService {
 
     public func reveal(id: UInt64, field: String) async throws -> String {
         let item = try stored(id)
-        if let value = item.secrets[field] { return value }
-        if let value = item.fields.first(where: { $0.name == field })?.value { return value }
-        throw VaultError(.notFound, "This field is not in the item.")
+        guard let value = item.secrets[field] ?? item.fields.first(where: { $0.name == field })?.value else {
+            throw VaultError(.notFound, "This field is not in the item.")
+        }
+        noteUse(id)
+        return value
+    }
+
+    /// As the core: a reveal and a fill are the last use of the item.
+    private func noteUse(_ id: UInt64) {
+        items[id]?.row.usedAt = Int64(Date().timeIntervalSince1970)
+    }
+
+    /// Give an item of the open vault believable times, for the demo and the tests.
+    public func setTimes(id: UInt64, addedAt: Int64?, usedAt: Int64?) {
+        items[id]?.row.addedAt = addedAt
+        items[id]?.row.usedAt = usedAt
     }
 
     public func totp(id: UInt64, field: String) async throws -> TotpCode {
@@ -572,7 +593,7 @@ public actor PreviewVaultService: VaultService {
             subtitle: Self.savedSubtitle(kind: draft.kind, fields: fields),
             websites: fields.filter { $0.role == .website }.compactMap(\.value), tags: draft.tags,
             archived: old?.row.archived ?? false, hasTotp: fields.contains { $0.role == .totp },
-            conflictOf: old?.row.conflictOf, addedAt: old?.row.addedAt ?? now, changedAt: now, usedAt: nil,
+            conflictOf: old?.row.conflictOf, addedAt: old?.row.addedAt ?? now, changedAt: now, usedAt: old?.row.usedAt,
             hasPasskey: old?.passkey != nil, hasPassword: Self.storesPassword(secrets), folder: old?.row.folder,
             folders: old?.row.folders, provider: old?.row.provider, production: old?.row.production ?? false)
         items[newID] = Stored(row: row, notes: draft.notes, fields: fields, secrets: secrets, passkey: old?.passkey)
@@ -740,6 +761,7 @@ public actor PreviewVaultService: VaultService {
 
     public func autofillCredential(id: UInt64) async throws -> FillCredential {
         let item = try stored(id)
+        noteUse(id)
         return FillCredential(username: item.row.subtitle, password: item.secrets["password"] ?? "")
     }
 

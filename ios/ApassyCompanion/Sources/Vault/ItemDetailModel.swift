@@ -79,6 +79,11 @@ final class ItemDetailModel {
 
     var title: String { detail?.row.title ?? vault.item(id)?.title ?? "" }
 
+    /// The last use, as the list has it: a secret that shows now is newer than the read of `detail`.
+    var usedAt: Int64? {
+        [detail?.row.usedAt, vault.item(id)?.usedAt].compactMap { $0 }.max()
+    }
+
     /// The item that this conflict copy was made from.
     var original: ItemRow? {
         guard let of = detail?.row.conflictOf else { return nil }

@@ -37,11 +37,13 @@
             store.contents[DesignScenes.family] = PreviewVaultContents()
         }
 
-        /// A sample with every folder that holds it and the minutes since its last use.
+        /// A sample with every folder that holds it, the minutes since its last use, and the day that it
+        /// was added: 14 December 2026, or later.
         private struct Scene {
             let sample: Sample
             var folders: [String] = []
             let minutes: Int64
+            var daysLater: Int64 = 0
         }
 
         private static func contents(
@@ -61,7 +63,7 @@
                 contents.items[id]?.row.changedAt = now - scene.minutes * 60
                 contents.items[id]?.row.usedAt = now - scene.minutes * 60
                 // 14 December 2026.
-                contents.items[id]?.row.addedAt = 1_797_249_600
+                contents.items[id]?.row.addedAt = 1_797_249_600 + scene.daysLater * 86_400
             }
             return contents
         }
@@ -138,7 +140,7 @@
                         folders: [ID.infrastructure], minutes: 48),
                     Scene(
                         sample: token("Vercel · Preview builds", service: "vercel", provider: "Vercel", env: "VERCEL_TOKEN", .development),
-                        folders: [ID.launch], minutes: 60),
+                        folders: [ID.launch], minutes: 60, daysLater: 3),
                     Scene(
                         sample: token("Cloudflare · DNS", service: "cloudflare", provider: "Cloudflare", env: "CLOUDFLARE_API_TOKEN", .production),
                         folders: [ID.infrastructure], minutes: 90),
@@ -149,10 +151,10 @@
                                 ("username", "Username", .username, "alex@example.invalid", false, false),
                                 ("password", "Password", .password, "synthetic password", true, false),
                             ], provider: "Linear"),
-                        folders: [ID.launch], minutes: 120),
+                        folders: [ID.launch], minutes: 120, daysLater: 2),
                     Scene(
                         sample: token("Sentry · Error reports", service: "sentry", provider: "Sentry", env: "SENTRY_TOKEN", .staging),
-                        folders: [ID.atlas], minutes: 150),
+                        folders: [ID.atlas], minutes: 150, daysLater: 1),
                     Scene(
                         sample: token("Stripe · Payments", service: "stripe", provider: "Stripe", env: "STRIPE_STAGING_KEY", .staging),
                         folders: [ID.atlasBilling], minutes: 200),

@@ -127,7 +127,7 @@ struct ItemDetailView: View {
                             if vault.hasFolders { foldersRow(detail.row) }
                             sharingRow(detail.row)
                             agentAccess(detail)
-                            lastUsed(detail.row)
+                            lastUsed
                         }
                         rows(fields.secondary, of: detail, fields)
                         if let variable = fields.looseVariable { variableRow(variable) }
@@ -292,7 +292,7 @@ struct ItemDetailView: View {
                     R9RowIcon("checkmark.shield")
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Agent access  \(Text(agentSummary(detail)).foregroundStyle(R9.fg))")
-                        lastUsedText(detail.row)
+                        lastUsedText
                     }
                     .modifier(R9SmallText())
                     .foregroundStyle(R9.mut)
@@ -309,7 +309,7 @@ struct ItemDetailView: View {
             }
         } else {
             agentAccess(detail)
-            lastUsed(detail.row)
+            lastUsed
         }
     }
 
@@ -450,10 +450,10 @@ struct ItemDetailView: View {
         }
     }
 
-    private func lastUsed(_ row: ItemRow) -> some View {
+    private var lastUsed: some View {
         HStack(spacing: R9RowIcon.spacing) {
             R9RowIcon("clock")
-            lastUsedText(row)
+            lastUsedText
         }
         .modifier(R9SmallText())
         .foregroundStyle(R9.mut)
@@ -461,8 +461,8 @@ struct ItemDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func lastUsedText(_ row: ItemRow) -> Text {
-        guard let date = VaultText.date(row.usedAt) else { return Text("Never used") }
+    private var lastUsedText: Text {
+        guard let date = VaultText.date(model.usedAt) else { return Text("Never used") }
         return Text("Last used \(date, format: .relative(presentation: .named))")
     }
 
