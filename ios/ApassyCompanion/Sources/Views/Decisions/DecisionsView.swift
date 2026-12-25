@@ -53,7 +53,7 @@ private struct WindowProbe: UIViewRepresentable {
     }
 }
 
-/// Native Waiting / History destinations share the existing Requests navigation and pairing flows.
+/// The Requests tab: what waits, then the history, in one list, as on the Mac.
 struct DecisionsView: View {
     @Environment(RootModel.self) private var root: RootModel?
     @Environment(\.scenePhase) private var scenePhase
@@ -71,28 +71,30 @@ struct DecisionsView: View {
     @State private var connectCode: String?
     @State private var showsMac = false
     @State private var localSheetPresented = false
-    @State private var destination = Destination.waiting
-    @State private var historyQuery = ""
-    @State private var historyFilter = RequestHistoryPresentation.Filter.all
-    /// The vault that Waiting and History are narrowed to; nil shows all.
-    @State private var scopeID: String?
+    /// What the owner chose; `active` is what narrows the list now.
+    @State private var filter = RequestsFilter()
+    @State private var showsSearch = false
+    @State private var isEditingSearch = false
+    @State private var position = ScrollPosition(edge: .top)
+    /// A finger moves the list, or it still runs on.
+    @State private var isScrolling = false
+    /// The cards, or the row that says that nothing waits, are on the screen.
+    @State private var waitingIsOnScreen = true
+    /// The history that the list shows (`takeHistory`).
+    @State private var history = RequestsHistoryIndex()
+    @State private var clearVault: RequestHistoryVault?
     @State private var heldRuns: [String: PendingRun] = [:]
     @State private var heldAccess: [String: AccessRequest] = [:]
     @State private var heldRunDates: [String: Date] = [:]
     @State private var runReceipts: [String: RequestsLocalReceipt] = [:]
     @State private var accessReceipts: [String: RequestsLocalReceipt] = [:]
 
-    private enum Destination: String, CaseIterable, Identifiable {
-        case waiting = "Waiting", history = "History"
-        var id: Self { self }
-    }
-
     private var session: SessionModel? {
         if case .paired(let session) = companion.phase { return session }
         return nil
     }
 
-    /// The vaults that a filter can name: those of Waiting, then those that only History knows.
+    /// The vaults that a filter can name: those with requests, then those that only the history knows.
     private var scopes: [RequestsVaultScope] {
         guard let questions else { return [] }
         return RequestsVaultScope.options(
@@ -103,7 +105,44 @@ struct DecisionsView: View {
     /// The chosen vault while it is still in the list, so a vault that left never hides requests.
     private var scope: RequestsVaultScope? {
         let scopes = self.scopes
-        return scopes.count > 1 ? scopes.first { $0.id == scopeID } : nil
+        return scopes.count > 1 ? scopes.first { $0.id == filter.vaultID } : nil
+    }
+
+    private var active: RequestsFilter {
+        var active = filter
+        active.vaultID = scope?.id
+        return active
+    }
+
+    /// The active filters of the menu, each with a way to remove it. The search shows in its field.
+    private var filters: [RequestsFilterStrip.Filter] {
+        var filters: [RequestsFilterStrip.Filter] = []
+        if let scope { filters.append(.init(name: scope.name) { filter.vaultID = nil }) }
+        if filter.kind != .all { filters.append(.init(name: filter.kind.rawValue) { filter.kind = .all }) }
+        return filters
+    }
+
+    private func clearFilters() {
+        filter = RequestsFilter()
+        showsSearch = false
+    }
+
+    private var historySource: RequestsHistorySource {
+        RequestsHistorySource(vaults: questions?.historyVaults ?? [], access: questions?.access.history ?? [])
+    }
+
+    /// The history to draw now: never rows of a vault that locked, also before `takeHistory` ran.
+    private var shownHistory: RequestsHistoryIndex {
+        let source = historySource
+        return source.canWait(shown: history.source) ? history : RequestsHistoryIndex(source)
+    }
+
+    /// Show the history that the model has. While the list moves, a new read waits until it stands
+    /// still, so no row goes away under the finger; the rows of a vault that locked go at once.
+    private func takeHistory() {
+        let source = historySource
+        guard source != history.source, !isScrolling || !source.canWait(shown: history.source) else { return }
+        history = RequestsHistoryIndex(source)
     }
 
     /// The sheet waits for the window. Requests can be the first tab that shows, after a launch or
@@ -129,34 +168,73 @@ struct DecisionsView: View {
         connect()
     }
 
+    /// The list replaces the banner of a push only while a new request would show on the screen.
     private var requestsListVisible: Bool {
-        scenePhase == .active && destination == .waiting && path.isEmpty && !showsConnect && !showsMac && !localSheetPresented
+        scenePhase == .active && waitingIsOnScreen && !active.canHideWaiting && path.isEmpty && !showsConnect
+            && !showsMac && !localSheetPresented && clearVault == nil
             && questions?.unlockPrompt == nil && session?.actionError == nil
     }
 
     var body: some View {
+        updates
+            // A generic push identifies no request. Return to the list and refresh it; picking a
+            // newer request could make an old alert appear to authorize something unrelated.
+            .onChange(of: questions?.focusRequests ?? 0, initial: true) { _, requests in
+                guard requests > 0, let questions else { return }
+                path = []
+                // The alert can be about any request.
+                clearFilters()
+                position.scrollTo(edge: .top)
+                Task { _ = await questions.takeFocus(stillFree: { true }) }
+            }
+            .onChange(of: questions?.phase) { _, phase in
+                if phase == .locked { clearFilters() }
+            }
+            // Words that were typed for a vault do not stay after it locked.
+            .onChange(of: openHistoryVaults) { old, current in
+                if !old.isSubset(of: current) {
+                    filter.query = ""
+                    showsSearch = false
+                }
+            }
+            .onChange(of: session?.requestSourceID) { _, _ in
+                path = []
+                heldRuns.removeAll()
+                heldAccess.removeAll()
+                heldRunDates.removeAll()
+                runReceipts.removeAll()
+                accessReceipts.removeAll()
+            }
+            .alert(
+                "Apassy could not finish",
+                isPresented: Binding(
+                    get: { session?.actionError != nil },
+                    set: { if !$0 { session?.actionError = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(session?.actionError ?? "")
+            }
+    }
+
+    private var openHistoryVaults: Set<String> {
+        Set((questions?.historyVaults ?? []).filter { $0.availability == .available }.map(\.vaultID))
+    }
+
+    /// The navigation of the tab, without its sheets.
+    private var pages: some View {
         NavigationStack(path: $path) {
             VStack(spacing: 0) {
-                Picker("Requests view", selection: $destination) {
-                    ForEach(Destination.allCases) { Text($0.rawValue).tag($0) }
+                if showsSearch || !filter.query.isEmpty {
+                    R9SearchField(
+                        text: $filter.query, isEditing: $isEditingSearch, prompt: "Search requests",
+                        alwaysOffersDone: true, onDone: { showsSearch = false }
+                    )
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
                 }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("requests.destination")
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                if destination == .waiting {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        list(now: context.date)
-                    }
-                } else if let questions {
-                    RequestsHistoryView(
-                        model: questions, query: $historyQuery, filter: $historyFilter, scopes: scopes,
-                        scopeID: Binding(get: { scope?.id }, set: { scopeID = $0 }))
-                } else {
-                    RequestsList {
-                        ContentUnavailableView("History unavailable", systemImage: "lock")
-                            .padding(.vertical, 48)
-                    }
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    list(now: context.date)
                 }
             }
             .r9SurfaceBackground()
@@ -164,6 +242,20 @@ struct DecisionsView: View {
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbar }
+            .confirmationDialog(
+                "Clear \(clearVault?.vaultName ?? "this vault’s") history on this iPhone?",
+                isPresented: Binding(get: { clearVault != nil }, set: { if !$0 { clearVault = nil } }),
+                titleVisibility: .visible, presenting: clearVault
+            ) { vault in
+                Button("Clear History", role: .destructive) {
+                    guard let questions, questions.clearableHistoryVaults.contains(where: { $0.vaultID == vault.vaultID })
+                    else { return }
+                    Task { await questions.clearLocalHistory(vaultID: vault.vaultID) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This deletes saved request metadata from this iPhone. It does not change any permissions or Mac records.")
+            }
             .navigationDestination(for: DecisionRoute.self) { route in
                 switch route {
                 case .access(let identity, let history):
@@ -183,6 +275,10 @@ struct DecisionsView: View {
                 }
             }
         }
+    }
+
+    private var sheets: some View {
+        pages
         .background { WindowProbe { isInWindow = true }.frame(width: 0, height: 0) }
         .sheet(isPresented: connectSheet, onDismiss: {
             localSheetPresented = false
@@ -217,6 +313,11 @@ struct DecisionsView: View {
                     .onAppear { localSheetPresented = true }
             }
         }
+    }
+
+    /// What the model and the list tell each other.
+    private var updates: some View {
+        sheets
         #if targetEnvironment(simulator)
         .onAppear {
             if ProcessInfo.processInfo.arguments.contains("-ApassyPreviewVault"), UserDefaults.standard.string(forKey: "ApassyConnectLink") != nil { showsConnect = true }
@@ -228,49 +329,20 @@ struct DecisionsView: View {
         }
         // `-ApassyOpen access:<request id>`: in the Simulator, and in the demo of every build (screenshots).
         .task { if LaunchRoutes.enabled(isDemo: root?.isDemo == true) { await openAccessFromLaunchArgument() } }
+        .task { await questions?.refreshHistory() }
         .onDisappear { questions?.setRequestsVisible(false) }
+        .onChange(of: historySource, initial: true) { takeHistory() }
+        .onChange(of: isScrolling) { takeHistory() }
+        // A new filter starts at its first row.
+        .onChange(of: active) { position.scrollTo(edge: .top) }
         .onChange(of: isPresented, initial: true) { _, presented in
             questions?.setRequestsPresented(presented)
         }
         .onChange(of: requestsListVisible) { _, visible in questions?.setRequestsVisible(visible) }
-        // A generic push identifies no request. Return to the list and refresh it; picking a
-        // newer request could make an old alert appear to authorize something unrelated.
-        .onChange(of: questions?.focusRequests ?? 0, initial: true) { _, requests in
-            guard requests > 0, let questions else { return }
-            path = []
-            destination = .waiting
-            // The alert can be about any vault.
-            scopeID = nil
-            Task { _ = await questions.takeFocus(stillFree: { true }) }
-        }
-        .onChange(of: questions?.phase) { _, phase in
-            if phase == .locked {
-                historyQuery = ""
-                scopeID = nil
-            }
-        }
-        .onChange(of: session?.requestSourceID) { _, _ in
-            path = []
-            heldRuns.removeAll()
-            heldAccess.removeAll()
-            heldRunDates.removeAll()
-            runReceipts.removeAll()
-            accessReceipts.removeAll()
-        }
-        .alert(
-            "Apassy could not finish",
-            isPresented: Binding(
-                get: { session?.actionError != nil },
-                set: { if !$0 { session?.actionError = nil } })
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(session?.actionError ?? "")
-        }
     }
 
     /// `-ApassyOpen access:<request id>`: the detail of that access request, once Requests has read
-    /// it (waiting first, then History).
+    /// it (waiting first, then the history).
     private func openAccessFromLaunchArgument() async {
         guard let route = UserDefaults.standard.string(forKey: "ApassyOpen"), route.hasPrefix("access:"),
             let questions
@@ -292,51 +364,21 @@ struct DecisionsView: View {
     // MARK: The list
 
     private func list(now: Date) -> some View {
-        let all = queue(now: now)
-        let shown = all.filter { scope == nil || $0.vaultID == scope?.id }
-        let hidden = all.count - shown.count
-        // A node that does not answer is no unavailable vault: one quiet line says it (`notices`).
-        let hasUnavailableVaults = questions.map { model in
-            model.contexts.contains { $0.error != nil && !model.isUnreachableNode($0) }
-        } ?? false
-        return RequestsList {
+        let active = self.active
+        let history = shownHistory
+        let feed = RequestsFeed(entries(now: now), history: history, filter: active)
+        return RequestsFeedList(position: $position, isScrolling: $isScrolling) {
             notificationsOffRow
-            if let scope {
-                RequestsFilterStrip(filters: [.init(name: scope.name) { scopeID = nil }])
-            }
-            if all.isEmpty && (questions?.lockedVaults.isEmpty ?? true) && !hasUnavailableVaults {
-                emptyWaiting.padding(.vertical, 48)
-            } else if shown.isEmpty, let scope {
-                ContentUnavailableView("No requests waiting in \(scope.name)", systemImage: "checkmark.circle")
-                    .padding(.vertical, 24)
-            }
-            ForEach(shown) { entry in card(entry, now: now) }
-            // A filter changes what shows, never what waits: an agent is blocked until the answer.
-            if hidden > 0 {
-                RequestsStatusCard(
-                    symbol: "line.3.horizontal.decrease",
-                    title: hidden == 1 ? "1 more request outside this filter" : "\(hidden) more requests outside this filter"
-                ) {
-                    Button("Show All") { scopeID = nil }.buttonStyle(RequestsLinkButtonStyle())
+            RequestsFilterStrip(filters: filters)
+            VStack(alignment: .leading, spacing: 12) { waiting(feed, filter: active, now: now) }
+                .onGeometryChange(for: Bool.self) {
+                    $0.frame(in: .named("requests.list")).maxY > R9.rowHeight
+                } action: {
+                    waitingIsOnScreen = $0
                 }
-                .accessibilityIdentifier("requests.hiddenByFilter")
-            }
-            if let questions, questions.phase != .locked {
-                let stored = questions.faceIDLocked
-                if !stored.isEmpty {
-                    FaceIDLockedRow(vaults: stored,
-                        opening: stored.contains { questions.opening.contains($0.id) }) {
-                        Task { await questions.unlockFaceIDTapped() }
-                    }
-                }
-                ForEach(questions.passphraseLocked) { locked in
-                    LockedVaultRow(locked: locked, opening: questions.opening.contains(locked.id)) {
-                        Task { await questions.unlockTapped(locked) }
-                    }
-                }
-            }
+            lockedRows
             // ADR 0028 stage 1: the state of the Mac on Wi-Fi shows only in Settings › Devices.
-            if let questions, let error = questions.refreshError, !all.isEmpty, questions.unreachableNodes.isEmpty {
+            if let questions, let error = questions.refreshError, !feed.isEmpty, questions.unreachableNodes.isEmpty {
                 RequestsStatusCard(
                     symbol: "exclamationmark.triangle", title: "Couldn’t refresh",
                     text: [
@@ -348,6 +390,15 @@ struct DecisionsView: View {
                 }
             }
             notices
+        } history: {
+            if let questions {
+                RequestsHistorySection(
+                    model: questions, index: history, filter: active, cardKeys: feed.cardKeys,
+                    shownAbove: Set(questions.lockedVaults.map(\.id) + unavailableVaults.map(\.vaultID)),
+                    hasCards: !feed.cards.isEmpty, today: Calendar.current.startOfDay(for: now)
+                )
+                .equatable()
+            }
         }
         .refreshable {
             await questions?.refresh(manual: true)
@@ -355,90 +406,183 @@ struct DecisionsView: View {
         }
     }
 
-    // MARK: The queue
-
-    /// One request that waits, from any source, for one list.
-    private struct QueueEntry: Identifiable {
-        enum Source {
-            case decision(WaitingDecision)
-            case access(RelayAccessRequest)
-            case credential(RelayCredentialRequest)
-            /// An access request of the Mac on Wi-Fi.
-            case wifiAccess(AccessRequest)
-        }
-
-        let id: String
-        let source: Source
-        /// The vault on this iPhone; nil for a request of the Mac on Wi-Fi, which names none.
-        let vaultID: String?
-        let deadline: Date?
-        /// It ended, or this iPhone answered it on its page: after everything that waits.
-        var ended = false
+    /// The vaults whose requests could not be read. A node that does not answer is not one of them:
+    /// one quiet line says it (`notices`).
+    private var unavailableVaults: [QuestionsVault] {
+        questions.map { model in model.contexts.filter { $0.error != nil && !model.isUnreachableNode($0) } } ?? []
     }
 
-    /// Everything that waits, the shortest time first. A request that the Mac gave no time goes
-    /// after the others, and one that ended goes last. A card that this iPhone answered in the
-    /// queue keeps its place until Done.
-    private func queue(now: Date) -> [QueueEntry] {
-        var rows = waitingRows(now: now).map { decision in
-            var vaultID: String?
-            if case .question(let question) = decision.source { vaultID = question.vaultID }
-            return QueueEntry(
-                id: "decision:\(decision.id)", source: .decision(decision), vaultID: vaultID,
-                deadline: decision.deadline)
+    /// The header and the cards, or one row that says why there is none.
+    @ViewBuilder
+    private func waiting(_ feed: RequestsFeed<QueueSource>, filter: RequestsFilter, now: Date) -> some View {
+        if feed.cards.contains(where: { $0.state != .ended }) {
+            // The header stays while an answered card waits for Done: the card does not move.
+            R9SectionHeader(feed.waitingCount > 0 ? "Waiting · \(feed.waitingCount)" : "Waiting")
+        } else if feed.isIdle {
+            // A vault that is locked or that did not answer can have requests.
+            if questions?.lockedVaults.isEmpty ?? true, unavailableVaults.isEmpty { emptyWaiting }
+        } else if let scope, filter.showsWaiting, filter.search.isEmpty {
+            nothingWaits("No requests waiting in \(scope.name)")
         }
-        rows += (questions?.access.requests ?? []).map { request in
-            let deadline = Date(timeIntervalSince1970: TimeInterval(request.card.expires_at))
-            return QueueEntry(
-                id: "access:\(request.id)", source: .access(request), vaultID: request.vault_id, deadline: deadline,
-                ended: request.receipt != nil || request.state != "open" || deadline <= now)
+        ForEach(feed.cards) { entry in card(entry, now: now) }
+        // A filter changes what shows, never what waits: an agent is blocked until the answer.
+        if feed.hiddenCount > 0 {
+            RequestsStatusCard(
+                symbol: "line.3.horizontal.decrease",
+                title: feed.hiddenCount == 1
+                    ? "1 more request outside this filter" : "\(feed.hiddenCount) more requests outside this filter"
+            ) {
+                Button("Show All", action: clearFilters).buttonStyle(RequestsLinkButtonStyle())
+            }
+            .accessibilityIdentifier("requests.hiddenByFilter")
         }
-        rows += (questions?.credentials.requests ?? []).map { request in
-            let deadline = Date(timeIntervalSince1970: TimeInterval(request.card.expires_at))
-            return QueueEntry(
-                id: "credential:\(request.id)", source: .credential(request), vaultID: request.vault_id,
-                deadline: deadline, ended: request.receipt != nil || request.state != "open" || deadline <= now)
+    }
+
+    private func nothingWaits(_ text: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "checkmark.circle")
+                .font(.title2)
+                .foregroundStyle(R9.ok)
+                .accessibilityHidden(true)
+            Text(verbatim: text)
+                .font(.headline)
+                .foregroundStyle(R9.fg)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        rows += accessRows.map { request in
-            QueueEntry(id: "wifi:\(request.id)", source: .wifiAccess(request), vaultID: nil, deadline: nil)
-        }
-        // The Mac reports the time of a run in whole seconds at each poll, so its deadline moves by
-        // a second. Steps of five seconds keep two cards from changing places under a finger.
-        let step = { (entry: QueueEntry) -> Double in
-            entry.deadline.map { ($0.timeIntervalSince1970 / 5).rounded() } ?? .infinity
-        }
-        return rows.sorted {
-            if $0.ended != $1.ended { return !$0.ended }
-            let lhs = step($0)
-            let rhs = step($1)
-            return lhs == rhs ? $0.id < $1.id : lhs < rhs
-        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 16)
     }
 
     @ViewBuilder
-    private func card(_ entry: QueueEntry, now: Date) -> some View {
+    private var lockedRows: some View {
+        if let questions, questions.phase != .locked {
+            let stored = questions.faceIDLocked
+            if !stored.isEmpty {
+                FaceIDLockedRow(vaults: stored,
+                    opening: stored.contains { questions.opening.contains($0.id) }) {
+                    Task { await questions.unlockFaceIDTapped() }
+                }
+            }
+            ForEach(questions.passphraseLocked) { locked in
+                LockedVaultRow(locked: locked, opening: questions.opening.contains(locked.id)) {
+                    Task { await questions.unlockTapped(locked) }
+                }
+            }
+        }
+    }
+
+    // MARK: The queue
+
+    private enum QueueSource {
+        case decision(WaitingDecision)
+        case access(RelayAccessRequest)
+        case credential(RelayCredentialRequest)
+        /// An access request of the Mac on Wi-Fi.
+        case wifiAccess(AccessRequest)
+        /// A question that ended. The history shows it, unless it has no row for it.
+        case ended(RemoteQuestion)
+    }
+
+    /// Every request that the sources of the queue have. `RequestsFeed` sorts them and leaves out
+    /// what the history shows.
+    private func entries(now: Date) -> [RequestsEntry<QueueSource>] {
+        var rows = waitingRows(now: now).map { decision in
+            switch decision.source {
+            case .question(let question):
+                entry(question, source: .decision(decision),
+                    state: questions?.isWaiting(question, at: now) == true ? .waiting : .held)
+            case .run(let run):
+                RequestsEntry(
+                    id: "decision:\(decision.id)", source: QueueSource.decision(decision), key: nil, vaultID: nil,
+                    deadline: decision.deadline,
+                    state: heldRuns[run.id] == nil || isRefused(runReceipts[runKey(run)]) ? .waiting : .held,
+                    words: [decision.title, decision.agent, decision.subtitle, session?.macName ?? ""])
+            }
+        }
+        if let questions {
+            let shown = Set(rows.map(\.id))
+            rows += questions.questions.filter { question in
+                !shown.contains("decision:\(question.requestIdentity)") && !questions.isWaiting(question, at: now)
+                    && !questions.closedReceipts.contains(question.requestIdentity)
+            }
+            .map { entry($0, source: .ended($0), state: .ended) }
+            rows += questions.access.requests.map { request in
+                let c = request.card
+                let deadline = Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                let ended = request.receipt != nil || request.state != "open" || deadline <= now
+                return RequestsEntry(
+                    id: "access:\(request.id)", source: .access(request),
+                    key: RequestKey(vaultID: request.vault_id, qid: c.qid), vaultID: request.vault_id,
+                    deadline: deadline, state: ended ? .ended : questions.access.isSent(request) ? .held : .waiting,
+                    words: [c.item.name, c.agent.name, c.project?.label, c.asker.name, c.action, c.vault_name]
+                        .compactMap { $0 })
+            }
+            let waiting = Set(questions.credentials.waiting(at: now).map(\.id))
+            rows += questions.credentials.requests.map { request in
+                let c = request.card
+                let deadline = Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                let ended = request.receipt != nil || request.state != "open" || deadline <= now
+                return RequestsEntry(
+                    id: "credential:\(request.id)", source: .credential(request),
+                    key: RequestKey(vaultID: request.vault_id, qid: c.qid), vaultID: request.vault_id,
+                    deadline: deadline, state: ended ? .ended : waiting.contains(request.id) ? .waiting : .held,
+                    words: [c.name, c.agent.name, c.project, c.asker.name, c.vault_name])
+            }
+        }
+        rows += accessRows.map { request in
+            RequestsEntry(
+                id: "wifi:\(request.id)", source: .wifiAccess(request), key: nil, vaultID: nil, deadline: nil,
+                state: heldAccess[request.id] == nil || isRefused(accessReceipts[accessKey(request)]) ? .waiting : .held,
+                words: [request.itemName, AgentName.display(request.agent), session?.macName ?? ""])
+        }
+        return rows
+    }
+
+    private func entry(
+        _ question: RemoteQuestion, source: QueueSource, state: RequestsEntry<QueueSource>.State
+    ) -> RequestsEntry<QueueSource> {
+        // Only an older core names no vault: then it lists the selected one.
+        let vaultID = question.vaultID ?? questions?.vault?.vault?.id
+        let names = question.card?.question.items.map(\.name) ?? []
+        return RequestsEntry(
+            id: "decision:\(question.requestIdentity)", source: source,
+            key: vaultID.map { RequestKey(vaultID: $0, qid: question.qid) }, vaultID: vaultID,
+            deadline: Date(timeIntervalSince1970: TimeInterval(question.expiresAt)), state: state,
+            words: names + [
+                question.credentialTitle, question.card?.run.agent,
+                question.card.map { AgentName.display($0.run.agent) }, question.card?.question.project?.label,
+                question.card?.question.action.rawValue, question.askerName, question.vaultName,
+            ].compactMap { $0 })
+    }
+
+    /// The Mac did not take the denial: its request still waits.
+    private func isRefused(_ receipt: RequestsLocalReceipt?) -> Bool {
+        if case .failed = receipt { return true }
+        return false
+    }
+
+    private func runKey(_ run: PendingRun) -> String { "\(session?.requestSourceID ?? ""):run:\(run.id):\(run.digest)" }
+    private func accessKey(_ request: AccessRequest) -> String { "\(session?.requestSourceID ?? ""):access:\(request.id)" }
+
+    @ViewBuilder
+    private func card(_ entry: RequestsEntry<QueueSource>, now: Date) -> some View {
         switch entry.source {
         case .decision(let decision): decisionCard(decision, now: now)
-        case .access(let request): accessCard(request, ended: entry.ended)
-        case .credential(let request): credentialCard(request, ended: entry.ended, now: now)
+        case .access(let request): accessCard(request, ended: entry.state == .ended)
+        case .credential(let request): credentialCard(request, ended: entry.state == .ended, now: now)
         case .wifiAccess(let request): wifiAccessCard(request)
+        case .ended(let question): questionCard(question, ended: questions?.outcome(for: question), now: now)
         }
     }
 
     @ViewBuilder
     private func decisionCard(_ decision: WaitingDecision, now: Date) -> some View {
         switch decision.source {
-        case .question(let question):
-            if let questions {
-                if let connect = question.connect {
-                    ConnectRequestRow(model: questions, question: question, connect: connect, now: now)
-                } else {
-                    RequestsWaitingRow(model: questions, question: question, now: now)
-                }
-            }
+        case .question(let question): questionCard(question, ended: nil, now: now)
         case .run(let run):
             if let session {
-                let receiptKey = "\(session.requestSourceID):run:\(run.id):\(run.digest)"
+                let receiptKey = runKey(run)
                 RequestsRunRow(session: session, run: run, now: now, deadline: decision.deadline,
                     hold: {
                         heldRuns[run.id] = run
@@ -455,6 +599,17 @@ struct DecisionsView: View {
                             runReceipts[receiptKey] = value
                         }))
                     .id("\(session.requestSourceID):\(run.id):\(run.digest)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func questionCard(_ question: RemoteQuestion, ended: QuestionOutcome?, now: Date) -> some View {
+        if let questions {
+            if let connect = question.connect {
+                ConnectRequestRow(model: questions, question: question, connect: connect, now: now, ended: ended)
+            } else {
+                RequestsWaitingRow(model: questions, question: question, now: now, ended: ended)
             }
         }
     }
@@ -533,7 +688,7 @@ struct DecisionsView: View {
     @ViewBuilder
     private func wifiAccessCard(_ request: AccessRequest) -> some View {
         if let session {
-            let receiptKey = "\(session.requestSourceID):access:\(request.id)"
+            let receiptKey = accessKey(request)
             RequestsAccessRow(session: session, request: request,
                 hold: { heldAccess[request.id] = request },
                 dismissReceipt: {
@@ -584,7 +739,7 @@ struct DecisionsView: View {
     private var emptyWaiting: some View {
         switch questions?.phase {
         case .loading where session?.runs.isEmpty ?? true:
-            ProgressView("Loading requests…").frame(maxWidth: .infinity)
+            ProgressView("Loading requests…").frame(maxWidth: .infinity).padding(.vertical, 24)
         case .locked:
             ContentUnavailableView("The vault is locked", systemImage: "lock",
                 description: Text("Unlock to view its requests."))
@@ -602,11 +757,7 @@ struct DecisionsView: View {
                 Button("Connect this iPhone") { connect() }.buttonStyle(RequestsLinkButtonStyle())
             }
         default:
-            ContentUnavailableView {
-                Label("No requests waiting", systemImage: "checkmark.circle")
-            } actions: {
-                Button("View History") { destination = .history }.buttonStyle(RequestsLinkButtonStyle())
-            }
+            if filter.showsWaiting, filter.search.isEmpty { nothingWaits("No requests waiting") }
         }
     }
 
@@ -648,6 +799,9 @@ struct DecisionsView: View {
         }
     }
 
+    /// The history part has the rows of the vaults that are off, unless a filter leaves them out.
+    private var showsOffRows: Bool { active.showsHistory && active.vaultID == nil }
+
     @ViewBuilder
     private var notices: some View {
         if let questions {
@@ -655,13 +809,18 @@ struct DecisionsView: View {
             if let pending = questions.notificationsPendingText { DecisionNote(text: pending) }
             // ADR 0028 stage 1: one quiet line for each vault whose requests do not come through
             // the relay. Runs and access requests of the Mac on Wi-Fi still show above.
-            ForEach(questions.wifiOnlyVaultNames, id: \.self) { name in
+            // A vault whose history row says that its requests are off has the line there.
+            let off = Set(questions.historyVaults.filter { questions.historyAvailability($0) == .off }.map(\.vaultName))
+            ForEach(questions.wifiOnlyVaultNames.filter { !showsOffRows || !off.contains($0) }, id: \.self) { name in
                 DecisionNote(text: Decisions.wifiOnlyLine(vault: name))
                     .accessibilityIdentifier("requests.wifiOnly")
             }
-            ForEach(questions.contexts.filter { $0.error != nil && !questions.isUnreachableNode($0) }) { vault in
+            ForEach(unavailableVaults) { vault in
+                let history = questions.historyVaults.first { $0.vaultID == vault.vaultID }?.error
                 RequestsStatusCard(
-                    symbol: "exclamationmark.triangle", title: "\(vault.vaultName) is unavailable", text: vault.error
+                    symbol: "exclamationmark.triangle", title: "\(vault.vaultName) is unavailable",
+                    text: [vault.error, history.map(RequestsHistorySection.message)]
+                        .compactMap { $0 }.joined(separator: "\n")
                 ) {
                     Button("Retry") { Task { await questions.refresh(manual: true) } }
                         .buttonStyle(RequestsLinkButtonStyle())
@@ -696,24 +855,13 @@ struct DecisionsView: View {
                 .tint(R9.fg)
             }
         }
-        // The Mac makes no new Wi-Fi pairing codes (ADR 0028): "Mac on Wi-Fi" shows only while one
-        // is paired, and the menu only when it has an item. Two vaults or more add the filter.
-        if destination == .waiting, questions?.canConnect == true || session != nil || scopes.count > 1 {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    if let questions, questions.canConnect {
-                        Button("Connect this iPhone", systemImage: "qrcode.viewfinder") { connect() }
-                    }
-                    if let session {
-                        Button("\(session.macName) on Wi-Fi", systemImage: "wifi") { showsMac = true }
-                    }
-                    RequestsScopePicker(scopes: scopes, scopeID: Binding(get: { scope?.id }, set: { scopeID = $0 }))
-                } label: {
-                    Label("Request options", systemImage: scope == nil ? "ellipsis" : "line.3.horizontal.decrease")
-                }
-                .tint(R9.fg)
-                .accessibilityValue(scope.map { "Only \($0.name)" } ?? "")
-            }
+        ToolbarItem(placement: .topBarTrailing) {
+            RequestsOptionsMenu(
+                model: questions, filter: $filter, scopes: scopes,
+                active: filters.map(\.name) + (active.search.isEmpty ? [] : ["“\(active.search)”"]),
+                macName: session?.macName,
+                search: { showsSearch = true }, connect: { connect() }, showMac: { showsMac = true },
+                clear: { clearVault = $0 })
         }
     }
 }

@@ -7,6 +7,8 @@ struct RequestsWaitingRow: View {
     let model: QuestionsModel
     let question: RemoteQuestion
     let now: Date
+    /// How it ended, when the history has no row for it; nil while it waits.
+    var ended: QuestionOutcome?
     @State private var tapGuard = AnswerGuard()
     @State private var commentQuestion: RemoteQuestion?
 
@@ -34,7 +36,7 @@ struct RequestsWaitingRow: View {
                     project: question.card?.question.project?.label,
                     vault: question.vaultName,
                     device: question.askerName,
-                    deadline: hasReceipt ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
+                    deadline: hasReceipt || ended != nil ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
                 ) {
                     if let card = question.card {
                         facts(card)
@@ -45,7 +47,13 @@ struct RequestsWaitingRow: View {
                 }
             }
             RequestsCardFooter {
-                if hasReceipt { receipt } else { answers }
+                if hasReceipt {
+                    receipt
+                } else if let ended {
+                    DecisionOutcomeLabel(outcome: ended)
+                } else {
+                    answers
+                }
             }
         }
         .onAppear { tapGuard.arm(now: .now) }
@@ -191,13 +199,15 @@ struct RequestsWaitingRow: View {
     }
 }
 
-/// A connect request in Waiting (card v2 `kind = connect`): "<name> wants to connect", the Mac,
+/// A connect request in the queue (card v2 `kind = connect`): "<name> wants to connect", the Mac,
 /// the code, the time left, and Deny / Allow. Allow asks for Face ID, as "Allow once" of a run.
 struct ConnectRequestRow: View {
     let model: QuestionsModel
     let question: RemoteQuestion
     let connect: ConnectRequestCard
     let now: Date
+    /// How it ended; the history has no connect requests. Nil while it waits.
+    var ended: QuestionOutcome?
     @State private var tapGuard = AnswerGuard()
 
     private var delivery: QuestionsModel.Delivery? { model.delivery(for: question) }
@@ -220,7 +230,7 @@ struct ConnectRequestRow: View {
                     tile: .symbol("link"),
                     title: question.credentialTitle, requester: nil, project: nil,
                     vault: question.vaultName, device: connect.macName,
-                    deadline: hasReceipt ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
+                    deadline: hasReceipt || ended != nil ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
                 ) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text("Code").font(.subheadline).foregroundStyle(R9.mut)
@@ -253,6 +263,8 @@ struct ConnectRequestRow: View {
                             .buttonStyle(R9SecondaryButtonStyle())
                             .disabled(isSending)
                     }
+                } else if let ended {
+                    DecisionOutcomeLabel(outcome: ended)
                 } else {
                     if case .failed(let message) = delivery {
                         Text(verbatim: message).font(.footnote).foregroundStyle(R9.bad)

@@ -216,7 +216,7 @@ final class DesignScenesUITests: XCTestCase {
             XCTAssertTrue(app.anything(containing: "Project", project).exists, scene)
             capture(app, scene)
             app.goBack()
-            XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5), scene)
+            XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5), scene)
         }
     }
 }

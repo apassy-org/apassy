@@ -4,8 +4,10 @@ import Foundation
 /// Presentation keeps selected authority, delivery, and authoritative confirmation distinct.
 enum RequestHistoryPresentation {
     enum Filter: String, CaseIterable, Identifiable {
-        case all = "All", allowed = "Allowed", denied = "Denied"
+        case all = "All", waiting = "Waiting", allowed = "Allowed", denied = "Denied"
         var id: Self { self }
+        /// It asks how a request ended, so nothing that waits can match.
+        var isOutcome: Bool { self == .allowed || self == .denied }
     }
 
     static func status(_ entry: RequestHistoryEntry) -> String {
@@ -58,8 +60,8 @@ enum RequestHistoryPresentation {
     }
 }
 
-/// One line of History: a question, or an access request, at the time of its decision.
-enum RequestHistoryItem: Identifiable {
+/// One line of the history: a question, or an access request, at the time of its decision.
+enum RequestHistoryItem: Identifiable, Sendable {
     case question(RequestHistoryEntry)
     case access(RelayAccessRequest)
 
@@ -67,6 +69,13 @@ enum RequestHistoryItem: Identifiable {
         switch self {
         case .question(let entry): "question:\(entry.id)"
         case .access(let row): "access:\(row.id)"
+        }
+    }
+
+    var key: RequestKey {
+        switch self {
+        case .question(let entry): RequestKey(vaultID: entry.vaultID, qid: entry.qid)
+        case .access(let row): RequestKey(vaultID: row.vault_id, qid: row.card.qid)
         }
     }
 
@@ -96,12 +105,13 @@ enum RequestHistoryItem: Identifiable {
             }
         return switch filter {
         case .all: true
+        case .waiting: false
         case .allowed: tone == .allowed
         case .denied: tone == .denied
         }
     }
 
-    /// Names and metadata only: History keeps no command and no request text.
+    /// Names and metadata only: the history keeps no command and no request text.
     func matches(query: String, vaultName: String?) -> Bool {
         guard !query.isEmpty else { return true }
         let words: [String?] =
@@ -117,7 +127,7 @@ enum RequestHistoryItem: Identifiable {
     }
 }
 
-/// A vault that Waiting and History can be narrowed to. It changes what shows, never what an
+/// A vault that the list can be narrowed to. It changes what shows, never what an
 /// answer allows.
 struct RequestsVaultScope: Identifiable, Hashable {
     let id: String

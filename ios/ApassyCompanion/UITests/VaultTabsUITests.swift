@@ -162,7 +162,7 @@ final class VaultTabsUITests: XCTestCase {
         }
         XCTAssertFalse(app.showsSearchField, "Vault, before a pull")
         app.tabBars.buttons["Requests"].tap()
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5))
         app.swipeDown()
         XCTAssertFalse(app.showsSearchField, "Requests")
         app.tabBars.buttons["Agents"].tap()
@@ -192,17 +192,17 @@ final class VaultTabsUITests: XCTestCase {
     /// Requests offers the next useful action without empty Suggestions sections.
     func testRequestsWithoutConnectionOffersConnect() {
         let app = launch(["-ApassyOpen", "decisions"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
-        XCTAssertTrue(app.segmentedControls.buttons["History"].exists)
+        XCTAssertEqual(app.segmentedControls.count, 0, "Requests is one list")
+        XCTAssertFalse(app.staticTexts["No requests waiting"].exists, "One empty state, not two")
     }
 
-    /// TestFlight feedback 0.5.6: an unlocked vault without relay requests is off in History, not locked.
+    /// TestFlight feedback 0.5.6: an unlocked vault without relay requests is off, not locked.
     func testHistoryOfAnOpenVaultWithoutRelaySaysOffNotLocked() {
         let app = launch(["-ApassyOpen", "decisions"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
-        app.segmentedControls.buttons["History"].tap()
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         let off = app.staticTexts["Requests are off for Personal"].waitForExistence(timeout: 5)
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "history-off"
@@ -384,10 +384,11 @@ final class VaultTabsUITests: XCTestCase {
     /// questions, and the vault on screen stays.
     func testLockedVaultOpensItsQuestions() {
         let app = launch(["-ApassyOpen", "decisions", "-ApassyPreviewDecisions", "locked"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         let unlock = app.buttons["Unlock Family"]
-        for _ in 0..<6 where !unlock.isHittable { app.swipeUp() }
+        app.scroll(to: unlock)
         XCTAssertTrue(unlock.exists)
+        XCTAssertFalse(app.staticTexts["Family is locked"].exists, "A locked vault has one row")
         XCTAssertTrue(app.staticTexts["Family is locked. Unlock to see its questions."].exists)
         let family = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Home router"))
         XCTAssertFalse(family.firstMatch.exists)

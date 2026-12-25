@@ -212,6 +212,8 @@ final class QuestionsModel {
         return result
     }
     private(set) var receiptQuestions: [RemoteQuestion] = []
+    /// The ended questions whose card the owner closed with Done (request identities).
+    private(set) var closedReceipts: Set<String> = []
     private(set) var isRefreshing = false
     private(set) var refreshError: String?
     private(set) var lastUpdated: Date?
@@ -918,6 +920,7 @@ final class QuestionsModel {
 
     func dismissReceipt(for question: RemoteQuestion) {
         guard delivery(for: question) != .sending else { return }
+        if outcome(for: question) != nil { closedReceipts.insert(question.requestIdentity) }
         receiptQuestions.removeAll { $0.requestIdentity == question.requestIdentity }
     }
 
@@ -1070,6 +1073,17 @@ final class QuestionsModel {
         vault.availability == .locked && withoutQuestions.contains(vault.vaultID) ? .off : vault.availability
     }
 
+    /// The vaults whose history can be cleared: read, with a row, and without an answer that can still
+    /// count.
+    var clearableHistoryVaults: [RequestHistoryVault] {
+        guard !historyLoading, historyError == nil else { return [] }
+        let at = Int64(now().timeIntervalSince1970)
+        return historyVaults.filter { vault in
+            vault.availability == .available && !vault.entries.isEmpty
+                && !vault.entries.contains { $0.attemptedAt != nil && $0.outcome == nil && $0.expiresAt > at }
+        }
+    }
+
     /// Deletes only this vault's phone-observed metadata; it never sends a request answer.
     func clearLocalHistory(vaultID: String) async {
         guard historyVaults.contains(where: { $0.vaultID == vaultID && $0.availability != .locked }) else { return }
@@ -1107,6 +1121,17 @@ final class QuestionsModel {
     }
 
     func unlockPromptClosed() { unlockPrompt = nil }
+
+    /// Whether the owner must still answer `question`. A question that this iPhone answers now, or
+    /// answered, waits for the Mac.
+    func isWaiting(_ question: RemoteQuestion, at date: Date) -> Bool {
+        switch delivery(for: question) {
+        case .sending, .sent: return false
+        case .failed, nil:
+            return question.state == .open && question.settle == nil && question.answered == nil
+                && question.expiresAt > Int64(date.timeIntervalSince1970)
+        }
+    }
 
     /// Only an active, unlocked Requests list can replace a foreground banner. A detail or sheet
     /// does not stand in for the list, because the generic payload may concern another request.
@@ -1194,6 +1219,7 @@ final class QuestionsModel {
         historyError = nil
         questions = []
         receiptQuestions = []
+        closedReceipts = []
         scopedDeliveries = [:]
         sentAt = [:]
         lastUpdated = nil
@@ -1282,6 +1308,7 @@ final class QuestionsModel {
         historyLoading = false
         historyError = nil
         receiptQuestions = []
+        closedReceipts = []
         questions = []
         scopedDeliveries = [:]
         sentAt = [:]

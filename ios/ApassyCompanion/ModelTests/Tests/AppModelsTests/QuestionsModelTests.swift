@@ -872,6 +872,25 @@ struct QuestionsModelTests {
         #expect(fixture.model.outcome(for: fixture.model.receiptQuestions[0])?.tone == .neutral)
     }
 
+    @Test("an answered question waits for the Mac, not for the owner, and Done closes its card")
+    func answeredIsNotWaiting() async {
+        let fixture = Fixture()
+        let question = await fixture.withQuestion()
+        let now = Date(timeIntervalSince1970: TimeInterval(question.createdAt + 1))
+        #expect(fixture.model.isWaiting(question, at: now))
+        #expect(!fixture.model.isWaiting(question, at: Date(timeIntervalSince1970: TimeInterval(question.expiresAt))))
+        fixture.signer.beforeSigning { #expect(await !fixture.model.isWaiting(question, at: now)) }
+        await fixture.model.send(AnswerBar.make(for: question.card!).secondaryApproval!, for: question)
+        #expect(!fixture.model.isWaiting(question, at: now))
+        #expect(fixture.model.receiptQuestions.count == 1)
+        #expect(fixture.model.closedReceipts.isEmpty)
+        fixture.model.dismissReceipt(for: question)
+        #expect(fixture.model.receiptQuestions.isEmpty)
+        #expect(fixture.model.closedReceipts == [question.requestIdentity])
+        fixture.model.vaultDidLock()
+        #expect(fixture.model.closedReceipts.isEmpty)
+    }
+
     @Test("an unoffered answer cannot be prepared or authenticated")
     func unofferedChoice() async {
         let fixture = Fixture()

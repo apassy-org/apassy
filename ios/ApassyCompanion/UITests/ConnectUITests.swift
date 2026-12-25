@@ -21,7 +21,7 @@ final class ConnectUITests: XCTestCase {
         XCTAssertTrue(app.switches["Request Notifications"].exists)
         capture(app, "iphone-connect-success")
         app.buttons["Open Requests"].tap()
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5))
         // While notifications are off, Requests keeps a way to turn them on.
         XCTAssertTrue(app.buttons["requests.notificationsOff"].waitForExistence(timeout: 5))
         capture(app, "iphone-connect-requests")
