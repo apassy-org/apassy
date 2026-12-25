@@ -18,9 +18,7 @@ struct SearchView: View {
             // without end.
             VStack(spacing: 0) {
                 R9SearchField(
-                    text: $ui.searchText, isEditing: $isEditing, prompt: "Search items and folders",
-                    onDone: { filter = LibraryFilter() }
-                )
+                    text: $ui.searchText, isEditing: $isEditing, prompt: "Search items and folders", onDone: {})
                 .padding(.horizontal, R9.inset)
                 .padding(.top, 5)
                 .padding(.bottom, 8)
@@ -40,6 +38,10 @@ struct SearchView: View {
                 ToolbarItem(placement: .topBarLeading) { SettingsButton { ui.sheet = .settings } }
             }
             .vaultDestinations()
+        }
+        // Without words no filter shows, so none may wait for the next search.
+        .onChange(of: SearchResults.isSearch(ui.searchText)) { _, searches in
+            if !searches { filter = LibraryFilter() }
         }
     }
 }

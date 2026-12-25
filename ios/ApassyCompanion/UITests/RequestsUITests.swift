@@ -50,6 +50,8 @@ final class RequestsUITests: XCTestCase {
         XCTAssertLessThanOrEqual(bar.frame.height, 64, "The root navigation bar must stay compact")
         let refresh = bar.buttons["Refresh"]
         XCTAssertTrue(refresh.exists)
+        XCTAssertGreaterThanOrEqual(refresh.frame.width, 44, "The target of Refresh: \(refresh.frame)")
+        XCTAssertGreaterThanOrEqual(refresh.frame.height, 44, "The target of Refresh: \(refresh.frame)")
         XCTAssertLessThan(refresh.frame.maxX, bar.buttons["Request options"].frame.minX)
         refresh.tap()
         XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 15), "The refresh must end")
