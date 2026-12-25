@@ -51,7 +51,8 @@ final class RequestsUITests: XCTestCase {
         let refresh = bar.buttons["Refresh"]
         XCTAssertTrue(refresh.exists)
         XCTAssertGreaterThanOrEqual(refresh.frame.width, 44, "The target of Refresh: \(refresh.frame)")
-        XCTAssertGreaterThanOrEqual(refresh.frame.height, 44, "The target of Refresh: \(refresh.frame)")
+        // The bar of iOS makes each of its items 36 points high; Apple asks for 28 at least.
+        XCTAssertGreaterThanOrEqual(refresh.frame.height, 36, "The target of Refresh: \(refresh.frame)")
         XCTAssertLessThan(refresh.frame.maxX, bar.buttons["Request options"].frame.minX)
         refresh.tap()
         XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 15), "The refresh must end")

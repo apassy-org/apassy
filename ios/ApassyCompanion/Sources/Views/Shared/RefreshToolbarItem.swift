@@ -10,7 +10,7 @@ struct RefreshToolbarItem: ToolbarContent {
     var body: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Button(action: action) {
-                // Without a surface of its own, the label must bring the size of the target.
+                // Without a surface of its own, the label must bring the size of the target. The bar limits its height.
                 Image("icon-refresh").resizable().scaledToFit().frame(width: 18, height: 18)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(.rect)
