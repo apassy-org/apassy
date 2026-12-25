@@ -91,12 +91,17 @@ impl Vault {
 
     /// Import only a QR-authenticated handoff for the same iCloud vault, after confirmed join.
     /// Keep original sync versions and never revive a removed key or row. All writes commit together.
+    ///
+    /// `replaces`: the device key of the questions-only membership that this pairing replaces,
+    /// of this team or of another one. The caller proved that this exact key was removed: by
+    /// its tombstone in this vault, or by the answer of its relay. Another key, or a
+    /// membership with another purpose, is `InvalidInput`, and nothing changes.
     pub fn adopt_question_handoff(
         &mut self,
         handoff: &crate::relay::pairing::Handoff,
         membership: &super::RelayMembership,
         answer_key: &[u8],
-        replaces: Option<&str>,
+        replaces: Option<&[u8]>,
     ) -> VaultResult<()> {
         let recipient = membership.public_key.as_slice();
         let device_id = membership.device_id;
@@ -176,21 +181,8 @@ impl Vault {
             ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by
             WHERE (vault_secret.updated_at, vault_secret.updated_by) <= (excluded.updated_at, excluded.updated_by)",
             rusqlite::params![handoff.question_key.as_slice(), handoff.key_updated_at, handoff.key_updated_by]).map_err(|_| err(VaultErrorKind::Storage))?;
-        if let Some(team) = replaces {
-            if team != membership.team_id {
-                return Err(invalid());
-            }
-            let previous = super::trusted_device::load_memberships(&tx, Some(team))?;
-            let Some(previous) = previous.first() else {
-                return Err(invalid());
-            };
-            if previous.purposes != membership.purposes
-                || !super::trusted_device::key_removed(&tx, &previous.public_key)?
-            {
-                return Err(invalid());
-            }
-            tx.execute("DELETE FROM relay_membership WHERE team_id = ?1", [team])
-                .map_err(|_| err(VaultErrorKind::Storage))?;
+        if let Some(public_key) = replaces {
+            super::trusted_device::delete_removed_membership(&tx, public_key)?;
         }
         // Trust belongs to this pairing, alongside the local membership, not the
         // synced handoff. Dropping it makes a node replica use system trust on reopen.
@@ -384,5 +376,145 @@ mod tests {
             .write_sync_copy(&dir.path().join("synthetic-push.db"), "Synthetic Mac")
             .unwrap();
         refused(&mut pushed, REPLICA_ID);
+    }
+
+    // ---- The pairing that replaces a removed one. ----
+
+    const HOSTED: &str = "t_7k2m5q4x3c";
+    const NODE: &str = "t_n5d2t3m4x7";
+
+    fn membership(
+        team: &str,
+        key: &crate::sync::DeviceKey,
+        purposes: &[super::super::MembershipPurpose],
+    ) -> super::super::RelayMembership {
+        super::super::RelayMembership {
+            team_id: team.to_owned(),
+            relay_url: "https://relay.example.test".to_owned(),
+            device_id: 2,
+            public_key: key.public_key().to_vec(),
+            key_pkcs8: key.pkcs8().unwrap().clone(),
+            purposes: purposes.iter().copied().collect(),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        }
+    }
+
+    /// The handoff of the Mac for the device `key` of `team`, with its answer key.
+    fn handoff(
+        vault: &Vault,
+        team: &str,
+        key: &crate::sync::DeviceKey,
+        answer: &[u8],
+    ) -> crate::relay::pairing::Handoff {
+        crate::relay::pairing::Handoff {
+            v: 1,
+            vault_id: vault.sync_identity().unwrap().vault_id,
+            team_id: team.to_owned(),
+            recipient: key.public_key().to_vec(),
+            question_key: Zeroizing::new(vec![7; 32]),
+            key_updated_at: 5,
+            key_updated_by: "mac".to_owned(),
+            devices: vec![crate::vault::TrustedDevice {
+                uuid: "7a2d1f3b-4c5e-4f60-9a1b-2c3d4e5f6a7b".to_owned(),
+                name: "Synthetic iPhone".to_owned(),
+                kind: crate::vault::TrustedDeviceKind::Iphone,
+                relay_devices: [(team.to_owned(), 2)].into_iter().collect(),
+                sign_key: key.public_key().to_vec(),
+                answer_key: Some(answer.to_vec()),
+                created_at: 1,
+                updated_at: 1,
+                updated_by: "mac".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_new_pairing_replaces_only_the_questions_membership_of_the_proved_key() {
+        use super::super::MembershipPurpose::{Questions, Sync};
+        use crate::sync::DeviceKey;
+        let dir = tempfile::tempdir().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        for (at, team) in [HOSTED, NODE].into_iter().enumerate() {
+            let mut vault = new_vault(&dir, &format!("synthetic-replace-{at}.apassy"));
+            let old = DeviceKey::generate().unwrap();
+            let new = DeviceKey::generate().unwrap();
+            vault
+                .add_relay_membership(&membership(HOSTED, &old, &[Questions]))
+                .unwrap();
+            let next = membership(team, &new, &[Questions]);
+            let given = handoff(&vault, team, &new, answer.public_key());
+            let key_of = |vault: &Vault| {
+                let kept = vault.relay_memberships().unwrap();
+                assert_eq!(kept.len(), 1);
+                (kept[0].team_id.clone(), kept[0].public_key.clone())
+            };
+            let old_kept = (HOSTED.to_owned(), old.public_key().to_vec());
+            let refused = |vault: &mut Vault, key: &[u8]| {
+                let handed =
+                    vault.adopt_question_handoff(&given, &next, answer.public_key(), Some(key));
+                assert_eq!(handed.unwrap_err().kind(), VaultErrorKind::InvalidInput);
+                let plain = vault.replace_removed_membership(key, &next);
+                assert_eq!(plain.unwrap_err().kind(), VaultErrorKind::InvalidInput);
+                assert_eq!(key_of(vault), old_kept);
+                assert!(vault.trusted_devices().unwrap().is_empty());
+                assert!(vault.question_key().unwrap().is_none());
+            };
+            // Another key than the proved one, also the new one.
+            refused(&mut vault, new.public_key());
+            refused(&mut vault, answer.public_key());
+            // The right key, but the membership carries the sync of the vault.
+            for purposes in [&[Questions, Sync][..], &[Sync][..]] {
+                vault
+                    .set_membership_purposes(HOSTED, &purposes.iter().copied().collect())
+                    .unwrap();
+                refused(&mut vault, old.public_key());
+            }
+            vault
+                .set_membership_purposes(HOSTED, &[Questions].into_iter().collect())
+                .unwrap();
+            // A handoff that fails its checks keeps the old membership.
+            let mut foreign = handoff(&vault, team, &new, answer.public_key());
+            foreign.vault_id = REPLICA_ID.to_owned();
+            assert!(
+                vault
+                    .adopt_question_handoff(
+                        &foreign,
+                        &next,
+                        answer.public_key(),
+                        Some(old.public_key())
+                    )
+                    .is_err()
+            );
+            assert_eq!(key_of(&vault), old_kept);
+            // The new membership cannot be stored: the deletion goes back too.
+            let mut bad = membership(team, &new, &[Questions]);
+            bad.device_id = 0;
+            assert!(
+                vault
+                    .replace_removed_membership(old.public_key(), &bad)
+                    .is_err()
+            );
+            assert_eq!(key_of(&vault), old_kept);
+            // The proved key, of the same team or of another one.
+            vault
+                .adopt_question_handoff(&given, &next, answer.public_key(), Some(old.public_key()))
+                .unwrap();
+            let now = (team.to_owned(), new.public_key().to_vec());
+            assert_eq!(key_of(&vault), now);
+            // And back on the plain path.
+            let third = DeviceKey::generate().unwrap();
+            vault
+                .replace_removed_membership(
+                    new.public_key(),
+                    &membership(HOSTED, &third, &[Questions]),
+                )
+                .unwrap();
+            assert_eq!(
+                key_of(&vault),
+                (HOSTED.to_owned(), third.public_key().to_vec())
+            );
+        }
     }
 }

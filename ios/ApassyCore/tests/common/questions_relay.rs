@@ -103,6 +103,8 @@ struct Relay {
     /// the feed, the actions, and the push answer 410 with this code; `hosted_retired`
     /// also the sign-in.
     ended: Option<String>,
+    /// The token call answers 401 after a good challenge: a failed sign-in, no removal.
+    refuse_tokens: bool,
 }
 
 /// The feed of a device as the relay stores it (relay-feed-v1 section 13.1).
@@ -319,6 +321,11 @@ impl QuestionsRelay {
                 Some((device.id, link.device_name.clone(), link.public_key.clone()))
             })
             .collect()
+    }
+
+    /// Refuse every sign-in at its second step, as a relay that started again in between.
+    pub fn refuse_tokens(&self, refuse: bool) {
+        lock(&self.shared.0).refuse_tokens = refuse;
     }
 
     /// The relay revokes device `id`.
@@ -930,6 +937,9 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> (u16, Val
         ("POST", ["v1", "auth", "token"]) => {
             let body = request.json();
             let mut relay = lock(mutex);
+            if relay.refuse_tokens {
+                return fail(401, "unauthenticated");
+            }
             let nonce = body["nonce"].as_str().unwrap_or_default().to_owned();
             let Some(public_key) = relay.nonces.remove(&nonce) else {
                 return fail(401, "unauthenticated");

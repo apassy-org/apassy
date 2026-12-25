@@ -462,8 +462,8 @@ struct Attaching {
     channel: Option<apassy::relay::pairing::PairingChannel>,
     answer_key: Option<Vec<u8>>,
     device_name: String,
-    /// The team of a removed membership of this iPhone that the new key replaces.
-    replaces: Option<String>,
+    /// The device key of the removed membership of this iPhone that the new key replaces.
+    replaces: Option<Vec<u8>>,
     vault_id: String,
     team: String,
     words: Vec<String>,
@@ -836,6 +836,14 @@ fn removed() -> CoreError {
     CoreError::new(
         "removed",
         "This device was removed from questions. To answer again, connect it again with a new link from a Mac.",
+    )
+}
+
+/// `join_attach` for a vault whose relay still accepts this iPhone. On the Mac, the row
+/// "Syncs vaults" is the Connect account: the text names the other row.
+fn still_connected() -> CoreError {
+    CoreError::invalid(
+        "This iPhone is still connected. On the Mac, open Settings > Devices, remove the iPhone in the row “Answers requests”, then make a new code.",
     )
 }
 
@@ -3253,35 +3261,113 @@ impl Core {
 
     // ---- A notifications-only team (plan §A7). ----
 
-    fn attach_start(&self, link: &str, device_name: &str) -> CoreResult<AttachOut> {
-        self.require_app()?;
-        let entry = self.selected()?;
-        // A vault with a questions team on this iPhone joins again only after the owner
-        // removed this iPhone: the new key replaces the removed one.
-        let replaces = self.with_vault(|vault| {
-            let Some(membership) = questions_membership(vault)? else {
-                return Ok(None);
-            };
-            let removed = vault.trusted_key_removed(&membership.public_key)?;
+    /// The device key of the questions-only membership that a new pairing of the selected
+    /// vault `vault_id` replaces; None when the vault has no questions team.
+    ///
+    /// A membership goes only after the owner removed this iPhone. The tombstone of its key
+    /// says so, else its relay does: this vault may never get the tombstone (the Mac syncs
+    /// it on a way that this iPhone does not). A new pairing with the answer key of an
+    /// earlier row ends with that row: `removed`, and the app sends the link again with a
+    /// new key.
+    fn removed_membership(
+        &self,
+        vault_id: &str,
+        answer_key: Option<&[u8]>,
+    ) -> CoreResult<Option<Vec<u8>>> {
+        let read = || {
+            self.with_vault(|vault| {
+                let membership = questions_membership(vault)?;
+                let removed = match &membership {
+                    Some(membership) => vault.trusted_key_removed(&membership.public_key)?,
+                    None => false,
+                };
+                // A row of an earlier pairing holds it, of this team or of another one.
+                let old_answer_key = match answer_key {
+                    Some(key) => {
+                        vault.trusted_key_removed(key)?
+                            || vault
+                                .trusted_devices()?
+                                .iter()
+                                .any(|device| device.answer_key.as_deref() == Some(key))
+                    }
+                    None => false,
+                };
+                Ok((membership, removed, old_answer_key))
+            })
+        };
+        let (membership, tombstone, old_answer_key) = read()?;
+        if let Some(membership) = &membership {
             let questions_only = membership
                 .purposes
                 .iter()
                 .all(|purpose| *purpose == MembershipPurpose::Questions);
-            match (removed, questions_only) {
-                (true, true) => Ok(Some(membership.team_id)),
-                (true, false) => Err(CoreError::invalid(
-                    "This iPhone was removed, and it syncs the vault through the relay: to answer again, turn sync through the relay off on this iPhone and join the vault again from a Mac.",
-                )),
-                (false, _) => Err(CoreError::invalid(
-                    "This vault gets questions through the relay already.",
-                )),
+            match (tombstone, questions_only) {
+                (true, true) => {}
+                (true, false) => {
+                    return Err(CoreError::invalid(
+                        "This iPhone was removed, and it syncs the vault through the relay: to answer again, turn sync through the relay off on this iPhone and join the vault again from a Mac.",
+                    ));
+                }
+                (false, false) => {
+                    return Err(CoreError::invalid(
+                        "This vault gets questions through the relay already.",
+                    ));
+                }
+                (false, true) => {
+                    if !self.relay_removed(membership)? {
+                        return Err(still_connected());
+                    }
+                    // The call ran without the vault mutex: the proof is of this key only.
+                    let same = read()?
+                        .0
+                        .is_some_and(|now| now.public_key == membership.public_key);
+                    if !same || self.selected()?.id != vault_id {
+                        return Err(CoreError::invalid(
+                            "The vault changed. Scan the code of the Mac again.",
+                        ));
+                    }
+                }
             }
-        })?;
-        let previous = guard(&self.questions).attach.take();
-        if let Some(previous) = previous {
-            let _ = previous.pending.cancel();
         }
-        let full_link = link;
+        if old_answer_key {
+            return Err(removed());
+        }
+        Ok(membership.map(|membership| membership.public_key))
+    }
+
+    /// Ask the relay of `membership` with its key, once and without a wait, whether it
+    /// removed this device. The caller holds no mutex. Only the relay's `401` says yes; no
+    /// answer, the end of the hosted paths, and a wrong pin are errors.
+    fn relay_removed(&self, membership: &RelayMembership) -> CoreResult<bool> {
+        // A device of its own: a session of the context may remember an older refusal.
+        let member = self.transport.member(membership)?;
+        // A lock ends this call as it ends the long polls.
+        let cancel = Arc::new(Cancel::default());
+        guard(&self.questions).waits.push(Arc::clone(&cancel));
+        let answer = member.call_until(
+            "GET",
+            "/v1/questions?since=0",
+            None,
+            Duration::ZERO,
+            Some(&cancel),
+        );
+        guard(&self.questions)
+            .waits
+            .retain(|held| !Arc::ptr_eq(held, &cancel));
+        member.close();
+        match answer {
+            Ok(_) => Ok(false),
+            Err(
+                RelayCallError::Relay { status: 401, .. }
+                | RelayCallError::Sync(SyncError::RemovedFromRelay),
+            ) => Ok(true),
+            Err(error) => Err(call_error(error)),
+        }
+    }
+
+    fn attach_start(&self, link: &str, device_name: &str) -> CoreResult<AttachOut> {
+        self.require_app()?;
+        let entry = self.selected()?;
         let parsed = apassy::relay::pairing::PairingChannel::parse(link);
         if link.contains("&handoff=") && parsed.is_none() {
             return Err(CoreError::invalid(
@@ -3289,11 +3375,18 @@ impl Core {
             ));
         }
         let channel = parsed.map(|(_, channel)| channel);
+        let answer_key = apassy::questions::device_link::split_link_device_name(device_name).1;
+        // Before the link is used: a refusal leaves the code and the vault as they are.
+        let replaces = self.removed_membership(&entry.id, answer_key.as_deref())?;
+        let previous = guard(&self.questions).attach.take();
+        if let Some(previous) = previous {
+            let _ = previous.pending.cancel();
+        }
         // A pinned link with a Connect route joins through the dial when the tailnet does
         // not answer (node-pairing-v1 section 7a): the transport of this core.
         let key = apassy::sync::DeviceKey::generate().map_err(join_link_error)?;
         let pending = PendingJoin::request_via(
-            full_link,
+            link,
             DEFAULT_RELAY_URL,
             device_name,
             key,
@@ -3302,7 +3395,7 @@ impl Core {
         .map_err(join_link_error)?;
         let attaching = Attaching {
             device_name: device_name.to_owned(),
-            answer_key: apassy::questions::device_link::split_link_device_name(device_name).1,
+            answer_key,
             channel,
             replaces,
             vault_id: entry.id,
@@ -3318,6 +3411,26 @@ impl Core {
         let view = attaching.view("waiting");
         guard(&self.questions).attach = Some(attaching);
         Ok(view)
+    }
+
+    /// Start the context of `vault_id` with the new device `member`. What the context of a
+    /// replaced team leaves goes: its push handle. A history journal that still needs the
+    /// earlier question key keeps it, as at a rotation ([`Self::questions_capture`]).
+    fn attached(&self, vault_id: &str, member: RelayMember, keys: Keys) {
+        let mut state = guard(&self.questions);
+        if state
+            .push_handles
+            .get(vault_id)
+            .is_some_and(|handle| handle.team_id != keys.team_id)
+        {
+            state.push_handles.remove(vault_id);
+            self.save_push(&state);
+        }
+        let migration = self.migrate_history_before_capture(&mut state, vault_id, &keys);
+        state.put(vault_id, Arc::new(member), keys);
+        if let Some(context) = state.contexts.get_mut(vault_id) {
+            context.history_migration_key = migration;
+        }
     }
 
     fn attach_poll(&self) -> CoreResult<AttachOut> {
@@ -3423,15 +3536,15 @@ impl Core {
                         answer_key,
                         replaces.as_deref(),
                     )?;
+                } else if let Some(removed_key) = &replaces {
+                    vault.replace_removed_membership(removed_key, &membership)?;
                 } else {
-                    if let Some(team) = &replaces {
-                        vault.remove_relay_membership(team)?;
-                    }
                     vault.add_relay_membership(&membership)?;
                 }
-                // The new device starts the context of this vault, with its session.
-                if let Some((_, keys)) = read_keys(vault)? {
-                    guard(&self.questions).put(&attaching.vault_id, Arc::new(member), keys);
+                // The new device starts the context of this vault, with its session. The
+                // vault holds the pairing now: a failed read is left to the next one.
+                if let Ok(Some((_, keys))) = read_keys(vault) {
+                    self.attached(&attaching.vault_id, member, keys);
                 }
                 Ok(())
             })
