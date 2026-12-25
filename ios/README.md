@@ -66,7 +66,7 @@ The Secure Enclave keys are compiled out of a simulator build (`#if !targetEnvir
 Use compact native navigation chrome. The root tabs do not repeat their tab names
 as large headings:
 
-- Requests starts with its actions toolbar, Waiting / History picker and list.
+- Requests starts with its actions toolbar and one list: what waits, then the history.
 - Vault uses the active vault's name as a compact native menu with native toolbar sizing.
   Selecting another vault uses `VaultModel.select`: lock first, then the existing
   unlock screen. Never bypass owner authentication when switching from the toolbar.
@@ -123,25 +123,25 @@ What the app does with the vault:
 
 ### Requests (ADR 0026, ADR 0020)
 
-The Requests tab has native **Waiting / History** destinations. Its badge counts waiting work, not unconfirmed outcomes. System navigation, segmented pickers, lists and menus inherit Liquid Glass; request content remains on readable native list surfaces.
+The Requests tab is one list, as on the Mac: **Waiting · N** with the cards, then the history by day. Each request shows once (`RequestsFeed`): its card while it waits or until Done, then its history row. A filter or a search always says how many requests are outside it. Its badge counts waiting work, not unconfirmed outcomes. System navigation, lists and menus inherit Liquid Glass; request content remains on readable native list surfaces.
 
 | Part | What it does |
 | --- | --- |
 | Waiting | Relay questions and paired Mac Wi-Fi runs share a queue. Current routine non-production Read requests offer Deny / Allow Once after full visible context; production, unknown or elevated requests offer Deny / Review. Approval keeps the existing fresh owner signature. Wi-Fi runs require Review to grant. Access requests can only be denied on the phone. Submitted rows stay in place until Done. |
 | Credential requests | An agent on a Mac asks the owner to paste a credential (`apassy_ask_owner_for_credential`, [ADR 0049](../docs/adr/0049-credential-requests-everywhere.md)); the asking Mac posts a signed card through the relay ([relay-credential-request-v1](../docs/contracts/relay-credential-request-v1.md)). Waiting shows one row per request: the credential name, then the agent and the Mac. The detail shows the agent, the project, "The agent says", "Get it at" with the domain as plain text (never a link), and one field per field of the card (secret fields masked, with a paste button). **Save** needs every field and Face ID with this iPhone's answer key; **Dismiss** needs neither. The values go inside the sealed, signed answer; the row then says "Sent. Waiting for <Mac> to confirm." until the Mac's signed settle says "Saved on <device>" or "Dismissed on <device>" ("Not confirmed. Check on <Mac>." after 60 seconds). A value over 4,096 bytes stays on the iPhone: "Too long to send from this iPhone. Paste it on <Mac>." Typed values are dropped after a send, a dismissal, leaving the detail, the background, and a lock. The Apple Watch never shows them. |
 | Locked vaults | A lock or a suspend drops the questions of every vault, and a resume opens the selected vault only. Face ID never asks by itself. After an unlock and a resume, the other vaults whose passphrase is stored behind Face ID ("Unlock with Face ID" on for it) share one row: "Work, Family are locked. Unlock with Face ID to see their questions." One tap reads them all with one Face ID (`questions_unlock`). A Face ID unlock of the selected vault reads them in the same prompt: "Unlock Personal, and the questions of Work and Family". Any other vault with questions shows one row: "<vault> is locked. Unlock to see its questions." Its Unlock shows a passphrase sheet. The selected vault never gets a row. The sheet opens the questions only; the vault on screen does not change. Its field is cleared when the app leaves the screen. |
-| History | Search and All / Allowed / Denied filters, date groups, read-only details and explicit per-vault clearing. Only relay requests observed on this iPhone are saved: 30 days from first observation, up to 1,000 entries per vault. Metadata is encrypted using a domain-separated vault question key and excluded from backups. Lock hides it; removal deletes it; corruption/key rotation requires explicit clearing. Unresolved live attempts cannot be cleared. Wi-Fi Activity stays separate. |
+| History | Search and All / Waiting / Allowed / Denied filters, date groups, read-only details and explicit per-vault clearing. Only relay requests observed on this iPhone are saved: 30 days from first observation, up to 1,000 entries per vault. Metadata is encrypted using a domain-separated vault question key and excluded from backups. Lock hides it; removal deletes it; corruption/key rotation requires explicit clearing. Unresolved live attempts cannot be cleared. Wi-Fi Activity stays separate. |
 | Outcomes | A signed attempt, relay acceptance and verified Mac confirmation are separate facts. Attempt-only/restored unknown state is Not confirmed. Only a matching verified settle can report Allowed or Denied. Execution is never inferred. Live answer intent is saved before POST so a lock/restart cannot enable a different answer accidentally. |
 | A question | The sentence, the facts, the command, and why the owner is asked. A fixed bar at the bottom has "Allow ACTION in PROJECT", "Deny", and "Allow Once". A production question shows a red "Allow production: ACTION in PROJECT". Its "⋯" menu holds the stricter answers and the environment of a credential. When the question has ended, the outcome takes the place of the bar. |
 | Face ID | An answer that gives authority asks for Face ID, as the core decides. The stricter answers go without it. A changed Face ID enrollment makes a new answer key; the Mac removes the old device, and the owner connects this iPhone again. |
 | Notification | The fixed text is only “A question is waiting”. Opening it selects Requests and refreshes the list. The payload has no vault or question identifier, so it never opens the newest question as if it were the announced one and never starts an unlock. Locked vault rows require an explicit owner action. A creation/edit draft remains intact if already open. |
-| "⋯" menu | Connect this iPhone when available, and Mac on Wi-Fi (Inbox, Activity, Mac) only while one is paired. History has its own clear-history menu. |
+| "⋯" menu | Connect this iPhone when available, and Mac on Wi-Fi (Inbox, Activity, Mac) only while one is paired. It also has the search, the filters, and Clear History for each vault. |
 
-While a refreshed, unlocked Requests list covers every vault, foreground pushes update it quietly. A detail, editor, Settings sheet, locked vault, or incomplete list does not suppress the alert. After a successful complete refresh with no waiting or unconfirmed question and no hidden locked vault, Apassy removes only the delivered request alerts captured before that refresh; a newly arrived alert is preserved. Generic APNs payloads remain unchanged.
+While a refreshed, unlocked Requests list covers every vault and its waiting part is on the screen without a filter that can hide a request, foreground pushes update it quietly. The history further down, a detail, editor, Settings sheet, locked vault, or incomplete list does not suppress the alert. After a successful complete refresh with no waiting or unconfirmed question and no hidden locked vault, Apassy removes only the delivered request alerts captured before that refresh; a newly arrived alert is preserved. Generic APNs payloads remain unchanged.
 
 ### Mac on Wi-Fi (ADR 0020)
 
-"Mac on Wi-Fi" in the "⋯" menu of Requests opens the companion of a paired Mac: Inbox, Activity, and Mac in one sheet. The runs of the paired Mac also show in Waiting. The Mac makes no new Wi-Fi codes (ADR 0028): without a pairing, the Wi-Fi screens offer "Connect this iPhone", and the Wi-Fi scanner hands a device link or a Connect code to the flow that takes it.
+"Mac on Wi-Fi" in the "⋯" menu of Requests opens the companion of a paired Mac: Inbox, Activity, and Mac in one sheet. The runs of the paired Mac also show in Requests. The Mac makes no new Wi-Fi codes (ADR 0028): without a pairing, the Wi-Fi screens offer "Connect this iPhone", and the Wi-Fi scanner hands a device link or a Connect code to the flow that takes it.
 
 | Part | What it does |
 | --- | --- |
@@ -342,7 +342,7 @@ The Mac no longer makes new Wi-Fi pairing codes (ADR 0028): add an iPhone with S
 2. Select "Pair…". The Mac shows a QR code. It never puts the link on the pasteboard.
 3. On the iPhone, open Apassy and scan the code in Requests > "Connect this iPhone" (a companion QR opens the Wi-Fi pairing). Check the name of the iPhone, then select "Scan the code" and point the camera at the QR code. Approve the Face ID prompt: the approval key signs once, to prove that this iPhone holds it.
 4. The iPhone shows a 6-digit code such as `348 942`. Type it in Apassy on the Mac and select Pair. The Mac then asks for Touch ID or your passphrase.
-5. The iPhone says "Paired". Select Continue. Runs that wait show in the Inbox and in Waiting on the Requests tab.
+5. The iPhone says "Paired". Select Continue. Runs that wait show in the Inbox and on the Requests tab.
 
 If a companion QR is scanned in "Connect this iPhone" or the team-vault scanner, Apassy opens companion pairing and asks for Continue before Face ID and Mac confirmation. It does not connect that QR to the relay. Manage an existing companion pairing in Requests before pairing another Mac.
 

@@ -1,5 +1,7 @@
 # iOS Requests — design and implementation
 
+> **0.5.30:** Requests is one list, as in the macOS app: what waits, then the history by day. This replaces the Waiting / History switch and the View History button below.
+
 Latest UI correction: [compact headers and the active-vault selector](compact-headers-2026-10-19.md)
 (2026-10-19; native verification, not a new TestFlight build).
 The earlier [Waiting / History consistency correction](uniform-ui-2026-10-19.md) remains documented separately.

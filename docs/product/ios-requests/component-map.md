@@ -1,5 +1,7 @@
 > Implementation update: A is implemented on `product/ios-requests`. This document preserves the design mapping; current native evidence and limitations are in [implementation-report.md](implementation-report.md).
 
+> **0.5.30:** Requests is one list, as in the macOS app: what waits, then the history by day. This replaces the Waiting / History switch and the View History button below.
+
 # Component map: iOS Requests
 
 Status: **A with list actions accepted as wireframe · native Liquid Glass required**. Companion to [flow-spec.md](flow-spec.md).
