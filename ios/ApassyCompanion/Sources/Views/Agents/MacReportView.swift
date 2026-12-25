@@ -26,7 +26,7 @@ struct MacReportView: View {
         .navigationTitle(model.section(id)?.macLabel ?? "Mac")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) { ReportRefreshButton(model: model) }
+            ReportRefreshItem(model: model)
         }
     }
 
@@ -487,7 +487,7 @@ struct ReportBanner: View {
 }
 
 /// Look for new reports without the pull. A report changes only when its Mac sends another one.
-struct ReportRefreshButton: View {
+struct ReportRefreshItem: ToolbarContent {
     let model: AgentsModel
     @State private var isRefreshing = false
 
@@ -495,16 +495,14 @@ struct ReportRefreshButton: View {
         self.model = model
     }
 
-    var body: some View {
-        Button("Refresh reports", systemImage: "arrow.triangle.2.circlepath") {
+    var body: some ToolbarContent {
+        RefreshToolbarItem(isRefreshing: isRefreshing) {
             isRefreshing = true
             Task {
                 await model.refresh()
                 isRefreshing = false
             }
         }
-        .tint(R9.fg)
-        .disabled(isRefreshing)
     }
 }
 

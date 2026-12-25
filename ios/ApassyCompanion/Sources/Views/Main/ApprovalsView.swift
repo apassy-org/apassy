@@ -77,9 +77,7 @@ struct CompanionView: View {
             .toolbar {
                 if let onSettings {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: onSettings) {
-                            Label("Settings", systemImage: "gearshape")
-                        }
+                        SettingsButton(action: onSettings)
                     }
                 }
                 ToolbarItem(placement: .principal) {

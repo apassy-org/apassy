@@ -76,9 +76,10 @@ struct AgentsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(removing: showsTitle ? nil : .title)
             .toolbar {
-                if let model, model.screen == .list {
-                    ToolbarItem(placement: .topBarTrailing) { ReportRefreshButton(model: model) }
+                if !embedded, let ui {
+                    ToolbarItem(placement: .topBarLeading) { SettingsButton { ui.sheet = .settings } }
                 }
+                if let model, model.screen == .list { ReportRefreshItem(model: model) }
             }
     }
 

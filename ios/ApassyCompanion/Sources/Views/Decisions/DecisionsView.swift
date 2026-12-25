@@ -83,6 +83,7 @@ struct DecisionsView: View {
     /// The history that the list shows (`takeHistory`).
     @State private var history = RequestsHistoryIndex()
     @State private var clearVault: RequestHistoryVault?
+    @State private var refresher = RequestsRefresher()
     @State private var heldRuns: [String: PendingRun] = [:]
     @State private var heldAccess: [String: AccessRequest] = [:]
     @State private var heldRunDates: [String: Date] = [:]
@@ -363,6 +364,11 @@ struct DecisionsView: View {
 
     // MARK: The list
 
+    /// The pull and the Refresh button.
+    private func refresh() async {
+        await refresher.refresh(questions: questions, session: session)
+    }
+
     private func list(now: Date) -> some View {
         let active = self.active
         let history = shownHistory
@@ -403,10 +409,7 @@ struct DecisionsView: View {
                 .equatable()
             }
         }
-        .refreshable {
-            await questions?.refresh(manual: true)
-            await session?.refresh()
-        }
+        .refreshable { await refresh() }
     }
 
     /// The vaults whose requests could not be read. A node that does not answer is not one of them:
@@ -851,13 +854,10 @@ struct DecisionsView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         if let onSettings {
-            ToolbarItem(placement: .topBarLeading) {
-                Button(action: onSettings) {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .tint(R9.fg)
-            }
+            ToolbarItem(placement: .topBarLeading) { SettingsButton(action: onSettings) }
         }
+        RefreshToolbarItem(isRefreshing: refresher.isRefreshing) { Task { await refresh() } }
+        ToolbarSpacer(.fixed, placement: .topBarTrailing)
         ToolbarItem(placement: .topBarTrailing) {
             RequestsOptionsMenu(
                 model: questions, filter: $filter, scopes: scopes,

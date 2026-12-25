@@ -115,10 +115,6 @@ struct VaultTabView: View {
         } message: {
             Text(vault.alert ?? "")
         }
-        // A choice of a vault is for the Vault tab: Search always looks in every open vault.
-        .onChange(of: vault.vaultFilter) {
-            if ui.tab == .search { ui.tab = .vault }
-        }
         .companionPolling(root.companion)
         .questionsPolling(root.questions)
         // The owner opened the notification of a question.
@@ -315,7 +311,7 @@ extension VaultModel {
     }
 }
 
-/// Settings and the vaults, in the bar of the library and of Search.
+/// Settings and the vaults, in the bar of the library.
 private struct R9VaultBar: ToolbarContent {
     let title: String
     let count: Int
@@ -323,14 +319,7 @@ private struct R9VaultBar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .principal) { VaultSelector(title: title, count: count) }
-        ToolbarItem(placement: .topBarLeading) {
-            Button {
-                ui.sheet = .settings
-            } label: {
-                Label("Settings", systemImage: "gearshape")
-            }
-            .tint(R9.fg)
-        }
+        ToolbarItem(placement: .topBarLeading) { SettingsButton { ui.sheet = .settings } }
     }
 }
 
@@ -338,10 +327,13 @@ private struct R9VaultBar: ToolbarContent {
 /// tint of the tabs, whatever their foreground style, so each button of the screens sets a neutral one.
 private struct R9LibraryActions: ToolbarContent {
     let vaultID: String?
+    @Environment(VaultModel.self) private var vault
+    @Environment(VaultUI.self) private var ui
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .topBarTrailing) { R9LibraryRefreshButton().tint(R9.mut) }
-            .sharedBackgroundVisibility(.hidden)
+        RefreshToolbarItem(isRefreshing: ui.isRefreshing, isDisabled: vault.isSyncing) {
+            Task { await vault.refreshLibrary() }
+        }
         ToolbarSpacer(.fixed, placement: .topBarTrailing)
         ToolbarItem(placement: .topBarTrailing) {
             NewCredentialButton(folder: nil, vaultID: vaultID).tint(R9.fg)
@@ -410,33 +402,4 @@ enum R9TabBar {
         UITabBar.appearance().scrollEdgeAppearance = appearance
         UITabBarItem.appearance().badgeColor = UIColor(R9.blue)
     }()
-}
-
-// MARK: - Search
-
-/// The library of every open vault, whatever the vault filter, with the search field always there.
-/// It searches by name, username, tag, website, type, and folder path. Archived credentials have
-/// their own group. The tab opens without the keyboard; "Done" goes back to the Vault tab.
-struct SearchView: View {
-    @Environment(VaultModel.self) private var vault
-    @Environment(VaultUI.self) private var ui
-
-    var body: some View {
-        @Bindable var ui = ui
-        let library = vault.openLibrary
-        let title = library.vaults.count > 1 ? "All unlocked" : vault.vault?.name ?? ""
-        NavigationStack(path: $ui.searchPath) {
-            R9LibraryList(
-                library: library,
-                search: .init(text: $ui.searchText) { ui.tab = .vault }
-            )
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                R9VaultBar(title: title, count: library.vaults.count)
-                R9LibraryActions(vaultID: library.onlyVaultID)
-            }
-            .vaultDestinations()
-        }
-    }
 }

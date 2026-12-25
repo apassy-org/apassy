@@ -8,7 +8,7 @@ struct R9SearchField: View {
     /// of UIKit that gave up the keyboard while SwiftUI updated it made the views update without end.
     @Binding var isEditing: Bool
     let prompt: String
-    /// "Done" is there also before the first tap: the Search tab.
+    /// "Done" is there also before the first tap: a field that the owner opened and can close.
     var alwaysOffersDone = false
     /// After "Done" cleared the text and closed the keyboard.
     let onDone: () -> Void
