@@ -14,6 +14,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 - **iPhone design:** colors, icons, rows, sheets and the tab bar now follow the agreed design, with service logos and clearer agent marks. **Folders and tools** is now in the first group of Settings.
 - **iPhone Requests:** waiting requests and history are now in one list, as on the Mac.
+- **iPhone Search:** before you type, the tab shows the 3 items you added last and the 3 you used last. **Done** stays on the tab.
+- **iPhone Agents:** **Settings** is now at the top left, as on the other tabs.
+- **iPhone Requests refresh:** a **Refresh** button at the top right does the same as the pull.
+- **Last used on iPhone:** the time now includes a secret that you show, copy, or fill with AutoFill on that iPhone.
 - **One unlock on the Mac:** after you unlock Apassy with your passphrase, macOS no longer asks for your Mac password to open Apassy Connect or remote access for agents. Their keys are now encrypted in your vault and never sync. The Keychain keeps only the key for Touch ID unlock and a few settings that need no password. macOS can ask one last time while Apassy moves the existing keys.
 - Local vaults upgrade to schema 39. Sync copies still use schema 37, so your other devices can stay on their version.
 - If you use several vaults, unlock the one you used with Apassy Connect first, then switch to the others. Each vault gets its own copy of the key.

@@ -198,6 +198,7 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         field.typeText("github")
+        XCTAssertTrue(app.buttons["library.type"].waitForExistence(timeout: 5), "The results")
         let family = app.row("GitHub, Family")
         let personal = app.row("GitHub, Personal")
         XCTAssertTrue(family.waitForExistence(timeout: 5))

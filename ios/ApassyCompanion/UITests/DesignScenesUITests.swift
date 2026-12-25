@@ -1,6 +1,6 @@
 import XCTest
 
-/// The 20 scenes of the agreed design (R9) in the real app, each as a dark and a light picture with the
+/// The scenes of the agreed design (R9) in the real app, each as a dark and a light picture with the
 /// number and the name of the design, such as `21-ios-list-dark`. CI uploads the pictures
 /// (`scripts/ci-ios-app.sh scenes`); a person compares them with the design. A test checks only that
 /// the scene is open. The data is synthetic (`-ApassyPreviewScenes design`).
@@ -52,7 +52,8 @@ final class DesignScenesUITests: XCTestCase {
         app.button(containing: "Stripe · Payments", "Production")
     }
 
-    /// 21 the list, 22 the short pull, 23 the refresh, 24 the search, and 01 the view options.
+    /// 21 the list, 22 the short pull, 23 the refresh, 25 the start of Search, 24 its results, and 01
+    /// the view options.
     func testLibraryScenes() {
         let app = library()
         XCTAssertFalse(app.showsSearchField)
@@ -91,6 +92,10 @@ final class DesignScenesUITests: XCTestCase {
             vaultTab.wait(for: \.isSelected, toEqual: false, timeout: 5),
             "Two taps on Search did not leave the Vault tab")
         XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Recently added"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Recently used"].exists)
+        XCTAssertTrue(app.row("Vercel · Preview builds").exists)
+        capture(app, "25-ios-search-recents")
         field.tap()
         // Return closes the keyboard, and the search stays.
         field.typeText("Billing\n")

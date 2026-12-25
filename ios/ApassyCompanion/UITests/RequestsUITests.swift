@@ -48,6 +48,12 @@ final class RequestsUITests: XCTestCase {
         let bar = app.navigationBars.firstMatch
         XCTAssertFalse(bar.staticTexts["Requests"].exists)
         XCTAssertLessThanOrEqual(bar.frame.height, 64, "The root navigation bar must stay compact")
+        let refresh = bar.buttons["Refresh"]
+        XCTAssertTrue(refresh.exists)
+        XCTAssertLessThan(refresh.frame.maxX, bar.buttons["Request options"].frame.minX)
+        refresh.tap()
+        XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 15), "The refresh must end")
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 5))
         let initialBar = bar.frame
         attach(app, "one-list-waiting")
         app.stepDown(to: historyRow(app, "GitHub read token"))

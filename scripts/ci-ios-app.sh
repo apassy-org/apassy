@@ -173,12 +173,14 @@ expected = {
     for scene in (
         "01-ios-options 05-ios-move 06-ios-folder 07-ios-vault 09-ios-stripe 10-ios-share 11-ios-card "
         "12-ios-passport 13-ios-file 14-ios-keys 15-ios-request 16-ios-risk 17-ios-ssh 18-ios-note "
-        "19-ios-folderaccess 20-ios-vaultaccess 21-ios-list 22-ios-pull 23-ios-refresh 24-ios-search"
+        "19-ios-folderaccess 20-ios-vaultaccess 21-ios-list 22-ios-pull 23-ios-refresh 24-ios-search "
+        "25-ios-search-recents"
     ).split()
     for appearance in ("dark", "light")
 }
-# RequestsUITests makes these once, in the appearance of the Simulator.
+# RequestsUITests and VaultTabsUITests make these once, in the appearance of the Simulator.
 expected |= {"one-list-waiting", "one-list-nothing-waits", "one-list-earlier-day"}
+expected |= {"search-largest-text", "agents-settings"}
 found = set()
 for test in json.loads((source / "manifest.json").read_text(encoding="utf-8")):
     for attachment in test.get("attachments", []):
