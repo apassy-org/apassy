@@ -25,6 +25,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 - **Funnel is not permitted:** the message now has **Check Again** beside **Allow Funnel…**, which opens the Tailscale admin console.
 - **Less text in Agents › Remote:** each row now says one short thing. The details are in the tooltips.
 - **iPhone list refresh:** the spinner no longer stays on after a long pull with a fast refresh.
+- **Connect a removed iPhone again:** after you remove an iPhone on the Mac, it can scan a new code, through the relay or through this Mac.
 
 ## [0.5.29] - 2026-12-23
 
