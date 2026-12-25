@@ -191,8 +191,9 @@ struct DevicesPane: View {
                     Button("Remove…", role: .destructive) { accountSheet = .remove(device) }
                 } label: {
                     Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                        .contentShape(Rectangle())
                 }
-                .menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
                 .foregroundStyle(R9.mut)
                 .accessibilityLabel("More for \(deviceDisplayText(device.name))")
                 .disabled(account.snapshot?.state != "open")
@@ -252,10 +253,11 @@ private struct SettingsDeviceRow: View {
                         Button(row.state == .notRemoved ? "Retry Removal…" : "Remove…", role: .destructive, action: remove)
                     } label: {
                         Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                            .contentShape(Rectangle())
                     }
-                    // `.borderlessButton` draws the icon black, also in dark mode.
+                    // Below a `tint`, the borderless styles draw the icon black, also in dark mode.
                     .menuStyle(.button)
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
                     .foregroundStyle(R9.mut)
                     .menuIndicator(.hidden)
                     .fixedSize()
