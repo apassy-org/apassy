@@ -149,7 +149,8 @@ if not counts["passedTests"]:
 '
 }
 
-# The pictures of DesignScenesUITests as `21-ios-list-dark.png`, for a person to compare with the
+# The pictures of DesignScenesUITests as `21-ios-list-dark.png`, and the one list of Requests as
+# `one-list-waiting.png`, for a person to compare with the
 # design. After failed UI tests it exports what there is. Only when they passed must none be missing.
 phase_scenes() {
     if [ ! -d "$results" ]; then
@@ -176,6 +177,8 @@ expected = {
     ).split()
     for appearance in ("dark", "light")
 }
+# RequestsUITests makes these once, in the appearance of the Simulator.
+expected |= {"one-list-waiting", "one-list-nothing-waits", "one-list-earlier-day"}
 found = set()
 for test in json.loads((source / "manifest.json").read_text(encoding="utf-8")):
     for attachment in test.get("attachments", []):
