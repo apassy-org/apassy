@@ -78,7 +78,7 @@ struct OnlineAgentView: View {
     }
 
     @ViewBuilder private var connection: some View {
-        R9SectionHeader("\(setup.agent.title) needs a public address of this Mac")
+        R9SectionHeader("First, a public address for this Mac")
         if let remote, let snapshot, snapshot.available, snapshot.unlocked {
             R9Card { RemoteAccessRows(model: remote, state: snapshot, openConnect: openAccount) }
             if let message = remote.message { problem(message) }
