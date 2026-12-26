@@ -18,6 +18,7 @@ public final class RemoteModel: OwnerCheckHandling {
     @ObservationIgnored private var lease: TouchCheckLease?
     @ObservationIgnored private var checkRevision: Int?
     @ObservationIgnored private var revision = 0
+    @ObservationIgnored private var visiblePages = 0
 
     public init(core: MacCore, simulated: Bool = false) {
         self.core = core
@@ -67,7 +68,11 @@ public final class RemoteModel: OwnerCheckHandling {
         }
     }
 
+    /// The Remote page and the Add Agent sheet can show at once. The checks of the core stop
+    /// only after both close.
     public func setPageVisible(_ visible: Bool) {
+        visiblePages = max(0, visiblePages + (visible ? 1 : -1))
+        guard visible || visiblePages == 0 else { return }
         let pending = visibilityRequest
         visibilityRequest = Task { [weak self, core] in
             await pending?.value

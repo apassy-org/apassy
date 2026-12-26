@@ -28,6 +28,14 @@ public enum AgentHost: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// Where an agent runs. A token of a local agent does not work for a remote one.
+public enum AgentPlace: String, CaseIterable, Identifiable, Sendable {
+    case local, remote
+
+    public var id: Self { self }
+    public var title: String { self == .local ? "This Mac" : "Remote" }
+}
+
 public enum AgentState: String, Codable, Sendable {
     case settingUp = "setting_up"
     case ready
