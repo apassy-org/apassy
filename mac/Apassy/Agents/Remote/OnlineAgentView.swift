@@ -8,6 +8,7 @@ struct OnlineAgentView: View {
     @Binding var setup: OnlineAgentSetup
     var vault: String?
     let close: () -> Void
+    private static let tokenSteps = "token-steps"
 
     @Environment(RemoteModel.self) private var remote: RemoteModel?
     @Environment(AppRouter.self) private var router: AppRouter?
@@ -18,11 +19,17 @@ struct OnlineAgentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: DS.s4) { content }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, DS.s5)
-                    .padding(.vertical, DS.s3)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DS.s4) { content }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, DS.s5)
+                        .padding(.vertical, DS.s3)
+                }
+                // The token steps open below the edge of the sheet.
+                .onChange(of: setup.usesToken) { _, shown in
+                    if shown { withAnimation { scroll.scrollTo(Self.tokenSteps, anchor: .top) } }
+                }
             }
             Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
             footer
@@ -116,6 +123,7 @@ struct OnlineAgentView: View {
             if let token = setup.agent.tokenFallback(address: address) {
                 DisclosureGroup("No OAuth in the app? Use a token", isExpanded: $setup.usesToken) { fallback(token) }
                     .font(.callout)
+                    .id(Self.tokenSteps)
             }
         } else {
             problem("The address stopped working.")
@@ -143,7 +151,7 @@ struct OnlineAgentView: View {
         Label { Text(verbatim: "\(name) is added.").font(.headline) } icon: {
             Icon(name: "circle-check").foregroundStyle(Color.successText)
         }
-        note("It has no credentials yet. Each run waits for your approval.")
+        note("It has no credentials. This version of Apassy for Mac cannot choose them yet.")
     }
 
     // MARK: Parts
@@ -193,7 +201,7 @@ struct OnlineAgentView: View {
     }
 
     private func copyRow(_ text: String, label: String) -> some View {
-        HStack(alignment: .top, spacing: DS.s2) {
+        HStack(spacing: DS.s2) {
             Text(verbatim: text)
                 .font(.system(.callout, design: .monospaced))
                 .textSelection(.enabled)

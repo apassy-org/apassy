@@ -76,7 +76,7 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
                   copy: "hermes mcp add apassy --url \(Self.shellWord(address)) --auth oauth"),
              Step("Open the sign-in page in a browser.")]
         case .grokBot:
-            [Step("Send this message to the Bot.", copy: "Add a custom MCP server named \"apassy\" with the URL \(address)."),
+            [Step("Send this message to the Bot.", copy: "Add a custom MCP server named \"apassy\" with the URL \(address)"),
              Step("Press Authorize.")]
         case .other:
             [Step("Add a remote MCP server with this address."),

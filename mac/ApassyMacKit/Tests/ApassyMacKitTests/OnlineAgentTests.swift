@@ -43,7 +43,7 @@ private let address = "https://mac.example.ts.net:8443/mcp"
         }
     }
     #expect(OnlineAgent.hermes.steps(address: address)[0].copy == "hermes mcp add apassy --url \(address) --auth oauth")
-    #expect(OnlineAgent.grokBot.steps(address: address)[0].copy?.contains(address) == true)
+    #expect(OnlineAgent.grokBot.steps(address: address)[0].copy?.hasSuffix(address) == true, "No mark after the address.")
     #expect(OnlineAgent.chatGPT.steps(address: address).contains { $0.text.contains("OAuth") })
 }
 
