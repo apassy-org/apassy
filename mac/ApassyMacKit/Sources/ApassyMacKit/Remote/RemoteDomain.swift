@@ -109,7 +109,7 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     /// The Connect row of the page: one short line, with details in the tooltip.
     public struct ConnectNote: Equatable, Sendable {
         public enum Action: Equatable, Sendable {
-            case openSettings, checkAgain
+            case openSettings, checkAgain, useFunnel
         }
 
         public let line: String
@@ -129,7 +129,9 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
         case .connecting: return ConnectNote(line: "Connecting…")
         case .reconnecting: return ConnectNote(line: "Reconnecting…", help: connect.why)
         case .on where shownAddress == nil:
-            return ConnectNote(line: "No public address yet.", help: Self.funnelNeeded)
+            // Waiting does not help while Connect has no public addresses, so offer the other route.
+            let why = connect.certificate.map { "\(Self.funnelNeeded) Connect says: \($0)." }
+            return ConnectNote(line: "No public address yet.", help: why ?? Self.funnelNeeded, action: .useFunnel)
         default: return nil
         }
     }

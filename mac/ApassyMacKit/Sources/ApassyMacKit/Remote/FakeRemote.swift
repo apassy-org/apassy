@@ -15,6 +15,8 @@ public enum FakeRemote {
         case notInstalled, notConnected, policy, portTaken, httpsPublic, failed, offWithAgent
         case connectOff, connectStarting, connectCertificate, connectOn, connectReconnecting, connectNoPlan, connectNoAccount
         case connectSignedOut, connectOffline, connectTooManyMacs, connectOtherVault, connectRemoved, connectFailed
+        /// Remote access is on, and an agent connects some seconds later.
+        case onThenAgent
 
         public var id: String { rawValue }
     }
@@ -25,9 +27,9 @@ public enum FakeRemote {
         let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .policy, .portTaken, .httpsPublic, .failed,
                   .connectStarting, .connectCertificate, .connectOn, .connectReconnecting, .connectNoPlan, .connectNoAccount,
                   .connectSignedOut, .connectOffline, .connectTooManyMacs, .connectOtherVault, .connectRemoved,
-                  .connectFailed].contains(state)
+                  .connectFailed, .onThenAgent].contains(state)
         let onConnect = [.connectCertificate, .connectOn, .connectReconnecting].contains(state)
-        let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
+        let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .onThenAgent].contains(state)
         let connect: RemoteSnapshot.Connect? = switch state {
         case .connectOff: .init(available: true, state: .off)
         case .connectStarting: .init(available: true, state: .connecting)
@@ -87,6 +89,18 @@ public enum FakeRemote {
         return fake
     }
 
+    /// Give a fake core that already runs this state of remote access.
+    public static func install(_ state: State, on fake: FakeTransport, agentAfter: Duration = .seconds(20)) async {
+        let session = Session(state)
+        await session.install(fake)
+        await fake.emit(topics: ["remote"])
+        guard state == .onThenAgent else { return }
+        Task {
+            try? await Task.sleep(for: agentAfter)
+            await session.connect(.init(id: 7, name: "Synthetic online agent"), on: fake)
+        }
+    }
+
     // Only the fake transport actor reads or writes the fixture.
     private final class Session: @unchecked Sendable {
         var state: State
@@ -97,6 +111,11 @@ public enum FakeRemote {
         init(_ state: State) {
             self.state = state
             agents = FakeRemote.snapshot(state).agents
+        }
+
+        func connect(_ agent: RemoteSnapshot.Agent, on fake: isolated FakeTransport) {
+            agents.append(agent)
+            fake.emit(topics: ["remote"])
         }
 
         func install(_ fake: FakeTransport) async {

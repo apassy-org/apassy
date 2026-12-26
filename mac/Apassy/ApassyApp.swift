@@ -148,12 +148,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         if let flag = arguments.firstIndex(of: "-ApassyFakeCore"),
            arguments.dropFirst(flag + 1).first == "YES" {
             let environment = process.environment
-            return (FakeTransport(
+            let fake = FakeTransport(
                 state: environment["APASSY_FAKE_STATE"].flatMap(Session.State.init(rawValue:)) ?? .noVault,
                 questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:)),
                 additionalVault: environment["APASSY_FAKE_MULTI_VAULT"] == "1" ? .unlocked : nil,
                 devices: environment["APASSY_FAKE_DEVICES"].flatMap(FakeDevices.State.init(rawValue:)) ?? .both
-            ), false)
+            )
+            if let remote = environment["APASSY_FAKE_REMOTE"].flatMap(FakeRemote.State.init(rawValue:)) {
+                Task { await FakeRemote.install(remote, on: fake) }
+            }
+            return (fake, false)
         }
         let debug = true
         #else

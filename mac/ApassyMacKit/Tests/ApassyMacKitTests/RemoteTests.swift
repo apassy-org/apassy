@@ -134,7 +134,7 @@ import Testing
     (.connectFailed, "Apassy Connect did not accept this Mac.", .checkAgain),
     (.connectStarting, "Connecting…", nil),
     (.connectReconnecting, "Reconnecting…", nil),
-    (.connectCertificate, "No public address yet.", nil),
+    (.connectCertificate, "No public address yet.", .useFunnel),
 ] as [(FakeRemote.State, String, RemoteSnapshot.ConnectNote.Action?)])
 func RemoteConnectSaysWhyInOneLine(
     _ state: FakeRemote.State, _ line: String, _ action: RemoteSnapshot.ConnectNote.Action?
@@ -160,7 +160,8 @@ func RemoteConnectSaysWhyInOneLine(
     let waiting = try JSONDecoder().decode(RemoteSnapshot.self, from: Data(json.utf8))
     #expect(waiting.shownAddress == nil)
     #expect(waiting.connectNote?.line == "No public address yet.")
-    #expect(waiting.connectNote?.help == "Cloud agents need Tailscale Funnel for now.")
+    #expect(waiting.connectNote?.help
+        == "Cloud agents need Tailscale Funnel for now. Connect says: the certificate is on its way.")
 }
 
 @Test func RemoteSnapshotReadsTheReasonOfTheCore() throws {

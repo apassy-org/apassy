@@ -47,13 +47,6 @@ struct AgentsRoot: View, AppDomain {
 /// The page of the agents: the Bouncer report and the table, or the details of one agent.
 /// Remote agents have their own section, because they are not agents of this Mac.
 struct AgentsContent<Remote: View>: View {
-    private enum Section: CaseIterable, Identifiable {
-        case local, remote
-
-        var id: Self { self }
-        var title: String { self == .local ? "This Mac" : "Remote" }
-    }
-
     private struct Removal: Identifiable {
         let id: UInt64
         let name: String
@@ -62,7 +55,7 @@ struct AgentsContent<Remote: View>: View {
     let model: AgentsModel
     @ViewBuilder let remote: Remote
 
-    @State private var section = Section.local
+    @State private var section = AgentPlace.local
     @State private var filter = AgentFilter.all
     @State private var query = ""
     @State private var searching = false
@@ -130,7 +123,7 @@ struct AgentsContent<Remote: View>: View {
     private var sectionBar: some View {
         HStack(spacing: DS.s2) {
             Picker("Agents", selection: $section) {
-                ForEach(Section.allCases) { Text($0.title).tag($0) }
+                ForEach(AgentPlace.allCases) { Text($0.title).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -206,7 +199,7 @@ struct AgentsContent<Remote: View>: View {
             } description: {
                 Text("Add Claude Code, Codex or T3 Code. Apassy sets it up and checks it works.")
             } actions: {
-                Button("Add Agent…", action: model.showAdd)
+                Button("Add Agent…") { model.showAdd() }
                     .buttonStyle(R9PrimaryButtonStyle())
                     .disabled(model.hosts.isEmpty)
             }
@@ -243,12 +236,12 @@ struct AgentsContent<Remote: View>: View {
         VStack(spacing: 0) {
             Rectangle().fill(R9.stroke).frame(height: 1)
             HStack(spacing: DS.s4) {
-                Button(action: model.showAdd) {
+                Button { model.showAdd(section) } label: {
                     Label { Text("Add Agent…") } icon: { Icon(name: "plus", size: DS.signifier) }
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(R9.fg)
-                .disabled(model.hosts.isEmpty)
+                .disabled(section == .local && model.hosts.isEmpty)
                 Spacer(minLength: DS.s2)
                 if section == .local, model.loaded {
                     Text(status).accessibilityLabel(status)
@@ -345,6 +338,8 @@ extension AgentsContent where Remote == EmptyView {
 }
 
 struct AgentSetupPresentation: ViewModifier {
+    /// The vault that the window shows now.
+    var vault: String?
     @Environment(AgentsModel.self) private var model: AgentsModel?
 
     func body(content: Content) -> some View {
@@ -353,7 +348,7 @@ struct AgentSetupPresentation: ViewModifier {
             set: { shown in if !shown { Task { await model?.dismissAdd() } } }
         )) {
             if let model {
-                AddAgentSheet(model: model)
+                AddAgentSheet(model: model, vault: vault)
                     .onDisappear { Task { await model.dismissAdd() } }
             }
         }

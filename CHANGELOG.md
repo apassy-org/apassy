@@ -4,6 +4,14 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- **Add a remote agent on the Mac:** Add Agent now has **This Mac** and **Remote**. Remote has steps for ChatGPT and Dots, Hermes Agent, Grok Bot and other apps with remote MCP and OAuth. It shows why this Mac has no public address and lets you copy the address when it works. These apps are not tested with Apassy yet.
+
+### Fixed
+
+- **Agents › Remote:** when Apassy Connect has no public address, **Use Tailscale Funnel** changes the route.
+
 ## [0.5.30] - 2026-12-24
 
 ### Added
