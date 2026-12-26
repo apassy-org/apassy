@@ -5,14 +5,13 @@ import SwiftUI
 /// The steps of the Add Agent sheet for an agent that runs online: the app, the connection of
 /// this Mac, and what to do in the app. The owner allows the agent on its own card.
 struct OnlineAgentView: View {
+    @Binding var setup: OnlineAgentSetup
     var vault: String?
     let close: () -> Void
 
     @Environment(RemoteModel.self) private var remote: RemoteModel?
     @Environment(AppRouter.self) private var router: AppRouter?
-    @State private var setup = OnlineAgentSetup()
     @State private var copied: String?
-    @State private var showsToken = false
 
     private var snapshot: RemoteSnapshot? { remote?.snapshot }
     private var address: String? { snapshot?.shownAddress }
@@ -30,12 +29,13 @@ struct OnlineAgentView: View {
                 .padding(.horizontal, DS.s5)
                 .frame(maxWidth: .infinity, minHeight: DS.tray)
         }
-        .onAppear { remote?.setPageVisible(true) }
+        .onAppear {
+            remote?.setPageVisible(true)
+            cancelCheck()
+        }
         .onDisappear {
-            guard let remote else { return }
-            remote.setPageVisible(false)
-            let check = remote.ownerCheck?.checkID
-            Task { await remote.cancel(checkID: check) }
+            remote?.setPageVisible(false)
+            cancelCheck()
         }
         .onChange(of: snapshot, initial: true) { _, next in setup.observe(next, vault: vault) }
         .onChange(of: vault) { _, next in setup.observe(snapshot, vault: next) }
@@ -95,7 +95,7 @@ struct OnlineAgentView: View {
     }
 
     @ViewBuilder private var instructions: some View {
-        if let address {
+        if let address = setup.address {
             VStack(alignment: .leading, spacing: DS.s2) {
                 R9SectionHeader("MCP address")
                 R9Card { copyRow(address, label: "Copy address").modifier(RemoteRow()) }
@@ -111,10 +111,10 @@ struct OnlineAgentView: View {
                     divider
                     stepRow(steps.count + 1, .approval)
                 }
-                if let caution = setup.agent.caution(address: address) { note(caution) }
+                ForEach(setup.agent.cautions(address: address), id: \.text) { note($0.text, help: $0.help) }
             }
             if let token = setup.agent.tokenFallback(address: address) {
-                DisclosureGroup("No OAuth in the app? Use a token", isExpanded: $showsToken) { fallback(token) }
+                DisclosureGroup("No OAuth in the app? Use a token", isExpanded: $setup.usesToken) { fallback(token) }
                     .font(.callout)
             }
         } else {
@@ -152,11 +152,13 @@ struct OnlineAgentView: View {
         Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
     }
 
-    private func note(_ text: String) -> some View {
+    private func note(_ text: String, help: String? = nil) -> some View {
         Text(text)
             .font(.callout)
             .foregroundStyle(R9.mut)
             .fixedSize(horizontal: false, vertical: true)
+            .help(help ?? "")
+            .accessibilityHint(help ?? "")
     }
 
     private func problem(_ text: String) -> some View {
@@ -171,9 +173,18 @@ struct OnlineAgentView: View {
             Text("\(number)").font(.callout.monospacedDigit()).foregroundStyle(R9.mut)
             VStack(alignment: .leading, spacing: DS.s1) {
                 HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
-                    Text(step.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Text(step.text)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(step.help ?? "")
+                        .accessibilityHint(step.help ?? "")
                     Spacer(minLength: DS.s2)
-                    if let link = step.link { Link("Open…", destination: link).font(.callout).fixedSize() }
+                    if let link = step.link {
+                        Link("Open…", destination: link)
+                            .font(.callout)
+                            .fixedSize()
+                            .accessibilityLabel("Open \(link.host() ?? "the website")")
+                    }
                 }
                 if let text = step.copy { copyRow(text, label: "Copy text of step \(number)") }
             }
@@ -194,6 +205,7 @@ struct OnlineAgentView: View {
             }
             .fixedSize()
             .accessibilityLabel(label)
+            .accessibilityValue(copied == text ? "Copied" : "")
         }
     }
 
@@ -211,7 +223,10 @@ struct OnlineAgentView: View {
                 PrimaryButton(title: "Continue", enabled: address != nil) { setup.next(snapshot) }
             case .instructions:
                 back
-                if address != nil {
+                if let name = setup.addedName {
+                    Icon(name: "circle-check").foregroundStyle(Color.successText)
+                    Text(verbatim: "\(name) is added.").font(.callout).lineLimit(1)
+                } else if setup.address != nil {
                     ProgressView().controlSize(.small)
                     Text("Waiting for the agent…").font(.callout).foregroundStyle(R9.mut)
                 }
@@ -224,8 +239,19 @@ struct OnlineAgentView: View {
         }
     }
 
-    private var back: some View { Button("Back") { setup.back() } }
+    private var back: some View {
+        Button("Back") {
+            cancelCheck()
+            setup.back()
+        }
+    }
     private var cancel: some View { Button("Cancel", action: close) }
+
+    /// Only the connection step shows the owner check. It must not wait where nobody sees it.
+    private func cancelCheck() {
+        guard let remote, let check = remote.ownerCheck?.checkID else { return }
+        Task { await remote.cancel(checkID: check) }
+    }
 
     private func openAccount() { router?.openSettings(section: SettingsSection.connect.rawValue) }
 }

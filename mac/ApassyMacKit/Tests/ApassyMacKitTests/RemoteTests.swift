@@ -134,7 +134,8 @@ import Testing
     (.connectFailed, "Apassy Connect did not accept this Mac.", .checkAgain),
     (.connectStarting, "Connecting…", nil),
     (.connectReconnecting, "Reconnecting…", nil),
-    (.connectCertificate, "No public address yet.", .useFunnel),
+    (.connectCertificate, "Getting a certificate…", nil),
+    (.connectNoAddress, "No public address yet.", .useFunnel),
 ] as [(FakeRemote.State, String, RemoteSnapshot.ConnectNote.Action?)])
 func RemoteConnectSaysWhyInOneLine(
     _ state: FakeRemote.State, _ line: String, _ action: RemoteSnapshot.ConnectNote.Action?
@@ -159,9 +160,10 @@ func RemoteConnectSaysWhyInOneLine(
     let json = #"{"available":true,"unlocked":true,"route_on":true,"starting":false,"running":true,"loaded":true,"address":"https://a.example.test/mcp","problem":null,"agents":[],"route":"connect","connect":{"available":true,"state":"on","why":null,"reason":null,"certificate":"the certificate is on its way"}}"#
     let waiting = try JSONDecoder().decode(RemoteSnapshot.self, from: Data(json.utf8))
     #expect(waiting.shownAddress == nil)
-    #expect(waiting.connectNote?.line == "No public address yet.")
-    #expect(waiting.connectNote?.help
-        == "Cloud agents need Tailscale Funnel for now. Connect says: the certificate is on its way.")
+    #expect(waiting.connectNote?.line == "Getting a certificate…")
+    #expect(waiting.connectNote?.action == nil, "An order that runs is no reason to leave Connect.")
+    #expect(FakeRemote.snapshot(.connectNoAddress).connectNote?.help
+        == "Cloud agents need Tailscale Funnel for now. Connect says: the certificate authority could not reach this Mac.")
 }
 
 @Test func RemoteSnapshotReadsTheReasonOfTheCore() throws {

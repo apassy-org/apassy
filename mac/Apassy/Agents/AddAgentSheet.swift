@@ -4,13 +4,15 @@ import SwiftUI
 struct AddAgentSheet: View {
     let model: AgentsModel
     var vault: String?
+    /// It stays here, so a look at the other place does not lose the steps.
+    @State private var online = OnlineAgentSetup()
 
     var body: some View {
         VStack(spacing: 0) {
             header
             switch model.addPlace {
             case .local: local
-            case .remote: OnlineAgentView(vault: vault) { Task { await model.dismissAdd() } }
+            case .remote: OnlineAgentView(setup: $online, vault: vault) { Task { await model.dismissAdd() } }
             }
         }
         .frame(width: DS.sheet, height: 500)

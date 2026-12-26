@@ -80,7 +80,7 @@ Set `APASSY_FAKE_DEVICES` to select what Settings › Devices can pair: `both`, 
 `slowStart` or `startFailed`.
 
 Set `APASSY_FAKE_REMOTE` to a state of remote access for Agents › Remote and the Add Agent sheet, for
-example `off`, `on`, `policy`, `notInstalled`, `connectCertificate` or `connectOffline`. With
+example `off`, `on`, `policy`, `notInstalled`, `connectNoAddress` or `connectOffline`. With
 `onThenAgent`, a synthetic agent connects after 20 seconds. The names are in `FakeRemote.State`.
 
 Quit the app when the check is complete. Remove the temporary build directory after the app and build tools stop.

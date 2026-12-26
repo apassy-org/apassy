@@ -12,18 +12,24 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
         /// A command or a message to paste into the app.
         public var copy: String?
         public var link: URL?
+        /// The details, for a tooltip.
+        public var help: String?
 
-        init(_ text: String, copy: String? = nil, link: URL? = nil) {
+        init(_ text: String, copy: String? = nil, link: URL? = nil, help: String? = nil) {
             self.text = text
+            self.help = help
             self.copy = copy
             self.link = link
         }
 
         /// The last step in each app: the match code protects against a request of someone else.
-        public static let approval = Step("In Apassy, allow the request only if it shows the code of the browser. You have 5 minutes.")
+        public static let approval = Step(
+            "Allow it in Apassy if the codes match.",
+            help: "Apassy and the browser show the same code. The request ends after 5 minutes."
+        )
         public static let install = Step("Install the Terminal commands of Apassy.")
         public static func run(_ commands: String) -> Step {
-            Step("Run these in Terminal. The last one shows the token once.", copy: commands)
+            Step("Run these in Terminal.", copy: commands, help: "The last one shows the token once.")
         }
     }
 
@@ -37,7 +43,7 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
 
     /// The lifetime of the fallback token. The command takes 1 to 365 days.
     public static let tokenDays = 90
-    public static let untested = "Not tested with Apassy yet. The app must support remote MCP with OAuth."
+    public static let untested = "Not tested with Apassy yet."
 
     public var id: String { rawValue }
 
@@ -55,7 +61,7 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
         case .chatGPT: "On the web, if your plan has custom MCP servers"
         case .hermes: "One command where Hermes runs"
         case .grokBot: "One message to the Bot"
-        case .other: "Any app with remote MCP and OAuth"
+        case .other: "Any app with remote MCP"
         }
     }
 
@@ -64,7 +70,7 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
         case .chatGPT:
             [Step("In Plugins, press + and choose Add custom MCP server.", link: URL(string: "https://chatgpt.com/plugins")),
              Step("Paste the address as Server URL and choose OAuth."),
-             Step("Create and install the plugin. Select it with @ in a chat.")]
+             Step("Create and install the plugin.", help: "Then select it with @ in a chat.")]
         case .hermes:
             [Step("Run this in a terminal where Hermes runs.",
                   copy: "hermes mcp add apassy --url \(Self.shellWord(address)) --auth oauth"),
@@ -74,21 +80,23 @@ public enum OnlineAgent: String, CaseIterable, Identifiable, Sendable {
              Step("Press Authorize.")]
         case .other:
             [Step("Add a remote MCP server with this address."),
-             Step("Choose OAuth and sign in. No client ID or secret.")]
+             Step("Choose OAuth and sign in.", help: "Leave the client ID and secret empty.")]
         }
     }
 
-    /// What can go wrong in this app. Nil when nothing is known.
-    public func caution(address: String) -> String? {
+    /// What is not confirmed, or can go wrong, in this app.
+    public func cautions(address: String) -> [Step] {
         switch self {
         case .chatGPT:
-            URLComponents(string: address)?.port.map { "It is not confirmed that ChatGPT accepts port \($0)." }
+            (URLComponents(string: address)?.port.map { [Step("Not confirmed: ChatGPT with port \($0).")] } ?? [])
+                + [Step("Not confirmed: custom plugins in Dots.", help: "Dots use the plugins of your ChatGPT account.")]
         case .hermes:
-            "Hermes on another computer: paste the full last address, with iss, back into Hermes."
+            [Step("Hermes on another computer: paste the last browser address back into Hermes.",
+                  help: "Paste the full address, with iss. The code and state alone are not enough.")]
         case .grokBot:
-            "Authorize can fail: Grok Bot can send a return address that Apassy refuses."
+            [Step("If Authorize fails, use a token.", help: "Grok Bot can send a return address that Apassy refuses.")]
         case .other:
-            "An app that needs its own client ID or secret cannot connect."
+            [Step("An app that needs its own client ID cannot use OAuth here.")]
         }
     }
 
@@ -137,6 +145,11 @@ public struct OnlineAgentSetup: Equatable, Sendable {
 
     public private(set) var step = Step.choosing
     public private(set) var agent = OnlineAgent.chatGPT
+    /// The address of the instructions. It stays while the copy of the core loads again.
+    public private(set) var address: String?
+    /// The new agent. With a token it comes before its app has the token, so the steps stay.
+    public private(set) var addedName: String?
+    public var usesToken = false
     /// The agents before the owner went to the app. Nil until a snapshot has them.
     private var known: Set<UInt64>?
     private var vault: String?
@@ -161,11 +174,12 @@ public struct OnlineAgentSetup: Equatable, Sendable {
 
     public mutating func back() {
         switch step {
-        case .connection: step = .choosing
-        case .instructions: step = .choosing
+        case .connection, .instructions: step = .choosing
         case .choosing, .added: return
         }
         known = nil
+        addedName = nil
+        usesToken = false
     }
 
     /// The address stopped while the owner read the instructions.
@@ -182,12 +196,14 @@ public struct OnlineAgentSetup: Equatable, Sendable {
             return
         }
         guard step == .instructions, let snapshot, snapshot.unlocked, snapshot.loaded else { return }
+        address = snapshot.shownAddress
         guard let known else {
             self.known = Set(snapshot.agents.map(\.id))
             return
         }
         if let new = snapshot.agents.filter({ !known.contains($0.id) }).max(by: { $0.id < $1.id }) {
-            step = .added(name: new.name)
+            addedName = new.name
+            if !usesToken { step = .added(name: new.name) }
         }
     }
 }

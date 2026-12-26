@@ -57,10 +57,11 @@ private let address = "https://mac.example.ts.net:8443/mcp"
 }
 
 @Test func onlineAgentSaysWhatIsNotConfirmed() {
-    #expect(OnlineAgent.chatGPT.caution(address: address)?.contains("8443") == true)
-    #expect(OnlineAgent.chatGPT.caution(address: "https://k7m2q4x3ca.node.example.test/mcp") == nil)
-    #expect(OnlineAgent.hermes.caution(address: address)?.contains("iss") == true)
-    #expect(OnlineAgent.grokBot.caution(address: address) != nil)
+    let chatGPT = OnlineAgent.chatGPT.cautions(address: address).map(\.text)
+    #expect(chatGPT == ["Not confirmed: ChatGPT with port 8443.", "Not confirmed: custom plugins in Dots."])
+    #expect(OnlineAgent.chatGPT.cautions(address: "https://k7m2q4x3ca.node.example.test/mcp").count == 1)
+    #expect(OnlineAgent.hermes.cautions(address: address).first?.help?.contains("iss") == true)
+    #expect(OnlineAgent.grokBot.cautions(address: address).count == 1)
     #expect(OnlineAgent.untested.hasPrefix("Not tested"))
 }
 
@@ -70,7 +71,7 @@ private let address = "https://mac.example.ts.net:8443/mcp"
 }
 
 @Test(arguments: [
-    FakeRemote.State.off, .starting, .loading, .notInstalled, .notConnected, .policy, .portTaken, .httpsPublic, .failed,
+    FakeRemote.State.unavailable, .locked, .connectNoAddress, .off, .starting, .loading, .notInstalled, .notConnected, .policy, .portTaken, .httpsPublic, .failed,
     .connectOff, .connectStarting, .connectCertificate, .connectReconnecting, .connectNoPlan, .connectNoAccount,
     .connectSignedOut, .connectOffline, .connectTooManyMacs, .connectOtherVault, .connectRemoved, .connectFailed,
 ])
@@ -115,6 +116,27 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     #expect(setup.step == .added(name: "Hermes Agent"))
 }
 
+@Test func onlineSetupKeepsTheStepsOfATokenAfterTheAgentAppears() {
+    var setup = OnlineAgentSetup(vault: "a")
+    setup.choose(.hermes)
+    setup.next(FakeRemote.snapshot(.on))
+    setup.usesToken = true
+    // The Terminal command makes the agent before the owner gives the token to the app.
+    setup.observe(FakeRemote.snapshot(.on, agents: [.init(id: 9, name: "Hermes Agent")]), vault: "a")
+    #expect(setup.step == .instructions)
+    #expect(setup.addedName == "Hermes Agent")
+    #expect(setup.address == address)
+}
+
+@Test func onlineSetupKeepsTheAddressWhileTheCopyLoads() {
+    var setup = OnlineAgentSetup(vault: "a")
+    setup.next(FakeRemote.snapshot(.on))
+    setup.observe(nil, vault: "a")
+    #expect(setup.address == address, "A session event is no lost address.")
+    setup.observe(FakeRemote.snapshot(.off), vault: "a")
+    #expect(setup.address == nil)
+}
+
 @Test func onlineSetupGoesBackToRepairALostAddress() {
     var setup = OnlineAgentSetup()
     setup.repairConnection()
@@ -127,7 +149,7 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
 }
 
 @Test @MainActor func connectWithoutAnAddressOffersFunnel() async {
-    let fake = await FakeRemote.transport(.connectCertificate)
+    let fake = await FakeRemote.transport(.connectNoAddress)
     let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
     defer { model.stop() }
     await model.reload()

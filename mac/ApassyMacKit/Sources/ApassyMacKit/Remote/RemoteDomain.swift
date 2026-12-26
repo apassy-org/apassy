@@ -33,6 +33,8 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
         public var reason: Reason? = nil
         /// Why agents cannot use the address yet.
         public var certificate: String? = nil
+        /// The text of the core while an order for the certificate runs.
+        public static let certificateOnItsWay = "the certificate is on its way"
 
         public enum Reason: String, Codable, CaseIterable, Sendable {
             case noAccount = "no_account"
@@ -129,7 +131,10 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
         case .connecting: return ConnectNote(line: "Connecting…")
         case .reconnecting: return ConnectNote(line: "Reconnecting…", help: connect.why)
         case .on where shownAddress == nil:
-            // Waiting does not help while Connect has no public addresses, so offer the other route.
+            if connect.certificate == Connect.certificateOnItsWay {
+                return ConnectNote(line: "Getting a certificate…", help: "The address appears when it arrives.")
+            }
+            // The order failed, or there is no name. Offer the route that works for cloud agents.
             let why = connect.certificate.map { "\(Self.funnelNeeded) Connect says: \($0)." }
             return ConnectNote(line: "No public address yet.", help: why ?? Self.funnelNeeded, action: .useFunnel)
         default: return nil

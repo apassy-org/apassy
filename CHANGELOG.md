@@ -6,7 +6,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Added
 
-- **Add a remote agent on the Mac:** Add Agent now has **This Mac** and **Remote**. Remote has steps for ChatGPT and Dots, Hermes Agent, Grok Bot and other apps with remote MCP and OAuth. It shows why this Mac has no public address and lets you copy the address when it works. These apps are not tested with Apassy yet.
+- **Add a remote agent on the Mac:** Add Agent now has **This Mac** and **Remote**. Remote has steps for ChatGPT and Dots, Hermes Agent, Grok Bot and other apps with remote MCP. It shows why this Mac has no public address and lets you copy the address when it works. These apps are not tested with Apassy yet.
 
 ### Fixed
 
