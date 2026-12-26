@@ -271,15 +271,6 @@ jobs:
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
 
-      # Temporary, for the check of the Add Agent sheet in the real app. Reverted before review.
-      - name: Pack the Debug app
-        run: ditto -c -k --keepParent "$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app" "$RUNNER_TEMP/apassy-next-debug.zip"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: apassy-next-debug
-          path: ${{ runner.temp }}/apassy-next-debug.zip
-          retention-days: 1
-
       - name: Check that a Rust change links Apassy Next again
         run: |
           binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
