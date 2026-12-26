@@ -44,7 +44,7 @@ public enum DemoVault {
         // Open with the passphrase kept, as a vault that the owner unlocked: a short trip to another
         // app suspends it and opens it again on return (the lock after five minutes still applies).
         try? await service.unlock(passphrase: passphrase, keep: true)
-        await addItems(to: service)
+        await addItems(to: service, now: now)
         await service.setQuestionsReportVaultScope(true)
         await service.setQuestions(enabled: true, questions: [runQuestion(now: now)], answerKey: answerKey)
         await service.setAccessRequests([
@@ -62,7 +62,9 @@ public enum DemoVault {
 
     /// The items that the demo adds to the preview items (GitHub with a one-time code, the Stripe
     /// and OpenAI keys, a database, an SSH key, Netflix, the Wi-Fi, and a conflict copy).
-    private static func addItems(to service: PreviewVaultService) async {
+    private static func addItems(to service: PreviewVaultService, now: Date) async {
+        let hour: Int64 = 3600
+        let at = Int64(now.timeIntervalSince1970)
         let personal = PreviewOrganize.FolderID.personal
         let shop = ItemDraft(
             title: "Example Shop", kind: .login, notes: "Synthetic account of the demo.", tags: ["home"],
@@ -84,8 +86,9 @@ public enum DemoVault {
                 .named("password", "synthetic-older-Netflix", secret: true),
                 .detail("Website", "https://www.netflix.com", secret: false),
             ])
-        for draft in [shop, note, duplicate] {
+        for (draft, hours) in [(shop, 26), (note, 50), (duplicate, 24 * 90)] as [(ItemDraft, Int64)] {
             if let saved = try? await service.save(id: nil, revision: nil, draft: draft) {
+                await service.setTimes(id: saved.id, addedAt: at - hours * hour, usedAt: nil)
                 try? await service.setItemFolder(id: saved.id, folder: personal)
             }
         }
@@ -95,6 +98,7 @@ public enum DemoVault {
             userHandle: Data("demo-owner".utf8), clientDataHash: Data(SHA256.hash(data: Data("demo".utf8))),
             algorithms: [PasskeyAlgorithm.es256], excluded: [], attach: nil, title: "Demo passkey")
         if let created = try? await service.passkeyRegister(registration) {
+            await service.setTimes(id: created.id, addedAt: at - 5 * hour, usedAt: nil)
             try? await service.setItemFolder(id: created.id, folder: personal)
         }
     }

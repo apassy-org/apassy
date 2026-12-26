@@ -61,7 +61,7 @@ final class VaultTabsUITests: XCTestCase {
         app.buttons["New Credential"].tap()
         // LabeledContent combines the visible label and the menu's accessible label.
         let inheritedFolder = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folder,", "Acme › Billing")
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folder,", "Acme / Billing")
         ).firstMatch
         XCTAssertTrue(inheritedFolder.waitForExistence(timeout: 5))
         app.buttons["Login"].tap()
@@ -76,19 +76,22 @@ final class VaultTabsUITests: XCTestCase {
 
         assertItemDetail(app, title: title, username: username)
         let folder = app.buttons.matching(
-            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme › Billing")
+            NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folders", "Acme / Billing")
         ).firstMatch
         XCTAssertTrue(app.buttons["Move…"].exists)
-        // The folder row is on the first screen of the detail. No swipe: scrolling down minimizes
-        // the tab bar (`tabBarMinimizeBehavior(.onScrollDown)`), and Search is tapped next.
+        // The folder row is on the first screen of the detail.
         XCTAssertTrue(
             folder.waitForExistence(timeout: 5), "The saved credential must retain its inherited Billing destination")
 
+        // The detail has the whole screen: the tabs are back with the list.
+        XCTAssertFalse(app.tabBars.firstMatch.isHittable)
+        app.goBack()
         let searchTab = app.tabBars.buttons["Search"]
+        XCTAssertTrue(searchTab.waitForExistence(timeout: 5))
         // A scroll may have minimized the tab bar; a swipe down brings the full bar back.
         if !searchTab.isHittable { app.swipeDown() }
         searchTab.tap()
-        let search = app.searchFields.firstMatch
+        let search = app.librarySearchField
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
         search.typeText(username)
@@ -159,7 +162,7 @@ final class VaultTabsUITests: XCTestCase {
         }
         XCTAssertFalse(app.showsSearchField, "Vault, before a pull")
         app.tabBars.buttons["Requests"].tap()
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5))
         app.swipeDown()
         XCTAssertFalse(app.showsSearchField, "Requests")
         app.tabBars.buttons["Agents"].tap()
@@ -171,29 +174,132 @@ final class VaultTabsUITests: XCTestCase {
     /// The Search tab searches the vault, and opens without the keyboard.
     func testSearchTabFindsAnItem() {
         let app = launch(["-ApassyOpen", "search"])
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 15))
         XCTAssertEqual(app.keyboards.count, 0)
         XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists)
+        XCTAssertFalse(app.buttons["library.search.done"].exists, "Done is only for a field in use")
         field.tap()
         field.typeText("stripe")
+        XCTAssertTrue(app.buttons["library.type"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["search.count"].exists)
         XCTAssertTrue(app.row("Stripe live key").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.row("OpenAI").waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Recently added"].exists)
+        // "Done" ends the search and stays on the tab.
+        app.buttons["library.search.done"].tap()
+        XCTAssertTrue(app.staticTexts["Recently added"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.row("OpenAI").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["library.search.done"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["library.type"].exists)
+        XCTAssertTrue(app.tabBars.buttons["Search"].isSelected)
+        XCTAssertTrue(field.exists)
+    }
+
+    /// Before a word is typed: the three newest items, then the three used last, and nothing else.
+    func testSearchTabStartsWithRecentItems() {
+        let app = launch(["-ApassyOpen", "search"])
+        let added = app.staticTexts["Recently added"]
+        let used = app.staticTexts["Recently used"]
+        XCTAssertTrue(added.waitForExistence(timeout: 15))
+        XCTAssertTrue(used.exists)
+        assertOrder([
+            added, app.row("OpenAI"), app.row("Deploy key"), app.row("Wi-Fi at home"),
+            used, app.row("Stripe live key"), app.row("Production Postgres"), app.row("GitHub"),
+        ])
+        XCTAssertFalse(app.row("Netflix").exists)
+        XCTAssertFalse(app.buttons["library.type"].exists)
+        XCTAssertFalse(app.buttons["Refresh"].exists)
+        XCTAssertFalse(app.buttons["New Credential"].exists)
+        XCTAssertFalse(app.buttons["vault.selector"].exists)
+    }
+
+    /// A copied secret is the last used one at once.
+    func testCopiedSecretIsTheLastUsed() {
+        let app = launch(["-ApassyOpen", "search"])
+        let used = app.staticTexts["Recently used"]
+        XCTAssertTrue(used.waitForExistence(timeout: 15))
+        app.row("OpenAI").press(forDuration: 1)
+        let copy = app.buttons["Copy token"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        copy.tap()
+        // The Simulator has no Face ID, so the app asks for the passphrase.
+        app.typeVaultPassphrase(PreviewVaultID.passphrase)
+
+        // OpenAI is in both sections now, and GitHub left the second one.
+        XCTAssertTrue(app.row("GitHub").waitForNonExistence(timeout: 10))
+        assertOrder([app.row("OpenAI"), used, app.row("Stripe live key"), app.row("Production Postgres")])
+        let rows = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "OpenAI")).allElementsBoundByIndex
+        let place = used.frame.maxY...app.row("Stripe live key").frame.minY
+        XCTAssertTrue(rows.contains { place.contains($0.frame.midY) }, "OpenAI is not the first of Recently used")
+    }
+
+    /// Each element is below the one before it.
+    private func assertOrder(_ elements: [XCUIElement], line: UInt = #line) {
+        for (index, element) in elements.enumerated() {
+            XCTAssertTrue(element.waitForExistence(timeout: 5), "\(index)", line: line)
+            guard index > 0 else { continue }
+            XCTAssertGreaterThan(element.frame.minY, elements[index - 1].frame.minY, element.label, line: line)
+        }
+    }
+
+    /// The largest text: nothing of the start of Search is out of reach.
+    func testSearchTabAtTheLargestText() {
+        let app = launch([
+            "-ApassyOpen", "search", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        XCTAssertTrue(app.librarySearchField.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Recently added"].waitForExistence(timeout: 5))
+        let settings = app.buttons["Settings"]
+        XCTAssertTrue(settings.isHittable)
+        keepScreenshot(app, "search-largest-text")
+        let last = app.row("Production Postgres")
+        app.stepDown(to: last)
+        XCTAssertTrue(app.canTap(last))
+        XCTAssertLessThanOrEqual(last.frame.maxX, app.frame.maxX)
+    }
+
+    /// Settings is at the top left of Agents and of Search too, and not on a page above them.
+    func testSettingsOpensFromAgentsAndSearch() {
+        let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
+        XCTAssertTrue(currentMac(app, "Mac mini").waitForExistence(timeout: 15))
+        assertSettingsOpens(app)
+        keepScreenshot(app, "agents-settings")
+        app.tabBars.buttons["Search"].tap()
+        XCTAssertTrue(app.staticTexts["Recently added"].waitForExistence(timeout: 5))
+        assertSettingsOpens(app)
+        app.row("OpenAI").tap()
+        let page = app.navigationBars["Item details"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        XCTAssertFalse(page.buttons["Settings"].exists)
+    }
+
+    private func assertSettingsOpens(_ app: XCUIApplication, line: UInt = #line) {
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), line: line)
+        XCTAssertLessThan(settings.frame.midX, app.frame.width / 3, line: line)
+        settings.tap()
+        let sheet = app.navigationBars["Settings"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5), line: line)
+        sheet.buttons["Done"].tap()
+        XCTAssertTrue(sheet.waitForNonExistence(timeout: 5), line: line)
     }
 
     /// Requests offers the next useful action without empty Suggestions sections.
     func testRequestsWithoutConnectionOffersConnect() {
         let app = launch(["-ApassyOpen", "decisions"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
-        XCTAssertTrue(app.segmentedControls.buttons["History"].exists)
+        XCTAssertEqual(app.segmentedControls.count, 0, "Requests is one list")
+        XCTAssertFalse(app.staticTexts["No requests waiting"].exists, "One empty state, not two")
     }
 
-    /// TestFlight feedback 0.5.6: an unlocked vault without relay requests is off in History, not locked.
+    /// TestFlight feedback 0.5.6: an unlocked vault without relay requests is off, not locked.
     func testHistoryOfAnOpenVaultWithoutRelaySaysOffNotLocked() {
         let app = launch(["-ApassyOpen", "decisions"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
-        app.segmentedControls.buttons["History"].tap()
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         let off = app.staticTexts["Requests are off for Personal"].waitForExistence(timeout: 5)
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "history-off"
@@ -232,12 +338,19 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(firstCredential.isHittable, "The root must show a credential before scrolling")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Watchtower")).firstMatch.exists)
         XCTAssertTrue(app.row("Acme, Folder").exists, "Folders are rows of the same list")
-        let credential = app.button(containing: "Stripe live key", "Acme › Billing")
+        let credential = app.button(containing: "Stripe live key", "Acme / Billing")
         for _ in 0..<4 where !credential.exists { app.swipeUp() }
         XCTAssertTrue(credential.exists)
         XCTAssertTrue(app.buttons["New Credential"].exists)
-        app.buttons["Folders and tools"].tap()
+        // The bar has Settings, the vaults, Refresh, and New Credential only; the folders and the tools are
+        // one row of Settings, which opens them on the Vault tab.
+        XCTAssertFalse(app.buttons["Folders and tools"].exists)
+        app.buttons["Settings"].tap()
+        let tools = app.buttons["Folders and tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        tools.tap()
         XCTAssertTrue(app.navigationBars["Folders and tools"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
         XCTAssertTrue(app.buttons["Watchtower"].exists)
     }
 
@@ -297,7 +410,7 @@ final class VaultTabsUITests: XCTestCase {
         app.buttons["Cancel"].tap()
         XCTAssertTrue(folderBar.waitForExistence(timeout: 5))
         app.tabBars.buttons["Search"].tap()
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(app.keyboards.count, 0, "The tab must open without the keyboard")
         XCTAssertFalse(app.navigationBars.staticTexts["Search"].exists)
@@ -305,6 +418,7 @@ final class VaultTabsUITests: XCTestCase {
         captureHeader(app, "compact-search-empty")
         field.tap()
         field.typeText("stripe")
+        XCTAssertTrue(app.buttons["library.type"].waitForExistence(timeout: 5), "The results")
         let item = app.row("Stripe live key")
         XCTAssertTrue(item.waitForExistence(timeout: 5))
         captureHeader(app, "compact-search-results")
@@ -368,10 +482,11 @@ final class VaultTabsUITests: XCTestCase {
     /// questions, and the vault on screen stays.
     func testLockedVaultOpensItsQuestions() {
         let app = launch(["-ApassyOpen", "decisions", "-ApassyPreviewDecisions", "locked"])
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         let unlock = app.buttons["Unlock Family"]
-        for _ in 0..<6 where !unlock.isHittable { app.swipeUp() }
+        app.scroll(to: unlock)
         XCTAssertTrue(unlock.exists)
+        XCTAssertFalse(app.staticTexts["Family is locked"].exists, "A locked vault has one row")
         XCTAssertTrue(app.staticTexts["Family is locked. Unlock to see its questions."].exists)
         let family = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Home router"))
         XCTAssertFalse(family.firstMatch.exists)

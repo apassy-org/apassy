@@ -364,6 +364,60 @@ fn other_sync_team(conn: &Connection, except: &str) -> VaultResult<Option<String
         .map(|m| m.team_id))
 }
 
+/// Delete the membership whose device key is exactly `public_key`, inside the caller's
+/// transaction: a new pairing replaces it. Only a questions-only membership goes; anything
+/// else is `InvalidInput`. The caller proved that the key was removed.
+pub(super) fn delete_removed_membership(conn: &Connection, public_key: &[u8]) -> VaultResult<()> {
+    let questions = BTreeSet::from([MembershipPurpose::Questions]);
+    let found = load_memberships(conn, None)?
+        .into_iter()
+        .find(|membership| membership.public_key == public_key)
+        .filter(|membership| membership.purposes == questions)
+        .ok_or_else(|| err(VaultErrorKind::InvalidInput))?;
+    conn.execute(
+        "DELETE FROM relay_membership WHERE team_id = ?1 AND public_key = ?2",
+        (&found.team_id, public_key),
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// Insert the new `membership`, inside the caller's transaction, with the checks of
+/// [`Vault::add_relay_membership`].
+fn insert_membership(conn: &Connection, membership: &RelayMembership) -> VaultResult<()> {
+    if !membership.is_valid() || membership.purposes.is_empty() {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    let device_id =
+        i64::try_from(membership.device_id).map_err(|_| err(VaultErrorKind::InvalidInput))?;
+    let now = to_sql_time(now_unix())?;
+    if !load_memberships(conn, Some(&membership.team_id))?.is_empty()
+        || (membership.purposes.contains(&MembershipPurpose::Sync)
+            && other_sync_team(conn, &membership.team_id)?.is_some())
+    {
+        return Err(err(VaultErrorKind::AlreadyExists));
+    }
+    conn.execute(
+        "INSERT INTO relay_membership
+             (team_id, relay_url, device_id, public_key, key_pkcs8, purposes, created_at,
+              pin, alt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            membership.team_id,
+            membership.relay_url,
+            device_id,
+            membership.public_key,
+            membership.key_pkcs8.as_slice(),
+            purposes_json(&membership.purposes),
+            now,
+            membership.pin,
+            alt_json(&membership.alt),
+        ],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
 /// A device UUID, a shared vault UUID, or a home UUID: 1 to [`MAX_UUID_BYTES`] ASCII
 /// letters, digits, and hyphens.
 fn valid_uuid(uuid: &str) -> bool {
@@ -848,40 +902,30 @@ impl Vault {
     /// - `AlreadyExists`: the team has a membership, or the purpose `sync` is on another
     ///   team.
     pub fn add_relay_membership(&mut self, membership: &RelayMembership) -> VaultResult<()> {
-        if !membership.is_valid() || membership.purposes.is_empty() {
-            return Err(err(VaultErrorKind::InvalidInput));
-        }
-        let device_id =
-            i64::try_from(membership.device_id).map_err(|_| err(VaultErrorKind::InvalidInput))?;
-        let now = to_sql_time(now_unix())?;
-        let conn = self.conn_mut()?;
-        let tx = conn
+        let tx = self
+            .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        if !load_memberships(&tx, Some(&membership.team_id))?.is_empty()
-            || (membership.purposes.contains(&MembershipPurpose::Sync)
-                && other_sync_team(&tx, &membership.team_id)?.is_some())
-        {
-            return Err(err(VaultErrorKind::AlreadyExists));
-        }
-        tx.execute(
-            "INSERT INTO relay_membership
-                 (team_id, relay_url, device_id, public_key, key_pkcs8, purposes, created_at,
-                  pin, alt)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            rusqlite::params![
-                membership.team_id,
-                membership.relay_url,
-                device_id,
-                membership.public_key,
-                membership.key_pkcs8.as_slice(),
-                purposes_json(&membership.purposes),
-                now,
-                membership.pin,
-                alt_json(&membership.alt),
-            ],
-        )
-        .map_err(storage)?;
+        insert_membership(&tx, membership)?;
+        tx.commit().map_err(storage)
+    }
+
+    /// Put `membership` in the place of the questions-only membership whose device key is
+    /// exactly `removed_key`, of the same team or of another one, in one transaction. The
+    /// caller proved that this key was removed (its tombstone in this vault, or the answer
+    /// of its relay). `InvalidInput`: another key, or a membership with another purpose.
+    /// After an error the old membership stays.
+    pub fn replace_removed_membership(
+        &mut self,
+        removed_key: &[u8],
+        membership: &RelayMembership,
+    ) -> VaultResult<()> {
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        delete_removed_membership(&tx, removed_key)?;
+        insert_membership(&tx, membership)?;
         tx.commit().map_err(storage)
     }
 

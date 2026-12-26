@@ -120,7 +120,7 @@ struct NewCredentialModelTests {
         let paste = model(service, folder: billing)
         await paste.loadFolders()
         #expect(paste.folder == billing)
-        #expect(paste.folderLabel == "Acme › Billing")
+        #expect(paste.folderLabel == "Acme / Billing")
         paste.text = Paste.env
         await paste.detectNow()
         paste.setTitle("  Billing Stripe  ", row: 0)
@@ -284,7 +284,7 @@ struct NewCredentialModelTests {
         #expect(choices.map(\.name) == ["No folder", "Acme", "Billing", "Personal"])
         #expect(choices.map(\.depth) == [0, 0, 1, 0])
         #expect(choices.first?.id == nil)
-        #expect(FolderMenu.label(folders, billing) == "Acme › Billing")
+        #expect(FolderMenu.label(folders, billing) == "Acme / Billing")
         #expect(FolderMenu.label(folders, nil) == "No folder")
     }
 }

@@ -16,7 +16,7 @@ struct ConnectQuestionsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            R9Form {
                 switch model.attach {
                 case nil, .failed:
                     Section {
@@ -24,7 +24,7 @@ struct ConnectQuestionsView: View {
                             .textInputAutocapitalization(.words)
                             .autocorrectionDisabled()
                     } header: {
-                        Text("Name of this iPhone")
+                        R9SectionHeader("Name of this iPhone")
                     } footer: {
                         Text(
                             JoinModel.deviceNameProblem(model.deviceName)
@@ -63,7 +63,7 @@ struct ConnectQuestionsView: View {
                             .font(.largeTitle.bold())
                             .frame(maxWidth: .infinity)
                     } header: {
-                        Text("Your Mac shows these words")
+                        R9SectionHeader("Your Mac shows these words")
                     } footer: {
                         Text("Confirm on the Mac only when it shows all the same words. Keep that screen open while Apassy transfers the connection keys.")
                         if let notice = model.attachNotice { Text(notice).foregroundStyle(R9.warn) }
@@ -82,7 +82,7 @@ struct ConnectQuestionsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle("Connect this iPhone")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -117,6 +117,7 @@ struct ConnectQuestionsView: View {
                 if step == .companion || model.handsOn { dismiss() }
             }
         }
+        .r9Sheet()
     }
 }
 
@@ -251,7 +252,7 @@ struct RequestsNotificationSettings: View {
                 Text(pending).font(.footnote).foregroundStyle(R9.mut)
             }
         } header: {
-            Text("Notifications")
+            R9SectionHeader("Notifications")
         } footer: {
             Text("Alerts say only “A question is waiting”. Apple receives no request, vault, or agent details. An alert opens the Requests list. Registration does not guarantee delivery.")
         }

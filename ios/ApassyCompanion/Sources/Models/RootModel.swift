@@ -202,7 +202,7 @@ final class RootModel {
     private func prepareCompanion(code: String) -> String? {
         guard case .pairing(let model) = companion.phase else {
             return
-                "This iPhone is already paired with a Mac on Wi-Fi. To answer another Mac, on that Mac open Apassy › Settings › Devices › Add a Device…"
+                "This iPhone is already paired with a Mac on Wi-Fi. To answer another Mac, on that Mac open Apassy › Settings › Devices › Add Device…"
         }
         return model.receiveCode(code)
     }
@@ -266,7 +266,7 @@ final class RootModel {
     }
 
     /// "Approve agent runs" on the welcome. Approvals reach an iPhone through a vault on it: the
-    /// code of "Add an iPhone or a Mac…" in Settings > Devices of the Mac adds the vault of a Mac
+    /// code of "Add Device…" in Settings > Devices of the Mac adds the vault of a Mac
     /// that syncs through the relay, with its approvals. The Wi-Fi pairing of the companion has no
     /// new codes on the Mac (ADR 0028), so it is no longer a way in.
     func approveOnly() {
@@ -277,7 +277,7 @@ final class RootModel {
 
     // MARK: One way in
 
-    /// The flow that takes the code of "Add a Device…" on the Mac, instead of a Wi-Fi pairing: the
+    /// The flow that takes the code of "Add Device…" on the Mac, instead of a Wi-Fi pairing: the
     /// Mac makes no new Wi-Fi codes (ADR 0028). `code` is a device link or a Connect code that the
     /// Wi-Fi scanner read, or nil for "Connect this iPhone" of its welcome.
     ///
@@ -474,6 +474,10 @@ final class RootModel {
     /// covered is still there when the owner opens the move again.
     private func makeTransfer(vault: VaultModel) -> VaultTransferService? {
         guard let core = vault.service as? any VaultTransferCore else { return nil }
+        #if DEBUG && targetEnvironment(simulator)
+            // The preview reviews a move for the pictures of the design scenes only.
+            if vault.service is PreviewVaultService, !DesignScenes.isOn { return nil }
+        #endif
         let world = world
         let gone = VaultError(.locked, "The vault is locked.")
         return VaultTransferService(
@@ -503,6 +507,10 @@ final class RootModel {
             let empty = arguments.contains("-ApassyPreviewEmpty")
             SharedContainer.defaults.set(preview || empty, forKey: "ApassyPreviewVault")
             if empty { return PreviewVaultService(empty: true) }
+            #if DEBUG
+                if preview { PreviewAppearance.follow() }
+                if preview, DesignScenes.isOn { return DesignScenes.service() }
+            #endif
             if preview {
                 return PreviewVaultService(empty: false, unlocked: arguments.contains("-ApassyPreviewUnlocked"))
             }

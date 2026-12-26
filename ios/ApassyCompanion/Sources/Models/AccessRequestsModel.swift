@@ -113,6 +113,8 @@ final class AccessRequestsModel {
       && date.timeIntervalSince1970 < Double(request.card.expires_at)
       && !sent.contains(request.id) && busy != request.id
   }
+  /// An answer of this iPhone reached the relay: the request waits for the Mac, not for the owner.
+  func isSent(_ request: RelayAccessRequest) -> Bool { sent.contains(request.id) }
   func statusText(_ request: RelayAccessRequest, at date: Date) -> String? {
     if let sent = sentDates[request.id],
       date.timeIntervalSince(sent) >= 60

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use super::funnel::tests::{FakeCli, serve_443_only};
 use super::master_key::tests::FakeKeys;
-use super::tests::{FakeBackend, FakeState, PASS, synthetic_vault};
-use super::{MoveState, Node, NodeOptions, tailnet};
+use super::tests::{FakeBackend, FakeState, PASS, registering_setup, synthetic_vault};
+use super::{MoveState, Node, NodeOptions, PublicRoute, tailnet};
 use crate::broker::SharedVault;
 use crate::broker::approvals::ApprovalQueue;
 use crate::broker::decide::BrokerContext;
@@ -19,7 +19,7 @@ use crate::broker::http::TlsClient;
 use crate::broker::prompts::PromptStore;
 use crate::relay::membership::questions_membership;
 use crate::sync::{DeviceKey, RelayUrl};
-use crate::vault::{MembershipPurpose, TrustedDeviceKind, Vault};
+use crate::vault::{MembershipPurpose, RelayMembership, TrustedDeviceKind, Vault};
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -93,6 +93,340 @@ impl Fixture {
     fn start(&self) {
         self.node.start(&self.vault, self.broker.clone()).unwrap();
     }
+
+    fn tailscale(&self, on: bool) {
+        self.node
+            .test_tailnet_off
+            .store(!on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn devices_wanted(&self) -> bool {
+        self.with_vault(|vault| self.node.devices_wanted(vault))
+    }
+
+    /// An iPhone in the team of `team`: its trusted device row.
+    fn add_phone(&self, team: &RelayMembership) -> String {
+        let phone = DeviceKey::generate().unwrap();
+        let answer = DeviceKey::generate().unwrap();
+        let uuid = crate::relay::membership::new_device_uuid().unwrap();
+        self.with_vault(|vault| {
+            vault
+                .register_trusted_device(
+                    &uuid,
+                    "Synthetic iPhone",
+                    TrustedDeviceKind::Iphone,
+                    phone.public_key(),
+                    Some(answer.public_key()),
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(&uuid, &team.team_id, 2)
+                .unwrap();
+        });
+        uuid
+    }
+
+    /// The running node serves devices through Connect, and nothing public.
+    fn assert_devices_only(&self) {
+        let running = super::lock(&self.node.running);
+        let running = running.as_ref().expect("the node runs");
+        assert!(running.tunnel.is_some() && !running.connect_agents);
+        assert_eq!(running.connect_origin, None);
+        assert!(running.connect_targets.device.is_some());
+        assert_eq!(running.connect_targets.public, None);
+    }
+}
+
+/// The tunnel serves the paired devices of this node while remote access of agents is
+/// off: for another device in the team, for a pairing in progress, and never without a
+/// Connect account or for an empty team.
+#[test]
+fn the_tunnel_runs_for_a_paired_device_or_a_pairing_only() {
+    let fx = fixture();
+    fx.start();
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert!(!fx.devices_wanted(), "no account");
+    fx.node.set_connect(Some(registering_setup()));
+    assert!(!fx.devices_wanted(), "an empty team");
+    fx.node.stop();
+    fx.start();
+    assert!(fx.node.connect_status().tunnel.is_none());
+
+    // A pairing opens it, also a second one, and the last end closes it.
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let first = fx.node.hold_pairing(epoch);
+    let second = fx.node.hold_pairing(epoch);
+    drop(first);
+    assert!(fx.devices_wanted());
+    drop(second);
+    assert!(!fx.devices_wanted());
+    // A hold of another vault session is none.
+    let other = fx.node.hold_pairing([7; 32]);
+    assert!(!fx.devices_wanted());
+    drop(other);
+
+    // An iPhone in the team keeps it, with the route of the agents off.
+    let uuid = fx.add_phone(&team);
+    assert!(fx.devices_wanted());
+    fx.node.stop();
+    fx.start();
+    fx.assert_devices_only();
+    let status = fx.node.connect_status();
+    assert!(status.devices && !status.on);
+    assert_eq!(fx.state().public_listen, None);
+    assert_eq!(fx.node.status(&fx.vault).url, None);
+    #[cfg(feature = "host")]
+    assert_eq!(fx.node.remote_mcp_url(), None);
+    fx.node.stop();
+
+    // The same beside Funnel: agents reach the node through Funnel only.
+    fx.with_vault(|vault| vault.set_cloud_route_on(true).unwrap());
+    fx.start();
+    fx.assert_devices_only();
+    assert!(fx.state().public_listen.is_some());
+    assert!(fx.state().public_origins.is_empty());
+    assert!(fx.state().public_url.starts_with("https://mac.example"));
+    fx.node.stop();
+    fx.with_vault(|vault| vault.set_cloud_route_on(false).unwrap());
+
+    // The iPhone was removed: the node runs until it revoked the iPhone.
+    fx.with_vault(|vault| vault.remove_trusted_device_and_rotate(&uuid).unwrap());
+    assert!(fx.devices_wanted());
+    fx.with_vault(|vault| {
+        vault
+            .confirm_relay_revocation(&uuid, &team.team_id, 2)
+            .unwrap()
+    });
+    assert!(!fx.devices_wanted());
+    // Locked: nothing.
+    fx.add_phone(&team);
+    fx.with_vault(|vault| vault.lock().unwrap());
+    assert!(!fx.devices_wanted());
+}
+
+/// The origin of a team is the identity of its devices: it stays while Tailscale goes and
+/// comes back, and the node takes the Tailscale route by itself when it is back.
+#[test]
+fn a_team_keeps_its_origin_while_tailscale_goes_and_comes_back() {
+    let fx = fixture();
+    fx.node.set_connect(Some(registering_setup()));
+    fx.start();
+    let origin = fx.origin();
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    fx.add_phone(&team);
+    fx.node.stop();
+
+    fx.tailscale(false);
+    fx.start();
+    assert!(!fx.node.tailnet_running());
+    assert_eq!(fx.node.pairing_origin().as_deref(), Some(origin.as_str()));
+    fx.assert_devices_only();
+    assert!(!fx.node.maintain(), "Tailscale is still off");
+    assert!(fx.node.is_running());
+    let same = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert_eq!((same.team_id, same.pin), (team.team_id, team.pin.clone()));
+
+    fx.tailscale(true);
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let hold = fx.node.hold_pairing(epoch);
+    assert!(!fx.node.maintain(), "not during a pairing");
+    drop(hold);
+    assert!(fx.node.maintain(), "the node starts again with Tailscale");
+    fx.start();
+    assert!(fx.node.tailnet_running());
+    assert_eq!(fx.node.node_origin().as_deref(), Some(origin.as_str()));
+    assert_eq!(fx.node.status(&fx.vault).tailnet.pin, team.pin);
+    assert!(fx.node.connect_status().devices);
+    fx.node.stop();
+
+    // A pairing code takes Tailscale at once.
+    #[cfg(feature = "host")]
+    {
+        fx.tailscale(false);
+        fx.start();
+        fx.node.take_tailnet();
+        assert!(fx.node.is_running(), "Tailscale is still off");
+        fx.tailscale(true);
+        fx.node.take_tailnet();
+        assert!(!fx.node.is_running());
+        fx.start();
+        fx.node.take_tailnet();
+        assert!(fx.node.tailnet_running(), "the node has the route");
+        fx.node.stop();
+    }
+
+    // Without a Connect account a missing Tailscale still fails the start.
+    fx.node.set_connect(None);
+    fx.tailscale(false);
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "no_tailscale");
+}
+
+/// A Mac without Tailscale pairs through Connect: the origin is the public name with the
+/// node port, the vault keeps it, and it stays when Tailscale comes.
+#[test]
+fn a_team_made_through_connect_alone_keeps_its_origin_with_tailscale() {
+    let fx = fixture();
+    fx.node.set_connect(Some(registering_setup()));
+    fx.tailscale(false);
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "no_tailscale", "nothing needs Connect yet");
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let hold = fx.node.hold_pairing(epoch);
+    fx.start();
+    let origin = format!("https://aaaaaaaaaa.node.example.test:{}", fx.port);
+    assert_eq!(fx.node.pairing_origin().as_deref(), Some(origin.as_str()));
+    assert_eq!(
+        fx.with_vault(|vault| vault.cloud_node_setting().unwrap().node_origin),
+        Some(origin.clone())
+    );
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert_eq!(team.relay_url, origin);
+    fx.add_phone(&team);
+    drop(hold);
+    fx.tailscale(true);
+    assert!(fx.node.maintain());
+    fx.start();
+    assert_eq!(fx.node.node_origin().as_deref(), Some(origin.as_str()));
+    let status = fx.node.status(&fx.vault);
+    assert_eq!(status.tailnet.questions_team, Some(team.team_id));
+    assert!(
+        status
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("Tailscale address")),
+        "a name is no address that changed: {:?}",
+        status.warnings
+    );
+    fx.node.stop();
+}
+
+/// A team belongs to this node when it has the pin of its certificate, also when an
+/// earlier build kept another origin in the vault; its origin is never overwritten.
+#[test]
+fn a_team_with_the_pin_of_this_node_is_its_own_and_keeps_the_origin() {
+    let fx = fixture();
+    fx.start();
+    let origin = fx.origin();
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    fx.node.stop();
+    let other = free_port();
+    fx.with_vault(|vault| {
+        vault
+            .set_cloud_node_origin(Some(&format!("https://127.0.0.1:{other}")))
+            .unwrap();
+        vault.set_cloud_tailnet_port(Some(other)).unwrap();
+    });
+    let own = |fx: &Fixture| {
+        fx.with_vault(|vault| fx.node.own_questions_team(vault))
+            .map(|team| team.team_id)
+    };
+    assert_eq!(own(&fx), Some(team.team_id.clone()));
+    fx.start();
+    assert_eq!(fx.node.node_origin().as_deref(), Some(origin.as_str()));
+    let status = fx.node.status(&fx.vault);
+    assert_eq!(
+        status.tailnet.bound,
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, other))]
+    );
+    assert_eq!(
+        fx.with_vault(|vault| vault.cloud_node_setting().unwrap().node_origin),
+        Some(origin)
+    );
+    assert!(
+        status
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("If an iPhone cannot connect, pair it again.")),
+        "{:?}",
+        status.warnings
+    );
+    let again = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert_eq!(again.team_id, team.team_id);
+    fx.node.stop();
+
+    // A team of another node is not this Mac's.
+    fx.with_vault(|vault| {
+        vault
+            .set_membership_trust(
+                &team.team_id,
+                Some(&crate::net::pin::Pin::of_certificate(b"another node").text()),
+                &[],
+            )
+            .unwrap();
+        vault
+            .set_cloud_node_origin(Some("https://100.64.0.9:8444"))
+            .unwrap();
+    });
+    assert_eq!(own(&fx), None);
+}
+
+/// The node lost its directory: a new team takes the place of the one in the vault in one
+/// step, and the vault never names a team that this Mac is not in.
+#[test]
+fn a_node_that_lost_its_team_makes_a_new_one_without_a_conflict() {
+    let fx = fixture();
+    fx.start();
+    let first = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    fx.state().teams.retain(|team| *team != first.team_id);
+    let second = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert_ne!(second.team_id, first.team_id);
+    fx.with_vault(|vault| {
+        let kept = questions_membership(vault).unwrap().unwrap();
+        assert_eq!(kept.team_id, second.team_id);
+        assert_eq!(
+            vault.questions_team().unwrap(),
+            Some(second.team_id.clone())
+        );
+        assert!(vault.relay_membership(&first.team_id).unwrap().is_none());
+    });
+    fx.node.stop();
+}
+
+/// The agents' side of the tunnel opens for the owner's choice only, beside the devices.
+#[test]
+fn the_agents_route_adds_the_public_side_to_the_tunnel() {
+    let fx = fixture();
+    fx.node.set_connect(Some(registering_setup()));
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    fx.with_vault(|vault| vault.set_cloud_route_on(true).unwrap());
+    fx.start();
+    {
+        let running = super::lock(&fx.node.running);
+        let running = running.as_ref().unwrap();
+        assert!(running.connect_agents);
+        assert!(running.connect_targets.public.is_some());
+        assert_eq!(
+            running.connect_origin.as_deref(),
+            Some("https://aaaaaaaaaa.node.example.test")
+        );
+    }
+    assert!(!fx.node.maintain());
+    fx.node.stop();
 }
 
 fn local_route(origin: &str) -> Option<SocketAddr> {
@@ -267,7 +601,7 @@ fn after_a_certificate_replacement_the_team_and_its_links_take_the_new_pin() {
     assert_eq!(again.pin.as_deref(), Some(new_pin.as_str()));
     let kept = fx.with_vault(|vault| questions_membership(vault).unwrap().unwrap());
     assert_eq!(kept.pin.as_deref(), Some(new_pin.as_str()));
-    // A pairing link is built from that membership (`questions_team::device_link`): it
+    // A pairing link is built from that membership (`Node::pairing_client`): it
     // carries the new pin.
     let url = crate::sync::membership_relay_url(&kept).unwrap();
     assert_eq!(url.pin().map(|pin| pin.text()), Some(new_pin));
@@ -414,6 +748,51 @@ fn the_tailnet_off_refuses_the_team_and_the_move() {
     assert_eq!(fx.node.status(&fx.vault).tailnet.port, 8444);
 }
 
+/// A pairing in progress takes the tailnet route without the setting. The setting goes off
+/// with the last device of the team, and never under a pairing or before the revocation.
+#[cfg(feature = "host")]
+#[test]
+fn the_tailnet_route_lives_as_long_as_a_device_or_a_pairing() {
+    let fx = fixture();
+    let on = |fx: &Fixture| fx.with_vault(|vault| vault.cloud_node_setting().unwrap().tailnet_on);
+    let release = |fx: &Fixture| fx.with_vault(|vault| fx.node.release_tailnet(vault));
+    release(&fx);
+    assert!(on(&fx), "without a team it is the choice of the owner");
+    fx.with_vault(|vault| vault.set_cloud_tailnet_on(false).unwrap());
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    let hold = fx.node.hold_pairing(epoch);
+    assert_eq!(
+        fx.with_vault(|vault| fx.node.wanted_here(vault)),
+        Some(epoch)
+    );
+    fx.start();
+    assert!(fx.node.tailnet_running());
+    let team = fx
+        .node
+        .ensure_questions_team(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert!(!on(&fx));
+    fx.with_vault(|vault| vault.set_cloud_tailnet_on(true).unwrap());
+    release(&fx);
+    assert!(on(&fx), "a pairing is in progress");
+    let uuid = fx.add_phone(&team);
+    drop(hold);
+    release(&fx);
+    assert!(on(&fx), "an iPhone uses it");
+    fx.with_vault(|vault| vault.remove_trusted_device_and_rotate(&uuid).unwrap());
+    release(&fx);
+    assert!(on(&fx), "the node must still revoke the iPhone");
+    fx.with_vault(|vault| {
+        vault
+            .confirm_relay_revocation(&uuid, &team.team_id, 2)
+            .unwrap()
+    });
+    release(&fx);
+    assert!(!on(&fx));
+    assert!(!fx.with_vault(|vault| fx.node.tailnet_wanted(vault)));
+    fx.node.stop();
+}
+
 /// "Move approvals to this Mac": a vault whose questions go through a hosted
 /// notifications-only team (the in-process fake relay) moves them to a team on the node;
 /// the hosted membership goes and the hosted relay gets the `DELETE`.
@@ -499,6 +878,51 @@ fn move_approvals_ends_with_no_hosted_membership_and_a_delete_on_the_hosted_rela
             .unwrap_err()
             .code,
         "not_found"
+    );
+    fx.node.stop();
+}
+
+/// The move of a team that only this Mac is in: a device that joined the hosted team
+/// meanwhile keeps its place there.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_move_of_this_mac_alone_removes_no_other_device_from_the_hosted_relay() {
+    use crate::desktop::fake_relay::FakeRelay;
+    use crate::relay::membership::{adopt_questions_team, new_questions_team};
+
+    let fx = fixture();
+    let relay = FakeRelay::start();
+    let hosted = new_questions_team(
+        &relay.url,
+        &relay.team_code(),
+        "Synthetic vault",
+        "Synthetic Mac",
+    )
+    .unwrap();
+    fx.with_vault(|vault| adopt_questions_team(vault, &hosted, "Synthetic Mac").unwrap());
+    let phone = DeviceKey::generate().unwrap();
+    let other = relay.add_store_device(&hosted.team_id, "Synthetic iPhone", phone.public_key());
+    fx.start();
+    fx.node.move_approvals(&fx.vault, "Synthetic Mac").unwrap();
+    fx.node
+        .finish_move_alone(&fx.vault, "Synthetic Mac")
+        .unwrap();
+    assert!(
+        relay
+            .team_devices(&hosted.team_id)
+            .iter()
+            .any(|(id, _)| *id == other)
+    );
+    let kept = |id: u64| format!("DELETE /v1/devices/{id}");
+    let log = relay.log();
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with(&kept(hosted.device_id))),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|line| line.starts_with(&kept(other))),
+        "{log:?}"
     );
     fx.node.stop();
 }

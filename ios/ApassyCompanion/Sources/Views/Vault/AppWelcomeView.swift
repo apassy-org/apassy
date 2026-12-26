@@ -43,7 +43,7 @@ struct AppWelcomeView: View {
         } actions: {
             if !typeSize.isAccessibilitySize { choices }
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
         #if targetEnvironment(simulator)
             // A development aid: `-ApassyJoinLink <link>` goes on into the join flow.
             .task {

@@ -24,7 +24,7 @@ struct DevicesPane: View {
                     get: { showsPairing },
                     set: { if !$0 { Task { await model.closePairing() } } }
                 )) {
-                    PairSheet(model: model)
+                    PairSheet(model: model) { router?.openSettings(section: "connect") }
                 }
                 .onChange(of: model.syncControls.sessionRevision) { accountSheet = nil }
                 .sheet(item: $accountSheet) { kind in
@@ -45,6 +45,7 @@ struct DevicesPane: View {
     private func content(_ model: DevicesModel) -> some View {
         if let snapshot = model.devices {
             let removable = snapshot.devices.filter { $0.canRemove }
+            let choices = snapshot.choices
             Form {
                 Section {
                     if let account, account.snapshot != nil {
@@ -68,30 +69,36 @@ struct DevicesPane: View {
                 } footer: {
                     Text("Requests reach every connected device. The first answer wins.")
                 }
+                if let problem = snapshot.problem {
+                    Section {
+                        LabeledContent {
+                            Button("Try Again") { Task { await model.retryThisMac() } }
+                        } label: {
+                            DeviceFeedback(text: problem).help("Your paired devices cannot reach this Mac now.")
+                        }
+                    }
+                }
                 Section {
                     LabeledContent {
                         Menu {
-                            if let account, let state = account.snapshot?.state {
-                                Menu("iPhone or Watch") { phoneButtons(model) }
-                                    .disabled(!snapshot.canAdd)
-                                Button("Mac or Linux Computer") {
-                                    if state == "none" { router?.openSettings(section: "connect") }
-                                    else { accountSheet = .add }
-                                }
-                                .disabled(state != "open" && state != "none")
-                            } else {
-                                phoneButtons(model)
+                            Section("Requests") { requestButtons(choices, model: model) }
+                            if let state = account?.snapshot?.state {
+                                Section("Apassy Connect Account") { accountButtons(state) }
                             }
                         } label: {
                             Text("Add Device…")
                         }
                         .menuStyle(.borderedButton)
                         .fixedSize()
-                        .disabled(model.removing || (!snapshot.canAdd && account?.snapshot?.state != "open"
+                        .disabled(model.removing || (choices.routes.isEmpty && account?.snapshot?.state != "open"
                             && account?.snapshot?.state != "none"))
                     } label: {
                         Text(account?.snapshot == nil ? "Another iPhone or Apple Watch" : "What do you want to add?")
-                        if let note = snapshot.addNote { Text(deviceDisplayText(note)) }
+                        if let note = snapshot.addNote {
+                            Text(deviceDisplayText(note))
+                        } else if let note = choices.macRouteNote {
+                            Text(note).help(PairChoices.macRouteHelp)
+                        }
                     }
                 }
                 Section {
@@ -131,9 +138,35 @@ struct DevicesPane: View {
         }
     }
 
-    @ViewBuilder private func phoneButtons(_ model: DevicesModel) -> some View {
-        Button("iPhone") { Task { await model.startPairing(.iphone) } }
-        Button("Apple Watch") { Task { await model.startPairing(.watch) } }
+    /// A code for requests. It adds no device to the Connect account.
+    @ViewBuilder private func requestButtons(_ choices: PairChoices, model: DevicesModel) -> some View {
+        Button("iPhone for Requests") { Task { await model.startPairing(.iphone) } }
+            .help(choices.text ?? "The iPhone answers requests of this vault.")
+            .disabled(choices.routes.isEmpty)
+        Button("Apple Watch for Requests") { Task { await model.startPairing(.watch) } }
+            .help(watchHelp(choices))
+            .disabled(!choices.watch)
+    }
+
+    private func watchHelp(_ choices: PairChoices) -> String {
+        if choices.watch { return "The watch shows requests. It needs the Apassy relay." }
+        let needsRelay = "Pair an iPhone through the Apassy relay first."
+        return choices.routes.isEmpty ? choices.text ?? needsRelay : needsRelay
+    }
+
+    /// A code for the Connect account. It pairs nothing for requests.
+    @ViewBuilder private func accountButtons(_ state: String) -> some View {
+        Button("iPhone for Connect") { addToAccount(.iphone, state: state) }
+            .help("The iPhone joins your account. For requests, it also needs the code of iPhone for Requests.")
+            .disabled(state != "open" && state != "none")
+        // Released iPhone apps name this item.
+        Button("Mac or Linux Computer") { addToAccount(.computer, state: state) }
+            .help("The computer joins your account and gets your synced vaults.")
+            .disabled(state != "open" && state != "none")
+    }
+
+    private func addToAccount(_ target: AccountDeviceTarget, state: String) {
+        if state == "none" { router?.openSettings(section: "connect") } else { accountSheet = .add(target) }
     }
 
     private func requestRow(
@@ -158,8 +191,10 @@ struct DevicesPane: View {
                     Button("Remove…", role: .destructive) { accountSheet = .remove(device) }
                 } label: {
                     Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                        .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .foregroundStyle(R9.mut)
                 .accessibilityLabel("More for \(deviceDisplayText(device.name))")
                 .disabled(account.snapshot?.state != "open")
             }
@@ -218,8 +253,12 @@ private struct SettingsDeviceRow: View {
                         Button(row.state == .notRemoved ? "Retry Removal…" : "Remove…", role: .destructive, action: remove)
                     } label: {
                         Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                            .contentShape(Rectangle())
                     }
-                    .menuStyle(.borderlessButton)
+                    // Below a `tint`, the borderless styles draw the icon black, also in dark mode.
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(R9.mut)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .frame(width: DS.iconButton, height: DS.iconButton)
@@ -334,8 +373,8 @@ private struct RemoveDeviceSheet: View {
 }
 
 extension DevicesModel {
-    static func preview() -> DevicesModel {
-        DevicesModel(core: MacCore(transport: FakeTransport(state: .unlocked)))
+    static func preview(_ devices: FakeDevices.State = .both) -> DevicesModel {
+        DevicesModel(core: MacCore(transport: FakeTransport(state: .unlocked, devices: devices)))
     }
 }
 #endif

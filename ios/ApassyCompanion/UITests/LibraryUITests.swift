@@ -23,14 +23,16 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.showsSearchField, "The search field must stay hidden until a pull")
 
         app.pullDown(by: 110)
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertTrue(field.isHittable, "A short pull at the top must show the search field")
+        XCTAssertEqual(field.elementType, .searchField, "VoiceOver must call it a search field")
         XCTAssertEqual(app.keyboards.count, 0, "The pull must not open the keyboard")
         assertNoGestureHint(app)
         let type = app.buttons["library.type"]
         XCTAssertTrue(type.exists)
-        XCTAssertLessThanOrEqual(field.frame.maxY, type.frame.minY + 1, "The field is above the list")
+        XCTAssertGreaterThanOrEqual(field.frame.minY, type.frame.maxY - 1, "The field is below the type row")
+        XCTAssertLessThanOrEqual(field.frame.maxY, app.row("Acme, Folder").frame.minY + 1, "The field is above the list")
         keepScreenshot(app, "library-search-revealed")
 
         field.tap()
@@ -40,6 +42,9 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars.buttons["BackButton"].exists, "Search is not another screen")
         assertNoGestureHint(app)
         keepScreenshot(app, "library-search-results")
+        app.buttons["library.search.done"].tap()
+        XCTAssertTrue(app.row("OpenAI").waitForExistence(timeout: 5), "Done ends the search")
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
     }
 
     /// The long pull refreshes; the type and the rows stay. Refresh is there without a gesture too.
@@ -56,7 +61,10 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(app.row("Netflix").exists)
         assertType(type, "Logins")
 
+        let pull = Date()
         app.pullDown(by: 420)
+        // XCTest waits up to 60 seconds for the end of the animations after a gesture.
+        XCTAssertLessThan(Date().timeIntervalSince(pull), 45, "The spinner must stop after the refresh")
         assertNoGestureHint(app)
         XCTAssertTrue(app.row("Netflix").waitForExistence(timeout: 10))
         assertType(type, "Logins")
@@ -85,7 +93,7 @@ final class LibraryUITests: XCTestCase {
         XCTAssertGreaterThan(netflix.frame.minY, app.row("Wi-Fi at home").frame.minY)
         XCTAssertEqual(
             app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Stripe live key")).count, 1)
-        XCTAssertTrue(app.button(containing: "Stripe live key", "Acme › Billing").exists)
+        XCTAssertTrue(app.button(containing: "Stripe live key", "Acme / Billing").exists)
 
         sort.tap()
         let byName = app.buttons["Name"]
@@ -186,10 +194,11 @@ final class LibraryUITests: XCTestCase {
         app.openFamilyVault()
         showAllVaults(app)
         app.tabBars.buttons["Search"].tap()
-        let field = app.searchFields.firstMatch
+        let field = app.librarySearchField
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.tap()
         field.typeText("github")
+        XCTAssertTrue(app.buttons["library.type"].waitForExistence(timeout: 5), "The results")
         let family = app.row("GitHub, Family")
         let personal = app.row("GitHub, Personal")
         XCTAssertTrue(family.waitForExistence(timeout: 5))

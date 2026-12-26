@@ -191,6 +191,11 @@ final class QuestionsModel {
     private(set) var phase = Phase.loading
     /// The selected vault.
     private(set) var status = QuestionsStatus.off
+    /// The last list was read: `status` is of `statusVaultID`, not of an earlier read or a default.
+    @ObservationIgnored private var statusIsRead = false
+    @ObservationIgnored private var statusVaultID: String?
+    /// The last list failed because a relay refused this iPhone as removed.
+    private var readSaysRemoved = false
     /// The questions of every vault in the list.
     private(set) var questions: [RemoteQuestion] = []
     let access: AccessRequestsModel
@@ -207,6 +212,8 @@ final class QuestionsModel {
         return result
     }
     private(set) var receiptQuestions: [RemoteQuestion] = []
+    /// The ended questions whose card the owner closed with Done (request identities).
+    private(set) var closedReceipts: Set<String> = []
     private(set) var isRefreshing = false
     private(set) var refreshError: String?
     private(set) var lastUpdated: Date?
@@ -241,6 +248,11 @@ final class QuestionsModel {
     /// The vaults whose node did not answer at the last read (`UnreachableNode`). Empty when every
     /// node answered, and for the vaults of a hosted relay: their failure keeps its own row.
     private(set) var unreachableNodes: [UnreachableNode] = []
+    /// The Connect dial as it was when the nodes stopped answering (`setUnreachable`); nil: not read.
+    private var dialStatus: ConnectStatus?
+    @ObservationIgnored private var dialTask: Task<Void, Never>?
+    /// Counts the reads of the dial and each end of the silence: a late answer of an earlier one goes.
+    @ObservationIgnored private var dialGeneration = 0
     /// The vault whose passphrase sheet shows; nil closes it.
     var unlockPrompt: LockedVault?
 
@@ -347,24 +359,68 @@ final class QuestionsModel {
     var namesVaults: Bool { vaults.count >= 2 }
 
     /// Whether "Connect this iPhone" is offered: the selected vault has no questions team, or this
-    /// iPhone was removed from it.
+    /// iPhone was removed from it (its row in the vault says so, or its relay).
     var canConnect: Bool {
         switch phase {
         case .off, .failed: true
         // A node that does not answer is no missing team: the list did not read it.
-        case .ready: unreachableNodes.isEmpty && (!status.enabled || status.removed)
+        case .ready: selectedIsRemoved || readSaysRemoved || (unreachableNodes.isEmpty && !status.enabled)
         case .loading, .locked: false
         }
     }
 
+    /// Whether this iPhone was removed from the questions team of the selected vault. The removal
+    /// may never reach the vault on this iPhone: then only the relay's refusal of that vault says it.
+    private var selectedIsRemoved: Bool {
+        if status.removed { return true }
+        guard status.enabled, let id = vault?.vault?.id ?? vaults.first(where: { $0.status == status })?.vaultID
+        else { return false }
+        return vaults.contains { $0.vaultID == id && $0.error == VaultError.Code.removed.rawValue }
+    }
+
+    /// Whether `team` is the questions team of another vault that still works: its answer key stays.
+    private func isTeamOfAnotherVault(_ team: String?) -> Bool {
+        guard let team, let selected = vault?.vault?.id else { return false }
+        return vaults.contains {
+            $0.vaultID != selected && $0.status.teamID == team && !$0.status.removed
+                && $0.error != VaultError.Code.removed.rawValue
+        }
+    }
+
     /// Whether the failure of `vault` is its node that does not answer: shown by the quiet line of
-    /// `tailscaleOffLine`, not as "unavailable".
+    /// `unreachableLine`, not as "unavailable".
     func isUnreachableNode(_ vault: QuestionsVault) -> Bool {
         vault.status.node != nil && vault.error == VaultError.Code.relayUnreachable.rawValue
     }
 
     /// The quiet line of Requests and Settings > Devices while a node does not answer, or nil.
-    var tailscaleOffLine: String? { DeviceRoute.tailscaleOffLine(unreachableNodes) }
+    var unreachableLine: String? { DeviceRoute.unreachableLine(unreachableNodes, connect: dialStatus) }
+
+    /// Keep the nodes that do not answer. The state of the dial is read when they stop answering
+    /// and when the owner asks again (`manual`), never at each poll.
+    private func setUnreachable(_ nodes: [UnreachableNode], manual: Bool = false) {
+        let began = unreachableNodes.isEmpty
+        unreachableNodes = nodes
+        if nodes.isEmpty {
+            dialGeneration += 1
+            dialTask?.cancel()
+            dialTask = nil
+            dialStatus = nil
+            return
+        }
+        guard began || manual else { return }
+        dialGeneration += 1
+        let generation = dialGeneration
+        dialTask?.cancel()
+        dialTask = Task { [weak self, service] in
+            let status = try? await service.connectStatus()
+            guard let self, generation == self.dialGeneration else { return }
+            self.dialStatus = status
+        }
+    }
+
+    /// Wait for the read of the dial (tests).
+    func dialReadFinished() async { await dialTask?.value }
 
     /// The route of the questions of each vault, for Settings > Devices: "via your Mac" for a team
     /// on a node, else "via Apassy Connect" or "via your own server". Only the vaults with a
@@ -454,7 +510,8 @@ final class QuestionsModel {
 
     /// Read the list. For each vault with a questions team, check the answer key of this iPhone in
     /// its row, then bring the push token to the teams that do not have it, or take it away.
-    func refresh() async {
+    /// `manual`: the owner asked for it.
+    func refresh(manual: Bool = false) async {
         listGeneration += 1
         let request = listGeneration
         isRefreshing = true
@@ -465,6 +522,9 @@ final class QuestionsModel {
             // A lock while the list was read: its questions must not show again.
             guard generation == openGeneration, request == listGeneration else { return }
             status = list.status
+            statusIsRead = true
+            statusVaultID = vault?.vault?.id
+            readSaysRemoved = false
             vaults = list.vaults ?? []
             listsEveryVault = list.vaults != nil
             for question in list.questions where question.settle != nil {
@@ -491,7 +551,7 @@ final class QuestionsModel {
             }
             lastUpdated = now()
             refreshError = nil
-            unreachableNodes = unreachable(in: vaults)
+            setUnreachable(unreachable(in: vaults), manual: manual)
             updateLockedVaults()
             let enabled = contexts.contains { $0.status.enabled }
             phase = enabled ? .ready : .off
@@ -509,10 +569,12 @@ final class QuestionsModel {
         } catch {
             guard generation == openGeneration, request == listGeneration else { return }
             refreshError = error.localizedDescription
+            statusIsRead = false
+            readSaysRemoved = (error as? VaultError)?.code == .removed
             if let nodes = unreachableNodesOnly(after: error) {
-                // Tailscale is off on this iPhone: one quiet line, no card and no notice. The
-                // answers wait for the next read (`refreshError`).
-                unreachableNodes = nodes
+                // No route reaches the nodes: one quiet line, no card and no notice. The answers
+                // wait for the next read (`refreshError`).
+                setUnreachable(nodes, manual: manual)
                 phase = .ready
             } else if case .ready = phase {
                 notice = error.localizedDescription
@@ -858,6 +920,7 @@ final class QuestionsModel {
 
     func dismissReceipt(for question: RemoteQuestion) {
         guard delivery(for: question) != .sending else { return }
+        if outcome(for: question) != nil { closedReceipts.insert(question.requestIdentity) }
         receiptQuestions.removeAll { $0.requestIdentity == question.requestIdentity }
     }
 
@@ -1010,6 +1073,17 @@ final class QuestionsModel {
         vault.availability == .locked && withoutQuestions.contains(vault.vaultID) ? .off : vault.availability
     }
 
+    /// The vaults whose history can be cleared: read, with a row, and without an answer that can still
+    /// count.
+    var clearableHistoryVaults: [RequestHistoryVault] {
+        guard !historyLoading, historyError == nil else { return [] }
+        let at = Int64(now().timeIntervalSince1970)
+        return historyVaults.filter { vault in
+            vault.availability == .available && !vault.entries.isEmpty
+                && !vault.entries.contains { $0.attemptedAt != nil && $0.outcome == nil && $0.expiresAt > at }
+        }
+    }
+
     /// Deletes only this vault's phone-observed metadata; it never sends a request answer.
     func clearLocalHistory(vaultID: String) async {
         guard historyVaults.contains(where: { $0.vaultID == vaultID && $0.availability != .locked }) else { return }
@@ -1047,6 +1121,17 @@ final class QuestionsModel {
     }
 
     func unlockPromptClosed() { unlockPrompt = nil }
+
+    /// Whether the owner must still answer `question`. A question that this iPhone answers now, or
+    /// answered, waits for the Mac.
+    func isWaiting(_ question: RemoteQuestion, at date: Date) -> Bool {
+        switch delivery(for: question) {
+        case .sending, .sent: return false
+        case .failed, nil:
+            return question.state == .open && question.settle == nil && question.answered == nil
+                && question.expiresAt > Int64(date.timeIntervalSince1970)
+        }
+    }
 
     /// Only an active, unlocked Requests list can replace a foreground banner. A detail or sheet
     /// does not stand in for the list, because the generic payload may concern another request.
@@ -1134,12 +1219,15 @@ final class QuestionsModel {
         historyError = nil
         questions = []
         receiptQuestions = []
+        closedReceipts = []
         scopedDeliveries = [:]
         sentAt = [:]
         lastUpdated = nil
         refreshError = nil
         vaults = []
-        unreachableNodes = []
+        statusIsRead = false
+        readSaysRemoved = false
+        setUnreachable([])
         phase = .locked
         push?.setRequestsVisible(false)
         guard let vault else {
@@ -1220,12 +1308,13 @@ final class QuestionsModel {
         historyLoading = false
         historyError = nil
         receiptQuestions = []
+        closedReceipts = []
         questions = []
         scopedDeliveries = [:]
         sentAt = [:]
         lastUpdated = nil
         refreshError = nil
-        unreachableNodes = []
+        setUnreachable([])
         phase = .loading
         reopenTask?.cancel()
         reopenTask = nil
@@ -1432,7 +1521,7 @@ final class QuestionsModel {
         case .permissionRequired: "Notification permission has not been granted. Retry to allow notifications."
         case .denied: "Notifications are off for Apassy in iOS Settings. Open Settings to allow them."
         case .noRelayVault:
-            "No vault on this iPhone sends its requests through the relay, so nothing can notify you. On the Mac, turn on Send questions through the relay in Settings > Devices, then connect this iPhone. Requests over Wi-Fi never notify."
+            "No vault on this iPhone sends its requests through the relay, so nothing can notify you. \(ApassyCode.macPlace) Then connect this iPhone. Requests over Wi-Fi never notify."
         case .registering: "Waiting for Apple to register this iPhone. Requests still appear in Apassy."
         case .waitingForVault: "Not connected to notifications yet. Unlock a connected vault to finish registration."
         case .ready: "Registered for notifications. Focus and scheduled delivery may delay alerts."
@@ -1663,30 +1752,54 @@ final class QuestionsModel {
             return
         }
         let name = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dials = VaultText.hasConnectRoute(trimmed)
         attach = .starting
         do {
-            // Each questions team has its own answer key. The core rejects a key that belonged to a
-            // removed row: a removed iPhone gets a new key for that team only.
             let team = VaultText.linkTeam(trimmed) ?? status.teamID
-            // iOS can retain Keychain keys after reinstall. A fresh Connect pairing of an
-            // unconnected vault gets a new answer key, so removing the old device cannot also
-            // revoke this one. Keep a currently connected vault's key until a valid re-pair.
-            let freshConnect = trimmed.contains("&handoff=") && (!status.enabled || status.removed)
-            let renews = freshConnect || (status.removed && (status.teamID == nil || team == status.teamID))
+            let renews = renewsBeforeAttach(team: team, handoff: trimmed.contains("&handoff="))
             let key = try renews ? signers.renew(team: team) : signers.joinKey(team: team)
-            let info = try await service.joinAttach(link: trimmed, deviceName: name, answerKey: key)
+            let info: AttachInfo
+            do {
+                info = try await service.joinAttach(link: trimmed, deviceName: name, answerKey: key)
+            } catch let error as VaultError where error.code == .removed {
+                // The core proved the removal, and this is the answer key of the removed row. It did
+                // not use the link: a new key, once, and the same link again.
+                guard isCurrentAttach(generation), attach == .starting else { return }
+                guard !renews, team != nil, !isTeamOfAnotherVault(team) else { throw error }
+                info = try await service.joinAttach(
+                    link: trimmed, deviceName: name, answerKey: signers.renew(team: team))
+            }
             onDeviceName(name)
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .waiting(info)
             attachTask?.cancel()
-            attachTask = Task { [weak self] in await self?.pollAttach(every: pollInterval, generation: generation) }
+            attachTask = Task { [weak self] in await self?.pollAttach(every: pollInterval, generation: generation, dials: dials) }
         } catch let error as CompanionKeyError {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed("To answer here, Apassy needs Face ID on this iPhone. \(error.localizedDescription)")
+        } catch let error as VaultError where error.code == .relayUnreachable && VaultText.isPinnedLink(trimmed) {
+            // The node of the link did not answer, on Tailscale or through its dial.
+            let message = await MacReach.unreachableNote(mac: nil, dials: dials, service: service)
+            guard isCurrentAttach(generation), attach == .starting else { return }
+            attach = .failed(message)
         } catch {
             guard isCurrentAttach(generation), attach == .starting else { return }
             attach = .failed(error.localizedDescription)
         }
+    }
+
+    /// Whether a connection to `team` gets a new answer key before the core sees the link. Each
+    /// questions team has its own key, and a new one ends the old: only when the last list was read
+    /// for the vault that is open now, and it shows no team or the removal of this iPhone. After any
+    /// other read the connection may still work, and the core decides (`removed`).
+    private func renewsBeforeAttach(team: String?, handoff: Bool) -> Bool {
+        guard statusIsRead, statusVaultID == vault?.vault?.id, vault?.isUnlocked ?? true,
+            team != nil, !isTeamOfAnotherVault(team)
+        else { return false }
+        // iOS can keep Keychain keys after a reinstall. A handoff to a vault without a connection gets
+        // a new key, so removing the old device cannot also revoke this one.
+        if handoff { return !status.enabled || status.removed }
+        return status.removed && (status.teamID == nil || team == status.teamID)
     }
 
     /// Whether the sheet hands a Connect code to the join of Apassy Connect.
@@ -1699,7 +1812,9 @@ final class QuestionsModel {
         generation == attachGeneration && !Task.isCancelled
     }
 
-    private func pollAttach(every interval: Duration, generation: Int) async {
+    private func pollAttach(every interval: Duration, generation: Int, dials: Bool) async {
+        // Read once for each time that the node stops answering, not at each poll.
+        var readDial = false
         while isCurrentAttach(generation), case .waiting = attach {
             try? await Task.sleep(for: interval)
             guard isCurrentAttach(generation), case .waiting = attach else { return }
@@ -1707,6 +1822,7 @@ final class QuestionsModel {
                 let info = try await service.joinAttachPoll()
                 guard isCurrentAttach(generation), case .waiting = attach else { return }
                 attachNotice = nil
+                readDial = false
                 if info.state == .attached {
                     attach = .attached
                     await refresh()
@@ -1721,7 +1837,15 @@ final class QuestionsModel {
                 return
             } catch {
                 guard isCurrentAttach(generation), case .waiting = attach else { return }
-                attachNotice = "Waiting for the connection keys. Check your internet connection and keep the pairing screen open on the Mac. Apassy will try again."
+                if readDial { continue }
+                var line: String?
+                if dials, (error as? VaultError)?.code == .relayUnreachable {
+                    readDial = true
+                    line = MacReach.unreachableLine(mac: nil, connect: try? await service.connectStatus())
+                    guard isCurrentAttach(generation), case .waiting = attach else { return }
+                }
+                attachNotice = line
+                    ?? "Waiting for the connection keys. Check your internet connection and keep the pairing screen open on the Mac. Apassy will try again."
             }
         }
     }

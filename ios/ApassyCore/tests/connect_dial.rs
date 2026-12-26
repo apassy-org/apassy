@@ -1207,6 +1207,64 @@ fn plan_required_is_not_on_connect_without_a_purchase_hint_or_a_retry_storm() {
     assert_eq!(w.node.dial.count(), 0);
 }
 
+/// An iPhone without an account scans the code first: "Not on Connect", with the long wait.
+/// The join of the account ends that wait, so the same code works at once.
+#[test]
+fn a_join_of_the_account_ends_the_wait_of_not_on_connect() {
+    let connect = connect(|_| {});
+    let mut mac = mac(&connect);
+    connect.plans.set(&mac.id(), true);
+    let phone = phone(&connect, quick());
+    let auth = mac.auth(&connect.url);
+    let mut node = Node::start(
+        &connect,
+        auth,
+        &phone.relay,
+        (Duration::from_secs(30), Duration::from_secs(90)),
+    );
+    node.tailnet_down();
+    let pin = node.certificate.pin.text();
+    let link = link_of(&phone, &node, &connect, &pin);
+
+    let code = fails(
+        &phone.core,
+        json!({"op": "join_attach", "link": link, "answer_key": ANSWER_PUBLIC}),
+    );
+    assert_eq!(code, "relay_unreachable");
+    let status = phone.status();
+    assert_eq!(status["state"], "none");
+    assert_eq!(status["dial_state"], "not_on_connect");
+    assert_eq!(phone.core.dials_for_test(), 0, "no account, no dial");
+
+    mac.add(&phone);
+    assert_eq!(phone.status()["dial_state"], "unused");
+    attach(&phone, &link);
+    let status = phone.status();
+    assert_eq!(status["dial_state"], "connected", "{status}");
+    assert_eq!(status["dial_route"], true);
+}
+
+/// `connect_forget` ends the wait of the account that this iPhone left.
+#[test]
+fn a_forgotten_account_leaves_no_wait() {
+    let mut w = world();
+    let pin = w.node.certificate.pin.text();
+    attach(&w.phone, &link_of(&w.phone, &w.node, &w.connect, &pin));
+    w.connect.plans.set(&w.mac.id(), false);
+    w.node.tailnet_down();
+    let _ = w
+        .phone
+        .core
+        .call(&json!({"op": "access_requests_list"}).to_string());
+    assert_eq!(w.phone.status()["dial_state"], "not_on_connect");
+
+    let forgot = call(&w.phone.core, json!({"op": "connect_forget"}));
+    assert_eq!(forgot["forgotten"], true);
+    let status = w.phone.status();
+    assert_eq!(status["state"], "none");
+    assert_eq!(status["dial_state"], "unused");
+}
+
 /// `503 tunnel_offline` (the Mac has no tunnel open) and `429 tunnel_limit` are two
 /// different quiet states; after each the dial comes back with its own wait.
 #[test]

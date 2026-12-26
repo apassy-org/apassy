@@ -4,7 +4,7 @@ import Testing
 @testable import ApassyVaultKit
 
 /// Apassy Connect on this iPhone (contract ios-core-v1 section 5.14, plan s7 unit I1): the wire of
-/// the core, the code of "Add a device…", and the Keychain store of the account key. Synthetic
+/// the core, the code of "Add Device…", and the Keychain store of the account key. Synthetic
 /// values only.
 @Suite struct ConnectTests {
     static let code = "apassy_alk_acc_k7m2q4x3ca_" + String(repeating: "cd", count: 32) + "_" + String(repeating: "ab", count: 16)

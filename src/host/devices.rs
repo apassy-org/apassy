@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::pairing::PairChoices;
 use super::sync_worker::UiStatus;
 use super::task::{Task, TaskPoll};
 use super::{Host, Topic};
 use crate::broker::SharedVault;
 use crate::connect::AccountSession;
+use crate::node::{has_other_device, has_pending_removal};
 use crate::relay::membership::{questions_membership, signs_with_account_key};
 use crate::sync::{
     FileStatus, RelayMember, RelayRefusal, SyncError, SyncOutcome, VaultSync, device_name,
@@ -133,6 +135,15 @@ impl VaultSession {
     pub(super) fn is_current(&self) -> bool {
         self.with(|_| Ok(())).is_ok()
     }
+
+    /// The slot of the vault, for a call of the node: it checks the epoch itself.
+    pub(super) fn slot(&self) -> &SharedVault {
+        &self.slot
+    }
+
+    pub(super) fn epoch(&self) -> [u8; 32] {
+        self.epoch
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -161,7 +172,10 @@ struct Row {
 pub struct Snapshot {
     devices: Vec<Row>,
     can_add: bool,
-    add_note: Option<String>,
+    add_note: Option<&'static str>,
+    pair: PairChoices,
+    /// Why the devices paired with this Mac cannot reach it now.
+    problem: Option<String>,
 }
 
 fn answers(kind: TrustedDeviceKind) -> &'static str {
@@ -281,8 +295,23 @@ fn inventory(vault: &mut Vault) -> Result<Inventory> {
 impl Devices {
     pub fn snapshot(&self, host: &Host) -> Result<Snapshot> {
         let session = VaultSession::open(host)?;
-        let (inventory, availability) =
-            session.with(|vault| Ok((inventory(vault)?, super::pairing::available(vault))))?;
+        let node = host.pairing_control().and_then(|control| control.node());
+        let (inventory, pair, on_node) = session.with(|vault| {
+            let on_node = node.as_deref().is_some_and(|node| {
+                node.own_questions_team(vault).is_some_and(|team| {
+                    has_other_device(vault, &team) || has_pending_removal(vault, &team)
+                })
+            });
+            Ok((
+                inventory(vault)?,
+                super::pairing::choices(vault, node.as_deref())?,
+                on_node,
+            ))
+        })?;
+        let problem = on_node
+            .then(|| host.devices_failure())
+            .flatten()
+            .map(super::pairing::node_problem);
         let mut state = lock(&self.state);
         state.reset_for(session.epoch);
         if !state.opened {
@@ -404,11 +433,12 @@ impl Devices {
                 });
             }
         }
-        let add_note = availability.err().map(|error| error.message);
         Ok(Snapshot {
             devices,
-            can_add: add_note.is_none(),
-            add_note,
+            can_add: pair.can_add(),
+            add_note: pair.add_note(),
+            pair,
+            problem,
         })
     }
 

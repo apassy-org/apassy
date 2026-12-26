@@ -8,7 +8,7 @@ final class RequestsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-ApassyPreviewVault", "-ApassyPreviewUnlocked", "-ApassyOpen", "decisions", "-ApassyPreviewDecisions", "list"] + arguments
         app.launch()
-        XCTAssertTrue(app.segmentedControls["requests.destination"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         return app
     }
 
@@ -28,20 +28,67 @@ final class RequestsUITests: XCTestCase {
         for _ in 0..<4 where !allow.isHittable { app.swipeUp() }
         XCTAssertTrue(allow.isHittable)
         XCTAssertFalse(app.staticTexts["Suggestions"].exists)
+        XCTAssertTrue(app.staticTexts["Waiting · 2"].exists)
         attach(app, "native-waiting")
         allow.tap()
         let sent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Waiting for the Mac")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Done"].exists)
         XCTAssertFalse(app.buttons["Allow OpenAI API"].exists)
+        XCTAssertTrue(app.staticTexts["Waiting · 1"].exists, "An answered card is not counted")
         attach(app, "native-sent-unconfirmed")
+    }
+
+    /// One list, as on the Mac: the cards, then the history by day. The history has a row for each
+    /// question that waits; the list shows the card only.
+    func testWaitingAndHistoryAreOneListAndShowEachRequestOnce() {
+        let app = launch()
+        XCTAssertEqual(app.segmentedControls.count, 0)
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 10))
+        let bar = app.navigationBars.firstMatch
+        XCTAssertFalse(bar.staticTexts["Requests"].exists)
+        XCTAssertLessThanOrEqual(bar.frame.height, 64, "The root navigation bar must stay compact")
+        let refresh = bar.buttons["Refresh"]
+        XCTAssertTrue(refresh.exists)
+        XCTAssertGreaterThanOrEqual(refresh.frame.width, 43.5, "The target of Refresh: \(refresh.frame)")
+        // The bar of iOS makes each of its items 36 points high; Apple asks for 28 at least.
+        XCTAssertGreaterThanOrEqual(refresh.frame.height, 36, "The target of Refresh: \(refresh.frame)")
+        XCTAssertLessThan(refresh.frame.maxX, bar.buttons["Request options"].frame.minX)
+        refresh.tap()
+        XCTAssertTrue(refresh.wait(for: \.isEnabled, toEqual: true, timeout: 15), "The refresh must end")
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 5))
+        let initialBar = bar.frame
+        attach(app, "one-list-waiting")
+        app.stepDown(to: historyRow(app, "GitHub read token"))
+        XCTAssertTrue(historyRow(app, "GitHub read token").exists)
+        XCTAssertTrue(app.staticTexts["Today"].exists || app.staticTexts["Yesterday"].exists)
+        XCTAssertFalse(app.button(containing: "Stripe live", "No decision confirmed").exists)
+        XCTAssertFalse(app.button(containing: "OpenAI API", "No decision confirmed").exists)
+        app.stepDown(to: historyRow(app, "Resend key"))
+        XCTAssertTrue(historyRow(app, "Resend key").exists)
+        XCTAssertFalse(app.button(containing: "No decision confirmed").exists)
+        XCTAssertEqual(bar.frame.minY, initialBar.minY, accuracy: 1)
+        XCTAssertEqual(bar.frame.height, initialBar.height, accuracy: 1)
+        attach(app, "one-list-earlier-day")
+    }
+
+    func testNothingWaitsStaysAboveTheHistory() {
+        let app = launch(["-ApassyPreviewDecisions", "history"])
+        let nothing = app.staticTexts["No requests waiting"]
+        XCTAssertTrue(nothing.waitForExistence(timeout: 10))
+        let row = historyRow(app, "GitHub read token")
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertLessThan(nothing.frame.maxY, row.frame.minY)
+        XCTAssertFalse(app.buttons["View History"].exists)
+        attach(app, "one-list-nothing-waits")
     }
 
     func testHistorySearchReadOnlyDetailAndClear() {
         let app = launch()
-        app.segmentedControls.buttons["History"].tap()
-        let approved = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "GitHub read token")).firstMatch
-        XCTAssertTrue(approved.waitForExistence(timeout: 10))
+        let approved = historyRow(app, "GitHub read token")
+        let unknown = historyRow(app, "Deploy token")
+        app.stepDown(to: approved)
+        XCTAssertTrue(approved.exists)
         attach(app, "native-history")
         approved.tap()
         XCTAssertTrue(app.navigationBars["Request history"].waitForExistence(timeout: 5))
@@ -50,37 +97,58 @@ final class RequestsUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Allow Once"].exists)
         attach(app, "native-history-detail")
         app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["History options"].tap()
-        app.buttons["Allowed"].tap()
-        XCTAssertTrue(approved.exists)
-        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Deploy token")).firstMatch.exists)
+        choose(app, "Allowed")
         let activeFilter = app.buttons["Remove filter Allowed"]
         XCTAssertTrue(activeFilter.waitForExistence(timeout: 5), "An active filter stays visible")
-        app.buttons["History options"].tap()
-        app.buttons["All"].tap()
+        XCTAssertTrue(app.staticTexts["2 more requests outside this filter"].exists)
+        XCTAssertTrue(approved.waitForExistence(timeout: 5))
+        XCTAssertFalse(unknown.exists)
+        choose(app, "All")
         XCTAssertTrue(activeFilter.waitForNonExistence(timeout: 5))
-        openHistorySearch(app)
-        let search = app.searchFields.firstMatch
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap()
+        let search = openSearch(app)
         search.typeText("Deploy")
-        let unknown = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Deploy token")).firstMatch
         XCTAssertTrue(unknown.waitForExistence(timeout: 5))
         XCTAssertFalse(approved.exists)
+        XCTAssertTrue(app.staticTexts["2 more requests outside this filter"].exists)
+        search.typeText("\n")
         unknown.tap()
         XCTAssertTrue(app.staticTexts["Not confirmed"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Denied"].exists)
         attach(app, "native-history-unconfirmed")
         app.navigationBars.buttons.firstMatch.tap()
-        app.buttons["Done"].tap()
-        XCTAssertTrue(app.buttons["History options"].waitForExistence(timeout: 5))
-        app.buttons["History options"].tap()
-        app.buttons["Clear Personal History"].tap()
+        app.buttons["library.search.done"].tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 5))
+        choose(app, "Clear Personal History")
         let clear = app.buttons["Clear History"].firstMatch
         XCTAssertTrue(clear.waitForExistence(timeout: 5))
         clear.tap()
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 5), "What waits stays")
+        // The first row of the history: a longer way could pass it, and a lazy list then drops it.
+        app.stepDown(to: approved, steps: 5)
         XCTAssertTrue(unknown.waitForNonExistence(timeout: 5))
         XCTAssertFalse(approved.exists)
+    }
+
+    /// Every kind of filter says what waits outside it, and one tap clears them all.
+    func testShowAllClearsEveryFilter() {
+        let app = launch()
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 10))
+        choose(app, "Denied")
+        let search = openSearch(app)
+        search.typeText("Mailgun\n")
+        XCTAssertTrue(historyRow(app, "Mailgun key").waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Allow Stripe live"].exists)
+        XCTAssertTrue(app.staticTexts["2 more requests outside this filter"].exists)
+        app.buttons["Show All"].tap()
+        XCTAssertTrue(app.buttons["Allow Stripe live"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Remove filter Denied"].exists)
+        XCTAssertFalse(search.exists)
+        choose(app, "Waiting")
+        XCTAssertTrue(app.buttons["Remove filter Waiting"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Allow Stripe live"].exists)
+        // The first row of the history: a longer way could pass it, and a lazy list then drops it.
+        app.stepDown(to: historyRow(app, "GitHub read token"), steps: 5)
+        XCTAssertFalse(historyRow(app, "GitHub read token").exists)
     }
 
     /// A vault filter changes what shows, never what waits: the list says how many requests are outside
@@ -117,48 +185,16 @@ final class RequestsUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Remove filter Work"].exists)
     }
 
-    func testHistoryRetainsSearchWhenSwitchingDestinations() {
+    func testListRetainsSearchWhenSwitchingTabs() {
         let app = launch()
-        app.segmentedControls.buttons["History"].tap()
-        openHistorySearch(app)
-        let search = app.searchFields.firstMatch
+        let search = openSearch(app)
+        search.typeText("GitHub\n")
+        app.tabBars.buttons["Vault"].tap()
+        XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
+        app.tabBars.buttons["Requests"].tap()
         XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap()
-        search.typeText("GitHub")
-        app.buttons["Done"].tap()
-        app.segmentedControls.buttons["Waiting"].tap()
-        XCTAssertFalse(app.searchFields.firstMatch.exists)
-        app.segmentedControls.buttons["History"].tap()
-        openHistorySearch(app)
-        XCTAssertEqual(app.searchFields.firstMatch.value as? String, "GitHub")
-    }
-
-    func testWaitingAndHistoryKeepTheSameNavigationLayout() {
-        let app = launch()
-        let picker = app.segmentedControls["requests.destination"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 5))
-        let initialPicker = picker.frame
-        let bar = app.navigationBars.firstMatch
-        XCTAssertFalse(bar.staticTexts["Requests"].exists)
-        XCTAssertLessThanOrEqual(bar.frame.height, 64, "The root navigation bar must stay compact")
-        let initialBar = bar.frame
-        attach(app, "compact-waiting")
-
-        picker.buttons["History"].tap()
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "GitHub read token")).firstMatch.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.searchFields.firstMatch.exists)
-        XCTAssertEqual(picker.frame.minY, initialPicker.minY, accuracy: 1)
-        XCTAssertEqual(picker.frame.minX, initialPicker.minX, accuracy: 1)
-        XCTAssertEqual(picker.frame.width, initialPicker.width, accuracy: 1)
-        XCTAssertFalse(bar.staticTexts["Requests"].exists)
-        XCTAssertEqual(bar.frame.minY, initialBar.minY, accuracy: 1)
-        XCTAssertEqual(bar.frame.height, initialBar.height, accuracy: 1)
-        attach(app, "compact-history")
-
-        picker.buttons["Waiting"].tap()
-        XCTAssertEqual(picker.frame.minY, initialPicker.minY, accuracy: 1)
-        XCTAssertEqual(bar.frame.height, initialBar.height, accuracy: 1)
-        XCTAssertTrue(app.buttons["Allow Stripe live"].exists)
+        XCTAssertEqual(search.value as? String, "GitHub")
+        XCTAssertTrue(historyRow(app, "GitHub read token").exists)
     }
 
     func testAccessibilityTextKeepsActionsReachable() {
@@ -168,7 +204,7 @@ final class RequestsUITests: XCTestCase {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
         // The request with the shortest time left is first, so this card is the second one.
-        for _ in 0..<30 where !allow.isHittable {
+        for _ in 0..<30 where !app.canTap(allow) {
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         attach(app, "native-accessibility-text")
@@ -181,12 +217,12 @@ final class RequestsUITests: XCTestCase {
 
     private func accessDetail(_ app: XCUIApplication) {
         let row=app.buttons.matching(NSPredicate(format:"label CONTAINS %@", "Synthetic API key")).firstMatch
-        for _ in 0..<10 where !row.isHittable { app.swipeUp() }
+        app.stepDown(to: row)
         XCTAssertTrue(row.waitForExistence(timeout:10));row.tap()
         XCTAssertTrue(app.navigationBars["Access request"].waitForExistence(timeout:5))
     }
     private func accessActions(_ app: XCUIApplication) {
-        for _ in 0..<12 where !app.buttons["access.deny"].isHittable { app.swipeUp() }
+        app.stepDown(to: app.buttons["access.deny"])
         XCTAssertTrue(app.buttons["access.deny"].isHittable)
     }
     func testAccessDenyIsSeparateFromExecutionAndHistoryIsReadOnly() {
@@ -194,7 +230,7 @@ final class RequestsUITests: XCTestCase {
         accessDetail(app)
         XCTAssertTrue(app.buttons["access.deny"].isHittable, "the answer shows without a scroll")
         attach(app,"iphone-access-card")
-        for _ in 0..<5 where !app.staticTexts["api.example.test:8443"].isHittable {app.swipeUp()}
+        for _ in 0..<5 where !app.canTap(app.staticTexts["api.example.test:8443"]) {app.swipeUp()}
         XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)
         XCTAssertTrue(app.staticTexts["xn--bcher-kva.example"].exists)
         // What the agent says is above the hosts.
@@ -212,9 +248,12 @@ final class RequestsUITests: XCTestCase {
         XCTAssertFalse(app.buttons["access.allow-once"].exists)
         attach(app,"iphone-access-denied")
         app.navigationBars.buttons.firstMatch.tap()
-        app.segmentedControls.buttons["History"].tap()
-        let saved=app.buttons.matching(NSPredicate(format:"label CONTAINS %@","Synthetic API key")).firstMatch
-        XCTAssertTrue(saved.waitForExistence(timeout:5));saved.tap()
+        // The answered request is a history row now, and no card.
+        let saved=historyRow(app, "Synthetic API key")
+        app.stepDown(to: saved)
+        XCTAssertTrue(saved.waitForExistence(timeout:5))
+        XCTAssertFalse(app.buttons["access.request.81"].exists)
+        saved.tap()
         XCTAssertTrue(app.navigationBars["Access consent history"].waitForExistence(timeout:5))
         XCTAssertFalse(app.buttons["access.allow-once"].exists)
         XCTAssertFalse(app.buttons["access.deny"].exists)
@@ -234,19 +273,37 @@ final class RequestsUITests: XCTestCase {
         attach(app,"iphone-access-allowed-once")
     }
     func testAccessExpiryAndAccessibilitySizeDisableControls() {
-        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL","-AppleInterfaceStyle","Dark"])
+        let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"])
         accessDetail(app);accessActions(app)
         XCTAssertTrue(app.staticTexts["Access expired"].exists)
         XCTAssertFalse(app.buttons["access.deny"].isEnabled)
         XCTAssertFalse(app.buttons["access.allow-once"].isEnabled)
+        // iOS has no launch argument for the appearance: `-AppleInterfaceStyle` is one of macOS.
+        XCTAssertTrue(app.setAppearance(dark: true), "The picture must be dark, as its name says")
         attach(app,"iphone-access-expired-accessibility-dark")
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }
 
-    private func openHistorySearch(_ app: XCUIApplication) {
-        app.buttons["History options"].tap()
-        app.buttons["Search History"].tap()
-        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 5))
+    /// A row of the history, by its credential.
+    private func historyRow(_ app: XCUIApplication, _ title: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+    }
+
+    /// Choose an entry of the one options menu.
+    private func choose(_ app: XCUIApplication, _ entry: String) {
+        app.buttons["Request options"].tap()
+        let button = app.buttons[entry]
+        XCTAssertTrue(button.waitForExistence(timeout: 5), entry)
+        button.tap()
+    }
+
+    /// The search field, with the keyboard.
+    private func openSearch(_ app: XCUIApplication) -> XCUIElement {
+        choose(app, "Search Requests")
+        let field = app.librarySearchField
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        return field
     }
 }

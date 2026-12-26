@@ -20,7 +20,8 @@ struct R9LibraryRow: View {
                     trailing: R9.inset))
             .listRowBackground(R9.bg)
             .listRowSeparatorTint(R9.stroke)
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+            // 16 points from the edge, as at the other end.
+            .alignmentGuide(.listRowSeparatorLeading) { _ in -4 }
     }
 
     @ViewBuilder
@@ -31,7 +32,7 @@ struct R9LibraryRow: View {
         case .folder(let folder, let count):
             FolderListRow(
                 folder: folder, vaultID: entry.id.vault, tree: vault.folderTree(in: entry.id.vault), count: count,
-                line: folderLine,
+                line: folderLine, dotVault: place?.vaultID,
                 spokenLine: ["Folder", place?.spoken].compactMap { $0 }.joined(separator: ", "), expansion: expansion)
         }
     }
@@ -64,12 +65,16 @@ struct FolderListRow: View {
     let tree: FolderTree
     let count: Int
     let line: String
+    /// The vault that the line names.
+    var dotVault: String?
     var spokenLine: String?
     /// nil: the row opens the folder.
     var expansion: Binding<Bool>?
     @Environment(VaultUI.self) private var ui
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo: .body) private var titleSize: CGFloat = 16.5
+    @ScaledMetric(relativeTo: .subheadline) private var countSize: CGFloat = 14
 
     var body: some View {
         row
@@ -79,13 +84,13 @@ struct FolderListRow: View {
                 } label: {
                     Label("Delete", systemImage: "trash")
                 }
-                .tint(.red)
+                .tint(Color(rgb: 0xB91E29))
                 Button {
                     ui.folderPrompt = .rename(folder, vault: vaultID)
                 } label: {
                     Label("Rename", systemImage: "pencil")
                 }
-                .tint(.gray)
+                .tint(Color(rgb: 0x64646C))
             }
             .contextMenu {
                 if expansion != nil {
@@ -104,18 +109,15 @@ struct FolderListRow: View {
             } label: {
                 HStack(spacing: 8) {
                     label
-                    Image(systemName: "chevron.right")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(R9.mut)
-                        .rotationEffect(.degrees(expansion.wrappedValue ? 90 : 0))
-                        .accessibilityHidden(true)
+                    R9Arrow(isExpanded: expansion.wrappedValue)
                 }
                 .contentShape(.rect)
             }
             .accessibilityValue(expansion.wrappedValue ? "Expanded" : "Collapsed")
             .accessibilityAction(named: "Open Folder", open)
         } else {
-            NavigationLink(value: VaultRoute.folder(folder.uuid, vault: vaultID)) { label }
+            NavigationLink(value: VaultRoute.folder(folder.uuid, vault: vaultID)) { R9LinkLabel { label } }
+                .navigationLinkIndicatorVisibility(.hidden)
         }
     }
 
@@ -126,19 +128,15 @@ struct FolderListRow: View {
 
     private var label: some View {
         let large = dynamicTypeSize.isAccessibilitySize
-        return HStack(spacing: 12) {
-            FolderIcon()
-            VStack(alignment: .leading, spacing: 2) {
+        return HStack(spacing: 11) {
+            R9FolderArt()
+            VStack(alignment: .leading, spacing: 4) {
                 Text(folder.name)
-                    .font(.body)
+                    .font(.system(size: titleSize, weight: .medium))
                     .foregroundStyle(R9.fg)
                     .lineLimit(large ? nil : 1)
                 if !line.isEmpty {
-                    Text(line)
-                        .font(.subheadline)
-                        .foregroundStyle(R9.mut)
-                        .lineLimit(large ? nil : 1)
-                        .accessibilityLabel(spokenLine ?? line)
+                    R9RowLine(text: line, spoken: spokenLine ?? line, vaultID: dotVault)
                 }
                 if large { countText }
             }
@@ -150,22 +148,9 @@ struct FolderListRow: View {
 
     private var countText: some View {
         Text(count == 1 ? "1 item" : "\(count) items")
-            .font(.subheadline)
+            .font(.system(size: countSize))
             .foregroundStyle(R9.mut)
             .monospacedDigit()
             .lineLimit(1)
-    }
-}
-
-/// The folder symbol, as wide as the tile of a credential.
-private struct FolderIcon: View {
-    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 38
-
-    var body: some View {
-        Image(systemName: "folder.fill")
-            .font(.system(size: size * 0.74))
-            .foregroundStyle(Color(rgb: 0x3086EB))
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
     }
 }

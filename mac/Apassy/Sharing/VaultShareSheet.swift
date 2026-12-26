@@ -120,10 +120,12 @@ struct VaultShareSheet: View {
                         }
                         Button("Stop Sharing…", role: .destructive) { choose(.stop(person)) }
                     } label: {
-                        Icon(name: "ellipsis")
+                        Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                            .contentShape(Rectangle())
                     }
                     .menuStyle(.button)
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(R9.mut)
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .disabled(model.isWorking)

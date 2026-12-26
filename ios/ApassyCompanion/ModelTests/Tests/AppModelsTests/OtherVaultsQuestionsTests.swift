@@ -26,6 +26,7 @@ struct OtherVaultsQuestionsTests {
         let defaults: UserDefaults
         let vault: VaultModel
         let questions: QuestionsModel
+        let signers = TeamAnswerSigners(store: ScriptedKeyStore())
         let personalQuestion: RemoteQuestion
         let workQuestion: RemoteQuestion
         let familyQuestion: RemoteQuestion
@@ -37,7 +38,6 @@ struct OtherVaultsQuestionsTests {
             defaults = UserDefaults(suiteName: suite)!
             defaults.removePersistentDomain(forName: suite)
             settings.lockAfter = .fiveMinutes
-            let signers = TeamAnswerSigners(store: ScriptedKeyStore())
             personalQuestion = PreviewVaultService.sampleQuestion(
                 qid: "cGVyc29uYWwtcXVlc3Rpb24tMQ", now: now.addingTimeInterval(-90))
             workQuestion = PreviewVaultService.sampleQuestion(
@@ -367,5 +367,56 @@ struct OtherVaultsQuestionsTests {
         // On again: no line.
         await fixture.questions.setNotifications(true)
         #expect(fixture.questions.notificationsPendingText == nil)
+    }
+
+    // MARK: Connect again
+
+    @Test("a removed vault can connect while another vault works, and only its own key is renewed")
+    func removedVaultConnectsBesideAnother() async throws {
+        let fixture = try await Fixture()
+        await fixture.unlock()
+        let work = try #require(fixture.locked(Self.work.id))
+        let problem = await fixture.questions.unlockQuestions(work, passphrase: PreviewVaultService.passphrase)
+        #expect(problem == nil)
+        #expect(!fixture.questions.canConnect)
+        let workKey = try fixture.signers.joinKey(team: Self.work.team)
+        let ownKey = try fixture.signers.joinKey(team: "t_7k2m5q4x3c")
+
+        await fixture.service.setQuestionsRelayRemoved(true)
+        await fixture.questions.refresh()
+        #expect(fixture.questions.phase == .ready)
+        #expect(fixture.questions.canConnect)
+
+        // A code of the team of Work, scanned while Personal is open: its key stays.
+        await fixture.questions.startAttach(
+            link: "https://relay.example.test/link#apassy_lnk_\(Self.work.team)_00&handoff=synthetic.capsule")
+        fixture.questions.cancelAttach()
+        #expect(try fixture.signers.joinKey(team: Self.work.team) == workKey)
+
+        await fixture.questions.startAttach(
+            link: "https://relay.example.test/link#apassy_lnk_t_7k2m5q4x3c_00&handoff=synthetic.capsule",
+            pollInterval: .milliseconds(10))
+        await fixture.questions.attachFinished()
+        #expect(fixture.questions.attach == .attached)
+        #expect(try fixture.signers.joinKey(team: "t_7k2m5q4x3c") != ownKey)
+        #expect(try fixture.signers.joinKey(team: Self.work.team) == workKey)
+        #expect(!fixture.questions.canConnect)
+    }
+
+    @Test("the removal of another vault renews no key and offers no connection")
+    func removalOfAnotherVault() async throws {
+        let fixture = try await Fixture()
+        await fixture.unlock()
+        await fixture.service.addQuestionsVault(
+            id: Self.work.id, name: Self.work.name, team: Self.work.team, onPhone: true, open: true,
+            error: VaultError.Code.removed.rawValue)
+        await fixture.questions.refresh()
+        #expect(fixture.questions.phase == .ready)
+        #expect(!fixture.questions.canConnect)
+        let keys = try [Self.work.team, "t_7k2m5q4x3c"].map { try fixture.signers.joinKey(team: $0) }
+        await fixture.questions.startAttach(
+            link: "https://relay.example.test/link#apassy_lnk_t_7k2m5q4x3c_00&handoff=synthetic.capsule")
+        guard case .failed = fixture.questions.attach else { Issue.record("it started"); return }
+        #expect(try [Self.work.team, "t_7k2m5q4x3c"].map { try fixture.signers.joinKey(team: $0) } == keys)
     }
 }

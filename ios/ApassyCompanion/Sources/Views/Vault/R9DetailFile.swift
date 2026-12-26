@@ -8,6 +8,7 @@ struct R9DetailNoteRow: View {
     let field: FieldView
     let model: ItemDetailModel
     @AccessibilityFocusState private var focus: Focus?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -22,22 +23,30 @@ struct R9DetailNoteRow: View {
                     copyButton
                 }
             } else {
-                Label("Protected text", systemImage: "lock")
+                let layout =
+                    typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+                layout {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock").font(.system(size: 18)).accessibilityHidden(true)
+                        Text("Protected text").font(.subheadline)
+                    }
                     .foregroundStyle(R9.mut)
-                actions {
-                    button("Show note", symbol: "eye") { Task { await model.reveal(field) } }
-                    .accessibilityFocused($focus, equals: .show)
-                    copyButton
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if model.working.contains(field.name) { ProgressView() }
+                    button("Show note", symbol: "eye") { Task { await model.reveal(field) } }
+                        .accessibilityFocused($focus, equals: .show)
                 }
             }
         }
         .accessibilityElement(children: .contain)
+        // Copy without showing the text first.
+        .contextMenu { Button("Copy note", systemImage: "square.on.square") { Task { await model.copy(field) } } }
         .onChange(of: model.isRevealed(field)) { _, shows in focus = shows ? .text : .show }
     }
 
     private var copyButton: some View {
-        button("Copy note", symbol: "doc.on.doc") { Task { await model.copy(field) } }
+        button("Copy note", symbol: "square.on.square") { Task { await model.copy(field) } }
     }
 
     private func actions<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
@@ -46,7 +55,8 @@ struct R9DetailNoteRow: View {
 
     private func button(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: symbol)
+            R9ButtonLabel(title, symbol: symbol)
+                .font(.callout.weight(.semibold))
                 .frame(minHeight: 44)
                 .contentShape(.rect)
         }
@@ -74,13 +84,13 @@ struct R9DetailFileActions: View {
                     Button {
                         Task { await model.previewFile() }
                     } label: {
-                        Label("Preview", systemImage: "eye")
+                        R9ButtonLabel("Preview", symbol: "eye")
                     }
                     .buttonStyle(R9PrimaryButtonStyle())
                     .accessibilityLabel("Preview the file")
                 }
                 Button(action: export) {
-                    Label("Export…", systemImage: "square.and.arrow.down")
+                    R9ButtonLabel("Export…", symbol: "square.and.arrow.down")
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
                 .accessibilityLabel("Export the file")

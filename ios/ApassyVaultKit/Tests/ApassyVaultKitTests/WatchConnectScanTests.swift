@@ -50,7 +50,7 @@ import Testing
                 continue
             }
             #expect(message.contains(expected))
-            #expect(message.contains("Settings › Devices › Add a Device…"))
+            #expect(message.contains("Settings › Devices › Add Device…"))
             #expect(!message.contains("Add an iPhone or a Mac"))
             #expect(scan.outgoing == nil)
         }

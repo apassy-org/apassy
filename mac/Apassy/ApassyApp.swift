@@ -151,7 +151,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             return (FakeTransport(
                 state: environment["APASSY_FAKE_STATE"].flatMap(Session.State.init(rawValue:)) ?? .noVault,
                 questions: environment["APASSY_FAKE_QUESTION"].flatMap(FakeTransport.QuestionScript.init(rawValue:)),
-                additionalVault: environment["APASSY_FAKE_MULTI_VAULT"] == "1" ? .unlocked : nil
+                additionalVault: environment["APASSY_FAKE_MULTI_VAULT"] == "1" ? .unlocked : nil,
+                devices: environment["APASSY_FAKE_DEVICES"].flatMap(FakeDevices.State.init(rawValue:)) ?? .both
             ), false)
         }
         let debug = true

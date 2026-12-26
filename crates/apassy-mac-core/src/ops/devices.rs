@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use apassy::host::Host;
 use apassy::host::devices::{self, Devices};
 use apassy::host::owner_prompt::OwnerPrompt;
-use apassy::host::pairing::{Kind, Pairing, Start};
+use apassy::host::pairing::{Kind, Pairing, Route, Start};
+use apassy::native::AuthCancel;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -54,6 +55,21 @@ pub(super) struct State {
     sequence: AtomicU64,
     change: Mutex<()>,
     pair: Mutex<Option<Arc<Pairing>>>,
+    /// A code that is being made: `pair_cancel` without a pairing, a lock, and a quit
+    /// end it.
+    starting: Mutex<Option<AuthCancel>>,
+}
+
+/// The code of [`State::starting`]. Drop forgets it.
+struct Starting<'a> {
+    state: &'a State,
+    cancel: AuthCancel,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        lock(&self.state.starting).take();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -72,6 +88,7 @@ impl State {
             sequence: AtomicU64::new(1),
             change: Mutex::new(()),
             pair: Mutex::new(None),
+            starting: Mutex::new(None),
         }
     }
 
@@ -88,9 +105,28 @@ impl State {
     pub(super) fn cancel(&self) {
         self.sync.cancel();
         self.open.cancel();
+        self.cancel_start();
+    }
+
+    fn cancel_start(&self) {
+        let cancel = lock(&self.starting).clone();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+    }
+
+    /// The caller holds the change lock, so one code at a time is made.
+    fn begin(&self) -> Starting<'_> {
+        let cancel = AuthCancel::new();
+        *lock(&self.starting) = Some(cancel.clone());
+        Starting {
+            state: self,
+            cancel,
+        }
     }
 
     pub(super) fn shutdown(&self) {
+        self.cancel_start();
         self.sync.shutdown();
         self.open.shutdown();
         let pair = lock(&self.pair).take();
@@ -141,6 +177,14 @@ impl From<devices::Error> for Error {
 #[derive(Deserialize)]
 struct Begin {
     kind: Kind,
+    /// Without it, the route of the team of now, else the relay.
+    route: Option<Route>,
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    /// Without it, the code that `pair_start` or `pair_new_code` is making.
+    pairing: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -184,26 +228,35 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
             {
                 return Err(Error::new("busy", "A pairing session is already open."));
             }
-            let start = Start::prepare(&*crate::lock_host(host)?, request.kind)?;
+            let starting = state.begin();
+            let start = Start::prepare(&*crate::lock_host(host)?, request.kind, request.route)?;
             let attempt = state.next();
             state.install(start.run(
                 format!("p-{attempt}"),
                 attempt,
                 request.kind,
                 &state.prompt,
+                &starting.cancel,
             )?)
         }
-        "pair_cancel" | "pair_new_code" => {
+        "pair_cancel" => {
+            let Some(id) = parse::<Cancel>(input)?.pairing else {
+                // Before the change lock, which the waiting start holds.
+                state.cancel_start();
+                return Ok(empty());
+            };
+            let _change = state.change()?;
+            let pair = state.lookup(&id)?;
+            pair.cancel()?;
+            lock(&state.pair).take();
+            Ok(empty())
+        }
+        "pair_new_code" => {
             let session: Session = parse(input)?;
             let _change = state.change()?;
             let pair = state.lookup(&session.pairing)?;
-            if op == "pair_cancel" {
-                pair.cancel()?;
-                lock(&state.pair).take();
-                Ok(empty())
-            } else {
-                state.install(pair.restart(format!("p-{}", state.next()))?)
-            }
+            let starting = state.begin();
+            state.install(pair.restart(format!("p-{}", state.next()), &starting.cancel)?)
         }
         "pair_code" | "pair_status" | "pair_confirm" | "pair_refuse" => {
             let session: Session = parse(input)?;

@@ -17,7 +17,7 @@ struct StatusCapsule: View {
                 }
                 Text(title)
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(R9.fg)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -54,9 +54,9 @@ struct StatusCapsule: View {
     private var tint: Color? {
         switch state {
         case .connecting: nil
-        case .connected: .green
-        case .unreachable, .localNetworkDenied, .problem: .orange
-        case .pinMismatch: .red
+        case .connected: R9.ok
+        case .unreachable, .localNetworkDenied, .problem: R9.warn
+        case .pinMismatch: R9.bad
         }
     }
 }

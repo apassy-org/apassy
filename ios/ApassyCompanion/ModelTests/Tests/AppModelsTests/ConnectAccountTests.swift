@@ -5,7 +5,7 @@ import Testing
 @testable import AppModels
 
 /// Plan s7 unit I3 on the iPhone: "Forget This iPhone…" and the line of the devices that are not
-/// verified in Settings > Devices, a malformed code of "Add a device…", and the end of the free
+/// verified in Settings > Devices, a malformed code of "Add Device…", and the end of the free
 /// approvals through the hosted relay. Plan section 6 (App Store Review Guideline 3.1): no text here
 /// names a price, a currency, a plan to buy, or a link. Synthetic values only.
 @MainActor
@@ -38,7 +38,8 @@ struct ConnectAccountTests {
             ConnectDevicesText.confirmButton, ConnectDevicesText.confirmOnAccount, ConnectDevicesText.confirmRemoved,
             ConnectDevicesText.footer, ConnectDevicesText.forgetFailed, ConnectDevicesText.listNotVerifiedLine,
             ConnectPlanRow.removedLine, ConnectPlanRow.joinAgainLine, ConnectDevicesText.confirmJoinAgain,
-            RelayEndedNotice.value, RelayEndedNotice.line, JoinModel.connectCodeInvalid,
+            RelayEndedNotice.value, RelayEndedNotice.line, JoinModel.connectCodeInvalid, JoinModel.accountInstructions,
+            JoinModel.requestsCodeNote,
             ConnectDevicesText.notVerifiedLine(account(devices: [unverified("Mac Studio")]))!,
             ConnectDevicesText.notVerifiedLine(account(devices: [unverified("Mac Studio"), unverified("iMac")]))!,
         ]
@@ -204,7 +205,7 @@ struct ConnectAccountTests {
         }
     }
 
-    // MARK: The code of "Add a device…"
+    // MARK: The code of "Add Device…"
 
     @Test("a malformed Connect code gets the core's reason and goes nowhere")
     func malformedCode() async throws {

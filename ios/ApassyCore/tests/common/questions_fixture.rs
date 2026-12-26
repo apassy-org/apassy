@@ -140,7 +140,7 @@ pub(super) fn post(relay: &QuestionsRelay, key: &[u8], qid: &str, card: &str, ex
     let aad = aad(&[
         "apassy-question-v1",
         "card",
-        TEAM,
+        &relay.team_id,
         qid,
         &key_id,
         "member",

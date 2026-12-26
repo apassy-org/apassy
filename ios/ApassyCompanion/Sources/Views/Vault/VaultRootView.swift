@@ -64,7 +64,7 @@ private struct TransferSyncBanner: View {
     }
 }
 
-/// Organization and tools remain one tap from the credential list.
+/// Organization and tools: from "Folders and tools" in Settings.
 struct VaultFoldersView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
@@ -72,44 +72,44 @@ struct VaultFoldersView: View {
     var body: some View {
         let library = vault.library
         let several = library.vaults.count > 1
-        List {
+        R9Form {
             Section {
                 NavigationLink(value: VaultRoute.allCredentials) {
                     PlaceRow(
-                        title: "All credentials", symbol: "key.horizontal.fill", color: .accentColor,
+                        title: "All credentials", symbol: "key",
                         count: library.activeCount)
                 }
                 NavigationLink(value: VaultRoute.favorites) {
                     PlaceRow(
-                        title: "Favorites", symbol: "star.fill", color: .yellow,
+                        title: "Favorites", symbol: "star",
                         count: library.favorites { vault.settings.favorites(vaultID: $0) }.count)
                 }
                 NavigationLink(value: VaultRoute.category(.archive)) {
                     PlaceRow(
-                        title: "Archive", symbol: "archivebox.fill", color: .gray,
+                        title: "Archive", symbol: "archivebox",
                         count: library.items(in: .archive).count)
                 }
                 ForEach(library.vaults) { open in
                     NavigationLink(value: VaultRoute.watchtower(vault: open.id)) {
-                        Label(several ? "Watchtower · \(open.name)" : "Watchtower", systemImage: "checkmark.shield")
+                        PlaceRow(title: several ? "Watchtower · \(open.name)" : "Watchtower", symbol: "checkmark.shield")
                     }
                 }
                 ForEach(library.vaults) { open in
                     Button {
                         ui.present(.sharing(.vault), in: open.id, of: vault)
                     } label: {
-                        Label(several ? "Sharing · \(open.name)" : "Sharing", systemImage: "person.2")
+                        PlaceRow(title: several ? "Sharing · \(open.name)" : "Sharing", symbol: "person.2")
                     }
                 }
                 Button {
                     ui.sheet = .generator
                 } label: {
-                    Label("Password generator", systemImage: "dice")
+                    PlaceRow(title: "Password generator", symbol: "dice")
                 }
             }
             if vault.hasFolders {
                 ForEach(library.vaults) { open in
-                    Section(several ? "Folders · \(open.name)" : "Folders") {
+                    Section(r9: several ? "Folders · \(open.name)" : "Folders") {
                         let tree = FolderTree(open.folders)
                         ForEach(tree.children(of: nil)) { folder in
                             FolderListRow(
@@ -130,21 +130,20 @@ struct VaultFoldersView: View {
     }
 }
 
-/// A place of the Vault root: a symbol tile, the title, and a count (none for a tool).
+/// A place of the Vault root: a symbol, the title, and a count (none for a tool).
 private struct PlaceRow: View {
     let title: String
     let symbol: String
-    let color: Color
     var count: Int?
 
     var body: some View {
-        HStack(spacing: 12) {
-            SymbolTile(symbol: symbol, color: color)
-            Text(title)
+        HStack(spacing: R9RowIcon.spacing) {
+            R9RowIcon(symbol)
+            Text(title).foregroundStyle(R9.fg)
             Spacer(minLength: 4)
             if let count {
                 Text(count, format: .number)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
                     .monospacedDigit()
             }
         }
@@ -168,9 +167,13 @@ struct FavoritesView: View {
             } else {
                 List(items) { entry in
                     R9LibraryItemRow(entry: entry, showsVault: library.vaults.count > 1)
+                        .r9SurfaceRow()
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
+        .r9SurfaceBackground()
         .navigationTitle("Favorites")
         .navigationBarTitleDisplayMode(.inline)
     }

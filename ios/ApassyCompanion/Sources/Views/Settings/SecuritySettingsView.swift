@@ -13,13 +13,13 @@ struct SecuritySettingsView: View {
     @State private var frequencyError: String?
 
     var body: some View {
-        Form {
+        R9Form {
             if let vault = root.vault, vault.hasVault, vault.isUnlocked {
                 SecuritySections(vault: vault, close: close)
             } else {
                 Section {
                     Text("Add a vault to set Face ID, the lock, and the clipboard time.")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(R9.mut)
                 }
             }
             Section {
@@ -43,7 +43,7 @@ struct SecuritySettingsView: View {
                 }
                 if let frequencyError { Text(frequencyError).foregroundStyle(R9.bad) }
             } header: {
-                Text("Owner checks")
+                R9SectionHeader("Owner checks")
             } footer: {
                 Text(
                     root.isDemo
@@ -101,14 +101,14 @@ private struct SecuritySections: View {
                     Task { await vault.lock() }
                 }
             } header: {
-                Text("Unlock")
+                R9SectionHeader("Unlock")
             }
             Section {
                 Picker("Clear copied secrets after", selection: $settings.clearAfter) {
                     ForEach(ClearAfter.allCases) { Text($0.label).tag($0) }
                 }
             } header: {
-                Text("Clipboard privacy")
+                R9SectionHeader("Clipboard privacy")
             } footer: {
                 Text("A copied secret stays on this iPhone only, not on your other devices.")
             }

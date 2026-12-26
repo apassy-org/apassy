@@ -1199,6 +1199,25 @@ final class VaultModel {
         } catch {}
     }
 
+    /// Take the time of the last use of one item from the core, after a secret of it was shown or
+    /// copied. One local read: no sync, and the screens do not load again. A vault that closed
+    /// meanwhile keeps nothing.
+    private func readUse(of itemID: UInt64, _ reading: Reading) async {
+        guard let used = try? await reading.service.item(id: itemID).row.usedAt, isCurrent(reading) else { return }
+        // A read of all rows can have ended first, so only this value changes, and only to a newer one.
+        func note(_ rows: inout [ItemRow]) {
+            guard let index = rows.firstIndex(where: { $0.id == itemID }), (rows[index].usedAt ?? 0) < used else { return }
+            rows[index].usedAt = used
+        }
+        if reading.vaultID == vault?.id {
+            note(&items)
+        } else if let vaultID = reading.vaultID, let other = others[vaultID] {
+            var rows = other.items
+            note(&rows)
+            others[vaultID] = LibraryVault(id: other.id, name: other.name, items: rows, folders: other.folders)
+        }
+    }
+
     /// Read an open vault that is not the active one again.
     private func reloadOther(_ vaultID: String) async {
         guard isUnlocked, others[vaultID] != nil else { return }
@@ -1502,8 +1521,12 @@ final class VaultModel {
 
     private func releaseSecret(itemID: UInt64, field: String, reason: String, in session: Session) async -> String? {
         guard holdsSecret(session), await gate.confirm(reason: reason), holdsSecret(session) else { return nil }
+        let reading = reading(session.vaultID)
         do {
-            let value = try await base.bound(to: session.vaultID).reveal(id: itemID, field: field)
+            let value = try await reading.service.reveal(id: itemID, field: field)
+            // The core noted the use, also when the value comes too late to show. The owner does not
+            // wait for this read.
+            Task { await readUse(of: itemID, reading) }
             return holdsSecret(session) ? value : nil
         } catch {
             if holdsSecret(session) { report(error) }

@@ -729,6 +729,15 @@ pub enum OwnerAction {
     SetTailnetRoute {
         on: bool,
     },
+    /// Add an iPhone through this Mac's own node: the tailnet route goes on, the node
+    /// serves the paired devices (over Tailscale, and through Apassy Connect when this Mac
+    /// has an account), and the questions of the vault go through its team. The proof names
+    /// the questions team that the vault has now, or `None`. It covers
+    /// [`Self::SetTailnetRoute`] and [`Self::EnableRelayQuestions`] for the node, with the
+    /// same policy. The iPhone itself still needs [`Self::ConfirmSyncDevice`].
+    PairWithThisMac {
+        team_id: Option<String>,
+    },
     /// Revoke devices in Settings > Devices (plan S2–S3, unit N7): devices of the team
     /// `team_id` (on this Mac's node or another relay) by their relay numbers, or this Mac
     /// leaves the team of a Linux node. The proof names the team, the devices, and the
@@ -1021,6 +1030,9 @@ impl OwnerAction {
                 concat!("Reach this ", crate::computer!(), " on your tailnet")
             }
             Self::SetTailnetRoute { on: false } => "Turn off the direct connection",
+            Self::PairWithThisMac { .. } => {
+                concat!("Add an iPhone to this ", crate::computer!())
+            }
             Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
             Self::SaveRemoteCredential { .. } => "Send a credential",
@@ -1493,6 +1505,12 @@ impl OwnerAction {
             Self::SetTailnetRoute { on: false } => concat!(
                 "turn off the direct connection (Tailscale) of this ",
                 crate::computer!()
+            )
+            .to_owned(),
+            Self::PairWithThisMac { .. } => concat!(
+                "let your iPhone answer requests through this ",
+                crate::computer!(),
+                ", over Tailscale or Apassy Connect"
             )
             .to_owned(),
             Self::RevokeNodeDevice { device_name, .. } => format!(
@@ -3282,6 +3300,9 @@ mod evaluation_tests {
                 relay_url: "https://example.invalid".into(),
                 team_id: None,
             },
+            OwnerAction::SetTailnetRoute { on: true },
+            // The policy of the two actions that it covers.
+            OwnerAction::PairWithThisMac { team_id: None },
             OwnerAction::AllowConnect {
                 id: "cr_synthetic".into(),
                 client_name: "Grok Bot".into(),
@@ -3310,6 +3331,41 @@ mod evaluation_tests {
         ] {
             assert!(!source.permits(&OwnerAction::OpenCliSession));
         }
+    }
+
+    /// The proof of a pairing with this Mac names the team that it replaces, and never
+    /// confirms a device.
+    #[test]
+    fn a_pairing_with_this_mac_is_proved_for_its_team_only() {
+        let action = OwnerAction::PairWithThisMac {
+            team_id: Some("t_7k2m5q4x3c".into()),
+        };
+        assert!(action.reason().contains("over Tailscale or Apassy Connect"));
+        assert!(action.touch_id_title().starts_with("Add an iPhone to this"));
+        let epoch = [7; 32];
+        let proof = OwnerProof::issue_for_test(action.clone(), epoch, Instant::now());
+        assert_eq!(proof.check(&action, &epoch), Ok(()));
+        for other in [
+            OwnerAction::PairWithThisMac { team_id: None },
+            OwnerAction::PairWithThisMac {
+                team_id: Some("t_7k2m5q4x3d".into()),
+            },
+            OwnerAction::EnableRelayQuestions {
+                relay_url: "https://example.invalid".into(),
+                team_id: None,
+            },
+            OwnerAction::ConfirmSyncDevice {
+                link_id: 1,
+                device_name: "Synthetic".into(),
+                public_key: vec![1; 65],
+            },
+        ] {
+            assert_eq!(proof.check(&other, &epoch), Err(ProofRefusal::WrongAction));
+        }
+        assert_eq!(
+            proof.check(&action, &[8; 32]),
+            Err(ProofRefusal::OtherSession)
+        );
     }
 
     #[cfg(feature = "host")]

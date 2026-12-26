@@ -12,7 +12,7 @@ struct R9SharingLinkView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle("Public link")
             .navigationBarTitleDisplayMode(.inline)
     }
@@ -35,7 +35,7 @@ struct R9SharingLinkView: View {
             Group {
                 R9Identity(
                     symbol: link.root == .folder ? "folder" : "key.horizontal.fill", title: link.name,
-                    subtitle: link.path?.joined(separator: " › ") ?? info.vaultName
+                    subtitle: link.path?.joined(separator: " / ") ?? info.vaultName
                 )
                 .listRowSeparator(.hidden, edges: .top)
                 R9SharingFact("State", link.isLive ? "Live" : SharingText.state(link))

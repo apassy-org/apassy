@@ -150,8 +150,9 @@ public struct ConnectDevice: Codable, Sendable, Equatable {
     }
 }
 
-/// The state of the Connect dial (contract ios-core-v1 section 5.15, `dial_state`). Every state is
-/// quiet: the app shows no error and no hint for it, and none names a plan or a purchase.
+/// The state of the Connect dial (contract ios-core-v1 section 5.15, `dial_state`). No state is an
+/// error of its own, and none names a plan or a purchase: the app reads it only to say why a Mac
+/// does not answer.
 public enum ConnectDialState: String, Codable, Sendable, Equatable {
     /// No dial since the start or the last lock.
     case unused
@@ -266,7 +267,7 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
     }
 }
 
-/// Whether `text` is the code of "Add a device…" of Apassy Connect on the Mac:
+/// Whether `text` is the code of "Add Device…" of Apassy Connect on the Mac:
 /// `apassy_alk_<account id>_<64 hex>_<32 hex>` (connect-account-v1 section 2). Returns the trimmed
 /// code, or nil. The form is the one of `ApassyCode`, the classifier of every scanned code; the
 /// core checks it again.

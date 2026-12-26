@@ -17,7 +17,7 @@ struct DuplicatesView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle("Duplicates")
             .navigationBarTitleDisplayMode(.inline)
             .task { await model.load() }

@@ -104,7 +104,7 @@ struct LockView: View {
                 unlockButton.buttonStyle(R9PrimaryButtonStyle())
             }
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
         // The field shows because the passphrase is needed: the keyboard comes up with it, and
         // again when the app comes back to it.
         .task(id: scenePhase == .active) {

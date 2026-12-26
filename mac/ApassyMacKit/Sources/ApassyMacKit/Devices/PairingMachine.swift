@@ -3,14 +3,30 @@ import Foundation
 /// The core owns pairing progress. The Mac can hide a code as soon as its deadline passes.
 public struct PairingMachine: Equatable, Sendable {
     public let kind: PairKind
+    /// The route that the owner chose for an iPhone. Nil for an Apple Watch.
+    public let route: PairRoute?
     public private(set) var started: PairStarted?
     public private(set) var status: PairStatus?
 
     public var step: PairStep? { status?.step ?? started?.step }
     public var expiresAt: UInt64? { status?.expiresAt ?? started?.expiresAt }
 
-    public init(kind: PairKind) {
+    /// The routes that the present code carries.
+    public var via: [PairVia] { status?.via ?? started?.via ?? [] }
+
+    /// One line about the routes of the code. Nil for the relay: the route control names it.
+    public var viaText: String? {
+        switch (via.contains(.tailscale), via.contains(.connect)) {
+        case (true, true): "Through Tailscale or Apassy Connect"
+        case (true, false): "Through Tailscale"
+        case (false, true): "Through Apassy Connect"
+        case (false, false): nil
+        }
+    }
+
+    public init(kind: PairKind, route: PairRoute? = nil) {
         self.kind = kind
+        self.route = route
     }
 
     mutating func begin(_ started: PairStarted) {

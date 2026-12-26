@@ -71,14 +71,15 @@ struct AgentsView: View {
     private var page: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .navigationTitle(showsTitle ? "Agent Access" : "Agents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(removing: showsTitle ? nil : .title)
             .toolbar {
-                if let model, model.screen == .list {
-                    ToolbarItem(placement: .topBarTrailing) { ReportRefreshButton(model: model) }
+                if !embedded, let ui {
+                    ToolbarItem(placement: .topBarLeading) { SettingsButton { ui.sheet = .settings } }
                 }
+                if let model, model.screen == .list { ReportRefreshItem(model: model) }
             }
     }
 
@@ -284,10 +285,10 @@ struct MacPlaceRow: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(note, systemImage: "laptopcomputer")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(R9.mut)
             if let action {
                 Button(action.title) { perform(action) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(R9SmallButtonStyle())
             }
         }
         .padding(.vertical, 2)

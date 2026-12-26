@@ -48,7 +48,7 @@ struct OlderCoreTests {
         #expect(model.folderLabel == FolderTree.noFolder)
         #expect(CredentialLooks.environmentCap(detail) == nil)
         // The tile still comes from the service and the title.
-        #expect(ProviderTileStyle.of(detail.row) == ProviderTileStyle(mark: .letter("S"), rgb: 0x635BFF))
+        #expect(ProviderTileStyle.of(detail.row) == ProviderTileStyle(mark: .brand("mark-stripe"), rgb: 0x428DFF))
         // The options cannot change, and nothing asks the owner.
         await model.setAlwaysAsk(true)
         #expect(model.detail?.alwaysAsk == nil)

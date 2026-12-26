@@ -16,7 +16,6 @@ public actor FakeTransport: CoreTransport {
 
     private var handlers: [String: Handler] = [
         FakeTransport.historyHandlers, FakeTransport.agentsHandlers, FakeTransport.itemsHandlers,
-        FakeTransport.devicesHandlers,
         FakeTransport.menuBarHandlers, FakeTransport.sharingHandlers,
         FakeTransport.cardsHandlers, FakeTransport.updatesHandlers, FakeTransport.toolsHandlers,
         FakeTransport.reviewHandlers, FakeTransport.remoteHandlers, FakeTransport.connectHandlers,
@@ -94,13 +93,16 @@ public actor FakeTransport: CoreTransport {
     public init(
         state: Session.State = .noVault, touchIDOutcome: TouchIDOutcome = .success,
         questions: QuestionScript? = nil, answerScopes: [AnswerScope] = AnswerScope.allCases,
-        additionalVault: FakeMultiVault.Scenario? = nil
+        additionalVault: FakeMultiVault.Scenario? = nil, devices: FakeDevices.State = .both
     ) {
         let settings = Self.settingsDomain()
-        callGates = settings.gates
-        for (op, handler) in settings.handlers {
-            let existing = handlers.updateValue(handler, forKey: op)
-            precondition(existing == nil, "Duplicate fake operation: \(op)")
+        let devices = Self.devicesDomain(devices)
+        callGates = settings.gates.merging(devices.gates) { first, _ in first }
+        for domain in [settings.handlers, devices.handlers] {
+            for (op, handler) in domain {
+                let existing = handlers.updateValue(handler, forKey: op)
+                precondition(existing == nil, "Duplicate fake operation: \(op)")
+            }
         }
         let state: Session.State = questions?.startsLocked == true ? .locked : (questions == nil ? state : .unlocked)
         questionScript = questions

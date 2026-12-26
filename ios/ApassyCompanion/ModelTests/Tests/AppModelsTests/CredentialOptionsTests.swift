@@ -30,27 +30,100 @@ struct CredentialOptionsTests {
 
     // MARK: Looks
 
-    @Test("a known provider gets a letter tile in its color")
+    @Test("a known provider gets its mark in its colors, and a letter when it has no mark")
     func tileOfProvider() {
         #expect(ProviderTileStyle.of(provider: "Stripe", title: "x", kind: .apiKey)
-            == ProviderTileStyle(mark: .letter("S"), rgb: 0x635BFF))
+            == ProviderTileStyle(mark: .brand("mark-stripe"), rgb: 0x428DFF))
         #expect(ProviderTileStyle.of(provider: nil, title: "Netflix", kind: .login)
-            == ProviderTileStyle(mark: .letter("N"), rgb: 0xE50914))
+            == ProviderTileStyle(mark: .brand("mark-netflix"), rgb: 0x141414))
+        #expect(ProviderTileStyle.of(provider: "OpenAI", title: "x", kind: .apiKey)
+            == ProviderTileStyle(mark: .letter("O"), rgb: 0x10A37F))
+        #expect(ProviderTileStyle.of(provider: nil, title: "Slack bot", kind: .apiKey).mark == .letter("S"))
     }
+
+    @Test("the provider wins over the title, and a mark needs the whole name of the company")
+    func tileNeedsTheWholeName() {
+        #expect(ProviderTileStyle.of(provider: "Stripe", title: "Stripe · GitHub Sponsors", kind: .apiKey).mark
+            == .brand("mark-stripe"))
+        #expect(ProviderTileStyle.of(provider: nil, title: "Nonlinear Labs", kind: .apiKey).mark == .kind(.apiKey))
+        #expect(ProviderTileStyle.of(provider: nil, title: "GitHubToken", kind: .apiKey).mark == .brand("mark-github"))
+        #expect(ProviderTileStyle.of(provider: nil, title: "api.stripe.com", kind: .custom).mark
+            == .brand("mark-stripe"))
+    }
+
+    @Test("a word is found only where it stands alone")
+    func wholeWords() {
+        #expect(WholeWord.ranges(of: "app", in: "A happy app of the App team").count == 2)
+        #expect(WholeWord.ranges(of: "stripe", in: "STRIPE_SECRET_KEY").count == 1)
+        #expect(WholeWord.ranges(of: "aws", in: "laws and awsome").isEmpty)
+        #expect(WholeWord.ranges(of: "", in: "text").isEmpty)
+    }
+
+    @Test("every mark is an image of the app with its vector file")
+    func marksAreInTheAssets() throws {
+        let marks = URL(filePath: #filePath).deletingLastPathComponent()
+            .appending(path: "../../../Resources/Assets.xcassets/Marks").standardizedFileURL
+        #expect(ProviderTileStyle.assets.count > 10)
+        for name in ProviderTileStyle.assets {
+            let file = marks.appending(path: "\(name).imageset/\(name).svg")
+            #expect(FileManager.default.fileExists(atPath: file.path), "\(name)")
+        }
+    }
+
+    @Test("a list row has two inks for a name, and its short value at the end")
+    func rowTexts() throws {
+        #expect(CredentialLooks.titleParts("Stripe · Payments") == ("Stripe", "Payments"))
+        #expect(CredentialLooks.titleParts("Netflix") == ("Netflix", nil))
+        #expect(CredentialLooks.titleParts("Stripe · ") == ("Stripe · ", nil))
+        #expect(CredentialLooks.rowDetail(row(kind: .login, subtitle: "alice"), hasPlace: true) == "alice")
+        #expect(CredentialLooks.rowDetail(row(kind: .apiKey), hasPlace: true) == nil)
+        #expect(CredentialLooks.rowDetail(row(kind: .apiKey), hasPlace: false) == "API key")
+        #expect(CredentialLooks.sshKeyType(row(kind: .sshKey, subtitle: "ssh-ed25519 AAAA x")) == "Ed25519")
+        #expect(CredentialLooks.sshKeyType(row(kind: .sshKey, subtitle: "deploy@ci")) == nil)
+        #expect(CredentialLooks.sshKeyType(row(kind: .login, subtitle: "ssh-rsa")) == nil)
+    }
+
+    @Test("a fingerprint is that of ssh-keygen")
+    func fingerprint() {
+        // `ssh-keygen -lf` of a synthetic public key.
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f test"
+        #expect(CredentialLooks.fingerprint(publicKey: key) == "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA")
+        #expect(CredentialLooks.fingerprint(publicKey: "deploy@ci") == nil)
+    }
+
+    #if DEBUG
+        @Test("the plain details of the design scenes stand at the end of their rows")
+        func trailingValues() async throws {
+            let service = PreviewVaultService(designScenesAt: Date())
+            try await service.openAdditionalVault(
+                id: PreviewVaultService.DesignScenes.personal, passphrase: PreviewVaultService.passphrase)
+            let personal = service.bound(to: PreviewVaultService.DesignScenes.personal)
+            var found: [String: String] = [:]
+            for item in try await personal.items(archived: .no) {
+                found[item.title] = CredentialLooks.trailing(try await personal.item(id: item.id))
+            }
+            #expect(found["Travel card"] == "09/28")
+            #expect(found["Passport"] == "2031")
+            // The decimal mark is that of the language.
+            #expect(found["Travel insurance"] == Int64(1_800_000).formatted(ByteCountFormatStyle(style: .file)))
+            #expect(found["Home handover"] == nil)
+            #expect(found["Everyday account"] == nil)
+        }
+    #endif
 
     @Test("without a provider, the service in the subtitle picks the tile, as the Mac's provider or service")
     func tileOfService() {
         let token = ItemRow(
             id: 1, revision: 1, title: "DNS token", kind: .apiKey, subtitle: "cloudflare", websites: [], tags: [],
             archived: false, hasTotp: false, conflictOf: nil, addedAt: nil, changedAt: nil, usedAt: nil)
-        #expect(ProviderTileStyle.of(token) == ProviderTileStyle(mark: .letter("C"), rgb: 0xF48120))
+        #expect(ProviderTileStyle.of(token) == ProviderTileStyle(mark: .brand("mark-cloudflare"), rgb: 0xFFF3E6))
         // The provider of the declaration comes first.
         #expect(ProviderTileStyle.of(row(kind: .apiKey, subtitle: "cloudflare", provider: "Stripe"))
-            == ProviderTileStyle(mark: .letter("S"), rgb: 0x635BFF))
+            == ProviderTileStyle(mark: .brand("mark-stripe"), rgb: 0x428DFF))
         #expect(ProviderTileStyle.of(row(kind: .custom, subtitle: "github"))
-            == ProviderTileStyle(mark: .letter("G"), rgb: 0x1F2328))
+            == ProviderTileStyle(mark: .brand("mark-github"), rgb: 0xF5F5F5))
         #expect(ProviderTileStyle.of(row(kind: .sshKey, subtitle: "sentry"))
-            == ProviderTileStyle(mark: .letter("S"), rgb: 0x362D59))
+            == ProviderTileStyle(mark: .brand("mark-sentry"), rgb: 0x402322))
         // A username, a host, and a public key name no service.
         #expect(ProviderTileStyle.of(row(kind: .login, subtitle: "stripe-admin")).mark == .kind(.login))
         #expect(ProviderTileStyle.of(row(kind: .database, subtitle: "github.example.com")).mark == .kind(.database))
@@ -58,10 +131,10 @@ struct CredentialOptionsTests {
         #expect(ProviderTileStyle.of(row(kind: .apiKey)).mark == .kind(.apiKey))
     }
 
-    @Test("PostgreSQL gets the database tile, and an unknown provider the tile of its kind")
+    @Test("PostgreSQL gets its mark, and an unknown provider the tile of its kind")
     func tileOfDatabaseAndKind() {
         #expect(ProviderTileStyle.of(provider: "PostgreSQL", title: "x", kind: .database)
-            == ProviderTileStyle(mark: .database, rgb: 0x336791))
+            == ProviderTileStyle(mark: .brand("mark-postgresql"), rgb: 0x336791))
         let unknown = ProviderTileStyle.of(provider: "Nobody", title: "Something", kind: .apiKey)
         #expect(unknown.mark == .kind(.apiKey))
         #expect(unknown.rgb == nil)
@@ -143,7 +216,7 @@ struct CredentialOptionsTests {
         let vault = await unlockedVault()
         #expect(vault.hasFolders)
         #expect(vault.folders.count == 3)
-        #expect(vault.folderTree.pathLabel(PreviewOrganize.FolderID.billing) == "Acme › Billing")
+        #expect(vault.folderTree.pathLabel(PreviewOrganize.FolderID.billing) == "Acme / Billing")
     }
 
     @Test("a folder can be made and renamed")
@@ -196,7 +269,7 @@ struct CredentialOptionsTests {
 
         let model = ItemDetailModel(id: 102, vault: vault)
         await model.load()
-        #expect(model.folderPlaces.map(\.title) == ["Acme › Billing", "Personal"])
+        #expect(model.folderPlaces.map(\.title) == ["Acme / Billing", "Personal"])
 
         #expect(await vault.removeFromFolder(102, folder: billing))
         #expect(vault.item(102)?.folders == [personal])
@@ -303,7 +376,7 @@ struct CredentialOptionsTests {
         #expect(model.folderLabel == "Acme")
         #expect(await vault.moveItem(100, to: PreviewOrganize.FolderID.billing))
         await model.load()
-        #expect(model.folderLabel == "Acme › Billing")
+        #expect(model.folderLabel == "Acme / Billing")
     }
 
     @Test("the first environment of a credential without a declaration waits for the owner, production too")

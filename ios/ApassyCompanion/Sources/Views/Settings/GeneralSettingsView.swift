@@ -10,7 +10,7 @@ struct GeneralSettingsView: View {
     @Environment(RootModel.self) private var root
 
     var body: some View {
-        Form {
+        R9Form {
             if let questions = root.questions {
                 RequestsNotificationSettings(model: questions)
                     .tint(R9.blue)
@@ -25,7 +25,7 @@ struct GeneralSettingsView: View {
                         root.addVault()
                     }
                 } header: {
-                    Text("Vault")
+                    R9SectionHeader("Vault")
                 }
             }
         }
@@ -61,7 +61,7 @@ struct ConnectPlanSection: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("connect.plan")
         } header: {
-            Text("Plan")
+            R9SectionHeader("Plan")
         }
     }
 }
@@ -104,7 +104,7 @@ private struct GeneralVaultSections: View {
                     root.addVault()
                 }
             } header: {
-                Text("Vault")
+                R9SectionHeader("Vault")
             }
             if root.isDemo { demoAutoFill } else { autoFill }
             Section {
@@ -126,7 +126,7 @@ private struct GeneralVaultSections: View {
                     Label("Find duplicates", systemImage: "square.on.square")
                 }
             } header: {
-                Text("Import and export")
+                R9SectionHeader("Import and export")
             } footer: {
                 Text(
                     root.isDemo
@@ -142,7 +142,7 @@ private struct GeneralVaultSections: View {
                 }
                 .disabled(working)
             } header: {
-                Text("Remove vault")
+                R9SectionHeader("Remove vault")
             } footer: {
                 Text(
                     vault.vault?.isICloud == true
@@ -184,9 +184,9 @@ private struct GeneralVaultSections: View {
             Text(
                 "AutoFill is not available in the demo. The sample items stay inside the app: Safari and other apps never see them."
             )
-            .foregroundStyle(.secondary)
+            .foregroundStyle(R9.mut)
         } header: {
-            Text("AutoFill")
+            R9SectionHeader("AutoFill")
         }
     }
 
@@ -206,10 +206,10 @@ private struct GeneralVaultSections: View {
             }
             if let autoFillError {
                 Label(autoFillError, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(R9.mut)
             }
         } header: {
-            Text("AutoFill")
+            R9SectionHeader("AutoFill")
         }
         .task(id: scenePhase) {
             autoFillOn = await ASCredentialIdentityStore.shared.state().isEnabled

@@ -351,10 +351,12 @@ pub fn node_id_of_public_name(public_name: &str) -> Option<String> {
 
 /// The Connect route that a pairing code of this Mac's node carries beside its tailnet
 /// address (node-pairing-v1 section 7a, plan s7 unit M5): `Some` only while the node
-/// runs with the owner's "Apassy Connect" route on, on an account that Connect named
-/// (a public name, so the account has a plan with the tunnel), and the tunnel does not
-/// say that the account is off Connect. `connect_origin` is the Connect origin that the
-/// reader of the code checks the route against (`crate::connect::configured_origin`).
+/// runs a tunnel to Connect (for the owner's "Apassy Connect" route, or for the paired
+/// devices), on an account that Connect named (a public name, so the account has a plan
+/// with the tunnel), and the tunnel does not say that the account is off Connect.
+/// `connect_origin` is the Connect origin that the reader of the code checks the route
+/// against (`crate::connect::configured_origin`): an account at another origin gives no
+/// route.
 /// Otherwise the code is exactly the code of today: an older iPhone app refuses a code
 /// with `node=` ("Update Apassy to use this code"), so the fields are never added
 /// needlessly.
@@ -362,15 +364,19 @@ pub fn pairing_route(
     status: &crate::node::ConnectRouteStatus,
     connect_origin: &str,
 ) -> Option<crate::sync::TunnelRoute> {
-    if !(status.available && status.on && status.running) {
+    if !(status.available && (status.on || status.devices) && status.running) {
         return None;
     }
-    if status.tunnel.as_ref().is_some_and(|tunnel| {
+    if status.tunnel.as_ref().is_none_or(|tunnel| {
         matches!(
             tunnel.state,
             crate::node::tunnel::TunnelState::NotOnConnect | crate::node::tunnel::TunnelState::Off
         )
-    }) {
+    }) || status
+        .origin
+        .as_deref()
+        .is_some_and(|origin| origin.trim_end_matches('/') != connect_origin.trim_end_matches('/'))
+    {
         return None;
     }
     let node = node_id_of_public_name(status.public_name.as_deref()?)?;
@@ -694,6 +700,7 @@ mod tests {
         let origin = "https://apassy-relay.wyderka.cc";
         let tunnel = |state| TunnelStatus {
             state,
+            reason: None,
             public_name: Some("k7m2q4x3ca.node.apassy.wyderka.cc".to_owned()),
             url: None,
             certificate: CertState::Missing("synthetic".to_owned()),
@@ -708,6 +715,9 @@ mod tests {
             running: true,
             public_name: Some("k7m2q4x3ca.node.apassy.wyderka.cc".to_owned()),
             tunnel: Some(tunnel(TunnelState::On)),
+            devices: true,
+            reason: None,
+            origin: Some(origin.to_owned()),
         };
         let route = pairing_route(&on, origin).expect("a route");
         assert_eq!(
@@ -720,6 +730,12 @@ mod tests {
             why: "synthetic".to_owned(),
         }));
         assert!(pairing_route(&reconnecting, origin).is_some());
+        // The tunnel of the paired devices carries the route with the agents' route off.
+        let devices_only = ConnectRouteStatus {
+            on: false,
+            ..on.clone()
+        };
+        assert!(pairing_route(&devices_only, origin).is_some());
         for off in [
             ConnectRouteStatus {
                 available: false,
@@ -727,6 +743,18 @@ mod tests {
             },
             ConnectRouteStatus {
                 on: false,
+                devices: false,
+                ..on.clone()
+            },
+            // The route is on, but this start has no tunnel.
+            ConnectRouteStatus {
+                tunnel: None,
+                devices: false,
+                ..on.clone()
+            },
+            // The account is at another Connect than the one that iPhones accept.
+            ConnectRouteStatus {
+                origin: Some("https://connect.example.test".to_owned()),
                 ..on.clone()
             },
             ConnectRouteStatus {

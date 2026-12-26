@@ -24,6 +24,54 @@ import SwiftUI
             ]
         }
 
+        /// The history of the vault: today and three earlier days. As the core does, it has a row for
+        /// each question that waits, which the list leaves out while the card shows.
+        static func history(vaultID: String, waiting: Bool, now date: Date = Date()) -> [RequestHistoryEntry] {
+            let now = Int64(date.timeIntervalSince1970)
+            var entries = [
+                RequestHistoryEntry(
+                    id: "relay:\(vaultID):history-approved", vaultID: vaultID,
+                    qid: "history-approved", title: "GitHub read token", agent: "codex",
+                    project: "website", action: "read", production: false, deviceName: "Mac mini",
+                    firstSeenAt: now - 3600, lastSeenAt: now - 3540, expiresAt: now - 3480,
+                    selectedKind: "approve_once", attemptedAt: now - 3590, sentAt: now - 3589,
+                    outcome: "approved", confirmedKind: "approve_once", confirmedAt: now - 3588,
+                    confirmedBy: "Mac mini"),
+                RequestHistoryEntry(
+                    id: "relay:\(vaultID):history-unconfirmed", vaultID: vaultID,
+                    qid: "history-unconfirmed", title: "Deploy token", agent: "claude-code",
+                    project: "website", action: "deploy", production: true, deviceName: "MacBook Pro",
+                    firstSeenAt: now - 7200, lastSeenAt: now - 7140, expiresAt: now - 7080,
+                    selectedKind: "deny", attemptedAt: now - 7190),
+            ]
+            let earlier: [(day: Int64, title: String, agent: String, project: String, allowed: Bool)] = [
+                (1, "Sentry API", "claude-code", "newsletter", true), (1, "Mailgun key", "codex", "newsletter", false),
+                (1, "Figma token", "codex", "website", true), (2, "Linear API", "claude-code", "website", true),
+                (2, "Vercel token", "codex", "website", true), (2, "Postgres staging", "claude-code", "acme-billing", false),
+                (5, "npm publish token", "codex", "website", false), (5, "Algolia admin", "claude-code", "newsletter", true),
+                (5, "Resend key", "codex", "newsletter", true),
+            ]
+            for (at, row) in earlier.enumerated() {
+                let seen = now - row.day * 86400 - Int64(at) * 60
+                let kind = row.allowed ? "approve_once" : "deny"
+                entries.append(RequestHistoryEntry(
+                    id: "relay:\(vaultID):history-earlier-\(at)", vaultID: vaultID,
+                    qid: "history-earlier-\(at)", title: row.title, agent: row.agent, project: row.project,
+                    action: "read", production: false, deviceName: "Mac mini", firstSeenAt: seen, lastSeenAt: seen + 60,
+                    expiresAt: seen + 300, selectedKind: kind, attemptedAt: seen + 10, sentAt: seen + 11,
+                    outcome: row.allowed ? "approved" : "denied", confirmedKind: kind, confirmedAt: seen + 12,
+                    confirmedBy: "Mac mini"))
+            }
+            for question in waiting ? questions(now: date) : [] {
+                entries.append(RequestHistoryEntry(
+                    id: "relay:\(vaultID):\(question.qid)", vaultID: vaultID, qid: question.qid,
+                    title: question.credentialTitle, agent: question.card?.run.agent ?? "", project: nil,
+                    action: "read", production: false, deviceName: question.askerName,
+                    firstSeenAt: question.createdAt, lastSeenAt: now, expiresAt: question.expiresAt))
+            }
+            return entries
+        }
+
         /// The questions of a second vault, "Work", asked by another Mac.
         static func workQuestions(now: Date = Date()) -> [RemoteQuestion] {
             [
@@ -78,7 +126,8 @@ import SwiftUI
     #if targetEnvironment(simulator)
         extension View {
             /// A development aid of the Simulator: with `-ApassyPreviewVault -ApassyPreviewDecisions
-            /// list|detail|vaults|locked`, the preview vault gets the synthetic questions; `detail`
+            /// list|history|detail|vaults|locked`, the preview vault gets the synthetic questions and a
+            /// history of some days; with `history` nothing waits; `detail`
             /// opens the newest as a notification would; `vaults` adds a second vault, "Work", with
             /// its own questions team, as a core that keeps every unlocked vault lists it; `locked`
             /// adds a third vault on this iPhone too, "Family", whose questions are not open: its row
@@ -96,6 +145,22 @@ import SwiftUI
 
             func body(content: Content) -> some View {
                 content.task {
+                    if DesignScenes.isOn, root?.isDemo != true, let model,
+                        let service = vault?.service as? PreviewVaultService
+                    {
+                        await service.setQuestionsReportVaultScope(true)
+                        await service.setQuestions(
+                            enabled: true, questions: DesignScenes.questions(),
+                            answerKey: try? root?.answerSigners.joinKey(team: "t_7k2m5q4x3c"))
+                        await model.refresh()
+                        // The second vault opens as the owner opens it: the model reads its rows then.
+                        for _ in 0..<50 where vault?.isUnlocked != true {
+                            try? await Task.sleep(for: .milliseconds(100))
+                        }
+                        _ = await vault?.openVault(
+                            PreviewVaultService.DesignScenes.personal, passphrase: PreviewVaultService.passphrase)
+                        return
+                    }
                     // The demo has its own content (`DemoVault`): no fixture replaces it.
                     guard root?.isDemo != true,
                         let mode = UserDefaults.standard.string(forKey: "ApassyPreviewDecisions"),
@@ -110,7 +175,7 @@ import SwiftUI
                     }
                     await service.setQuestionsReportVaultScope(true)
                     await service.setQuestions(
-                        enabled: true, questions: DecisionsPreview.questions(),
+                        enabled: true, questions: mode == "history" ? [] : DecisionsPreview.questions(),
                         answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"))
                     if mode == "vaults" || mode == "locked" {
                         let work = DecisionsPreview.workVault
@@ -128,21 +193,7 @@ import SwiftUI
                         await vault?.refreshInfo()
                     }
                     if let info = try? await service.info(), let id = info.selected {
-                        let now = Int64(Date().timeIntervalSince1970)
-                        let fixtures = [
-                            RequestHistoryEntry(id: "relay:\(id):history-approved", vaultID: id,
-                                qid: "history-approved", title: "GitHub read token", agent: "codex",
-                                project: "website", action: "read", production: false, deviceName: "Mac mini",
-                                firstSeenAt: now - 3600, lastSeenAt: now - 3540, expiresAt: now - 3480,
-                                selectedKind: "approve_once", attemptedAt: now - 3590, sentAt: now - 3589,
-                                outcome: "approved", confirmedKind: "approve_once", confirmedAt: now - 3588,
-                                confirmedBy: "Mac mini"),
-                            RequestHistoryEntry(id: "relay:\(id):history-unconfirmed", vaultID: id,
-                                qid: "history-unconfirmed", title: "Deploy token", agent: "claude-code",
-                                project: "website", action: "deploy", production: true, deviceName: "MacBook Pro",
-                                firstSeenAt: now - 7200, lastSeenAt: now - 7140, expiresAt: now - 7080,
-                                selectedKind: "deny", attemptedAt: now - 7190),
-                        ]
+                        let fixtures = DecisionsPreview.history(vaultID: id, waiting: mode != "history")
                         await service.setRequestHistory([RequestHistoryVault(
                             vaultID: id, vaultName: "Personal", availability: .available, entries: fixtures)])
                     }

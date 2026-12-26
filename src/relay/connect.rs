@@ -82,11 +82,7 @@ pub fn prepare_connect_for(
     device: &str,
     purpose: MembershipPurpose,
 ) -> Result<PendingConnect, ConnectError> {
-    let url = RelayUrl::parse(relay)?;
-    if let Some(pending) = vault.pending_connect()? {
-        if pending.relay_url != url.as_str() {
-            return Err(ConnectError::OriginChanged);
-        }
+    if let Some(pending) = kept_connect(vault, relay)? {
         return Ok(pending);
     }
     match purpose {
@@ -105,6 +101,42 @@ pub fn prepare_connect_for(
         // A shared vault comes from its host, never from a Connect team.
         MembershipPurpose::Share => return Err(ConnectError::Refused),
     }
+    new_connect(vault, relay, team, device)
+}
+
+/// [`prepare_connect`] for a vault whose questions go through this Mac's own node: the
+/// team replaces that one when it is made
+/// ([`crate::relay::membership::move_questions_to_relay`]), so the questions membership is
+/// no refusal here. The caller checked that only this Mac is in the node team.
+pub fn prepare_connect_move(
+    vault: &mut Vault,
+    relay: &str,
+    team: &str,
+    device: &str,
+) -> Result<PendingConnect, ConnectError> {
+    match kept_connect(vault, relay)? {
+        Some(pending) => Ok(pending),
+        None => new_connect(vault, relay, team, device),
+    }
+}
+
+/// The Connect attempt that the vault keeps, for the relay `relay`.
+fn kept_connect(vault: &Vault, relay: &str) -> Result<Option<PendingConnect>, ConnectError> {
+    let url = RelayUrl::parse(relay)?;
+    match vault.pending_connect()? {
+        Some(pending) if pending.relay_url != url.as_str() => Err(ConnectError::OriginChanged),
+        pending => Ok(pending),
+    }
+}
+
+/// A new Connect attempt with a new key, kept in the vault before any request.
+fn new_connect(
+    vault: &mut Vault,
+    relay: &str,
+    team: &str,
+    device: &str,
+) -> Result<PendingConnect, ConnectError> {
+    let url = RelayUrl::parse(relay)?;
     let key = DeviceKey::generate()?;
     let pending = PendingConnect {
         relay_url: url.as_str().to_owned(),

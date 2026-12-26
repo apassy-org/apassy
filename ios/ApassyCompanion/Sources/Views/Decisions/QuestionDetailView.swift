@@ -34,7 +34,7 @@ struct QuestionDetailView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(R9.bg)
+        .r9SurfaceBackground()
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $commentQuestion) { snapshot in
             DismissCommentSheet { answer in
@@ -47,20 +47,26 @@ struct QuestionDetailView: View {
 
     private func content(_ question: RemoteQuestion, _ card: QuestionCard, outcome: QuestionOutcome?) -> some View {
         let agent = AgentName.display(card.run.agent)
+        let items = card.question.items
+        // "+2" stays in the question: the owner allows all of them.
+        let name = DecisionName(items.first?.name ?? question.credentialTitle)
+        let asked = items.count > 1 ? "\(name.short) +\(items.count - 1)" : name.short
         return DecisionPage(
             title: "Request", device: question.askerName,
             deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil
         ) {
             DecisionHeader(
-                agent: agent, tile: .credential(card.question.items.first?.name ?? ""),
-                sentence: outcome == nil
-                    ? "Allow \(agent) to use \(question.credentialTitle)?"
-                    : "\(agent) asked to use \(question.credentialTitle)",
-                detail: card.question.action.label, environment: Decisions.environment(card.question.items))
+                agent: agent, tile: .credential(items.first?.name ?? ""),
+                sentence: outcome == nil ? "Allow \(agent) to use \(asked)?" : "\(agent) asked to use \(asked)",
+                detail: [name.rest, card.question.action.label].compactMap { $0 }.joined(separator: " · "),
+                environment: Decisions.environment(items))
+            if card.run.risk.isEmpty { DecisionDivider() }
             warnings(card)
             // What the request is for comes before the command (owner, 2026-11-07: a raw
             // command alone does not say whether to allow it).
-            if !card.run.purpose.isEmpty { DecisionText("Purpose", card.run.purpose) }
+            if !card.run.purpose.isEmpty {
+                DecisionPurpose(text: card.run.purpose, project: card.question.project?.label)
+            }
             if !card.run.userRequest.isEmpty { DecisionText("You asked", card.run.userRequest) }
             if showsAgentRequest(card) { DecisionText("The agent says", card.run.agentRequest) }
             DecisionCommand(line: CommandDisplay.line(card.run.command), folder: card.run.cwd)
@@ -91,11 +97,15 @@ struct QuestionDetailView: View {
         }
     }
 
+    /// What the Mac knows, always on the screen: the texts above are those of the agent, and they can
+    /// name another project. The header has the name and the environment of a single credential.
     private func facts(_ question: RemoteQuestion, _ card: QuestionCard) -> some View {
         VStack(spacing: 0) {
             DecisionDivider()
-            ForEach(card.question.items) { item in
-                DecisionFact(item.name, Decisions.environment([item]))
+            if card.question.items.count > 1 {
+                ForEach(card.question.items) { item in
+                    DecisionFact(item.name, Decisions.environment([item]))
+                }
             }
             if let project = card.question.project { DecisionFact("Project", project.label) }
             if !card.run.envNames.isEmpty {
@@ -135,7 +145,7 @@ struct QuestionDetailView: View {
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
             }
-            DecisionButtonRow {
+            DecisionDenyRow {
                 Button(role: .destructive) { answer(bar.deny, question) } label: {
                     Text(DecisionWords.label(bar.deny, card: card))
                 }
@@ -193,7 +203,7 @@ struct CheckAgainButton: View {
     let model: QuestionsModel
 
     var body: some View {
-        Button("Check Again") { Task { await model.refresh() } }
+        Button("Check Again") { Task { await model.refresh(manual: true) } }
             .buttonStyle(R9SecondaryButtonStyle())
     }
 }

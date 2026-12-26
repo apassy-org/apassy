@@ -310,6 +310,37 @@ struct ConnectPlanRowTests {
             for word in Self.banned { #expect(!text.contains(word), "\(word) in \(text)") }
         }
     }
+
+    @Test("a Mac that does not answer: each state of the dial has its text, and none names a plan or a purchase")
+    func unreachableLine() {
+        func line(_ state: ConnectDialState, mac: String? = "Mac mini", account: Bool = true) -> String? {
+            MacReach.unreachableLine(
+                mac: mac,
+                connect: ConnectStatus(
+                    state: account ? .account : .none, accountID: account ? "acc_k7m2q4x3ca" : nil, dialState: state))
+        }
+        for quiet in [ConnectDialState.unused, .connected, .unknown] {
+            #expect(line(quiet) == nil, "\(quiet): the Tailscale text of the caller")
+        }
+        #expect(MacReach.unreachableLine(mac: "Mac mini", connect: nil) == nil)
+        let lines = [
+            (line(.macOffline), "Mac mini is offline. Open Apassy there and unlock the vault."),
+            (line(.macOffline, mac: nil), "Your Mac is offline. Open Apassy there and unlock the vault."),
+            (
+                line(.notOnConnect, account: false),
+                "Turn on Tailscale, or join the Connect account of Mac mini in Settings."
+            ),
+            (line(.notOnConnect), "Apassy Connect does not reach Mac mini now. Turn on Tailscale."),
+            (line(.notOnConnect, mac: nil), "Apassy Connect does not reach your Mac now. Turn on Tailscale."),
+            (line(.limit), "Apassy Connect is busy. Try again in a minute."),
+            (line(.unreachable), "Apassy Connect does not answer. Check the internet connection."),
+            (line(.refused), "Apassy Connect refused this iPhone. Check Apassy on your Mac."),
+        ]
+        for (text, expected) in lines {
+            #expect(text == expected)
+            for word in Self.banned + ["plan"] { #expect(!expected.contains(word), "\(word) in \(expected)") }
+        }
+    }
 }
 
 /// Joining an Apassy Connect account from the scan of the vault flow (plan s7 unit I1).
@@ -336,7 +367,7 @@ struct ConnectJoinModelTests {
         }
     }
 
-    @Test("the code of Add a device… goes to the name, then the six words, then the Mac's confirmation")
+    @Test("the code of Add Device… goes to the name, then the six words, then the Mac's confirmation")
     func joins() async {
         let fixture = Fixture()
         fixture.model.handleCode("  \(Self.code)\n")

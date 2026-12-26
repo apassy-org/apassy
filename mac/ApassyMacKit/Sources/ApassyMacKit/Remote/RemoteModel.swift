@@ -76,8 +76,13 @@ public final class RemoteModel: OwnerCheckHandling {
         }
     }
 
-    public func setEnabled(_ on: Bool) async {
-        await change(RemoteRequest(op: on ? "remote_on" : "remote_off"))
+    /// `route`: the route to save with the first turn-on, when the owner chose none before.
+    public func setEnabled(_ on: Bool, route: RemoteSnapshot.Route? = nil) async {
+        await change(RemoteRequest(op: on ? "remote_on" : "remote_off", route: on ? route : nil))
+    }
+
+    public func choose(_ route: RemoteSnapshot.Route) async {
+        await change(RemoteRequest(op: "remote_route", route: route))
     }
 
     public func remove(_ id: UInt64) async {

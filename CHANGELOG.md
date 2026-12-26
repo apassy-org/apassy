@@ -4,11 +4,33 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.30] - 2026-12-24
+
+### Added
+
+- **Add an iPhone through your Mac:** Settings › Devices can pair an iPhone with this Mac. Requests reach it through Tailscale, or through Apassy Connect when Tailscale does not answer. Apassy Connect needs a plan, and the iPhone must be on the same account. The Apassy relay stays a choice. An Apple Watch still needs the relay.
+
 ### Changed
 
+- **iPhone design:** colors, icons, rows, sheets and the tab bar now follow the agreed design, with service logos and clearer agent marks. **Folders and tools** is now in the first group of Settings.
+- **iPhone Requests:** waiting requests and history are now in one list, as on the Mac.
+- **iPhone Search:** before you type, the tab shows the 3 items you added last and the 3 you used last. **Done** stays on the tab.
+- **iPhone Agents:** **Settings** is now at the top left, as on the other tabs.
+- **iPhone Requests refresh:** a **Refresh** button at the top right does the same as the pull.
+- **Last used on iPhone:** the time now includes a secret that you show, copy, or fill with AutoFill on that iPhone.
 - **One unlock on the Mac:** after you unlock Apassy with your passphrase, macOS no longer asks for your Mac password to open Apassy Connect or remote access for agents. Their keys are now encrypted in your vault and never sync. The Keychain keeps only the key for Touch ID unlock and a few settings that need no password. macOS can ask one last time while Apassy moves the existing keys.
 - Local vaults upgrade to schema 39. Sync copies still use schema 37, so your other devices can stay on their version.
 - If you use several vaults, unlock the one you used with Apassy Connect first, then switch to the others. Each vault gets its own copy of the key.
+
+### Fixed
+
+- **Agents › Remote:** shows why Apassy Connect does not work. Cloud agents still need Tailscale Funnel; Apassy Connect has no public addresses for them yet.
+- **iPhone without Tailscale:** with Apassy Connect, a paired iPhone reaches this Mac also while Tailscale is off. The Mac adds Tailscale when it returns.
+- **Settings › Devices:** says why paired devices cannot reach this Mac, with **Try Again**.
+- **Funnel is not permitted:** the message now has **Check Again** beside **Allow Funnel…**, which opens the Tailscale admin console.
+- **Less text in Agents › Remote:** each row now says one short thing. The details are in the tooltips.
+- **iPhone list refresh:** the spinner no longer stays on after a long pull with a fast refresh.
+- **Connect a removed iPhone again:** after you remove an iPhone on the Mac, it can scan a new code, through the relay or through this Mac.
 
 ## [0.5.29] - 2026-12-23
 

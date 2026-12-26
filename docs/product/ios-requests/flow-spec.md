@@ -1,5 +1,7 @@
 # Flow spec: iOS Requests
 
+> **0.5.30:** Requests is one list, as in the macOS app: what waits, then the history by day. This replaces the Waiting / History switch and the View History button below.
+
 Status: **A with list actions accepted as wireframe · native Liquid Glass required**. Mode: Improve, Audit → Design.
 Baseline: `46e088dc69cc0d0d77dfad4849984867bd136d44`. No application implementation is authorized by this document.
 The [HTML comparison](index.html) uses synthetic data and simulated authentication, transport, unlock and confirmation.

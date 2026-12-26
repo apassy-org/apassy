@@ -1,10 +1,10 @@
 import ApassyVaultKit
 import SwiftUI
-import UIKit
 
 /// The folders and items of the library as one list: the Vault root, "All credentials", and a
-/// folder. A short pull at the top shows the search field above the list, a longer pull also
-/// refreshes. Neither changes the filter. The Refresh button and the Search tab need no gesture.
+/// folder. A short pull at the top shows the search field between the type row and the list, a longer
+/// pull also refreshes. Neither changes the filter. The Refresh button and the Search tab
+/// (`SearchView`) need no gesture.
 struct R9LibraryList: View {
     let library: VaultLibrary
     var scope = LibraryScope.all
@@ -18,6 +18,8 @@ struct R9LibraryList: View {
     @State private var filter = LibraryFilter()
     @State private var showsSearch = false
     @State private var isEditingSearch = false
+    /// A finger moves the list.
+    @State private var isTouched = false
     @State private var expanded: Set<LibraryID> = []
 
     private var options: LibraryOptions {
@@ -28,6 +30,9 @@ struct R9LibraryList: View {
 
     /// How far past its edge the list must be, when the finger lifts, to show or hide the field.
     private static let searchPull: CGFloat = 24
+
+    /// How long the spinner stays after the finger lifts, so that a fast refresh can be seen too.
+    private static let refreshRest = Duration.milliseconds(600)
 
     private var showsFolderRows: Bool { options.showsFolders || scope != .all }
 
@@ -48,22 +53,22 @@ struct R9LibraryList: View {
     private func header(count: Int) -> some View {
         @Bindable var ui = ui
         return VStack(spacing: 0) {
-            if showsSearch {
-                R9LibrarySearchBar(
-                    text: $filter.text, isEditing: $isEditingSearch,
-                    prompt: showsFolderRows ? "Search items and folders" : "Search items",
-                    onCancel: { setShowsSearch(false) }
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                // The system bar has a margin of 8 points around its field.
-                .padding(.horizontal, R9.inset - 8)
-                .transition(.opacity)
-            }
             R9LibraryFilterBar(
                 filter: $filter, sort: $ui.libraryOptions.sort, tags: library.tags, offersFolders: showsFolderRows,
                 count: count,
                 onOptions: scope == .all && offersFolders ? { ui.sheet = .libraryOptions } : nil,
                 onSearch: { setShowsSearch(true) })
+            if showsSearch {
+                R9SearchField(
+                    text: $filter.text, isEditing: $isEditingSearch,
+                    prompt: showsFolderRows ? "Search items and folders" : "Search items",
+                    onDone: { setShowsSearch(false) }
+                )
+                .padding(.horizontal, R9.inset)
+                .padding(.top, 5)
+                .padding(.bottom, 8)
+                .transition(.opacity)
+            }
         }
     }
 
@@ -94,12 +99,26 @@ struct R9LibraryList: View {
             }
         }
         .listStyle(.plain)
-        .environment(\.defaultMinListRowHeight, R9.rowHeight)
+        .environment(\.defaultMinListRowHeight, R9.listRowHeight)
         .scrollContentBackground(.hidden)
         .scrollDismissesKeyboard(.immediately)
-        .refreshable { await vault.refreshLibrary() }
+        .refreshable {
+            ui.isRefreshing = true
+            defer { ui.isRefreshing = false }
+            await vault.refreshLibrary()
+            #if DEBUG && targetEnvironment(simulator)
+                // For the pictures of the scene "refresh": XCTest waits 60 seconds for the spinner to stop.
+                if DesignScenes.isOn { try? await Task.sleep(for: .seconds(75)) }
+            #endif
+            // It starts below the finger. When it also ends there, the spinner of the system never stops.
+            // The limit is for a list that went away below the finger.
+            let limit = ContinuousClock.now + .seconds(60)
+            while isTouched, !Task.isCancelled, .now < limit { try? await Task.sleep(for: .milliseconds(50)) }
+            try? await Task.sleep(for: Self.refreshRest)
+        }
         // When the finger lifts, not during the pull: the way to the refresh stays that of the system.
         .onScrollPhaseChange { old, new, context in
+            isTouched = new == .interacting
             guard old == .interacting, new != .interacting else { return }
             let offset = context.geometry.contentOffset.y + context.geometry.contentInsets.top
             if offset < -Self.searchPull {
@@ -148,84 +167,15 @@ struct R9LibraryList: View {
         if isSearch {
             ContentUnavailableView.search(text: filter.text)
         } else if filter.narrows {
-            ContentUnavailableView {
-                Label("No items match", systemImage: "line.3.horizontal.decrease.circle")
-            } description: {
-                Text("Nothing here has this type and this tag.")
-            } actions: {
-                Button("Show all items") { filter = LibraryFilter() }
-                    .buttonStyle(.bordered)
-            }
+            NoItemsMatchView { filter = LibraryFilter() }
         } else if case .folder(let uuid, let vaultID) = scope {
             ContentUnavailableView {
                 Label("No credentials in this folder", systemImage: "folder")
             } actions: {
-                NewCredentialButton(folder: uuid, vaultID: vaultID)
+                NewCredentialButton(folder: uuid, vaultID: vaultID).buttonStyle(R9PrimaryButtonStyle())
             }
         } else {
-            ContentUnavailableView {
-                Label("No credentials yet", systemImage: "key")
-            } description: {
-                Text("Use New Credential to add a login, paste a key, or import from your Mac.")
-            } actions: {
-                NewCredentialButton(folder: nil, vaultID: library.onlyVaultID)
-            }
-        }
-    }
-}
-
-/// The system search bar above a library list. It never takes the keyboard by itself.
-private struct R9LibrarySearchBar: UIViewRepresentable {
-    @Binding var text: String
-    @Binding var isEditing: Bool
-    let prompt: String
-    /// Cancel cleared the text and closed the keyboard.
-    let onCancel: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeUIView(context: Context) -> UISearchBar {
-        let bar = UISearchBar()
-        bar.searchBarStyle = .minimal
-        bar.delegate = context.coordinator
-        return bar
-    }
-
-    func updateUIView(_ bar: UISearchBar, context: Context) {
-        context.coordinator.parent = self
-        if bar.text != text { bar.text = text }
-        if bar.placeholder != prompt { bar.placeholder = prompt }
-    }
-
-    @MainActor
-    final class Coordinator: NSObject, UISearchBarDelegate {
-        var parent: R9LibrarySearchBar
-
-        init(_ parent: R9LibrarySearchBar) { self.parent = parent }
-
-        func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
-            parent.text = searchText
-        }
-
-        func searchBarTextDidBeginEditing(_ searchBar: UISearchBar) {
-            parent.isEditing = true
-            searchBar.setShowsCancelButton(true, animated: true)
-        }
-
-        func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
-            parent.isEditing = false
-            searchBar.setShowsCancelButton(false, animated: true)
-        }
-
-        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
-            searchBar.resignFirstResponder()
-        }
-
-        func searchBarCancelButtonClicked(_ searchBar: UISearchBar) {
-            searchBar.text = ""
-            parent.text = ""
-            searchBar.resignFirstResponder()
-            parent.onCancel()
+            NoCredentialsView(vaultID: library.onlyVaultID)
         }
     }
 }
@@ -241,6 +191,7 @@ private struct R9LibraryFilterBar: View {
     let onOptions: (() -> Void)?
     /// Show the search field without the pull, for assistive technologies.
     let onSearch: () -> Void
+    @ScaledMetric(relativeTo: .subheadline) private var sortSize: CGFloat = 14
 
     var body: some View {
         VStack(spacing: 0) {
@@ -259,12 +210,13 @@ private struct R9LibraryFilterBar: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            typeMenu
+            LibraryTypeMenu(filter: $filter, tags: tags, offersFolders: offersFolders, count: count)
+                .accessibilityAction(named: "Show search field", onSearch)
             Spacer(minLength: 12)
             sortMenu
             if let onOptions {
                 Button(action: onOptions) {
-                    Image(systemName: "slider.horizontal.3")
+                    Image("icon-options").resizable().scaledToFit().frame(width: 20, height: 20)
                         .foregroundStyle(R9.mut)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(.rect)
@@ -275,51 +227,8 @@ private struct R9LibraryFilterBar: View {
         }
         .buttonStyle(.plain)
         .padding(.leading, R9.inset)
-        .padding(.trailing, onOptions == nil ? R9.inset : 8)
-    }
-
-    private var typeLabel: String {
-        guard let tag = filter.tag else { return filter.kind.label }
-        return filter.kind == .all ? tag : "\(filter.kind.label) · \(tag)"
-    }
-
-    private var typeMenu: some View {
-        Menu {
-            Picker("Type", selection: $filter.kind) {
-                Text(LibraryFilter.Kind.all.label).tag(LibraryFilter.Kind.all)
-                if offersFolders { typeOption(.folders) }
-                ForEach(R9TemplateFilter.allCases) { typeOption(.items($0)) }
-            }
-            if !tags.isEmpty {
-                Picker("Tag", selection: $filter.tag) {
-                    Text("All tags").tag(String?.none)
-                    ForEach(tags, id: \.self) { tag in
-                        Label(tag, systemImage: "tag").tag(String?.some(tag))
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Text(typeLabel)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(R9.mut)
-            }
-            .foregroundStyle(filter.narrows ? R9.link : R9.fg)
-            .frame(minHeight: 44)
-            .contentShape(.rect)
-        }
-        .accessibilityLabel("Type")
-        .accessibilityValue("\(typeLabel), \(count == 1 ? "1 result" : "\(count) results")")
-        .accessibilityAction(named: "Show search field", onSearch)
-        .accessibilityIdentifier("library.type")
-    }
-
-    private func typeOption(_ kind: LibraryFilter.Kind) -> some View {
-        Label(kind.label, systemImage: kind.symbol).tag(kind)
+        // The icon is in the middle of 44 points, below the "+" of the bar.
+        .padding(.trailing, onOptions == nil ? R9.inset : 18)
     }
 
     private var sortMenu: some View {
@@ -332,9 +241,10 @@ private struct R9LibraryFilterBar: View {
         } label: {
             HStack(spacing: 6) {
                 Text(sort.label)
+                    .font(.system(size: sortSize))
                     .lineLimit(1)
                 Image(systemName: "arrow.up.arrow.down")
-                    .font(.footnote)
+                    .font(.system(size: sortSize - 1))
             }
             .foregroundStyle(R9.mut)
             .frame(minHeight: 44)
@@ -346,16 +256,16 @@ private struct R9LibraryFilterBar: View {
     }
 }
 
-/// Refresh without the pull.
+/// Refresh of the library in a menu, without the pull.
 struct R9LibraryRefreshButton: View {
     @Environment(VaultModel.self) private var vault
+    @Environment(VaultUI.self) private var ui
 
     var body: some View {
-        Button {
+        Button("Refresh", systemImage: "arrow.triangle.2.circlepath") {
             Task { await vault.refreshLibrary() }
-        } label: {
-            Label("Refresh", systemImage: "arrow.clockwise")
         }
         .disabled(vault.isSyncing)
+        .accessibilityValue(ui.isRefreshing ? "Refreshing" : "")
     }
 }

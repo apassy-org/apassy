@@ -140,6 +140,13 @@ fn a_local_vault_lists_shows_reveals_and_saves_like_the_mac() {
     assert_eq!(roles, ["username", "password", "website", "totp"]);
     assert_eq!(detail["fields"][1]["value"], Value::Null);
     assert_eq!(detail["fields"][2]["custom"], true);
+    // Nothing used it yet.
+    let used_at = |id: u64| {
+        let list = call(&phone, json!({"op": "items", "archived": "all"}));
+        let rows = list["items"].as_array().unwrap().clone();
+        rows.into_iter().find(|row| row["id"] == id).unwrap()["used_at"].clone()
+    };
+    assert_eq!(used_at(github), Value::Null);
     let password_field = detail["fields"][1]["name"].as_str().unwrap();
     let totp_field = detail["fields"][3]["name"].as_str().unwrap().to_owned();
     assert_eq!(
@@ -148,6 +155,12 @@ fn a_local_vault_lists_shows_reveals_and_saves_like_the_mac() {
             json!({"op": "reveal", "id": github, "field": password_field})
         )["value"],
         "synthetic-Pw-7Hq2!kLm9x"
+    );
+    // A reveal is a use, in the list and in the item.
+    assert!(used_at(github).as_u64().unwrap() > 0);
+    assert_eq!(
+        call(&phone, json!({"op": "item", "id": github}))["used_at"],
+        used_at(github)
     );
     let code = call(
         &phone,
@@ -225,7 +238,9 @@ fn a_local_vault_lists_shows_reveals_and_saves_like_the_mac() {
     assert_eq!(fills["matches"].as_array().unwrap().len(), 1);
     assert_eq!(fills["matches"][0]["title"], "Netflix");
     let netflix = fills["matches"][0]["id"].as_u64().unwrap();
+    assert_eq!(used_at(netflix), Value::Null);
     let credential = call(&phone, json!({"op": "autofill_credential", "id": netflix}));
+    assert!(used_at(netflix).as_u64().unwrap() > 0, "a fill is a use");
     assert_eq!(
         credential,
         json!({"username": "family", "password": "short1"})

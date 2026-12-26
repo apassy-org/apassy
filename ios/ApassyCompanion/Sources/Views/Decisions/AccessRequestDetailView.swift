@@ -23,7 +23,7 @@ struct AccessRequestDetailView: View {
       } else {
         ContentUnavailableView("This access request is unavailable", systemImage: "clock")
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(R9.bg)
+          .r9SurfaceBackground()
       }
     }
     .navigationTitle(title)
@@ -42,6 +42,8 @@ struct AccessRequestDetailView: View {
     let expired = r.receipt == nil && date.timeIntervalSince1970 >= Double(c.expires_at)
     let agent = escaped(c.agent.name)
     let item = escaped(c.item.name)
+    let name = DecisionName(item)
+    let action = c.action.map { escaped($0).capitalized } ?? "Action not reported"
     return DecisionPage(
       title: title, device: escaped(c.asker.name),
       deadline: open && !expired ? Date(timeIntervalSince1970: TimeInterval(c.expires_at)) : nil,
@@ -49,8 +51,8 @@ struct AccessRequestDetailView: View {
     ) {
       DecisionHeader(
         agent: agent, tile: .credential(item),
-        sentence: open && !expired ? "Allow \(agent) to use \(item)?" : "\(agent) asked to use \(item)",
-        detail: c.action.map { escaped($0).capitalized } ?? "Action not reported",
+        sentence: open && !expired ? "Allow \(agent) to use \(name.short)?" : "\(agent) asked to use \(name.short)",
+        detail: [name.rest, action].compactMap { $0 }.joined(separator: " · "),
         environment: escaped(c.item.environment).capitalized)
       status(r, at: date, expired: expired)
       if c.item.delivery == "real_value" {
@@ -80,7 +82,7 @@ struct AccessRequestDetailView: View {
       } label: {
         Text("Details").foregroundStyle(R9.fg).frame(minHeight: 44)
       }
-      .tint(R9.mut)
+      .disclosureGroupStyle(R9DisclosureStyle())
     } actions: {
       actions(r, at: date)
     }

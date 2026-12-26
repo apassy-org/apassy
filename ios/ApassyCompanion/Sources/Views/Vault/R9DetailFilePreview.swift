@@ -67,7 +67,7 @@ struct R9DetailFilePreview: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
             .safeAreaInset(edge: .bottom) {
                 Text("The preview closes after 30 seconds.")
                     .font(.footnote)

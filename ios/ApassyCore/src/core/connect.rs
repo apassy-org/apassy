@@ -249,7 +249,7 @@ fn core_error(error: ConnectError) -> CoreError {
         ),
         ConnectError::Forbidden | ConnectError::Invalid => CoreError::new(
             "link_invalid",
-            "This code does not work: it was used, it expired, or it is not valid. On your Mac, open Apassy > Settings > Connect and make a new code with “Add a device…”.",
+            "This code does not work: it was used, it expired, or it is not valid. On your Mac, open Apassy > Settings > Devices > Add Device… and make a new code.",
         ),
         ConnectError::JoinRefused => CoreError::new(
             "join_refused",
@@ -273,7 +273,7 @@ fn core_error(error: ConnectError) -> CoreError {
         ),
         ConnectError::LinkMismatch => CoreError::new(
             "link_invalid",
-            "This code does not match the Mac that Apassy Connect named for it. Nothing was joined. On your Mac, make a new code with “Add a device…”.",
+            "This code does not match the Mac that Apassy Connect named for it. Nothing was joined. On your Mac, make a new code with Add Device….",
         ),
         ConnectError::KeychainUnavailable | ConnectError::NoDeviceKey => CoreError::new(
             "not_allowed",
@@ -511,7 +511,7 @@ impl Core {
         }
     }
 
-    /// Ask to join the account of the code that "Add a device…" shows on the Mac. The
+    /// Ask to join the account of the code that "Add Device…" shows on the Mac. The
     /// account device key of this iPhone is made now if it has none.
     fn connect_join(&self, link: &str, device_name: &str) -> CoreResult<JoinOut> {
         self.connect_join_cancel();
@@ -572,6 +572,9 @@ impl Core {
                 state.generation += 1;
                 state.account = Some(*account);
                 state.last = None;
+                drop(state);
+                // The dials that waited without this account may go now.
+                self.transport.account_changed();
                 Ok(view)
             }
             Err(error) => {
@@ -776,6 +779,7 @@ impl Core {
             .get()
             .is_some_and(|store| matches!(store.read(), Ok(Some(_))));
         self.forget_locally()?;
+        self.transport.account_changed();
         Ok(had_state || had_key)
     }
 

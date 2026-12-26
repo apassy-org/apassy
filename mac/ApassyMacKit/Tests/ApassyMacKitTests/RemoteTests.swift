@@ -74,6 +74,113 @@ import Testing
 }
 
 @MainActor
+@Test func RemoteRouteFollowsTheChoiceOfTheOwner() async throws {
+    let fake = await FakeRemote.transport(.policy)
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    #expect(model.snapshot?.route == .funnel)
+    await model.choose(.connect)
+    #expect(model.snapshot?.route == .connect)
+    #expect(model.snapshot?.routeOn == true)
+    #expect(model.snapshot?.problem == nil)
+    await model.choose(.funnel)
+    #expect(model.snapshot?.route == .funnel)
+}
+
+@MainActor
+@Test func RemoteFirstTurnOnSendsTheShownRoute() async throws {
+    let fake = await FakeRemote.transport(.off)
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    let route = try #require(model.snapshot?.shownRoute)
+    let enabled = Task { await model.setEnabled(true, route: route) }
+    let check = try await remoteCheck(model)
+    await model.finishTouch(check.checkID, outcome: .passed)
+    await enabled.value
+    #expect(model.snapshot?.route == .funnel)
+    #expect(model.snapshot?.running == true)
+}
+
+@Test func RemoteNeverPreselectsConnect() {
+    let off = FakeRemote.snapshot(.off)
+    #expect(off.route == nil)
+    #expect(off.connect?.available == true)
+    #expect(off.shownRoute == .funnel)
+    #expect(FakeRemote.snapshot(.offWithAgent).shownRoute == .funnel)
+    #expect(FakeRemote.snapshot(.policy).shownRoute == .funnel)
+    #expect(FakeRemote.snapshot(.connectOff).shownRoute == .connect, "A saved choice stays.")
+
+    // Connect does not need Tailscale.
+    let missing = FakeRemote.snapshot(.notInstalled)
+    #expect(missing.problem(on: .funnel)?.kind == .notInstalled)
+    #expect(missing.problem(on: .connect) == nil)
+    #expect(!missing.canEnable(on: .funnel))
+    #expect(missing.canEnable(on: .connect))
+    #expect(FakeRemote.snapshot(.failed).problem(on: .connect)?.kind == .failed)
+    #expect(!FakeRemote.snapshot(.connectNoPlan).canEnable(on: .connect))
+    #expect(!FakeRemote.snapshot(.connectNoAccount).canEnable(on: .connect))
+}
+
+@Test(arguments: [
+    (FakeRemote.State.connectNoAccount, "No Apassy Connect account.", RemoteSnapshot.ConnectNote.Action.openSettings),
+    (.connectNoPlan, "Your plan has no remote access.", .openSettings),
+    (.connectSignedOut, "Apassy Connect is signed out.", .openSettings),
+    (.connectOffline, "Apassy Connect does not answer.", .checkAgain),
+    (.connectTooManyMacs, "Too many Macs on this account.", .openSettings),
+    (.connectOtherVault, "The Connect key is in another vault.", nil),
+    (.connectRemoved, "This Mac was removed from the account.", .openSettings),
+    (.connectFailed, "Apassy Connect did not accept this Mac.", .checkAgain),
+    (.connectStarting, "Connecting…", nil),
+    (.connectReconnecting, "Reconnecting…", nil),
+    (.connectCertificate, "No public address yet.", nil),
+] as [(FakeRemote.State, String, RemoteSnapshot.ConnectNote.Action?)])
+func RemoteConnectSaysWhyInOneLine(
+    _ state: FakeRemote.State, _ line: String, _ action: RemoteSnapshot.ConnectNote.Action?
+) throws {
+    let snapshot = FakeRemote.snapshot(state)
+    let note = try #require(snapshot.connectNote)
+    #expect(note.line == line)
+    #expect(note.action == action)
+    #expect(note.isProblem == (snapshot.connect?.reason != nil))
+    #expect(snapshot.shownAddress == nil)
+}
+
+@Test func RemoteShowsOnlyAnAddressThatWorks() throws {
+    #expect(FakeRemote.snapshot(.on).shownAddress == "https://mac.example.ts.net:8443/mcp")
+    #expect(FakeRemote.snapshot(.on).connectNote == nil)
+    #expect(FakeRemote.snapshot(.policy).shownAddress == nil)
+    #expect(FakeRemote.snapshot(.connectOn).shownAddress != nil)
+    #expect(FakeRemote.snapshot(.connectOn).connectNote == nil)
+    #expect(FakeRemote.snapshot(.connectOff).connectNote == nil)
+
+    // An address without its certificate does not work, also when a core sends it.
+    let json = #"{"available":true,"unlocked":true,"route_on":true,"starting":false,"running":true,"loaded":true,"address":"https://a.example.test/mcp","problem":null,"agents":[],"route":"connect","connect":{"available":true,"state":"on","why":null,"reason":null,"certificate":"the certificate is on its way"}}"#
+    let waiting = try JSONDecoder().decode(RemoteSnapshot.self, from: Data(json.utf8))
+    #expect(waiting.shownAddress == nil)
+    #expect(waiting.connectNote?.line == "No public address yet.")
+    #expect(waiting.connectNote?.help == "Cloud agents need Tailscale Funnel for now.")
+}
+
+@Test func RemoteSnapshotReadsTheReasonOfTheCore() throws {
+    for (word, reason) in [("no_plan", RemoteSnapshot.Connect.Reason.noPlan), ("key_in_other_vault", .keyInOtherVault),
+                           ("a_future_reason", .unknown)] {
+        let connect = try JSONDecoder().decode(RemoteSnapshot.Connect.self, from: Data(
+            #"{"available":true,"state":"reconnecting","why":"A detail","reason":"\#(word)","certificate":null}"#.utf8
+        ))
+        #expect(connect.reason == reason)
+    }
+}
+
+@Test func RemoteSnapshotReadsTheRouteOfTheCore() throws {
+    let json = #"{"available":true,"unlocked":true,"route_on":true,"starting":false,"running":true,"loaded":true,"address":"https://a.example.test/mcp","problem":null,"agents":[],"route":"connect","connect":{"available":true,"state":"not_on_connect","why":null,"certificate":null}}"#
+    let state = try JSONDecoder().decode(RemoteSnapshot.self, from: Data(json.utf8))
+    #expect(state.route == .connect)
+    #expect(state.connect == .init(available: true, state: .notOnConnect))
+}
+
+@MainActor
 private func remoteCheck(_ model: RemoteModel, method: OwnerCheck.Method = .touchID) async throws -> OwnerCheck {
     let deadline = ContinuousClock.now + .seconds(2)
     while ContinuousClock.now < deadline {

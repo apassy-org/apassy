@@ -2183,7 +2183,7 @@ fn a_start_on_connect_alone_without_connect_fails_and_is_tried_again() {
     fx.node.set_connect(Some(connect_setup(true)));
     fx.node.set_connect_route(true).unwrap();
     let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
-    assert_eq!(failure.code, "connect_unavailable", "{failure}");
+    assert_eq!(failure.code, "connect_offline", "{failure}");
     assert!(!fx.node.is_running());
     assert!(fx.node.retry_soon(), "Apassy tries again by itself");
     let notes = fx.node.status(&fx.vault).warnings;
@@ -2280,6 +2280,132 @@ impl super::tunnel::TunnelAuth for RegisteringConnect {
     fn sign_out(&self) {}
 }
 
+/// The setup of a Connect that registers this Mac ([`RegisteringConnect`]).
+pub(crate) fn registering_setup() -> super::tunnel::ConnectSetup {
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(RegisteringConnect::start()));
+    setup.acme = None;
+    setup.zone = "node.example.test".to_owned();
+    setup
+}
+
+/// An account seam that always fails with one failure.
+struct FailingConnect(super::tunnel::Failure);
+
+impl super::tunnel::TunnelAuth for FailingConnect {
+    fn origin(&self) -> String {
+        "http://127.0.0.1:9".to_owned()
+    }
+
+    fn with_token(
+        &self,
+        _call: &mut dyn FnMut(&str) -> Result<(), super::tunnel::Failure>,
+    ) -> Result<(), super::tunnel::Failure> {
+        Err(self.0.clone())
+    }
+
+    fn entitled(&self) -> Result<(), super::tunnel::Failure> {
+        Err(self.0.clone())
+    }
+
+    fn has_account(&self) -> bool {
+        true
+    }
+
+    fn device_id(&self) -> Option<String> {
+        None
+    }
+
+    fn sign_out(&self) {}
+}
+
+/// The setup of an account that always fails with `failure`.
+pub(crate) fn failing_setup(failure: super::tunnel::Failure) -> super::tunnel::ConnectSetup {
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(FailingConnect(failure)));
+    setup.acme = None;
+    setup
+}
+
+/// A start that needs Connect says why Connect does not work, each reason with a code of
+/// its own, and is tried again; an account that still opens is tried again soon.
+#[test]
+fn a_start_that_needs_connect_fails_with_the_code_of_its_reason() {
+    use super::tunnel::{ConnectReason, Failure};
+    use super::{PairingWay, PublicRoute};
+    let fx = fixture();
+    *fx.cli.status.lock().unwrap() =
+        r#"{"BackendState":"NeedsLogin","Self":{"DNSName":""}}"#.to_owned();
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    let normal = Duration::from_secs(60);
+    let refused = |status: u16, code: &str| Failure::Refused {
+        status,
+        code: code.to_owned(),
+    };
+    for (failure, code, reason) in [
+        (
+            Failure::NoAccount,
+            "connect_no_account",
+            ConnectReason::NoAccount,
+        ),
+        (
+            Failure::NotEntitled,
+            "connect_no_plan",
+            ConnectReason::NoPlan,
+        ),
+        (
+            Failure::SignedOut,
+            "connect_signed_out",
+            ConnectReason::SignedOut,
+        ),
+        (
+            Failure::Offline("synthetic".to_owned()),
+            "connect_offline",
+            ConnectReason::Offline,
+        ),
+        (
+            refused(403, "account_limit"),
+            "connect_too_many_macs",
+            ConnectReason::TooManyMacs,
+        ),
+        (
+            Failure::KeyInOtherVault,
+            "connect_key_in_other_vault",
+            ConnectReason::KeyInOtherVault,
+        ),
+        (Failure::Removed, "connect_removed", ConnectReason::Removed),
+        (Failure::WrongNode, "connect_failed", ConnectReason::Failed),
+    ] {
+        fx.node.set_connect(Some(failing_setup(failure.clone())));
+        let failed = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+        assert_eq!(failed.code, code, "{failure:?}");
+        assert_eq!(fx.node.connect_status().reason, Some(reason));
+        assert_eq!(fx.node.retry_in(normal), Some(normal), "{failure:?}");
+        let way = match failure {
+            Failure::NoAccount => PairingWay::NoAccount,
+            _ => PairingWay::Refused(reason),
+        };
+        assert_eq!(fx.node.pairing_way(&|| false), way);
+    }
+    // The account still opens: no reason yet, and the next try comes soon.
+    fx.node.set_connect(Some(failing_setup(Failure::NotReady)));
+    let failed = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failed.code, "connect_not_ready");
+    assert_eq!(fx.node.connect_status().reason, None);
+    assert_eq!(fx.node.retry_in(normal), Some(super::NOT_READY_RETRY));
+    assert_eq!(fx.node.pairing_way(&|| true), PairingWay::Opening);
+    // It opened: the node starts.
+    fx.node.set_connect(Some(registering_setup()));
+    assert_eq!(fx.node.pairing_way(&|| false), PairingWay::Ready);
+    fx.running();
+    assert_eq!(fx.node.connect_status().reason, None);
+    fx.node.stop();
+    // A code that no wait solves is not tried again by itself: a cancelled key read
+    // would ask the owner again and again.
+    for code in ["cancelled", "key_failed"] {
+        super::lock(&fx.node.notes).failure = Some(NodeError::new(code, "synthetic"));
+        assert_eq!(fx.node.retry_in(normal), None, "{code}");
+    }
+}
+
 /// With Funnel up and the Connect route on, the node has two public origins: Funnel's
 /// first, then its public name at Connect (relay docs/SPEC.md section 31.1).
 #[test]
@@ -2326,4 +2452,88 @@ fn a_connect_route_beside_funnel_keeps_funnel_and_a_stop_ends_the_tunnel() {
         fx.node.connect_status().tunnel.is_none(),
         "a stop ends the tunnel"
     );
+}
+
+/// The owner chose Connect alone: Funnel stays off, also while Tailscale is connected.
+#[test]
+fn connect_alone_serves_remote_agents_without_funnel() {
+    use super::PublicRoute;
+    let fx = fixture();
+    let mut setup = super::tunnel::ConnectSetup::new(Arc::new(RegisteringConnect::start()));
+    setup.acme = None;
+    setup.zone = "node.example.test".to_owned();
+    fx.node.set_connect(Some(setup));
+    assert_eq!(fx.node.public_route(), None);
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    assert!(fx.node.connect_route_on());
+    fx.running();
+    assert_eq!(
+        fx.state().public_url,
+        "https://aaaaaaaaaa.node.example.test"
+    );
+    assert!(fx.state().public_origins.is_empty());
+    assert!(
+        !fx.cli
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("funnel --bg")),
+        "Connect alone never turns Funnel on"
+    );
+    let status = fx.node.status(&fx.vault);
+    assert_eq!(status.problem, None);
+    assert_eq!(
+        status.url.as_deref(),
+        Some("https://aaaaaaaaaa.node.example.test/mcp")
+    );
+    fx.node.stop();
+}
+
+/// Without an account the chosen Connect route fails. Funnel does not take its place.
+#[test]
+fn connect_alone_without_an_account_does_not_fall_back_to_funnel() {
+    use super::PublicRoute;
+    let fx = fixture();
+    fx.node.set_connect(Some(connect_setup(false)));
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "connect_no_account", "{failure}");
+    assert!(
+        !fx.cli
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("funnel --bg"))
+    );
+}
+
+#[test]
+fn the_public_route_is_one_saved_choice() {
+    use super::PublicRoute;
+    let fx = fixture();
+    for route in [PublicRoute::Funnel, PublicRoute::Connect, PublicRoute::Both] {
+        fx.node.save_public_route(route).unwrap();
+        assert_eq!(fx.node.public_route(), Some(route));
+        assert_eq!(fx.node.connect_route_on(), route != PublicRoute::Funnel);
+    }
+    // The switch of the other shells is Connect beside Funnel.
+    fx.node.set_connect_route(true).unwrap();
+    assert_eq!(fx.node.public_route(), Some(PublicRoute::Both));
+    fx.node.set_connect_route(false).unwrap();
+    assert_eq!(fx.node.public_route(), None);
+}
+
+/// Connect alone is for cloud agents: with remote access off nothing wants the node. The
+/// switch beside Funnel keeps the tunnel for the owner's devices.
+#[test]
+fn connect_alone_wants_the_node_only_while_remote_access_is_on() {
+    use super::PublicRoute;
+    let fx = fixture();
+    fx.node.set_connect(Some(connect_setup(true)));
+    fx.node.save_public_route(PublicRoute::Connect).unwrap();
+    assert!(fx.with_vault(|vault| fx.node.may_run_here(vault)).is_some());
+    fx.with_vault(|vault| vault.set_cloud_route_on(false).unwrap());
+    assert_eq!(fx.with_vault(|vault| fx.node.may_run_here(vault)), None);
+    let failure = fx.node.start(&fx.vault, fx.broker.clone()).unwrap_err();
+    assert_eq!(failure.code, "route_off", "{failure}");
+    fx.node.save_public_route(PublicRoute::Both).unwrap();
+    assert!(fx.with_vault(|vault| fx.node.may_run_here(vault)).is_some());
 }

@@ -48,6 +48,8 @@ final class PreviewStore: @unchecked Sendable {
     var joinPin: String?
     /// Test support: the next `joinStart` fails with this error (a node that does not answer).
     var nextJoinError: VaultError?
+    /// Test support: the next `joinPoll` calls fail with these errors, in order.
+    var joinPollErrors: [VaultError] = []
 
     var questionsState = PreviewQuestions()
     var accessPreviewRows: [RelayAccessRequest] = []

@@ -44,7 +44,7 @@ struct SyntheticMultiVault: Sendable {
         "history_entry", "history_act", "item_answer_remove", "item_exception_remove",
         "devices", "device_remove", "pair_start", "pair_status", "pair_confirm", "pair_refuse",
         "pair_new_code", "pair_code",
-        "remote_on", "remote_off", "remote_retry", "remote_agent_remove",
+        "remote_on", "remote_off", "remote_route", "remote_retry", "remote_agent_remove",
     ]
 
     /// The vault that owns the fixtures without a vault. Nil until this fake has the "Work" vault or

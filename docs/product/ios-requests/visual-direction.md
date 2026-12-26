@@ -4,6 +4,8 @@ Accepted wireframe: A with list actions. Native visual implementation must follo
 
 ## Hierarchy and copy
 
+> **0.5.30:** Requests is one list, as in the macOS app: what waits, then the history by day. This replaces the Waiting / History switch and the View History button below.
+
 - One screen title: **Requests**. A stable **Waiting / History** switch in recommended option A.
 - Waiting rows expose credential, action, agent/project, vault, environment and real expiry. Eligible list grants also show a meaningful command; full scope and supporting rationale remain available in detail.
 - Use **Production** text, not a red dot alone. No urgency animation or countdown pressure.

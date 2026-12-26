@@ -11,6 +11,7 @@ struct RemoteRoot: View, AppDomain {
     private static let domain = Domain()
 
     @Environment(RemoteModel.self) private var model: RemoteModel?
+    @Environment(AppRouter.self) private var router: AppRouter?
 
     static func start(_ context: DomainContext) {
         domain.model = RemoteModel(core: context.core)
@@ -31,13 +32,13 @@ struct RemoteRoot: View, AppDomain {
 
     var body: some View {
         if let model {
-            RemoteSection(model: model)
-                .onAppear { model.setPageVisible(true) }
-                .onDisappear {
-                    model.setPageVisible(false)
-                    let checkID = model.ownerCheck?.checkID
-                    Task { await model.cancel(checkID: checkID) }
-                }
+            RemoteSection(model: model, openConnect: { router?.openSettings(section: "connect") })
+            .onAppear { model.setPageVisible(true) }
+            .onDisappear {
+                model.setPageVisible(false)
+                let checkID = model.ownerCheck?.checkID
+                Task { await model.cancel(checkID: checkID) }
+            }
         }
     }
 
@@ -51,6 +52,7 @@ struct RemoteRoot: View, AppDomain {
 /// Agents that reach this Mac through remote access. They are separate from the agents of this Mac.
 struct RemoteSection: View {
     let model: RemoteModel
+    var openConnect: () -> Void = {}
 
     private struct Removal {
         let agent: RemoteSnapshot.Agent
@@ -124,7 +126,7 @@ struct RemoteSection: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { selected in
-            Text("This stops remote access for \(selected.agent.name). The agent must connect again and you must approve it before it can use remote access.")
+            Text("\(selected.agent.name) must connect again and get your approval.")
         }
     }
 
@@ -133,48 +135,55 @@ struct RemoteSection: View {
     }
 
     @ViewBuilder private func access(_ state: RemoteSnapshot) -> some View {
+        let route = state.shownRoute
         HStack(alignment: .center, spacing: DS.s3) {
-            Text("Cloud agents can reach this Mac from the internet through Tailscale Funnel while the vault is unlocked. You approve each agent and each run.")
+            Text("Cloud agents can reach this Mac")
                 .font(.callout)
-                .foregroundStyle(R9.mut)
                 .fixedSize(horizontal: false, vertical: true)
+                .help("Only while the vault is unlocked. You approve each agent and each run.")
             Spacer(minLength: DS.s2)
             Toggle("Remote access", isOn: Binding(
                 get: { state.routeOn },
-                set: { on in Task { await model.setEnabled(on) } }
+                set: { on in Task { await model.setEnabled(on, route: state.route == nil ? route : nil) } }
             ))
             .labelsHidden()
             .toggleStyle(.switch)
-            .disabled(model.changing || (!state.routeOn && (!state.loaded || state.problem?.preventsEnable == true)))
+            .disabled(model.changing || (!state.routeOn && !state.canEnable(on: route)))
         }
         .modifier(RemoteRow())
+
+        divider
+        routeRow(state, route: route).modifier(RemoteRow())
 
         if state.starting || !state.loaded {
             divider
             HStack(spacing: DS.s2) {
                 ProgressView().controlSize(.small)
-                Text(state.starting ? "Remote access is starting…" : "Apassy is checking remote access…")
+                Text(state.starting ? "Starting…" : "Checking…")
                     .font(.callout)
+                    .foregroundStyle(R9.mut)
             }
             .modifier(RemoteRow())
-        } else if let problem = state.problem {
+        } else if let problem = state.problem(on: route) {
             divider
             problemRow(problem).modifier(RemoteRow())
-        } else if let address = state.address {
+        } else if let note = state.connectNote {
+            divider
+            connectRow(note, connecting: state.connect?.state == .connecting).modifier(RemoteRow())
+        }
+        if let address = state.shownAddress {
             divider
             HStack(spacing: DS.s2) {
-                VStack(alignment: .leading, spacing: DS.s1) {
-                    if state.agents.isEmpty {
-                        Text("Give this address to a cloud agent.").foregroundStyle(R9.mut)
-                    }
-                    Text(address).textSelection(.enabled)
-                }
+                Text(address)
+                    .textSelection(.enabled)
+                    .help("Give this address to a cloud agent.")
                 Spacer(minLength: DS.s2)
-                Button("Copy Address") {
+                Button("Copy") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(address, forType: .string)
                 }
                 .fixedSize()
+                .accessibilityLabel("Copy address")
             }
             .font(.callout)
             .modifier(RemoteRow())
@@ -183,6 +192,46 @@ struct RemoteSection: View {
         if let check = model.ownerCheck {
             divider
             ownerCheck(check).modifier(RemoteRow())
+        }
+    }
+
+    private func routeRow(_ state: RemoteSnapshot, route: RemoteSnapshot.Route) -> some View {
+        HStack(spacing: DS.s3) {
+            Text("Connect through").font(.callout)
+            Spacer(minLength: DS.s2)
+            if state.connect?.available != true, route == .funnel {
+                Text(route.title).font(.callout).foregroundStyle(R9.mut).help(RemoteSnapshot.funnelNeeded)
+            } else {
+                Picker("Connect through", selection: Binding(
+                    get: { route },
+                    set: { next in if next != route { Task { await model.choose(next) } } }
+                )) {
+                    ForEach(RemoteSnapshot.Route.allCases) { choice in
+                        Text(choice.title).help(choice == .connect ? RemoteSnapshot.funnelNeeded : "").tag(choice)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help(route == .connect ? RemoteSnapshot.funnelNeeded : "")
+                .disabled(model.changing)
+            }
+        }
+    }
+
+    private func connectRow(_ note: RemoteSnapshot.ConnectNote, connecting: Bool) -> some View {
+        HStack(spacing: DS.s2) {
+            if connecting, !note.isProblem { ProgressView().controlSize(.small) }
+            Text(note.line)
+                .font(.callout)
+                .foregroundStyle(note.isProblem ? R9.bad : R9.mut)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(note.help ?? "")
+            Spacer(minLength: DS.s2)
+            switch note.action {
+            case .openSettings: Button("Open Settings…", action: openConnect).fixedSize()
+            case .checkAgain: checkAgain.fixedSize()
+            case nil: EmptyView()
+            }
         }
     }
 
@@ -240,12 +289,12 @@ struct RemoteSection: View {
 
     private func problemLine(_ problem: RemoteSnapshot.Problem) -> String {
         switch problem.kind {
-        case .notInstalled: "Install Tailscale to use remote access."
-        case .notConnected: "Tailscale is not connected. Connect it, then check again."
-        case .policy: "Your Tailscale settings do not permit Funnel. Turn it on in the Tailscale admin console."
-        case .portTaken: "Another app uses port \(String(problem.port ?? 8443))."
-        case .httpsPublic: "Turn off the existing Tailscale Funnel on port 443 before you start remote access."
-        case .failed: "Remote access could not start. \(problem.message ?? "Check that Tailscale is running, then try again.")"
+        case .notInstalled: "Tailscale is not installed."
+        case .notConnected: "Tailscale is not connected."
+        case .policy: "Tailscale blocks Funnel."
+        case .portTaken: "Port \(String(problem.port ?? 8443)) is in use."
+        case .httpsPublic: "Turn off Tailscale Funnel on port 443."
+        case .failed: problem.message ?? "Remote access could not start."
         }
     }
 
@@ -255,16 +304,24 @@ struct RemoteSection: View {
         case .notInstalled:
             Link("Get Tailscale…", destination: URL(string: "https://tailscale.com/download/mac")!)
         case .policy:
-            Link("Open Admin Console…", destination: adminURL(problem.link))
+            HStack(spacing: DS.s2) {
+                Link("Allow Funnel…", destination: adminURL(problem.link))
+                    .help("Opens the Tailscale admin console.")
+                checkAgain
+            }
         case .portTaken where problem.alternative != nil:
             if let port = problem.alternative {
                 Button("Use Port \(String(port))") { Task { await model.retry(port: port) } }
                     .disabled(model.changing)
             }
         default:
-            Button("Check Again") { Task { await model.retry() } }
-                .disabled(model.changing)
+            checkAgain
         }
+    }
+
+    private var checkAgain: some View {
+        Button("Check Again") { Task { await model.retry() } }
+            .disabled(model.changing)
     }
 
     private func adminURL(_ link: String?) -> URL {
@@ -273,6 +330,15 @@ struct RemoteSection: View {
             return url
         }
         return URL(string: "https://login.tailscale.com/admin/acls/file")!
+    }
+}
+
+private extension RemoteSnapshot.Route {
+    var title: String {
+        switch self {
+        case .connect: "Apassy Connect"
+        case .funnel: "Tailscale Funnel"
+        }
     }
 }
 

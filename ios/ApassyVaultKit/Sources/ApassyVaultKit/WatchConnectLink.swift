@@ -23,13 +23,13 @@ public enum WatchConnectLink {
     }
 
     /// Why `code` cannot connect a watch, or nil when it can (the device link of the Mac's
-    /// "Add a Device…", with its handoff).
+    /// "Add Device…", with its handoff).
     public static func problem(_ code: ApassyCode) -> String? {
         switch code {
         case .deviceLink(let link) where link.team == nil:
             return "This code does not work. \(ApassyCode.macPlace)"
         case .deviceLink(let link) where !link.hasHandoff:
-            return "This code only syncs a vault. Update Apassy on your Mac, then scan a new code of Settings › Devices › Add a Device…"
+            return "This code only syncs a vault. Update Apassy on your Mac, then scan a new code of Settings › Devices › Add Device…"
         case .deviceLink:
             return nil
         case .nodePairing:

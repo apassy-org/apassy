@@ -318,7 +318,7 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// "Acme › Billing", "2 folders", or nil at the top level.
+    /// "Acme / Billing", "2 folders", or nil at the top level.
     var placeLabel: String? {
         places.count > 1 ? "\(places.count) folders" : places.first
     }
@@ -382,6 +382,27 @@ struct VaultLibrary: Equatable, Sendable {
     func favorites(_ ids: (_ vaultID: String) -> [UInt64]) -> [LibraryEntry] {
         vaults.flatMap { vault in
             VaultQuery.favorites(vault.items, ids: ids(vault.id)).map { Self.entry($0, in: vault) }
+        }
+    }
+
+    /// The first `limit` items by `date`, the newest first, over every vault. An item without that date
+    /// and an archived one are left out. Equal dates keep an order: the name, the vault, the item.
+    func newest(_ limit: Int, by date: KeyPath<ItemRow, Int64?>) -> [LibraryEntry] {
+        let dated = vaults.flatMap { vault in
+            VaultQuery.active(vault.items).compactMap { row in
+                row[keyPath: date].map { (at: $0, row: row, vault: vault) }
+            }
+        }
+        let first = dated.sorted { a, b in
+            if a.at != b.at { return a.at > b.at }
+            return Self.nameOrder(Self.entry(a.row, in: a.vault), Self.entry(b.row, in: b.vault))
+        }.prefix(limit)
+        // Only these rows need the paths of their folders.
+        return first.flatMap { found in
+            FolderIndex(
+                LibraryVault(id: found.vault.id, name: found.vault.name, items: [found.row], folders: found.vault.folders),
+                searchesName: false
+            ).itemEntries(in: .all, filter: LibraryFilter(), words: [])
         }
     }
 

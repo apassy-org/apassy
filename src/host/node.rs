@@ -16,8 +16,9 @@
 //!   runs also while the window is minimized. A start that failed is not tried again
 //!   until the vault session changes or the owner asks ([`Host::retry_node`]),
 //!   except a failure that can pass by itself (Tailscale was not up yet, a port was
-//!   taken: `Node::retry_soon`), which is tried again after [`RETRY_INTERVAL`]. The
-//!   tailnet route then comes up without the owner.
+//!   taken, Connect did not answer: `Node::retry_in`), which is tried again after
+//!   [`RETRY_INTERVAL`], or sooner while the Connect account still opens. The route then
+//!   comes up without the owner.
 //! - The tailnet route (plan S2–S3, unit N4) follows the same lifecycle: a lock, a quit,
 //!   and the end of waiting runs stop the front first, then the relay, then the local
 //!   route of the node origin (`Node::stop`). While the node runs for the tailnet, a
@@ -42,7 +43,7 @@
 //!
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -56,12 +57,15 @@ use crate::broker::SharedVault;
 use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate};
 use crate::native::AuthCancel;
 use crate::node::backend::NodeError;
+use crate::node::tunnel::{CertState, ConnectReason, TunnelState};
 use crate::vault::{ActivityDecision, NewActivity, Vault};
 
 use super::Waker;
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use crate::node::backend::NodeBackend;
-use crate::node::{CloudAgentView, Node, NodeOptions, NodeStatus, connect_name};
+use crate::node::{
+    CloudAgentView, ConnectRouteStatus, Node, NodeOptions, NodeStatus, PublicRoute, connect_name,
+};
 use crate::questions::{
     ConnectAnswer, ConnectApplied, ConnectDecision, ConnectEnd, PendingConnectCard,
 };
@@ -155,8 +159,14 @@ impl NodeFlows {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(data_dir)
         {
+            let node = Node::new(options);
+            let connect = test_connects()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(data_dir);
+            node.set_connect(connect);
             return Self {
-                node: Some(Arc::new(Node::new(options))),
+                node: Some(Arc::new(node)),
                 ..Self::default()
             };
         }
@@ -259,7 +269,9 @@ impl Host {
                 TaskPoll::Done(Ok(())) => self.node.running_for = Some(epoch),
                 TaskPoll::Done(Err(message)) => {
                     self.node.failed = Some((epoch, message));
-                    self.node.retry_at = node.retry_soon().then(|| Instant::now() + RETRY_INTERVAL);
+                    self.node.retry_at = node
+                        .retry_in(RETRY_INTERVAL)
+                        .map(|wait| Instant::now() + wait);
                 }
                 TaskPoll::Lost => {
                     self.node.failed = Some((epoch, "The node did not start.".to_owned()));
@@ -503,14 +515,19 @@ fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 type Epoch = [u8; 32];
 const NATIVE_ACCESS_READ_INTERVAL: Duration = Duration::from_secs(60);
+/// While the Agents page shows, the state of the Connect tunnel is compared this often.
+const TUNNEL_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(PartialEq, Eq)]
 struct NativeAccess {
     status: Option<NodeStatus>,
     agents: Vec<RemoteAgent>,
-    connect_wanted: bool,
 }
 
 /// The native shell gets a copy of the last worker result. A new vault session
@@ -521,11 +538,20 @@ pub struct RemoteSnapshot {
     pub unlocked: bool,
     pub route_on: bool,
     pub starting: bool,
+    /// The node serves the route of the agents. On Connect it can be true without an
+    /// address.
     pub running: bool,
+    /// An address that works now: on Connect only while the tunnel is on with a public
+    /// certificate.
     pub address: Option<String>,
     pub status: Option<NodeStatus>,
     pub failure: Option<String>,
+    /// The code of the node error of `failure`.
+    pub failure_code: Option<String>,
     pub agents: Vec<RemoteAgent>,
+    /// Funnel or Connect, never both. `None`: the owner chose none and remote access is off.
+    pub route: Option<PublicRoute>,
+    pub connect: Option<ConnectRouteStatus>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -539,7 +565,24 @@ pub struct RemoteAgent {
 struct Target {
     epoch: Epoch,
     route_on: bool,
+    /// The setting, or a pairing in progress (`Node::tailnet_wanted`).
     tailnet_on: bool,
+    /// The node serves the paired devices through Connect (`Node::devices_wanted`).
+    devices: bool,
+}
+
+/// A start on its way.
+struct NativeStart {
+    revision: u64,
+    /// The `retry_revision` that it answers ([`RemoteControl::wake_node`]).
+    retry: u64,
+    task: Task<Result<(), NodeError>>,
+}
+
+/// A start that failed, and when it is tried again by itself.
+struct NativeFailure {
+    error: NodeError,
+    retry_at: Option<Instant>,
 }
 
 /// The native lifecycle uses one start or stop at a time. A stop can cancel a
@@ -548,16 +591,21 @@ struct NativeNode {
     control: Arc<RemoteControl>,
     target: Option<Target>,
     revision: u64,
-    starting: Option<(u64, Task<Result<(), String>>)>,
+    starting: Option<NativeStart>,
     stopping: Option<Task<()>>,
     maintaining: Option<Task<bool>>,
     maintained_at: Option<Instant>,
-    failed: Option<(String, Option<Instant>)>,
+    failed: Option<NativeFailure>,
+    /// Why the last start failed, until one succeeds or the target changes: `failed` goes
+    /// with each new try.
+    problem: Option<NodeError>,
     access: Option<NativeAccess>,
     reading: Option<Task<NativeAccess>>,
     read_at: Option<Instant>,
     read_revision: u64,
     retry_revision: u64,
+    /// The tunnel as the shell last heard of it: it changes without a read.
+    tunnel: Option<(TunnelState, CertState, Option<ConnectReason>)>,
 }
 
 impl NativeNode {
@@ -573,6 +621,8 @@ impl NativeNode {
                 page_visible: AtomicBool::new(false),
                 active: AtomicBool::new(false),
                 attempt: AtomicU64::new(1),
+                failure: Mutex::new(None),
+                settled: AtomicU64::new(0),
             }),
             target: None,
             revision: 0,
@@ -581,16 +631,40 @@ impl NativeNode {
             maintaining: None,
             maintained_at: None,
             failed: None,
+            problem: None,
             access: None,
             reading: None,
             read_at: None,
             read_revision: 0,
             retry_revision: 0,
+            tunnel: None,
+        }
+    }
+
+    /// Tell the shell when the tunnel or its certificate changed. Reads no network.
+    fn watch_tunnel(&mut self, node: &Node, waker: &Waker) {
+        let tunnel = node
+            .connect_status()
+            .tunnel
+            .map(|tunnel| (tunnel.state, tunnel.certificate, tunnel.reason));
+        if self.tunnel != tunnel {
+            self.tunnel = tunnel;
+            waker(Topic::Remote);
+            waker(Topic::Devices);
+        }
+    }
+
+    /// Keep the end of a start for Settings > Devices.
+    fn note_problem(&mut self, problem: Option<&NodeError>, waker: &Waker) {
+        if self.problem.as_ref() != problem {
+            self.problem = problem.cloned();
+            waker(Topic::Devices);
         }
     }
 
     fn stop(&mut self, waker: &Waker) {
         self.failed = None;
+        self.note_problem(None, waker);
         self.access = None;
         self.read_at = None;
         self.maintained_at = None;
@@ -636,12 +710,6 @@ impl NativeNode {
             self.reading = Some(Task::spawn_waking(waker, Topic::Remote, move || {
                 let status = (route_on || control.page_visible.load(Ordering::SeqCst))
                     .then(|| node.status(&vault));
-                let connect_wanted = if let Some(status) = &status {
-                    status.connect.on && status.connect.available
-                } else {
-                    let connect = node.connect_status();
-                    connect.on && connect.available
-                };
                 let agents = vault
                     .lock()
                     .ok()
@@ -654,11 +722,7 @@ impl NativeNode {
                         last_used_at: agent.last_used_at,
                     })
                     .collect();
-                NativeAccess {
-                    status,
-                    agents,
-                    connect_wanted,
-                }
+                NativeAccess { status, agents }
             }));
         }
     }
@@ -676,9 +740,47 @@ pub struct RemoteControl {
     // Node::is_running becomes false before the worker removes Funnel.
     active: AtomicBool,
     attempt: AtomicU64,
+    /// The last start that failed, with the `retry_revision` that it answered.
+    failure: Mutex<Option<(u64, NodeError)>>,
+    /// The `retry_revision` before the last comparison that found the node running with
+    /// all that the vault wants, and no stop or start on its way.
+    settled: AtomicU64,
 }
 
 impl RemoteControl {
+    pub(crate) fn node(&self) -> Option<Arc<Node>> {
+        self.node.clone()
+    }
+
+    /// Ask the poller to compare the node with the vault now, and to try a start that
+    /// failed again. A running node goes on: it stops only when what it must serve
+    /// changed. The result is for [`Self::failure_after`].
+    pub(crate) fn wake_node(&self) -> u64 {
+        let wake = self.retry_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        self.refresh();
+        wake
+    }
+
+    /// Why the last start failed, when it began after the call [`Self::wake_node`] that
+    /// gave `wake`: an earlier failure says nothing about this one.
+    pub(crate) fn failure_after(&self, wake: u64) -> Option<NodeError> {
+        lock(&self.failure)
+            .as_ref()
+            .filter(|(answers, _)| *answers >= wake)
+            .map(|(_, error)| error.clone())
+    }
+
+    /// The node that runs is the one that the vault wants since the call
+    /// [`Self::wake_node`] that gave `wake`: it does not stop or start again for a change
+    /// before that call.
+    pub(crate) fn settled_after(&self, wake: u64) -> bool {
+        self.settled.load(Ordering::SeqCst) >= wake
+    }
+
+    fn note_start(&self, answers: u64, failure: Option<&NodeError>) {
+        *lock(&self.failure) = failure.map(|error| (answers, error.clone()));
+    }
+
     fn refresh(&self) {
         self.read_revision.fetch_add(1, Ordering::SeqCst);
         (self.waker)(Topic::Remote);
@@ -735,6 +837,35 @@ impl Host {
         )
     }
 
+    /// The control of this Mac's node for a pairing with it. `None`: this build has no
+    /// node, or no native lifecycle runs it.
+    pub(super) fn pairing_control(&self) -> Option<Arc<RemoteControl>> {
+        self.node
+            .native
+            .get()
+            .map(|native| Arc::clone(&native.control))
+            .filter(|control| control.node.is_some())
+    }
+
+    /// Why the paired devices cannot reach this Mac's node now: its last start failed, or
+    /// it runs without Tailscale and Connect refuses it. `None`: it serves them, or it is
+    /// on its way.
+    pub(super) fn devices_failure(&self) -> Option<NodeError> {
+        let epoch = self.session.epoch()?;
+        let native = self.node.native.get()?;
+        native.target.filter(|target| target.epoch == epoch)?;
+        let node = self.node.node.as_ref()?;
+        if node.serves() == Some(epoch) {
+            let reason = node.connect_status().tunnel?.reason?;
+            return (!node.tailnet_running()).then(|| NodeError::new(reason.code(), ""));
+        }
+        // These pass by themselves within seconds.
+        native
+            .problem
+            .clone()
+            .filter(|error| !matches!(error.code.as_str(), "connect_not_ready" | "node_stopped"))
+    }
+
     pub fn remote_snapshot(&self) -> RemoteSnapshot {
         let epoch = self.session.epoch();
         let available = self.node.node.is_some();
@@ -760,27 +891,68 @@ impl Host {
             .as_ref()
             .map(|access| access.agents.clone())
             .unwrap_or_default();
-        let address = self
-            .node
-            .node
-            .as_ref()
-            .filter(|node| {
-                target.route_on
-                    && native.starting.is_none()
-                    && native.stopping.is_none()
-                    && node.serves() == epoch
-            })
-            .and_then(|node| node.public_mcp_url());
+        let serving = self.node.node.as_ref().filter(|node| {
+            target.route_on
+                && native.starting.is_none()
+                && native.stopping.is_none()
+                && node.serves() == epoch
+        });
+        let address = serving.and_then(|node| node.remote_mcp_url());
+        let connect = self.node.node.as_ref().map(|node| node.connect_status());
+        let route = match self.node.node.as_ref().and_then(|node| node.public_route()) {
+            // Both routes run: name the one whose address the shell shows.
+            Some(PublicRoute::Both) => {
+                let on_connect = address.as_ref().is_some_and(|address| {
+                    connect
+                        .as_ref()
+                        .and_then(|connect| connect.public_name.as_ref())
+                        .is_some_and(|name| *address == format!("https://{name}/mcp"))
+                });
+                Some(if on_connect {
+                    PublicRoute::Connect
+                } else {
+                    PublicRoute::Funnel
+                })
+            }
+            None if target.route_on => Some(PublicRoute::Funnel),
+            route => route,
+        };
+        // The public name works for an agent only through an open tunnel, and with a
+        // certificate that the agent accepts.
+        let (running, address) = if route == Some(PublicRoute::Connect) {
+            let reachable = connect
+                .as_ref()
+                .and_then(|connect| connect.tunnel.as_ref())
+                .is_some_and(|tunnel| {
+                    tunnel.state == TunnelState::On
+                        && matches!(tunnel.certificate, CertState::Valid { .. })
+                });
+            (
+                serving.is_some_and(|node| node.agents_on_connect()),
+                address.filter(|_| reachable),
+            )
+        } else {
+            (address.is_some(), address)
+        };
         RemoteSnapshot {
             available,
             unlocked: true,
             route_on: target.route_on,
             starting: target.route_on && native.starting.is_some() && native.stopping.is_none(),
-            running: address.is_some(),
+            running,
             address,
             status,
-            failure: native.failed.as_ref().map(|(message, _)| message.clone()),
+            failure: native
+                .failed
+                .as_ref()
+                .map(|failed| failed.error.message.clone()),
+            failure_code: native
+                .failed
+                .as_ref()
+                .map(|failed| failed.error.code.clone()),
             agents,
+            route,
+            connect,
         }
     }
 
@@ -791,16 +963,20 @@ impl Host {
         }
         self.sync_connects(node);
         let vault = self.session.shared_vault();
+        // Before the target: what changed before a wake is in the comparison for it.
+        let retry_revision = control.retry_revision.load(Ordering::SeqCst);
         let (target, revision) = self
             .session
             .with_vault(|vault| {
+                node.release_tailnet(vault);
                 let setting = (!vault.is_locked())
                     .then(|| vault.cloud_node_setting().ok())
                     .flatten();
                 let target = setting.map(|setting| Target {
                     epoch: vault.epoch(),
                     route_on: setting.route_on,
-                    tailnet_on: setting.tailnet_on,
+                    tailnet_on: node.tailnet_wanted(vault),
+                    devices: node.devices_wanted(vault),
                 });
                 (target, control.route_revision.load(Ordering::SeqCst))
             })
@@ -811,7 +987,7 @@ impl Host {
                 && native.starting.is_none()
                 && native.stopping.is_none()
                 && matches!((native.target, target), (Some(old), Some(new))
-                    if old.epoch != new.epoch && old.route_on == new.route_on && old.tailnet_on == new.tailnet_on);
+                    if old.epoch != new.epoch && Target { epoch: new.epoch, ..old } == new);
             let adopted =
                 epoch_only && self.session.with_vault(|vault| node.adopt(vault)) == Some(true);
             if adopted {
@@ -830,20 +1006,32 @@ impl Host {
             native.stopping = None;
             control.refresh();
         }
-        if let Some((started_revision, task)) = &native.starting {
-            let error = match task.poll() {
+        if let Some(start) = &native.starting {
+            let error = match start.task.poll() {
                 TaskPoll::Waiting => return schedule(Duration::from_millis(200)),
                 TaskPoll::Done(result) => result.err(),
-                TaskPoll::Lost => Some("The node did not start.".to_owned()),
+                TaskPoll::Lost => Some(NodeError::new("node_failed", "The node did not start.")),
             };
             let accept =
-                *started_revision == revision && native.stopping.is_none() && target.is_some();
+                start.revision == revision && native.stopping.is_none() && target.is_some();
+            let answers = start.retry;
             native.starting = None;
-            if accept && let Some(message) = error {
-                native.failed = Some((
-                    message,
-                    node.retry_soon().then(|| Instant::now() + RETRY_INTERVAL),
-                ));
+            if accept {
+                control.note_start(answers, error.as_ref());
+                native.note_problem(error.as_ref(), &self.waker);
+                match error {
+                    Some(error) => {
+                        tracing::warn!(code = %error.code, "The node did not start.");
+                        native.failed = Some(NativeFailure {
+                            error,
+                            retry_at: node
+                                .retry_in(RETRY_INTERVAL)
+                                .map(|wait| Instant::now() + wait),
+                        });
+                    }
+                    None if node.is_running() => tracing::info!("The node started."),
+                    None => {}
+                }
             }
             control.refresh();
         }
@@ -851,7 +1039,6 @@ impl Host {
             return schedule(Duration::from_millis(200));
         }
         let Some(target) = target else { return };
-        let retry_revision = control.retry_revision.load(Ordering::SeqCst);
         if native.retry_revision != retry_revision {
             native.failed = None;
             native.retry_revision = retry_revision;
@@ -869,7 +1056,12 @@ impl Host {
         }
         native.read(&vault, target.route_on, &self.waker);
         schedule(NATIVE_ACCESS_READ_INTERVAL);
+        native.watch_tunnel(node, &self.waker);
         if node.is_running() {
+            control.settled.store(retry_revision, Ordering::SeqCst);
+            if native.tunnel.is_some() && control.page_visible.load(Ordering::SeqCst) {
+                schedule(TUNNEL_WATCH_INTERVAL);
+            }
             if native
                 .maintained_at
                 .is_none_or(|at| at.elapsed() >= MAINTAIN_INTERVAL)
@@ -883,42 +1075,52 @@ impl Host {
             }
             return;
         }
-        let connect_wanted = native
-            .access
-            .as_ref()
-            .is_some_and(|access| access.connect_wanted);
-        if !target.route_on && !target.tailnet_on && !connect_wanted {
+        if !target.route_on && !target.tailnet_on && !target.devices {
             return;
         }
-        if let Some((_, retry)) = &native.failed {
-            if retry.is_none_or(|at| at > Instant::now()) {
+        if let Some(failed) = &native.failed {
+            let Some(at) = failed.retry_at else {
                 return;
+            };
+            let wait = at.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                return schedule(wait);
             }
             native.failed = None;
         }
         let BrokerState::Running(broker) = &self.broker else {
-            native.failed = Some((
-                "Apassy’s agent service is off. Start the service, then check again.".to_owned(),
-                None,
-            ));
+            // The service can start after the unlock: look again.
+            let error = NodeError::new(
+                "service_off",
+                "Apassy’s agent service is off. Start the service, then check again.",
+            );
+            tracing::warn!(code = %error.code, "The node did not start.");
+            control.note_start(retry_revision, Some(&error));
+            native.note_problem(Some(&error), &self.waker);
+            native.failed = Some(NativeFailure {
+                error,
+                retry_at: Some(Instant::now() + RETRY_INTERVAL),
+            });
             control.refresh();
-            return;
+            return schedule(RETRY_INTERVAL);
         };
         let context = broker.context();
         let node = node.clone();
         // Set this before the worker enters Node::start. Funnel can be on before
         // Node::is_running becomes true.
         control.active.store(true, Ordering::SeqCst);
-        native.starting = Some((
+        native.starting = Some(NativeStart {
             revision,
-            Task::spawn_waking(&self.waker, Topic::Remote, move || {
+            retry: retry_revision,
+            task: Task::spawn_waking(&self.waker, Topic::Remote, move || {
                 let current = || {
                     control.current(revision)
                         && with_epoch(&vault, target.epoch, |vault| {
-                            vault.cloud_node_setting().is_ok_and(|setting| {
-                                setting.route_on == target.route_on
-                                    && setting.tailnet_on == target.tailnet_on
-                            })
+                            vault
+                                .cloud_node_setting()
+                                .is_ok_and(|setting| setting.route_on == target.route_on)
+                                && node.tailnet_wanted(vault) == target.tailnet_on
+                                && node.devices_wanted(vault) == target.devices
                         })
                         .unwrap_or(false)
                 };
@@ -934,9 +1136,9 @@ impl Host {
                     control.stop(&node);
                     return Ok(());
                 }
-                result.map_err(|error| error.message)
+                result
             }),
-        ));
+        });
         (self.waker)(Topic::Remote);
     }
 
@@ -1000,7 +1202,53 @@ impl RemoteRequest {
         self.control.current(self.revision) && with_epoch(&self.vault, self.epoch, |_| ()).is_some()
     }
 
-    pub fn on(self, prompt: &Arc<OwnerPrompt>) -> Result<(), NodeError> {
+    /// Refuse Connect without an account: it would only turn a working Funnel off.
+    fn check_route(&self, route: PublicRoute) -> Result<(), NodeError> {
+        let node = self.control.node.as_ref().expect("request has a node");
+        if route != PublicRoute::Funnel && !node.connect_status().available {
+            return Err(NodeError::new(
+                "no_account",
+                "This Mac has no Apassy Connect account.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn save_route(&self, route: PublicRoute) -> Result<(), NodeError> {
+        self.control
+            .node
+            .as_ref()
+            .expect("request has a node")
+            .save_public_route(route)
+    }
+
+    /// Choose the public route. Remote access stays on or off, so this needs no owner
+    /// check: turning it on needed one, and each agent still asks the owner. A running
+    /// node starts again on the new route.
+    pub fn choose(&self, route: PublicRoute) -> Result<(), NodeError> {
+        self.check_route(route)?;
+        with_epoch(&self.vault, self.epoch, |_| {
+            if !self.control.current(self.revision) {
+                return Err(changed());
+            }
+            self.save_route(route)?;
+            self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .ok_or_else(changed)??;
+        self.control.refresh();
+        Ok(())
+    }
+
+    /// Turn remote access on, on `route` when the owner chose one.
+    pub fn on(
+        self,
+        prompt: &Arc<OwnerPrompt>,
+        route: Option<PublicRoute>,
+    ) -> Result<(), NodeError> {
+        if let Some(route) = route {
+            self.check_route(route)?;
+        }
         let action = OwnerAction::TurnOnRemoteAccess;
         if prompt.busy() {
             return Err(NodeError::new("busy", "An owner check is active."));
@@ -1038,7 +1286,8 @@ impl RemoteRequest {
         self.set_route(true, |vault| {
             proof
                 .check(&action, &vault.epoch())
-                .map_err(|refusal| NodeError::new("changed", refusal.message()))
+                .map_err(|refusal| NodeError::new("changed", refusal.message()))?;
+            route.map_or(Ok(()), |route| self.save_route(route))
         })?;
         if let Some(seed) = proof.take_window_seed() {
             seed.apply();
@@ -1063,7 +1312,11 @@ impl RemoteRequest {
             let setting = vault.cloud_node_setting().map_err(|_| NodeError::new("vault_error", "Apassy cannot read the route setting."))?;
             vault.set_cloud_route_on(on).map_err(|_| NodeError::new("vault_error", "Apassy cannot save the route setting."))?;
             if setting.route_on != on {
-                let (operation, reason) = if on {
+                let connect = self.control.node.as_ref()
+                    .is_some_and(|node| node.public_route() == Some(PublicRoute::Connect));
+                let (operation, reason) = if on && connect {
+                    (crate::node::ACTIVITY_ROUTE_ON, "Remote access is on through Apassy Connect. Each remote run requires your approval.")
+                } else if on {
                     (crate::node::ACTIVITY_ROUTE_ON, "Remote access is on through Tailscale Funnel. Each remote run requires your approval.")
                 } else {
                     (crate::node::ACTIVITY_ROUTE_OFF, "Remote access is off. Remote agents cannot reach this Mac.")
@@ -1135,15 +1388,22 @@ impl RemoteRequest {
         }
         if let Some(node) = &self.control.node
             && node.serves() == Some(self.epoch)
-            && node.public_mcp_url().is_none()
-            && with_epoch(&self.vault, self.epoch, |vault| {
-                vault
-                    .cloud_node_setting()
-                    .is_ok_and(|setting| setting.route_on)
-            }) == Some(true)
         {
-            // Funnel can fail while a separate route keeps the node running.
-            self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            // The public route can fail while a separate route keeps the node running.
+            let route_failed = node.remote_mcp_url().is_none()
+                && with_epoch(&self.vault, self.epoch, |vault| {
+                    vault
+                        .cloud_node_setting()
+                        .is_ok_and(|setting| setting.route_on)
+                }) == Some(true);
+            // A tunnel with a reason waits up to 15 minutes: a new start asks Connect now.
+            let tunnel_waits = node
+                .connect_status()
+                .tunnel
+                .is_some_and(|tunnel| tunnel.reason.is_some());
+            if route_failed || tunnel_waits {
+                self.control.route_revision.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.control.retry_revision.fetch_add(1, Ordering::SeqCst);
         self.control.refresh();
@@ -1156,6 +1416,29 @@ fn test_nodes() -> &'static std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOp
     static NODES: OnceLock<std::sync::Mutex<BTreeMap<std::path::PathBuf, NodeOptions>>> =
         OnceLock::new();
     NODES.get_or_init(Default::default)
+}
+
+#[cfg(debug_assertions)]
+type TestConnects = BTreeMap<std::path::PathBuf, crate::node::tunnel::ConnectSetup>;
+
+#[cfg(debug_assertions)]
+fn test_connects() -> &'static std::sync::Mutex<TestConnects> {
+    static CONNECTS: OnceLock<std::sync::Mutex<TestConnects>> = OnceLock::new();
+    CONNECTS.get_or_init(Default::default)
+}
+
+/// Give the node of [`register_test_remote_node`] a Connect account.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn register_test_remote_connect(
+    data_dir: &std::path::Path,
+    setup: crate::node::tunnel::ConnectSetup,
+) {
+    let old = test_connects()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(data_dir.to_owned(), setup);
+    assert!(old.is_none(), "test data directories must be unique");
 }
 
 /// Supply local fakes to the next core opened at the given test data directory.

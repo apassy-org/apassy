@@ -8,7 +8,7 @@ struct ActivityView: View {
     var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(R9.bg)
+            .r9SurfaceBackground()
     }
 
     @ViewBuilder

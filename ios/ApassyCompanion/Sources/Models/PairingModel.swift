@@ -114,7 +114,7 @@ final class PairingModel {
     }
 
     /// "Connect this iPhone" of the welcome: the Mac makes no new Wi-Fi codes (ADR 0028), so the
-    /// flow that takes the code of "Add a Device…" opens instead.
+    /// flow that takes the code of "Add Device…" opens instead.
     func connectInstead() {
         onConnectInstead(nil)
     }

@@ -49,7 +49,128 @@
           }
         ],
         "can_add": true,
-        "add_note": null
+        "add_note": null,
+        "pair": {
+          "team": "relay",
+          "routes": [
+            "relay"
+          ],
+          "watch": true,
+          "reason": "remove_first",
+          "text": "To change the route, remove the paired devices first."
+        },
+        "problem": null
+      }
+    }
+  },
+  "devices_without_team": {
+    "request": {
+      "op": "devices"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "devices": [
+          {
+            "id": "this",
+            "name": "MacBook Pro",
+            "kind": "mac",
+            "answers": "Asks for approvals.",
+            "state": "this_mac",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
+          }
+        ],
+        "can_add": true,
+        "add_note": null,
+        "pair": {
+          "team": null,
+          "routes": [
+            "this_mac",
+            "relay"
+          ],
+          "watch": false,
+          "reason": null,
+          "text": null
+        },
+        "problem": null
+      }
+    }
+  },
+  "devices_other_mac": {
+    "request": {
+      "op": "devices"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "devices": [
+          {
+            "id": "this",
+            "name": "MacBook Pro",
+            "kind": "mac",
+            "answers": "Asks for approvals.",
+            "state": "this_mac",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
+          }
+        ],
+        "can_add": false,
+        "add_note": "Another computer holds these requests. Add the iPhone there.",
+        "pair": {
+          "team": null,
+          "routes": [],
+          "watch": false,
+          "reason": "other_mac",
+          "text": "Another computer holds these requests. Add the iPhone there."
+        },
+        "problem": null
+      }
+    }
+  },
+  "devices_not_served": {
+    "request": {
+      "op": "devices"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "devices": [
+          {
+            "id": "this",
+            "name": "MacBook Pro",
+            "kind": "mac",
+            "answers": "Asks for approvals.",
+            "state": "this_mac",
+            "last_seen": null,
+            "removable": false,
+            "parent": null
+          },
+          {
+            "id": "q:t_7k2m5q4x3c:7",
+            "name": "iPhone 17 Pro",
+            "kind": "iphone",
+            "answers": "Every answer, production and new credentials too.",
+            "state": "offline",
+            "last_seen": 1764875000,
+            "removable": true,
+            "parent": null
+          }
+        ],
+        "can_add": true,
+        "add_note": null,
+        "pair": {
+          "team": "this_mac",
+          "routes": [
+            "this_mac"
+          ],
+          "watch": false,
+          "reason": "remove_first",
+          "text": "To change the route, remove the paired devices first."
+        },
+        "problem": "Turn on Tailscale. Your Connect plan has no remote access."
       }
     }
   },
@@ -76,7 +197,43 @@
       "result": {
         "pairing": "p-1",
         "step": "code",
-        "expires_at": 1764875600
+        "expires_at": 1764875600,
+        "via": [
+          "relay"
+        ]
+      }
+    }
+  },
+  "pair_start_this_mac": {
+    "request": {
+      "op": "pair_start",
+      "kind": "iphone",
+      "route": "this_mac"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "pairing": "p-1",
+        "step": "code",
+        "expires_at": 1764875600,
+        "via": [
+          "tailscale",
+          "connect"
+        ]
+      }
+    }
+  },
+  "pair_start_no_route": {
+    "request": {
+      "op": "pair_start",
+      "kind": "iphone",
+      "route": "this_mac"
+    },
+    "response": {
+      "ok": false,
+      "error": {
+        "code": "no_route",
+        "message": "Turn on Tailscale. Apassy Connect does not answer."
       }
     }
   },
@@ -114,7 +271,10 @@
           "kind": "iphone"
         },
         "expires_at": 1764875600,
-        "error": null
+        "error": null,
+        "via": [
+          "relay"
+        ]
       }
     }
   },
@@ -133,7 +293,10 @@
           "kind": "iphone"
         },
         "expires_at": 1764875600,
-        "error": null
+        "error": null,
+        "via": [
+          "relay"
+        ]
       }
     }
   },
@@ -167,6 +330,15 @@
       "result": {}
     }
   },
+  "pair_cancel_start": {
+    "request": {
+      "op": "pair_cancel"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
   "pair_new_code": {
     "request": {
       "op": "pair_new_code",
@@ -177,7 +349,10 @@
       "result": {
         "pairing": "p-2",
         "step": "code",
-        "expires_at": 1764875700
+        "expires_at": 1764875700,
+        "via": [
+          "relay"
+        ]
       }
     }
   },

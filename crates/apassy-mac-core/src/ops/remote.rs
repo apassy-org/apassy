@@ -4,7 +4,8 @@ use apassy::host::Host;
 use apassy::host::node::{RemoteControl, RemoteSnapshot};
 use apassy::host::owner_prompt::OwnerPrompt;
 use apassy::node::funnel::Tailscale;
-use apassy::node::{NodeStatus, RouteProblem};
+use apassy::node::tunnel::{CertState, ConnectReason, TunnelState};
+use apassy::node::{NodeStatus, PublicRoute, RouteProblem};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,6 +16,7 @@ pub(super) const OPS: &[&str] = &[
     "remote_visibility",
     "remote_on",
     "remote_off",
+    "remote_route",
     "remote_agent_remove",
     "remote_retry",
 ];
@@ -44,6 +46,32 @@ struct Visibility {
     visible: bool,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    Connect,
+    Funnel,
+}
+
+impl From<Route> for PublicRoute {
+    fn from(route: Route) -> Self {
+        match route {
+            Route::Connect => Self::Connect,
+            Route::Funnel => Self::Funnel,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct On {
+    route: Option<Route>,
+}
+
+#[derive(Deserialize)]
+struct Choose {
+    route: Route,
+}
+
 #[derive(Deserialize)]
 struct Remove {
     id: u64,
@@ -69,7 +97,8 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         .remote_request()
         .map_err(node_error)?;
     match op {
-        "remote_on" => request.on(&state.prompt),
+        "remote_on" => request.on(&state.prompt, parse::<On>(input)?.route.map(Into::into)),
+        "remote_route" => request.choose(parse::<Choose>(input)?.route.into()),
         "remote_off" => request.off(),
         "remote_agent_remove" => {
             let restart = request
@@ -90,6 +119,7 @@ fn node_error(error: apassy::node::backend::NodeError) -> Error {
         "cancelled" => "cancelled",
         "changed" => "changed",
         "invalid_port" => "invalid_input",
+        "no_account" => "no_account",
         "not_found" => "not_found",
         "owner_check_failed" => "owner_check_failed",
         "unavailable" => "unavailable",
@@ -104,19 +134,35 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
         .status
         .as_ref()
         .filter(|s| s.route_on == snapshot.route_on);
+    let on_connect = snapshot.route == Some(PublicRoute::Connect);
+    let has_account = snapshot
+        .connect
+        .as_ref()
+        .is_some_and(|connect| connect.available);
+    // The state of Connect says it: its reason, or an account that still opens.
+    let said_by_connect = on_connect
+        && (snapshot.failure_code.as_deref() == Some("connect_not_ready")
+            || snapshot
+                .connect
+                .as_ref()
+                .is_some_and(|connect| connect.reason.is_some()));
+    let failed = |message: &str| json!({"kind": "failed", "message": message});
+    let loaded = status.is_some() || snapshot.failure.is_some();
     let problem = status
-        .and_then(problem)
-        .or_else(|| {
-            snapshot
-                .failure
-                .map(|message| json!({"kind": "failed", "message": message}))
-        })
+        .and_then(|status| problem(status, on_connect))
+        .or_else(|| snapshot.failure.as_deref().map(failed))
         .or_else(|| {
             (snapshot.route_on
+                && !on_connect
                 && status.is_some_and(|status| status.running)
                 && snapshot.address.is_none())
-            .then(|| json!({"kind": "failed", "message": "Tailscale Funnel is off."}))
-        });
+            .then(|| failed("Tailscale Funnel is off."))
+        })
+        // With the route off, the node runs for the paired devices only.
+        .filter(|problem| problem["kind"] != "failed" || (snapshot.route_on && !said_by_connect))
+        // The state of Connect says it, with the way to an account.
+        .filter(|_| !on_connect || has_account);
+    let connect = connect(&snapshot);
     let agents: Vec<_> = snapshot
         .agents
         .into_iter()
@@ -130,16 +176,66 @@ fn wire(snapshot: RemoteSnapshot) -> Value {
         "route_on": snapshot.route_on,
         "starting": snapshot.starting,
         "running": snapshot.running,
-        "loaded": status.is_some() || problem.is_some(),
+        "loaded": loaded || problem.is_some(),
         "address": snapshot.address.filter(|_| problem.is_none()),
         "problem": problem,
         "agents": agents,
+        "route": snapshot.route.map(|route| match route {
+            PublicRoute::Connect => "connect",
+            PublicRoute::Funnel | PublicRoute::Both => "funnel",
+        }),
+        "connect": connect,
     })
 }
 
-fn problem(status: &NodeStatus) -> Option<Value> {
+/// The Connect route of the agents: its account, its tunnel, why it does not work, and
+/// why there is no certificate yet. The tunnel of the paired devices alone is "off" here.
+fn connect(snapshot: &RemoteSnapshot) -> Value {
+    let Some(status) = &snapshot.connect else {
+        return json!({
+            "available": false, "state": "off", "why": null, "reason": null,
+            "certificate": null,
+        });
+    };
+    let tunnel = status.tunnel.as_ref();
+    let on = status.on && snapshot.route_on;
+    // A Mac without an account cannot use the route, on or off.
+    let reason = status
+        .reason
+        .filter(|_| on || (status.on && !status.available));
+    let state = match tunnel.map(|tunnel| &tunnel.state) {
+        _ if !status.on => "off",
+        _ if !status.available => "not_on_connect",
+        _ if !on => "off",
+        _ if reason.is_some_and(ConnectReason::not_on_connect) => "not_on_connect",
+        _ if reason.is_some() => "reconnecting",
+        None | Some(TunnelState::Off | TunnelState::Connecting) => "connecting",
+        Some(TunnelState::On) => "on",
+        Some(TunnelState::Reconnecting { .. }) => "reconnecting",
+        Some(TunnelState::NotOnConnect) => "not_on_connect",
+    };
+    let why = match tunnel.map(|tunnel| &tunnel.state) {
+        _ if state != "reconnecting" => None,
+        Some(TunnelState::Reconnecting { why }) => Some(why.as_str()),
+        _ => snapshot.failure.as_deref(),
+    };
+    let certificate = match tunnel.map(|tunnel| &tunnel.certificate) {
+        Some(CertState::Missing(reason)) if on => Some(reason.as_str()),
+        Some(CertState::Requesting) if on => Some("the certificate is on its way"),
+        _ => None,
+    };
+    json!({
+        "available": status.available, "state": state, "why": why,
+        "reason": reason.map(ConnectReason::word), "certificate": certificate,
+    })
+}
+
+fn problem(status: &NodeStatus, on_connect: bool) -> Option<Value> {
     let issue = match &status.problem {
+        // Connect does not use Tailscale.
+        Some(problem) if on_connect && !matches!(problem, RouteProblem::Failed(_)) => return None,
         Some(problem) => problem,
+        None if on_connect => return None,
         None if !status.route_on => match status.tailscale {
             Tailscale::Missing => &RouteProblem::NoTailscale,
             Tailscale::NotConnected { .. } => &RouteProblem::NotConnected,

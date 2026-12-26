@@ -184,6 +184,13 @@ private struct FakeVaultService: VaultService {
     func reveal(id: UInt64, field: String) async throws -> String {
         let vault = try target()
         await core.reach("reveal:\(vault)")
+        core.state.withLock { state in
+            state.rows[vault] = state.rows[vault]?.map { row in
+                var row = row
+                if row.id == id { row.usedAt = 100 }
+                return row
+            }
+        }
         return "synthetic-\(vault)-value"
     }
     func folders() async throws -> [Folder] {
@@ -221,8 +228,14 @@ private struct FakeVaultService: VaultService {
         return false
     }
 
+    func item(id: UInt64) async throws -> ItemDetail {
+        let vault = try target()
+        guard let row = core.rows(vault).first(where: { $0.id == id }) else { throw missing }
+        await core.reach("item:\(vault)")
+        return ItemDetail(row: row, notes: "", fields: [])
+    }
+
     // Not needed here.
-    func item(id: UInt64) async throws -> ItemDetail { throw missing }
     func totp(id: UInt64, field: String) async throws -> TotpCode { throw missing }
     func history(id: UInt64) async throws -> [ItemEvent] { throw missing }
     func save(id: UInt64?, revision: UInt64?, draft: ItemDraft) async throws -> SavedItem { throw missing }
@@ -387,6 +400,34 @@ struct MultiVaultModelTests {
         #expect(await vault.activateVault("work"))
         gate.release()
         #expect(await reveal.value == nil)
+    }
+
+    @Test("the use of a secret stays with its vault, also after a switch")
+    func lastUseAfterASwitch() async {
+        let (vault, _) = await opened(["work"])
+        let gate = VaultCallGate()
+        core.hold("item:home") { await gate.wait() }
+        #expect(await vault.releaseSecret(itemID: 1, field: "password", reason: "Show it") != nil)
+        await wait { gate.isWaiting }
+        #expect(await vault.activateVault("work"))
+        gate.release()
+        await wait { vault.item(.item(1, in: "home"))?.usedAt == 100 }
+        #expect(SearchRecents(vault.openLibrary).used.map(\.entry.id) == [.item(1, in: "home")])
+    }
+
+    @Test("a vault that closes during the read of the last use does not come back")
+    func lastUseOfAClosedVault() async {
+        let (vault, _) = await opened(["work"])
+        #expect(await vault.activateVault("work"))
+        let gate = VaultCallGate()
+        core.hold("item:work") { await gate.wait() }
+        #expect(await vault.releaseSecret(itemID: 1, field: "password", reason: "Show it") != nil)
+        await wait { gate.isWaiting }
+        await vault.closeVault("work")
+        gate.release()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(vault.openVaults.map(\.id) == ["home"])
+        #expect(SearchRecents(vault.openLibrary).used.isEmpty)
     }
 
     @Test("a switch that the core refuses leaves the active vault")

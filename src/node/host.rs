@@ -991,11 +991,6 @@ fn check_sessions(shared: &Shared) {
 }
 
 impl super::Node {
-    #[cfg(feature = "host")]
-    pub(crate) fn public_mcp_url(&self) -> Option<String> {
-        self.mcp_url()
-    }
-
     /// Record the end of remote sessions before the vault closes. The embedded
     /// backend reads its local audit database here. Network teardown happens at stop.
     #[cfg(any(feature = "host", test))]

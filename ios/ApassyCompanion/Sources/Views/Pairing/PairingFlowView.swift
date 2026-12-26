@@ -76,7 +76,7 @@ struct PairingScreen<Content: View, Actions: View>: View {
                 actionStack(pinned: true)
             }
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
     }
 
     /// Nothing at all for a step without actions: no empty bar and no lone separator.
@@ -96,7 +96,7 @@ struct PairingScreen<Content: View, Actions: View>: View {
                 .padding(.horizontal, pinned ? 24 : 0)
                 .padding(.bottom, pinned ? 8 : 0)
                 // The color goes on below the home indicator.
-                .background(R9.bg)
+                .r9SurfaceBackground()
             }
         }
         .controlSize(.large)

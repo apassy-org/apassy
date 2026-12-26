@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Both Requests destinations use the same surface and the same margins. The rows of the queue are
+/// The surface and the margins of the screens of the Mac on Wi-Fi, as those of Requests. The rows are
 /// cards of different heights, so this is a scroll view and not a `List`.
 struct RequestsList<Content: View>: View {
     /// History can hold a thousand rows; the queue is short and keeps every card.
@@ -21,11 +21,41 @@ struct RequestsList<Content: View>: View {
             .padding(.bottom, 24)
             .frame(maxWidth: .infinity)
         }
-        .background(R9.bg)
+        .r9SurfaceBackground()
     }
 }
 
-/// A state of the queue or of History: a locked vault, a failed refresh, notifications that are off.
+/// The one list of the Requests tab: the queue, then the history. The rows of the queue are cards of
+/// different heights, so this is a scroll view and not a `List`. The queue is short and keeps every
+/// card, with its answer in progress; the history is lazy.
+struct RequestsFeedList<Queue: View, History: View>: View {
+    @Binding var position: ScrollPosition
+    /// A finger moves the list, or it still runs on.
+    @Binding var isScrolling: Bool
+    @ViewBuilder let queue: () -> Queue
+    @ViewBuilder let history: () -> History
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 12) { queue() }
+                history()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 24)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollPosition($position)
+        .onScrollPhaseChange { _, phase in isScrolling = phase != .idle }
+        // A page that opens while the list still runs on ends the movement without a last phase.
+        .onDisappear { isScrolling = false }
+        .coordinateSpace(.named("requests.list"))
+        .r9SurfaceBackground()
+    }
+}
+
+/// A state of the queue or of the history: a locked vault, a failed refresh, notifications that are off.
 /// `action` is the one button of the row.
 struct RequestsStatusCard<Action: View>: View {
     let symbol: String

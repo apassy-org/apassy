@@ -872,6 +872,25 @@ struct QuestionsModelTests {
         #expect(fixture.model.outcome(for: fixture.model.receiptQuestions[0])?.tone == .neutral)
     }
 
+    @Test("an answered question waits for the Mac, not for the owner, and Done closes its card")
+    func answeredIsNotWaiting() async {
+        let fixture = Fixture()
+        let question = await fixture.withQuestion()
+        let now = Date(timeIntervalSince1970: TimeInterval(question.createdAt + 1))
+        #expect(fixture.model.isWaiting(question, at: now))
+        #expect(!fixture.model.isWaiting(question, at: Date(timeIntervalSince1970: TimeInterval(question.expiresAt))))
+        fixture.signer.beforeSigning { #expect(await !fixture.model.isWaiting(question, at: now)) }
+        await fixture.model.send(AnswerBar.make(for: question.card!).secondaryApproval!, for: question)
+        #expect(!fixture.model.isWaiting(question, at: now))
+        #expect(fixture.model.receiptQuestions.count == 1)
+        #expect(fixture.model.closedReceipts.isEmpty)
+        fixture.model.dismissReceipt(for: question)
+        #expect(fixture.model.receiptQuestions.isEmpty)
+        #expect(fixture.model.closedReceipts == [question.requestIdentity])
+        fixture.model.vaultDidLock()
+        #expect(fixture.model.closedReceipts.isEmpty)
+    }
+
     @Test("an unoffered answer cannot be prepared or authenticated")
     func unofferedChoice() async {
         let fixture = Fixture()
@@ -1062,6 +1081,51 @@ struct QuestionsModelTests {
         #expect(await fixture.service.attachedAnswerKey() == fixture.signer.key)
     }
 
+    private static let nodeLink =
+        "https://100.64.0.7:8444/link#apassy_lnk_t_7k2m5q4x3c_00&pin=u7Ri74l_xMBm74XnZDWpOC6Z4p6n4aUqwWmsV6firLE"
+    private static let dialLink =
+        nodeLink + "&alt=wss://connect.example.test/v1/tunnel/dial/node_aaaaaaaaaa&node=node_aaaaaaaaaa"
+
+    @Test("Connect this iPhone names why the Mac does not answer")
+    func attachUnreachable() async {
+        let silent = VaultError(.relayUnreachable, "The relay cannot be reached.")
+        let tailscale = "Turn on Tailscale on this iPhone to reach your Mac, then try again."
+        let cases: [(String, ConnectDialState, String)] = [
+            (Self.dialLink, .notOnConnect, "Turn on Tailscale, or join the Connect account of your Mac in Settings."),
+            (Self.dialLink, .refused, "Apassy Connect refused this iPhone. Check Apassy on your Mac."),
+            (Self.dialLink, .unused, tailscale),
+            (Self.nodeLink, .refused, tailscale),
+            // A hosted relay keeps its own words.
+            ("https://apassy-relay.example/link#apassy_lnk_t_7k2m5q4x3c_00", .refused, silent.message),
+        ]
+        for (link, state, message) in cases {
+            let fixture = Fixture()
+            await fixture.model.refresh()
+            await fixture.service.setConnectDial(route: false, state: state)
+            await fixture.service.failNextAttach(silent)
+            await fixture.model.startAttach(link: link)
+            #expect(fixture.model.attach == .failed(message))
+        }
+    }
+
+    @Test("while the Mac is awaited, Connect this iPhone reads the dial once for a silence")
+    func attachPollReadsTheDialOnce() async {
+        let fixture = Fixture()
+        await fixture.model.refresh()
+        await fixture.service.setConnectDial(route: false, state: .macOffline)
+        await fixture.service.failAttachPolls(
+            Array(repeating: VaultError(.relayUnreachable, "The relay cannot be reached."), count: 5))
+        await fixture.model.startAttach(link: Self.dialLink, pollInterval: .milliseconds(20))
+        #expect(
+            await waitUntil {
+                fixture.model.attachNotice == "Your Mac is offline. Open Apassy there and unlock the vault."
+            })
+        await fixture.model.attachFinished()
+        #expect(fixture.model.attach == .attached)
+        #expect(fixture.model.attachNotice == nil)
+        #expect(await fixture.service.connectStatusReads() == 1)
+    }
+
     @Test("Connect pairing offers push only after confirmation and an explicit notification action")
     func connectPairingPush() async {
         let fixture = Fixture()
@@ -1099,6 +1163,96 @@ struct QuestionsModelTests {
         #expect(fixture.signer.key != oldKey)
         #expect(await fixture.service.attachedAnswerKey() == fixture.signer.key)
         fixture.model.cancelAttach()
+    }
+
+    private static let hostedLink = "https://apassy-relay.example/link#apassy_lnk_t_7k2m5q4x3c_00"
+    private static let handoffLink = hostedLink + "&handoff=synthetic.capsule"
+
+    /// The keys that `joinAttach` got for `link`, in order.
+    private func sentKeys(_ fixture: Fixture, link: String) async -> [Data] {
+        let calls = await fixture.service.attachCalls()
+        #expect(calls.allSatisfy { $0.link == link }, "the same link each time")
+        return calls.map(\.answerKey)
+    }
+
+    @Test("a removal that only the relay knows gives one new answer key and one more try", arguments: [false, true])
+    func attachAfterRelayRemoval(handoff: Bool) async {
+        let fixture = Fixture()
+        let link = handoff ? Self.handoffLink : Self.hostedLink
+        let oldKey = fixture.signer.key
+        await fixture.service.setQuestions(enabled: true, answerKey: oldKey)
+        await fixture.model.refresh()
+        #expect(!fixture.model.canConnect)
+        await fixture.service.setQuestionsRelayRemoved(true)
+        await fixture.model.refresh()
+        #expect(fixture.model.canConnect, "the connection is reachable after the relay says removed")
+        #expect(fixture.signer.renewals == 0, "a read alone renews nothing")
+
+        await fixture.model.startAttach(link: link, pollInterval: .milliseconds(10))
+        #expect(fixture.signer.renewals == 1)
+        #expect(await sentKeys(fixture, link: link) == [oldKey, fixture.signer.key])
+        await fixture.model.attachFinished()
+        #expect(fixture.model.attach == .attached)
+        #expect(await fixture.service.registeredAnswerKey() == fixture.signer.key)
+        #expect(!fixture.model.canConnect)
+    }
+
+    @Test("a core that says removed again gets no second renewal")
+    func attachRenewsOnce() async {
+        let fixture = Fixture()
+        await fixture.service.setQuestions(enabled: true, answerKey: fixture.signer.key)
+        await fixture.service.setQuestionsRelayRemoved(true)
+        await fixture.model.refresh()
+        // The first call fails with this error, and the second with the key that a row holds now.
+        await fixture.service.failNextAttach(VaultError(.removed, "Removed."))
+        await fixture.service.setQuestions(
+            enabled: true, answerKey: Data([4] + [UInt8](repeating: 2, count: 64)))
+        await fixture.model.startAttach(link: Self.handoffLink)
+        guard case .failed = fixture.model.attach else { Issue.record("it started"); return }
+        #expect(fixture.signer.renewals == 1)
+        #expect(await fixture.service.attachCalls().count == 2)
+    }
+
+    @Test("a refusal after a failed read never renews the answer key", arguments: [false, true])
+    func refusalKeepsTheKey(handoff: Bool) async {
+        let fixture = Fixture()
+        let key = fixture.signer.key
+        // The first read of this launch fails: the status is still its default, not "off".
+        await fixture.service.setQuestions(enabled: true, answerKey: key)
+        await fixture.service.setQuestionsNode(NodeInfo(origin: "https://100.64.0.7:8444"), unreachable: true)
+        await fixture.model.refresh()
+        guard case .failed = fixture.model.phase else { Issue.record("the read worked"); return }
+        #expect(!fixture.model.status.enabled)
+        let link = handoff ? Self.handoffLink : Self.hostedLink
+        for error in [
+            nil, VaultError(.relayUnreachable, "The relay cannot be reached."),
+            VaultError(.relayEnded, "Approvals through this relay have ended."),
+            VaultError(.pinMismatch, "Another certificate."),
+        ] {
+            if let error {
+                await fixture.service.setQuestionsRelayRemoved(true)
+                await fixture.service.failNextAttach(error)
+            }
+            await fixture.model.startAttach(link: link)
+            guard case .failed = fixture.model.attach else { Issue.record("it started"); return }
+        }
+        #expect(fixture.signer.renewals == 0)
+        #expect(await sentKeys(fixture, link: link) == [key, key, key, key])
+    }
+
+    @Test("a read that failed after a good one does not count as no team")
+    func staleOffKeepsTheKey() async {
+        let fixture = Fixture()
+        await fixture.model.refresh()
+        #expect(fixture.model.phase == .off)
+        await fixture.service.setQuestions(enabled: true, answerKey: fixture.signer.key)
+        await fixture.service.setQuestionsNode(NodeInfo(origin: "https://100.64.0.7:8444"), unreachable: true)
+        await fixture.model.refresh()
+        await fixture.model.startAttach(link: Self.handoffLink)
+        guard case .failed(let message) = fixture.model.attach else { Issue.record("it started"); return }
+        #expect(message.contains("still connected") && message.contains("“Answers requests”"))
+        #expect(!message.contains("Syncs vaults"))
+        #expect(fixture.signer.renewals == 0)
     }
 
     // MARK: The outcome in place of the bar

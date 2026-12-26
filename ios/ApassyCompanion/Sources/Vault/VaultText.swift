@@ -78,6 +78,12 @@ enum VaultText {
         return fragment.contains("&pin=")
     }
 
+    /// Whether `link` carries the route through Apassy Connect (`wss://…/v1/tunnel/dial/<node>`,
+    /// contract node-pairing-v1 section 7a). Without one the core never dials for it.
+    static func hasConnectRoute(_ link: String) -> Bool {
+        link.contains("/v1/tunnel/dial/")
+    }
+
     /// Whether `text` is a node pairing link, `<origin>/pair#apassy_tcd_…`: a Mac makes a team
     /// with it on a Linux node (node-pairing-v1 section 6). An iPhone never uses one.
     static func isNodePairingLink(_ text: String) -> Bool {
@@ -222,28 +228,41 @@ enum DeviceRoute: Equatable {
     /// <Mac>." Nil when every node answered.
     static func tailscaleOffLine(_ nodes: [UnreachableNode]) -> String? {
         guard !nodes.isEmpty else { return nil }
+        return "Turn on Tailscale on this iPhone to reach \(list(macNames(nodes)) ?? "your Mac")."
+    }
+
+    /// The same line with the reason of the Connect dial (`connect`), when it has one.
+    static func unreachableLine(_ nodes: [UnreachableNode], connect: ConnectStatus?) -> String? {
+        guard !nodes.isEmpty else { return nil }
+        let names = macNames(nodes)
+        // The dial has one state for all Macs: with several, it does not say which one is offline.
+        let mac = names.count > 1 && connect?.dialState == .macOffline ? "One of your Macs" : list(names)
+        return MacReach.unreachableLine(mac: mac, connect: connect) ?? tailscaleOffLine(nodes)
+    }
+
+    /// The names of the nodes, each once. A node without a name says nothing more.
+    private static func macNames(_ nodes: [UnreachableNode]) -> [String] {
         var names: [String] = []
-        for node in nodes {
-            let name = node.nodeName ?? "your Mac"
-            if !names.contains(name) { names.append(name) }
-        }
-        // A named Mac with an unnamed one: "your Mac" says nothing more.
-        if names.count > 1 { names.removeAll { $0 == "your Mac" } }
-        let list: String
+        for name in nodes.compactMap(\.nodeName) where !names.contains(name) { names.append(name) }
+        return names
+    }
+
+    /// "a", "a and b", "a, b, and c", or nil without a name. English only, as every text of the
+    /// app: no locale of the iPhone changes it.
+    private static func list(_ names: [String]) -> String? {
         switch names.count {
-        case 1: list = names[0]
-        case 2: list = "\(names[0]) and \(names[1])"
-        // English only, as every text of the app: no locale of the iPhone changes it.
-        default: list = names.dropLast().joined(separator: ", ") + ", and " + names[names.count - 1]
+        case 0: nil
+        case 1: names[0]
+        case 2: "\(names[0]) and \(names[1])"
+        default: names.dropLast().joined(separator: ", ") + ", and " + names[names.count - 1]
         }
-        return "Turn on Tailscale on this iPhone to reach \(list)."
     }
 }
 
 /// The footer of "Approve agent runs" in Settings > Devices.
 enum DevicesFooter {
     static func text(wifiPaired: Bool) -> String {
-        "Questions reach this iPhone on any network and show in Requests. Via your Mac, keep Tailscale on."
+        "Questions reach this iPhone on any network and show in Requests. Via your Mac, use Tailscale or Apassy Connect."
             + (wifiPaired ? " Runs of the Mac on Wi-Fi show on the same network." : "")
     }
 }
@@ -487,8 +506,8 @@ enum MacReach: Equatable, CaseIterable {
     }
 
     /// The quiet line of the dial when no route is in use through it (section 5.15): "Mac is offline"
-    /// (`mac_offline`) or "Not on Connect" (`not_on_connect`); nil for every other state, which the
-    /// app does not show. No hint, no plan, no purchase.
+    /// (`mac_offline`) or "Not on Connect" (`not_on_connect`); nil for every other state: only
+    /// `unreachableLine` names those. No hint, no plan, no purchase.
     static func dialLine(_ connect: ConnectStatus?) -> String? {
         guard let connect, !connect.dialRoute, !connect.removed else { return nil }
         switch connect.dialState {
@@ -496,6 +515,32 @@ enum MacReach: Equatable, CaseIterable {
         case .notOnConnect: return "Not on Connect"
         case .unused, .connected, .limit, .unreachable, .refused, .unknown: return nil
         }
+    }
+
+    /// Why `mac` (nil: "your Mac") does not answer, from the state of the dial. Nil when the dial
+    /// gives no reason: the caller then asks for Tailscale. No plan, no price, no purchase.
+    static func unreachableLine(mac: String?, connect: ConnectStatus?) -> String? {
+        guard let connect else { return nil }
+        let name = mac ?? "your Mac"
+        switch connect.dialState {
+        case .unused, .connected, .unknown: return nil
+        case .macOffline: return "\(mac ?? "Your Mac") is offline. Open Apassy there and unlock the vault."
+        case .notOnConnect:
+            return connect.state == .none
+                ? "Turn on Tailscale, or join the Connect account of \(name) in Settings."
+                : "Apassy Connect does not reach \(name) now. Turn on Tailscale."
+        case .limit: return "Apassy Connect is busy. Try again in a minute."
+        case .unreachable: return "Apassy Connect does not answer. Check the internet connection."
+        case .refused: return "Apassy Connect refused this iPhone. Check Apassy on your Mac."
+        }
+    }
+
+    /// The text of a pairing whose node did not answer. `dials`: its link carries the Connect route,
+    /// so the core tried the dial, and its state is read now. Without that route only Tailscale helps.
+    static func unreachableNote(mac: String?, dials: Bool, service: any VaultService) async -> String {
+        let connect = dials ? (try? await service.connectStatus()) : nil
+        return unreachableLine(mac: mac, connect: connect)
+            ?? "Turn on Tailscale on this iPhone to reach \(mac ?? "your Mac"), then try again."
     }
 
     /// "Reaches your Mac through: Tailscale", or nil when no route reaches a Mac.

@@ -240,13 +240,7 @@ pub fn finish_move_to_connect(vault: &mut Vault) -> VaultResult<Option<RelayMemb
     let Some(hosted) = retiring_questions_membership(vault)? else {
         return Ok(None);
     };
-    let mut rest = hosted.purposes.clone();
-    rest.remove(&MembershipPurpose::Questions);
-    if rest.is_empty() {
-        vault.remove_relay_membership(&hosted.team_id)?;
-    } else {
-        vault.set_membership_purposes(&hosted.team_id, &rest)?;
-    }
+    drop_questions(vault, &hosted)?;
     Ok(Some(hosted))
 }
 
@@ -581,32 +575,97 @@ pub fn move_questions_to_node(
     hosted_team: &str,
     device_name: &str,
 ) -> Result<RelayMembership, SyncError> {
+    if node.pin.is_none() {
+        return Err(SyncError::InvalidRelayAddress);
+    }
+    swap_questions(vault, node, hosted_team, device_name)
+}
+
+/// The way back of [`move_questions_to_node`]: the questions of the vault go through the
+/// hosted membership `hosted` instead of the team `node_team` of this Mac's own node,
+/// which only this Mac is in. `hosted` is a new notifications-only team
+/// ([`crate::relay::connect::prepare_connect_move`]), or the relay sync team of the vault,
+/// which gets the purpose `questions` again. No relay call. On a failure the questions
+/// stay on the node. Returns the node membership as it was.
+///
+/// `NotEnabled`: the questions of the vault are not on `node_team` any more.
+/// `InvalidRelayAddress`: `hosted` has a pin.
+pub fn move_questions_to_relay(
+    vault: &mut Vault,
+    hosted: &RelayMembership,
+    node_team: &str,
+    device_name: &str,
+) -> Result<RelayMembership, SyncError> {
+    if hosted.pin.is_some() {
+        return Err(SyncError::InvalidRelayAddress);
+    }
+    swap_questions(vault, hosted, node_team, device_name)
+}
+
+/// Put the questions of the vault on `next` instead of the membership of `old_team`, and
+/// name its team as the questions team. A membership that the vault has already (relay
+/// sync) only gets the purpose `questions`. On a failure the old questions come back.
+fn swap_questions(
+    vault: &mut Vault,
+    next: &RelayMembership,
+    old_team: &str,
+    device_name: &str,
+) -> Result<RelayMembership, SyncError> {
     if vault.is_locked() {
         return Err(SyncError::Vault(VaultErrorKind::Locked));
     }
-    if node.pin.is_none() || node.team_id == hosted_team {
+    if next.team_id == old_team {
         return Err(SyncError::InvalidRelayAddress);
     }
-    let hosted = questions_membership(vault)?
-        .filter(|membership| membership.team_id == hosted_team)
+    let old = questions_membership(vault)?
+        .filter(|membership| membership.team_id == old_team)
         .ok_or(SyncError::NotEnabled)?;
-    if vault.trusted_key_removed(&node.public_key)? {
+    if vault.trusted_key_removed(&next.public_key)? {
         return Err(SyncError::Vault(VaultErrorKind::AlreadyExists));
     }
-    disable_questions(vault)?;
-    match keep_questions_membership(vault, node, device_name) {
-        Ok(_) => Ok(hosted),
+    let present = vault.relay_membership(&next.team_id)?;
+    drop_questions(vault, &old)?;
+    let kept = match &present {
+        None => keep_questions_membership(vault, next, device_name).map(|_| ()),
+        Some(present) => (|| -> VaultResult<()> {
+            let mut purposes = present.purposes.clone();
+            purposes.insert(MembershipPurpose::Questions);
+            vault.set_membership_purposes(&present.team_id, &purposes)?;
+            vault.set_questions_team(&present.team_id)?;
+            vault.ensure_question_key()?;
+            register_this_device(vault, present, device_name).map(|_| ())
+        })()
+        .map_err(|error| {
+            let _ = vault.set_membership_purposes(&present.team_id, &present.purposes);
+            error.into()
+        }),
+    };
+    match kept {
+        Ok(()) => Ok(old),
         Err(error) => {
-            // The hosted questions come back as they were.
-            let _ = if questions_only(&hosted) {
-                vault.add_relay_membership(&hosted)
+            // The old questions come back as they were.
+            let _ = if questions_only(&old) {
+                vault.add_relay_membership(&old)
             } else {
-                vault.set_membership_purposes(&hosted.team_id, &hosted.purposes)
+                vault.set_membership_purposes(&old.team_id, &old.purposes)
             };
-            let _ = vault.set_questions_team(&hosted.team_id);
+            let _ = vault.set_questions_team(&old.team_id);
             Err(error)
         }
     }
+}
+
+/// Take the purpose `questions` from `membership`; a notifications-only one goes with its
+/// key.
+fn drop_questions(vault: &mut Vault, membership: &RelayMembership) -> VaultResult<()> {
+    let mut rest = membership.purposes.clone();
+    rest.remove(&MembershipPurpose::Questions);
+    if rest.is_empty() {
+        vault.remove_relay_membership(&membership.team_id)?;
+    } else {
+        vault.set_membership_purposes(&membership.team_id, &rest)?;
+    }
+    Ok(())
 }
 
 /// A Mac joins the questions team of the vault (a second Mac of an iCloud Drive vault):
@@ -720,13 +779,7 @@ pub fn disable_questions(vault: &mut Vault) -> VaultResult<bool> {
         let Some(membership) = questions_membership(vault)? else {
             break;
         };
-        let mut rest = membership.purposes.clone();
-        rest.remove(&MembershipPurpose::Questions);
-        if rest.is_empty() {
-            vault.remove_relay_membership(&membership.team_id)?;
-        } else {
-            vault.set_membership_purposes(&membership.team_id, &rest)?;
-        }
+        drop_questions(vault, &membership)?;
         any = true;
     }
     Ok(any)
@@ -1193,6 +1246,89 @@ mod tests {
             "t_nodeeeeeee"
         );
         assert!(retiring_questions_membership(&vault).unwrap().is_none());
+    }
+
+    /// The questions go from one node team to a new one (the node lost the first), to the
+    /// hosted relay and back, each in one vault step: the vault names one team at any
+    /// time, a failure changes nothing, and relay sync stays as it is.
+    #[test]
+    fn the_questions_swap_their_team_in_one_vault_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut vault = Vault::create(&dir.path().join("s.db"), "synthetic-swap-pass").unwrap();
+        vault.unlock("synthetic-swap-pass").unwrap();
+        let membership = |team: &str, url: &str, node: bool| {
+            let key = DeviceKey::generate().unwrap();
+            RelayMembership {
+                team_id: team.to_owned(),
+                relay_url: url.to_owned(),
+                device_id: 1,
+                public_key: key.public_key().to_vec(),
+                key_pkcs8: key.pkcs8().unwrap().clone(),
+                purposes: BTreeSet::from([MembershipPurpose::Questions]),
+                created_at: 0,
+                pin: node.then(|| crate::net::pin::Pin::of_certificate(b"synthetic node").text()),
+                alt: Vec::new(),
+            }
+        };
+        const NODE: &str = "https://100.64.0.7:8444";
+        let first = membership("t_nodebbbbbb", NODE, true);
+        adopt_node_team(&mut vault, &first, "Synthetic Mac").unwrap();
+        let on = |vault: &Vault| {
+            assert_eq!(
+                existing_questions_team(vault).unwrap(),
+                None,
+                "this Mac is in the team that the vault names"
+            );
+            let team = questions_membership(vault).unwrap().unwrap().team_id;
+            assert_eq!(vault.questions_team().unwrap().as_ref(), Some(&team));
+            team
+        };
+
+        // The node lost its team: a new one replaces it, with no conflict.
+        let second = membership("t_nodeeeeeee", NODE, true);
+        let old =
+            move_questions_to_node(&mut vault, &second, "t_nodebbbbbb", "Synthetic Mac").unwrap();
+        assert_eq!(old.team_id, "t_nodebbbbbb");
+        assert_eq!(on(&vault), "t_nodeeeeeee");
+        assert!(vault.relay_membership("t_nodebbbbbb").unwrap().is_none());
+
+        // To the hosted relay. A pinned membership and a wrong old team change nothing.
+        let hosted = membership("t_hostedaaaa", crate::sync::DEFAULT_RELAY_URL, false);
+        assert_eq!(
+            move_questions_to_relay(&mut vault, &second, "t_nodeeeeeee", "Synthetic Mac")
+                .unwrap_err(),
+            SyncError::InvalidRelayAddress
+        );
+        assert_eq!(
+            move_questions_to_relay(&mut vault, &hosted, "t_nodebbbbbb", "Synthetic Mac")
+                .unwrap_err(),
+            SyncError::NotEnabled
+        );
+        assert_eq!(on(&vault), "t_nodeeeeeee");
+        move_questions_to_relay(&mut vault, &hosted, "t_nodeeeeeee", "Synthetic Mac").unwrap();
+        assert_eq!(on(&vault), "t_hostedaaaa");
+        assert!(vault.relay_membership("t_nodeeeeeee").unwrap().is_none());
+
+        // A team that also syncs the vault keeps the sync in both directions.
+        let both = BTreeSet::from([MembershipPurpose::Questions, MembershipPurpose::Sync]);
+        vault
+            .set_membership_purposes("t_hostedaaaa", &both)
+            .unwrap();
+        let third = membership("t_nodeffffff", NODE, true);
+        move_questions_to_node(&mut vault, &third, "t_hostedaaaa", "Synthetic Mac").unwrap();
+        assert_eq!(on(&vault), "t_nodeffffff");
+        let sync = vault.relay_membership("t_hostedaaaa").unwrap().unwrap();
+        assert_eq!(sync.purposes, BTreeSet::from([MembershipPurpose::Sync]));
+        move_questions_to_relay(&mut vault, &sync, "t_nodeffffff", "Synthetic Mac").unwrap();
+        assert_eq!(on(&vault), "t_hostedaaaa");
+        assert_eq!(
+            vault
+                .relay_membership("t_hostedaaaa")
+                .unwrap()
+                .unwrap()
+                .purposes,
+            both
+        );
     }
 
     #[test]

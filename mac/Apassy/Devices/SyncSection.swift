@@ -291,8 +291,10 @@ struct SyncSection: View {
                             Button("Undo the Move…") { entry = .review(choice) }
                         } label: {
                             Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                                .contentShape(Rectangle())
                         }
-                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                        .foregroundStyle(R9.mut)
                         .accessibilityLabel("More options for the move")
                     }
                 }

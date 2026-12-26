@@ -10,9 +10,9 @@ import Observation
 /// A link of a node (contract node-pairing-v1: the relay inside the Mac app, on the tailnet, with
 /// `&pin=` in its fragment) goes the same way; the core checks the pin. The screens then say "via
 /// your Mac" with the node's name of the link, and a node that does not answer asks for Tailscale
-/// on this iPhone.
+/// on this iPhone, or says why Apassy Connect did not reach it.
 ///
-/// The code of "Add a device…" of Apassy Connect on the Mac (`apassy_alk_…`, plan s7 unit I1) goes
+/// The code of "Add Device…" of Apassy Connect on the Mac (`apassy_alk_…`, plan s7 unit I1) goes
 /// the same way: the name of this iPhone, then the six safety words while the Mac confirms, and this
 /// iPhone is a device of the Mac's Connect account. It joins only: it never creates an account,
 /// starts a purchase, or asks for an email.
@@ -21,10 +21,12 @@ import Observation
 final class JoinModel {
     /// Why the owner came: to add a vault ("From your Mac"), or to approve agent runs ("Approve
     /// agent runs" on the first screen). Approvals reach an iPhone through a vault on it, so both
-    /// join the same way; they differ in the instructions and the last step.
+    /// join the same way; they differ in the instructions and the last step. `account` is the scan
+    /// of Settings › Apassy Connect: it takes the code of the account only.
     enum Purpose: Equatable {
         case vault
         case approvals
+        case account
     }
 
     enum Step: Equatable {
@@ -82,6 +84,8 @@ final class JoinModel {
     /// A companion QR scanned here belongs to the approval flow, not the relay.
     @ObservationIgnored private let onCompanionCode: @MainActor (String) -> String?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    /// The link of this join carries the Connect route, so its dial can say why the Mac is silent.
+    @ObservationIgnored private var linkDials = false
     /// The passphrase that opened the copy, only until the owner answers the Face ID offer.
     @ObservationIgnored private var openedWith: String?
 
@@ -131,6 +135,9 @@ final class JoinModel {
         switch code {
         case .wifiPairing:
             scanNote = onCompanionCode(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .deviceLink where purpose == .account:
+            // A requests code adds nothing to an account: it stays here, and nothing is sent.
+            scanNote = Self.requestsCodeNote
         case .deviceLink(let link):
             scanNote = nil
             node = nil
@@ -145,9 +152,16 @@ final class JoinModel {
         }
     }
 
-    /// The one place on the Mac for every code: Settings › Devices, "Add a Device…"
-    /// (`src/desktop/ui/devices.rs`, `ADD_DEVICE`).
+    /// The one place on the Mac for every code: Settings › Devices, "Add Device…".
     static let approvalsInstructions = "\(ApassyCode.macPlace) The Mac shows a QR code."
+
+    /// The item of that menu for the code of the Connect account.
+    static let accountPlace = "\(ApassyCode.macPlace) › iPhone for Connect"
+    static let accountInstructions = "\(accountPlace). The Mac shows a QR code."
+
+    /// A requests code in the scan of the Connect account.
+    static let requestsCodeNote =
+        "This code is for requests, not for your account. On your Mac, choose Add Device… › iPhone for Connect."
 
     /// Approvals come through a vault on this iPhone. A vault that syncs through iCloud Drive comes
     /// from Files first; Requests then connects it with the same code.
@@ -182,9 +196,9 @@ final class JoinModel {
             ?? "Apassy syncs it with your Mac over Tailscale. Keep Tailscale on to sync."
     }
 
-    /// What to do when a node of the link does not answer: Tailscale on this iPhone.
-    private func tailscaleNote() -> String {
-        "Turn on Tailscale on this iPhone to reach \(node?.name ?? "your Mac"), then try again."
+    /// Why the node of the link does not answer, and what to do. Reads the state of the dial.
+    private func unreachableNote() async -> String {
+        await MacReach.unreachableNote(mac: node?.name, dials: linkDials, service: service)
     }
 
     // MARK: The name
@@ -214,6 +228,7 @@ final class JoinModel {
         guard case .name(let link) = step, deviceNameProblem == nil else { return }
         step = .starting
         waitNote = nil
+        linkDials = VaultText.hasConnectRoute(link)
         if connectLinkCode(link) != nil { return await startConnect(link) }
         do {
             let join = try await service.joinStart(
@@ -222,9 +237,12 @@ final class JoinModel {
             node = join.node
             show(join)
         } catch let error as VaultError where error.code == .relayUnreachable && VaultText.isPinnedLink(link) {
-            // The node of the link did not answer: most often Tailscale is off on this iPhone.
+            // The node of the link did not answer: Tailscale is off on this iPhone, or the dial of
+            // Apassy Connect says why.
             stopPolling()
-            step = .failed(title: "Your Mac does not answer", message: tailscaleNote())
+            let message = await unreachableNote()
+            guard step == .starting else { return }
+            step = .failed(title: "Your Mac does not answer", message: message)
         } catch {
             fail(error)
         }
@@ -257,6 +275,8 @@ final class JoinModel {
     /// Ask the relay every 2 s until the Mac confirmed. A network problem is a note; the link has
     /// its own end, so the owner is not left waiting past it.
     private func poll() async {
+        // Read once for each time that the node stops answering, not at each poll.
+        var unreachable: String?
         while !Task.isCancelled {
             try? await Task.sleep(for: pollInterval)
             guard !Task.isCancelled, case .waiting(let current) = step else { return }
@@ -264,6 +284,7 @@ final class JoinModel {
                 let join = try await service.joinPoll()
                 guard !Task.isCancelled else { return }
                 waitNote = nil
+                unreachable = nil
                 if join.state == .ready {
                     pollTask = nil
                     passphraseMessage = nil
@@ -272,7 +293,13 @@ final class JoinModel {
                 }
                 step = .waiting(join)
             } catch let error as VaultError where error.code == .relayUnreachable || error.code == .rateLimited {
-                waitNote = error.code == .relayUnreachable && node != nil ? tailscaleNote() : error.message
+                if error.code == .relayUnreachable, node != nil {
+                    if unreachable == nil { unreachable = await unreachableNote() }
+                    guard !Task.isCancelled, case .waiting = step else { return }
+                    waitNote = unreachable
+                } else {
+                    waitNote = error.message
+                }
                 if now().timeIntervalSince1970 > TimeInterval(current.expiresAt) + 5 {
                     pollTask = nil
                     step = .failed(
@@ -336,7 +363,7 @@ final class JoinModel {
                     pollTask = nil
                     step = .failed(
                         title: "The code has expired",
-                        message: "Select “Add a device…” in Apassy > Settings > Connect on your Mac again to make a new code.")
+                        message: "\(ApassyCode.macPlace) and make a new code.")
                     return
                 }
             } catch {
@@ -437,6 +464,11 @@ final class JoinModel {
     static let relayEmptyMessage =
         "Your Mac keeps this vault out of the relay. Open it from iCloud Drive, then select Connect this iPhone in Requests."
 
+    /// The same answer to a join for a vault: the code only connects a vault that is here already.
+    static let requestsCodeTitle = "This code is for requests"
+    static let requestsCodeMessage =
+        "It does not add a vault. Open the vault first, then choose Connect this iPhone in Requests."
+
     /// Before "Vault in iCloud Drive" of a failed join: the join ends on the relay, so the device
     /// key of this try leaves memory.
     func endJoin() async {
@@ -465,6 +497,9 @@ final class JoinModel {
             title = Self.relayEmptyTitle
             message = Self.relayEmptyMessage
             offersICloud = true
+        case .relayEmpty?:
+            title = Self.requestsCodeTitle
+            message = Self.requestsCodeMessage
         case .linkInvalid?: title = "This code does not work"
         case .pinMismatch?: title = "The certificate does not match"
         case .joinRefused?: title = "The Mac did not add this iPhone"

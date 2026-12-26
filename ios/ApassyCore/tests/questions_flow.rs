@@ -13,7 +13,7 @@ mod questions_fixture;
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, verify_signature};
 use apassy::vault::TrustedDeviceKind;
 use questions_fixture::*;
-use questions_relay::{FakeGateway, now};
+use questions_relay::{FakeGateway, QuestionsRelay, now};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -451,29 +451,13 @@ fn a_removed_iphone_cannot_answer_until_it_is_connected_again() {
             .kind()
     });
     assert_eq!(again, apassy::vault::VaultErrorKind::AlreadyExists);
-    // The removed answer key cannot come back with a new relay key either.
+    // The removed answer key cannot come back with a new relay key either: the core says so
+    // before it uses the link, and the app sends the link again with a new key.
     let (link, _) = setup.relay.link();
-    call(
-        &setup.core,
-        json!({"op": "join_attach", "link": link, "answer_key": ANSWER_PUBLIC}),
-    );
-    setup.relay.confirm_links();
-    assert_eq!(
-        call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
-        "attached"
-    );
-    let (device_id, name, key) = setup.relay.confirmed().pop().unwrap();
-    assert_eq!(device_id, 3);
-    let refused = as_the_mac(&setup, |vault| {
-        apassy::relay::membership::register_linked_device(vault, TEAM, device_id, &name, &key)
-            .unwrap_err()
-            .kind()
-    });
-    assert_eq!(refused, apassy::vault::VaultErrorKind::AlreadyExists);
-    let list = call(&setup.core, json!({"op": "questions_list"}));
-    assert_eq!(list["status"]["registered"], false);
-    assert_eq!(list["status"]["removed"], false);
-    assert_eq!(list["status"]["relay_device_id"], 3);
+    assert_eq!(fails(&setup.core, join(&link, ANSWER_PUBLIC)), "removed");
+    assert!(setup.relay.confirm_links().is_empty(), "no link was sent");
+    call(&setup.core, join(&link, &new_answer_key()));
+    assert_eq!(setup.relay.confirm_links(), vec![3]);
 }
 
 /// After the removal, a new answer key and a new relay key make the iPhone a device again.
@@ -1146,4 +1130,436 @@ fn summary_key_of(question_key: &[u8]) -> String {
     let mut out = [0u8; 32];
     prk.expand(&info, Len32).unwrap().fill(&mut out).unwrap();
     encode_b64u(&out)
+}
+
+// ---- A removed iPhone pairs again. ----
+
+/// The team of this Mac's node: another team than the hosted [`TEAM`].
+const NODE_TEAM: &str = "t_n5d2t3m4x7";
+
+/// The Mac with its own copy of the vault. Nothing that it writes reaches the iPhone by a
+/// sync, as when the Mac syncs through Apassy Connect: only the handoff brings its rows.
+struct OtherMac {
+    _dir: tempfile::TempDir,
+    vault: apassy::vault::Vault,
+}
+
+/// The answer to `request`, which fails: its code and its message.
+fn refusal(setup: &Setup, request: Value) -> (String, String) {
+    let answer: Value = serde_json::from_str(&setup.core.call(&request.to_string())).unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let text = |name: &str| answer["error"][name].as_str().unwrap().to_owned();
+    (text("code"), text("message"))
+}
+
+fn new_answer_key() -> String {
+    encode_b64u(DeviceKey::generate().unwrap().public_key())
+}
+
+fn join(link: &str, answer_key: &str) -> Value {
+    json!({"op": "join_attach", "link": link, "answer_key": answer_key})
+}
+
+/// Every membership of the iPhone's vault: team, device key, purposes, and pin.
+fn memberships(setup: &Setup) -> Vec<(String, Vec<u8>, usize, Option<String>)> {
+    as_the_mac(setup, |vault| {
+        vault
+            .relay_memberships()
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.team_id, m.public_key, m.purposes.len(), m.pin))
+            .collect()
+    })
+}
+
+impl OtherMac {
+    fn of(setup: &Setup) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic-mac.apassy");
+        call(&setup.core, json!({"op": "lock"}));
+        std::fs::copy(&setup.file, &file).unwrap();
+        call(&setup.core, json!({"op": "unlock", "passphrase": PASS}));
+        let mut vault = apassy::vault::Vault::open(&file).unwrap();
+        vault.unlock(PASS).unwrap();
+        vault
+            .set_trusted_device_relay_id(ASKER, NODE_TEAM, 1)
+            .unwrap();
+        Self { _dir: dir, vault }
+    }
+
+    fn code(relay: &QuestionsRelay) -> (apassy::relay::pairing::PairingChannel, String) {
+        let (raw, _) = relay.link();
+        let channel = apassy::relay::pairing::PairingChannel::generate(&raw).unwrap();
+        let link = channel.link(&raw).to_string();
+        (channel, link)
+    }
+
+    /// Confirm the waiting link: the row of the iPhone, then the handoff. Returns the UUID
+    /// of the row and the device number.
+    fn confirm(
+        &mut self,
+        relay: &QuestionsRelay,
+        channel: &apassy::relay::pairing::PairingChannel,
+    ) -> (String, u64) {
+        assert_eq!(relay.confirm_links().len(), 1);
+        let (device_id, name, public) = relay.confirmed().pop().unwrap();
+        let row = apassy::relay::membership::register_linked_device(
+            &mut self.vault,
+            &relay.team_id,
+            device_id,
+            &name,
+            &public,
+        )
+        .unwrap()
+        .unwrap();
+        let sealed = channel.seal(&self.vault, &relay.team_id, &public).unwrap();
+        relay.post_question(
+            channel.qid(),
+            &sealed.key_id,
+            &sealed.nonce,
+            &sealed.ciphertext,
+            now() + 600,
+        );
+        (row.uuid, device_id)
+    }
+
+    /// Pair the iPhone on `relay` with a handoff code and check that it answers there.
+    fn pair(&mut self, setup: &Setup, relay: &QuestionsRelay, answer_key: &str) -> (String, u64) {
+        let (channel, link) = Self::code(relay);
+        assert_eq!(
+            call(&setup.core, join(&link, answer_key))["state"],
+            "waiting"
+        );
+        let (uuid, device_id) = self.confirm(relay, &channel);
+        assert_eq!(
+            call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
+            "attached"
+        );
+        self.answers(setup, relay, &uuid, device_id);
+        (uuid, device_id)
+    }
+
+    /// The iPhone is the device `device_id` of `relay` and answers a new question there.
+    fn answers(&self, setup: &Setup, relay: &QuestionsRelay, uuid: &str, device_id: u64) {
+        let key = self.vault.question_key().unwrap().unwrap();
+        let mut qid = [0u8; 16];
+        getrandom::fill(&mut qid).unwrap();
+        let qid = encode_b64u(&qid);
+        let card = CARD.replace(QID, &qid);
+        post(relay, key.bytes(), &qid, &card, now() + 300);
+        let list = call(&setup.core, json!({"op": "questions_list"}));
+        let status = &list["status"];
+        assert_eq!(status["team_id"], relay.team_id.as_str(), "{list}");
+        assert_eq!(status["relay_device_id"], device_id);
+        assert_eq!(status["registered"], true);
+        assert_eq!(status["removed"], false);
+        assert_eq!(status["device_uuid"], uuid);
+        call(
+            &setup.core,
+            json!({"op": "question_answer", "qid": qid, "kind": "deny", "time": now()}),
+        );
+        let answer = relay.answers().pop().unwrap();
+        assert_eq!((answer.qid, answer.device_id), (qid, device_id));
+    }
+
+    /// The owner removes the iPhone on the Mac: the relay revokes it, and the tombstone
+    /// stays in the Mac's copy.
+    fn remove(&mut self, relay: &QuestionsRelay, uuid: &str, device_id: u64) {
+        relay.revoke(device_id);
+        assert!(self.vault.remove_trusted_device_and_rotate(uuid).unwrap());
+    }
+}
+
+/// The tombstone of the row `uuid` reaches the iPhone's vault at last.
+fn tombstone_arrives(setup: &Setup, uuid: &str) {
+    assert!(as_the_mac(setup, |vault| {
+        vault.remove_trusted_device(uuid).unwrap()
+    }));
+}
+
+/// The relay removed the iPhone, and its vault never got the tombstone: a handoff code
+/// pairs it again, with a new answer key only. The late tombstone changes nothing.
+#[test]
+fn an_iphone_that_only_the_relay_removed_pairs_again_with_a_handoff() {
+    let setup = setup();
+    let mut mac = OtherMac::of(&setup);
+    let (uuid, device_id) = mac.pair(&setup, &setup.relay, ANSWER_PUBLIC);
+    mac.remove(&setup.relay, &uuid, device_id);
+    assert_eq!(
+        fails(&setup.core, json!({"op": "questions_list"})),
+        "removed"
+    );
+    let (channel, link) = OtherMac::code(&setup.relay);
+    // The answer key of the removed row: `removed`, before the link is used.
+    assert_eq!(fails(&setup.core, join(&link, ANSWER_PUBLIC)), "removed");
+    assert!(setup.relay.confirm_links().is_empty(), "no link was sent");
+    // The same link again with a new key.
+    let waiting = call(&setup.core, join(&link, &new_answer_key()));
+    assert_eq!(waiting["state"], "waiting");
+    let (new_uuid, new_id) = mac.confirm(&setup.relay, &channel);
+    assert_eq!(
+        call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
+        "attached"
+    );
+    mac.answers(&setup, &setup.relay, &new_uuid, new_id);
+    assert_eq!(memberships(&setup).len(), 1);
+    tombstone_arrives(&setup, &uuid);
+    mac.answers(&setup, &setup.relay, &new_uuid, new_id);
+}
+
+/// The same with a plain link, whose row comes with the sync of the vault.
+#[test]
+fn an_iphone_that_only_the_relay_removed_pairs_again_with_a_plain_link() {
+    let setup = setup();
+    let uuid = attach(&setup);
+    setup.relay.revoke(2);
+    let (link, _) = setup.relay.link();
+    assert_eq!(fails(&setup.core, join(&link, ANSWER_PUBLIC)), "removed");
+    assert!(setup.relay.confirm_links().is_empty(), "no link was sent");
+    assert_eq!(
+        call(&setup.core, join(&link, &new_answer_key()))["state"],
+        "waiting"
+    );
+    assert_eq!(setup.relay.confirm_links(), vec![3]);
+    assert_eq!(
+        call(&setup.core, json!({"op": "join_attach_poll"}))["state"],
+        "attached"
+    );
+    let new_uuid = mac_writes_the_row(&setup);
+    tombstone_arrives(&setup, &uuid);
+    let list = call(&setup.core, json!({"op": "questions_list"}));
+    assert_eq!(list["status"]["registered"], true, "{list}");
+    assert_eq!(list["status"]["device_uuid"], new_uuid.as_str());
+    assert_eq!(list["status"]["relay_device_id"], 3);
+    let kept = memberships(&setup);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].1, setup.relay.device_key(3));
+}
+
+/// Hosted relay, then this Mac's node, then the hosted relay again: each removal is known
+/// from the relay only. The push goes with the connection, and an answer key of any
+/// earlier pairing never comes back.
+#[test]
+fn a_removed_iphone_moves_to_the_team_of_the_node_and_back() {
+    let setup = setup();
+    let mut mac = OtherMac::of(&setup);
+    let node = QuestionsRelay::start(NODE_TEAM, setup.mac_key.public_key());
+    node.set_gateway_mode(true);
+    let gateway = FakeGateway::start();
+    let (hosted_uuid, hosted_id) = mac.pair(&setup, &setup.relay, ANSWER_PUBLIC);
+    // A test relay takes the token when no gateway is named; the node has the handle route.
+    call(
+        &setup.core,
+        json!({"op": "push_token_set", "token": "0a".repeat(32), "environment": "development",
+               "gateway": gateway.url}),
+    );
+    assert!(setup.relay.push_token().is_some());
+    mac.remove(&setup.relay, &hosted_uuid, hosted_id);
+
+    let node_key = new_answer_key();
+    let (node_uuid, node_id) = mac.pair(&setup, &node, &node_key);
+    assert!(node.push_handle().is_some(), "the node pushes now");
+    assert!(node.push_token().is_none(), "a node never gets the token");
+    assert!(push_file(&setup).contains(NODE_TEAM));
+    let kept = memberships(&setup);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, NODE_TEAM);
+
+    mac.remove(&node, &node_uuid, node_id);
+    let (_, link) = OtherMac::code(&setup.relay);
+    // The Keychain may still have the key of the first hosted pairing.
+    assert_eq!(fails(&setup.core, join(&link, ANSWER_PUBLIC)), "removed");
+    let (uuid, device_id) = mac.pair(&setup, &setup.relay, &new_answer_key());
+    let kept = memberships(&setup);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, TEAM);
+    tombstone_arrives(&setup, &hosted_uuid);
+    tombstone_arrives(&setup, &node_uuid);
+    mac.answers(&setup, &setup.relay, &uuid, device_id);
+}
+
+/// With the tombstone in the vault, the old relay is not asked, and the new pairing may be
+/// of another team. The push handle of the old team does not stay.
+#[test]
+fn a_tombstone_permits_the_team_of_the_node() {
+    let setup = setup();
+    let mut mac = OtherMac::of(&setup);
+    let node = QuestionsRelay::start(NODE_TEAM, setup.mac_key.public_key());
+    node.set_gateway_mode(true);
+    let gateway = FakeGateway::start();
+    let (uuid, device_id) = mac.pair(&setup, &node, ANSWER_PUBLIC);
+    call(
+        &setup.core,
+        json!({"op": "push_token_set", "token": "0a".repeat(32), "environment": "development",
+               "gateway": gateway.url}),
+    );
+    assert!(push_file(&setup).contains(&FakeGateway::handle(1)));
+    mac.remove(&node, &uuid, device_id);
+    tombstone_arrives(&setup, &uuid);
+    let asked = node.log().len();
+    mac.pair(&setup, &setup.relay, &new_answer_key());
+    assert_eq!(node.log().len(), asked, "{:?}", node.log());
+    assert_eq!(memberships(&setup).len(), 1);
+    assert!(!push_file(&setup).contains(&FakeGateway::handle(1)));
+}
+
+/// `join_attach` with a code of another team fails with `code`: the membership stays, and
+/// the new link is not used. Returns the message.
+fn refused_and_unchanged(setup: &Setup, code: &str) -> String {
+    let before = memberships(setup);
+    let node = QuestionsRelay::start(NODE_TEAM, setup.mac_key.public_key());
+    let (_, link) = OtherMac::code(&node);
+    let (plain, _) = node.link();
+    let mut text = String::new();
+    // The old answer key too: no `removed`, which would renew it.
+    for (link, key) in [
+        (&link, new_answer_key()),
+        (&link, ANSWER_PUBLIC.to_owned()),
+        (&plain, ANSWER_PUBLIC.to_owned()),
+    ] {
+        let (found, message) = refusal(setup, join(link, &key));
+        assert_eq!(found, code, "{message}");
+        text = message;
+    }
+    assert_eq!(node.log(), Vec::<String>::new(), "the link stays unused");
+    assert_eq!(memberships(setup), before);
+    text
+}
+
+#[test]
+fn a_connected_iphone_is_refused_with_the_way_out() {
+    let setup = setup();
+    attach(&setup);
+    let text = refused_and_unchanged(&setup, "invalid_input");
+    assert!(text.contains("still connected"), "{text}");
+    assert!(text.contains("Settings > Devices"), "{text}");
+    assert!(text.contains("“Answers requests”"), "{text}");
+    assert!(!text.contains("Syncs vaults"), "{text}");
+    // It still answers.
+    post(&setup.relay, &QUESTION_KEY, QID, CARD, now() + 300);
+    call(
+        &setup.core,
+        json!({"op": "question_answer", "qid": QID, "kind": "deny", "time": now()}),
+    );
+    assert_eq!(setup.relay.answers().len(), 1);
+}
+
+/// The end of the hosted paths and a sign-in that fails at its second step are no removal.
+#[test]
+fn another_answer_of_the_relay_is_no_proof_of_a_removal() {
+    let setup = setup();
+    attach(&setup);
+    setup.relay.end_free_paths(Some("free_connect_ended"));
+    refused_and_unchanged(&setup, "relay_ended");
+    setup.relay.end_free_paths(Some("hosted_retired"));
+    refused_and_unchanged(&setup, "relay_ended");
+    setup.relay.end_free_paths(None);
+    setup.relay.refuse_tokens(true);
+    let (_, link) = setup.relay.link();
+    let code = fails(&setup.core, join(&link, ANSWER_PUBLIC));
+    assert_ne!(code, "removed");
+    refused_and_unchanged(&setup, &code);
+}
+
+#[test]
+fn a_relay_that_does_not_answer_is_no_proof_of_a_removal() {
+    let setup = setup();
+    attach(&setup);
+    // The relay is gone: its port is closed.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    as_the_mac(&setup, |vault| {
+        let mut membership = vault.relay_membership(TEAM).unwrap().unwrap();
+        membership.relay_url = format!("http://{closed}");
+        vault.remove_relay_membership(TEAM).unwrap();
+        vault.add_relay_membership(&membership).unwrap();
+    });
+    refused_and_unchanged(&setup, "relay_unreachable");
+}
+
+/// Another certificate than the pin: no request reaches the node, and nothing changes,
+/// also when the node behind it would refuse the device.
+#[test]
+fn a_wrong_pin_is_no_proof_of_a_removal() {
+    use apassy::net::certificate::NodeCertificate;
+    use apassy::net::tls_front::{Front, FrontOptions};
+    use std::net::{IpAddr, Ipv4Addr};
+    let setup = setup();
+    attach(&setup);
+    setup.relay.revoke(2);
+    let target = setup.relay.url.strip_prefix("http://").unwrap();
+    let mut options = FrontOptions::new(
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        0,
+        NodeCertificate::generate("Synthetic Other Mac").unwrap(),
+        target.parse().unwrap(),
+    );
+    options.allow_loopback_bind = true;
+    options.allow_test_peers = true;
+    let front = Front::start(options).unwrap();
+    let other = NodeCertificate::generate("Synthetic Mac").unwrap();
+    as_the_mac(&setup, |vault| {
+        let mut membership = vault.relay_membership(TEAM).unwrap().unwrap();
+        membership.relay_url = format!("https://127.0.0.1:{}", front.bound()[0].port());
+        membership.pin = Some(other.pin.text());
+        vault.remove_relay_membership(TEAM).unwrap();
+        vault.add_relay_membership(&membership).unwrap();
+    });
+    let asked = setup.relay.log().len();
+    refused_and_unchanged(&setup, "pin_mismatch");
+    assert_eq!(setup.relay.log().len(), asked);
+}
+
+/// A membership that syncs the vault too is refused without a question to its relay.
+#[test]
+fn a_membership_with_sync_is_never_replaced() {
+    use apassy::vault::MembershipPurpose::{Questions, Sync};
+    let setup = setup();
+    let uuid = attach(&setup);
+    setup.relay.revoke(2);
+    as_the_mac(&setup, |vault| {
+        vault
+            .set_membership_purposes(TEAM, &[Questions, Sync].into_iter().collect())
+            .unwrap();
+    });
+    let asked = setup.relay.log().len();
+    refused_and_unchanged(&setup, "invalid_input");
+    tombstone_arrives(&setup, &uuid);
+    refused_and_unchanged(&setup, "invalid_input");
+    assert_eq!(setup.relay.log().len(), asked);
+}
+
+/// The Mac confirmed, but its handoff is of another vault: the old membership stays, the
+/// new device leaves the relay, and a good code works after it.
+#[test]
+fn a_failed_handoff_keeps_the_old_membership() {
+    let setup = setup();
+    let mut mac = OtherMac::of(&setup);
+    let (uuid, device_id) = mac.pair(&setup, &setup.relay, ANSWER_PUBLIC);
+    mac.remove(&setup.relay, &uuid, device_id);
+    let before = memberships(&setup);
+    let rows = as_the_mac(&setup, |vault| vault.trusted_devices().unwrap());
+    let mut stranger = OtherMac::of(&questions_fixture::setup());
+    let node = QuestionsRelay::start(NODE_TEAM, setup.mac_key.public_key());
+    let (channel, link) = OtherMac::code(&node);
+    call(&setup.core, join(&link, &new_answer_key()));
+    let (_, refused_id) = stranger.confirm(&node, &channel);
+    assert_eq!(
+        fails(&setup.core, json!({"op": "join_attach_poll"})),
+        "invalid_input"
+    );
+    assert!(
+        node.log()
+            .contains(&format!("DELETE /v1/devices/{refused_id}")),
+        "{:?}",
+        node.log()
+    );
+    assert_eq!(memberships(&setup), before);
+    assert_eq!(
+        as_the_mac(&setup, |vault| vault.trusted_devices().unwrap()),
+        rows
+    );
+    mac.pair(&setup, &node, &new_answer_key());
 }
