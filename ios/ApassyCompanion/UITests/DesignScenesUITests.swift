@@ -57,6 +57,8 @@ final class DesignScenesUITests: XCTestCase {
     func testLibraryScenes() {
         let app = library()
         XCTAssertFalse(app.showsSearchField)
+        XCTAssertEqual(
+            app.buttons["vault.selector"].frame.midX, app.frame.midX, accuracy: 10, "The title is in the middle of the bar")
         XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
         capture(app, "21-ios-list")
 

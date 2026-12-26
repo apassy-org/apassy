@@ -5,14 +5,15 @@ struct RefreshToolbarItem: ToolbarContent {
     let isRefreshing: Bool
     /// Another read runs, so a refresh cannot start.
     var isDisabled = false
+    /// The bar adds 6 points at each side, so the target is 44 points wide. Its height is that of the bar.
+    var minWidth: CGFloat = 32
     let action: () -> Void
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .topBarTrailing) {
             Button(action: action) {
-                // Without a surface of its own, the label must bring the size of the target. The bar limits its height.
                 Image("icon-refresh").resizable().scaledToFit().frame(width: 18, height: 18)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: minWidth, minHeight: 44)
                     .contentShape(.rect)
             }
             .tint(R9.mut)

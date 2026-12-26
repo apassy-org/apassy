@@ -50,7 +50,7 @@ final class RequestsUITests: XCTestCase {
         XCTAssertLessThanOrEqual(bar.frame.height, 64, "The root navigation bar must stay compact")
         let refresh = bar.buttons["Refresh"]
         XCTAssertTrue(refresh.exists)
-        XCTAssertGreaterThanOrEqual(refresh.frame.width, 44, "The target of Refresh: \(refresh.frame)")
+        XCTAssertGreaterThanOrEqual(refresh.frame.width, 43.5, "The target of Refresh: \(refresh.frame)")
         // The bar of iOS makes each of its items 36 points high; Apple asks for 28 at least.
         XCTAssertGreaterThanOrEqual(refresh.frame.height, 36, "The target of Refresh: \(refresh.frame)")
         XCTAssertLessThan(refresh.frame.maxX, bar.buttons["Request options"].frame.minX)

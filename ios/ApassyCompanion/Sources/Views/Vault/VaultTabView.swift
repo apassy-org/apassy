@@ -331,7 +331,8 @@ private struct R9LibraryActions: ToolbarContent {
     @Environment(VaultUI.self) private var ui
 
     var body: some ToolbarContent {
-        RefreshToolbarItem(isRefreshing: ui.isRefreshing, isDisabled: vault.isSyncing) {
+        // Not wider than its icon: the title keeps its place in the middle of the bar.
+        RefreshToolbarItem(isRefreshing: ui.isRefreshing, isDisabled: vault.isSyncing, minWidth: 18) {
             Task { await vault.refreshLibrary() }
         }
         ToolbarSpacer(.fixed, placement: .topBarTrailing)
