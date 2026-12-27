@@ -33,7 +33,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     @ObservationIgnored private var autoStarted = false
     @ObservationIgnored private var automaticSend: Task<Void, Never>?
     @ObservationIgnored private var automaticDelayPending = false
-    @ObservationIgnored private var projectMenuOpen = false
+    @ObservationIgnored private var durationMenuOpen = false
     @ObservationIgnored private var earlyCheck: OwnerCheck?
     @ObservationIgnored private var startingAnswer = false
     @ObservationIgnored private var touchLease: TouchCheckLease?
@@ -122,11 +122,13 @@ public final class QuestionsModel: OwnerCheckHandling {
     /// two of them.
     @discardableResult
     private func startAutomaticCheck() -> Task<Void, Never>? {
-        guard panelShown, !autoStarted, automaticSend == nil, !projectMenuOpen,
+        guard panelShown, !autoStarted, automaticSend == nil, !durationMenuOpen,
               !isSending, tray.state == .answers, tray.attempt == nil,
               let question, question.answers.once else { return nil }
         if question.kind != .run {
-            guard let card = question.card, card.autoStart, !card.readOnly, card.choices.count < 2 else { return nil }
+            // An access request starts with its one-time answer. A list of accounts waits for a choice.
+            guard let card = question.card, card.autoStart, !card.readOnly,
+                  card.choices.count < 2 || card.defaultChoice != nil else { return nil }
         }
         autoStarted = true
         let afterUnlock = unlockedAt.map { ContinuousClock.now - $0 < automaticDelay } ?? false
@@ -144,7 +146,7 @@ public final class QuestionsModel: OwnerCheckHandling {
             automaticDelayPending = false
             if delay > .zero { hasSeenCheck = false }
             guard panelShown else { return }
-            await send(.once, question: question, scope: nil, automatic: true)
+            await send(.once, question: question, scope: nil, automatic: true, choice: question.card?.defaultChoice)
         }
         automaticSend = task
         return task
@@ -190,6 +192,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     ) async {
         guard let question = target ?? question, question.kind != .unknown,
               question.card?.readOnly != true else { return }
+        let choice = answer == .once ? choice ?? question.card?.defaultChoice : nil
         switch answer {
         case .deny: break
         case .once:
@@ -243,7 +246,7 @@ public final class QuestionsModel: OwnerCheckHandling {
     ) async {
         guard current(question), !isSending, tray.state == .answers else { return }
         isSending = true
-        projectMenuOpen = false
+        durationMenuOpen = false
         if automaticSend != nil {
             if automaticDelayPending { automaticSend?.cancel() }
             cancelCurrentCheck()
@@ -257,16 +260,16 @@ public final class QuestionsModel: OwnerCheckHandling {
         await startAutomaticCheck()?.value
     }
 
-    public func projectMenuDidOpen(for target: Question) {
+    public func durationMenuDidOpen(for target: Question) {
         guard current(target), tray.state == .answers else { return }
-        projectMenuOpen = true
+        durationMenuOpen = true
         cancelCurrentCheck()
         tray.reset()
     }
 
-    public func projectMenuDidClose(for target: Question) async {
-        guard current(target), projectMenuOpen else { return }
-        projectMenuOpen = false
+    public func durationMenuDidClose(for target: Question) async {
+        guard current(target), durationMenuOpen else { return }
+        durationMenuOpen = false
         autoStarted = false
         await startAutomaticCheck()?.value
     }
@@ -427,7 +430,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         _ answer: QuestionAnswer, question: Question, scope: AnswerScope?, automatic: Bool,
         choice: Int? = nil, credential: CredentialSubmission? = nil
     ) async {
-        guard current(question), !automatic || (!isSending && !projectMenuOpen) else { return }
+        guard current(question), !automatic || (!isSending && !durationMenuOpen) else { return }
         cancelCurrentCheck()
         let replacingAttempt = replacedAttempt != nil || pendingCancellation != nil
         tray.begin(answer, automatic: automatic)
@@ -452,7 +455,7 @@ public final class QuestionsModel: OwnerCheckHandling {
                     if let attempt = reply.attempt { tray.bind(attempt) } else { tray.reset() }
                 }
             } else {
-                // The panel or project menu discarded the tray before the reply.
+                // The panel or duration menu discarded the tray before the reply.
                 replacedAttempt = reply.attempt
             }
             if let early { handle(.check(early)) }
@@ -636,7 +639,7 @@ public final class QuestionsModel: OwnerCheckHandling {
         message = nil
         panelShown = false
         autoStarted = false
-        projectMenuOpen = false
+        durationMenuOpen = false
         tray = TrayMachine()
         if let question { tray.show(question) }
     }

@@ -343,7 +343,7 @@ private func model(_ transport: FakeTransport, inlineUnlock: Bool = false) async
     await model.panelDidShow()
     try await until { model.tray.check != nil }
     let auto = try #require(model.tray.check)
-    model.projectMenuDidOpen(for: question)
+    model.durationMenuDidOpen(for: question)
     #expect(model.tray.check == nil)
     #expect(model.scopes == [.untilLock, .day, .always])
     #expect(model.tray.state == .answers)
@@ -732,7 +732,7 @@ private func delayedModel(_ transport: DelayedCheckTransport, resultHold: Durati
     defer { model.stop() }
     let question = try #require(model.question)
     #expect(model.scopes.contains(scope))
-    model.projectMenuDidOpen(for: question)
+    model.durationMenuDidOpen(for: question)
     await model.answer(.inProject, scope: scope, for: question)
 
     let requests = await transport.answers
@@ -877,10 +877,10 @@ private enum QuestionChange: CaseIterable {
     let old = try await transport.deliverCheck()
     try await until { model.tray.check == old }
 
-    model.projectMenuDidOpen(for: question)
+    model.durationMenuDidOpen(for: question)
     #expect(model.tray.check == nil)
     #expect(await transport.answers.count == 1)
-    await model.projectMenuDidClose(for: question)
+    await model.durationMenuDidClose(for: question)
 
     let new = try await transport.deliverCheck()
     try await until { model.tray.check == new }

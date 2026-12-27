@@ -115,11 +115,17 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public var fields: [RequestField]? = nil
     public var card: CardRequest? = nil
     public var notificationKey: UInt64? = nil
+    /// The kind of action of a run, or `send_mail` or `fill_login`. `purpose` is what the agent says
+    /// that it needs a run for, and `note` is what Apassy says about a run that no agent described.
+    public var effect: String? = nil
+    public var note: String? = nil
+    public var folder: String? = nil
+    public var variables: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, view, position, count, agent, credentials, title, project, action, hosts
         case reason, why, command, production, cloud, flags, answers, fresh
-        case kind, name, purpose, fields
+        case kind, name, purpose, fields, effect, note, folder, variables
         case whereToGet = "where_to_get"
         case whereDomain = "where_domain"
         case saveTo = "save_to"
@@ -143,6 +149,9 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isDelete: Bool { action.caseInsensitiveCompare("delete") == .orderedSame }
+
+    /// The key of the run belongs to another project.
+    public var isForeignProject: Bool { reason == "ForeignProject" }
 }
 
 extension Question.Answers {
@@ -224,6 +233,10 @@ extension Question {
         saveTo = try data.decodeIfPresent(String.self, forKey: .saveTo)
         fields = try data.decodeIfPresent([RequestField].self, forKey: .fields)
         card = try data.decodeIfPresent(CardRequest.self, forKey: .card)
+        effect = try data.decodeIfPresent(String.self, forKey: .effect)
+        note = try data.decodeIfPresent(String.self, forKey: .note)
+        folder = try data.decodeIfPresent(String.self, forKey: .folder)
+        variables = try data.decodeIfPresent([String].self, forKey: .variables)
         notificationKey = try data.decodeIfPresent(UInt64.self, forKey: .notificationKey)
     }
 }

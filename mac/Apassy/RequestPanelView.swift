@@ -58,28 +58,40 @@ private struct RequestCard: View {
     @State private var values: [Int: String] = [:]
     @State private var pickingCredential = false
     @State private var selectedCredential: QuestionItem?
+    @State private var chosen: RequestDurations.Entry?
 
-    private var showsLater: Bool { model.tray.state == .answers && question.kind != .unknown }
+    /// A run that waits for the vault has nothing to show before the unlock.
+    private var showsSummary: Bool { question.kind == .run && !question.waitingForUnlock }
+
+    private var later: (() -> Void)? {
+        guard model.tray.state == .answers, question.kind != .unknown else { return nil }
+        return { Task { await model.later(for: question) } }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            R9RequestPanelHeader(
-                device: nil, queue: isFinal ? nil : question.queueLabel,
-                deadline: isFinal ? nil : model.deadline(for: question.id),
-                later: showsLater ? { Task { await model.later(for: question) } } : nil
-            )
-            VStack(alignment: .leading, spacing: DS.s4) {
-                R9RequestSubject(
-                    icon: "bot", target: question.kind == .unknown ? nil : "key-round", title: title,
-                    facts: facts, production: question.production,
-                    help: question.hosts.joined(separator: "\n")
+            if showsSummary {
+                RequestSummaryView(
+                    summary: RequestSummary(question, vault: vault), device: nil,
+                    queue: isFinal ? nil : question.queueLabel,
+                    deadline: isFinal ? nil : model.deadline(for: question.id), later: later
                 )
-                questionBody
+            } else {
+                R9RequestPanelHeader(
+                    device: nil, queue: isFinal ? nil : question.queueLabel,
+                    deadline: isFinal ? nil : model.deadline(for: question.id), later: later
+                )
+                VStack(alignment: .leading, spacing: DS.s4) {
+                    R9RequestSubject(
+                        icon: "bot", target: question.kind == .unknown ? nil : "key-round", title: title,
+                        facts: question.kind == .credential ? [question.projectText] : []
+                    )
+                    questionBody
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, R9.inset)
+                .padding(.vertical, DS.s4)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, R9.inset)
-            .padding(.vertical, DS.s4)
-            if showsProjectAccess { projectAccess }
             R9RequestActionBar { tray }
         }
         .onAppear {
@@ -103,35 +115,12 @@ private struct RequestCard: View {
         }
     }
 
-    private var title: String {
-        switch question.kind {
-        case .unknown: "Update Apassy"
-        case .run where !question.waitingForUnlock && !question.credentials.isEmpty:
-            "Allow \(question.agent) to use \(question.credentials.joined(separator: ", "))?"
-        default: question.panelTitle
-        }
-    }
-
-    private var facts: [String] {
-        var facts = [question.projectText, question.action.capitalized]
-        facts.append(contentsOf: question.hosts.prefix(2))
-        let hidden = question.hosts.count - 2
-        if hidden > 0 { facts.append(hidden == 1 ? "1 more host" : "\(hidden) more hosts") }
-        return facts
-    }
-
-    private var productionEffect: String {
-        if question.isDelete { return "This command deletes live data." }
-        if question.action.caseInsensitiveCompare("read") == .orderedSame {
-            return "This command reads live data."
-        }
-        return "This command changes live data."
-    }
+    private var title: String { question.kind == .unknown ? "Update Apassy" : question.panelTitle }
 
     @ViewBuilder private var questionBody: some View {
         switch question.kind {
         case .run:
-            reasonBody
+            EmptyView()
         case .credential:
             if !isFinal {
                 if pickingCredential {
@@ -145,72 +134,6 @@ private struct RequestCard: View {
         case .unknown, .card:
             Text("Update Apassy to answer this request.").font(.system(size: 14)).foregroundStyle(R9.fg)
         }
-    }
-
-    @ViewBuilder private var reasonBody: some View {
-        let foreign = question.isForeignProject
-        if foreign {
-            R9RequestAlarm(
-                title: "Project mismatch",
-                text: question.title.isEmpty ? "This credential belongs to another project." : question.title
-            )
-        }
-        if question.production {
-            R9RequestAlarm(title: "Production", text: productionEffect, isDanger: question.isDelete)
-        }
-        let showsTitle = !foreign && !question.title.isEmpty && question.title != question.panelTitle
-        let showsWhy = !question.why.isEmpty && question.why != question.title
-        let command = question.command.flatMap { $0.isEmpty ? nil : $0 }
-        if showsTitle || showsWhy || command != nil {
-            if !foreign, !question.production { R9RequestDivider() }
-            VStack(alignment: .leading, spacing: DS.s2) {
-                if showsTitle {
-                    Text(verbatim: question.title)
-                        .lineLimit(4).foregroundStyle(R9.fg).fixedSize(horizontal: false, vertical: true)
-                        .help(question.title)
-                }
-                if showsWhy {
-                    Text(verbatim: question.why)
-                        .lineLimit(5).foregroundStyle(showsTitle ? R9.mut : R9.fg)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .help(question.why)
-                }
-                if let command { R9RequestCommand(command: command) }
-            }
-            .font(.system(size: 14))
-        }
-    }
-
-    /// The row stays while an answer is checked, so the panel keeps its height.
-    private var showsProjectAccess: Bool {
-        guard question.kind == .run, question.isDelete || !model.scopes.isEmpty else { return false }
-        return switch model.tray.state {
-        case .answers, .waitingCore, .touch, .passphrase: true
-        case .locked, .unlockPassphrase, .success, .closed: false
-        }
-    }
-
-    /// The menu has its own row. Opening it ends the automatic check and changes the action bar, and
-    /// the control must not move or go away while its menu is open.
-    private var projectAccess: some View {
-        HStack(spacing: DS.s3) {
-            Text("Project access").font(.system(size: 14)).foregroundStyle(R9.mut)
-            Spacer(minLength: DS.s2)
-            PullDown(
-                project: question.project?.label ?? "Project",
-                scopes: model.scopes,
-                production: question.answers.inProject?.production == true,
-                isEnabled: model.tray.state == .answers && !question.isDelete
-                    && !model.scopes.isEmpty && !model.isSending,
-                open: { model.projectMenuDidOpen(for: question) },
-                dismiss: { Task { await model.projectMenuDidClose(for: question) } },
-                select: { scope in Task { await model.answer(.inProject, scope: scope, for: question) } }
-            )
-            .fixedSize()
-        }
-        .padding(.horizontal, R9.inset)
-        .frame(minHeight: R9.rowHeight)
-        .overlay(alignment: .top) { R9RequestDivider(inset: R9.inset) }
     }
 
     @ViewBuilder private var tray: some View {
@@ -360,34 +283,14 @@ private struct RequestCard: View {
     }
 
     private var answerTray: some View {
-        let touchTitle = model.tray.answer == .inProject
-            ? "Touch ID to allow in \(question.project?.label ?? "Project")"
-            : "Touch ID to allow once"
-        // The glyph keeps its place in this stack for every state: a new Touch ID view would end the
-        // check that waits.
+        let durations = RequestDurations(run: question, scopes: model.scopes)
         return VStack(alignment: .leading, spacing: DS.s2) {
             if model.tray.state == .answers, let message = model.message { trayMessage(message) }
-            HStack(spacing: DS.s3) {
-                if let check = model.tray.check, check.method == .touchID {
-                    TouchIDGlyph(
-                        check: check, model: model,
-                        label: model.tray.state == .answers ? "Touch ID allows once" : touchTitle,
-                        simulated: simulatedTouchID
-                    )
-                }
-                if case .touch(let check) = model.tray.state {
-                    OwnerCheckStrip(check: check, model: model, title: touchTitle)
-                } else if let touch = model.tray.automaticTouch {
-                    // While the automatic Touch ID waits, a touch allows once.
-                    TouchToAllow(check: touch, model: model, title: "Touch ID to allow once")
-                    Spacer(minLength: DS.s2)
-                    denyButton
-                } else {
-                    denyButton
-                    Spacer(minLength: DS.s2)
-                    allowButton
-                }
-            }
+            RequestAnswerRow(
+                model: model, question: question, durations: durations,
+                automaticTitle: durations == nil ? "Touch ID to allow once" : "Touch ID to allow",
+                checkTitle: "Touch ID to allow once", simulatedTouchID: simulatedTouchID, chosen: $chosen
+            ) { allowButton }
         }
     }
 

@@ -1,11 +1,6 @@
 import ApassyMacKit
 import SwiftUI
 
-extension Question {
-    /// The credential belongs to a project other than the one that asks (`ReasonKind` of the broker).
-    var isForeignProject: Bool { reason == "ForeignProject" }
-}
-
 /// The first filter of the Requests page.
 enum R9RequestScope: String, CaseIterable, Identifiable {
     case all, waiting, allowed, denied
