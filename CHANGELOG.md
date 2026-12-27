@@ -10,7 +10,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Fixed
 
-- **Agents › Remote:** when Apassy Connect has no public address, **Use Tailscale Funnel** changes the route.
+- **Agents › Remote:** while Apassy Connect gets a certificate for this Mac, the page now says so.
 
 ## [0.5.30] - 2026-12-24
 

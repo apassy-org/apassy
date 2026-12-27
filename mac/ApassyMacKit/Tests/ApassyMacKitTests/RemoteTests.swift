@@ -135,7 +135,7 @@ import Testing
     (.connectStarting, "Connecting…", nil),
     (.connectReconnecting, "Reconnecting…", nil),
     (.connectCertificate, "Getting a certificate…", nil),
-    (.connectNoAddress, "No public address yet.", .useFunnel),
+    (.connectNoAddress, "No public address yet.", nil),
 ] as [(FakeRemote.State, String, RemoteSnapshot.ConnectNote.Action?)])
 func RemoteConnectSaysWhyInOneLine(
     _ state: FakeRemote.State, _ line: String, _ action: RemoteSnapshot.ConnectNote.Action?

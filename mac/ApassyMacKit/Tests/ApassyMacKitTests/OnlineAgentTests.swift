@@ -148,12 +148,13 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     #expect(setup.step == .connection)
 }
 
-@Test @MainActor func connectWithoutAnAddressOffersFunnel() async {
+@Test @MainActor func connectWithoutAnAddressOffersNoOtherRoute() async {
     let fake = await FakeRemote.transport(.connectNoAddress)
     let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
     defer { model.stop() }
     await model.reload()
-    #expect(model.snapshot?.connectNote?.action == .useFunnel)
+    #expect(model.snapshot?.connectNote?.line == "No public address yet.")
+    #expect(model.snapshot?.connectNote?.action == nil)
     await model.choose(.funnel)
     #expect(model.snapshot?.route == .funnel)
     #expect(model.snapshot?.shownAddress == address)
