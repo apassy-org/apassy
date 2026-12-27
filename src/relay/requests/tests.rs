@@ -504,6 +504,42 @@ fn only_the_iphone_that_asked_takes_the_ask_of_its_watch_back() {
     assert!(vault.answering_device(&uuid).unwrap().is_some());
 }
 
+/// Another device has the number: the vault keeps no trust, no route, and the open ask. The
+/// next try with a free number writes all of it.
+#[test]
+fn an_allowance_with_a_taken_number_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut vault = vault(&dir, "mac.db");
+    let (mac, phone) = (signer(), signer());
+    let known = account(&[&mac, &phone]);
+    let team = member(TEAM, 1, &key(), true);
+    adopt_node_team(&mut vault, &team, "Synthetic Mac").unwrap();
+    let other = iphone(&key(), &key()).open(NOW).unwrap();
+    allow(&mut vault, &other, TEAM, 2);
+    write_ask(&mut vault, &known, &phone, &iphone(&key(), &key()), NOW).unwrap();
+    let ask = open_asks(&vault, &known, NOW).unwrap().remove(0);
+    let before = vault.trusted_devices().unwrap();
+
+    let error = allow_ask(&mut vault, &known, &mac, &ask, &team, 2, NOW).unwrap_err();
+    assert_eq!(error.kind(), VaultErrorKind::AlreadyExists);
+    assert_eq!(vault.trusted_devices().unwrap(), before);
+    assert!(vault.requests_records(DEVICE_PREFIX).unwrap().is_empty());
+    assert!(vault.read_vault_secret(ROUTE_RECORD).unwrap().is_none());
+    let open = open_asks(&vault, &known, NOW).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].revision(), ask.revision());
+
+    let uuid = allow_ask(&mut vault, &known, &mac, &ask, &team, 3, NOW).unwrap();
+    let device = vault.answering_device(&uuid).unwrap().unwrap();
+    assert_eq!(device.sign_key, ask.offer.sign_key);
+    assert_eq!(device.answer_key, ask.offer.answer_key);
+    assert_eq!(device.relay_devices.get(TEAM), Some(&3));
+    assert!(read_route(&vault, &known, NOW).unwrap().is_some());
+    assert!(open_asks(&vault, &known, NOW).unwrap().is_empty());
+    let links = device_links(&vault, &known, &[]).unwrap();
+    assert_eq!(links.get(&uuid).unwrap(), phone.public_key());
+}
+
 #[test]
 fn a_link_holds_for_the_exact_row_while_the_account_has_both_keys() {
     let dir = tempfile::tempdir().unwrap();

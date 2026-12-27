@@ -158,6 +158,7 @@ pub use public_link::{LinkRoot, MAX_LINK_ADDRESSES, MAX_LINK_NAME_BYTES, PublicL
 pub(crate) use public_link::{NewPublicLink, valid_link_origin};
 pub use questions::{QUESTION_KEY_NAME, QuestionKey, question_key_id};
 pub use relay_device::RelayDevice;
+pub(crate) use requests::AllowedDevice;
 pub use requests::MAX_REQUESTS_RECORD_BYTES;
 pub use run_bindings::{
     AWS_KEY_ID_VARIABLE, AWS_SECRET_VARIABLE, GOOGLE_KEY_VARIABLE, LEASES_IN_RUNS, RunBindingError,

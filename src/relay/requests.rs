@@ -29,15 +29,15 @@ use serde::{Deserialize, Serialize};
 use crate::connect::device_key::REQUESTS_TAG;
 use crate::connect::{AccountSigner, AccountState};
 use crate::questions::envelope::{Sealed, open};
-use crate::relay::membership::{primary_membership, this_device_removed};
+use crate::relay::membership::{new_device_uuid, primary_membership, this_device_removed};
 use crate::relay::pairing::{Handoff, ecdh_key};
 use crate::sync::{
     DeviceKey, SyncError, decode_b64u, encode_b64u, membership_relay_url, sha256_hex,
     verify_signature,
 };
 use crate::vault::{
-    MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, RelayMembership, TrustedDevice,
-    TrustedDeviceKind, Vault, VaultError, VaultErrorKind, VaultResult,
+    AllowedDevice, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, RelayMembership,
+    TrustedDevice, TrustedDeviceKind, Vault, VaultError, VaultErrorKind, VaultResult,
 };
 
 /// The record of an ask: this prefix and [`ask_id`].
@@ -487,22 +487,92 @@ pub fn link_device(
     let device = vault
         .trusted_device(uuid)?
         .ok_or_else(|| VaultError::new(VaultErrorKind::NotFound))?;
-    if device.kind == TrustedDeviceKind::Watch
-        || read_link(vault, account, &device)?.as_deref() == Some(device_account_key)
+    match link_record(
+        vault,
+        account,
+        signer,
+        (
+            device.uuid.as_str(),
+            device.kind,
+            device.sign_key.as_slice(),
+        ),
+        device_account_key,
+        now,
+    )? {
+        Some(value) => vault.write_requests_record(&link_name(uuid), &value),
+        None => Ok(()),
+    }
+}
+
+/// The signed link of [`link_device`] for the row `(uuid, kind, relay key)`, or `None` when
+/// there is nothing to write.
+fn link_record(
+    vault: &Vault,
+    account: &Account,
+    signer: &AccountSigner,
+    (uuid, kind, sign_key): (&str, TrustedDeviceKind, &[u8]),
+    device_account_key: &[u8],
+    now: u64,
+) -> VaultResult<Option<Vec<u8>>> {
+    if kind == TrustedDeviceKind::Watch
+        || read_link(vault, account, uuid, sign_key)?.as_deref() == Some(device_account_key)
     {
-        return Ok(());
+        return Ok(None);
     }
     let body = LinkBody {
         v: 1,
         vault_id: vault.sync_identity()?.vault_id,
         account_id: account.account_id.clone(),
         origin: account.origin.clone(),
-        device: device.uuid.clone(),
-        sign_key: encode_b64u(&device.sign_key),
+        device: uuid.to_owned(),
+        sign_key: encode_b64u(sign_key),
         device_account_key: encode_b64u(device_account_key),
         at: now,
     };
-    vault.write_requests_record(&link_name(uuid), &seal(signer, "device", &body)?)
+    seal(signer, "device", &body).map(Some)
+}
+
+/// Write everything that the owner's allowance of `ask` changes in the vault, in one
+/// transaction: the route to the team of `member`, the trusted row of the device (the one with
+/// exactly its keys, else a new one) with its `number` in that team, its link, its requests on,
+/// and the end of the ask. After an error the vault is as it was. The caller checked the owner,
+/// and under the same lock that the ask stands. Returns the UUID of the row.
+pub fn allow_ask(
+    vault: &mut Vault,
+    account: &Account,
+    signer: &AccountSigner,
+    ask: &Ask,
+    member: &RelayMembership,
+    number: u64,
+    now: u64,
+) -> VaultResult<String> {
+    let offer = &ask.offer;
+    let uuid = match existing_device(vault, offer)? {
+        Some(device) => device.uuid,
+        None => new_device_uuid()?,
+    };
+    let mut records = Vec::new();
+    if let Some(value) = route_record(vault, account, signer, member, now)? {
+        records.push((ROUTE_RECORD.to_owned(), value));
+    }
+    let row = (uuid.as_str(), offer.kind, offer.sign_key.as_slice());
+    if let Some(value) = link_record(vault, account, signer, row, &ask.account_key, now)? {
+        records.push((link_name(&uuid), value));
+    }
+    records.push((format!("{ASK_PREFIX}{}", ask.id), CLOSED.to_vec()));
+    vault.allow_requests(
+        &AllowedDevice {
+            uuid: &uuid,
+            name: &offer.name,
+            kind: offer.kind,
+            sign_key: &offer.sign_key,
+            answer_key: offer.answer_key.as_deref(),
+            team_id: &member.team_id,
+            relay_device_id: number,
+        },
+        &records,
+    )?;
+    Ok(uuid)
 }
 
 /// A UUID of an older build can hold capital letters: the name of a record is lowercase.
@@ -510,14 +580,16 @@ fn link_name(uuid: &str) -> String {
     format!("{DEVICE_PREFIX}{}", uuid.to_ascii_lowercase())
 }
 
-/// The account key of `device`, when a verified device of the account signed the link for
-/// exactly its row and its relay key, and that account key is still in the list.
+/// The account key of the device `uuid` with the relay key `sign_key`, when a verified device
+/// of the account signed the link for exactly that row and that key, and that account key is
+/// still in the list.
 fn read_link(
     vault: &Vault,
     account: &Account,
-    device: &TrustedDevice,
+    uuid: &str,
+    sign_key: &[u8],
 ) -> VaultResult<Option<Vec<u8>>> {
-    let Some(value) = vault.read_vault_secret(&link_name(&device.uuid))? else {
+    let Some(value) = vault.read_vault_secret(&link_name(uuid))? else {
         return Ok(None);
     };
     let Some((body, _)) = unseal::<LinkBody>(&value, "device", account) else {
@@ -527,8 +599,8 @@ fn read_link(
         && body.vault_id == vault.sync_identity()?.vault_id
         && body.account_id == account.account_id
         && body.origin == account.origin
-        && body.device == device.uuid
-        && point(&body.sign_key).as_deref() == Some(device.sign_key.as_slice());
+        && body.device == uuid
+        && point(&body.sign_key).as_deref() == Some(sign_key);
     Ok(point(&body.device_account_key).filter(|key| holds && account.known.contains(key)))
 }
 
@@ -545,7 +617,7 @@ pub fn device_links(
         if device.kind == TrustedDeviceKind::Watch {
             continue;
         }
-        let key = match read_link(vault, account, &device)? {
+        let key = match read_link(vault, account, &device.uuid, &device.sign_key)? {
             Some(key) => Some(key),
             None => asks
                 .iter()
@@ -590,6 +662,20 @@ pub fn publish_route(
     member: &RelayMembership,
     now: u64,
 ) -> VaultResult<()> {
+    match route_record(vault, account, signer, member, now)? {
+        Some(value) => vault.write_requests_record(ROUTE_RECORD, &value),
+        None => Ok(()),
+    }
+}
+
+/// The signed route of [`publish_route`], or `None` when the vault has the same one.
+fn route_record(
+    vault: &Vault,
+    account: &Account,
+    signer: &AccountSigner,
+    member: &RelayMembership,
+    now: u64,
+) -> VaultResult<Option<Vec<u8>>> {
     let route = Route {
         team_id: member.team_id.clone(),
         relay_url: member.relay_url.clone(),
@@ -598,7 +684,7 @@ pub fn publish_route(
         mac_key: member.public_key.clone(),
     };
     if read_route(vault, account, now)?.as_ref() == Some(&route) {
-        return Ok(());
+        return Ok(None);
     }
     let body = RouteBody {
         v: 1,
@@ -612,7 +698,7 @@ pub fn publish_route(
         mac_key: encode_b64u(&route.mac_key),
         at: now,
     };
-    vault.write_requests_record(ROUTE_RECORD, &seal(signer, "team", &body)?)
+    seal(signer, "team", &body).map(Some)
 }
 
 /// The route to the questions team of the vault, or `None`: there is none, or it does not
@@ -775,7 +861,9 @@ pub fn serves_own_queue(
     let kept = vault
         .own_queue_membership()?
         .is_some_and(|own| own.public_key == primary.public_key);
-    Ok(kept || read_link(vault, account, &me)?.as_deref() == Some(signer.public_key()))
+    Ok(kept
+        || read_link(vault, account, &me.uuid, &me.sign_key)?.as_deref()
+            == Some(signer.public_key()))
 }
 
 /// The devices that this Mac adds to its own queue: every other live device that a Mac

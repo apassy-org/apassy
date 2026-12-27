@@ -647,7 +647,7 @@ fn the_move_to_connect_retires_the_hosted_path_only_after_the_first_round_trip()
 #[cfg(all(feature = "host", unix, debug_assertions))]
 mod second_mac {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
     use std::sync::MutexGuard;
@@ -1227,9 +1227,20 @@ mod second_mac {
 
     // ---- The first Mac, and what the sync gave the other two devices. ----
 
+    /// A new 0600 file, in a 0700 directory as the product makes it.
     fn save_private(path: &Path, bytes: &[u8]) {
-        std::fs::write(path, bytes).expect("write");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().expect("a directory"))
+            .expect("the private directory");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut file| file.write_all(bytes))
+            .expect("write");
     }
 
     fn start_macbook(dir: &Path, origin: &str) -> JoinHandle<Output> {

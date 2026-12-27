@@ -171,8 +171,8 @@ struct AccountDeviceSheet: View {
                 ProgressView("Prepare the code…").controlSize(.small)
             }
         case .remove:
-            Text("It no longer gets updates. The vaults that are already on it stay there.")
-            Text("If you lost it, change the passphrase and the important credentials.")
+            Text("The device loses access to Apassy Connect. Vaults already on it stay there.")
+            Text("If you lost the device, also remove it from Requests in each vault. Change the vault passphrases and important credentials.")
                 .font(.callout).foregroundStyle(R9.mut)
             if let flow, flow.step == "done" {
                 Text("The device was removed.")

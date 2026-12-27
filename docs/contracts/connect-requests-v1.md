@@ -105,12 +105,13 @@ fingerprint alone does not show a change of the relay key or the answer key. `re
    writes.
 5. Adds exactly that relay key to the team: this Mac makes a device link, redeems it for the key,
    and confirms it. The same key again gives the same device number.
-6. Writes the route, the trusted device row, its number, and the link of section 5.1, turns the
-   requests on, and closes the ask.
+6. In one vault transaction, writes the route, the trusted device row, its number and the link of
+   section 5.1, turns requests on and closes the ask.
 
 A row is found by its relay key. The same relay key with another answer key or kind is refused.
-When step 6 fails for a new device, the Mac removes the device from the team again, and its number
-from the vault.
+If step 6 fails, the transaction rolls back. A new device gains no trust, a paired device keeps its
+previous settings and the ask stays open. Team enrollment in step 5 is separate. For a new device
+the Mac tries to undo that enrollment unless the vault now trusts the device with that number.
 
 `requests_refuse` closes the ask. It adds and removes nothing.
 
@@ -308,9 +309,17 @@ No record means on. A record that cannot be read means off.
 - **On** needs a fresh owner check on a Mac. On the iPhone the app asks for Face ID first; the core
   does not check it.
 
-The switch is a preference, not a revocation. Its record has no signature, and the newest write wins,
-so a device with the open vault can turn itself on again. For a lost device use Remove, which ends the
-trust and changes the question key. The apps say this at the switch.
+The switch is a preference. Its record has no signature, and the newest write wins,
+so a device with the open vault can turn itself on again.
+
+For a lost device, use both removal actions where applicable.
+
+- **Remove from Account** revokes the device's Connect access and closes its Connect tunnels.
+  It leaves local copies of vaults and the separate Requests pairings in place.
+- **Remove from Requests** removes the trusted device and rotates the question key in the open vault.
+  Repeat this in each affected vault. Each Mac checks its local vault when it applies an answer.
+  A Mac that has yet to sync the removal may still accept an answer. Removing a watch from
+  Requests does not revoke the account access of its paired iPhone.
 
 ## 10. Limits
 

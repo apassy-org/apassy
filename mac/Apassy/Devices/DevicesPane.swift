@@ -437,7 +437,7 @@ private struct RemoveDeviceSheet: View {
         DeviceFlowSheet(title: removal.title, icon: removal.icon) {
             Text(removal.consequence)
             if setup == .connect {
-                Text("This ends requests only. Remove a lost device from your account too.")
+                Text("Other Macs can still accept answers until they sync this vault. If the lost device is on your Connect account, remove it there too.")
                     .font(.callout).foregroundStyle(R9.mut)
             }
             ForEach(removal.watches) { watch in

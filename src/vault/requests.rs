@@ -14,11 +14,12 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
+use super::trusted_device;
 use super::types::{VaultErrorKind, VaultResult, err};
-use super::{MembershipPurpose, RelayMembership, TrustedDevice, Vault};
+use super::{MembershipPurpose, RelayMembership, TrustedDevice, TrustedDeviceKind, Vault};
 
 /// The prefix of every record of connect-requests-v1.
 const PREFIX: &str = "requests-";
@@ -51,30 +52,92 @@ struct Off {
     off: bool,
 }
 
+/// A device that the owner allowed ([`Vault::allow_requests`]).
+pub(crate) struct AllowedDevice<'a> {
+    /// The live row with exactly these keys, else a new UUID.
+    pub uuid: &'a str,
+    /// The name of a new row.
+    pub name: &'a str,
+    pub kind: TrustedDeviceKind,
+    pub sign_key: &'a [u8],
+    pub answer_key: Option<&'a [u8]>,
+    pub team_id: &'a str,
+    pub relay_device_id: u64,
+}
+
 impl Vault {
     /// Write the record `name` as a new version of its row. The same value changes nothing,
     /// so a repeated step ends no scoped access. `InvalidInput`: a name without the prefix
     /// `requests-` or of a bad form, or a value longer than [`MAX_REQUESTS_RECORD_BYTES`].
     pub fn write_requests_record(&mut self, name: &str, value: &[u8]) -> VaultResult<()> {
-        if !valid_name(name) || value.is_empty() || value.len() > MAX_REQUESTS_RECORD_BYTES {
-            return Err(err(VaultErrorKind::InvalidInput));
-        }
         let tx = self
             .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let stored: Option<(Vec<u8>, i64)> = tx
-            .query_row(
-                "SELECT value, updated_at FROM vault_secret WHERE name = ?1",
-                [name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
+        write_record(&tx, name, value)?;
+        tx.commit().map_err(storage)
+    }
+
+    /// The owner allowed `device`: its trusted row, its number in the team, its requests on,
+    /// and `records` (name and value), in one transaction. After an error nothing changed.
+    /// A live row `uuid` keeps its name and its other numbers; without one the device is new.
+    ///
+    /// - `InvalidInput`: the live row `uuid` has another kind or another key, or a value has
+    ///   a bad shape.
+    /// - `AlreadyExists`: a key is of a removed device, another live row has the relay key, or
+    ///   another live device has this number in the team.
+    pub(crate) fn allow_requests(
+        &mut self,
+        device: &AllowedDevice<'_>,
+        records: &[(String, Vec<u8>)],
+    ) -> VaultResult<()> {
+        let devices = self.trusted_devices()?;
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        if stored.as_ref().is_some_and(|(old, _)| old == value) {
-            return Ok(());
+        for key in [Some(device.sign_key), device.answer_key]
+            .into_iter()
+            .flatten()
+        {
+            if trusted_device::key_removed(&tx, key)? {
+                return Err(err(VaultErrorKind::AlreadyExists));
+            }
         }
-        super::questions::write_secret(&tx, name, value, stored.map(|(_, at)| at))?;
+        match trusted_device::live_device(&tx, device.uuid)? {
+            Some(row) => {
+                if row.kind != device.kind
+                    || row.sign_key != device.sign_key
+                    || row.answer_key.as_deref() != device.answer_key
+                {
+                    return Err(err(VaultErrorKind::InvalidInput));
+                }
+            }
+            None => {
+                if devices.iter().any(|row| row.sign_key == device.sign_key) {
+                    return Err(err(VaultErrorKind::AlreadyExists));
+                }
+                trusted_device::write_device(
+                    &tx,
+                    device.uuid,
+                    device.name,
+                    device.kind,
+                    device.sign_key,
+                    device.answer_key,
+                )?;
+            }
+        }
+        trusted_device::write_relay_number(
+            &tx,
+            &devices,
+            device.uuid,
+            device.team_id,
+            device.relay_device_id,
+        )?;
+        write_switch(&tx, device.uuid, true)?;
+        for (name, value) in records {
+            write_record(&tx, name, value)?;
+        }
         tx.commit().map_err(storage)
     }
 
@@ -118,12 +181,12 @@ impl Vault {
         if self.trusted_device(uuid)?.is_none() {
             return Err(err(VaultErrorKind::NotFound));
         }
-        let name = off_name(uuid);
-        if on && self.read_vault_secret(&name)?.is_none() {
-            return Ok(());
-        }
-        let value = serde_json::to_vec(&Off { v: 1, off: !on }).map_err(storage)?;
-        self.write_requests_record(&name, &value)
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        write_switch(&tx, uuid, on)?;
+        tx.commit().map_err(storage)
     }
 
     /// Whether the requests of the device `uuid` are on: it has no switch record, or its
@@ -210,7 +273,7 @@ impl Vault {
             tx.execute("DELETE FROM relay_membership WHERE team_id = ?1", [old])
                 .map_err(storage)?;
         }
-        super::trusted_device::insert_membership(&tx, membership)?;
+        trusted_device::insert_membership(&tx, membership)?;
         tx.commit().map_err(storage)
     }
 
@@ -235,6 +298,40 @@ impl Vault {
     }
 }
 
+/// The value and the version of the record `name`.
+fn read_record(conn: &Connection, name: &str) -> VaultResult<Option<(Vec<u8>, i64)>> {
+    conn.query_row(
+        "SELECT value, updated_at FROM vault_secret WHERE name = ?1",
+        [name],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(storage)
+}
+
+/// [`Vault::write_requests_record`] inside the caller's transaction.
+fn write_record(conn: &Connection, name: &str, value: &[u8]) -> VaultResult<()> {
+    if !valid_name(name) || value.is_empty() || value.len() > MAX_REQUESTS_RECORD_BYTES {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    let stored = read_record(conn, name)?;
+    if stored.as_ref().is_some_and(|(old, _)| old == value) {
+        return Ok(());
+    }
+    super::questions::write_secret(conn, name, value, stored.map(|(_, at)| at))
+}
+
+/// Write the switch of the device `uuid` inside the caller's transaction. A device without a
+/// switch record is on already.
+fn write_switch(conn: &Connection, uuid: &str, on: bool) -> VaultResult<()> {
+    let name = off_name(uuid);
+    if on && read_record(conn, &name)?.is_none() {
+        return Ok(());
+    }
+    let value = serde_json::to_vec(&Off { v: 1, off: !on }).map_err(storage)?;
+    write_record(conn, &name, &value)
+}
+
 /// A UUID of an older build can hold capital letters: the name of the record is lowercase.
 fn off_name(uuid: &str) -> String {
     format!("{OFF_PREFIX}{}", uuid.to_ascii_lowercase())
@@ -247,7 +344,6 @@ fn says_on(value: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vault::TrustedDeviceKind;
 
     const PASS: &str = "synthetic-requests-pass";
     const PHONE: &str = "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
@@ -297,6 +393,90 @@ mod tests {
             vault.set_requests_on("nobody", false).unwrap_err().kind(),
             VaultErrorKind::NotFound
         );
+    }
+
+    /// The last write fails: neither a new device nor a paired one keeps a part of it.
+    #[test]
+    fn a_failed_last_write_of_an_allowance_changes_nothing() {
+        const TEAM: &str = "t_7k2m5q4x3c";
+        const ASK: &str = "requests-ask-v1:1";
+        const LINK: &str = "requests-device-v1:1";
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = vault(&dir);
+        vault
+            .register_trusted_device(
+                PHONE,
+                "Paired iPhone",
+                TrustedDeviceKind::Iphone,
+                &point(1),
+                Some(&point(2)),
+            )
+            .unwrap();
+        vault.set_trusted_device_relay_id(PHONE, TEAM, 2).unwrap();
+        vault.set_requests_on(PHONE, false).unwrap();
+        vault.write_requests_record(ASK, b"open").unwrap();
+        let before = vault.trusted_devices().unwrap();
+        vault
+            .conn_mut()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER synthetic_full BEFORE INSERT ON vault_secret
+                 WHEN NEW.name = 'requests-ask-v1:1'
+                 BEGIN SELECT RAISE(ABORT, 'synthetic'); END;",
+            )
+            .unwrap();
+        let records = [
+            (LINK.to_owned(), b"link".to_vec()),
+            (ASK.to_owned(), b"closed".to_vec()),
+        ];
+        let (paired, answer) = (point(1), point(2));
+        let (fresh, fresh_answer) = (point(3), point(4));
+        let device = |new: bool| AllowedDevice {
+            uuid: if new { "new-1" } else { PHONE },
+            name: "Synthetic iPhone",
+            kind: TrustedDeviceKind::Iphone,
+            sign_key: if new { &fresh } else { &paired },
+            answer_key: Some(if new { &fresh_answer } else { &answer }),
+            team_id: TEAM,
+            relay_device_id: if new { 8 } else { 9 },
+        };
+        for new in [true, false] {
+            assert!(vault.allow_requests(&device(new), &records).is_err());
+            assert_eq!(vault.trusted_devices().unwrap(), before);
+            assert!(!vault.requests_on(PHONE).unwrap());
+            assert!(vault.read_vault_secret(LINK).unwrap().is_none());
+            let ask = vault.read_vault_secret(ASK).unwrap().unwrap();
+            assert_eq!(ask.as_slice(), b"open");
+        }
+
+        // The same steps pass once the write does; the paired row keeps its name.
+        vault
+            .conn_mut()
+            .unwrap()
+            .execute_batch("DROP TRIGGER synthetic_full;")
+            .unwrap();
+        for new in [true, false] {
+            vault.allow_requests(&device(new), &records).unwrap();
+        }
+        let row = vault.answering_device(PHONE).unwrap().unwrap();
+        assert_eq!(row.name, "Paired iPhone");
+        assert_eq!(row.relay_devices.get(TEAM), Some(&9));
+        let row = vault.answering_device("new-1").unwrap().unwrap();
+        assert_eq!(row.relay_devices.get(TEAM), Some(&8));
+        let ask = vault.read_vault_secret(ASK).unwrap().unwrap();
+        assert_eq!(ask.as_slice(), b"closed");
+
+        // A removal is final.
+        vault.remove_trusted_device("new-1").unwrap();
+        let again = AllowedDevice {
+            uuid: "new-2",
+            ..device(true)
+        };
+        assert_eq!(
+            vault.allow_requests(&again, &records).unwrap_err().kind(),
+            VaultErrorKind::AlreadyExists
+        );
+        assert_eq!(vault.trusted_devices().unwrap().len(), 1);
     }
 
     #[test]

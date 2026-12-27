@@ -32,15 +32,14 @@ use crate::questions::device_link::{
     link_device_name, split_linked_device_name, watch_link_device_name,
 };
 use crate::relay::membership::{
-    PathEnded, existing_questions_team, new_device_uuid, primary_membership, questions_only,
-    this_device,
+    PathEnded, existing_questions_team, primary_membership, questions_only, this_device,
 };
 use crate::relay::pairing::pairing_route;
 use crate::relay::requests::{
-    Account, Ask, HereState, Offer, SignedOffer, WaitsFor, ask_key, cancel_ask, close_ask,
-    device_links, existing_device, here, link_device, open_asks, own_queue, publish_queue,
-    publish_route, queue_recipients, read_route, serves_own_queue, take_route, waits_for,
-    write_ask,
+    Account, Ask, HereState, Offer, SignedOffer, WaitsFor, allow_ask, ask_key, cancel_ask,
+    close_ask, device_links, existing_device, here, link_device, open_asks, own_queue,
+    publish_queue, publish_route, queue_recipients, read_route, serves_own_queue, take_route,
+    waits_for, write_ask,
 };
 use crate::sync::{RelayCallError, RelayMember, RelayUrl, device_name};
 use crate::vault::{RelayMembership, TrustedDevice, TrustedDeviceKind, Vault};
@@ -519,28 +518,30 @@ impl Allow {
                         && member.public_key == target.client.public_key()
                 })
                 .ok_or_else(Error::changed)?;
-            let team = member.team_id.clone();
-            let now = crate::vaults::now();
+            // A setting of the node, not of the device: it is on before anything is trusted.
             vault.set_cloud_tailnet_on(true)?;
-            publish_route(vault, &known, &signer, &shared_member(member, url), now)?;
-            let uuid = trust(vault, offer)?;
-            vault.set_trusted_device_relay_id(&uuid, &team, number)?;
-            link_device(vault, &known, &signer, &uuid, &self.ask.account_key, now)?;
-            vault.set_requests_on(&uuid, true)?;
-            close_ask(vault, &self.ask.id)?;
+            allow_ask(
+                vault,
+                &known,
+                &signer,
+                &self.ask,
+                &shared_member(member, url),
+                number,
+                crate::vaults::now(),
+            )?;
             Ok(())
         });
         if kept.is_err() && existing.is_none() {
-            // The relay keeps no device that the vault does not trust, and the vault keeps no
-            // number of a device that left the relay.
-            let _ = target.client.remove_device(number);
+            // The vault changed nothing, and the relay keeps no device that the vault does not
+            // trust. Trust with this number that came meanwhile is not of this try: it stays.
             let team = target.client.team_id();
-            let _ = self.session.with(|vault| {
-                if let Some(device) = existing_device(vault, offer)? {
-                    vault.clear_trusted_device_relay_id(&device.uuid, team)?;
-                }
-                Ok(())
+            let trusted = self.session.with(|vault| {
+                Ok(existing_device(vault, offer)?
+                    .is_some_and(|device| device.relay_devices.get(team) == Some(&number)))
             });
+            if !matches!(trusted, Ok(true)) {
+                let _ = target.client.remove_device(number);
+            }
         }
         target.client.close();
         (self.wake)(Topic::Devices);
@@ -575,23 +576,6 @@ fn find_ask(vault: &Vault, account: &Account, id: &str) -> Result<Ask> {
         .into_iter()
         .find(|ask| ask.id == id)
         .ok_or_else(|| Error::new("changed", "This device does not ask any more."))
-}
-
-/// The UUID of the trusted device row of `offer`: the row with exactly its keys, else a new
-/// one.
-fn trust(vault: &mut Vault, offer: &Offer) -> Result<String> {
-    if let Some(device) = existing_device(vault, offer).map_err(|_| other_keys())? {
-        return Ok(device.uuid);
-    }
-    let uuid = new_device_uuid()?;
-    vault.register_trusted_device(
-        &uuid,
-        &offer.name,
-        offer.kind,
-        &offer.sign_key,
-        offer.answer_key.as_deref(),
-    )?;
-    Ok(uuid)
 }
 
 /// `requests_refuse`: the ask ends, and nothing else changes.
@@ -1295,6 +1279,7 @@ impl Dials {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::membership::new_device_uuid;
     use crate::sync::{DeviceKey, encode_b64u};
     use crate::vault::MembershipPurpose;
     use serde_json::json;

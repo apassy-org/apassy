@@ -121,6 +121,11 @@ background. A device that was removed while this Mac was away leaves its queue i
 not count after the removal reached this Mac with a sync. The queue ends when this Mac holds the requests
 itself, leaves the Connect account, or is removed. A version without queues asks through the other Mac.
 
+**Removing a device.** `device_remove` applies to the open vault. Other Macs may still accept
+answers until they sync that vault. Removing the device from the Connect account closes its
+Connect tunnels. For a lost device, [remove both kinds of access](../connect-requests-v1.md#9-the-switch-of-one-device)
+where applicable.
+
 Only one of `requests_allow`, `requests_set`, `requests_move`, and `requests_ask` runs at a time.
 The owner checks have the subject `devices`. Read `devices` again after each `devices` event.
 
