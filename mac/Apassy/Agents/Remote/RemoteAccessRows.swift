@@ -108,10 +108,6 @@ struct RemoteAccessRows: View {
             switch note.action {
             case .openSettings: Button("Open Settings…", action: openConnect).fixedSize()
             case .checkAgain: checkAgain.fixedSize()
-            case .useFunnel:
-                Button("Use Tailscale Funnel") { Task { await model.choose(.funnel) } }
-                    .fixedSize()
-                    .disabled(model.changing)
             case nil: EmptyView()
             }
         }

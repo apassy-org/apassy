@@ -111,7 +111,7 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
     /// The Connect row of the page: one short line, with details in the tooltip.
     public struct ConnectNote: Equatable, Sendable {
         public enum Action: Equatable, Sendable {
-            case openSettings, checkAgain, useFunnel
+            case openSettings, checkAgain
         }
 
         public let line: String
@@ -134,9 +134,9 @@ public struct RemoteSnapshot: Codable, Equatable, Sendable {
             if connect.certificate == Connect.certificateOnItsWay {
                 return ConnectNote(line: "Getting a certificate…", help: "The address appears when it arrives.")
             }
-            // The order failed, or there is no name. Offer the route that works for cloud agents.
+            // The order failed, or there is no name.
             let why = connect.certificate.map { "\(Self.funnelNeeded) Connect says: \($0)." }
-            return ConnectNote(line: "No public address yet.", help: why ?? Self.funnelNeeded, action: .useFunnel)
+            return ConnectNote(line: "No public address yet.", help: why ?? Self.funnelNeeded)
         default: return nil
         }
     }
