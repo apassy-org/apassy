@@ -1421,11 +1421,12 @@ mod live_tests {
         let heartbeat = pending.recv_timeout(WAIT).unwrap();
         assert!(!observer.verify());
         let probe = pending.recv_timeout(WAIT).unwrap();
-        // Both readers have noticed the failure by the end of the heartbeat.
-        assert_eq!(events.recv_timeout(WAIT).unwrap(), SessionEvent::SourceLost);
-        assert_eq!(
-            events.recv_timeout(WAIT).unwrap(),
-            SessionEvent::Idle(SessionIdle::Unknown)
+        // Both readers notice the failure by the end of the heartbeat, in either order.
+        let seen = [(); 2].map(|()| events.recv_timeout(WAIT).unwrap());
+        assert!(seen.contains(&SessionEvent::SourceLost), "{seen:?}");
+        assert!(
+            seen.contains(&SessionEvent::Idle(SessionIdle::Unknown)),
+            "{seen:?}"
         );
         heartbeat.notify(1);
         probe.notify(1);

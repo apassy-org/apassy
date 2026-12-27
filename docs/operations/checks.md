@@ -144,8 +144,8 @@ and `cargo audit` (0.22.2) from the repository root. The latter reads
 `.cargo/audit.toml`, where the temporary RUSTSEC-2026-0724 exception applies
 globally. The script checks every dependency on affected zbus versions in
 `Cargo.lock`. Only one affected copy is allowed, zbus 5.19.0 from crates.io.
-The script checks its direct users and the AT-SPI dependency chain up to
-`accesskit_winit`, including crates that re-export zbus. The check also
+The script follows the crates that reach this copy up to `accesskit_winit`,
+including crates that re-export zbus, and rejects any other user. The check also
 fails when the last affected copy disappears, so remove the exception and
 guard together. See the [dependency review](../reviews/linux-session-bus.md).
 

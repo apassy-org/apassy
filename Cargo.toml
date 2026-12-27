@@ -85,7 +85,7 @@ flate2 = { version = "=1.1.10", optional = true, default-features = false, featu
 # when it reads a secret (ADR 0017). `fs`: the open flags of each target (`O_NOFOLLOW`
 # differs by architecture), not written numbers. `event`: `poll` in the Linux clipboard
 # thread (src/desktop/clipboard/wayland.rs).
-rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs", "process", "termios", "time", "net", "event"] }
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs", "process", "termios", "time", "net", "event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Main-process native menus through a safe API; no application framework or GTK.

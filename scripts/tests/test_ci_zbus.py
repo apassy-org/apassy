@@ -5,12 +5,16 @@ import runpy
 import unittest
 
 check = runpy.run_path(str(Path(__file__).parents[1] / "check_zbus.py"))["check"]
-OLD = {
-    "name": "zbus", "version": "5.19.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-}
-FIXED = {"name": "zbus", "version": "6.9.0"}
-BRIDGE = {"name": "accesskit_unix", "dependencies": ["zbus 5.19.0"]}
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def crate(name, version, *dependencies, source=CRATES_IO):
+    return {"name": name, "version": version, "source": source, "dependencies": list(dependencies)}
+
+
+OLD = crate("zbus", "5.19.0")
+FIXED = crate("zbus", "6.9.0")
+BRIDGE = crate("accesskit_unix", "0.24.2", "zbus 5.19.0")
 
 
 class ZbusGuard(unittest.TestCase):
@@ -19,7 +23,7 @@ class ZbusGuard(unittest.TestCase):
         for name in ("apassy", "atspi-lookalike", "new-dependency"):
             with self.subTest(name=name), self.assertRaisesRegex(SystemExit, name):
                 check([OLD, FIXED, BRIDGE, {
-                    "name": name, "dependencies": ["zbus 5.19.0 (registry+https://example.org)"],
+                    "name": name, "dependencies": [f"zbus 5.19.0 ({CRATES_IO})"],
                 }])
 
     def test_single_version_can_be_unqualified(self):
@@ -40,16 +44,33 @@ class ZbusGuard(unittest.TestCase):
 
     def test_accesskit_chain_cannot_be_used_as_a_back_door(self):
         chain = [
-            {"name": "accesskit_winit", "dependencies": ["accesskit_unix"]},
-            {"name": "accesskit_unix", "dependencies": ["atspi", "accesskit_atspi_common"]},
-            {"name": "atspi", "dependencies": ["atspi-common", "atspi-proxies"]},
-            {"name": "atspi-common", "dependencies": ["zbus 5.19.0", "zbus-lockstep"]},
+            crate("accesskit_winit", "0.33.2", "accesskit_unix"),
+            crate("accesskit_unix", "0.24.2", "atspi", "accesskit_atspi_common"),
+            crate("accesskit_atspi_common", "0.20.0", "atspi-common 0.13.0"),
+            crate("atspi", "0.29.0", "atspi-common 0.13.0", "atspi-proxies"),
+            crate("atspi-proxies", "0.13.0", "atspi-common 0.13.0", "zbus 5.19.0"),
+            crate("atspi-common", "0.13.0", "zbus 5.19.0", "zbus-lockstep"),
+            crate("zbus-lockstep", "0.5.2"),
         ]
         check([OLD, FIXED, *chain])
         for dep in ("atspi", "atspi-common 0.13.0", "atspi-proxies", "accesskit_unix",
-                    "accesskit_atspi_common", "zbus-lockstep", "zbus-lockstep-macros"):
+                    "accesskit_atspi_common"):
             with self.subTest(dep=dep), self.assertRaisesRegex(SystemExit, "apassy"):
                 check([OLD, FIXED, *chain, {"name": "apassy", "dependencies": [dep]}])
+
+        # Crates that do not reach the old copy are free to use.
+        fixed = crate("atspi-common", "0.14.0", "zbus 6.9.0")
+        for dep in ("zbus-lockstep", "atspi-common 0.14.0"):
+            with self.subTest(dep=dep):
+                check([OLD, FIXED, *chain, fixed, {"name": "apassy", "dependencies": [dep]}])
+
+    def test_a_local_copy_of_a_reviewed_crate_is_not_exempt(self):
+        with self.assertRaisesRegex(SystemExit, "accesskit_unix"):
+            check([OLD, {"name": "accesskit_unix", "version": "0.24.2", "dependencies": ["zbus"]}])
+
+    def test_an_unused_old_copy_is_reported(self):
+        with self.assertRaisesRegex(SystemExit, "stale lock"):
+            check([OLD, FIXED])
 
     def test_exception_must_expire(self):
         with self.assertRaisesRegex(SystemExit, "Remove RUSTSEC-2026-0724"):

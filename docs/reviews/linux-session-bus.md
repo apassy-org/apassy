@@ -21,11 +21,18 @@ because a detached `RemoveMatch` write can hold the socket lock needed by
 `Connection::close`. The bus thread also bounds that close to 500 ms.
 Malformed state or sleep signals end reuse but leave monitoring in place.
 
+zbus registers the local receiver only after the bus has confirmed `AddMatch`.
+A signal in this short interval is lost. zbus 5.19.0 has the same order. The
+heartbeat still finds a session that stays locked, and both subscriptions
+start before the vault opens.
+
 The new Linux crates are zbus and zbus_macros 6.9.0, zbus_utils 6.2.0,
 zruntime 0.2.5 and zocket 0.2.2. All are MIT licensed and require at most
 Rust 1.89. The workspace uses 1.97. zbus requires zcheapstr 1.3.0 and both
 zruntime and zocket need libc 0.2.191, so all exact workspace libc pins move
-together. The two new Windows-only packages, windows-sys and windows-link
+together. libc 0.2.191 defines the `SYSPROTO_*` constants for macOS only, and
+rustix 1.1.4 then fails to compile for iOS. rustix 1.1.5 is the first release
+that compiles there, so both rustix pins move to it. The two new Windows-only packages, windows-sys and windows-link
 0.101.0, allow MIT or Apache-2.0. The Linux package copies
 [the notices and license texts](../../licenses/THIRD-PARTY-NOTICES.md).
 The release workflow includes Cargo.lock in the SBOM input.
