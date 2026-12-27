@@ -946,16 +946,16 @@ fn a_hosted_pairing_moves_to_this_mac_with_its_keys() {
     // The iPhone still has its hosted membership, and takes the route with the same key.
     let mut copy = w.other_copy();
     let phone_key = copy_of(&w.phone.sign);
-    copy.add_relay_membership(&RelayMembership {
+    let phone_membership = RelayMembership {
         device_id: number,
         public_key: phone_key.public_key().to_vec(),
         key_pkcs8: phone_key.pkcs8().unwrap().clone(),
-        ..hosted.clone()
-    })
-    .unwrap();
+        ..hosted
+    };
+    copy.add_relay_membership(&phone_membership).unwrap();
     assert!(take_route(&mut copy, &w.phone.account, now()).unwrap());
     let member = questions_membership(&copy).unwrap().unwrap();
-    assert_ne!(member.team_id, hosted.team_id);
+    assert_ne!(member.team_id, phone_membership.team_id);
     assert_eq!(member.public_key, w.phone.sign.public_key());
     assert_eq!(
         paired[0]["id"],
