@@ -62,11 +62,5 @@ final class ConnectUITests: XCTestCase {
         XCTAssertTrue(app.buttons["welcome.approve"].waitForExistence(timeout: 5))
     }
 
-    private func capture(_ app: XCUIApplication, _ name: String) {
-        let screenshot = app.screenshot()
-        let attachment = XCTAttachment(screenshot: screenshot)
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-    }
+    private func capture(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }
 }

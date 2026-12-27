@@ -11,6 +11,11 @@ name: CI
 # full suite. Only that run can be reused on main.
 on:
   workflow_dispatch:
+    inputs:
+      ios_scenes:
+        description: Also run the iPhone job and save its review pictures
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore:
@@ -27,8 +32,9 @@ permissions:
 
 # A newer pull request commit cancels its older run. Main runs finish in order
 # of completion; Release checks the current main commit before publication.
+# A manual run has its own group: it must not cancel the main run of the same commit.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.sha) || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -41,48 +47,39 @@ jobs:
       checks: read
     outputs:
       reuse: ${{ steps.select.outputs.reuse }}
-      mac-app-changed: ${{ steps.mac-app-paths.outputs.changed }}
-      ios-app-changed: ${{ steps.ios-app-paths.outputs.changed }}
+      mac-app-changed: ${{ steps.apple-paths.outputs.mac }}
+      ios-app-changed: ${{ steps.apple-paths.outputs.ios }}
+      ios-scenes-changed: ${{ steps.apple-paths.outputs.scenes }}
+      # True when the run would ask for six macOS runners; the limit is five. Four jobs
+      # (macos, extension, two test groups) always run. mac-app, ios-app, and
+      # release-binaries (never on a pull request) come on top.
+      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && (github.event_name != 'pull_request' || steps.apple-paths.outputs.ios == 'true')) || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      - name: Check for Mac app changes
-        id: mac-app-paths
+      # Prints mac=, ios= and scenes=. The first parent of a pull request's merge commit is
+      # its base, so the diff is the whole pull request. Without a base, all count as changed.
+      - name: Check for Mac and iPhone app changes
+        id: apple-paths
         env:
           BEFORE: ${{ github.event.before }}
         run: |
           case "$GITHUB_EVENT_NAME" in
             push)
               base="$BEFORE"
-              if ! git cat-file -e "$base^{commit}"; then
-                git fetch --depth=1 origin "$base"
+              if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+                git fetch --depth=1 origin "$base" || true
               fi
               ;;
             *) base=HEAD^1 ;;
           esac
-          paths=$(git diff --name-only --no-renames "$base" HEAD -- \
-            mac/ src/ crates/apassy-app/ crates/apassy-mac-core/ crates/apassy-relay/ crates/apassy-spawn/ \
-            native/ sandbox/ extension/ tools/ packaging/ .cargo/ Cargo.toml Cargo.lock rust-toolchain.toml \
-            scripts/build-mac-core.sh scripts/build-app.sh scripts/mac-project.sh scripts/check-mac-app-commands.sh \
-            scripts/ci-release-artifact.py .github/workflows/ci.yml .github/actions/setup-xcodegen/ \
-            ':(exclude,glob)**/docs/**' ':(exclude,glob)**/*.md' ':(exclude,glob)**/*.mdx')
-          if [ -n "$paths" ]; then
-            echo 'changed=true' >>"$GITHUB_OUTPUT"
-          fi
-      # ios-app does not build the watch app or run the Xcode Cloud hook.
-      - name: Check for iPhone app changes
-        if: github.event_name == 'pull_request'
-        id: ios-app-paths
-        run: |
-          paths=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            ios/ scripts/build-ios-core.sh scripts/ci-ios-app.sh \
-            .github/workflows/ci.yml .github/actions/setup-xcodegen/ \
-            ':(exclude)ios/ApassyCompanion/Watch/' ':(exclude)ios/ApassyCompanion/ci_scripts/' \
-            ':(exclude,glob)**/*.md')
-          if [ -n "$paths" ]; then
-            echo 'changed=true' >>"$GITHUB_OUTPUT"
+          if git cat-file -e "$base^{commit}" 2>/dev/null; then
+            python3 scripts/ci_apple_changes.py "$base" HEAD >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::The base commit is not available, so the Mac and iPhone apps count as changed."
+            printf '%s\n' mac=true ios=true scenes=true >>"$GITHUB_OUTPUT"
           fi
       - name: Look up green PR evidence (errors run the full suite)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -110,6 +107,11 @@ jobs:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
+    # When the run needs a sixth macOS runner, extension and macos run one after the other.
+    # Only these two jobs may use the group: GitHub cancels a second waiting job.
+    concurrency:
+      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'extension' }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,6 +164,10 @@ jobs:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
+    # See extension.
+    concurrency:
+      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'macos' }}
+      cancel-in-progress: false
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -220,7 +226,10 @@ jobs:
           cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core
 
+      # mac-app does the same build. Build here when that job does not run: no change to
+      # the Mac app, or a failed reuse-pr, which skips mac-app.
       - name: Build the Mac app static library
+        if: needs.reuse-pr.result != 'success' || needs.reuse-pr.outputs.mac-app-changed != 'true'
         run: scripts/build-mac-core.sh debug
 
   # This focused Swift check also runs on draft PRs with changes to the Mac app.
@@ -229,6 +238,11 @@ jobs:
     if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
     runs-on: macos-26
     timeout-minutes: 45
+    # A manual run with pictures would need seven macOS runners: mac-app and ios-app,
+    # and no other job, then also run one after the other.
+    concurrency:
+      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'apple-apps' || 'mac-app' }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -238,7 +252,9 @@ jobs:
           XCODE_APP: /Applications/Xcode_26.3.app
         run: |
           if [ ! -d "$XCODE_APP" ]; then
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
             exit 1
           fi
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
@@ -320,37 +336,60 @@ jobs:
           python3 scripts/ci-release-artifact.py create "${args[@]}"
           python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
-  # The iPhone app with the real vault core: the model tests on macOS, then the build and
-  # the UI tests on one iPhone Simulator (scripts/ci-ios-app.sh). Pull requests that change
-  # the iPhone app only, drafts included; never a push. The runner has no watchOS 27 SDK,
-  # so the Apple Watch app is not built here (docs/operations/xcode-cloud.md).
-  # One more macOS job: on a ready PR it can wait for one of the five macOS runners.
+  # The iPhone app with the real vault core: the model tests on macOS, then one build and
+  # all UI tests on two clones of one iPhone Simulator (scripts/ci-ios-app.sh). Pull requests
+  # that change the iPhone app, drafts included, and manual runs with ios_scenes; never a
+  # push. The runner has no watchOS 27 SDK, so the Apple Watch app is not built here
+  # (docs/operations/xcode-cloud.md).
   ios-app:
     needs: reuse-pr
-    if: github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true'
+    if: >-
+      (github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.ios_scenes)
     runs-on: macos-26
     timeout-minutes: 75
+    # See mac-app.
+    concurrency:
+      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'apple-apps' || 'ios-app' }}
+      cancel-in-progress: false
+    env:
+      # '1' makes the review pictures: a ready pull request that changes a design scene, or a
+      # manual run that asks for them. With '0' every UI test still runs.
+      APASSY_IOS_SCENES: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.reuse-pr.outputs.ios-scenes-changed == 'true') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes)) && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Select Xcode 26.6
+        id: xcode
         env:
           XCODE_APP: /Applications/Xcode_26.6.app
         run: |
           if [ ! -d "$XCODE_APP" ]; then
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
             exit 1
           fi
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
-          echo "iOS Simulator SDK $(xcrun --sdk iphonesimulator --show-sdk-version), $(xcodebuild -version | tr '\n' ' ')"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
+          echo "cache-key=ios-core-xcode26.6-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
+          echo "iOS Simulator SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
       - uses: ./.github/actions/setup-xcodegen
-      # No Rust cache: only a push to main may save one, and this job never runs there.
       - name: Install Rust 1.97.0
         run: >-
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           --target aarch64-apple-ios-sim --target aarch64-apple-darwin
+      # Restore only: ci-ios-cache.yml saves this cache on main. Keep the Xcode, Rust, and
+      # shared-key lines the same in both files, or the key does not match.
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: ${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
+          cache-bin: false
+          save-if: false
       - name: Build the iPhone vault core (Simulator and macOS)
         timeout-minutes: 25
         run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core
@@ -360,19 +399,19 @@ jobs:
       - name: Build the iPhone app, its extensions, and the UI tests
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh build
-      - name: Run the UI tests on one iPhone Simulator
+      - name: Run the UI tests on two iPhone Simulator clones
         id: ui-tests
         timeout-minutes: 55
         run: bash scripts/ci-ios-app.sh ui-tests
       # Also after a success: a person compares them with the agreed design.
       - name: Export the pictures of the design scenes
-        if: ${{ !cancelled() && steps.ui-tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.ui-tests.outcome != 'skipped' }}
         timeout-minutes: 5
         env:
           UI_TESTS_OUTCOME: ${{ steps.ui-tests.outcome }}
         run: bash scripts/ci-ios-app.sh scenes
       - name: Save the pictures of the design scenes
-        if: ${{ !cancelled() && steps.ui-tests.outcome != 'skipped' }}
+        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.ui-tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-design-scenes-${{ github.run_attempt }}
@@ -883,8 +922,9 @@ jobs:
       fail-fast: false
       matrix:
         # A draft pull request runs the Linux groups only. A ready pull request
-        # runs four macOS jobs (two test groups, macos, extension), and a push to
-        # main five (release-binaries): within the five-runner macOS limit.
+        # runs four macOS jobs (two test groups, macos, extension) and a push to main
+        # five (release-binaries). When the app jobs make it six, cap-macos of reuse-pr
+        # runs macos and extension in turn: within the five-runner macOS limit.
         os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
         shard: [0, 1, 2, 3]
         exclude:
@@ -1029,7 +1069,9 @@ jobs:
           XCODE_APP: /Applications/Xcode_26.3.app
         run: |
           if [ ! -d "$XCODE_APP" ]; then
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
             exit 1
           fi
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
