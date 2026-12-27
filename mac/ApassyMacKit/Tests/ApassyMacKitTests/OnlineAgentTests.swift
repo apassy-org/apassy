@@ -114,6 +114,9 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     #expect(other.step == .choosing, "An agent of another vault must not end the steps.")
     setup.observe(FakeRemote.snapshot(.on, agents: [old, new]), vault: "a")
     #expect(setup.step == .added(name: "Hermes Agent"))
+    #expect(setup.addedAgent?.id == new.id)
+    setup.observe(FakeRemote.snapshot(.on, agents: [old]), vault: "b")
+    #expect(setup.addedAgent == nil)
 }
 
 @Test func onlineSetupKeepsTheStepsOfATokenAfterTheAgentAppears() {
@@ -125,6 +128,10 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     setup.observe(FakeRemote.snapshot(.on, agents: [.init(id: 9, name: "Hermes Agent")]), vault: "a")
     #expect(setup.step == .instructions)
     #expect(setup.addedName == "Hermes Agent")
+    setup.observe(FakeRemote.snapshot(.on, agents: [
+        .init(id: 9, name: "Hermes Agent"), .init(id: 10, name: "Another agent")
+    ]), vault: "a")
+    #expect(setup.addedAgent?.id == 9)
     #expect(setup.address == address)
 }
 

@@ -14,7 +14,7 @@ struct RemoteRoot: View, AppDomain {
     @Environment(AgentsModel.self) private var agents: AgentsModel?
 
     static func start(_ context: DomainContext) {
-        domain.model = RemoteModel(core: context.core)
+        domain.model = RemoteModel(core: context.core, simulated: ConnectRoot.simulated)
     }
 
     static func receive(_ event: CoreEvent) async {
@@ -123,6 +123,7 @@ struct RemoteSection: View {
             .padding(.vertical, DS.s3)
         }
         .onChange(of: model.sessionRevision) { removal = nil }
+        .modifier(RemoteCredentialPresenter(model: model, fromSetup: false))
         .confirmationDialog("Remove remote agent?", isPresented: Binding(
             get: { removal != nil },
             set: { shown in if !shown { removal = nil } }
@@ -153,6 +154,9 @@ struct RemoteSection: View {
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: DS.s2)
+            Button("Choose Credentials…") { model.chooseCredentials(agent) }
+                .disabled(model.changing)
+                .accessibilityLabel("Choose credentials for \(agent.name)")
             Button("Remove") {
                 removal = Removal(agent: agent, sessionRevision: model.sessionRevision)
             }

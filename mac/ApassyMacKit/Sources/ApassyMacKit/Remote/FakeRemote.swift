@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 extension FakeTransport {
@@ -111,6 +112,7 @@ public enum FakeRemote {
         var next = 0
         var active: String?
         var agents: [RemoteSnapshot.Agent]
+        var choices: [UInt64: Set<UInt64>] = [:]
 
         init(_ state: State) {
             self.state = state
@@ -120,6 +122,16 @@ public enum FakeRemote {
         func connect(_ agent: RemoteSnapshot.Agent, on fake: isolated FakeTransport) {
             agents.append(agent)
             fake.emit(topics: ["remote"])
+        }
+
+        private func credentials(_ id: UInt64, on fake: isolated FakeTransport) -> RemoteCredentials {
+            let items = fake.activeItems.filter { !$0.archived }.map { item in
+                RemoteCredential(id: UInt64(item.id), name: item.name, kind: item.kind,
+                                 chosen: choices[id]?.contains(UInt64(item.id)) == true, fixed: false)
+            }
+            let stamp = "\(fake.syntheticSessionRevision):\(id):\(items)"
+            let seen = SHA256.hash(data: Data(stamp.utf8)).map { String(format: "%02x", $0) }.joined()
+            return RemoteCredentials(seen: seen, restricted: true, items: items)
         }
 
         func install(_ fake: FakeTransport) async {
@@ -154,10 +166,34 @@ public enum FakeRemote {
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
-            await fake.register(op: "remote_on") { fake, _ in try fake.success(EmptyResult()) }
-            await fake.registerCallGate(op: "remote_on") { [self] fake, data in
-                let chosen = try JSONDecoder().decode(RemoteRequest.self, from: data).route
-                let route = chosen ?? FakeRemote.snapshot(state).route
+            await fake.register(op: "remote_credentials") { [self] fake, data in
+                let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
+                guard fake.syntheticSessionRevision == revision else { return try fake.failure("locked", "Vault locked.") }
+                guard let id = request.id, agents.contains(where: { $0.id == id }) else {
+                    return try fake.failure("not_found", "This remote agent is gone.")
+                }
+                return try fake.success(credentials(id, on: fake))
+            }
+            let gate: FakeTransport.CallGate = { [self] fake, data in
+                let request = try JSONDecoder().decode(RemoteRequest.self, from: data)
+                let route = request.route ?? FakeRemote.snapshot(state).route
+                let saving = request.op == "remote_credentials_save"
+                if saving {
+                    guard fake.syntheticSessionRevision == revision else { return try fake.failure("locked", "Vault locked.") }
+                    guard let id = request.id, agents.contains(where: { $0.id == id }) else {
+                        return try fake.failure("not_found", "This remote agent is gone.")
+                    }
+                    let list = credentials(id, on: fake)
+                    guard list.seen == request.seen else { return try fake.failure("changed", "The list changed.") }
+                    guard let wanted = request.wanted, wanted.count <= 500, Set(wanted).count == wanted.count,
+                          Set(wanted).isSubset(of: list.items.map(\.id)) else {
+                        return try fake.failure("invalid_input", "Check the selected credentials.")
+                    }
+                    if Set(wanted).isSubset(of: choices[id] ?? []) {
+                        choices[id] = Set(wanted)
+                        return try fake.success(EmptyResult())
+                    }
+                }
                 guard active == nil else { return try fake.failure("busy", "An owner check is active.") }
                 next += 1
                 let id = "remote-\(next)"
@@ -168,7 +204,7 @@ public enum FakeRemote {
                     if response.checkID == id, let outcome = response.outcome { reply.yield(outcome) }
                     return try fake.success(EmptyResult())
                 }
-                fake.emitOwnerCheck(.check(check(id, method: .touchID)))
+                fake.emitOwnerCheck(.check(check(id, method: .touchID, saving: saving)))
                 var iterator = replies.makeAsyncIterator()
                 var outcome = await iterator.next()
                 if outcome == .usePassphrase {
@@ -180,7 +216,7 @@ public enum FakeRemote {
                         if response.checkID == passphraseID, let outcome = response.outcome { reply.yield(outcome) }
                         return try fake.success(EmptyResult())
                     }
-                    fake.emitOwnerCheck(.check(check(passphraseID, method: .passphrase)))
+                    fake.emitOwnerCheck(.check(check(passphraseID, method: .passphrase, saving: saving)))
                     outcome = await iterator.next()
                     fake.emitOwnerCheck(.cancel(passphraseID))
                 }
@@ -190,16 +226,29 @@ public enum FakeRemote {
                 guard fake.syntheticSessionRevision == revision, outcome == .passed || outcome == .passphrase else {
                     return try fake.failure("cancelled", "The owner check ended.")
                 }
-                state = route == .connect ? .connectOn : .on
+                if saving {
+                    guard let agent = request.id, agents.contains(where: { $0.id == agent }),
+                          credentials(agent, on: fake).seen == request.seen else {
+                        return try fake.failure("changed", "The list changed.")
+                    }
+                    choices[agent] = Set(request.wanted ?? [])
+                } else {
+                    state = route == .connect ? .connectOn : .on
+                }
                 fake.emit(topics: ["remote"])
                 return try fake.success(EmptyResult())
             }
+            for operation in ["remote_on", "remote_credentials_save"] {
+                await fake.register(op: operation) { fake, _ in try fake.failure("unavailable", "No owner check.") }
+                await fake.registerCallGate(op: operation, gate: gate)
+            }
         }
 
-        private func check(_ id: String, method: OwnerCheck.Method) -> OwnerCheck {
+        private func check(_ id: String, method: OwnerCheck.Method, saving: Bool) -> OwnerCheck {
             OwnerCheck(
                 checkID: id, attempt: UInt64(next), question: nil, method: method,
-                title: "Turn on remote access from the internet", reason: "Allow remote agents to reach this Mac.",
+                title: saving ? "Allow credential access" : "Turn on remote access from the internet",
+                reason: saving ? "Give this agent access to the selected credentials." : "Allow remote agents to reach this Mac.",
                 fresh: true, allowPassphrase: method == .touchID, error: nil, subject: "remote"
             )
         }

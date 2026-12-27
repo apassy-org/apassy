@@ -66,9 +66,10 @@ struct RemoteAccessRows: View {
             .modifier(RemoteRow())
         }
 
-        if showsOwnerCheck, let check = model.ownerCheck {
+        if showsOwnerCheck, model.choice == nil, let check = model.ownerCheck {
             divider
-            ownerCheck(check).modifier(RemoteRow())
+            RemoteOwnerCheck(model: model, check: check, title: "Turn on remote access from the internet", action: "Turn On")
+                .modifier(RemoteRow())
         }
     }
 
@@ -118,27 +119,6 @@ struct RemoteAccessRows: View {
 
     private var divider: some View {
         Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
-    }
-
-    @ViewBuilder
-    private func ownerCheck(_ check: OwnerCheck) -> some View {
-        let title = "Turn on remote access from the internet"
-        switch check.method {
-        case .touchID:
-            HStack(spacing: DS.s3) {
-                TouchIDGlyph(check: check, model: model, label: title, simulated: model.simulated)
-                OwnerCheckStrip(check: check, model: model, title: title)
-            }
-        case .passphrase:
-            VStack(alignment: .leading, spacing: DS.s1) {
-                Text(title).font(.callout.weight(.semibold))
-                PassphraseRow(action: "Turn On", check: check, model: model).id(check.checkID)
-            }
-        case .unknown:
-            Button("Cancel", role: .cancel) {
-                Task { await model.cancel(checkID: check.checkID) }
-            }
-        }
     }
 
     private func problemRow(_ problem: RemoteSnapshot.Problem) -> some View {
@@ -204,6 +184,32 @@ private extension RemoteSnapshot.Route {
         switch self {
         case .connect: "Apassy Connect"
         case .funnel: "Tailscale Funnel"
+        }
+    }
+}
+
+struct RemoteOwnerCheck: View {
+    let model: RemoteModel
+    let check: OwnerCheck
+    let title: String
+    let action: String
+
+    var body: some View {
+        switch check.method {
+        case .touchID:
+            HStack(spacing: DS.s3) {
+                TouchIDGlyph(check: check, model: model, label: title, simulated: model.simulated)
+                OwnerCheckStrip(check: check, model: model, title: title)
+            }
+        case .passphrase:
+            VStack(alignment: .leading, spacing: DS.s1) {
+                Text(title).font(.callout.weight(.semibold))
+                PassphraseRow(action: action, check: check, model: model).id(check.checkID)
+            }
+        case .unknown:
+            Button("Cancel", role: .cancel) {
+                Task { await model.cancel(checkID: check.checkID) }
+            }
         }
     }
 }

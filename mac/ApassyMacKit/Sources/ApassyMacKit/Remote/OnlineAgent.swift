@@ -148,7 +148,8 @@ public struct OnlineAgentSetup: Equatable, Sendable {
     /// The address of the instructions. It stays while the copy of the core loads again.
     public private(set) var address: String?
     /// The new agent. With a token it comes before its app has the token, so the steps stay.
-    public private(set) var addedName: String?
+    public private(set) var addedAgent: RemoteSnapshot.Agent?
+    public var addedName: String? { addedAgent?.name }
     public var usesToken = false
     /// The agents before the owner went to the app. Nil until a snapshot has them.
     private var known: Set<UInt64>?
@@ -178,7 +179,7 @@ public struct OnlineAgentSetup: Equatable, Sendable {
         case .choosing, .added: return
         }
         known = nil
-        addedName = nil
+        addedAgent = nil
         usesToken = false
     }
 
@@ -201,8 +202,8 @@ public struct OnlineAgentSetup: Equatable, Sendable {
             self.known = Set(snapshot.agents.map(\.id))
             return
         }
-        if let new = snapshot.agents.filter({ !known.contains($0.id) }).max(by: { $0.id < $1.id }) {
-            addedName = new.name
+        if addedAgent == nil, let new = snapshot.agents.first(where: { !known.contains($0.id) }) {
+            addedAgent = new
             if !usesToken { step = .added(name: new.name) }
         }
     }

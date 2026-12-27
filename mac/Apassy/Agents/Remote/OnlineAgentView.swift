@@ -46,6 +46,7 @@ struct OnlineAgentView: View {
         }
         .onChange(of: snapshot, initial: true) { _, next in setup.observe(next, vault: vault) }
         .onChange(of: vault) { _, next in setup.observe(snapshot, vault: next) }
+        .modifier(RemoteCredentialPresenter(model: remote, fromSetup: true))
     }
 
     @ViewBuilder private var content: some View {
@@ -151,7 +152,15 @@ struct OnlineAgentView: View {
         Label { Text(verbatim: "\(name) is added.").font(.headline) } icon: {
             Icon(name: "circle-check").foregroundStyle(Color.successText)
         }
-        note("It has no credentials. This version of Apassy for Mac cannot choose them yet.")
+        chooseCredentials
+    }
+
+    @ViewBuilder private var chooseCredentials: some View {
+        if let remote, let agent = setup.addedAgent {
+            Button("Choose Credentials…") { remote.chooseCredentials(agent, fromSetup: true) }
+                .disabled(remote.changing || snapshot?.agents.contains(where: { $0.id == agent.id }) != true)
+                .accessibilityLabel("Choose credentials for \(agent.name)")
+        }
     }
 
     // MARK: Parts
@@ -234,6 +243,7 @@ struct OnlineAgentView: View {
                 if let name = setup.addedName {
                     Icon(name: "circle-check").foregroundStyle(Color.successText)
                     Text(verbatim: "\(name) is added.").font(.callout).lineLimit(1)
+                    chooseCredentials
                 } else if setup.address != nil {
                     ProgressView().controlSize(.small)
                     Text("Waiting for the agent…").font(.callout).foregroundStyle(R9.mut)
