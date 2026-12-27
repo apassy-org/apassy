@@ -66,7 +66,8 @@ use apassy::node::tunnel::{
 };
 use apassy::questions::access_request as access;
 use apassy::sync::{
-    DeviceKey, RelayConfig as SyncConfig, RelaySync, RelayUrl, TlsTrust, TunnelRoute, encode_b64u,
+    DeviceKey, RelayConfig as SyncConfig, RelaySync, RelayUrl, TlsTrust, TunnelRoute, decode_b64u,
+    encode_b64u, sign_in_message,
 };
 use apassy::vault::{Field, ItemDraft, SecretValue};
 use apassy::vault::{TrustedDeviceKind, Vault};
@@ -81,7 +82,7 @@ use apassy_relay::server::{Relay, RunningRelay};
 use questions_fixture::{
     ANSWER_PUBLIC, ASKER, KEY_ID, PASS, QID, QUESTION_KEY, TEAM, aad, call, fails, open, post, seal,
 };
-use questions_relay::QuestionsRelay;
+use questions_relay::{FakeGateway, QuestionsRelay};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -1824,5 +1825,326 @@ fn the_long_poll_has_its_own_dial_beside_the_kept_one() {
     }
     for (_, _, request) in requests.iter().filter(|(_, _, r)| !r.contains("wait=")) {
         assert!(!request.contains("Connection: close"), "{request}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The requests that the iPhone passes on for its Apple Watch (connect-requests-v1 section 8).
+
+/// An allowed Apple Watch, played by the test: its relay key and its number in the team.
+struct Watch {
+    key: DeviceKey,
+    id: u64,
+}
+
+/// The Mac allows a watch: a device of the team on the node, and its row in the vault.
+fn allow_watch(phone: &Phone) -> Watch {
+    let (key, answer) = (
+        DeviceKey::generate().unwrap(),
+        DeviceKey::generate().unwrap(),
+    );
+    let id = phone.relay.add_device(key.public_key());
+    phone.as_the_mac(|vault| {
+        let uuid = apassy::relay::membership::new_device_uuid().unwrap();
+        vault
+            .register_trusted_device(
+                &uuid,
+                "Test Watch",
+                TrustedDeviceKind::Watch,
+                key.public_key(),
+                Some(answer.public_key()),
+            )
+            .unwrap();
+        vault.set_trusted_device_relay_id(&uuid, TEAM, id).unwrap();
+    });
+    Watch { key, id }
+}
+
+/// The request text of the watch (ios-core-v1 section 2.1) to the node.
+fn watch_request(
+    w: &World,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> Value {
+    let mut request = json!({"id": 1, "method": method, "url": format!("{}{path}", w.node.origin),
+                             "headers": [["User-Agent", "synthetic-watch/1"]],
+                             "timeout_ms": 30_000, "pin": w.node.certificate.pin.text()});
+    if let Some(token) = token {
+        request["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(["Authorization", format!("Bearer {token}")]));
+    }
+    if let Some(body) = body {
+        request["body_b64u"] = json!(encode_b64u(body.to_string().as_bytes()));
+    }
+    request
+}
+
+fn forward_op(request: &Value) -> Value {
+    json!({"op": "requests_forward", "request": request.to_string()})
+}
+
+/// The answer text that the iPhone gives back.
+fn forwarded(w: &World, request: &Value) -> Value {
+    let result = call(&w.phone.core, forward_op(request));
+    serde_json::from_str(result["answer"].as_str().unwrap()).unwrap()
+}
+
+/// The status and the JSON body of a forwarded request that the relay answered.
+fn relayed(w: &World, request: &Value) -> (u64, Value) {
+    let answer = forwarded(w, request);
+    let body = decode_b64u(answer["body_b64u"].as_str().unwrap()).unwrap();
+    (
+        answer["status"].as_u64().unwrap(),
+        serde_json::from_slice(&body).unwrap(),
+    )
+}
+
+/// The watch signs in through its iPhone, with its own key.
+fn watch_sign_in(w: &World, watch: &Watch) -> String {
+    let public = encode_b64u(watch.key.public_key());
+    let body = json!({"team_id": TEAM, "public_key": public});
+    let (status, challenge) = relayed(
+        w,
+        &watch_request(w, "POST", "/v1/auth/challenge", None, Some(&body)),
+    );
+    assert_eq!(status, 200, "{challenge}");
+    let nonce = challenge["result"]["nonce"].as_str().unwrap();
+    let message = sign_in_message(&w.node.origin, TEAM, &public, nonce);
+    let signature = encode_b64u(&watch.key.sign(&message).unwrap());
+    let body = json!({"nonce": nonce, "signature": signature});
+    let (status, signed) = relayed(
+        w,
+        &watch_request(w, "POST", "/v1/auth/token", None, Some(&body)),
+    );
+    assert_eq!(status, 200, "{signed}");
+    assert_eq!(signed["result"]["device_id"], watch.id);
+    signed["result"]["token"].as_str().unwrap().to_owned()
+}
+
+/// Everything that a watch does goes through the iPhone and its Connect dial, as the watch
+/// itself: the sign-in, the questions, an answer, the push handle, and its way out.
+#[test]
+fn the_iphone_forwards_the_requests_of_its_watch_through_the_dial() {
+    let mut w = world();
+    w.node.tailnet_down();
+    let pin = w.node.certificate.pin.text();
+    attach(&w.phone, &link_of(&w.phone, &w.node, &w.connect, &pin));
+    let watch = allow_watch(&w.phone);
+    let token = watch_sign_in(&w, &watch);
+    let send = |method: &str, path: &str, body: Option<&Value>| {
+        relayed(&w, &watch_request(&w, method, path, Some(&token), body))
+    };
+
+    post(
+        &w.phone.relay,
+        &QUESTION_KEY,
+        QID,
+        questions_fixture::CARD,
+        questions_relay::now() + 300,
+    );
+    let (status, list) = send("GET", "/v1/questions?since=0&wait=0", None);
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["result"]["questions"][0]["qid"], QID, "{list}");
+
+    // The relay gets the sealed answer of the watch as the watch sealed it.
+    let aad = aad(&[
+        "apassy-question-v1",
+        "answer",
+        TEAM,
+        QID,
+        KEY_ID,
+        &watch.id.to_string(),
+    ]);
+    let (nonce, ciphertext) = seal(&QUESTION_KEY, &aad, b"synthetic answer");
+    let body = json!({"v": 1, "key_id": KEY_ID, "nonce": nonce, "ciphertext": ciphertext});
+    let (status, sent) = send("POST", &format!("/v1/questions/{QID}/answers"), Some(&body));
+    assert_eq!(status, 200, "{sent}");
+    let stored = w.phone.relay.answers();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].device_id, watch.id);
+    assert_eq!(
+        (&stored[0].nonce, &stored[0].ciphertext),
+        (&nonce, &ciphertext)
+    );
+
+    w.phone.relay.set_gateway_mode(true);
+    let handle = json!({"v": 1, "gateway": "https://push.example.test",
+                        "handle": FakeGateway::handle(1), "secret": FakeGateway::secret(1)});
+    assert_eq!(send("PUT", "/v1/push/handle", Some(&handle)).0, 200);
+    assert_eq!(w.phone.relay.push_handle(), Some((watch.id, handle)));
+    assert_eq!(send("DELETE", "/v1/push/handle", None).0, 200);
+    assert_eq!(w.phone.relay.push_handle(), None);
+
+    // The way out, and then the refusal of the relay is an answer, not an error of the iPhone.
+    let leave = format!("/v1/devices/{}", watch.id);
+    assert_eq!(send("DELETE", &leave, None).0, 200);
+    let (status, refused) = send("GET", "/v1/questions?since=0&wait=0", None);
+    assert_eq!(status, 401);
+    assert_eq!(refused["error"]["code"], "unauthenticated");
+
+    assert_eq!(
+        w.node.tailnet.count(),
+        0,
+        "everything went through the dial"
+    );
+    assert_eq!(w.phone.status()["dial_route"], true);
+    for request in w.node.dial.requests() {
+        let text = String::from_utf8_lossy(&request).to_string();
+        assert!(!text.contains("synthetic-watch/1"), "{text}");
+    }
+}
+
+/// The iPhone sends nothing to another address, with another pin, or on a path that is not one of
+/// the watch, and nothing at all while its requests are off.
+#[test]
+fn the_iphone_forwards_nothing_that_is_not_of_its_watch() {
+    let w = world();
+    let pin = w.node.certificate.pin.text();
+    attach(&w.phone, &link_of(&w.phone, &w.node, &w.connect, &pin));
+    let watch = allow_watch(&w.phone);
+    let token = watch_sign_in(&w, &watch);
+    let list = "/v1/questions?since=0&wait=0";
+    let good = watch_request(&w, "GET", list, Some(&token), None);
+    assert_eq!(relayed(&w, &good).0, 200);
+    let seen = w.phone.relay.log();
+
+    let with = |field: &str, value: Value| {
+        let mut request = good.clone();
+        request[field] = value;
+        request
+    };
+    let other_pin = NodeCertificate::generate("Another Mac").unwrap().pin.text();
+    let mut no_pin = good.clone();
+    no_pin.as_object_mut().unwrap().remove("pin");
+    for request in [
+        with("pin", json!(other_pin)),
+        no_pin,
+        with("url", json!(format!("https://127.0.0.1:1{list}"))),
+        with("url", json!(format!("{}{list}", w.connect.url))),
+        with(
+            "url",
+            json!(good["url"].as_str().unwrap().replace("https", "http")),
+        ),
+        with(
+            "url",
+            json!(format!("{}@relay.example.test{list}", w.node.origin)),
+        ),
+    ] {
+        assert_eq!(
+            fails(&w.phone.core, forward_op(&request)),
+            "not_enabled",
+            "{request}"
+        );
+    }
+    // The Mac is device 1 and the iPhone device 2.
+    for (method, path) in [
+        ("GET", "/v1/devices"),
+        ("GET", "/v1/feed?since=0"),
+        ("GET", "/v1/sync/snapshot"),
+        ("POST", "/v1/questions"),
+        ("POST", "/v1/devices/link"),
+        ("PATCH", "/v1/push/handle"),
+        ("DELETE", "/v1/devices/1"),
+        ("DELETE", "/v1/devices/2"),
+    ] {
+        let request = watch_request(&w, method, path, Some(&token), None);
+        assert_eq!(
+            fails(&w.phone.core, forward_op(&request)),
+            "not_allowed",
+            "{method} {path}"
+        );
+    }
+    for request in [
+        json!("{"),
+        with("headers", json!([["Authorization", "Basic synthetic"]])),
+        with("padding", json!("x".repeat(96 * 1024))),
+    ] {
+        assert_eq!(fails(&w.phone.core, forward_op(&request)), "invalid_input");
+    }
+    for request in [
+        with("body_b64u", json!("not b64u!")),
+        with("headers", json!([["Authorization", "Bearer two words"]])),
+    ] {
+        assert_eq!(forwarded(&w, &request), json!({"error": "protocol"}));
+    }
+    assert_eq!(w.phone.relay.log(), seen, "no request reached the node");
+
+    let off = call(&w.phone.core, json!({"op": "requests_set", "on": false}));
+    assert_eq!(off["state"], "off", "{off}");
+    let seen = w.phone.relay.log();
+    assert_eq!(fails(&w.phone.core, forward_op(&good)), "not_enabled");
+    assert_eq!(
+        w.phone.relay.log(),
+        seen,
+        "nothing while the requests are off"
+    );
+    let on = call(&w.phone.core, json!({"op": "requests_set", "on": true}));
+    assert_eq!(on["state"], "on", "{on}");
+    assert_eq!(relayed(&w, &good).0, 200);
+}
+
+/// `lock` and `suspend` during a forwarded request: the watch gets no answer on either route, not
+/// even one that the relay still gave. Nothing goes out until the unlock, and then the same watch
+/// goes on with its own token, through a new dial when the tailnet is down.
+#[test]
+fn a_lock_ends_the_forwarded_requests_until_the_unlock() {
+    fn polls(w: &World) -> usize {
+        let log = w.phone.relay.log();
+        log.iter()
+            .filter(|line| *line == "GET /v1/questions")
+            .count()
+    }
+    let mut w = world();
+    let pin = w.node.certificate.pin.text();
+    attach(&w.phone, &link_of(&w.phone, &w.node, &w.connect, &pin));
+    let watch = allow_watch(&w.phone);
+    let token = watch_sign_in(&w, &watch);
+    for dial in [false, true] {
+        if dial {
+            w.node.tailnet_down();
+        }
+        // On the tailnet the poll ends by itself, after the lock: its answer must not come out.
+        let wait = if dial { 20 } else { 2 };
+        let path = format!("/v1/questions?since=1000&wait={wait}");
+        let mut poll = watch_request(&w, "GET", &path, Some(&token), None);
+        poll["timeout_ms"] = json!((30 + wait) * 1000);
+        let list = watch_request(
+            &w,
+            "GET",
+            "/v1/questions?since=0&wait=0",
+            Some(&token),
+            None,
+        );
+        for op in ["lock", "suspend"] {
+            let before = polls(&w);
+            let (code, took) = thread::scope(|scope| {
+                let (core, request) = (&w.phone.core, forward_op(&poll));
+                let waiting = scope.spawn(move || {
+                    let started = Instant::now();
+                    (fails(core, request), started.elapsed())
+                });
+                wait_until("the poll of the watch is at the relay", || {
+                    polls(&w) > before
+                });
+                call(core, json!({"op": op}));
+                waiting.join().unwrap()
+            });
+            assert_eq!(code, "locked", "{op}, dial: {dial}");
+            assert!(took < Duration::from_secs(10), "{op}: {took:?}");
+            wait_until("no stream stays open at the node", || {
+                w.node.open_streams() == 0
+            });
+            let seen = w.phone.relay.log();
+            assert_eq!(fails(&w.phone.core, forward_op(&list)), "not_enabled");
+            assert_eq!(w.phone.relay.log(), seen, "nothing goes out after {op}");
+
+            call(&w.phone.core, json!({"op": "unlock", "passphrase": PASS}));
+            assert_eq!(relayed(&w, &list).0, 200, "after {op}, dial: {dial}");
+            assert_eq!(w.phone.status()["dial_route"], dial, "after {op}");
+        }
     }
 }

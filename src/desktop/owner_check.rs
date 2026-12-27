@@ -1044,7 +1044,7 @@ impl OwnerRequest {
                 concat!(
                     "Recover the Apassy Connect account {}? This ",
                     crate::computer!(),
-                    " becomes its first device, the account's vault copies at Connect are deleted, and a new recovery code replaces the old one. Your vaults stay on your devices."
+                    " becomes its first device, the account's vaults stop syncing through Connect, their backups there stay, and a new recovery code replaces the old one. Your vaults stay on your devices."
                 ),
                 page_text(account_id)
             ),

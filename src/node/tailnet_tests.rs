@@ -926,3 +926,69 @@ fn a_move_of_this_mac_alone_removes_no_other_device_from_the_hosted_relay() {
     );
     fx.node.stop();
 }
+
+/// A Mac that another Mac allowed gets one team of its own on its node, with the relay key that
+/// it has. The questions team of the vault stays, and the tunnel runs for the queue.
+#[test]
+fn an_own_queue_is_one_team_beside_the_questions_team_of_another_mac() {
+    let fx = fixture();
+    fx.start();
+    let tunnel = || {
+        crate::sync::TunnelRoute::new(&crate::connect::configured_origin(), "node_k7m2q4x3ca")
+            .unwrap()
+    };
+    let queue = || {
+        fx.node
+            .own_queue_team(&fx.vault, "Synthetic MacBook", tunnel())
+    };
+    assert_eq!(queue().unwrap_err().code, "conflict", "no other Mac");
+
+    const PRIMARY: &str = "t_7k2m5q4x3c";
+    let key = crate::sync::DeviceKey::generate().unwrap();
+    fx.with_vault(|vault| {
+        vault
+            .add_relay_membership(&crate::vault::RelayMembership {
+                team_id: PRIMARY.to_owned(),
+                relay_url: "https://100.64.0.9:8444".to_owned(),
+                device_id: 3,
+                public_key: key.public_key().to_vec(),
+                key_pkcs8: key.pkcs8().unwrap().clone(),
+                purposes: BTreeSet::from([MembershipPurpose::Questions]),
+                created_at: 0,
+                pin: Some(crate::net::pin::Pin::of_certificate(b"another node").text()),
+                alt: Vec::new(),
+            })
+            .unwrap();
+        vault.set_questions_team(PRIMARY).unwrap();
+    });
+    let (client, url, first) = queue().unwrap();
+    client.close();
+    assert_eq!(first.public_key, key.public_key());
+    assert_eq!(first.relay_url, fx.origin());
+    assert_eq!(
+        first.purposes,
+        BTreeSet::from([MembershipPurpose::RequestsMac])
+    );
+    assert!(url.tunnel().is_some());
+    let (client, _, second) = queue().unwrap();
+    client.close();
+    assert_eq!(second.team_id, first.team_id);
+    assert_eq!(fx.state().device_teams.len(), 1);
+    fx.with_vault(|vault| {
+        assert_eq!(vault.questions_team().unwrap().as_deref(), Some(PRIMARY));
+        // Without a record the queue is not in use yet.
+        let asks = questions_membership(vault).unwrap().unwrap();
+        assert_eq!(asks.team_id, PRIMARY);
+        assert!(fx.node.own_questions_team(vault).is_none());
+    });
+
+    fx.node.set_connect(Some(registering_setup()));
+    let epoch = fx.with_vault(|vault| vault.epoch());
+    assert!(!fx.devices_wanted());
+    assert!(fx.node.want_own_queue(Some(epoch)));
+    assert!(!fx.node.want_own_queue(Some(epoch)), "no change");
+    assert!(fx.devices_wanted());
+    assert!(fx.node.want_own_queue(Some([7; 32])));
+    assert!(!fx.devices_wanted(), "another vault session");
+    fx.node.stop();
+}

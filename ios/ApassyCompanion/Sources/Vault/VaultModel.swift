@@ -179,6 +179,8 @@ final class VaultModel {
     /// The questions of the vaults (`QuestionsModel.follow`): an open of the vault opens the
     /// questions of the others, and a lock drops them.
     @ObservationIgnored weak var questions: QuestionsModel?
+    /// The vault locked: the steps and the answers of the requests through Apassy Connect end.
+    @ObservationIgnored var onRequestsEnd: (@MainActor () -> Void)?
     /// The agents of the Macs (`AgentsModel`): a lock drops them, an open reads them again.
     @ObservationIgnored weak var agents: AgentsModel?
     /// The Face ID of a Face ID unlock, for the questions of the other vaults; it holds no
@@ -468,6 +470,7 @@ final class VaultModel {
     func lock() async {
         hooks.endFaceIDWindow()
         questions?.vaultDidLock()
+        onRequestsEnd?()
         agents?.vaultDidLock()
         stopSync()
         debounceTask?.cancel()
@@ -1779,6 +1782,31 @@ final class VaultModel {
         if syncTask == nil, let state = syncStatus?.state, !Self.waitsForOwner(state) { startSync() }
     }
 
+    /// The session that a record of the requests belongs to: nil while the vault is closed, away, or
+    /// changing. Another vault, a lock, or a return gives another value.
+    var requestsSession: RequestsSession? {
+        guard let vault, isUnlocked, !isSuspended, !isInBackground, !isActivating else { return nil }
+        return RequestsSession(vaultID: vault.id, epoch: sessionEpoch)
+    }
+
+    /// Send a record of the requests now. A sync that already runs can have read the vault before the
+    /// record, so `busy` waits and tries again. False: the record stays here for the next sync.
+    func syncRequests() async -> Bool {
+        guard let session = requestsSession else { return false }
+        for attempt in 0..<4 {
+            if attempt > 0 { try? await Task.sleep(for: timing.saveDebounce) }
+            guard !Task.isCancelled, requestsSession == session else { return false }
+            do {
+                return try await runSync()?.state == .ok
+            } catch let error as VaultError where error.code == .busy {
+                continue
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
     /// A sync 2 s after the last change, so several edits go in one push.
     func scheduleSync() {
         scheduleSync(of: vault?.id)
@@ -1923,9 +1951,9 @@ final class VaultModel {
             !transferHolds.contains(where: { $0.sourceID == vault?.id || $0.destinationID == vault?.id })
         else {
             throw VaultError(
-                .busy, "This vault has a moved item that is not synced yet. The relay copy would undo part of the move.")
+                .busy, "This vault has a moved item that is not synced yet. The synced copy would undo part of the move.")
         }
-        let end = hooks.beginBackgroundWork("Use the relay copy")
+        let end = hooks.beginBackgroundWork("Use the synced copy")
         defer { end() }
         let targetID = vault?.id
         let status = try await service.useRelayCopy()
@@ -1988,6 +2016,7 @@ final class VaultModel {
         transferHolds.removeAll { $0.sourceID == vault.id }
         forgetTransferMessages()
         questions?.vaultDidLock()
+        onRequestsEnd?()
         agents?.vaultDidLock()
         passphraseStore.remove(vaultID: vault.id)
         settings.forget(vaultID: vault.id)

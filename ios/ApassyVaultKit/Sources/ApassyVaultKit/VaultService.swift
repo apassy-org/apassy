@@ -96,6 +96,13 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case alreadyConnected = "already_connected"
         /// The Mac that confirmed the watch wrote no answer key for it: update Apassy on the Mac.
         case macUpdateNeeded = "mac_update_needed"
+        // Requests through Apassy Connect (section 5.17).
+        /// A Mac did not allow the device yet, or the allowance did not sync yet.
+        case notReady = "not_ready"
+        /// This iPhone is on no Connect account.
+        case connectNoAccount = "connect_no_account"
+        /// The requests of the vault are not on here.
+        case notEnabled = "not_enabled"
     }
 
     public var code: Code
@@ -263,6 +270,13 @@ public protocol VaultService: Sendable {
     func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?) async throws -> PreparedAnswer
     func questionAnswer(qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?)
         async throws -> SentAnswer
+    /// The same for the question of the Mac behind `teamID` (`RemoteQuestion.teamID`). Nil: the core
+    /// refuses a qid that two Macs of the vault have; it never chooses one.
+    func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?, teamID: String?) async throws
+        -> PreparedAnswer
+    func questionAnswer(
+        qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?, teamID: String?
+    ) async throws -> SentAnswer
     /// Check that the vault row of this iPhone has this Secure Enclave answer key (X9.63). It writes
     /// nothing: the Mac that confirmed the join writes the row.
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration

@@ -32,7 +32,7 @@ struct ConnectView: View {
                     }
                     .font(.footnote)
                 }
-                Text("On your iPhone, open Apassy › Settings › Devices › Add Apple Watch.")
+                Text("On your iPhone, open Apassy › Settings › Devices › Add Device.")
                 Label("Waiting for your iPhone", systemImage: "iphone")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

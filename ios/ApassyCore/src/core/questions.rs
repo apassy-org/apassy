@@ -44,7 +44,11 @@ mod access_requests;
 #[path = "credential_requests.rs"]
 mod credential_requests;
 pub(super) mod envelope;
+#[path = "mac_queues.rs"]
+mod mac_queues;
 mod push_gateway;
+#[path = "requests.rs"]
+mod requests;
 #[path = "watch.rs"]
 mod watch;
 
@@ -66,6 +70,7 @@ use apassy::vault::{
 };
 
 use envelope::{AnyCard, CardRefusal, Choice, ConnectCard, ConnectChoice};
+use mac_queues::{queue_team, route_gone, valid_slot, vault_of};
 
 use super::config::write_private;
 use super::errors::{CoreError, CoreResult};
@@ -83,6 +88,11 @@ const KEEP_ENDED_SECONDS: u64 = 600;
 const MAX_PAGES: usize = 10;
 /// How often a long poll without a team looks whether a lock ended it.
 const IDLE_STEP: Duration = Duration::from_millis(50);
+/// After one Mac answered a read without a long poll, the others get this much longer: a Mac that
+/// is away never holds back the requests of one that works.
+const SLOW_MAC: Duration = Duration::from_secs(3);
+/// A leftover of the queue of a Mac that is away is tried again after this.
+const LEFTOVER_PAUSE: Duration = Duration::from_secs(300);
 /// Display limits of a path and of a name.
 const SHOWN_PATH: usize = 80;
 const SHOWN_NAME: usize = 64;
@@ -104,7 +114,8 @@ pub struct State {
     /// The answer POSTs of each credential card in this process: no secret, kept over a
     /// lock (`credential_requests.rs`).
     credential_sends: BTreeMap<(String, String), credential_requests::Sends>,
-    /// By vault ID.
+    /// By slot (`mac_queues.rs`): the vault ID for the primary route of a vault, and the vault ID
+    /// with the team ID for the queue of another Mac.
     pub(super) contexts: BTreeMap<String, Context>,
     /// A join of a notifications-only team that waits for the Mac.
     attach: Option<Attaching>,
@@ -117,9 +128,9 @@ pub struct State {
     pub(super) drops: u64,
     /// The push token of `push_token_set` in this process: a context made later gets it.
     push: Option<PushToken>,
-    /// The vaults of [`PUSH_FILE`].
+    /// The slots of [`PUSH_FILE`].
     push_clear: BTreeSet<String>,
-    /// The push handles of the questions teams on a node, by vault ID (push-gateway-v1
+    /// The push handles of the questions teams on a node, by slot (push-gateway-v1
     /// section 6), also in [`PUSH_FILE`]: no token.
     push_handles: BTreeMap<String, push_gateway::StoredHandle>,
     /// The highest feed `seq` accepted of each Mac (relay-feed-v1 section 8): no secret,
@@ -147,6 +158,10 @@ pub(super) struct Leftover {
     /// The device number of this iPhone in a notifications-only team that it did not
     /// leave yet.
     leave: Option<u64>,
+    /// The team is the queue of another Mac: a failure waits [`LEFTOVER_PAUSE`].
+    queue: bool,
+    /// No try before this.
+    again: Option<Instant>,
 }
 
 impl Leftover {
@@ -175,6 +190,35 @@ pub(super) struct Context {
     // At most one old key, solely for retrying a v1 journal migration. NEVER used
     // by Keys::open, signing, registration, or authority checks. Dropped on lock.
     history_migration_key: Option<(String, Zeroizing<Vec<u8>>)>,
+    /// The address of the team as the vault has it. None until the vault was read.
+    way: Option<Way>,
+    /// Only for the queue of another Mac.
+    queue: Option<mac_queues::Queue>,
+}
+
+impl Context {
+    /// The queue of another Mac, not the primary route of the vault.
+    pub(super) fn is_queue(&self) -> bool {
+        self.queue.is_some()
+    }
+}
+
+/// The address of a team with its trust: another one is another connection.
+#[derive(PartialEq, Eq)]
+struct Way {
+    relay_url: String,
+    pin: Option<String>,
+    alt: Vec<String>,
+}
+
+impl Way {
+    fn of(membership: &RelayMembership) -> Self {
+        Self {
+            relay_url: membership.relay_url.clone(),
+            pin: membership.pin.clone(),
+            alt: membership.alt.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -217,11 +261,11 @@ impl State {
             Some(file) => (
                 file.clear
                     .into_iter()
-                    .filter(|id| super::config::valid_id(id))
+                    .filter(|slot| valid_slot(slot))
                     .collect(),
                 file.handles
                     .into_iter()
-                    .filter(|(id, handle)| super::config::valid_id(id) && handle.is_valid())
+                    .filter(|(slot, handle)| valid_slot(slot) && handle.is_valid())
                     .take(push_gateway::MAX_HANDLES)
                     .collect(),
             ),
@@ -265,27 +309,33 @@ impl State {
             .ok_or_else(CoreError::locked)
     }
 
-    /// Keep the context of `vault_id` with new `keys`. Another device of the questions
-    /// team (another membership) starts a new context.
+    /// Keep the context of the slot `vault_id` with new `keys`. Another device of the
+    /// questions team (another membership), or another address of it, starts a new context.
     fn keep(
         &mut self,
         vault_id: &str,
         keys: Keys,
-        public_key: &[u8],
+        membership: &RelayMembership,
         history_migration_key: Option<(String, Zeroizing<Vec<u8>>)>,
         member: impl FnOnce() -> CoreResult<RelayMember>,
     ) -> CoreResult<()> {
         if let Some(context) = self.contexts.get_mut(vault_id)
             && context.keys.team_id == keys.team_id
             && context.keys.device_id == keys.device_id
-            && context.member.public_key() == public_key
+            && context.member.public_key() == membership.public_key
+            && context
+                .way
+                .as_ref()
+                .is_none_or(|way| *way == Way::of(membership))
         {
             context.keys = Arc::new(keys);
+            context.way = Some(Way::of(membership));
             context.history_migration_key = history_migration_key;
             return Ok(());
         }
         self.put(vault_id, Arc::new(member()?), keys);
         if let Some(context) = self.contexts.get_mut(vault_id) {
+            context.way = Some(Way::of(membership));
             context.history_migration_key = history_migration_key;
         }
         Ok(())
@@ -310,20 +360,58 @@ impl State {
             feed: super::feed::Mirror::default(),
             history_error: false,
             history_migration_key: None,
+            way: None,
+            queue: None,
         };
+        // The requests are on again: a push that this team still held is not taken away now.
+        let (back, leftovers) =
+            std::mem::take(&mut self.leftovers)
+                .into_iter()
+                .partition(|old: &Leftover| {
+                    old.leave.is_none()
+                        && old.member.team_id() == context.member.team_id()
+                        && old.member.relay_url() == context.member.relay_url()
+                });
+        self.leftovers = leftovers;
+        for old in back {
+            old.member.close();
+        }
         if let Some(old) = self.contexts.insert(vault_id.to_owned(), context) {
             old.member.close();
         }
     }
 
-    /// Forget the context of `vault_id`: its vault has no questions team now. Returns
+    /// Every slot of `vault_id` that something is kept for: the primary route first.
+    fn slots_of(&self, vault_id: &str) -> BTreeSet<String> {
+        self.contexts
+            .keys()
+            .chain(self.push_handles.keys())
+            .chain(&self.push_clear)
+            .filter(|slot| vault_of(slot) == vault_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Forget every context of `vault_id`: its vault has no questions team now. Returns
     /// whether [`PUSH_FILE`] changed.
     fn forget(&mut self, vault_id: &str) -> bool {
-        if let Some(old) = self.contexts.remove(vault_id) {
+        let mut changed = false;
+        for slot in self.slots_of(vault_id) {
+            changed |= self.forget_slot(&slot);
+        }
+        changed
+    }
+
+    /// Forget one route: its context, its prepared answers, and its push handle. Returns
+    /// whether [`PUSH_FILE`] changed.
+    fn forget_slot(&mut self, slot: &str) -> bool {
+        if let Some(old) = self.contexts.remove(slot) {
             old.member.close();
         }
-        let handle = self.push_handles.remove(vault_id).is_some();
-        self.push_clear.remove(vault_id) || handle
+        self.access_prepared.retain(|(held, _), _| held != slot);
+        self.credential_prepared.retain(|(held, _), _| held != slot);
+        let handle = self.push_handles.remove(slot).is_some();
+        self.push_clear.remove(slot) || handle
     }
 
     /// Whether the hosted relay ended the free paths of the team of `member`.
@@ -350,7 +438,7 @@ impl State {
             .any(|context| !context.keys.is_removed() && self.is_ended(&context.member))
     }
 
-    /// The vaults whose context holds `qid`.
+    /// The slots whose context holds `qid`.
     fn owners(&self, qid: &str) -> Vec<String> {
         self.contexts
             .iter()
@@ -413,6 +501,8 @@ impl Selected {
 
 /// The device, the keys, and the vault of one context, for one call.
 struct Using {
+    /// The slot of the context.
+    slot: String,
     vault_id: String,
     member: Arc<RelayMember>,
     keys: Arc<Keys>,
@@ -591,6 +681,18 @@ struct VaultOut {
     status: StatusOut,
     /// The code of the last failed relay call of this vault, until one works.
     error: Option<&'static str>,
+    /// The other Macs that serve their own requests. Absent without one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    macs: Vec<QueueOut>,
+}
+
+/// The queue of another Mac, beside the primary route of its vault.
+#[derive(Serialize)]
+struct QueueOut {
+    team_id: String,
+    mac_name: String,
+    /// The code of the last failed call to this Mac, until one works.
+    error: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -599,6 +701,12 @@ struct QuestionOut {
     /// The vault whose questions team carries the question; an answer goes to it.
     vault_id: String,
     vault_name: String,
+    /// The team that carries it: an answer names it, because two Macs of one vault can have a
+    /// question with this ID.
+    team_id: String,
+    /// The team is the own queue of the asking Mac, not the primary route of the vault.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    own_queue: bool,
     /// `open`, `settled`, or `expired`.
     state: &'static str,
     /// The asking Mac: the card's name when the card opens, else the relay's.
@@ -771,6 +879,8 @@ struct Qid {
     qid: String,
     #[serde(default)]
     vault_id: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -782,6 +892,10 @@ struct AnswerIn {
     /// context holds `qid`.
     #[serde(default)]
     vault_id: Option<String>,
+    /// The team of the question (`Question.team_id`). Without it, the one route that holds
+    /// `qid`; two of them are an error.
+    #[serde(default)]
+    team_id: Option<String>,
     kind: String,
     #[serde(default)]
     action: Option<String>,
@@ -821,7 +935,7 @@ pub(super) fn ended_answer(status: u16, code: &str) -> bool {
 fn no_questions() -> CoreError {
     CoreError::new(
         "no_questions",
-        "Questions through the relay are off for this vault. Turn them on on the Mac, then connect this iPhone.",
+        "Requests are off for this vault on this device. Turn them on in Settings > Devices.",
     )
 }
 
@@ -933,17 +1047,29 @@ fn call_error(error: RelayCallError) -> CoreError {
     }
 }
 
+/// The error of an answer that `member` could not deliver. A pinned address is the node of a Mac,
+/// reached directly or through Apassy Connect: its texts name no relay. A hosted relay keeps its
+/// own words. The code is the same for both.
+fn answer_error(member: &RelayMember, error: CoreError) -> CoreError {
+    if member.url().pin().is_some() {
+        requests::without_relay(error)
+    } else {
+        error
+    }
+}
+
 /// The membership that carries the questions of `vault`: the one with the purpose
-/// `questions`, else the relay sync membership.
+/// `questions`, else the relay sync membership. A sync row without a private key is a vault
+/// store of an Apassy Connect account (`key_source=account`): it carries no questions.
 fn questions_membership(vault: &Vault) -> CoreResult<Option<RelayMembership>> {
     let mut memberships = vault.relay_memberships()?;
     let at = memberships
         .iter()
         .position(|m| m.purposes.contains(&MembershipPurpose::Questions))
         .or_else(|| {
-            memberships
-                .iter()
-                .position(|m| m.purposes.contains(&MembershipPurpose::Sync))
+            memberships.iter().position(|m| {
+                m.purposes.contains(&MembershipPurpose::Sync) && !m.key_pkcs8.is_empty()
+            })
         });
     Ok(at.map(|at| memberships.swap_remove(at)))
 }
@@ -1206,16 +1332,27 @@ pub(super) fn not_open(known: bool) -> CoreError {
 }
 
 /// The membership of the questions team of `vault` and what the checks need, or None
-/// when the vault has no questions team.
-fn read_keys(vault: &Vault) -> CoreResult<Option<(RelayMembership, Keys)>> {
+/// when the vault has no questions team. `role`: a watch knows only the devices of its last
+/// handoff.
+fn read_keys(vault: &Vault, role: Role) -> CoreResult<Option<(RelayMembership, Keys)>> {
     let Some(membership) = questions_membership(vault)? else {
         return Ok(None);
     };
+    let own = own_device(vault, &membership.public_key)?;
+    // The owner turned the requests of this device off (connect-requests-v1 section 9): the
+    // vault keeps its keys and its row, and this device asks the relay nothing.
+    if requests::turned_off(vault, own.as_ref())? {
+        return Ok(None);
+    }
+    let mut devices = vault.trusted_devices()?;
+    if role == Role::Watch {
+        mac_queues::only_handed(vault, &mut devices)?;
+    }
     let keys = Keys {
         vault_identity: vault.sync_identity()?.vault_id,
-        own: own_device(vault, &membership.public_key)?,
+        own,
         removed: vault.trusted_key_removed(&membership.public_key)?,
-        devices: vault.trusted_devices()?,
+        devices,
         key: question_key(vault)?,
         team_id: membership.team_id.clone(),
         device_id: membership.device_id,
@@ -1251,7 +1388,7 @@ fn settle_out(settle: envelope::Settle) -> SettleOut {
 
 /// The question of `record` in the list, with its card when every check passed.
 fn question_out(
-    vault_id: &str,
+    slot: &str,
     vault_name: &str,
     keys: &Keys,
     record: &Record,
@@ -1263,8 +1400,10 @@ fn question_out(
     };
     QuestionOut {
         qid: record.qid.clone(),
-        vault_id: vault_id.to_owned(),
+        vault_id: vault_of(slot).to_owned(),
         vault_name: vault_name.to_owned(),
+        team_id: keys.team_id.clone(),
+        own_queue: queue_team(slot).is_some(),
         state: state_of(record, at),
         asker_name: card.as_ref().map_or_else(
             || envelope::shown(&record.from_device_name, SHOWN_NAME),
@@ -1283,6 +1422,29 @@ fn question_out(
         },
         settle: keys.settle(record).map(settle_out),
         answered: record.answered,
+    }
+}
+
+/// Wait for the `open` reads that run. Once one worked, the others get [`SLOW_MAC`] more, and
+/// then `cancel` ends them.
+fn leave_the_slow(finished: &std::sync::mpsc::Receiver<bool>, mut open: usize, cancel: &Cancel) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut end: Option<Instant> = None;
+    while open > 0 {
+        let next = match end {
+            None => finished.recv().map_err(RecvTimeoutError::from),
+            Some(end) => finished.recv_timeout(end.saturating_duration_since(Instant::now())),
+        };
+        match next {
+            Ok(worked) => {
+                open -= 1;
+                if worked && end.is_none() {
+                    end = Some(Instant::now() + SLOW_MAC);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => return cancel.close(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -1416,7 +1578,7 @@ impl Core {
                 let mut state = guard(&self.questions);
                 let context = state
                     .contexts
-                    .get_mut(&vault_id)
+                    .get(&vault_id)
                     .filter(|context| !context.keys.is_removed())
                     .ok_or_else(CoreError::locked)?;
                 let journal = self.history_load_context(&vault_id, context, now())?;
@@ -1432,7 +1594,11 @@ impl Core {
                 }
                 self.clear_access_history(&vault_id)?;
                 super::request_history::remove(&self.paths.data_dir, &vault_id)?;
-                context.history_error = false;
+                for (slot, context) in &mut state.contexts {
+                    if vault_of(slot) == vault_id {
+                        context.history_error = false;
+                    }
+                }
                 Ok(ok(&Empty {}))
             }
             "questions_wait" => {
@@ -1457,8 +1623,16 @@ impl Core {
                 Ok(ok(&self.questions_unlock(&vault_id, passphrase.expose())?))
             }
             "question_open" => {
-                let Qid { qid, vault_id } = params(request)?;
-                Ok(ok(&self.question_open(&qid, vault_id.as_deref())?))
+                let Qid {
+                    qid,
+                    vault_id,
+                    team_id,
+                } = params(request)?;
+                Ok(ok(&self.question_open(
+                    &qid,
+                    vault_id.as_deref(),
+                    team_id.as_deref(),
+                )?))
             }
             "question_answer_string" => {
                 let answer: AnswerIn = params(request)?;
@@ -1617,16 +1791,51 @@ impl Core {
         let Some(vault_id) = guard(&self.list).selected.clone() else {
             return Ok(());
         };
-        let read = read_keys(vault)?;
+        let read = read_keys(vault, self.role)?;
+        // Before the mutex of the questions: the account is a file.
+        let queues = match &read {
+            Some((_, keys)) => self.read_queues(vault, keys),
+            None => Vec::new(),
+        };
         let mut state = guard(&self.questions);
         match read {
             Some((membership, keys)) => {
                 let migration = self.migrate_history_before_capture(&mut state, &vault_id, &keys);
-                state.keep(&vault_id, keys, &membership.public_key, migration, || {
-                    self.transport.member(&membership)
-                })
+                state.keep(&vault_id, keys, &membership, migration.clone(), || {
+                    Ok(self.transport.member(&membership)?)
+                })?;
+                if self.keep_queues(&mut state, &vault_id, queues, migration.as_ref()) {
+                    self.save_push(&state);
+                }
+                Ok(())
             }
             None => {
+                // The requests went off, or the team went: a team that this device is still in
+                // drops its push at the next read (`retry_leftovers`), and so do the queues of
+                // the other Macs.
+                let still_in = questions_membership(vault)?.is_some_and(|member| {
+                    state
+                        .contexts
+                        .get(&vault_id)
+                        .is_some_and(|context| context.member.team_id() == member.team_id)
+                });
+                if still_in {
+                    for slot in state.slots_of(&vault_id) {
+                        let Some(context) = state.contexts.remove(&slot) else {
+                            continue;
+                        };
+                        let handle = state.push_route(&slot, &context.member, self.push_kind())
+                            == push_gateway::Route::Handle;
+                        state.leftovers.push(Leftover {
+                            member: context.member,
+                            token: true,
+                            handle,
+                            leave: None,
+                            queue: queue_team(&slot).is_some(),
+                            again: None,
+                        });
+                    }
+                }
                 if state.forget(&vault_id) {
                     self.save_push(&state);
                 }
@@ -1637,6 +1846,7 @@ impl Core {
 
     /// The selected vault, with its context read again from it while it is unlocked.
     fn questions_refresh(&self) -> CoreResult<Selected> {
+        self.end_queues_of_another_account();
         let slot = guard(&self.vault);
         let selected = guard(&self.list).selected.clone();
         let Some(id) = selected else {
@@ -1661,6 +1871,7 @@ impl Core {
             .contexts
             .get(id)
             .map(|context| Using {
+                slot: id.to_owned(),
                 vault_id: id.to_owned(),
                 member: Arc::clone(&context.member),
                 keys: Arc::clone(&context.keys),
@@ -1672,15 +1883,39 @@ impl Core {
         }
     }
 
-    /// The context that answers `qid`: the one that holds it. `vault_id`, when given,
-    /// must name that context: an answer never goes out with the keys of another vault.
-    fn context_for(&self, qid: &str, vault_id: Option<&str>) -> CoreResult<Using> {
+    /// The context at `slot`.
+    fn context_at(&self, slot: &str) -> CoreResult<Using> {
+        guard(&self.questions)
+            .contexts
+            .get(slot)
+            .map(|context| Using {
+                slot: slot.to_owned(),
+                vault_id: vault_of(slot).to_owned(),
+                member: Arc::clone(&context.member),
+                keys: Arc::clone(&context.keys),
+            })
+            .ok_or_else(route_gone)
+    }
+
+    /// The context that answers `qid`: the one that holds it. `vault_id` and `team_id`, when
+    /// given, must name that context: an answer never goes out with the keys of another vault,
+    /// or to another Mac. Without `team_id` two routes with this `qid` are an error, never a
+    /// guess.
+    fn context_for(
+        &self,
+        qid: &str,
+        vault_id: Option<&str>,
+        team_id: Option<&str>,
+    ) -> CoreResult<Using> {
         if let Some(id) = vault_id
             && guard(&self.list).get(id).is_none()
         {
             return Err(not_open(false));
         }
         let selected = self.questions_refresh()?;
+        if let Some(team) = team_id {
+            return self.context_in(qid, vault_id, team, &selected);
+        }
         let mut owners = guard(&self.questions).owners(qid);
         if owners.is_empty() && envelope::valid_qid(qid) {
             let any = !guard(&self.questions).contexts.is_empty();
@@ -1689,25 +1924,76 @@ impl Core {
                 owners = guard(&self.questions).owners(qid);
             }
         }
-        match (vault_id, owners.as_slice()) {
-            (Some(id), owners) if owners.is_empty() || owners.iter().any(|owner| owner == id) => {
-                self.context_of(Some(id), &selected)
+        if let Some(id) = vault_id {
+            let known = !owners.is_empty();
+            owners.retain(|slot| vault_of(slot) == id);
+            if known && owners.is_empty() {
+                return Err(wrong_vault());
             }
-            (Some(_), _) => Err(wrong_vault()),
-            (None, [owner]) => self.context_of(Some(owner), &selected),
+        }
+        match (vault_id, owners.as_slice()) {
+            (_, [owner]) => self.context_at(owner),
+            (Some(id), []) => self.context_of(Some(id), &selected),
             (None, []) => {
                 // A question that no context holds: the context of the selected vault
                 // says why (it expired, or this iPhone was removed), else any context.
                 let first = guard(&self.questions).contexts.keys().next().cloned();
                 match (self.context_of(None, &selected), first) {
-                    (Err(_), Some(first)) => self.context_of(Some(&first), &selected),
+                    (Err(_), Some(first)) => self.context_at(&first),
                     (found, _) => found,
                 }
             }
-            (None, _) => Err(CoreError::invalid(
-                "Two vaults have a question with this ID. Name the vault of the answer.",
+            (None, [first, others @ ..])
+                if others.iter().any(|slot| vault_of(slot) != vault_of(first)) =>
+            {
+                Err(CoreError::invalid(
+                    "Two vaults have a question with this ID. Name the vault of the answer.",
+                ))
+            }
+            _ => Err(CoreError::invalid(
+                "Two Macs have a question with this ID. Name the Mac of the answer.",
             )),
         }
+    }
+
+    /// The context of `team`, with `qid` read from it when it is not there yet. Only that Mac is
+    /// asked: another one with the same `qid`, or one that is away, has no part in it.
+    fn context_in(
+        &self,
+        qid: &str,
+        vault_id: Option<&str>,
+        team: &str,
+        selected: &Selected,
+    ) -> CoreResult<Using> {
+        let slots: Vec<String> = guard(&self.questions)
+            .contexts
+            .iter()
+            .filter(|(slot, context)| {
+                context.keys.team_id == team && vault_id.is_none_or(|id| vault_of(slot) == id)
+            })
+            .map(|(slot, _)| slot.clone())
+            .collect();
+        let using = match slots.as_slice() {
+            [slot] => self.context_at(slot)?,
+            [] => {
+                // Why the vault has no context, else the route is gone.
+                self.context_of(vault_id, selected)?;
+                return Err(route_gone());
+            }
+            _ => {
+                return Err(CoreError::invalid(
+                    "Two vaults have a question with this ID. Name the vault of the answer.",
+                ));
+            }
+        };
+        let known = guard(&self.questions)
+            .contexts
+            .get(&using.slot)
+            .is_some_and(|context| context.records.contains_key(qid));
+        if !known && envelope::valid_qid(qid) && !using.keys.is_removed() {
+            self.fetch_one(&using.slot, &using.member, Duration::ZERO, None)?;
+        }
+        Ok(using)
     }
 
     /// Write [`PUSH_FILE`]. The app and the watch; a failure leaves the old list (the core tries
@@ -1767,7 +2053,7 @@ impl Core {
             });
         }
         let drops = guard(&self.questions).drops;
-        let (read, titles) = {
+        let (read, queues, titles) = {
             let _opening = guard(&self.opening);
             // A removal in between deleted the file.
             if guard(&self.list).get(vault_id).is_none() {
@@ -1778,7 +2064,14 @@ impl Core {
             let read = vault
                 .unlock(passphrase)
                 .map_err(CoreError::from)
-                .and_then(|()| Ok((read_keys(&vault)?, super::feed::item_titles(&vault).ok())));
+                .and_then(|()| {
+                    let read = read_keys(&vault, self.role)?;
+                    let queues = match &read {
+                        Some((_, keys)) => self.read_queues(&vault, keys),
+                        None => Vec::new(),
+                    };
+                    Ok((read, queues, super::feed::item_titles(&vault).ok()))
+                });
             let _ = vault.lock();
             drop(vault);
             read?
@@ -1811,11 +2104,14 @@ impl Core {
             (Some((membership, keys)), Some(member)) => {
                 let migration = self.migrate_history_before_capture(&mut state, vault_id, &keys);
                 let mut member = Some(member);
-                state.keep(vault_id, keys, &membership.public_key, migration, || {
+                state.keep(vault_id, keys, &membership, migration.clone(), || {
                     member
                         .take()
                         .ok_or_else(|| CoreError::internal("The device is missing."))
                 })?;
+                if self.keep_queues(&mut state, vault_id, queues, migration.as_ref()) {
+                    self.save_push(&state);
+                }
                 if let Some(unused) = member {
                     unused.close();
                 }
@@ -1840,52 +2136,75 @@ impl Core {
     /// `remove_vault` of `vault_id`, before the drop of every context: the questions team
     /// of the vault drops the push token of this iPhone, and a notifications-only team
     /// drops this device, with the relay key of its context while it is in memory (the
-    /// vault was open in this session). `left_team`: the team that this device left
-    /// already (the relay sync team). Returns what failed, for [`Self::questions_park`].
-    pub(super) fn questions_leave(
-        &self,
-        vault_id: &str,
-        left_team: Option<&str>,
-    ) -> Option<Leftover> {
+    /// vault was open in this session). The queues of the other Macs drop this device too.
+    /// `left_team`: the team that this device left already (the relay sync team). Returns
+    /// what failed, for [`Self::questions_park`].
+    pub(super) fn questions_leave(&self, vault_id: &str, left_team: Option<&str>) -> Vec<Leftover> {
         // The selected vault, open: its context as the vault holds it now.
         let _ = self.questions_refresh();
-        // Out of the contexts, so the drop of the removal does not end its device.
-        let context = guard(&self.questions).contexts.remove(vault_id)?;
-        let keys = context.keys;
-        // A removed iPhone is no device of that team any more, and a device that left
-        // gets no push.
-        if keys.is_removed() || left_team == Some(keys.team_id.as_str()) {
-            context.member.close();
-            return None;
+        let mut leaving = Vec::new();
+        {
+            // Out of the contexts, so the drop of the removal does not end their devices.
+            let mut state = guard(&self.questions);
+            for slot in state.slots_of(vault_id) {
+                let Some(context) = state.contexts.remove(&slot) else {
+                    continue;
+                };
+                let keys = context.keys;
+                // A removed iPhone is no device of that team any more, and a device that left
+                // gets no push.
+                if keys.is_removed() || left_team == Some(keys.team_id.as_str()) {
+                    context.member.close();
+                    continue;
+                }
+                let handle = state.push_route(&slot, &context.member, self.push_kind())
+                    == push_gateway::Route::Handle;
+                leaving.push(Leftover {
+                    member: context.member,
+                    token: true,
+                    handle,
+                    leave: keys.questions_only.then_some(keys.device_id),
+                    queue: queue_team(&slot).is_some(),
+                    again: None,
+                });
+            }
         }
-        let handle = guard(&self.questions).push_route(vault_id, &context.member, self.push_kind())
-            == push_gateway::Route::Handle;
-        let mut leftover = Leftover {
-            member: context.member,
-            token: true,
-            handle,
-            leave: keys.questions_only.then_some(keys.device_id),
-        };
-        Self::leave_team(&mut leftover);
-        if leftover.done() {
+        Self::leave_teams(&mut leaving);
+        let (done, open): (Vec<_>, Vec<_>) = leaving.into_iter().partition(Leftover::done);
+        for leftover in done {
             leftover.member.close();
-            None
-        } else {
-            Some(leftover)
         }
+        open
     }
 
     /// Keep what a removal could not take away, until a lock or a suspend. Called after
     /// the drop of the removal.
-    pub(super) fn questions_park(&self, leftover: Option<Leftover>) {
-        if let Some(leftover) = leftover {
-            guard(&self.questions).leftovers.push(leftover);
+    pub(super) fn questions_park(&self, leftovers: Vec<Leftover>) {
+        guard(&self.questions).leftovers.extend(leftovers);
+    }
+
+    /// [`Self::leave_team`] of each at the same time: a Mac that is away holds back no other.
+    fn leave_teams(leftovers: &mut [Leftover]) {
+        let at = Instant::now();
+        let mut due: Vec<&mut Leftover> = leftovers
+            .iter_mut()
+            .filter(|leftover| leftover.again.is_none_or(|again| again <= at))
+            .collect();
+        if let [leftover] = due.as_mut_slice() {
+            Self::leave_team(leftover);
+            return;
         }
+        std::thread::scope(|scope| {
+            for leftover in due {
+                scope.spawn(move || Self::leave_team(leftover));
+            }
+        });
     }
 
     /// `DELETE /v1/push/token` (or `/v1/push/handle`), then `DELETE /v1/devices/{id}` of a notifications-only
     /// team. A failure stays for the next try.
     fn leave_team(leftover: &mut Leftover) {
+        leftover.again = leftover.queue.then(|| Instant::now() + LEFTOVER_PAUSE);
         // A team that the hosted relay ended sends no push any more: nothing to take off.
         if leftover.token
             && match Self::delete_push(&leftover.member, leftover.handle) {
@@ -1917,9 +2236,7 @@ impl Core {
         if leftovers.is_empty() {
             return;
         }
-        for leftover in &mut leftovers {
-            Self::leave_team(leftover);
-        }
+        Self::leave_teams(&mut leftovers);
         let (done, open): (Vec<_>, Vec<_>) = leftovers.into_iter().partition(Leftover::done);
         let mut state = guard(&self.questions);
         // A lock in between took no leftover: they end here.
@@ -1937,7 +2254,14 @@ impl Core {
 
     // ---- Reading the questions. ----
 
-    /// The contexts that ask the relay: all but those of a removed iPhone.
+    /// [`Self::fetch_targets`] without the queues of the other Macs.
+    pub(super) fn primary_targets(&self) -> Vec<(String, Arc<RelayMember>)> {
+        let mut targets = self.fetch_targets();
+        targets.retain(|(slot, _)| queue_team(slot).is_none());
+        targets
+    }
+
+    /// The contexts that ask the relay, by slot: all but those of a removed iPhone.
     pub(super) fn fetch_targets(&self) -> Vec<(String, Arc<RelayMember>)> {
         let state = guard(&self.questions);
         state
@@ -1963,8 +2287,9 @@ impl Core {
 
     /// Read the questions of every context: `GET /v1/questions` from its last sequence,
     /// with a long poll of `wait`. With `early`, the first context with news ends the
-    /// long polls of the others. Returns whether any came; an error only when every
-    /// context failed.
+    /// long polls of the others. Without a long poll, a Mac that does not answer
+    /// [`SLOW_MAC`] after another one did is left out of this read. Returns whether any
+    /// came; an error only when every context failed.
     fn questions_fetch(&self, wait: Duration, early: bool) -> CoreResult<bool> {
         self.retry_leftovers();
         let targets = self.fetch_targets();
@@ -1981,23 +2306,35 @@ impl Core {
                 let cancel = Arc::new(Cancel::default());
                 guard(&self.questions).waits.push(Arc::clone(&cancel));
                 let results = std::thread::scope(|scope| {
+                    let (done, finished) = std::sync::mpsc::channel();
                     let running: Vec<_> = targets
                         .iter()
                         .map(|(id, member)| {
                             let cancel = &cancel;
+                            let done = done.clone();
                             scope.spawn(move || {
                                 let result = self.fetch_one(id, member, wait, Some(cancel));
+                                let _ = done.send(result.is_ok());
                                 if early && matches!(result, Ok(true)) {
                                     cancel.close();
                                 }
                                 match result {
                                     // Ended by the news of another context.
-                                    Err(_) if cancel.is_closed() => Ok(false),
+                                    Err(_) if early && cancel.is_closed() => Ok(false),
+                                    // Too slow beside another Mac. (A lock closes it too: the
+                                    // caller sees that by the drops.)
+                                    Err(_) if cancel.is_closed() => {
+                                        Err(SyncError::RelayUnreachable.into())
+                                    }
                                     other => other,
                                 }
                             })
                         })
                         .collect();
+                    drop(done);
+                    if wait.is_zero() {
+                        leave_the_slow(&finished, running.len(), &cancel);
+                    }
                     running
                         .into_iter()
                         .zip(&targets)
@@ -2078,24 +2415,51 @@ impl Core {
         Ok(false)
     }
 
-    /// The questions of one context, as [`Self::questions_fetch`]. A push token change
-    /// that the team still needs goes first.
+    /// The questions of the context at `slot`, as [`Self::questions_fetch`]. A push token
+    /// change that the team still needs goes first. Beside other contexts it goes after a read
+    /// that worked: `cancel` does not end it, so a Mac that is away would hold back the others.
     fn fetch_one(
         &self,
-        vault_id: &str,
+        slot: &str,
         member: &Arc<RelayMember>,
         wait: Duration,
         cancel: Option<&Cancel>,
     ) -> CoreResult<bool> {
-        self.push_due(vault_id, member);
+        let mut read = false;
+        let read_first = cancel.is_some() || queue_team(slot).is_some();
+        if read_first {
+            let due = guard(&self.questions)
+                .context_mut(slot, member)?
+                .push_due
+                .is_some();
+            if !due {
+                return self.read_one(slot, member, wait, cancel);
+            }
+            read = self.read_one(slot, member, Duration::ZERO, cancel)?;
+        }
+        self.push_due(slot, member);
         // The push change found the end of the free paths: no read follows it.
         if guard(&self.questions).is_ended(member) {
             return Err(relay_ended());
         }
+        if read_first && (read || wait.is_zero()) {
+            return Ok(read);
+        }
+        self.read_one(slot, member, wait, cancel)
+    }
+
+    fn read_one(
+        &self,
+        slot: &str,
+        member: &Arc<RelayMember>,
+        wait: Duration,
+        cancel: Option<&Cancel>,
+    ) -> CoreResult<bool> {
+        let (vault_id, team) = (vault_of(slot), queue_team(slot));
         let mut changed = false;
         let mut wait = wait;
         for _ in 0..MAX_PAGES {
-            let since = guard(&self.questions).context_mut(vault_id, member)?.since;
+            let since = guard(&self.questions).context_mut(slot, member)?.since;
             let seconds = wait.as_secs();
             let path = if seconds > 0 {
                 format!("/v1/questions?since={since}&wait={seconds}")
@@ -2110,7 +2474,7 @@ impl Core {
             let more = answer.questions.len() >= 100;
             let mut state = guard(&self.questions);
             // A close or another membership in between: this answer is of the old one.
-            let context = state.context_mut(vault_id, member)?;
+            let context = state.context_mut(slot, member)?;
             if answer.seq < since {
                 // A relay restored from a backup: read everything again.
                 context.since = 0;
@@ -2148,7 +2512,8 @@ impl Core {
                             &card,
                             record.expires_at,
                             now(),
-                        ),
+                        )
+                        .of_queue(team),
                         context.keys.settle(&record),
                     ));
                 }
@@ -2168,7 +2533,8 @@ impl Core {
                     // Delivery survives a lock/restart, but only for the same verified digest.
                     for record in context.records.values_mut() {
                         if let Ok(card) = context.keys.open(record)
-                            && let Some(kind) = journal.answered(&record.qid, &card.digest)
+                            && let Some(kind) =
+                                journal.answered((team, record.qid.as_str()), &card.digest)
                         {
                             record.answered = Some(kind);
                         }
@@ -2212,7 +2578,14 @@ impl Core {
             .map(|entry| (entry.id.clone(), entry.name.clone()))
             .collect();
         // The cards open without the mutex.
-        type Snapshot = (String, Arc<Keys>, Vec<Record>, Option<&'static str>, bool);
+        type Snapshot = (
+            String,
+            Arc<Keys>,
+            Vec<Record>,
+            Option<&'static str>,
+            bool,
+            Option<String>,
+        );
         let copies: Vec<Snapshot> = {
             let state = guard(&self.questions);
             state
@@ -2230,16 +2603,36 @@ impl Core {
                             context.error
                         },
                         ended,
+                        context.queue.as_ref().map(|queue| queue.mac_name.clone()),
                     )
                 })
                 .collect()
         };
         let at = now();
         let mut status = StatusOut::off();
-        let mut vaults = Vec::new();
+        let mut vaults: Vec<VaultOut> = Vec::new();
         let mut questions = Vec::new();
-        for (id, keys, records, error, ended) in copies {
-            let name = names.get(&id).cloned().unwrap_or_default();
+        for (id, keys, records, error, ended, mac_name) in copies {
+            let name = names.get(vault_of(&id)).cloned().unwrap_or_default();
+            // The queue of another Mac is no vault of its own.
+            if let Some(mac_name) = mac_name {
+                questions.extend(
+                    records
+                        .iter()
+                        .map(|record| question_out(&id, &name, &keys, record, at)),
+                );
+                if let Some(vault) = vaults
+                    .iter_mut()
+                    .find(|vault| vault.vault_id == vault_of(&id))
+                {
+                    vault.macs.push(QueueOut {
+                        team_id: keys.team_id.clone(),
+                        mac_name: envelope::shown(&mac_name, SHOWN_NAME),
+                        error,
+                    });
+                }
+                continue;
+            }
             let is_selected = selected.id() == Some(id.as_str());
             if is_selected {
                 status = StatusOut::of(&keys, ended);
@@ -2257,6 +2650,7 @@ impl Core {
                 selected: is_selected,
                 status: StatusOut::of(&keys, ended),
                 error,
+                macs: Vec::new(),
                 vault_name: name,
                 vault_id: id,
             });
@@ -2290,8 +2684,11 @@ impl Core {
                     error = Some("history_storage_unavailable");
                 } else if !context.keys.is_removed() {
                     if let Some((key_id, key)) = &context.keys.key {
+                        let failed = state.contexts.iter().any(|(slot, context)| {
+                            vault_of(slot) == vault.id && context.history_error
+                        });
                         match self.history_load_context(&vault.id, context, now()) {
-                            Ok(journal) if !context.history_error => {
+                            Ok(journal) if !failed => {
                                 // Persist pruning so expired ciphertext is removed as well.
                                 if self.history_save(&vault.id, key_id, key, &journal).is_ok() {
                                     availability = "available";
@@ -2327,13 +2724,13 @@ impl Core {
         let record = |core: &Self| {
             guard(&core.questions)
                 .contexts
-                .get(&using.vault_id)
+                .get(&using.slot)
                 .filter(|context| Arc::ptr_eq(&context.member, &using.member))
                 .and_then(|context| context.records.get(qid).cloned())
         };
         let mut found = record(self);
         if found.is_none() && !using.keys.is_removed() {
-            self.fetch_one(&using.vault_id, &using.member, Duration::ZERO, None)?;
+            self.fetch_one(&using.slot, &using.member, Duration::ZERO, None)?;
             found = record(self);
         }
         let record = found.ok_or_else(|| CoreError::new("expired", "This question expired."))?;
@@ -2351,8 +2748,13 @@ impl Core {
         Ok((record, card))
     }
 
-    fn question_open(&self, qid: &str, vault_id: Option<&str>) -> CoreResult<QuestionOut> {
-        let using = self.context_for(qid, vault_id)?;
+    fn question_open(
+        &self,
+        qid: &str,
+        vault_id: Option<&str>,
+        team_id: Option<&str>,
+    ) -> CoreResult<QuestionOut> {
+        let using = self.context_for(qid, vault_id, team_id)?;
         let (record, card) = self.opened_any(qid, &using)?;
         let vault_name = guard(&self.list)
             .get(&using.vault_id)
@@ -2360,6 +2762,8 @@ impl Core {
             .unwrap_or_default();
         Ok(QuestionOut {
             qid: record.qid.clone(),
+            team_id: using.keys.team_id.clone(),
+            own_queue: queue_team(&using.slot).is_some(),
             vault_id: using.vault_id,
             vault_name,
             state: "open",
@@ -2384,7 +2788,11 @@ impl Core {
 
     /// The answer string of `answer` at `time`, checked against the card.
     fn prepare_answer(&self, answer: &AnswerIn, time: u64) -> CoreResult<(Prepared, Readied)> {
-        let using = self.context_for(&answer.qid, answer.vault_id.as_deref())?;
+        let using = self.context_for(
+            &answer.qid,
+            answer.vault_id.as_deref(),
+            answer.team_id.as_deref(),
+        )?;
         let own = using.keys.own_row_as(self.role)?;
         let (record, card) = match self.opened_any(&answer.qid, &using)? {
             (record, AnyCard::Run(card)) => (record, *card),
@@ -2406,12 +2814,13 @@ impl Core {
         .map_err(CoreError::invalid)?;
         if self.request_history_enabled || self.request_history_required {
             let mut state = guard(&self.questions);
-            let context = state.context_mut(&using.vault_id, &using.member)?;
+            let context = state.context_mut(&using.slot, &using.member)?;
             if context.keys.is_removed() {
                 return Err(removed());
             }
             let journal = self.history_load_context(&using.vault_id, context, now())?;
-            if !journal.permits_answer(&record.qid, &card.digest, &choice, time) {
+            let place = (queue_team(&using.slot), record.qid.as_str());
+            if !journal.permits_answer(place, &card.digest, &choice, time) {
                 return Err(CoreError::new(
                     "already_answered",
                     "An answer was already sent. Wait for confirmation from the Mac.",
@@ -2549,7 +2958,7 @@ impl Core {
         if plaintext.len() > envelope::MAX_ANSWER_BYTES {
             return Err(CoreError::new(
                 "too_large",
-                "The answer is too large for the relay.",
+                "The answer is too large to send.",
             ));
         }
         let mut nonce = [0u8; 12];
@@ -2563,10 +2972,11 @@ impl Core {
             "nonce": encode_b64u(&nonce),
             "ciphertext": encode_b64u(&sealed),
         });
+        self.still_holds(&ready.using)?;
         // One answer per connect card from this iPhone: the first one goes to the node.
         {
             let mut state = guard(&self.questions);
-            let context = state.context_mut(&ready.using.vault_id, member)?;
+            let context = state.context_mut(&ready.using.slot, member)?;
             if context.keys.is_removed() {
                 return Err(removed());
             }
@@ -2582,16 +2992,18 @@ impl Core {
             }
         }
         let path = format!("/v1/questions/{}/answers", ready.record.qid);
-        let result = member.call_answer_once(&path, &body).map_err(call_error)?;
+        let result = member
+            .call_answer_once(&path, &body)
+            .map_err(|error| answer_error(member, call_error(error)))?;
         #[derive(Deserialize)]
         struct Posted {
             id: u64,
             at: u64,
         }
         let posted: Posted = serde_json::from_value(result)
-            .map_err(|_| CoreError::from(SyncError::RelayUnreachable))?;
+            .map_err(|_| answer_error(member, SyncError::RelayUnreachable.into()))?;
         let kind = ready.choice.kind();
-        if let Ok(context) = guard(&self.questions).context_mut(&ready.using.vault_id, member)
+        if let Ok(context) = guard(&self.questions).context_mut(&ready.using.slot, member)
             && let Some(record) = context.records.get_mut(&ready.record.qid)
         {
             record.answered = Some(kind);
@@ -2604,8 +3016,12 @@ impl Core {
     }
 
     fn question_answer(&self, answer: &AnswerIn) -> CoreResult<Sent> {
-        let using = self.context_for(&answer.qid, answer.vault_id.as_deref())?;
-        let bound_vault_id = using.vault_id;
+        let using = self.context_for(
+            &answer.qid,
+            answer.vault_id.as_deref(),
+            answer.team_id.as_deref(),
+        )?;
+        let (bound_vault_id, bound_slot) = (using.vault_id, using.slot);
         let sending = {
             let mut active = guard(&self.question_sending);
             active.retain(|_, value| value.strong_count() > 0);
@@ -2641,13 +3057,13 @@ impl Core {
         let ready = match ready {
             Readied::Run(ready) => ready,
             Readied::Connect(ready) => {
-                if ready.using.vault_id != bound_vault_id {
+                if ready.using.slot != bound_slot {
                     return Err(wrong_vault());
                 }
                 return self.send_connect(answer, time, prepared, ready);
             }
         };
-        if ready.using.vault_id != bound_vault_id {
+        if ready.using.slot != bound_slot {
             return Err(wrong_vault());
         }
         let member = &ready.using.member;
@@ -2690,7 +3106,7 @@ impl Core {
         if plaintext.len() > envelope::MAX_ANSWER_BYTES {
             return Err(CoreError::new(
                 "too_large",
-                "The answer is too large for the relay.",
+                "The answer is too large to send.",
             ));
         }
         let mut nonce = [0u8; 12];
@@ -2704,25 +3120,29 @@ impl Core {
             "nonce": encode_b64u(&nonce),
             "ciphertext": encode_b64u(&sealed),
         });
+        // The trust, the switch, and the address of now, not those of the preparation.
+        self.still_holds(&ready.using)?;
+        let team = queue_team(&ready.using.slot);
+        let place = (team, ready.record.qid.as_str());
         let path = format!("/v1/questions/{}/answers", ready.record.qid);
         let mut fresh_intent = false;
         if self.request_history_enabled || self.request_history_required {
             // Persist intent before POST. A lock during the network call cannot erase the
             // duplicate-answer guard, and a late success never recreates a removed journal.
             let mut state = guard(&self.questions);
-            let context = state.context_mut(&ready.using.vault_id, member)?;
+            let context = state.context_mut(&ready.using.slot, member)?;
             if context.keys.is_removed() {
                 return Err(removed());
             }
             let mut journal = self.history_load_context(&ready.using.vault_id, context, now())?;
             // Another concurrent answer may have persisted its intent after preparation.
-            if !journal.permits_answer(&ready.record.qid, &ready.digest, &ready.choice, time) {
+            if !journal.permits_answer(place, &ready.digest, &ready.choice, time) {
                 return Err(CoreError::new(
                     "already_answered",
                     "An answer was already sent. Wait for confirmation from the Mac.",
                 ));
             }
-            fresh_intent = journal.answered(&ready.record.qid, &ready.digest).is_none();
+            fresh_intent = journal.answered(place, &ready.digest).is_none();
             let card = keys.open(&ready.record).map_err(unreadable)?;
             journal.observe(
                 super::request_history::Entry::observed(
@@ -2730,17 +3150,18 @@ impl Core {
                     &card,
                     ready.record.expires_at,
                     now(),
-                ),
+                )
+                .of_queue(team),
                 None,
             );
-            if !journal.attempt(&ready.record.qid, &ready.digest, &ready.choice, now(), time) {
+            if !journal.attempt(place, &ready.digest, &ready.choice, now(), time) {
                 return Err(CoreError::new(
                     "history_full",
                     "Wait for pending requests to finish before answering another request.",
                 ));
             }
             journal.prune(now());
-            if journal.answered(&ready.record.qid, &ready.digest).is_none() {
+            if journal.answered(place, &ready.digest).is_none() {
                 return Err(CoreError::new(
                     "history_full",
                     "This answer could not be saved safely. Refresh the request.",
@@ -2758,17 +3179,12 @@ impl Core {
                 // retry must never erase an earlier accepted/lost-response intent.
                 if fresh_intent && matches!(&error, RelayCallError::Relay { status: 429, .. }) {
                     let mut state = guard(&self.questions);
-                    if let Ok(context) = state.context_mut(&ready.using.vault_id, member)
+                    if let Ok(context) = state.context_mut(&ready.using.slot, member)
                         && !context.keys.is_removed()
                     {
                         let mut journal =
                             self.history_load_context(&ready.using.vault_id, context, now())?;
-                        if journal.reject_fresh_attempt(
-                            &ready.record.qid,
-                            &ready.digest,
-                            &ready.choice,
-                            time,
-                        ) {
+                        if journal.reject_fresh_attempt(place, &ready.digest, &ready.choice, time) {
                             self.history_save(&ready.using.vault_id, key_id, key, &journal)?;
                             if let Some(record) = context.records.get_mut(&ready.record.qid) {
                                 record.answered = None;
@@ -2776,7 +3192,7 @@ impl Core {
                         }
                     }
                 }
-                return Err(call_error(error));
+                return Err(answer_error(member, call_error(error)));
             }
         };
         #[derive(Deserialize)]
@@ -2785,9 +3201,9 @@ impl Core {
             at: u64,
         }
         let posted: Posted = serde_json::from_value(result)
-            .map_err(|_| CoreError::from(SyncError::RelayUnreachable))?;
+            .map_err(|_| answer_error(member, SyncError::RelayUnreachable.into()))?;
         let kind = ready.choice.kind();
-        if let Ok(context) = guard(&self.questions).context_mut(&ready.using.vault_id, member) {
+        if let Ok(context) = guard(&self.questions).context_mut(&ready.using.slot, member) {
             if let Some(record) = context.records.get_mut(&ready.record.qid) {
                 record.answered = Some(kind);
             }
@@ -2805,11 +3221,12 @@ impl Core {
                                 &card,
                                 ready.record.expires_at,
                                 now(),
-                            ),
+                            )
+                            .of_queue(team),
                             None,
                         );
                     }
-                    journal.sent(&ready.record.qid, &ready.digest, posted.at);
+                    journal.sent(place, &ready.digest, posted.at);
                     journal.prune(now());
                     self.history_save(&ready.using.vault_id, key_id, key, &journal)
                 })();
@@ -3099,10 +3516,13 @@ impl Core {
                 self.save_push(&state);
             }
             for context in state.contexts.values_mut() {
-                context.push_due = None;
+                // The queue of another Mac gets it with its next read: one that is away does
+                // not hold back this call.
+                context.push_due = context.queue.is_some().then_some(PushDue::Set);
             }
         }
         let mut targets = self.fetch_targets();
+        targets.retain(|(slot, _)| queue_team(slot).is_none());
         if targets.is_empty() {
             if guard(&self.questions).any_ended() {
                 return Err(relay_ended());
@@ -3160,6 +3580,7 @@ impl Core {
     /// `push_token_clear`: the token (or the handle) leaves the questions team of every
     /// context, and the kept handle is forgotten. Each other vault on this iPhone, and a
     /// team that failed, goes into [`PUSH_FILE`]: its push is cleared when the vault opens.
+    /// The answer names vaults: one is `pending` until each of its Macs dropped the push.
     fn push_token_clear(&self) -> CoreResult<TokenCleared> {
         self.questions_refresh()?;
         let vault_ids: Vec<String> = guard(&self.list)
@@ -3174,9 +3595,17 @@ impl Core {
             for context in state.contexts.values_mut() {
                 context.push_due = None;
             }
+            // The queues of a vault that is not open are known by their handles.
             let without: Vec<String> = vault_ids
                 .into_iter()
-                .filter(|id| !state.contexts.contains_key(id))
+                .chain(
+                    state
+                        .push_handles
+                        .keys()
+                        .filter(|slot| queue_team(slot).is_some())
+                        .cloned(),
+                )
+                .filter(|slot| !state.contexts.contains_key(slot))
                 .collect();
             state.push_clear.extend(without);
             // A removed iPhone is no device of that team any more, and a team that the
@@ -3206,8 +3635,25 @@ impl Core {
             state.push = None;
             targets
         };
-        for (id, member, handle) in targets {
-            match Self::delete_push(&member, handle) {
+        // At the same time: a Mac that is away holds back no other.
+        let results: Vec<CoreResult<()>> = std::thread::scope(|scope| {
+            let running: Vec<_> = targets
+                .iter()
+                .map(|(_, member, handle)| scope.spawn(move || Self::delete_push(member, *handle)))
+                .collect();
+            running
+                .into_iter()
+                .map(|running| {
+                    running.join().unwrap_or_else(|_| {
+                        Err(CoreError::internal(
+                            "The notifications could not be turned off.",
+                        ))
+                    })
+                })
+                .collect()
+        });
+        for ((id, member, _), result) in targets.into_iter().zip(results) {
+            match result {
                 Ok(()) => cleared.push(id),
                 // The hosted relay ended this team: it pushes nothing any more.
                 Err(error) if guard(&self.questions).note_ended(&member, &error) => {
@@ -3228,9 +3674,16 @@ impl Core {
             state.push_handles.remove(id);
         }
         self.save_push(&state);
+        fn vaults<'a>(slots: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+            slots.map(|slot| vault_of(slot).to_owned()).collect()
+        }
+        let pending = vaults(state.push_clear.iter());
         Ok(TokenCleared {
-            cleared,
-            pending: state.push_clear.iter().cloned().collect(),
+            cleared: vaults(cleared.iter())
+                .into_iter()
+                .filter(|id| !pending.contains(id))
+                .collect(),
+            pending: pending.into_iter().collect(),
         })
     }
 
@@ -3543,7 +3996,7 @@ impl Core {
                 }
                 // The new device starts the context of this vault, with its session. The
                 // vault holds the pairing now: a failed read is left to the next one.
-                if let Ok(Some((_, keys))) = read_keys(vault) {
+                if let Ok(Some((_, keys))) = read_keys(vault, self.role) {
                     self.attached(&attaching.vault_id, member, keys);
                 }
                 Ok(())
@@ -3654,11 +4107,22 @@ mod tests {
         {
             let mut state = guard(&core.questions);
             state.put(vault_id, Arc::new(member), keys(7));
+            let membership = RelayMembership {
+                team_id: "t_7k2m5q4x3c".to_owned(),
+                relay_url: "https://relay.example".to_owned(),
+                device_id: 1,
+                public_key: device.public_key().to_vec(),
+                key_pkcs8: device.pkcs8().unwrap().clone(),
+                purposes: [MembershipPurpose::Questions].into_iter().collect(),
+                created_at: 0,
+                pin: None,
+                alt: Vec::new(),
+            };
             state
                 .keep(
                     vault_id,
                     keys(8),
-                    device.public_key(),
+                    &membership,
                     Some(("key-7".into(), Zeroizing::new(vec![7; 32]))),
                     || Err(CoreError::internal("Unexpected new membership.")),
                 )
@@ -3693,6 +4157,55 @@ mod tests {
             call_error(RelayCallError::Unreachable).code,
             "relay_unreachable"
         );
+    }
+
+    /// An answer to the node of a Mac fails without a word about a relay, and with the code that
+    /// the app decides by. An answer through a hosted relay keeps the words of the relay.
+    #[test]
+    fn an_answer_to_a_mac_names_no_relay() {
+        let device = apassy::sync::DeviceKey::generate().unwrap();
+        let member = |pin: Option<String>| {
+            RelayMember::from_membership(&RelayMembership {
+                team_id: "t_7k2m5q4x3c".to_owned(),
+                relay_url: "https://127.0.0.1:9444".to_owned(),
+                device_id: 1,
+                public_key: device.public_key().to_vec(),
+                key_pkcs8: device.pkcs8().unwrap().clone(),
+                purposes: [MembershipPurpose::Questions].into_iter().collect(),
+                created_at: 0,
+                pin,
+                alt: Vec::new(),
+            })
+            .unwrap()
+        };
+        let node = member(Some(
+            apassy::sync::Pin::of_certificate(b"synthetic node").text(),
+        ));
+        let hosted = member(None);
+        let refusal = |status, code: &str| {
+            call_error(RelayCallError::Relay {
+                status,
+                code: code.to_owned(),
+            })
+        };
+        for error in [
+            call_error(RelayCallError::Unreachable),
+            refusal(400, "invalid_request"),
+            refusal(401, "unauthorized"),
+            refusal(409, "question_settled"),
+            refusal(413, "too_large"),
+            refusal(429, "rate_limited"),
+            refusal(503, "busy"),
+        ] {
+            let shown = answer_error(&node, error.clone());
+            assert_eq!(shown.code, error.code);
+            assert!(
+                !shown.message.to_ascii_lowercase().contains("relay"),
+                "{shown}"
+            );
+            assert_eq!(answer_error(&hosted, error.clone()), error);
+        }
+        assert!(!no_questions().message.contains("relay"));
     }
 
     /// The keys of a context of team `t_7k2m5q4x3c` with the contract question key and the

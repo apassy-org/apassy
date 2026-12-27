@@ -3,6 +3,8 @@ import Observation
 
 public enum AccountSheet: String, Identifiable, Sendable {
     case create, join, recover, plans, portal, signOut = "sign_out", newCode = "new_code", delete, forget
+    /// `BackupsModel` does its work. It has no account flow.
+    case backups
 
     public var id: String { rawValue }
 }

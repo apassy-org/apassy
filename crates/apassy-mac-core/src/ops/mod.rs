@@ -15,6 +15,7 @@ macro_rules! stateless_domain {
 }
 
 mod agents;
+mod backups;
 mod cards;
 mod connect;
 mod devices;
@@ -49,6 +50,8 @@ type Result<T> = std::result::Result<T, Error>;
 pub(super) struct Error {
     code: &'static str,
     message: String,
+    /// Only on the wire when it is there: why, as a word (devices.md, `no_route`).
+    reason: Option<&'static str>,
 }
 
 impl Error {
@@ -56,7 +59,13 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
+    }
+
+    fn because(mut self, reason: Option<&'static str>) -> Self {
+        self.reason = reason;
+        self
     }
 
     pub(super) fn internal() -> Self {
@@ -167,6 +176,7 @@ macro_rules! domains {
                 self.vault_transfer.cancel();
                 self.multi_vault.stop();
                 self.connect.cancel();
+                self.backups.cancel();
                 self.devices.cancel();
             }
         }
@@ -195,6 +205,7 @@ domains!(
     settings,
     sharing,
     connect,
+    backups,
     notices,
     remote,
     review,
@@ -271,7 +282,13 @@ pub(super) fn reply(result: Result<Reply>) -> std::ffi::CString {
     };
     let json = match result {
         Ok(result) => json!({"ok": true, "result": result}),
-        Err(err) => json!({"ok": false, "error": {"code": err.code, "message": err.message}}),
+        Err(err) => {
+            let mut error = json!({"code": err.code, "message": err.message});
+            if let Some(reason) = err.reason {
+                error["reason"] = json!(reason);
+            }
+            json!({"ok": false, "error": error})
+        }
     };
     std::ffi::CString::new(json.to_string()).expect("JSON has no NUL bytes")
 }

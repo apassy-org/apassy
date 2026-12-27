@@ -184,6 +184,9 @@ pub const DIRECTORY_FILE: &str = "relay.db";
 /// The public links of Apassy Connect (connect-share-v1, docs/SPEC.md section 38): a file of
 /// its own in the data directory, in no backup.
 pub const LINKS_FILE: &str = "links.db";
+/// The folder of the backup versions of the vault stores of accounts (docs/SPEC.md section
+/// 39), apart from the stores: a recovery deletes a store and keeps its versions.
+pub const VAULT_BACKUPS_DIR: &str = "vault-backups";
 /// The folder of the team files in the data directory.
 pub const TEAMS_DIR: &str = "teams";
 /// The one team vault of a relay from before teams (ADR 0019). `apassy-relay migrate`
@@ -1634,6 +1637,11 @@ impl RelayConfig {
     /// `links.db`: the public links of Connect, in no backup (docs/SPEC.md section 38).
     pub fn links_path(&self) -> PathBuf {
         self.data_dir.join(LINKS_FILE)
+    }
+
+    /// The backup versions of the vault stores of accounts (docs/SPEC.md section 39).
+    pub fn vault_backups_dir(&self) -> PathBuf {
+        self.data_dir.join(VAULT_BACKUPS_DIR)
     }
 
     pub fn teams_dir(&self) -> PathBuf {

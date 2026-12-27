@@ -214,6 +214,15 @@ pub fn verify_restored(config: &crate::config::RelayConfig) -> RelayResult<usize
         let store = Store::open_read_only_for(config, &config.team_path(&row.id), &row.file_key)?;
         store.with(|conn| verify_snapshots(conn, &config.sync_dir(&row.id)))?;
     }
+    // A directory from before the backup versions has no table of them.
+    let backups = directory.with(|conn| {
+        if crate::server::store::has_table(conn, "vault_backup")? {
+            crate::server::backups::files(conn)
+        } else {
+            Ok(Vec::new())
+        }
+    })?;
+    crate::server::backups::verify_files(&backups, &config.data_dir)?;
     Ok(rows.len())
 }
 
@@ -803,6 +812,10 @@ pub fn push(
             ],
         )
         .map_err(db)?;
+        // The id of this row is also the place of the push among all pushes of the team
+        // (`backups::current`): the audit is append-only, so the ids go on over
+        // `DELETE /v1/sync`, a restart, and a step back of the clock. It must stay in the
+        // transaction of the head.
         core.audit.write_on(
             tx,
             now,
@@ -824,8 +837,23 @@ pub fn push(
     if let Some(old) = head.version.checked_sub(2).filter(|old| *old >= 1) {
         let _ = fs::remove_file(snapshot_path(core, old));
     }
+    // The version is a backup version of the account too (docs/SPEC.md section 39). The push
+    // stands without it: the maintenance pass and a recovery take the current version again.
+    let staged =
+        (core.kind == crate::api::TeamKind::Account).then(|| crate::server::backups::stage(core));
     drop(_commit);
     core.notify.notify();
+    let kept = match staged {
+        Some(Ok(Some(staged))) => crate::server::backups::commit_staged(core, staged),
+        Some(Err(error)) => Err(error),
+        Some(Ok(None)) | None => Ok(()),
+    };
+    if let Err(error) = kept {
+        eprintln!(
+            "apassy-relay: version {} of vault store {} has no backup version yet: {}",
+            head.version, core.team, error.message
+        );
+    }
     Ok(view)
 }
 

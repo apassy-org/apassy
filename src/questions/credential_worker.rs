@@ -479,7 +479,7 @@ fn apply(
     device_id: u64,
 ) -> Result<(String, String, DeviceKind), &'static str> {
     let c = &card.card;
-    let devices = vault.trusted_devices().unwrap_or_default();
+    let devices = super::worker::answering_in(vault, active).unwrap_or_default();
     let sender = devices.iter().find(|device| {
         device.uuid == answer.by
             && device.uuid != active.me.uuid
@@ -653,5 +653,155 @@ fn settle(active: &Active, qid: &str, entry: &mut Published, state: CredentialRe
         Ok(()) => entry.settled = true,
         Err(error) if !error.can_pass() => entry.settled = true,
         Err(_) => {}
+    }
+}
+
+/// The switch of one device for credential requests (connect-requests-v1 section 9). The check
+/// of the device and the save are in one step with the vault locked, so nothing comes between.
+#[cfg(test)]
+mod requests_off_tests {
+    use super::super::credential_request::{AnswerValue, SecretText};
+    use super::super::worker::test_session::{Device, Session};
+    use super::*;
+    use crate::agent::wire::RequestFieldSpec;
+    use crate::sync::{DeviceKey, encode_b64u};
+    use crate::vault::agent_items::NewCredentialRequest;
+    use crate::vault::request_fields::normalize_fields;
+
+    const NUMBER: u64 = 7;
+
+    /// An open credential request of an agent, and its card.
+    fn open_request(session: &Session) -> (u64, VerifiedCard) {
+        let (agent, _) = session.agent_and_item();
+        let fields = normalize_fields(&[RequestFieldSpec {
+            name: "Token".to_owned(),
+            env_name: None,
+            secret: true,
+            kind: None,
+        }])
+        .unwrap();
+        let (request, vault_id) = session.vault(|vault| {
+            let id = vault
+                .open_credential_request(&NewCredentialRequest {
+                    agent_id: agent.id,
+                    agent_name: agent.name.clone(),
+                    project_key: "/tmp/synthetic-project".to_owned(),
+                    project_label: "synthetic-project".to_owned(),
+                    name: "Synthetic service".to_owned(),
+                    purpose: "Synthetic test".to_owned(),
+                    where_to_get: String::new(),
+                    folder: None,
+                })
+                .unwrap();
+            (
+                vault.credential_request(id).unwrap(),
+                vault.sync_identity().unwrap().vault_id,
+            )
+        });
+        let entry = build(
+            &session.active,
+            &session.key,
+            &vault_id,
+            &request,
+            &fields,
+            unix_now(),
+        )
+        .expect("a card");
+        (request.id, entry.card)
+    }
+
+    fn answer(card: &VerifiedCard, device: &Device, key: &DeviceKey, kind: Choice) -> Answer {
+        let values = match kind {
+            Choice::Save => vec![AnswerValue {
+                name: card.card.fields[0].name.clone(),
+                value: SecretText::new("SYNTH-credential-answer".to_owned()),
+            }],
+            Choice::Dismiss => Vec::new(),
+        };
+        let mut answer = Answer::prepare(card, &device.row.uuid, kind, values, unix_now()).unwrap();
+        answer.signature = encode_b64u(&key.sign(&answer.message(card).unwrap()).unwrap());
+        answer
+    }
+
+    #[test]
+    fn a_device_that_is_off_saves_and_dismisses_nothing() {
+        for (kind, choice, done) in [
+            (
+                TrustedDeviceKind::Iphone,
+                Choice::Save,
+                CredentialRequestState::Saved,
+            ),
+            (
+                TrustedDeviceKind::Iphone,
+                Choice::Dismiss,
+                CredentialRequestState::Dismissed,
+            ),
+            (
+                TrustedDeviceKind::Mac,
+                Choice::Save,
+                CredentialRequestState::Saved,
+            ),
+            (
+                TrustedDeviceKind::Mac,
+                Choice::Dismiss,
+                CredentialRequestState::Dismissed,
+            ),
+        ] {
+            let what = format!("{kind:?} {choice:?}");
+            let session = Session::new();
+            let device = session.device(kind, NUMBER);
+            let (id, card) = open_request(&session);
+            let key = if kind == TrustedDeviceKind::Iphone && choice == Choice::Save {
+                &device.answer
+            } else {
+                &device.relay
+            };
+            let signed = answer(&card, &device, key, choice);
+            let state = || session.vault(|vault| vault.credential_request(id).unwrap().state);
+            let apply = |signed: Answer| {
+                session.vault(|vault| apply(vault, &session.active, &card, signed, NUMBER))
+            };
+
+            session.turn(&device, false);
+            assert_eq!(
+                apply(signed.clone()).unwrap_err(),
+                "it is not a device of this vault",
+                "{what}"
+            );
+            assert_eq!(state(), CredentialRequestState::Open, "{what}");
+            let line = session.vault(|vault| vault.recent_activity(1).unwrap().remove(0));
+            assert_eq!(line.operation, OPERATION);
+            assert_eq!(line.decision, ActivityDecision::Deny);
+            assert!(!line.reason.contains("SYNTH-credential-answer"));
+
+            session.turn(&device, true);
+            let (by, _, _) = apply(signed).unwrap();
+            assert_eq!(by, device.row.uuid, "{what}");
+            assert_eq!(state(), done, "{what}");
+        }
+    }
+
+    /// An Apple Watch answers no credential request, on or off, with either of its keys.
+    #[test]
+    fn a_watch_answers_no_credential_request_whatever_its_switch_says() {
+        let session = Session::new();
+        let watch = session.device(TrustedDeviceKind::Watch, NUMBER);
+        let (id, card) = open_request(&session);
+        for (on, why) in [
+            (true, "an Apple Watch cannot answer it"),
+            (false, "it is not a device of this vault"),
+        ] {
+            session.turn(&watch, on);
+            for choice in [Choice::Save, Choice::Dismiss] {
+                for key in [&watch.relay, &watch.answer] {
+                    let signed = answer(&card, &watch, key, choice);
+                    let result =
+                        session.vault(|vault| apply(vault, &session.active, &card, signed, NUMBER));
+                    assert_eq!(result.unwrap_err(), why, "{on} {choice:?}");
+                }
+            }
+            let state = session.vault(|vault| vault.credential_request(id).unwrap().state);
+            assert_eq!(state, CredentialRequestState::Open, "{on}");
+        }
     }
 }

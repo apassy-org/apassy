@@ -57,6 +57,8 @@ struct AccountFlowSheet: View {
         case .newCode: return "Make a New Recovery Code?"
         case .delete: return "Delete Account?"
         case .forget: return model.isForgettingOldAccount ? "Forget and Add Again?" : "Forget Account?"
+        // ConnectRoot shows ConnectBackupSheet for it.
+        case .backups: return ""
         }
     }
 
@@ -139,7 +141,7 @@ struct AccountFlowSheet: View {
                 field("Account ID", text: $accountID, focus: .accountID)
                 codeField("Recovery code")
                 deviceField
-                Text("Your other devices lose access. The copies at Apassy Connect are deleted. The vaults on your devices stay. Your plan stays.")
+                Text("Your other devices lose access. Your vaults stop syncing through Connect. The backups there and the vaults on your devices stay. Your plan stays.")
                     .foregroundStyle(R9.bad)
                 sharedWarning
             case .plans:
@@ -184,6 +186,7 @@ struct AccountFlowSheet: View {
                     Text("The account still lists this Mac, and its key stays in the other vault. If this is the only device of the account, you need the recovery code to come back.")
                         .foregroundStyle(R9.bad)
                 }
+            case .backups: EmptyView()
             }
         }
     }
@@ -320,6 +323,7 @@ struct AccountFlowSheet: View {
         case .newCode: "Preparing a recovery code…"
         case .delete: "Deleting the account…"
         case .forget: "Removing the account from this Mac…"
+        case .backups: ""
         }
     }
 
@@ -434,6 +438,8 @@ struct AccountFlowSheet: View {
                 destructive(model.isForgettingOldAccount ? "Forget and Add Again" : "Forget Account") {
                     Task { await model.forgetAccount() }
                 }
+            case .backups:
+                closeButton("Close")
             }
         }
     }

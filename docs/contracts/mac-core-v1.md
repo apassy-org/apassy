@@ -20,7 +20,7 @@ path. Set `log_decisions` to `false` on temporary cores that share a process and
 A call takes `{"op":"…",…}`, optionally preceded by the
 [active unlock header](mac-core-v1/README.md#additional-vaults-and-scopes).
 A stale unlock can return `changed`. The response is `{"ok":true,"result":{…}}` or
-`{"ok":false,"error":{"code":"…","message":"…"}}`. The error codes are `invalid_input`,
+`{"ok":false,"error":{"code":"…","message":"…"}}`. An error can also have a `reason`, a word that the contract of its operation names. The error codes are `invalid_input`,
 `no_vault`, `locked`, `wrong_passphrase`, `not_found`, `exists`, `cancelled`, `unavailable`,
 and `internal`. Touch ID can also return `needs_passphrase`. See [Questions](mac-core-v1/questions.md) for question errors.
 Error messages contain no secret values.

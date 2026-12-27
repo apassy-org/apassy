@@ -40,6 +40,8 @@ public final class WatchRequestsModel {
     public private(set) var progress: [String: WatchAnswerProgress]
     /// Why Allow once is off on this watch for every request (its row), or nil.
     public private(set) var allowOffReason: String?
+    /// The requests come through the iPhone (Apassy Connect).
+    var usesPhone = false
     /// The requests whose answer key is the key of this watch.
     private var signable: Set<String> = []
     /// A passcode is set (`WatchAnswerKeys.canSign`), read off the main actor in `refresh` and
@@ -181,7 +183,7 @@ public final class WatchRequestsModel {
             switch error.code {
             case .relayUnreachable, .rateLimited, .busy:
                 offlineSince = lastList
-                failure = rows.isEmpty ? "Couldn't reach the relay. Check that this watch is online." : nil
+                failure = rows.isEmpty ? unreachableText : nil
                 return nil
             case .removed, .locked, .noVault, .noQuestions:
                 return error
@@ -202,6 +204,15 @@ public final class WatchRequestsModel {
             return nil
         }
     }
+
+    private var unreachableText: String {
+        usesPhone
+            ? "Couldn't reach your Mac. Open Apassy on your iPhone and keep it near."
+            : "Couldn't reach the relay. Check that this watch is online."
+    }
+
+    /// An answer runs now.
+    var isAnswering: Bool { busyID != nil }
 
     /// Cancel a signature and drop what the screens show: the scene went to the background, the
     /// watch was removed, or it locked (ADR 0033 section 7, "States"). Sent answers stay known.

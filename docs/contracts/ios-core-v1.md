@@ -1,6 +1,6 @@
 # iPhone vault core contract v1
 
-Date: 2026-10-07. Passkey algorithms ES384, EdDSA, and RS256, and the PRF and large blob extensions (sections 5.8, 5.9, 11; vault schema 25) added 2026-11-03. Passkeys, one-time password rules, and schema 17 (sections 5.8, 5.9, 7, 10, and 11) added 2026-10-09. Questions through the relay (section 5.10) added 2026-10-12. Gate 3 (questions: the row of an iPhone is written by the confirming Mac; removal; schema 19) 2026-10-12. Folders, adding by paste, and the options of a credential (section 5.11, and the new members of `Row` and `Detail`) added 2026-10-12 for the iPhone app v2. The questions of every vault on the iPhone (section 5.10, "Several vaults": `vault_id` and `vaults`, `questions_unlock`, the push token in every team) added 2026-10-14 (stream Q1). The agents of the Macs (section 5.12, contract relay-feed-v1) added 2026-10-14 (stream FD). The Apple Watch (the external HTTP transport in section 2.1, the role `watch` in section 3, and its calls in section 5.13; [ADR 0039](../adr/0039-apple-watch-access-requests.md)) added 2026-11-03. Apassy Connect (the account key store in section 2.2, `connect_url` in section 3, and the calls of section 5.14; plan s7 unit I1) added 2026-11-10. The transport of the relay calls and the Connect dial (section 5.15, `dial_route` and `dial_state` of `connect_status`; plan s7 unit I2) added 2026-11-10. The verified devices and the removed state of section 5.14 (connect-account-v1 sections 6 and 7.5) added 2026-11-11. `list_verified` of `connect_status` (section 5.14: whether the signed device list itself verified) added 2026-11-11. `join_again` of `connect_status` (section 5.14: an account file of an earlier version) and the sync state `waits_for_device` (section 5.5) added 2026-11-11. `recovery_changed` of `connect_status` and `connect_recovery_change_seen` (section 5.14: a new recovery code of another device, connect-account-v1 section 9.1) added 2026-11-11. `item_folder_move` (section 5.11: "Move to Folder…" leaves only the folder of the list; ADR 0047) added 2026-11-21. The error code `relay_empty` (section 4) added 2026-12-01. The ADR 0049 credential requests (`credential_requests_list`, `credential_request_prepare`, `credential_request_answer`, `credential_request_cancel_prepared`, and the error codes `credential_unavailable` and `credential_too_long`; after section 12) added 2026-12-01.
+Date: 2026-10-07. Passkey algorithms ES384, EdDSA, and RS256, and the PRF and large blob extensions (sections 5.8, 5.9, 11; vault schema 25) added 2026-11-03. Passkeys, one-time password rules, and schema 17 (sections 5.8, 5.9, 7, 10, and 11) added 2026-10-09. Questions through the relay (section 5.10) added 2026-10-12. Gate 3 (questions: the row of an iPhone is written by the confirming Mac; removal; schema 19) 2026-10-12. Folders, adding by paste, and the options of a credential (section 5.11, and the new members of `Row` and `Detail`) added 2026-10-12 for the iPhone app v2. The questions of every vault on the iPhone (section 5.10, "Several vaults": `vault_id` and `vaults`, `questions_unlock`, the push token in every team) added 2026-10-14 (stream Q1). The agents of the Macs (section 5.12, contract relay-feed-v1) added 2026-10-14 (stream FD). The Apple Watch (the external HTTP transport in section 2.1, the role `watch` in section 3, and its calls in section 5.13; [ADR 0039](../adr/0039-apple-watch-access-requests.md)) added 2026-11-03. Apassy Connect (the account key store in section 2.2, `connect_url` in section 3, and the calls of section 5.14; plan s7 unit I1) added 2026-11-10. The transport of the relay calls and the Connect dial (section 5.15, `dial_route` and `dial_state` of `connect_status`; plan s7 unit I2) added 2026-11-10. The verified devices and the removed state of section 5.14 (connect-account-v1 sections 6 and 7.5) added 2026-11-11. `list_verified` of `connect_status` (section 5.14: whether the signed device list itself verified) added 2026-11-11. `join_again` of `connect_status` (section 5.14: an account file of an earlier version) and the sync state `waits_for_device` (section 5.5) added 2026-11-11. `recovery_changed` of `connect_status` and `connect_recovery_change_seen` (section 5.14: a new recovery code of another device, connect-account-v1 section 9.1) added 2026-11-11. `item_folder_move` (section 5.11: "Move to Folder…" leaves only the folder of the list; ADR 0047) added 2026-11-21. The error code `relay_empty` (section 4) added 2026-12-01. The ADR 0049 credential requests (`credential_requests_list`, `credential_request_prepare`, `credential_request_answer`, `credential_request_cancel_prepared`, and the error codes `credential_unavailable` and `credential_too_long`; after section 12) added 2026-12-01. Opening the vaults of the Apassy Connect account (section 5.14a: `connect_vaults`, `connect_vault_download`, `connect_vault_open`, `connect_vault_cancel`; `sync_source` `"connect"` in section 6; the error code `cancelled`; `waits_for_device` is in use) added 2026-12-26.
 Status: experimental. This contract supports the iPhone app in [ADR 0023](../adr/0023-iphone-vault.md). The Rust side (`ios/ApassyCore`, crate `apassy-core`) and the Swift side (`ios/ApassyVaultKit`) implement it. A change to this document changes both sides in the same pull request.
 
 Status of the passkey and one-time password work (branch `feat/passkeys-totp`): the sources are in the branch. Integration, signed builds, and native device acceptance are pending. Section 12 lists what is not yet confirmed. Do not read this document as a statement that a release or a device accepted these calls.
@@ -152,6 +152,7 @@ Error codes:
 | Code | When |
 | --- | --- |
 | `invalid_input` | A parameter is missing or not valid; the message says which. |
+| `cancelled` | A cancel, a lock, or a newer start ended the step before its result (section 5.14a). |
 | `not_allowed` | The role does not allow the call. |
 | `no_vault` | No vault is selected, or the vault ID is not on this iPhone. |
 | `locked` | The call needs the unlocked vault. |
@@ -171,7 +172,7 @@ Error codes:
 | `stale_copy` | The relay serves an older copy than this iPhone saw. |
 | `forked_copy` | The relay serves a copy whose chain does not have this iPhone's last change. |
 | `relay_empty` | The relay has no copy of the vault: the Mac keeps it out of relay sync (in iCloud Drive, or on the Mac only). A join for approvals then offers to open the vault from iCloud Drive (added 2026-12-01; before, `invalid_input` with the same message). |
-| `waits_for_device` | Reserved for a vault store of Apassy Connect: the current copy was saved by a device that left the account after the last sync, and the device waits until another device of the account syncs (connect-account-v1 section 7.5). No call of this version answers it: the iPhone syncs relay teams with a device key of its own and does not sync the vault stores of an account (a vault store has no device link, and the core opens no relay session with the account key). If a later version syncs vault stores on the iPhone, `sync` answers the status with the state `waits_for_device` and this message (section 5.5): a plain state, not an error. |
+| `waits_for_device` | A vault store of Apassy Connect waits for another device of the account. `sync` answers it as a state of the status, not as an error (section 5.5): a device that left the account saved the current copy after the last sync (connect-account-v1 section 7.5), or this iPhone does not know the device that saved it yet. `connect_vault_download` answers it as an error, also when the store does not list this iPhone yet (section 5.14a). |
 | `busy` | Another sync of this vault runs. The next sync tries again. Also: a call still uses an open vault, so it cannot get active or be read now (section 5.1a). |
 | `wrong_vault` | The call is for another vault than the one that is active or that `in_vault` names. Nothing was changed (sections 5.1a and 5.11a). |
 | `too_large` | The copy is larger than the relay takes. |
@@ -214,7 +215,7 @@ These calls are of the app only (`not_allowed`).
 | `multi_vault_unlock` | `vault_id`, `passphrase` | `{}`. Opens the vault beside the active one, which must be unlocked (`locked`). The active vault does not change. The core does not keep the passphrase. For a vault that is open already it only checks the passphrase. |
 | `multi_vault_activate` | `vault_id` | `{}`. The vault must be open (`locked`). The earlier one stays open. It ends the relay calls of the earlier vault and waits at most 10 seconds for them (`busy`). |
 | `multi_vault_lock` | `vault_id` (optional) | `{}`. Closes that additional vault; without it, all of them. If the active vault closes, the home vault gets active. The home vault is `invalid_input`: only a lock closes it. |
-| `multi_vault_sync` | `vault_id` | `{"synced": bool, "changed": bool}`. Syncs an additional vault through its relay without making it active. `synced` is false for a vault without a relay. The active vault is `invalid_input`: use `sync`. The errors are those of `sync`. |
+| `multi_vault_sync` | `vault_id` | `{"synced": bool, "changed": bool}`. Syncs an additional vault through its relay without making it active. `synced` is false for a vault without a relay. The active vault is `invalid_input`: use `sync`. The errors are those of `sync`; for a vault of the Apassy Connect account also those of its account key (section 5.14a). |
 
 A vault that is not on this iPhone is `no_vault`. `lock`, `suspend`, `select`, `unlock`, a new vault, and a removal close every additional vault. `resume` opens the home vault only.
 
@@ -413,12 +414,14 @@ Errors (nothing changes):
 ```
 
 - `state`: `off` (a local vault), `never` (no sync since the app started), `ok`, `offline`, `needs_passphrase`, `removed`, `damaged`, `stale_copy`, `forked_copy`, `busy`, `pending` (local edits or publication still need sync), `waits_for_device` (a vault store of Apassy Connect waits until another device of the account syncs, section 4; added 2026-11-11), or `error`.
-- `waits_for_device` is reserved (section 4): no sync of this version reaches it, because the iPhone does not sync the vault stores of Apassy Connect. An app that gets it shows a plain status line with its `message` ("Waiting for another device of this account to sync. Nothing was changed."): no error style, no warning tint, and no step for the owner; an app of an earlier version reads it as `error`.
+- `waits_for_device` comes only for a vault of the Apassy Connect account (section 5.14a). The app shows a plain status line with its `message` ("Waiting for another device of this account to sync. Nothing was changed.", or "Checking the device list of this account. Nothing was changed."): no error style, no warning tint, and no step for the owner; an app of an earlier version reads it as `error`.
 - `merged`: the last merge that changed something, or null.
 
 ### 5.6 Removing a vault from this iPhone
 
 `remove_vault` with the vault unlocked removes this iPhone's device from the relay team (`DELETE /v1/devices/{id}`), then deletes the vault file, its sync state, and its entry. When this iPhone is the last device of the team, the relay keeps it (`409`): the core turns sync off and deletes the local files; the relay copy stays. Without the unlocked vault, or when the relay does not answer, it fails with `locked` or `relay_unreachable` and deletes nothing, unless `force` is true: then it deletes the local files and the device stays on the relay until a Mac removes it ("Devices…" > Remove). `left_relay` says whether the device left.
+
+A vault of the Apassy Connect account (section 5.14a) has no relay device of its own. Its removal asks Connect nothing and needs no unlocked vault: the store and its devices stay as they are, `left_relay` is false, and the vault can be opened from the account again.
 
 ### 5.7 AutoFill
 
@@ -874,6 +877,10 @@ Added 2026-11-03. The watch answers ADR 0033 access requests with **Allow once**
 
 **`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes its history key of that vault and the passphrase from the watch keychain.
 
+**`watch_requests_offer`** `{"name": "…", "answer_key": "<b64u X9.63>", "passphrase": "<32 random bytes of the app, as text>"}` answers `{"offer": "…"}` for the iPhone's `requests_watch_ask` ([connect-requests-v1](connect-requests-v1.md) section 8). The relay key waits in `vaults/watch-ask.apassy`, encrypted with `passphrase`. The app keeps `answer_key` and `passphrase` for the next call. A connected watch uses the key of its replica. No relay call.
+
+**`watch_requests_apply`** `{"handoff": "…", "answer_key": "<the same>", "passphrase": "<the same>"}` opens the answer of `requests_watch_handoff` and makes the replica, or moves the open replica to the new team with the same keys. Answers `{"state": "attached", "vault": {…}}`. `invalid_input`: the handoff is for another watch. `not_ready`: no offer waits.
+
 New error codes: `already_connected`, `mac_update_needed`. `answer_key_changed` has a watch message.
 
 ### 5.14 Apassy Connect: this iPhone as a device of an account (plan s7 unit I1)
@@ -899,7 +906,7 @@ Added 2026-11-10. The iPhone **joins** the Apassy Connect account of a Mac and s
 **`connect_status`** `{}`:
 
 ```json
-{"state": "account", "account_id": "acc_k7m2q4x3ca", "device_name": "iPhone", "dial_route": false, "dial_state": "unused",
+{"state": "account", "account_id": "acc_k7m2q4x3ca", "device_name": "iPhone", "key_fingerprint": "1a2b 3c4d 5e6f", "dial_route": false, "dial_state": "unused",
  "plan": {"plan": "family", "status": "active", "entitled": true, "renews_at": 1796299200, "ends_at": null,
           "grace_until": null, "read_only_until": null, "delete_at": null,
           "group": {"kind": "family", "role": "member"}, "people": {"active": 3, "of": 4}},
@@ -910,6 +917,7 @@ Added 2026-11-10. The iPhone **joins** the Apassy Connect account of a Mac and s
 
 - `state`: `none` (no account on this iPhone) or `account`. Without an account: `{"state": "none", "plan": null, "dial_route": false, "dial_state": "unused"}`, with `"join": {…}` while a join waits.
 - `plan` is the `PlanView` of connect-billing-v1 section 8 without `interval`, `quantity`, and `group_id`, with `group` (the kind and the role of the account's group, from `GET /v1/account`) and `people` (for an active Family: the active members and `max(quantity, included)` of `GET /v1/account/group`, for "Connect Family · 3 of 4 people"; else null).
+- `key_fingerprint` (added 2026-12-27; optional): the short fingerprint of the account key of this iPhone: the first 6 bytes of the SHA-256 of the public key (X9.63), as three groups of four hex characters. The Mac shows the same text before the owner allows the requests (section 5.17), so the owner can compare both. Present with `state: account`, also with `stale: true`; absent with `removed` and `join_again`, and without an account.
 - `stale: true` (absent otherwise): Connect did not answer; `plan` is the last answer of this process, or null.
 - `devices` (absent when empty, for example when Connect did not answer): the live devices of the account. `verified` is false for a device whose statements do not lead to the root that this iPhone pinned when it joined (connect-account-v1 section 7.5): the app shows "Not verified" for it, and the core never uses it as a device of the account.
 - `list_verified` (added 2026-11-11): present only when Connect answered. `true`: the signed device list of the account verified from the root that this iPhone pinned and went on from the pinned version. `false`: it did not verify (an entry that does not lead to the pinned root, or a list that does not go on from the pinned version): no device is verified, and the core keeps the trust store as it was. Absent (null) when Connect did not answer (`stale`), after a removal, and without an account.
@@ -930,9 +938,53 @@ Added 2026-11-10. The iPhone **joins** the Apassy Connect account of a Mac and s
 
 **`connect_forget`** `{}` deletes the account key from the Keychain store, `connect/account.json`, and the account and token in memory, and gives up a join that waits. Connect is not asked: the Mac lists this iPhone until a Mac revokes it. It also deletes an account file of an earlier version (`join_again`), with the key; the iPhone has no owner check of the Mac for it, as for every forget of this section. Answers `{"forgotten": true}`, or `false` when there was no account and no key.
 
+### 5.14a Opening a vault of the Apassy Connect account
+
+Added 2026-12-26. The iPhone opens a vault that syncs through a vault store of its own account (connect-account-v1 section 8), without a link and without a Mac beside it. The source is `ios/ApassyCore/src/core/connect_vaults.rs`. It reads the live copy of the store; it does not read the backup versions of connect-account-v1 section 17. The calls are of the `app` role only (`not_allowed`), and they need no unlocked vault. Examples: [connect-vaults.json](../../tests/fixtures/ios-core-v1/connect-vaults.json).
+
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `connect_vaults` | | `{"signed_in": bool, "vaults": [ConnectVault]}`. Asks Connect for the stores that this account made. A store that another account shared with it is not in the list. Without an account: `signed_in` false and an empty list, no error. |
+| `connect_vault_download` | `team_id` | `{"team_id": "t_…", "vault_id": "<vault_id>", "name": "Personal"}`. Reads the device list again, downloads the copy, and checks it. The copy then waits for its passphrase. A new download replaces a copy that waits. |
+| `connect_vault_open` | `team_id`, `passphrase` | `{"vault": Vault, "unlocked": bool}`. Opens the copy that waits, adds the vault to this iPhone, and selects and unlocks it. The open vaults close first. The core does not keep the passphrase for `resume`. |
+| `connect_vault_cancel` | | `{}`. Drops the copy that waits, and ends a download or an opening that runs: that call answers `cancelled`. Works also when nothing waits. |
+
+`ConnectVault`: `{"team_id": "t_…", "vault_id": "<vault_id>", "name": "Personal", "state": "ready"}`. `team_id` names the store in the other calls. `state`:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | This iPhone can download the copy. |
+| `here` | The vault is on this iPhone already. |
+| `waiting` | The store does not list this iPhone yet. A Mac that syncs the vault adds it when it syncs. |
+| `shared` | Another account is in the store. This version does not open it on the iPhone. |
+
+The app offers only `ready`, and reads a state that it does not know as not offered.
+
+- **Checks.** The signers of the copy come only from the device list that verified from the pinned root (connect-account-v1 section 7.5). A copy with a wrong hash, head, or signer is `damaged` or `forked_copy`, and nothing is added.
+- **The copy that waits.** A wrong passphrase, and every other failure of `connect_vault_open`, keeps it for another try. `connect_vault_cancel`, `lock`, `suspend`, and `connect_forget` drop it with its files; then `connect_vault_open` is `invalid_input`, and the owner chooses the vault again.
+- **`unlocked`** is false when a lock or a suspend came during the opening. The vault is on this iPhone, closed.
+- **`Vault`** has `sync_source` `"connect"` (section 6). A name that another vault has gets a number ("Personal 2"). A vault or a file that is on this iPhone is never replaced.
+
+Errors, beside `relay_unreachable`, `rate_limited`, `removed` (no account, a removed iPhone, or an account to join again), and `not_allowed` (the role, or the Keychain is not available):
+
+| Call | Codes |
+| --- | --- |
+| `connect_vaults` | `damaged` (an answer of Connect that the core does not accept) |
+| `connect_vault_download` | `invalid_input` (not a store that this account made), `exists` (the vault is here), `not_allowed` (also: the store is shared, or the plan gives out no copies now), `waits_for_device`, `relay_empty`, `not_found` (Connect does not offer the store any more), `damaged`, `forked_copy`, `too_large`, `io`, `cancelled` |
+| `connect_vault_open` | `invalid_input` (no copy of this store waits), `wrong_passphrase`, `removed` (also: the account or its key changed after the download), `exists`, `unsupported_schema`, `damaged`, `io` (also: a file of the vault is here without an entry), `cancelled` |
+
+No message of a plan refusal names a price, a plan, or a purchase (App Store Review Guideline 3.1).
+
+**The sync after it.** `sync`, `sync_wait`, `take_new_passphrase`, `use_relay_copy`, `devices`, and `multi_vault_sync` sign with the account key for such a vault. The core gives the key to the sync for the session; a lock takes it out of memory. The device list is read again when it is older than 5 minutes, or when a head has a signer that this iPhone does not know.
+
+- When the account gives no key, `sync` and `use_relay_copy` answer a status: `offline`, `removed`, `damaged`, or `error` with the message. The other calls answer the error.
+- A plan that takes no changes is the state `error` with "Apassy Connect takes no changes from this account now. Your changes stay on this iPhone."
+- After `connect_forget`, or a new join with a new key, the state is `removed`. The vault stays and opens; remove it and open it from the account again to sync it.
+- The vault brings no questions team: `questions_list` works on, without questions of this vault.
+
 ### 5.15 The transport of the relay calls: the tailnet, then the Connect dial (plan s7 unit I2)
 
-Added 2026-11-10. Every relay call of the core goes through one transport (`ios/ApassyCore/src/core/transport.rs`): the questions and the access requests (section 5.10), the feeds of the Macs (5.12), the joins (5.2 and `join_attach`), and relay sync (5.5). Their requests and answers, and the contracts relay-questions-v1, relay-feed-v1, relay-access-request-v1, and relay-sync-v1 with their digests, do not change by one byte: the transport only chooses how the bytes reach the node. The one exception (2026-11-11): a request through the dial that is not a long poll does not send the header line `Connection: close` (one dial for requests that follow each other, below).
+Added 2026-11-10. Every relay call of the core goes through one transport (`src/connect/dial.rs`, shared with the Mac; `ios/ApassyCore/src/core/transport.rs` gives it the account): the questions and the access requests (section 5.10), the feeds of the Macs (5.12), the joins (5.2 and `join_attach`), and relay sync (5.5). Their requests and answers, and the contracts relay-questions-v1, relay-feed-v1, relay-access-request-v1, and relay-sync-v1 with their digests, do not change by one byte: the transport only chooses how the bytes reach the node. The one exception (2026-11-11): a request through the dial that is not a long poll does not send the header line `Connection: close` (one dial for requests that follow each other, below).
 
 - **Two routes of a node.** A vault or a questions team on a node (a pinned origin, [node-pairing-v1](node-pairing-v1.md)) whose code carried a Connect route (section 7a: the last `alt` entry `wss://<Connect host>/v1/tunnel/dial/<node id>` and `node=`) has two routes: the **tailnet** (the origin and its alternatives, as before) and the **Connect dial** ([connect-tunnel-v1](connect-tunnel-v1.md) section 3.3). The route is stored as the last entry of `alt` (`phone.json`, section 6, and the membership of the vault); nothing else is stored.
 - **Order.** The tailnet first. When no tailnet destination connects (within 10 s), the dial: `GET /v1/tunnel/dial/{node id}` at the account's own Connect origin (the route's host must be that origin's) with the account token of section 5.14, then inside that byte pipe the same pinned TLS 1.3 handshake to the node as on the tailnet, with the pin of the pairing, the same `Host`, and the same signed origin, before any request byte. While the tailnet failed recently, the dial goes first and the tailnet is the last resort; a probe every 30 s (a pinned TLS handshake, no request, no token) brings the calls back to the tailnet as soon as it answers.
@@ -943,6 +995,45 @@ Added 2026-11-10. Every relay call of the core goes through one transport (`ios/
 - **Lock and suspend** end every dial at once, also one on its way, and the route of every node is unknown again (`dial_route: false`) until the next call.
 - **Who dials.** Only the role `app`. The AutoFill extension and the Apple Watch keep the route and never dial (the watch's URLSession transport, section 2.1, connects to the origin only).
 
+### 5.17 Requests through Apassy Connect without a code
+
+Added 2026-12-27. Role `app` only. Contract: [connect-requests-v1](connect-requests-v1.md). The calls use the selected open vault.
+
+| Call | Request | Answer |
+| --- | --- | --- |
+| `requests_state` | none | the state, below. It takes a new route first. |
+| `requests_ask` | `name` (optional), `answer_key` (b64u X9.63) | the state. Writes the ask; the app then syncs the vault. |
+| `requests_ask_cancel` | none | the state. It can be `on`, or `waiting` for `sync`: see below. The app then syncs the vault. |
+| `requests_set` | `on` | the state. The app asks for Face ID before `on: true`; the core does not. Off is a preference, not a revocation. A lost iPhone must be removed on a Mac. |
+| `requests_watch_ask` | `offer` of `watch_requests_offer` | `{}`; the app then syncs the vault |
+| `requests_watch_cancel` | the same `offer` | `{"cancelled": true}`; the app then syncs the vault. `false`: no ask of this watch is open (a Mac allowed or refused it, it was taken back, or it is too old). |
+| `requests_watch_handoff` | the same `offer` | `{"handoff": "…"}`, or `not_ready` |
+| `requests_forward` | `request`: the request text of section 2.1 | `{"answer": "…"}`: the answer text of section 2.1 |
+
+```json
+{"state": "waiting", "waiting_for": "approval", "paired": false, "movable": false, "asked": true}
+```
+
+- `state`: `no_account`, `off`, `waiting` (a Mac must allow it, or the route is on its way), `on`, or `removed`.
+- `waiting_for`: null, except with `state: waiting`. `approval`: the owner must allow this iPhone on the Mac; the iPhone does not know whether the ask reached the Mac yet. `sync`: a Mac allowed this iPhone, and the rest comes with a next sync.
+- `paired`: a Mac allowed this iPhone. `requests_set` works only then; else use `requests_ask`.
+- `movable`: this iPhone uses a hosted relay and did not ask yet. `requests_ask` lets a Mac move it. The app can call it without a question to the owner: the Mac needs the owner check.
+- `asked`: an ask of this iPhone is open.
+
+`requests_ask_cancel` closes the ask and keeps its key ([connect-requests-v1](connect-requests-v1.md)
+section 3). A Mac that allowed this iPhone first wins: the core takes the route that is here and answers
+`on`, or `waiting` with `waiting_for: sync` when the route did not come yet. Else the answer is `off`, and
+an allowance that crosses the cancel comes with a later `sync`. A paired iPhone that takes back the ask of
+a move keeps its state. The app shows the state of the answer, and `requests_set` turns the requests off.
+
+`requests_watch_cancel` takes back only the ask that this iPhone sent for exactly the keys of the
+offer. An open ask of another iPhone, or with other keys, is `not_allowed` and stays. It never ends
+an allowance: when a Mac allowed the watch first, the owner removes the watch on the Mac.
+
+`requests_forward` blocks as long as the forwarded request. Call it off the main thread. It is for the paired Apple Watch only: the app passes the bytes between WatchConnectivity and the core. Its request holds a short-lived token of the watch: do not store or log it. A lock or a suspend while it runs gives `locked`, whatever the relay answered. The answer can hold a token of the watch, so the core drops it. The relay can have applied the request already.
+
+After each `sync` the core takes a new route and applies the switch. Error codes: `connect_no_account`, `not_ready`, `not_enabled` (the request is for another team), `not_allowed` (the path is not one of the watch, or the ask is not of this iPhone and this offer), `answer_key_changed`, and `locked` (the vault is locked, or for `requests_forward` a lock or a suspend came while it ran).
+
 ## 6. `phone.json`
 
 ```json
@@ -951,7 +1042,7 @@ Added 2026-11-10. Every relay call of the core goes through one transport (`ios/
 
 Written to a temporary file and renamed. The extension reads it and never writes it.
 
-`Vault.sync_source` is optional for older lists. `"icloud"` selects the iCloud snapshot path. When it is absent, `relay_url` identifies a relay vault; a vault without either is local. Swift routes its sync methods accordingly. A missing bookmark is an access error, not a local-only vault.
+`Vault.sync_source` is optional for older lists. `"icloud"` selects the iCloud snapshot path. `"connect"` is a vault of the Apassy Connect account (section 5.14a): `relay_url` is the Connect origin, and `team_id` and `device_id` are null, because the store belongs to the account. When it is absent, `relay_url` identifies a relay vault; a vault without either is local. Swift routes its sync methods accordingly. A missing bookmark is an access error, not a local-only vault.
 
 A vault on a node (added 2026-11-03, plan S2–S3 units N3 and N6; [node-pairing-v1](node-pairing-v1.md) section 9) has three more fields, all optional, so the list version stays 1 and an older list reads as no pin: `pin` (the 43-character pin of the node's certificate), `alt` (the alternative destinations, `host:port` each, and the Connect route of node-pairing-v1 section 7a as the last entry, at most 4 in all; absent when empty), and `node_name` (the node's name from its link, at most 40 characters, a label only). `relay_url` is then the node origin `https://<Tailscale IPv4>:<port>`. A stored pin that is not a canonical pin is an error of that vault, never system trust. A hosted vault writes none of them. Swift shows a vault with `pin` "via your Mac" (Settings > Devices, the route words of `docs/design/devices-settings-mockup.html`), and needs Tailscale on this iPhone to sync it.
 

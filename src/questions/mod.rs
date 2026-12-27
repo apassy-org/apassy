@@ -54,8 +54,8 @@ pub use client::{
     QuestionsClient, QuestionsError, TeamDevice,
 };
 pub use connect::{
-    ConnectAnswer, ConnectAnswerHandler, ConnectApplied, ConnectDecision, ConnectEnd,
-    ConnectPostError, PendingConnectCard,
+    ConnectAnswer, ConnectAnswerHandler, ConnectApplied, ConnectAuthority, ConnectDecision,
+    ConnectEnd, ConnectPostError, PendingConnectCard,
 };
 pub use envelope::{
     AnswerBody, Card, CardConnect, Choice, ConnectCard, ConnectChoice, RemoteEnvironment, Sealed,

@@ -10,7 +10,16 @@ extension FakeTransport {
                 syncedVaults: 0, onlyDevice: false, canRecover: fake.session.state == .unlocked,
                 flow: nil
             ))
-        }
+        },
+        // An account without backups.
+        "backups": { fake, _ in
+            try fake.success(BackupSnapshot(
+                state: "ready",
+                load: .init(attempt: 1, step: "done", vaults: [], history: nil, error: nil), restore: nil
+            ))
+        },
+        "backup_vaults": { fake, _ in try fake.success(AccountSyncAttempt(attempt: 1)) },
+        "backup_cancel": { fake, _ in try fake.success(BackupCancelled(restored: nil)) }
     ]
 }
 

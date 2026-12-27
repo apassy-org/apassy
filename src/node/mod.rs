@@ -77,8 +77,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use self::backend::{
-    AgentAccess, AuditRow, ConnectDecision, NodeAgentId, NodeBackend, NodeConfig, NodeError,
-    NodeRunId, NodeSecret, NodeTailnet, NodeTeamId, PendingConnect, TokenIssue,
+    AgentAccess, AuditRow, NodeAgentId, NodeBackend, NodeConfig, NodeError, NodeRunId, NodeSecret,
+    NodeTailnet, NodeTeamId, PendingConnect, TokenIssue,
 };
 use self::funnel::{Funnel, FunnelError, SystemTailscale, Tailscale, TailscaleCli};
 use self::master_key::{KeySource, KeyStore, KeychainStore, NoKeychain, VaultKeys};
@@ -91,7 +91,10 @@ use crate::broker::decide::BrokerContext;
 use crate::net::NodeCertificate;
 use crate::net::tls_front::FrontRoute;
 use crate::questions::feed::note_remote_access_problem;
-use crate::questions::{ConnectEnd, QuestionsClient};
+use crate::questions::{
+    ConnectAnswer, ConnectApplied, ConnectAuthority, ConnectDecision as AnswerDecision, ConnectEnd,
+    QuestionsClient,
+};
 use crate::sync::LinkCode;
 use crate::vault::{
     ActivityDecision, CLOUD_PORT_MAX, CLOUD_PORT_MIN, ConnectedWith, NewActivity, RelayMembership,
@@ -724,6 +727,9 @@ pub struct Node {
     moving: Mutex<Option<Move>>,
     /// The vault session with pairings in progress, and how many ([`PairingHold`]).
     pairing_hold: Mutex<Option<([u8; 32], usize)>>,
+    /// The vault session in which this Mac serves its own requests queue beside the questions
+    /// team of another Mac ([`Node::want_own_queue`]).
+    own_queue: Mutex<Option<[u8; 32]>>,
     /// The key, read once in each app process. It opens metadata only. Each vault that
     /// starts the node gets its copy.
     key: Mutex<Option<(Zeroizing<String>, KeySource)>>,
@@ -806,6 +812,16 @@ pub(crate) fn has_other_device(vault: &Vault, membership: &RelayMembership) -> b
     })
 }
 
+/// The error code of a connect answer whose [`ConnectAuthority`] does not hold any more.
+const CONNECT_ANSWER_ENDED: &str = "connect_answer_ended";
+
+fn connect_answer_ended() -> NodeError {
+    error(
+        CONNECT_ANSWER_ENDED,
+        "The device may not answer requests any more, or the vault changed. Nothing was decided.",
+    )
+}
+
 fn remote_request_ended() -> NodeError {
     error(
         "request_ended",
@@ -833,6 +849,7 @@ impl Node {
             test_tailnet_off: std::sync::atomic::AtomicBool::new(false),
             moving: Mutex::new(None),
             pairing_hold: Mutex::new(None),
+            own_queue: Mutex::new(None),
             key: Mutex::new(None),
             start_lock: Mutex::new(()),
             running: Mutex::new(None),
@@ -1000,7 +1017,8 @@ impl Node {
 
     /// Whether the node serves the paired devices of the open vault through Apassy
     /// Connect, whatever the route of the agents is: this Mac has a Connect account, and
-    /// "Apassy Connect" is on beside Funnel, a pairing is in progress, or another live
+    /// "Apassy Connect" is on beside Funnel, a pairing is in progress, this Mac serves its own
+    /// requests queue, or another live
     /// device is in the team of this node (or must still be revoked there, which needs the
     /// node). It reads the vault and small files only.
     pub fn devices_wanted(&self, vault: &Vault) -> bool {
@@ -1013,6 +1031,7 @@ impl Node {
     fn devices_wanted_on(&self, vault: &Vault, route: Option<PublicRoute>) -> bool {
         route == Some(PublicRoute::Both)
             || self.held_for(vault)
+            || *lock(&self.own_queue) == Some(vault.epoch())
             || self.own_questions_team(vault).is_some_and(|team| {
                 has_other_device(vault, &team) || has_pending_removal(vault, &team)
             })
@@ -1022,12 +1041,117 @@ impl Node {
     /// has the pin of the certificate that this node keeps, or the origin that the vault
     /// keeps for this node.
     pub fn own_questions_team(&self, vault: &Vault) -> Option<RelayMembership> {
-        let membership = crate::relay::membership::questions_membership(vault).ok()??;
+        let membership = crate::relay::membership::primary_membership(vault).ok()??;
         let pin = membership.pin.as_deref()?;
         let origin = vault.cloud_node_setting().ok()?.node_origin;
         (origin.as_deref() == Some(membership.relay_url.as_str())
             || tailnet::kept_pin(&self.data_dir).is_some_and(|kept| kept.text() == pin))
         .then_some(membership)
+    }
+
+    /// Serve this Mac's own requests queue in the vault session `epoch` through Apassy Connect,
+    /// or not any more (`None`). The caller checked `serves_own_queue`. Returns whether that
+    /// changed: the caller then lets the desktop compare the node with the vault.
+    pub fn want_own_queue(&self, epoch: Option<[u8; 32]>) -> bool {
+        let mut wanted = lock(&self.own_queue);
+        let changed = *wanted != epoch;
+        *wanted = epoch;
+        changed
+    }
+
+    /// The team of this Mac's own requests queue on this node, with the relay key that this Mac
+    /// has in the questions team of the other Mac: the team of an earlier call, or a new one.
+    /// The questions team of the vault does not change. Returns the client of this Mac in the
+    /// team, the address for the other devices with `tunnel`, and the membership. No relay
+    /// call. `conflict`: this Mac is in no questions team of another Mac.
+    pub fn own_queue_team(
+        &self,
+        vault: &SharedVault,
+        device_name: &str,
+        tunnel: crate::sync::TunnelRoute,
+    ) -> Result<(QuestionsClient, crate::sync::RelayUrl, RelayMembership), NodeError> {
+        let (_, _, epoch) = self.route_info()?;
+        let (origin, pin, alt) = self.pairing_trust()?;
+        let read = || error("vault_error", "The relay memberships cannot be read.");
+        let place = |vault: &Vault| {
+            crate::relay::membership::primary_membership(vault)
+                .map_err(|_| read())?
+                .filter(|primary| {
+                    !primary.key_pkcs8.is_empty()
+                        && primary.pin.is_some()
+                        && !questions_team::on_node(primary, &origin)
+                })
+                .ok_or_else(|| {
+                    error(
+                        "conflict",
+                        concat!(
+                            "No other ",
+                            crate::computer!(),
+                            " holds the approvals of this vault."
+                        ),
+                    )
+                })
+        };
+        let locked = || error("vault_locked", "The vault is locked.");
+        let (primary, kept) = {
+            let guard = lock(vault);
+            let open = guard
+                .as_ref()
+                .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
+                .ok_or_else(locked)?;
+            (
+                place(open)?,
+                open.own_queue_membership().map_err(|_| read())?,
+            )
+        };
+        let shared = self
+            .shared()
+            .ok_or_else(|| error("node_stopped", "The node is not running."))?;
+        let kept = kept.filter(|own| {
+            own.public_key == primary.public_key
+                && questions_team::on_node(own, &origin)
+                && shared.with_node(|node| node.has_team(&NodeTeamId(own.team_id.clone())))
+                    == Some(true)
+        });
+        let membership = match kept {
+            Some(mut own) => {
+                self.take_route_trust(vault, epoch, &mut own)?;
+                own
+            }
+            None => {
+                let key = crate::sync::DeviceKey::from_pkcs8(primary.key_pkcs8.clone())
+                    .map_err(questions_team::sync_error)?;
+                let own = shared
+                    .with_node(|node| {
+                        questions_team::new_node_team_with(
+                            node,
+                            (&origin, &pin, &alt),
+                            device_name,
+                            &key,
+                            crate::vault::MembershipPurpose::RequestsMac,
+                        )
+                    })
+                    .ok_or_else(|| error("node_stopped", "The node is not running."))??;
+                let mut guard = lock(vault);
+                let open = guard
+                    .as_mut()
+                    .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
+                    .ok_or_else(locked)?;
+                // The other Mac can have removed this one meanwhile, or the questions moved.
+                if place(open)?.public_key != own.public_key {
+                    return Err(error("conflict", "The approvals of this vault changed."));
+                }
+                open.set_own_queue_membership(&own)
+                    .map_err(|_| error("vault_error", "The relay membership cannot be saved."))?;
+                own
+            }
+        };
+        let client =
+            QuestionsClient::from_membership(&membership).map_err(questions_team::sync_error)?;
+        let url = crate::sync::membership_relay_url(&membership)
+            .and_then(|url| url.with_tunnel(Some(tunnel)))
+            .map_err(questions_team::sync_error)?;
+        Ok((client, url, membership))
     }
 
     /// A pairing with this Mac's node starts in the vault session `epoch`: until the
@@ -1141,9 +1265,16 @@ impl Node {
                 port
             }
         };
-        let node_questions = crate::relay::membership::questions_membership(vault)
+        // The team on this node: the own queue of this Mac, else the questions team.
+        let node_questions = vault
+            .own_queue_membership()
             .ok()
             .flatten()
+            .or_else(|| {
+                crate::relay::membership::primary_membership(vault)
+                    .ok()
+                    .flatten()
+            })
             .and_then(|membership| Some((membership.relay_url, membership.pin?)));
         Ok(VaultState {
             epoch: vault.epoch(),
@@ -2351,7 +2482,7 @@ impl Node {
             let open = guard.as_ref().filter(|vault| !vault.is_locked());
             (
                 open.and_then(|vault| {
-                    crate::relay::membership::questions_membership(vault)
+                    crate::relay::membership::primary_membership(vault)
                         .ok()
                         .flatten()
                 }),
@@ -2593,7 +2724,7 @@ impl Node {
                 .as_ref()
                 .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
                 .ok_or_else(|| error("vault_locked", "The vault is locked."))?;
-            let any = crate::relay::membership::questions_membership(open)
+            let any = crate::relay::membership::primary_membership(open)
                 .map_err(|_| error("vault_error", "The relay memberships cannot be read."))?;
             let other_team = crate::relay::membership::existing_questions_team(open)
                 .ok()
@@ -2840,7 +2971,7 @@ impl Node {
                 .as_ref()
                 .filter(|vault| !vault.is_locked() && vault.epoch() == epoch)
                 .ok_or_else(|| error("vault_locked", "The vault is locked."))?;
-            crate::relay::membership::questions_membership(open)
+            crate::relay::membership::primary_membership(open)
                 .map_err(|_| error("vault_error", "The relay memberships cannot be read."))?
         };
         let hosted = hosted
@@ -3081,7 +3212,7 @@ impl Node {
     }
 
     /// Allow the connect request `id` on this Mac, after the owner check
-    /// `OwnerAction::AllowConnect` (Touch ID). See [`Node::allow_connect_on`].
+    /// `OwnerAction::AllowConnect` (Touch ID). The errors: `Node::allow_connect_on`.
     pub fn allow_connect(
         &self,
         vault: &SharedVault,
@@ -3090,31 +3221,62 @@ impl Node {
         self.allow_connect_on(vault, id, None)
     }
 
-    /// Allow the connect request `id`: with `device`, the name of the iPhone whose Face
-    /// ID answer the questions lane verified; `None` for this Mac. Always a new relay
-    /// agent with no item, then a vault agent of kind `cloud` with `see_all = 0`, the
-    /// OAuth client, and `connected_with = oauth`, then the decision on the relay; a save
-    /// that fails revokes the relay agent and denies the request. A client that already
+    /// Decide a connect request with the verified answer of an iPhone (an Allow is signed
+    /// with its Face ID answer key). `authority` is checked again in the step that decides:
+    /// an answer that lost it decides nothing (`Refused`). A request that the node no longer
+    /// has, or that it cannot decide, is `NotPending`: the lane then settles with the end
+    /// that this Mac gives it.
+    pub fn answer_connect(
+        &self,
+        vault: &SharedVault,
+        answer: &ConnectAnswer,
+        authority: &ConnectAuthority,
+    ) -> ConnectApplied {
+        let decided = match answer.decision {
+            AnswerDecision::Allow => self
+                .allow_connect_on(vault, &answer.id, Some(authority))
+                .map(drop),
+            AnswerDecision::Deny => self.deny_connect_on(&answer.id, Some(authority)),
+        };
+        match decided {
+            Ok(()) => ConnectApplied::Applied,
+            Err(failure) if failure.code == CONNECT_ANSWER_ENDED => ConnectApplied::Refused,
+            Err(_) => ConnectApplied::NotPending,
+        }
+    }
+
+    /// Allow the connect request `id`: with `authority`, for the iPhone whose Face ID answer
+    /// the questions lane verified; `None` for this Mac. Always a new relay agent with no
+    /// item, then a vault agent of kind `cloud` with `see_all = 0`, the OAuth client, and
+    /// `connected_with = oauth`, then the decision on the relay. The save and the decision
+    /// are one step for the vault: a failure takes both agents back. A client that already
     /// has a live agent gets a second one ("Grok Bot 2"), with no credential: a client id
     /// is public, so an allow never connects a request to an agent that exists, and the
     /// old agent stays until the owner disconnects it. Errors:
     /// `connect_not_pending` (decided, ended, or unknown), `node_stopped`,
     /// `vault_locked`, `team_limit` (20 remote agents), `agent_not_saved` (the vault did
-    /// not take the agent: the relay agent is revoked and the request denied).
-    pub fn allow_connect_on(
+    /// not take the agent: the relay agent is revoked and the request denied),
+    /// `connect_answer_ended` (`authority` does not hold any more: nothing was made and the
+    /// request still waits).
+    fn allow_connect_on(
         &self,
         vault: &SharedVault,
         id: &str,
-        device: Option<&str>,
+        authority: Option<&ConnectAuthority>,
     ) -> Result<ConnectedAgent, NodeError> {
         let shared = self
             .shared()
             .ok_or_else(|| error("node_stopped", "Remote access is not running."))?;
-        let serves = lock(vault)
-            .as_ref()
-            .is_some_and(|vault| !vault.is_locked() && vault.epoch() == shared.epoch());
+        let serves = lock(vault).as_ref().is_some_and(|vault| {
+            !vault.is_locked()
+                && vault.epoch() == shared.epoch()
+                && authority.is_none_or(|authority| authority.holds(vault))
+        });
         if !serves {
-            return Err(error("vault_locked", "The vault is locked."));
+            return Err(match authority {
+                Some(_) => connect_answer_ended(),
+                None => error("vault_locked", "The vault is locked."),
+            });
         }
         shared.poll_connects();
         let connect = self
@@ -3127,47 +3289,27 @@ impl Node {
                     "This connect request does not wait any more.",
                 )
             })?;
-        let by = device.map_or_else(
+        let by = authority.map_or_else(
             || concat!("Allowed with Touch ID on this ", crate::computer!(), ".").to_owned(),
-            |device| format!("Allowed with Face ID on {}.", cut(device, MAX_NAME_BYTES)),
-        );
-        let made = shared.add_agent(
-            &connect_name(&connect),
-            TokenIssue::Later,
-            Some(&connect.client_id),
-        );
-        let (agent_id, name, created) = match made {
-            Ok(made) => made,
-            Err(failure) if failure.code == host::AGENT_NOT_SAVED => {
-                // Nothing was saved and the relay agent is revoked: the client must not
-                // wait for a connection that cannot come.
-                let _ = self.deny_connect(id);
-                return Err(failure);
-            }
-            Err(failure) => return Err(failure),
-        };
-        let decided = shared
-            .with_node(|node| {
-                node.decide_connect(
-                    id,
-                    ConnectDecision::Allow {
-                        team: shared.team.clone(),
-                        agent: created.agent_id,
-                    },
+            |authority| {
+                format!(
+                    "Allowed with Face ID on {}.",
+                    cut(authority.device_name(), MAX_NAME_BYTES)
                 )
-            })
-            .unwrap_or_else(|| Err(error("node_stopped", "Remote access is not running.")));
-        if let Err(failure) = decided {
-            // The request ended in between: the new agent goes again, on both sides.
-            let _ = shared.with_node(|node| node.revoke_agent(&shared.team, created.agent_id));
-            shared.in_vault(|vault| {
-                if vault.revoke_agent(agent_id).is_ok() {
-                    let _ = vault.forget_cloud_agent(agent_id);
+            },
+        );
+        let (agent_id, name) =
+            match shared.allow_connect(&connect, &connect_name(&connect), authority) {
+                Ok(made) => made,
+                Err(failure) => {
+                    if failure.code == host::AGENT_NOT_SAVED {
+                        // Nothing was saved and the relay agent is revoked: the client must
+                        // not wait for a connection that cannot come.
+                        let _ = self.deny_connect_on(id, authority);
+                    }
+                    return Err(failure);
                 }
-            });
-            let _ = shared.refresh(&[]);
-            return Err(failure);
-        }
+            };
         // As for a deny: the request waits no more, so the Mac shows it no more before
         // the next read of the host thread.
         lock(&shared.connects).retain(|connect| connect.id != id);
@@ -3189,6 +3331,16 @@ impl Node {
     /// Deny the connect request `id`: the browser page says "You denied the
     /// connection." Errors: `connect_not_pending`, `node_stopped`.
     pub fn deny_connect(&self, id: &str) -> Result<(), NodeError> {
+        self.deny_connect_on(id, None)
+    }
+
+    /// [`Node::deny_connect`], with `authority` for the verified answer of an iPhone
+    /// (`connect_answer_ended` when it does not hold any more: the request still waits).
+    fn deny_connect_on(
+        &self,
+        id: &str,
+        authority: Option<&ConnectAuthority>,
+    ) -> Result<(), NodeError> {
         let shared = self
             .shared()
             .ok_or_else(|| error("node_stopped", "Remote access is not running."))?;
@@ -3196,9 +3348,7 @@ impl Node {
             .iter()
             .find(|connect| connect.id == id)
             .map_or_else(|| MCP_CLIENT_NAME.to_owned(), connect_name);
-        shared
-            .with_node(|node| node.decide_connect(id, ConnectDecision::Deny))
-            .unwrap_or_else(|| Err(error("node_stopped", "Remote access is not running.")))?;
+        shared.deny_connect(id, authority)?;
         lock(&shared.connects).retain(|connect| connect.id != id);
         self.note_connect_end(id, ConnectEnd::Denied);
         Self::record(
@@ -3378,8 +3528,7 @@ impl Node {
             TokenIssue::Now {
                 lifetime_days: days,
             },
-            None,
-            Some(epoch),
+            epoch,
             track_cli,
             live,
         )?;

@@ -24,6 +24,35 @@ struct SyncTests {
         #expect(!model.busy)
     }
 
+    @Test func aBackupThatIsNotConfirmedIsAFailureAndKeepsThePlace() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        try await registerFixture(fake, op: "sync_on", key: "sync_on")
+        try await registerFixture(fake, op: "sync_flow", key: "sync_flow_backup_unconfirmed")
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        await model.turnOn(.known("connect"))
+        #expect(model.failure?.code == "backup_unconfirmed")
+        #expect(model.selectedPlace == "icloud")
+        #expect(!model.busy)
+    }
+
+    @Test func onlyAChangeFromAFolderToConnectWaitsForABackup() async throws {
+        let fake = FakeTransport(state: .unlocked)
+        await setupSyncFixture(fake)
+        let model = SyncModel(core: MacCore(transport: fake))
+        await model.showControls()
+        func row(_ kind: String) throws -> VaultSyncRow {
+            try JSONDecoder().decode(VaultSyncRow.self, from: Data(
+                #"{"id":"work","name":"Personal","kind":"\#(kind)","status":"up_to_date","tag":"","text":"","can_sync_now":true}"#.utf8
+            ))
+        }
+        #expect(model.waitsForBackup(.known("connect"), from: try row("folder")))
+        #expect(!model.waitsForBackup(.known("folder"), from: try row("folder")))
+        #expect(!model.waitsForBackup(.folder("/tmp/synthetic-sync"), from: try row("folder")))
+        #expect(!model.waitsForBackup(.known("connect"), from: try row("off")))
+    }
+
     @Test func cancelWaitsForTheCoreAndKeepsThePlace() async throws {
         let fake = FakeTransport(state: .unlocked)
         await setupSyncFixture(fake)

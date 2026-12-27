@@ -1380,9 +1380,13 @@ fn the_cutover_keeps_the_account_stores_as_plain_files_that_connect_mode_opens()
     let f = fixture();
     let snapshot_names: Vec<String> = names(f.data())
         .into_iter()
-        .filter(|name| name.starts_with(&format!("teams/{}.sync/", f.store)))
+        .filter(|name| {
+            name.starts_with(&format!("teams/{}.sync/", f.store))
+                || name.starts_with("vault-backups/")
+        })
         .collect();
-    assert_eq!(snapshot_names.len(), 2);
+    // Two snapshots, and a backup version of each push (docs/SPEC.md section 39).
+    assert_eq!(snapshot_names.len(), 4);
     let snapshots_before: BTreeMap<_, _> = fingerprint(f.data())
         .into_iter()
         .filter(|(name, _)| snapshot_names.contains(name))

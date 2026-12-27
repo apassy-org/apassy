@@ -5,6 +5,7 @@ import Observation
 public final class DevicesModel: OwnerCheckHandling {
     public let syncControls: SyncModel
     public let openVault: OpenVaultModel
+    public let requests: DeviceRequestsModel
 
     public private(set) var devices: DevicesSnapshot?
     public private(set) var sync: VaultSyncSnapshot?
@@ -48,6 +49,8 @@ public final class DevicesModel: OwnerCheckHandling {
         self.core = core
         syncControls = SyncModel(core: core)
         openVault = OpenVaultModel(core: core)
+        requests = DeviceRequestsModel(core: core)
+        requests.reload = { [weak self] in await self?.loadDevices() }
     }
 
     public func start() {
@@ -75,10 +78,12 @@ public final class DevicesModel: OwnerCheckHandling {
         clearCheck()
         syncControls.hideControls()
         openVault.close()
+        requests.endSession()
     }
 
     public func prepareToLock() {
         openVault.close()
+        requests.endSession()
         syncControls.prepareToLock()
         if pairing != nil {
             closeRequested = true
@@ -90,7 +95,9 @@ public final class DevicesModel: OwnerCheckHandling {
         syncControls.receive(event)
         openVault.receive(event)
         let sessionChanged = event.topics.contains("session")
-        if sessionChanged || event.topics.contains("devices") {
+        if sessionChanged { requests.endSession() }
+        // The asks and the state of this Mac also depend on the account.
+        if sessionChanged || event.topics.contains("devices") || event.topics.contains("connect") {
             if closeRequested, !pairBusy {
                 // A close changes core state and must finish even if another event arrives.
                 Task { [weak self] in await self?.closePairing() }
@@ -131,6 +138,7 @@ public final class DevicesModel: OwnerCheckHandling {
         devicesVisible = false
         devicesReload?.cancel()
         deviceRead += 1
+        requests.dismiss()
         await closePairing()
     }
 
@@ -140,7 +148,9 @@ public final class DevicesModel: OwnerCheckHandling {
         let read = deviceRead
         do {
             let result: DevicesSnapshot = try await core.devicesReply(.init(op: "devices"))
-            if read == deviceRead, !Task.isCancelled { devices = result }
+            guard read == deviceRead, !Task.isCancelled else { return }
+            devices = result
+            await requests.loadHere(isCurrent: { read == self.deviceRead })
         } catch {
             if read == deviceRead, !Task.isCancelled, let failure = Self.failure(error) {
                 devices = nil
@@ -457,7 +467,11 @@ public final class DevicesModel: OwnerCheckHandling {
         case .cancel:
             await syncControls.receiveCheck(event)
             await openVault.receiveCheck(event)
+            await requests.receiveCheck(event)
             if case .cancel(let id) = event, ownerCheck?.checkID == id { clearCheck() }
+        case .check(let check) where check.subject == "devices" && requests.isRunning:
+            // The core runs one step of the devices at a time, so this check is of the requests.
+            await requests.receiveCheck(event)
         case .check(let check) where check.subject == "devices":
             guard expectsOwnerCheck, !closeRequested, !routeChanged else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)

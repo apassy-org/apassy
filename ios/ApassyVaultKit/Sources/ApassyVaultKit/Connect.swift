@@ -208,6 +208,10 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
     /// did not answer, without an account, after a removal, or from a core that does not report it.
     public var listVerified: Bool?
 
+    /// The fingerprint of the account key of this iPhone (`1a2b 3c4d 5e6f`): the owner compares it with
+    /// the one that the Mac shows before it allows requests. Nil from a core that does not report it.
+    public var keyFingerprint: String?
+
     /// The devices of the account that this iPhone could not verify.
     public var unverifiedDevices: [ConnectDevice] { devices.filter { !$0.verified } }
 
@@ -215,7 +219,8 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
         state: State, removed: Bool = false, joinAgain: Bool = false, accountID: String? = nil,
         deviceName: String? = nil,
         plan: ConnectPlan? = nil, stale: Bool = false, dialRoute: Bool = false, dialState: ConnectDialState = .unused,
-        join: ConnectJoin? = nil, devices: [ConnectDevice] = [], listVerified: Bool? = nil
+        join: ConnectJoin? = nil, devices: [ConnectDevice] = [], listVerified: Bool? = nil,
+        keyFingerprint: String? = nil
     ) {
         self.state = state
         self.removed = removed
@@ -229,6 +234,7 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
         self.join = join
         self.devices = devices
         self.listVerified = listVerified
+        self.keyFingerprint = keyFingerprint
     }
 
     public init(from decoder: any Decoder) throws {
@@ -248,6 +254,9 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
             .compactMap(\.value) ?? []
         // Missing or unreadable: nil, and the app shows what it showed before.
         listVerified = try? container.decodeIfPresent(Bool.self, forKey: .listVerified)
+        // Only a device of the account has a key to compare.
+        let fingerprint = try? container.decodeIfPresent(String.self, forKey: .keyFingerprint)
+        keyFingerprint = state == .account && !removed && !joinAgain ? fingerprint : nil
     }
 
     /// One element of a list that decodes to nil when it cannot be read.
@@ -264,6 +273,7 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
         case dialRoute = "dial_route"
         case dialState = "dial_state"
         case listVerified = "list_verified"
+        case keyFingerprint = "key_fingerprint"
     }
 }
 
@@ -273,4 +283,97 @@ public struct ConnectStatus: Codable, Sendable, Equatable {
 /// core checks it again.
 public func connectLinkCode(_ text: String) -> String? {
     ApassyCode.connectCode(text)
+}
+
+// MARK: - The vaults of the account
+
+/// A vault that the Connect account of this iPhone made, as `connect_vaults` lists it.
+public struct ConnectVault: Codable, Sendable, Equatable, Identifiable {
+    public enum State: String, Codable, Sendable {
+        /// This iPhone can open it.
+        case ready
+        /// It is on this iPhone already.
+        case here
+        /// A Mac that syncs it must add this iPhone first.
+        case waiting
+        /// It is shared with other people: not from here yet.
+        case shared
+        /// A state of a newer core: not offered.
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            let text = try decoder.singleValueContainer().decode(String.self)
+            self = State(rawValue: text) ?? .unknown
+        }
+    }
+
+    /// The store of the vault at Connect: the calls name the vault by it.
+    public var teamID: String
+    public var vaultID: String
+    public var name: String
+    public var state: State
+
+    public var id: String { teamID }
+
+    public init(teamID: String, vaultID: String, name: String, state: State) {
+        self.teamID = teamID
+        self.vaultID = vaultID
+        self.name = name
+        self.state = state
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, state
+        case teamID = "team_id"
+        case vaultID = "vault_id"
+    }
+}
+
+/// `connect_vaults`.
+public struct ConnectVaultList: Codable, Sendable, Equatable {
+    /// Whether this iPhone is a device of a Connect account.
+    public var signedIn: Bool
+    public var vaults: [ConnectVault]
+
+    public init(signedIn: Bool, vaults: [ConnectVault]) {
+        self.signedIn = signedIn
+        self.vaults = vaults
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case vaults
+        case signedIn = "signed_in"
+    }
+}
+
+/// `connect_vault_open`: the vault is on this iPhone and is the selected one.
+public struct OpenedConnectVault: Codable, Sendable, Equatable {
+    public var vault: VaultEntry
+    /// False when the app locked or left the screen meanwhile: the vault is here, closed.
+    public var unlocked: Bool
+
+    public init(vault: VaultEntry, unlocked: Bool) {
+        self.vault = vault
+        self.unlocked = unlocked
+    }
+}
+
+/// Opening a vault of the Connect account on this iPhone: the list, the checked copy, and its
+/// passphrase. A protocol of its own, so a service without it offers nothing.
+public protocol ConnectVaultOpening: Sendable {
+    func connectVaults() async throws -> ConnectVaultList
+    /// Download and check the copy of a vault. It replaces a copy that waits.
+    func connectVaultDownload(teamID: String) async throws
+    /// Open the copy that waits. After `wrongPassphrase` the copy stays for another try.
+    func connectVaultOpen(teamID: String, passphrase: String) async throws -> OpenedConnectVault
+    /// Give up the copy, and every step that runs.
+    func connectVaultCancel() async throws
+    /// As in `VaultService`: the end of an opening that the owner left.
+    func lock() async throws
+    @discardableResult func removeVault(id: String, force: Bool) async throws -> Bool
+}
+
+public extension VaultEntry {
+    /// Whether the vault was opened from the Connect account of this iPhone and syncs with it.
+    var isConnect: Bool { syncSource == "connect" }
 }

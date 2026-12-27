@@ -167,7 +167,7 @@ fn world() -> World {
     {
         let answers = Arc::clone(&answers);
         let applied = Arc::clone(&applied);
-        worker.set_on_connect_answer(move |answer| {
+        worker.set_on_connect_answer(move |answer, _| {
             answers.lock().unwrap().push(answer.clone());
             *applied.lock().unwrap()
         });

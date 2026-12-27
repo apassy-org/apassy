@@ -76,6 +76,7 @@ use sha2::{Digest, Sha256};
 use crate::api::TeamKind;
 use crate::config::{
     ADMIN_SOCKET, DIRECTORY_FILE, LEGACY_BACKUP_FILE, LEGACY_VAULT_FILE, RelayConfig, TEAMS_DIR,
+    VAULT_BACKUPS_DIR,
 };
 use crate::error::{RelayError, RelayResult, codes};
 use crate::ids::TeamId;
@@ -470,8 +471,8 @@ fn owner_of(name: &str) -> Option<TeamId> {
 /// Every file of the relay in its data directory, by name, sorted, without the cutover's
 /// own side files (`is_side_file`, with the vault stores `stores`): `relay.db`, the old
 /// files (`OLD_FILES`), each file under `teams/` (one folder deep, for the snapshots), and
-/// each file of `audit-archive/`. A symbolic link or a deeper folder is refused: a data
-/// directory of the relay has none.
+/// each file of `audit-archive/` and `vault-backups/`. A symbolic link or a deeper folder is
+/// refused: a data directory of the relay has none.
 fn data_files(config: &RelayConfig, stores: &BTreeSet<TeamId>) -> RelayResult<Vec<String>> {
     let unexpected = |name: &str| {
         RelayError::internal(format!(
@@ -486,7 +487,7 @@ fn data_files(config: &RelayConfig, stores: &BTreeSet<TeamId>) -> RelayResult<Ve
             Err(_) => {}
         }
     }
-    for folder in [TEAMS_DIR, AUDIT_ARCHIVE_DIR] {
+    for folder in [TEAMS_DIR, AUDIT_ARCHIVE_DIR, VAULT_BACKUPS_DIR] {
         let path = config.data_dir.join(folder);
         let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
@@ -1455,6 +1456,7 @@ fn left_entries(config: &RelayConfig) -> RelayResult<Vec<String>> {
         crate::config::LINKS_FILE,
         TEAMS_DIR,
         AUDIT_ARCHIVE_DIR,
+        VAULT_BACKUPS_DIR,
         ADMIN_SOCKET,
         crate::config::LOCK_FILE,
     ];
@@ -1918,6 +1920,12 @@ fn deleted_files(before: &[FileEntry], now: &[FileEntry]) -> Vec<String> {
         .collect()
 }
 
+/// True for a backup version of an account (relative to the data directory). The cutover
+/// leaves them as they are: they are ciphertext without a key of the relay.
+fn is_version(name: &str) -> bool {
+    name.starts_with(&format!("{VAULT_BACKUPS_DIR}/"))
+}
+
 /// True for a file (relative to the data directory) that step 5 deletes.
 fn goes(name: &str, kept: &BTreeSet<TeamId>) -> bool {
     match owner_of(name) {
@@ -2296,11 +2304,12 @@ fn check_after(
     let converted: BTreeSet<&str> = report.converted.iter().map(String::as_str).collect();
     for entry in after {
         let owner = owner_of(&entry.name);
-        // `relay.db`, a file of a kept store, or a file of `teams/` with no team id (left).
+        // `relay.db`, a file of a kept store, a file of `teams/` with no team id (left), or a
+        // backup version of an account.
         let allowed = entry.name == DIRECTORY_FILE
             || match &owner {
                 Some(id) => kept.contains(id),
-                None => entry.name.starts_with(&format!("{TEAMS_DIR}/")),
+                None => entry.name.starts_with(&format!("{TEAMS_DIR}/")) || is_version(&entry.name),
             };
         if !allowed {
             return Err(failed(format!("{} is left", entry.name)));
@@ -2325,9 +2334,10 @@ fn check_after(
             return Err(failed(format!("the vault store {id} has no file")));
         }
     }
-    // Every other file of a kept store (its snapshots) is still there, the same bytes.
+    // Every other file of a kept store (its snapshots) and every backup version is still
+    // there, the same bytes.
     for old in &report.files_before {
-        if owner_of(&old.name).is_some_and(|id| kept.contains(&id))
+        if (owner_of(&old.name).is_some_and(|id| kept.contains(&id)) || is_version(&old.name))
             && !converted.contains(old.name.as_str())
             && !after.contains(old)
         {

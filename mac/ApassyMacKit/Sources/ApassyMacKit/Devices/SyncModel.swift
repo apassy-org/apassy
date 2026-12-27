@@ -175,6 +175,13 @@ public final class SyncModel {
         }
     }
 
+    /// A change from a folder to Apassy Connect: the core changes the place only after Connect
+    /// confirms a backup of what it just sent.
+    public func waitsForBackup(_ place: Place, from row: VaultSyncRow) -> Bool {
+        guard row.kind == .folder, case .known(let id) = place else { return false }
+        return options?.places.first { $0.id == id }?.kind == "connect"
+    }
+
     /// Rust sends `can_change: false` for a shared vault, but it allows `sync_off_check` and
     /// `sync_off` without deletion for it. Other places stay closed for a shared vault.
     public var canTurnOff: Bool {

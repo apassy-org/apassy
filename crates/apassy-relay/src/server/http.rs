@@ -49,8 +49,8 @@ use crate::server::hub::Hub;
 use crate::server::questions::{self, Qid};
 use crate::server::sync::{PushRequest, SyncError};
 use crate::server::{
-    Core, account, admin, approvals, billing_store, connect, decide, devices, host, joins, links,
-    mail, mcp, oauth, push, sync, tunnel_routes,
+    Core, account, admin, approvals, backups, billing_store, connect, decide, devices, host, joins,
+    links, mail, mcp, oauth, push, sync, tunnel_routes,
 };
 use crate::session::SessionSource;
 
@@ -2439,6 +2439,24 @@ fn respond_account(
             return;
         }
     };
+    if let account::AccountEndpoint::BackupDownload(vault, id) = &endpoint {
+        match backups::open(hub, &caller, vault, id, now) {
+            Ok(download) => {
+                let backups::Download {
+                    file,
+                    version,
+                    head,
+                    signature,
+                    slot,
+                } = download;
+                stream_snapshot(request, file, version, &head, &signature);
+                // The slot is held until the bytes are sent.
+                drop(slot);
+            }
+            Err(error) => respond_error(request, &error),
+        }
+        return;
+    }
     match account::dispatch(hub, &caller, &endpoint, &body, now) {
         Ok(result) => respond_ok_marked(request, result, marker),
         // The links of a UTC day: `Retry-After` until the day ends.
@@ -2888,6 +2906,21 @@ fn respond_snapshot(request: Request, snapshot: sync::Snapshot<'_>) -> bool {
         slot,
         ..
     } = snapshot;
+    let sent = stream_snapshot(request, file, version, &head, &signature);
+    // The transfer slot is held until the bytes are sent.
+    drop(slot);
+    sent
+}
+
+/// Streams the bytes of a snapshot or a backup version with its head. True when the answer
+/// was sent.
+fn stream_snapshot(
+    request: Request,
+    file: std::fs::File,
+    version: u64,
+    head: &str,
+    signature: &str,
+) -> bool {
     let headers = [
         Header::from_bytes(&b"Content-Type"[..], &b"application/octet-stream"[..]).ok(),
         Some(no_store_header()),
@@ -2904,10 +2937,7 @@ fn respond_snapshot(request: Request, snapshot: sync::Snapshot<'_>) -> bool {
     for header in headers.into_iter().flatten() {
         response.add_header(header);
     }
-    let sent = request.respond(response).is_ok();
-    // The transfer slot is held until the bytes are sent.
-    drop(slot);
-    sent
+    request.respond(response).is_ok()
 }
 
 fn dispatch_edge(

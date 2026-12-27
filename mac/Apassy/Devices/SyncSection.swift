@@ -6,6 +6,7 @@ struct SyncSection: View {
     @Environment(DevicesModel.self) private var model: DevicesModel?
     @Environment(SettingsModel.self) private var settings: SettingsModel?
     @Environment(AppRouter.self) private var router: AppRouter?
+    @Environment(\.devicesAccount) private var account
     @State private var entry: Entry?
     @State private var chooseFolder = false
     @State private var attemptedPlace: SyncModel.Place?
@@ -131,6 +132,11 @@ struct SyncSection: View {
                 if let place = row.place { Text(deviceDisplayText(row.kind == .relay ? "Your server" : place)) }
                 Text(deviceDisplayText(row.text))
                 if let at = row.at { Text("Last sync \(syncDate(at))") }
+                // Only an account has backups. `at` is the time of the sync, never of a backup.
+                if let state = account?.snapshot?.state, DeviceSetup.current(account: state) == .connect,
+                   let note = row.backupNote {
+                    Text(note)
+                }
                 if !current, controls.options != nil { Text("Open this vault to change its sync.") }
             }
             if current, let options = controls.options {
@@ -379,7 +385,11 @@ struct SyncDecisionSheet: View {
 
     private var title: String {
         switch entry {
-        case .off(let row), .switchPlace(let row, _): "Turn Off Sync for “\(deviceDisplayText(row.name))”?"
+        case .off(let row): "Turn Off Sync for “\(deviceDisplayText(row.name))”?"
+        case .switchPlace(let row, let place):
+            controls.waitsForBackup(place, from: row)
+                ? "Sync “\(deviceDisplayText(row.name))” through Apassy Connect?"
+                : "Change the sync place of “\(deviceDisplayText(row.name))”?"
         case .review(let choice):
             switch choice.kind {
             case "damaged": "Replace the damaged copy?"
@@ -388,6 +398,15 @@ struct SyncDecisionSheet: View {
             }
         case .passphrase: "Enter the new sync passphrase"
         }
+    }
+
+    private var progress: String {
+        if controls.cancelling { return "Cancelling…" }
+        if let text = controls.flow?.text { return deviceDisplayText(text) }
+        if case .switchPlace(let row, let place) = entry, controls.waitsForBackup(place, from: row) {
+            return "Sending the vault and waiting for its backup…"
+        }
+        return "Wait for sync…"
     }
 
     private var review: SyncModel.Review? {
@@ -402,9 +421,7 @@ struct SyncDecisionSheet: View {
                 DeviceFeedback(text: deviceDisplayText(failure.message))
             }
             if controls.busy, controls.owner.ownerCheck == nil {
-                ProgressView(controls.cancelling ? "Cancelling…"
-                             : controls.flow?.text.map { deviceDisplayText($0) } ?? "Wait for sync…")
-                    .controlSize(.small)
+                ProgressView(progress).controlSize(.small)
             }
         } tray: {
             if let check = controls.owner.ownerCheck {
@@ -454,8 +471,12 @@ struct SyncDecisionSheet: View {
                        isOn: $deleteCopy)
                     .disabled(controls.busy)
             }
-        case .switchPlace(let row, _):
-            Text("The vault stays on this Mac. Other devices keep their vaults.")
+        case .switchPlace(let row, let place):
+            if controls.waitsForBackup(place, from: row) {
+                Text("The place changes only after Apassy Connect confirms a backup. Change your other Macs too.")
+            } else {
+                Text("The vault stays on this Mac. Other devices keep their vaults.")
+            }
             if row.kind == .folder {
                 Text("The copy in \(deviceDisplayText(row.place ?? "the sync folder")) stays. Delete it in Finder if you do not need it.")
             }

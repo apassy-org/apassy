@@ -432,13 +432,18 @@ impl Shared {
         // The vault first, then the reader, then what it shows: the order of the lister.
         let mut guard = lock(&self.vault);
         let read = Self::vault_of(&mut guard, active)
-            .map(|vault| (vault.trusted_devices(), vault.question_key()));
+            .map(|vault| (self.devices_of(vault, active), vault.question_key()));
         let Some((devices, key)) = read else {
             drop(guard);
             self.forget_feeds();
             return None;
         };
-        let devices = devices.ok()?;
+        let Some(devices) = devices else {
+            // The queue of another Mac does not hold now.
+            drop(guard);
+            self.forget_feeds();
+            return None;
+        };
         let key = key.ok().flatten();
         let me = Me {
             team_id: &active.team_id,
@@ -472,13 +477,18 @@ impl Shared {
     ) -> Option<(bool, u64)> {
         let mut guard = lock(&self.vault);
         let read = Self::vault_of(&mut guard, active)
-            .map(|vault| (vault.trusted_devices(), vault.question_key()));
+            .map(|vault| (self.devices_of(vault, active), vault.question_key()));
         let Some((devices, key)) = read else {
             drop(guard);
             self.forget_feeds();
             return None;
         };
-        let devices = devices.ok()?;
+        let Some(devices) = devices else {
+            // The queue of another Mac does not hold now.
+            drop(guard);
+            self.forget_feeds();
+            return None;
+        };
         let key = key.ok().flatten();
         let me = Me {
             team_id: &active.team_id,

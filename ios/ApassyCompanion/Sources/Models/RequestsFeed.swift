@@ -6,10 +6,19 @@ import Foundation
 /// The iPhone writes a question into its history when it first sees it, and an access request too,
 /// so a request that waits is in both sources. These types decide which of the two shows it.
 
-/// A request through the relay. A qid alone is not enough: two vaults can have the same one.
+/// A request through the relay. A qid alone is not enough: two vaults, or two Macs of one vault, can
+/// have the same one.
 struct RequestKey: Hashable, Sendable {
     let vaultID: String
     let qid: String
+    /// The own queue of a Mac; nil for the team of the vault.
+    let teamID: String?
+
+    init(vaultID: String, qid: String, teamID: String? = nil) {
+        self.vaultID = vaultID
+        self.qid = qid
+        self.teamID = teamID
+    }
 }
 
 /// What the list is narrowed to.

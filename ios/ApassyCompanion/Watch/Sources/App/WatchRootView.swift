@@ -45,6 +45,10 @@ struct WatchRootView: View {
             ConnectingView { model.cancelConnect() }
         case .words(let words):
             CheckWordsView(words: words) { model.cancelConnect() }
+        case .askingMac(let note):
+            AskingMacView(note: note) { model.cancelAsk() }
+        case .cancellingAsk(let problem):
+            CancellingAskView(problem: problem, onRetry: { model.cancelAsk() }, onLeave: { model.leaveAsk() })
         case .connected(let vault, let macs):
             ConnectedView(vault: vault, macs: macs, allowOff: model.requests.allowOffReason) {
                 model.finishConnecting()

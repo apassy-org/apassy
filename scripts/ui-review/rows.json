@@ -336,7 +336,7 @@
      "note": "Demo frame 14g; scene connect-recover."
     },
     {
-     "title": "Recovered: the account, its ID, and the deleted copies",
+     "title": "Recovered: the account, its ID, and the vaults that stopped syncing",
      "mockups": [
       "connect-14h.png"
      ],

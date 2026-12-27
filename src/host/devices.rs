@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::pairing::PairChoices;
+use super::requests::{TeamDevice, team_devices};
 use super::sync_worker::UiStatus;
 use super::task::{Task, TaskPoll};
 use super::{Host, Topic};
 use crate::broker::SharedVault;
 use crate::connect::AccountSession;
 use crate::node::{has_other_device, has_pending_removal};
-use crate::relay::membership::{questions_membership, signs_with_account_key};
+use crate::relay::membership::{primary_membership, signs_with_account_key};
 use crate::sync::{
     FileStatus, RelayMember, RelayRefusal, SyncError, SyncOutcome, VaultSync, device_name,
 };
@@ -37,6 +38,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct Error {
     pub code: &'static str,
     pub message: String,
+    /// Why, as a word for the app: with `no_route`, the word of the Connect reason.
+    pub reason: Option<&'static str>,
 }
 
 impl Error {
@@ -44,7 +47,30 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            reason: None,
         }
+    }
+
+    pub(super) fn because(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    /// The same error for a step that does not go through a relay for the owner: the requests of
+    /// Apassy Connect and a synced folder. The engine is shared, and its texts can name one.
+    pub(super) fn without_relay(mut self) -> Self {
+        if self.message.to_ascii_lowercase().contains("relay") {
+            self.message = match self.code {
+                "network" => "The connection did not answer. Try again.",
+                "changed" => return Self::changed(),
+                "unavailable" => "This connection is not available any more.",
+                "expired" => "This step took too long. Try again.",
+                "busy" => "Another device saves now. Try again soon.",
+                _ => "Apassy could not finish this step. Try again.",
+            }
+            .to_owned();
+        }
+        self
     }
 
     pub(super) fn changed() -> Self {
@@ -166,16 +192,30 @@ struct Row {
     last_seen: Option<u64>,
     removable: bool,
     parent: Option<String>,
+    /// Whether the requests come to this device: `on` or `off`. `null`: no trusted device.
+    requests: Option<&'static str>,
+    /// The verified device of the Connect account that this row is. `None`: not known, or a
+    /// watch, which has no account key.
+    account_device: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct Snapshot {
     devices: Vec<Row>,
+    /// The devices of the Connect account that ask for the requests.
+    asks: Vec<super::requests::AskRow>,
+    /// The paired devices of a hosted relay that can move to this Mac.
+    #[serde(rename = "move")]
+    movable: Option<super::requests::MoveRow>,
     can_add: bool,
     add_note: Option<&'static str>,
     pair: PairChoices,
     /// Why the devices paired with this Mac cannot reach it now.
     problem: Option<String>,
+    /// The code of `problem`, as the error of a pairing has it.
+    problem_code: Option<&'static str>,
+    /// With the code `no_route`: the word of the Connect reason.
+    problem_reason: Option<&'static str>,
 }
 
 fn answers(kind: TrustedDeviceKind) -> &'static str {
@@ -217,6 +257,18 @@ fn mine(device: &TrustedDevice, members: &[RelayMembership]) -> bool {
     })
 }
 
+/// The live trusted device behind the row `id` of `devices`, never this Mac.
+pub(super) fn other_device(vault: &mut Vault, id: &str) -> Result<TrustedDevice> {
+    let inventory = inventory(vault)?;
+    let team = inventory.team.as_deref();
+    inventory
+        .live
+        .iter()
+        .find(|device| identity(device, team).0 == id && !mine(device, &inventory.members))
+        .cloned()
+        .ok_or_else(|| Error::new("changed", "This device is no longer in the list."))
+}
+
 type RelaySeen = BTreeMap<u64, (Vec<u8>, u64)>;
 
 #[derive(Default)]
@@ -232,6 +284,8 @@ struct Discovery {
     seen: BTreeMap<String, RelaySeen>,
     retries: BTreeMap<RevokeKey, Retry>,
     account: Vec<AccountDevice>,
+    /// The last whole device list of each team that answered.
+    listed: BTreeMap<String, Vec<TeamDevice>>,
     opened: bool,
     // Refresh local identities even if the relay is offline.
     last_rows: Vec<TrustedDevice>,
@@ -254,7 +308,10 @@ struct AccountDevice {
 struct Read {
     account: Option<Vec<AccountDevice>>,
     seen: BTreeMap<String, RelaySeen>,
+    listed: BTreeMap<String, Vec<TeamDevice>>,
     revoked: Vec<(RevokeKey, RevokeOutcome)>,
+    /// The questions of this Mac took another route.
+    route: bool,
 }
 
 struct Inventory {
@@ -262,11 +319,19 @@ struct Inventory {
     members: Vec<RelayMembership>,
     live: Vec<TrustedDevice>,
     pending: Vec<PendingRelayRevocation>,
+    /// This Mac serves its own requests queue.
+    own_queue: bool,
 }
 
 fn inventory(vault: &mut Vault) -> Result<Inventory> {
-    let team = questions_membership(vault)?.map(|member| member.team_id);
-    let members = vault.relay_memberships()?;
+    let team = primary_membership(vault)?.map(|member| member.team_id);
+    // The key that waits for a Mac is in no team: no relay call uses it.
+    let mut members = vault.relay_memberships()?;
+    // The team of this Mac's own queue has a step of its own (`super::requests::settle`).
+    members.retain(|member| {
+        !member.purposes.contains(&MembershipPurpose::RequestsAsk)
+            && !member.purposes.contains(&MembershipPurpose::RequestsMac)
+    });
     let live = vault.trusted_devices()?;
     let mut pending = Vec::new();
     for member in &members {
@@ -285,6 +350,7 @@ fn inventory(vault: &mut Vault) -> Result<Inventory> {
         );
     }
     Ok(Inventory {
+        own_queue: vault.own_queue_membership()?.is_some(),
         team,
         members,
         live,
@@ -296,22 +362,38 @@ impl Devices {
     pub fn snapshot(&self, host: &Host) -> Result<Snapshot> {
         let session = VaultSession::open(host)?;
         let node = host.pairing_control().and_then(|control| control.node());
-        let (inventory, pair, on_node) = session.with(|vault| {
+        let account = host.connect_session();
+        // Read before the vault: the tick takes the two locks in the other order.
+        let listed = {
+            let mut state = lock(&self.state);
+            state.reset_for(session.epoch);
+            state.listed.clone()
+        };
+        let (inventory, pair, on_node, mut requests, off) = session.with(|vault| {
             let on_node = node.as_deref().is_some_and(|node| {
                 node.own_questions_team(vault).is_some_and(|team| {
                     has_other_device(vault, &team) || has_pending_removal(vault, &team)
                 })
             });
+            let inventory = inventory(vault)?;
+            let mut off = BTreeSet::new();
+            for device in &inventory.live {
+                if !vault.requests_on(&device.uuid)? {
+                    off.insert(device.uuid.clone());
+                }
+            }
             Ok((
-                inventory(vault)?,
+                inventory,
                 super::pairing::choices(vault, node.as_deref())?,
                 on_node,
+                super::requests::overview(vault, &account, node.as_deref(), &listed)?,
+                off,
             ))
         })?;
         let problem = on_node
             .then(|| host.devices_failure())
             .flatten()
-            .map(super::pairing::node_problem);
+            .map(super::pairing::node_error);
         let mut state = lock(&self.state);
         state.reset_for(session.epoch);
         if !state.opened {
@@ -319,6 +401,20 @@ impl Devices {
             state.due = None;
         }
         let now = crate::vaults::now();
+        let open = account.is_open();
+        // The verified account device with exactly this account key, of the same kind.
+        let account_device = |key: &[u8], kind: &str| {
+            state
+                .account
+                .iter()
+                .find(|device| open && device.key == key && device.kind == kind)
+                .map(|device| device.id.clone())
+        };
+        for ask in &mut requests.asks {
+            ask.account_device = ask
+                .account_kind()
+                .and_then(|kind| account_device(&ask.account_key, kind));
+        }
         let mut devices = vec![Row {
             id: "this".to_owned(),
             name: device_name(),
@@ -328,6 +424,11 @@ impl Devices {
             last_seen: None,
             removable: false,
             parent: None,
+            requests: None,
+            account_device: open
+                .then(|| account.account_state())
+                .flatten()
+                .map(|own| own.device_id),
         }];
         let team = inventory.team.as_deref();
         for device in &inventory.live {
@@ -348,6 +449,18 @@ impl Devices {
                 last_seen,
                 removable: true,
                 parent: None,
+                requests: Some(if off.contains(&device.uuid) {
+                    "off"
+                } else {
+                    "on"
+                }),
+                // The relay key of an older pairing can be the account key itself.
+                account_device: (device.kind != TrustedDeviceKind::Watch)
+                    .then(|| {
+                        let key = requests.links.get(&device.uuid).unwrap_or(&device.sign_key);
+                        account_device(key, device.kind.as_str())
+                    })
+                    .flatten(),
             });
         }
         // The vault does not store a parent iPhone for a Watch (ADR 0039). Use the
@@ -387,6 +500,8 @@ impl Devices {
                 last_seen: None,
                 removable: true,
                 parent: None,
+                requests: None,
+                account_device: None,
             });
         }
         let node_origin = host.cloud_node().and_then(|node| node.pairing_origin());
@@ -402,23 +517,32 @@ impl Devices {
                     last_seen: None,
                     removable: false,
                     parent: None,
+                    requests: None,
+                    account_device: None,
                 });
             }
         }
-        if host.connect_session().is_open() {
+        if open {
             for account in &state.account {
-                if let Some(device) = inventory
-                    .live
-                    .iter()
-                    .find(|device| device.sign_key == account.key)
+                // One row for one device: its trusted row stands for its account row too.
+                let mut rows: Vec<&mut Row> = devices
+                    .iter_mut()
+                    .filter(|row| row.account_device.as_deref() == Some(account.id.as_str()))
+                    .collect();
+                // With two pairings of one device, its time is of neither for sure.
+                if let [row] = rows.as_mut_slice()
+                    && row.last_seen.is_none()
                 {
-                    let id = identity(device, team).0;
-                    if let Some(row) = devices.iter_mut().find(|row| row.id == id)
-                        && row.last_seen.is_none()
-                    {
-                        row.last_seen = account.last_seen;
-                        row.state = presence(row.last_seen, now);
-                    }
+                    row.last_seen = account.last_seen;
+                    row.state = presence(row.last_seen, now);
+                }
+                // Its ask stands for it too, until the owner answers. The ask of a watch has no
+                // account device, so the iPhone of the watch keeps its row.
+                let asks = requests
+                    .asks
+                    .iter()
+                    .any(|ask| ask.account_device.as_deref() == Some(account.id.as_str()));
+                if asks || !rows.is_empty() {
                     continue;
                 }
                 devices.push(Row {
@@ -430,15 +554,25 @@ impl Devices {
                     last_seen: account.last_seen,
                     removable: false,
                     parent: None,
+                    requests: None,
+                    account_device: Some(account.id.clone()),
                 });
             }
         }
+        let (problem, problem_code, problem_reason) = match problem {
+            Some(error) => (Some(error.message), Some(error.code), error.reason),
+            None => (None, None, None),
+        };
         Ok(Snapshot {
             devices,
+            asks: requests.asks,
+            movable: requests.movable,
             can_add: pair.can_add(),
             add_note: pair.add_note(),
             pair,
             problem,
+            problem_code,
+            problem_reason,
         })
     }
 
@@ -545,6 +679,10 @@ impl Devices {
                         changed |= state.seen.get(&team) != Some(&seen);
                         state.seen.insert(team, seen);
                     }
+                    for (team, listed) in read.listed {
+                        changed |= state.listed.get(&team) != Some(&listed);
+                        state.listed.insert(team, listed);
+                    }
                     for (key, result) in read.revoked {
                         let outcome = match result {
                             RevokeOutcome::Confirmed => {
@@ -572,6 +710,13 @@ impl Devices {
                             .then(|| Instant::now() + revoke_wait(failures));
                         state.retries.insert(key, Retry { failures, next });
                         changed = true;
+                    }
+                    if read.route {
+                        changed = true;
+                        if let Some(questions) = &host.questions {
+                            questions.wake();
+                        }
+                        (host.waker)(Topic::Questions);
                     }
                     if changed {
                         (host.waker)(Topic::Devices);
@@ -614,9 +759,15 @@ impl Devices {
             (host.waker)(Topic::Devices);
         }
         let scan = state.opened;
-        if !work.is_empty() || scan && (!inventory.members.is_empty() || account.is_open()) {
+        // Without an account this Mac also stops its own queue.
+        let settles = account.is_open() || inventory.own_queue && !account.has_account();
+        if !work.is_empty() || settles || scan && !inventory.members.is_empty() {
+            let control = host.pairing_control();
             state.task = Some(Task::spawn_waking(&host.waker, Topic::Devices, move || {
-                discover(vault, inventory.members, work, scan.then_some(account))
+                let route = settles && super::requests::settle(&vault, &account, control.as_ref());
+                let mut read = discover(vault, inventory.members, work, scan.then_some(account));
+                read.route = route;
+                read
             }));
         }
     }
@@ -640,6 +791,7 @@ fn discover(
     account: Option<Arc<AccountSession>>,
 ) -> Read {
     let mut seen = BTreeMap::new();
+    let mut listed = BTreeMap::new();
     let mut revoked = Vec::new();
     for membership in members {
         if !vault.is_current() {
@@ -672,6 +824,9 @@ fn discover(
             && let Ok(value) = member.call("GET", "/v1/devices", None, Duration::ZERO)
             && let Some(devices) = revoke::live_devices(&value)
         {
+            if let Some(all) = team_devices(&value) {
+                listed.insert(membership.team_id.clone(), all);
+            }
             seen.insert(
                 membership.team_id,
                 devices
@@ -719,7 +874,9 @@ fn discover(
     Read {
         account,
         seen,
+        listed,
         revoked,
+        route: false,
     }
 }
 
@@ -869,7 +1026,7 @@ fn sync_now_with<'a, E: From<Error>>(
     record(id, &sync, &result);
     result
         .map(|_| ())
-        .map_err(|error| Error::from(error).into())
+        .map_err(|error| Error::from(error).without_relay().into())
 }
 
 pub fn sync_passphrase<'a, E: From<Error>>(
@@ -986,6 +1143,37 @@ mod tests {
     use std::sync::mpsc;
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn a_folder_or_connect_error_names_no_relay() {
+        for error in [
+            SyncError::PreconditionFailed,
+            SyncError::RelayUnreachable,
+            SyncError::RelayBusy,
+            SyncError::RemovedFromRelay,
+            SyncError::TooLarge,
+            SyncError::PinMismatch,
+            SyncError::Relay(RelayRefusal::RateLimited),
+            SyncError::Relay(RelayRefusal::Conflict),
+            SyncError::Relay(RelayRefusal::HostedRetired),
+        ] {
+            let before = Error::from(error);
+            let code = before.code;
+            let after = before.without_relay();
+            assert_eq!(after.code, code);
+            assert!(
+                !after.message.to_ascii_lowercase().contains("relay"),
+                "{}",
+                after.message
+            );
+        }
+        let kept = Error::new("no_route", "Try again.").because("offline");
+        let kept = kept.without_relay();
+        assert_eq!(
+            (kept.message.as_str(), kept.reason),
+            ("Try again.", Some("offline"))
+        );
+    }
 
     #[derive(Debug)]
     struct PausedCloud {

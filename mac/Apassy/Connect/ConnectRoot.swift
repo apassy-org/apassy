@@ -5,8 +5,10 @@ import SwiftUI
 struct ConnectRoot: View, AppDomain {
     static let isAvailable = ConnectDomain.isAvailable
     private static var model: ConnectModel?
+    private static var backups: BackupsModel?
 
     @Environment(ConnectModel.self) private var account: ConnectModel?
+    @Environment(BackupsModel.self) private var backups: BackupsModel?
     @Environment(AppRouter.self) private var router
     @Environment(\.accountOpenVaultPresenter) private var openVault
 
@@ -25,7 +27,11 @@ struct ConnectRoot: View, AppDomain {
                 get: { account.sheet },
                 set: { if $0 == nil, account.sheet != nil { account.dismissSheetFromWindow() } }
             )) { sheet in
-                AccountFlowSheet(model: account, sheet: sheet, openVault: openVault)
+                if sheet == .backups {
+                    if let backups { ConnectBackupSheet(model: backups) { account.dismissSheet() } }
+                } else {
+                    AccountFlowSheet(model: account, sheet: sheet, openVault: openVault)
+                }
             }
         }
     }
@@ -36,6 +42,7 @@ struct ConnectRoot: View, AppDomain {
             if !simulated { NSWorkspace.shared.open(url) }
         })
         self.model = model
+        backups = BackupsModel(core: context.core)
         model.follow(context.session)
         model.start()
     }
@@ -43,15 +50,18 @@ struct ConnectRoot: View, AppDomain {
     static func stop() {
         model?.stop()
         model = nil
+        backups?.stop()
+        backups = nil
     }
 
     static func receive(_ event: CoreEvent) async {
         model?.receive(event)
+        backups?.receive(event)
     }
 
     static func inject(_ context: DomainContext) -> some ViewModifier {
         start(context)
-        return ConnectEnvironment(model: model, session: context.session)
+        return ConnectEnvironment(model: model, backups: backups, session: context.session)
     }
 
     static var simulated: Bool {
@@ -67,16 +77,19 @@ struct ConnectRoot: View, AppDomain {
 
 private struct ConnectEnvironment: ViewModifier {
     let model: ConnectModel?
+    let backups: BackupsModel?
     let session: SessionModel
 
     func body(content: Content) -> some View {
         content
             .environment(model)
+            .environment(backups)
             .environment(\.devicesAccount, model)
             // A click on Lock closes the account and device sheets at once and erases their codes,
             // in every window and also when the Account pane was never shown.
             .onChange(of: session.isLocking, initial: true) { _, locking in
                 model?.setLocking(locking)
+                backups?.setLocking(locking)
             }
     }
 }
@@ -211,6 +224,14 @@ struct AccountPane: View {
             }
         }
         if editable {
+            Section("Backups") {
+                LabeledContent {
+                    Button("Restore a Backup…") { show(.backups) }
+                } label: {
+                    Text("Vault backups")
+                    Text("Restore an earlier version as a new vault.")
+                }
+            }
             Section("Account security") {
                 LabeledContent {
                     Button("Make a New Code…") { show(.newCode) }

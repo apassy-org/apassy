@@ -84,6 +84,8 @@ public struct RequestHistoryEntry: Decodable, Sendable, Equatable, Identifiable 
     public var confirmedAt: Int64?
     public var confirmedBy: String?
     public var replacedBy: String?
+    /// The own queue of a Mac that carried the request; nil for the team of the vault.
+    public var teamID: String?
 
     public init(
         id: String,
@@ -108,7 +110,8 @@ public struct RequestHistoryEntry: Decodable, Sendable, Equatable, Identifiable 
         confirmedKind: String? = nil,
         confirmedAt: Int64? = nil,
         confirmedBy: String? = nil,
-        replacedBy: String? = nil
+        replacedBy: String? = nil,
+        teamID: String? = nil
     ) {
         self.id = id
         self.vaultID = vaultID
@@ -133,6 +136,7 @@ public struct RequestHistoryEntry: Decodable, Sendable, Equatable, Identifiable 
         self.confirmedAt = confirmedAt
         self.confirmedBy = confirmedBy
         self.replacedBy = replacedBy
+        self.teamID = teamID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -159,5 +163,6 @@ public struct RequestHistoryEntry: Decodable, Sendable, Equatable, Identifiable 
         case confirmedAt = "confirmed_at"
         case confirmedBy = "confirmed_by"
         case replacedBy = "replaced_by"
+        case teamID = "team_id"
     }
 }

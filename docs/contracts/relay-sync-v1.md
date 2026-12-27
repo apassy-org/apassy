@@ -263,7 +263,7 @@ While the vault is unlocked and relay sync is on, one waiter thread asks `GET /v
 | Limit | Value | Where |
 | --- | --- | --- |
 | Snapshot size (`sync_bytes`) | 64 MiB (67108864 bytes) | relay, per team; the app refuses to push a larger copy and shows "The vault is too large for the relay (64 MiB)." |
-| Snapshots kept | the current and the previous version | relay |
+| Snapshots kept | the current and the previous version (a vault store of an account also has backup versions, connect-account-v1 section 17) | relay |
 | Heads kept (the chain) | the newest 10000 (`KEPT_HEADS`, a fixed part of this contract: a relay drops a head only while 10000 newer heads of the store stay; the client's first download relies on it, section 13) | relay |
 | Chain entries in one answer | 1000, the oldest after `since`; the Mac asks again from the last one | relay |
 | Pushes per hour (`sync_pushes_per_hour`) | 600 | relay, per team: `403 team_limit` |

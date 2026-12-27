@@ -129,12 +129,17 @@ public struct RelayCredentialRequest: Codable, Equatable, Identifiable, Sendable
   public let state: String
   public let receipt: CredentialReceipt?
   public let answer_key: String?
+  /// The card came through the own queue of a Mac, not through the team of its vault. Nil from an
+  /// older core.
+  public let own_queue: Bool?
+  /// The team of the card when it is the own queue of a Mac.
+  public var queueTeam: String? { own_queue == true ? card.team_id : nil }
   public var id: String {
     "\(vault_id):\(card.vault_id):\(card.asker.device):\(card.request_id):\(card.qid):\(digest)"
   }
   public init(
     vault_id: String, card: RelayCredentialCard, digest: String, state: String,
-    receipt: CredentialReceipt?, answer_key: String?
+    receipt: CredentialReceipt?, answer_key: String?, own_queue: Bool? = nil
   ) {
     self.vault_id = vault_id
     self.card = card
@@ -142,6 +147,7 @@ public struct RelayCredentialRequest: Codable, Equatable, Identifiable, Sendable
     self.state = state
     self.receipt = receipt
     self.answer_key = answer_key
+    self.own_queue = own_queue
   }
 }
 

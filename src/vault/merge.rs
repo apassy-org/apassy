@@ -2602,7 +2602,7 @@ fn keep_conflict_copy(
     Ok(())
 }
 
-fn set_applying(tx: &rusqlite::Transaction<'_>, on: bool) -> VaultResult<()> {
+pub(super) fn set_applying(tx: &rusqlite::Transaction<'_>, on: bool) -> VaultResult<()> {
     tx.execute(
         "UPDATE sync_device SET applying = ?1 WHERE id = 1",
         [i64::from(on)],

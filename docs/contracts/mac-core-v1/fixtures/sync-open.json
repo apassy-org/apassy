@@ -99,6 +99,10 @@
     "request": {"op": "sync_flow"},
     "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "off_check", "step": "failed", "text": null, "error": {"code": "unavailable", "text": "Try again."}, "last_device": null, "waiting_change": null, "can_delete": null}}
   },
+  "sync_flow_backup_unconfirmed": {
+    "request": {"op": "sync_flow"},
+    "response": {"ok": true, "result": {"attempt": 1, "vault": "work", "kind": "on", "step": "failed", "text": null, "error": {"code": "backup_unconfirmed", "text": "Apassy Connect did not confirm a backup of this vault yet. The vault syncs as before. Try again later."}, "last_device": null, "waiting_change": null, "can_delete": null}}
+  },
   "sync_choice_none": {
     "request": {"op": "sync_choice", "vault": "work"},
     "response": {"ok": true, "result": null}

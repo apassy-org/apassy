@@ -1160,7 +1160,12 @@ fn delete_account_data(
     if billing.has_open_checkout(account, now)? {
         return Ok(AccountData::Waiting);
     }
-    let stores = crate::server::account::delete_stores_of(hub, account, now)?;
+    let stores = crate::server::account::delete_stores_of(
+        hub,
+        account,
+        crate::server::backups::History::Delete,
+        now,
+    )?;
     let nodes = delete_nodes_of(hub, account)?;
     Ok(AccountData::Deleted(stores, nodes))
 }

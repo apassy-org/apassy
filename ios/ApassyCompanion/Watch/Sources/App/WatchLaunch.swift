@@ -56,9 +56,12 @@ enum WatchLaunch {
         let replica = KeychainWatchReplicaStore()
         do {
             let service = try WatchCoreService(
-                dataDirectory: try dataDirectory(), deviceName: WatchConnectLink.defaultName(deviceName: name))
+                dataDirectory: try dataDirectory(), deviceName: WatchConnectLink.defaultName(deviceName: name),
+                phone: WatchForwardClient(isReachable: WatchSessionMessages.isReachable, send: WatchSessionMessages.send))
             notificationService = service
-            return WatchAppModel(service: service, keys: keys, replica: replica, deviceName: name, launchLink: launchLink)
+            return WatchAppModel(
+                service: service, keys: keys, replica: replica, deviceName: name, launchLink: launchLink,
+                phone: WatchPhoneClient(send: WatchSessionMessages.send), settings: UserDefaults.standard)
         } catch {
             return WatchAppModel(
                 service: nil, keys: keys, replica: replica, deviceName: name,

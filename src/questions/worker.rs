@@ -40,7 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,8 +51,8 @@ use super::client::{
     QuestionsError,
 };
 use super::connect::{
-    ConnectAnswer, ConnectApplied, ConnectEnd, ConnectLane, ConnectPostError, PendingConnectCard,
-    is_connect_record,
+    ConnectAnswer, ConnectApplied, ConnectAuthority, ConnectEnd, ConnectLane, ConnectPostError,
+    PendingConnectCard, is_connect_record,
 };
 use super::envelope::{
     AnswerBody, Card, CardError, Choice, MAX_CARD_BYTES, RemoteEnvironment, Sealed, SettleBody,
@@ -68,8 +68,10 @@ use crate::broker::approvals::{
 };
 use crate::companion::digest::question_digest_v2_hex;
 use crate::relay::membership::{
-    FREE_RELAY_PATHS_END_VERSION, PathEnded, questions_membership, this_device, this_device_removed,
+    FREE_RELAY_PATHS_END_VERSION, PathEnded, primary_membership, questions_membership, this_device,
+    this_device_removed,
 };
+use crate::relay::requests::{Account, mac_queues, own_queue};
 use crate::sync::decode_b64u;
 use crate::sync::relay_http::Cancel;
 use crate::vault::ItemEventKind;
@@ -78,8 +80,8 @@ use crate::vault::access_answer_guard::AccessPostStatus;
 use crate::vault::access_answer_guard::MAX_ATTEMPTS as MAX_ACCESS_POSTS;
 use crate::vault::usage::InteractionKind;
 use crate::vault::{
-    ActivityDecision, Environment, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind,
-    Vault, VaultErrorKind,
+    ActivityDecision, Environment, MembershipPurpose, NewActivity, QuestionKey, RelayMembership,
+    TrustedDevice, TrustedDeviceKind, Vault, VaultErrorKind, VaultResult,
 };
 
 /// How long a question waits for the owner (`QUESTION_WAIT` of the broker).
@@ -94,6 +96,8 @@ const MEMBERSHIP_EVERY: Duration = Duration::from_secs(2);
 const MAX_VIEW_LINES: usize = 20;
 /// The operation of an Activity line about an answer through the relay.
 pub const ACTIVITY_OPERATION: &str = "answer through the relay";
+/// Why a checked answer was not applied: its device went off or left in the meantime.
+pub(super) const NO_LONGER_ANSWERS: &str = "the device may not answer requests any more";
 /// The relay lists at most this many questions in one answer (section 10.4).
 const LIST_PAGE: usize = 100;
 /// Bound encrypted cards retained while their key or trusted-device row catches up.
@@ -183,6 +187,34 @@ pub(crate) fn answered_on_label(device: &TrustedDevice) -> String {
             name => name,
         },
     }
+}
+
+/// Whether `device`, as an earlier step read it, may still answer the questions of `vault`:
+/// it is live with its requests on (connect-requests-v1 section 9), and it has the same kind,
+/// keys, and number in the team `team_id`. An answer calls it again in the step that applies
+/// it. A read error is a no.
+pub(super) fn still_answers(vault: &Vault, team_id: &str, device: &TrustedDevice) -> bool {
+    vault
+        .answering_device(&device.uuid)
+        .ok()
+        .flatten()
+        .is_some_and(|now| {
+            now.kind == device.kind
+                && now.sign_key == device.sign_key
+                && now.answer_key == device.answer_key
+                && now.relay_devices.get(team_id) == device.relay_devices.get(team_id)
+        })
+}
+
+/// The live devices with their requests on that can answer in the team of `active`. In the own
+/// queue of this Mac only a device with a number there counts: a row without one is a device
+/// that this Mac did not add, and not an old row without numbers.
+pub(super) fn answering_in(vault: &Vault, active: &Active) -> VaultResult<Vec<TrustedDevice>> {
+    let mut devices = vault.answering_devices()?;
+    if active.queue == Queue::Own {
+        devices.retain(|device| device.relay_devices.contains_key(&active.team_id));
+    }
+    Ok(devices)
 }
 
 pub(super) fn unix_now() -> u64 {
@@ -844,12 +876,12 @@ impl AnswerSource {
 #[cfg(feature = "host")]
 impl AnswerSource {
     pub(crate) fn run(&self, id: u64) -> Result<RemoteAnswering, AnswerError> {
-        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?.holder(id);
         shared.answering(&shared, id)
     }
 
     pub(crate) fn credential(&self, id: u64) -> Result<CredentialAnswering, AnswerError> {
-        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?.holder(id);
         shared.credential_answering(&shared, id)
     }
 
@@ -861,7 +893,7 @@ impl AnswerSource {
         epoch: [u8; 32],
     ) -> Result<AnswerReceipt, AnswerError> {
         use super::access_request::Choice;
-        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?;
+        let shared = self.0.upgrade().ok_or(AnswerError::Gone)?.holder(id);
         let active = lock(&shared.state)
             .active
             .clone()
@@ -888,7 +920,7 @@ impl AnswerSource {
         let (post, attempt, sealed) = {
             let mut guard = lock(&shared.vault);
             let vault = Shared::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
-            let key = remote.live_key(vault, &active)?;
+            let key = remote.live_key(&shared, vault, &active)?;
             let mut view = lock(&shared.remote);
             let current = remote.open_for_post(&mut view, RemoteAccessAnswerState::Open)?;
             let status = vault.access_post_status(&active.me.uuid, card);
@@ -929,7 +961,7 @@ impl AnswerSource {
                         let Some(vault) = Shared::vault_of(&mut guard, &active) else {
                             return false;
                         };
-                        remote.live_key(vault, &active).is_ok()
+                        remote.live_key(&shared, vault, &active).is_ok()
                             && remote
                                 .open_for_post(
                                     &mut lock(&shared.remote),
@@ -943,7 +975,7 @@ impl AnswerSource {
                 std::thread::sleep(delay);
                 let mut guard = lock(&shared.vault);
                 let vault = Shared::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
-                remote.live_key(vault, &active)?;
+                remote.live_key(&shared, vault, &active)?;
                 let mut view = lock(&shared.remote);
                 remote.open_for_post(&mut view, RemoteAccessAnswerState::Submitting)?;
                 let sealed = post.seal(card, device)?;
@@ -979,19 +1011,23 @@ impl AnswerSource {
 
 #[cfg(feature = "host")]
 impl RemoteAccess {
-    fn live_key(&self, vault: &Vault, active: &Active) -> Result<QuestionKey, AnswerError> {
+    fn live_key(
+        &self,
+        shared: &Shared,
+        vault: &Vault,
+        active: &Active,
+    ) -> Result<QuestionKey, AnswerError> {
         let card = &self.card.card;
         let device = active.client.device_id().ok_or(AnswerError::Gone)?;
-        if vault
-            .trusted_device_by_relay_id(&active.team_id, device)
-            .ok()
-            .flatten()
+        if shared
+            .place(vault, active)
             .as_ref()
+            .and_then(|place| place.device(&active.team_id, device))
             != Some(&active.me)
         {
             return Err(AnswerError::Gone);
         }
-        Shared::check_answer_live(
+        shared.check_answer_live(
             vault,
             active,
             &card.key_id,
@@ -1380,7 +1416,57 @@ pub(super) struct Active {
     pub(super) epoch: [u8; 32],
     /// The trusted device of this Mac.
     pub(super) me: TrustedDevice,
+    pub(super) queue: Queue,
 }
+
+/// Whose requests go through the team of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Queue {
+    /// The questions team of the vault, through which this Mac asks.
+    Shared,
+    /// The own queue of this Mac on its own node (connect-requests-v1).
+    Own,
+    /// The questions team of the vault, while this Mac asks through its own queue: it only
+    /// reads and answers here.
+    Primary,
+    /// The own queue of another Mac: it only reads and answers here.
+    Mac,
+}
+
+/// Gives the Connect account of this Mac as its verified file has it now.
+type AccountSource = Arc<dyn Fn() -> Option<Account> + Send + Sync>;
+
+/// A reader of the requests of one more Mac beside the main session: a slow or missing Mac
+/// holds up only its own reader.
+struct Peer {
+    shared: Arc<Shared>,
+    /// The way to the Mac. Another one needs a new client.
+    way: String,
+}
+
+/// This Mac in the team of a session, as the vault has it now.
+struct Place {
+    device_id: u64,
+    me: TrustedDevice,
+    devices: Vec<TrustedDevice>,
+}
+
+impl Place {
+    /// The one device with the number `number` in `team`; `None` also when two have it.
+    fn device(&self, team: &str, number: u64) -> Option<&TrustedDevice> {
+        let mut found = self
+            .devices
+            .iter()
+            .filter(|device| device.relay_devices.get(team) == Some(&number));
+        found.next().filter(|_| found.next().is_none())
+    }
+}
+
+/// The numbers of the requests that one reader shows begin with its number, so an answer goes
+/// back to the reader that has the request. JavaScript and JSON keep these numbers exactly.
+const READER_BITS: u32 = 40;
+/// How often this Mac looks for the queues of the other Macs.
+const PEERS_EVERY: Duration = Duration::from_secs(2);
 
 /// A waiting run that this Mac asks through the relay.
 struct Asked {
@@ -1476,6 +1562,13 @@ pub(super) struct Shared {
     /// The connect requests of the node and the handler of their answers
     /// (`super::connect`).
     pub(super) connects: Mutex<ConnectLane>,
+    /// The number of this reader; the main session has 0.
+    reader: u64,
+    /// The number of the last reader that this session started.
+    last_reader: AtomicU64,
+    /// The readers of the other queues, by team. Only the main session has some.
+    peers: Mutex<BTreeMap<String, Peer>>,
+    account: Mutex<Option<AccountSource>>,
 }
 
 /// The questions waiter of the app. It stops when dropped.
@@ -1490,16 +1583,15 @@ impl std::fmt::Debug for QuestionsWorker {
     }
 }
 
-impl QuestionsWorker {
-    /// Start the poster and the reader for the open vault in `vault` and the questions of
-    /// `queue`. `gate` makes the proofs of the answers.
-    pub fn start(
+impl Shared {
+    /// The state of a worker before its first step. No thread runs yet.
+    fn new(
         queue: Arc<ApprovalQueue>,
         vault: SharedVault,
         gate: OwnerGate,
         config: QuestionsConfig,
     ) -> Self {
-        let shared = Arc::new(Shared {
+        Self {
             queue,
             vault,
             gate,
@@ -1519,7 +1611,24 @@ impl QuestionsWorker {
             feed_reader: Mutex::new(FeedReader::default()),
             other_macs: Mutex::new(OtherMacs::default()),
             connects: Mutex::new(ConnectLane::default()),
-        });
+            reader: 0,
+            last_reader: AtomicU64::new(0),
+            peers: Mutex::new(BTreeMap::new()),
+            account: Mutex::new(None),
+        }
+    }
+}
+
+impl QuestionsWorker {
+    /// Start the poster and the reader for the open vault in `vault` and the questions of
+    /// `queue`. `gate` makes the proofs of the answers.
+    pub fn start(
+        queue: Arc<ApprovalQueue>,
+        vault: SharedVault,
+        gate: OwnerGate,
+        config: QuestionsConfig,
+    ) -> Self {
+        let shared = Arc::new(Shared::new(queue, vault, gate, config));
         let mut threads = Vec::new();
         for (name, body) in [
             ("apassy-questions-post", poster as fn(&Shared)),
@@ -1537,6 +1646,7 @@ impl QuestionsWorker {
             ("apassy-feed-actions", feed_actions as fn(&Shared)),
             ("apassy-feed-read", feed_reading as fn(&Shared)),
             ("apassy-connect-cards", super::connect::run as fn(&Shared)),
+            ("apassy-questions-peers", peers as fn(&Shared)),
         ] {
             let worker = Arc::clone(&shared);
             if let Ok(handle) = std::thread::Builder::new()
@@ -1573,9 +1683,8 @@ impl QuestionsWorker {
     ) -> impl Fn() -> Option<Vec<RemoteQuestion>> + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
         move || {
-            let shared = shared.upgrade()?;
-            let view = lock(&shared.view);
-            (view.on && view.remote_listed).then(|| view.remote.clone())
+            let view = shared.upgrade()?.whole_view();
+            (view.on && view.remote_listed).then_some(view.remote)
         }
     }
 
@@ -1586,9 +1695,8 @@ impl QuestionsWorker {
     ) -> impl Fn() -> Option<Vec<RemoteCredential>> + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
         move || {
-            let shared = shared.upgrade()?;
-            let view = lock(&shared.view);
-            (view.on && view.remote_listed).then(|| view.remote_credentials.clone())
+            let view = shared.upgrade()?.whole_view();
+            (view.on && view.remote_listed).then_some(view.remote_credentials)
         }
     }
 
@@ -1598,9 +1706,8 @@ impl QuestionsWorker {
     ) -> impl Fn() -> Option<Vec<RemoteAccess>> + Send + Sync + 'static {
         let shared = Arc::downgrade(&self.shared);
         move || {
-            let shared = shared.upgrade()?;
-            let view = lock(&shared.view);
-            (view.on && view.remote_listed).then(|| view.remote_access.clone())
+            let view = shared.upgrade()?.whole_view();
+            (view.on && view.remote_listed).then_some(view.remote_access)
         }
     }
 
@@ -1612,7 +1719,8 @@ impl QuestionsWorker {
     /// What it takes to answer the credential request `id` of another Mac from this Mac
     /// (ADR 0049). It reads the vault for a moment, with no network.
     pub fn credential_answering(&self, id: u64) -> Result<CredentialAnswering, AnswerError> {
-        self.shared.credential_answering(&self.shared, id)
+        let holder = self.shared.holder(id);
+        holder.credential_answering(&holder, id)
     }
 
     /// Run `on_change` when the view changes, so the window can repaint.
@@ -1622,7 +1730,16 @@ impl QuestionsWorker {
 
     /// A copy of what the window shows.
     pub fn view(&self) -> QuestionsView {
-        lock(&self.shared.view).clone()
+        self.shared.whole_view()
+    }
+
+    /// Read the requests of the other Macs that serve their own queue (connect-requests-v1)
+    /// with the account that `account` gives. Without it only the questions team of the vault
+    /// counts. It is asked again for each check, so a device that left the account counts no
+    /// more.
+    pub fn set_account(&self, account: impl Fn() -> Option<Account> + Send + Sync + 'static) {
+        *lock(&self.shared.account) = Some(Arc::new(account));
+        self.shared.wake();
     }
 
     /// Drop the relay token and end the long poll now: the vault locked. The worker
@@ -1657,7 +1774,21 @@ impl QuestionsWorker {
     /// without a copy.
     pub fn with_other_macs<T>(&self, f: impl FnOnce(Option<[u8; 32]>, &[OtherMac]) -> T) -> T {
         let shown = lock(&self.shared.other_macs);
-        f(shown.epoch, &shown.macs)
+        let peers = self.shared.peer_macs(shown.epoch);
+        if peers.is_empty() {
+            return f(shown.epoch, &shown.macs);
+        }
+        // The queue of a Mac has its newest feed: it wins over a feed that the Mac left in the
+        // questions team before.
+        let mut macs: BTreeMap<String, OtherMac> = shown
+            .macs
+            .iter()
+            .map(|mac| (mac.device.clone(), mac.clone()))
+            .collect();
+        macs.extend(peers.into_iter().map(|mac| (mac.device.clone(), mac)));
+        let mut macs: Vec<_> = macs.into_values().collect();
+        macs.sort_by(|a, b| (&a.name, &a.device).cmp(&(&b.name, &b.device)));
+        f(shown.epoch, &macs)
     }
 
     /// What it takes to answer the remote question `id` of the view from this Mac: the
@@ -1665,7 +1796,8 @@ impl QuestionsWorker {
     /// vault session. It reads the vault for a moment, with no network; the answer goes
     /// with [`RemoteAnswering::send`] on a thread of its own.
     pub fn answering(&self, id: u64) -> Result<RemoteAnswering, AnswerError> {
-        self.shared.answering(&self.shared, id)
+        let holder = self.shared.holder(id);
+        holder.answering(&holder, id)
     }
 
     /// Ask the iPhones of the vault about the connect request `connect` of the node: the
@@ -1691,10 +1823,11 @@ impl QuestionsWorker {
     /// Run `handler` for each answer of an iPhone to a connect card that passed every
     /// check (contract section 12.7), once per connect request, on the lane's thread, with
     /// no lock of the worker held. It decides the connect request on the node and says
-    /// whether it did ([`ConnectApplied`]); the lane then settles the question.
+    /// whether it did ([`ConnectApplied`]); the lane then settles the question. The handler
+    /// must check the [`ConnectAuthority`] in the step that decides, with the vault locked.
     pub fn set_on_connect_answer(
         &self,
-        handler: impl Fn(&ConnectAnswer) -> ConnectApplied + Send + Sync + 'static,
+        handler: impl Fn(&ConnectAnswer, &ConnectAuthority) -> ConnectApplied + Send + Sync + 'static,
     ) {
         lock(&self.shared.connects).handler = Some(Arc::new(handler));
     }
@@ -1808,8 +1941,10 @@ impl Shared {
         self.wake();
     }
 
-    /// The vault locked or changed: drop the client, the token, and the open questions.
+    /// The vault locked or changed: drop the client, the token, and the open questions, and
+    /// end the readers of the other queues.
     fn forget(&self) {
+        self.close_peers();
         let active = {
             let mut state = lock(&self.state);
             state.asked.clear();
@@ -1886,7 +2021,10 @@ impl Shared {
                         if vault.question_key().ok()?.is_none() {
                             vault.ensure_question_key().ok()?;
                         }
-                        Ok((membership, me))
+                        let own = membership
+                            .purposes
+                            .contains(&MembershipPurpose::RequestsMac);
+                        Ok((membership, me, if own { Queue::Own } else { Queue::Shared }))
                     }
                     None if this_device_removed(vault, &membership).unwrap_or(false) => {
                         Err(Some(REMOVED))
@@ -1895,7 +2033,7 @@ impl Shared {
                 },
             }
         };
-        let (membership, me) = match found {
+        let (membership, me, queue) = match found {
             Ok(found) => found,
             Err(problem) => {
                 self.stand_down(problem);
@@ -1940,15 +2078,18 @@ impl Shared {
             path,
             epoch,
             me,
+            queue,
         };
-        let old = {
+        let (old, asked) = {
             let mut state = lock(&self.state);
-            state.asked.clear();
             state.local_only.clear();
-            state.active.replace(active.clone())
+            (
+                state.active.replace(active.clone()),
+                std::mem::take(&mut state.asked),
+            )
         };
         if let Some(old) = old {
-            old.client.close();
+            self.leave_team(old, &active, asked);
         }
         let mut view = lock(&self.view);
         view.on = true;
@@ -1962,6 +2103,43 @@ impl Shared {
         drop(view);
         self.changed();
         Some(active)
+    }
+
+    /// The questions of this vault session go through the team of `new` now, and not through
+    /// `old`. The posted cards of the old team settle, so another device does not show each
+    /// question twice. The Mac of the old team can be away: a thread of its own does the calls.
+    fn leave_team(&self, old: Active, new: &Active, asked: BTreeMap<u64, Asked>) {
+        let settles: Vec<(String, Sealed)> = asked
+            .into_values()
+            .filter(|asked| asked.posted && old.epoch == new.epoch && old.path == new.path)
+            .filter_map(|asked| {
+                let sealed = Self::sealed_settle(
+                    &old,
+                    &asked,
+                    SettleOutcome::Invalidated,
+                    None,
+                    None,
+                    None,
+                )?;
+                Some((asked.qid, sealed))
+            })
+            .collect();
+        if settles.is_empty() {
+            old.client.close();
+            return;
+        }
+        let client = old.client.clone();
+        let started = std::thread::Builder::new()
+            .name("apassy-questions-leave".to_owned())
+            .spawn(move || {
+                for (qid, sealed) in settles {
+                    let _ = old.client.settle(&qid, &sealed);
+                }
+                old.client.close();
+            });
+        if started.is_err() {
+            client.close();
+        }
     }
 
     /// The vault has a questions membership but this Mac may not ask through it: it was
@@ -2432,6 +2610,19 @@ impl Shared {
         kind: Option<&str>,
         replaced_by: Option<&str>,
     ) {
+        if let Some(sealed) = Self::sealed_settle(active, asked, outcome, by, kind, replaced_by) {
+            let _ = active.client.settle(&asked.qid, &sealed);
+        }
+    }
+
+    fn sealed_settle(
+        active: &Active,
+        asked: &Asked,
+        outcome: SettleOutcome,
+        by: Option<(&TrustedDevice, &str)>,
+        kind: Option<&str>,
+        replaced_by: Option<&str>,
+    ) -> Option<Sealed> {
         let body = SettleBody {
             v: VERSION,
             qid: asked.qid.clone(),
@@ -2443,13 +2634,9 @@ impl Shared {
             at: unix_now(),
             replaced_by: replaced_by.map(str::to_owned),
         };
-        let Some(plaintext) = body.to_plaintext() else {
-            return;
-        };
+        let plaintext = body.to_plaintext()?;
         let aad = settle_aad(&active.team_id, &asked.qid, &asked.key.key_id());
-        if let Some(sealed) = Sealed::new(&asked.key, &aad, &plaintext) {
-            let _ = active.client.settle(&asked.qid, &sealed);
-        }
+        Sealed::new(&asked.key, &aad, &plaintext)
     }
 
     /// An Activity line without values: the agent and the reason.
@@ -2742,7 +2929,7 @@ impl Shared {
             let Some(vault) = Self::vault_of(&mut guard, active) else {
                 return Verdict::Ended;
             };
-            let device = vault.trusted_device(&body.by).ok().flatten();
+            let device = vault.answering_device(&body.by).ok().flatten();
             let run = self
                 .queue
                 .pending()
@@ -2757,10 +2944,11 @@ impl Shared {
         // it is no device of this vault, whatever it answers.
         let Some(device) = device.filter(|device| {
             device.kind != TrustedDeviceKind::Watch
-                && device
-                    .relay_devices
-                    .get(&active.team_id)
-                    .is_none_or(|id| *id == record.device_id)
+                && match device.relay_devices.get(&active.team_id) {
+                    Some(id) => *id == record.device_id,
+                    // In the own queue every device has a number (`answering_in`).
+                    None => active.queue != Queue::Own,
+                }
         }) else {
             return refuse(&unknown, "the device is not a device of this vault");
         };
@@ -2875,6 +3063,10 @@ impl Shared {
         verdict
     }
 
+    /// Apply a checked answer. The device is checked once more, and the vault stays locked
+    /// from that check until the queue took the answer (the lock order: vault, then queue):
+    /// an Off or a removal comes before it and refuses it, or after it. This is so for a
+    /// Deny too.
     fn apply(
         &self,
         active: &Active,
@@ -2891,6 +3083,23 @@ impl Shared {
             device: device.clone(),
             kind,
         };
+        // The state lock is never held while the vault is taken.
+        let mark = match &choice {
+            Choice::CorrectEnvironment { item_id, .. } => {
+                lock(&self.state).environment.get(item_id).copied()
+            }
+            _ => None,
+        };
+        let mut guard = lock(&self.vault);
+        let Some(vault) = Self::vault_of(&mut guard, active) else {
+            return Verdict::Ended;
+        };
+        if !still_answers(vault, &active.team_id, &device) {
+            return Verdict::Refused {
+                device: name,
+                reason: NO_LONGER_ANSWERS.to_owned(),
+            };
+        }
         match choice {
             Choice::ApproveAsDevelopment | Choice::ApproveAsProduction => {
                 let environment = if matches!(choice, Choice::ApproveAsDevelopment) {
@@ -2954,15 +3163,10 @@ impl Shared {
                     Choice::AlwaysAskForAgent => StricterAnswer::AlwaysAskForAgent,
                     _ => StricterAnswer::Disconnect,
                 };
-                let mut guard = lock(&self.vault);
-                let Some(vault) = Self::vault_of(&mut guard, active) else {
-                    return Verdict::Ended;
-                };
                 match self.queue.deny_stricter(run.id, stricter, vault) {
                     Ok(true) => settled(SettleOutcome::Denied),
                     Ok(false) => Verdict::Ended,
                     Err(error) if error.kind() == VaultErrorKind::InvalidInput => {
-                        drop(guard);
                         if self.queue.deny(run.id) {
                             settled(SettleOutcome::Denied)
                         } else {
@@ -2977,12 +3181,6 @@ impl Shared {
                 item_id,
                 environment,
             } => {
-                // The state lock is never held while the vault is taken.
-                let mark = lock(&self.state).environment.get(&item_id).copied();
-                let mut guard = lock(&self.vault);
-                let Some(vault) = Self::vault_of(&mut guard, active) else {
-                    return Verdict::Ended;
-                };
                 // A correction counts only when it is newer than the last change of the
                 // environment of the credential: after a correction through the relay,
                 // newer than the answer that made it; after any other change, newer
@@ -3069,10 +3267,12 @@ impl Shared {
             .ok_or(AnswerError::Gone)?;
         let mut guard = lock(&self.vault);
         let vault = Self::vault_of(&mut guard, &active).ok_or(AnswerError::Gone)?;
-        Self::check_answer_live(vault, &active, key_id, from, asker, asking_key).map(drop)
+        self.check_answer_live(vault, &active, key_id, from, asker, asking_key)
+            .map(drop)
     }
 
     fn check_answer_live(
+        &self,
         vault: &Vault,
         active: &Active,
         key_id: &str,
@@ -3081,25 +3281,17 @@ impl Shared {
         asking_key: &[u8],
     ) -> Result<QuestionKey, AnswerError> {
         let team = active.team_id.as_str();
-        let membership = questions_membership(vault)
-            .ok()
-            .flatten()
-            .filter(|membership| {
-                membership.team_id == team
-                    && Some(membership.device_id) == active.client.device_id()
-            })
+        let place = self
+            .place(vault, active)
+            .filter(|place| Some(place.device_id) == active.client.device_id())
             .ok_or(AnswerError::Gone)?;
-        if this_device(vault, &membership).ok().flatten().as_ref() != Some(&active.me)
-            || !vault
-                .trusted_device_by_relay_id(team, from)
-                .ok()
-                .flatten()
-                .is_some_and(|device| {
-                    device.uuid == asker
-                        && device.uuid != active.me.uuid
-                        && device.kind == TrustedDeviceKind::Mac
-                        && device.sign_key == asking_key
-                })
+        if place.me != active.me
+            || !place.device(team, from).is_some_and(|device| {
+                device.uuid == asker
+                    && device.uuid != active.me.uuid
+                    && device.kind == TrustedDeviceKind::Mac
+                    && device.sign_key == asking_key
+            })
         {
             return Err(AnswerError::Gone);
         }
@@ -3307,7 +3499,13 @@ impl Shared {
                 return;
             };
             let keys: Vec<_> = vault.question_key().ok().flatten().into_iter().collect();
-            let devices = vault.trusted_devices().unwrap_or_default();
+            let Some(devices) = self.devices_of(vault, &active) else {
+                // The queue of the other Mac does not hold any more: nothing of it stays.
+                drop(guard);
+                self.forget_remote();
+                self.sleep(Duration::from_secs(1));
+                return;
+            };
             let vault_id = vault.sync_identity().ok().map(|identity| identity.vault_id);
             let now = unix_now();
             let mut remote = lock(&self.remote);
@@ -3360,6 +3558,297 @@ impl Shared {
     }
 }
 
+// ---- The readers of the other queues (connect-requests-v1). ----
+
+impl Shared {
+    fn account_now(&self) -> Option<Account> {
+        let source = lock(&self.account).clone();
+        source.and_then(|source| source())
+    }
+
+    /// The devices whose cards and feeds can count in the team of `active`. `None`: the queue
+    /// of the other Mac does not hold now, with the account and the vault of now.
+    pub(super) fn devices_of(&self, vault: &Vault, active: &Active) -> Option<Vec<TrustedDevice>> {
+        if active.queue == Queue::Mac {
+            return self.place(vault, active).map(|place| place.devices);
+        }
+        Some(vault.trusted_devices().unwrap_or_default())
+    }
+
+    /// This Mac in the team of `active` as the vault, and for the queue of another Mac also the
+    /// account, have it now. `None`: it may not answer there any more.
+    fn place(&self, vault: &Vault, active: &Active) -> Option<Place> {
+        let membership = match active.queue {
+            Queue::Shared | Queue::Own => questions_membership(vault).ok().flatten(),
+            Queue::Primary => primary_membership(vault).ok().flatten(),
+            Queue::Mac => {
+                let account = self.account_now()?;
+                let queue = mac_queues(vault, &account, unix_now())
+                    .ok()?
+                    .into_iter()
+                    .find(|queue| queue.membership.team_id == active.team_id)?;
+                return Some(Place {
+                    device_id: queue.membership.device_id,
+                    me: queue
+                        .devices
+                        .iter()
+                        .find(|device| device.sign_key == queue.membership.public_key)?
+                        .clone(),
+                    devices: queue.devices,
+                });
+            }
+        }
+        .filter(|membership| membership.team_id == active.team_id)?;
+        Some(Place {
+            device_id: membership.device_id,
+            me: this_device(vault, &membership).ok().flatten()?,
+            devices: vault.trusted_devices().ok()?,
+        })
+    }
+
+    /// The teams beside the one that this Mac asks through, with this Mac in each: the
+    /// questions team while this Mac has its own queue, and the queues of the other Macs.
+    fn other_queues(
+        vault: &Vault,
+        account: Option<&Account>,
+    ) -> VaultResult<Vec<(Queue, RelayMembership, TrustedDevice)>> {
+        let mut out = Vec::new();
+        if own_queue(vault)?.is_some()
+            && let Some(primary) = primary_membership(vault)?
+            && let Some(me) = this_device(vault, &primary)?
+        {
+            out.push((Queue::Primary, primary, me));
+        }
+        if let Some(account) = account {
+            for queue in mac_queues(vault, account, unix_now())? {
+                let me = queue
+                    .devices
+                    .into_iter()
+                    .find(|device| device.sign_key == queue.membership.public_key);
+                if let Some(me) = me {
+                    out.push((Queue::Mac, queue.membership, me));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Start a reader for each other queue, and end the ones that do not hold any more.
+    fn peers_step(&self) {
+        let account = self.account_now();
+        let found = {
+            let guard = lock(&self.vault);
+            guard
+                .as_ref()
+                .filter(|vault| !vault.is_locked())
+                .map(|vault| {
+                    (
+                        vault.path().to_path_buf(),
+                        vault.epoch(),
+                        Self::other_queues(vault, account.as_ref()),
+                    )
+                })
+        };
+        let (path, epoch, queues) = match found {
+            Some((path, epoch, Ok(queues))) => (path, epoch, queues),
+            // A read error: each reader checks its own place at each step.
+            Some((_, _, Err(_))) => return,
+            None => return self.close_peers(),
+        };
+        let wanted: Vec<_> = queues
+            .into_iter()
+            .map(|(queue, membership, me)| {
+                let way = format!(
+                    "{queue:?} {} {} {:?} {:?} {} {}",
+                    membership.relay_url,
+                    membership.device_id,
+                    membership.pin,
+                    membership.alt,
+                    me.uuid,
+                    crate::sync::encode_b64u(&membership.public_key),
+                );
+                (queue, membership, me, way)
+            })
+            .collect();
+        let mut gone = Vec::new();
+        let mut started = false;
+        {
+            let mut peers = lock(&self.peers);
+            // A stop closes the readers after it set the flag, under this lock.
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            let same_vault = |peer: &Peer| {
+                lock(&peer.shared.state)
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.path == path && active.epoch == epoch)
+            };
+            let ends: Vec<String> = peers
+                .iter()
+                .filter(|(team, peer)| {
+                    !same_vault(peer)
+                        || !wanted.iter().any(|(_, membership, _, way)| {
+                            membership.team_id == **team && *way == peer.way
+                        })
+                })
+                .map(|(team, _)| team.clone())
+                .collect();
+            gone.extend(ends.iter().filter_map(|team| peers.remove(team)));
+            for (queue, membership, me, way) in wanted {
+                if let Some(peer) = peers.get(&membership.team_id) {
+                    // A new name of this Mac, for example.
+                    if let Some(active) = &mut lock(&peer.shared.state).active {
+                        active.me = me;
+                    }
+                    continue;
+                }
+                let Ok(client) = QuestionsClient::from_membership(&membership) else {
+                    continue;
+                };
+                let active = Active {
+                    client,
+                    team_id: membership.team_id.clone(),
+                    path: path.clone(),
+                    epoch,
+                    me,
+                    queue,
+                };
+                peers.insert(
+                    membership.team_id,
+                    Peer {
+                        shared: self.start_reader(active),
+                        way,
+                    },
+                );
+                started = true;
+            }
+        }
+        let ended = !gone.is_empty();
+        gone.into_iter().for_each(Peer::end);
+        if started || ended {
+            self.changed();
+        }
+    }
+
+    /// A reader for the team of `active`: it lists the requests and reads the feeds, and it
+    /// asks nothing. Its threads end by themselves after [`Peer::end`].
+    fn start_reader(&self, active: Active) -> Arc<Self> {
+        let mut shared = Self::new(
+            Arc::clone(&self.queue),
+            Arc::clone(&self.vault),
+            self.gate.clone(),
+            self.config.clone(),
+        );
+        shared.reader = self.last_reader.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&shared.account) = lock(&self.account).clone();
+        *lock(&shared.on_change) = lock(&self.on_change).clone();
+        lock(&shared.remote).next_id = shared.reader << READER_BITS;
+        {
+            let mut view = lock(&shared.view);
+            view.on = true;
+            view.team_id = Some(active.team_id.clone());
+        }
+        lock(&shared.state).active = Some(active);
+        let shared = Arc::new(shared);
+        for (name, body) in [
+            ("apassy-peer-list", lister as fn(&Shared)),
+            ("apassy-peer-feed", feed_reading as fn(&Shared)),
+        ] {
+            let reader = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || body(&reader));
+        }
+        shared
+    }
+
+    /// End every reader of another queue: the vault locked, or the worker stops.
+    fn close_peers(&self) {
+        let gone = std::mem::take(&mut *lock(&self.peers));
+        let any = !gone.is_empty();
+        gone.into_values().for_each(Peer::end);
+        if any {
+            self.changed();
+        }
+    }
+
+    fn readers(&self) -> Vec<Arc<Self>> {
+        lock(&self.peers)
+            .values()
+            .map(|peer| Arc::clone(&peer.shared))
+            .collect()
+    }
+
+    /// The session that shows the request `id`: this one, or the reader with its number.
+    fn holder(self: &Arc<Self>, id: u64) -> Arc<Self> {
+        self.readers()
+            .into_iter()
+            .find(|reader| reader.reader == id >> READER_BITS)
+            .unwrap_or_else(|| Arc::clone(self))
+    }
+
+    /// The view of this session with the requests of the other queues.
+    fn whole_view(&self) -> QuestionsView {
+        let mut view = lock(&self.view).clone();
+        let readers = self.readers();
+        if readers.is_empty() {
+            return view;
+        }
+        for reader in readers {
+            let primary = lock(&reader.state)
+                .active
+                .as_ref()
+                .is_some_and(|active| active.queue == Queue::Primary);
+            let other = lock(&reader.view);
+            view.remote.extend(other.remote.iter().cloned());
+            view.remote_credentials
+                .extend(other.remote_credentials.iter().cloned());
+            view.remote_access
+                .extend(other.remote_access.iter().cloned());
+            // Another Mac that sleeps is no problem of the requests here.
+            let away = other.receive_problem.as_deref() == Some(RECEIVE_NETWORK);
+            if view.receive_problem.is_none() && (primary || !away) {
+                view.receive_problem.clone_from(&other.receive_problem);
+            }
+        }
+        view.remote
+            .sort_by_key(|question| (question.expires_at(), question.id));
+        view.remote_credentials
+            .sort_by_key(|request| (request.expires_at(), request.id));
+        view.remote_access
+            .sort_by_key(|request| (request.card.card.expires_at, request.id));
+        view
+    }
+
+    /// The feeds that the readers have for the vault session `epoch`; the own queue of a Mac
+    /// comes last, so it wins.
+    fn peer_macs(&self, epoch: Option<[u8; 32]>) -> Vec<OtherMac> {
+        let mut found: Vec<(bool, OtherMac)> = Vec::new();
+        for reader in self.readers() {
+            let of_mac = lock(&reader.state)
+                .active
+                .as_ref()
+                .is_some_and(|active| active.queue == Queue::Mac);
+            let shown = lock(&reader.other_macs);
+            if epoch.is_none() || shown.epoch == epoch {
+                found.extend(shown.macs.iter().map(|mac| (of_mac, mac.clone())));
+            }
+        }
+        found.sort_by_key(|(of_mac, _)| *of_mac);
+        found.into_iter().map(|(_, mac)| mac).collect()
+    }
+}
+
+impl Peer {
+    /// Its calls end now, and its threads after them.
+    fn end(self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.forget();
+        self.shared.wake();
+    }
+}
+
 /// The newest declaration event of the credential `item_id`: its ID and time.
 fn newest_declaration(vault: &Vault, item_id: u64) -> Option<(u64, u64)> {
     vault
@@ -3408,6 +3897,19 @@ fn reader(shared: &Shared) {
 fn lister(shared: &Shared) {
     while !shared.stop.load(Ordering::SeqCst) {
         shared.list_step();
+    }
+}
+
+fn peers(shared: &Shared) {
+    while !shared.stop.load(Ordering::SeqCst) {
+        shared.peers_step();
+        let until = Instant::now() + PEERS_EVERY;
+        // A wake of the poster is no reason to read the account and the vault again.
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if !shared.sleep(left) {
+                break;
+            }
+        }
     }
 }
 
@@ -3688,5 +4190,534 @@ mod receive_tests {
                 .iter()
                 .all(|record| remote.pending.contains_key(&record.qid))
         );
+    }
+}
+
+/// A questions session without threads and without a relay, for the tests of the answers.
+#[cfg(test)]
+pub(super) mod test_session {
+    use super::*;
+    use crate::contracts::CredentialKind;
+    use crate::relay::membership::new_device_uuid;
+    use crate::sync::DeviceKey;
+    use crate::vault::{AgentSummary, Field, ItemDraft, SecretValue};
+
+    pub(in crate::questions) const TEAM: &str = "t_7k2m5q4x3c";
+    const PASS: &str = "Synthetic questions session pass";
+
+    pub(in crate::questions) struct Session {
+        pub(in crate::questions) shared: Shared,
+        pub(in crate::questions) active: Active,
+        pub(in crate::questions) key: QuestionKey,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Another device of the vault with its private keys.
+    pub(in crate::questions) struct Device {
+        pub(in crate::questions) row: TrustedDevice,
+        pub(in crate::questions) relay: DeviceKey,
+        pub(in crate::questions) answer: DeviceKey,
+    }
+
+    impl Session {
+        pub(in crate::questions) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vault = Vault::create(&dir.path().join("mac.apassy"), PASS).unwrap();
+            vault.unlock(PASS).unwrap();
+            let mac = DeviceKey::generate().unwrap();
+            let me = new_device_uuid().unwrap();
+            vault
+                .register_trusted_device(
+                    &me,
+                    "Synthetic Mac",
+                    TrustedDeviceKind::Mac,
+                    mac.public_key(),
+                    None,
+                )
+                .unwrap();
+            vault.set_trusted_device_relay_id(&me, TEAM, 1).unwrap();
+            let client = QuestionsClient::new(
+                "https://relay.example.test",
+                TEAM,
+                1,
+                mac.pkcs8().unwrap().clone(),
+            )
+            .unwrap();
+            // Every relay call ends at once: these tests never use the network.
+            client.close();
+            let active = Active {
+                client,
+                team_id: TEAM.to_owned(),
+                path: vault.path().to_path_buf(),
+                epoch: vault.epoch(),
+                me: vault.trusted_device(&me).unwrap().unwrap(),
+                queue: Queue::Shared,
+            };
+            let key = vault.ensure_question_key().unwrap();
+            let vault: SharedVault = Arc::new(Mutex::new(Some(vault)));
+            let gate = OwnerGate::new(Arc::clone(&vault), None);
+            let queue = Arc::new(ApprovalQueue::new());
+            Self {
+                shared: Shared::new(queue, vault, gate, QuestionsConfig::default()),
+                active,
+                key,
+                _dir: dir,
+            }
+        }
+
+        pub(in crate::questions) fn vault<T>(&self, run: impl FnOnce(&mut Vault) -> T) -> T {
+            run(lock(&self.shared.vault).as_mut().expect("the open vault"))
+        }
+
+        /// A trusted device of `kind` with the number `number` in the team. Its requests are on.
+        pub(in crate::questions) fn device(&self, kind: TrustedDeviceKind, number: u64) -> Device {
+            let (relay, answer) = (
+                DeviceKey::generate().unwrap(),
+                DeviceKey::generate().unwrap(),
+            );
+            let uuid = new_device_uuid().unwrap();
+            let row = self.vault(|vault| {
+                vault
+                    .register_trusted_device(
+                        &uuid,
+                        "Synthetic device",
+                        kind,
+                        relay.public_key(),
+                        (kind != TrustedDeviceKind::Mac).then(|| answer.public_key()),
+                    )
+                    .unwrap();
+                vault
+                    .set_trusted_device_relay_id(&uuid, TEAM, number)
+                    .unwrap();
+                vault.trusted_device(&uuid).unwrap().unwrap()
+            });
+            Device { row, relay, answer }
+        }
+
+        pub(in crate::questions) fn turn(&self, device: &Device, on: bool) {
+            self.vault(|vault| vault.set_requests_on(&device.row.uuid, on).unwrap());
+        }
+
+        /// An agent and a credential of this Mac.
+        pub(in crate::questions) fn agent_and_item(&self) -> (AgentSummary, u64) {
+            self.vault(|vault| {
+                let agent = vault.register_agent("Synthetic agent").unwrap().0;
+                let item = vault
+                    .add(ItemDraft {
+                        title: "Synthetic token".to_owned(),
+                        kind: CredentialKind::ApiKey,
+                        notes: String::new(),
+                        tags: Vec::new(),
+                        fields: vec![Field {
+                            name: "token".to_owned(),
+                            value: SecretValue::new("SYNTH-questions-session".to_owned()),
+                            secret: true,
+                        }],
+                    })
+                    .unwrap()
+                    .id;
+                (agent, item)
+            })
+        }
+    }
+}
+
+/// The switch of one device for run questions (connect-requests-v1 section 9).
+#[cfg(test)]
+mod requests_off_tests {
+    use super::test_session::{Device, Session, TEAM};
+    use super::*;
+    use crate::broker::approvals::{AnswerKind, QuestionInfo, QuestionItem};
+    use crate::questions::answer::local_action;
+    use crate::questions::envelope::answer_string;
+    use crate::sync::DeviceKey;
+
+    const NUMBER: u64 = 7;
+
+    /// A run of a known agent that waits for the owner, and what an answer must not change.
+    struct Waiting {
+        session: Session,
+        run: PendingRun,
+        reading: Reading,
+        agent: u64,
+        item: u64,
+        declared: Option<(u64, u64)>,
+        waiter: JoinHandle<ApprovalOutcome>,
+    }
+
+    impl Waiting {
+        fn new() -> Self {
+            let session = Session::new();
+            let (agent, item) = session.agent_and_item();
+            let agent = agent.id;
+            let run = PendingRun {
+                id: 0,
+                agent: "Synthetic agent".to_owned(),
+                command: vec!["true".to_owned()],
+                cwd: "/tmp".to_owned(),
+                env_names: vec!["SYNTHETIC_TOKEN".to_owned()],
+                purpose: "Synthetic test".to_owned(),
+                risk: String::new(),
+                user_request: String::new(),
+                request_source: String::new(),
+                agent_request: String::new(),
+                remember: None,
+                question: QuestionInfo {
+                    item_ids: vec![item],
+                    items: vec![QuestionItem {
+                        item_id: item,
+                        name: "Synthetic token".to_owned(),
+                        unconfirmed: true,
+                        ..QuestionItem::default()
+                    }],
+                    valid_answers: vec![
+                        AnswerKind::Once,
+                        AnswerKind::NeverForAgent,
+                        AnswerKind::AlwaysAskForAgent,
+                        AnswerKind::Disconnect,
+                        AnswerKind::CorrectEnvironment,
+                    ],
+                    ..QuestionInfo::default()
+                },
+            };
+            let queue = Arc::clone(&session.shared.queue);
+            let epoch = session.active.epoch;
+            let waiter = std::thread::spawn(move || {
+                queue
+                    .wait_for_question(run, agent, epoch, [0; 32], Duration::from_secs(60), || true)
+                    .unwrap()
+                    .outcome
+            });
+            let run = loop {
+                if let Some(run) = session.shared.queue.pending().pop() {
+                    break run;
+                }
+                assert!(!waiter.is_finished(), "The run does not wait.");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let reading = Reading {
+                run_id: run.id,
+                agent: run.agent.clone(),
+                qid: new_qid().unwrap(),
+                key: session.key.clone(),
+                to: TO_MEMBER,
+                expires_at: unix_now() + 60,
+                last_answer: 0,
+            };
+            let declared = session.vault(|vault| newest_declaration(vault, item));
+            Self {
+                session,
+                run,
+                reading,
+                agent,
+                item,
+                declared,
+                waiter,
+            }
+        }
+
+        fn choices(&self) -> Vec<Choice> {
+            vec![
+                Choice::Deny,
+                Choice::DenyWithComment {
+                    comment: "Not now".to_owned(),
+                },
+                Choice::NeverForAgent,
+                Choice::AlwaysAskForAgent,
+                Choice::Disconnect,
+                Choice::ApproveOnce,
+                Choice::ApproveAsDevelopment,
+                Choice::CorrectEnvironment {
+                    item_id: self.item,
+                    environment: RemoteEnvironment::Production,
+                },
+                Choice::CorrectEnvironment {
+                    item_id: self.item,
+                    environment: RemoteEnvironment::Development,
+                },
+            ]
+        }
+
+        /// The answer `choice` of `device`, signed with `key`, as the relay returns it.
+        fn record(&self, device: &Device, key: &DeviceKey, choice: &Choice) -> AnswerRecord {
+            let (by, qid) = (&device.row.uuid, &self.reading.qid);
+            let (digest, time) = (question_digest_v2_hex(&self.run), unix_now());
+            let text = answer_string(by, TEAM, qid, choice, &digest, time).unwrap();
+            let signature = key.sign(text.as_bytes()).unwrap();
+            let sealed = Sealed::new(
+                &self.reading.key,
+                &answer_aad(TEAM, qid, &self.reading.key.key_id(), NUMBER),
+                &AnswerBody::new(qid, by, choice, &digest, time, &signature)
+                    .to_plaintext()
+                    .unwrap(),
+            )
+            .unwrap();
+            AnswerRecord {
+                id: 1,
+                device_id: NUMBER,
+                member_id: 1,
+                role: "owner".to_owned(),
+                key_id: sealed.key_id,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+                at: time,
+            }
+        }
+
+        /// Check and apply the answer `choice` with the right key of `device`.
+        fn judge(&self, device: &Device, choice: &Choice) -> Verdict {
+            let phone = device.row.kind == TrustedDeviceKind::Iphone;
+            let key = if phone && choice.needs_owner_check() {
+                &device.answer
+            } else {
+                &device.relay
+            };
+            self.judge_with(device, key, choice)
+        }
+
+        fn judge_with(&self, device: &Device, key: &DeviceKey, choice: &Choice) -> Verdict {
+            let record = self.record(device, key, choice);
+            self.session
+                .shared
+                .judge(&self.session.active, &self.reading, &record)
+        }
+
+        /// Apply `choice` of the device row `row` that an earlier step checked.
+        fn apply(&self, row: &TrustedDevice, choice: &Choice) -> Verdict {
+            let proof = local_action(&self.run, choice).map(|action| {
+                OwnerProof::issue_for_test(action, self.session.active.epoch, Instant::now())
+            });
+            self.session.shared.apply(
+                &self.session.active,
+                &self.run,
+                choice.clone(),
+                proof,
+                row.clone(),
+                unix_now(),
+            )
+        }
+
+        /// The run still waits, and the agent and the credential are as they were.
+        fn assert_untouched(&self, what: &str) {
+            assert_eq!(
+                self.session.shared.queue.pending(),
+                std::slice::from_ref(&self.run),
+                "{what}"
+            );
+            self.session.vault(|vault| {
+                assert!(
+                    vault.agent_exceptions(self.agent).unwrap().is_empty(),
+                    "{what}"
+                );
+                let agents = vault.list_agents().unwrap();
+                let agent = agents.iter().find(|agent| agent.id == self.agent);
+                assert!(agent.is_some_and(|agent| !agent.revoked), "{what}");
+                assert_eq!(
+                    newest_declaration(vault, self.item),
+                    self.declared,
+                    "{what}"
+                );
+            });
+        }
+
+        fn end(self) -> ApprovalOutcome {
+            self.session.shared.queue.deny(self.run.id);
+            self.waiter.join().unwrap()
+        }
+    }
+
+    fn refusal(verdict: Verdict, what: &str) -> String {
+        match verdict {
+            Verdict::Refused { reason, .. } => reason,
+            _ => panic!("The answer was not refused: {what}"),
+        }
+    }
+
+    /// Off refuses every signed answer when the Mac reads it, a Deny too. On takes the same
+    /// keys again.
+    #[test]
+    fn an_answer_of_a_device_that_is_off_does_not_count() {
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Mac] {
+            let waiting = Waiting::new();
+            let device = waiting.session.device(kind, NUMBER);
+            waiting.session.turn(&device, false);
+            for choice in waiting.choices() {
+                let what = format!("{kind:?} {choice:?}");
+                assert_eq!(
+                    refusal(waiting.judge(&device, &choice), &what),
+                    "the device is not a device of this vault",
+                    "{what}"
+                );
+                waiting.assert_untouched(&what);
+            }
+            waiting.session.turn(&device, true);
+            assert!(matches!(
+                waiting.judge(&device, &Choice::Deny),
+                Verdict::Settled {
+                    outcome: SettleOutcome::Denied,
+                    ..
+                }
+            ));
+            assert_eq!(waiting.waiter.join().unwrap(), ApprovalOutcome::Denied);
+        }
+    }
+
+    /// The owner turns a device off after its answer was checked and before the queue takes
+    /// it. Nothing is applied, neither an approval nor a Deny.
+    #[test]
+    fn an_off_between_the_check_and_the_decision_refuses_the_answer() {
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Mac] {
+            let waiting = Waiting::new();
+            let device = waiting.session.device(kind, NUMBER);
+            waiting.session.turn(&device, false);
+            for choice in waiting.choices() {
+                let what = format!("{kind:?} {choice:?}");
+                assert_eq!(
+                    refusal(waiting.apply(&device.row, &choice), &what),
+                    NO_LONGER_ANSWERS,
+                    "{what}"
+                );
+                waiting.assert_untouched(&what);
+            }
+            waiting.session.turn(&device, true);
+            assert!(matches!(
+                waiting.apply(&device.row, &Choice::Deny),
+                Verdict::Settled {
+                    outcome: SettleOutcome::Denied,
+                    ..
+                }
+            ));
+            assert_eq!(waiting.waiter.join().unwrap(), ApprovalOutcome::Denied);
+        }
+    }
+
+    /// The same step refuses a device whose number, keys, or trust changed after the check, and
+    /// a locked vault takes no answer.
+    #[test]
+    fn a_device_that_changed_after_the_check_decides_nothing() {
+        let waiting = Waiting::new();
+        let device = waiting.session.device(TrustedDeviceKind::Iphone, NUMBER);
+        let uuid = device.row.uuid.as_str();
+        let other = DeviceKey::generate().unwrap();
+        let changes: [(&str, &dyn Fn(&mut Vault)); 3] = [
+            ("another number", &|vault| {
+                vault
+                    .set_trusted_device_relay_id(uuid, TEAM, NUMBER + 1)
+                    .unwrap();
+            }),
+            ("another key", &|vault| {
+                vault
+                    .set_trusted_device_relay_id(uuid, TEAM, NUMBER)
+                    .unwrap();
+                vault
+                    .register_trusted_device(
+                        uuid,
+                        &device.row.name,
+                        device.row.kind,
+                        other.public_key(),
+                        device.row.answer_key.as_deref(),
+                    )
+                    .unwrap();
+            }),
+            ("removed", &|vault| {
+                assert!(vault.remove_trusted_device(uuid).unwrap());
+            }),
+        ];
+        for (what, change) in changes {
+            waiting.session.vault(change);
+            assert_eq!(
+                refusal(waiting.apply(&device.row, &Choice::Deny), what),
+                NO_LONGER_ANSWERS,
+                "{what}"
+            );
+            waiting.assert_untouched(what);
+        }
+        *lock(&waiting.session.shared.vault) = None;
+        assert!(matches!(
+            waiting.apply(&device.row, &Choice::Deny),
+            Verdict::Ended
+        ));
+        assert_eq!(waiting.session.shared.queue.pending().len(), 1);
+        assert_eq!(waiting.end(), ApprovalOutcome::Denied);
+    }
+
+    /// An Apple Watch decides no run, on or off, with either of its keys (ADR 0039 section 3).
+    #[test]
+    fn a_watch_decides_no_run_whatever_its_switch_says() {
+        let waiting = Waiting::new();
+        let watch = waiting.session.device(TrustedDeviceKind::Watch, NUMBER);
+        for on in [true, false] {
+            waiting.session.turn(&watch, on);
+            for choice in [Choice::Deny, Choice::ApproveOnce] {
+                for key in [&watch.relay, &watch.answer] {
+                    let what = format!("{on} {choice:?}");
+                    refusal(waiting.judge_with(&watch, key, &choice), &what);
+                    waiting.assert_untouched(&what);
+                }
+            }
+        }
+        assert_eq!(waiting.end(), ApprovalOutcome::Denied);
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::test_session::Session;
+    use super::*;
+
+    /// In the own queue of a Mac every device has a number: a row without one is a device that
+    /// this Mac did not add. The questions team keeps its old rows without numbers.
+    #[test]
+    fn an_own_queue_counts_only_devices_with_a_number() {
+        let mut session = Session::new();
+        let phone = session.device(TrustedDeviceKind::Iphone, 2);
+        let counts = |session: &Session| {
+            session.vault(|vault| {
+                answering_in(vault, &session.active)
+                    .unwrap()
+                    .iter()
+                    .any(|device| device.uuid == phone.row.uuid)
+            })
+        };
+        session.active.queue = Queue::Own;
+        assert!(counts(&session));
+        session.active.team_id = "t_ownqueue22".to_owned();
+        assert!(!counts(&session));
+        session.active.queue = Queue::Shared;
+        assert!(counts(&session));
+    }
+
+    /// The requests of one more Mac show beside those of this session, and an answer goes back
+    /// to the reader that has the request.
+    #[test]
+    fn the_view_joins_the_readers_and_finds_the_one_of_a_request() {
+        let session = Session::new();
+        let mut reader = Session::new().shared;
+        reader.reader = 1;
+        lock(&reader.remote).next_id = 1 << READER_BITS;
+        lock(&reader.view).receive_problem = Some(RECEIVE_NETWORK.to_owned());
+        let reader = Arc::new(reader);
+        let main = Arc::new(session.shared);
+        lock(&main.peers).insert(
+            "t_ownqueue22".to_owned(),
+            Peer {
+                shared: Arc::clone(&reader),
+                way: String::new(),
+            },
+        );
+        assert!(Arc::ptr_eq(&main.holder(7), &main));
+        assert!(Arc::ptr_eq(&main.holder((1 << READER_BITS) + 7), &reader));
+        // A Mac that sleeps is no problem here; one whose card cannot be read is.
+        assert_eq!(main.whole_view().receive_problem, None);
+        lock(&reader.view).receive_problem = Some(RECEIVE_SYNC.to_owned());
+        assert_eq!(
+            main.whole_view().receive_problem.as_deref(),
+            Some(RECEIVE_SYNC)
+        );
+        // A lock ends the reader.
+        main.forget();
+        assert!(reader.stop.load(Ordering::SeqCst));
+        assert!(lock(&main.peers).is_empty());
+        assert!(Arc::ptr_eq(&main.holder((1 << READER_BITS) + 7), &main));
     }
 }

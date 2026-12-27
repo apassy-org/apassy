@@ -53,7 +53,7 @@ pub fn node_questions_membership(
     vault: &Vault,
     origin: &str,
 ) -> Result<Option<RelayMembership>, NodeError> {
-    crate::relay::membership::questions_membership(vault)
+    crate::relay::membership::primary_membership(vault)
         .map(|found| found.filter(|membership| on_node(membership, origin)))
         .map_err(|_| NodeError::new("vault_error", "The relay memberships cannot be read."))
 }
@@ -82,6 +82,24 @@ pub fn new_node_team_at(
     device_name: &str,
 ) -> Result<RelayMembership, NodeError> {
     let key = DeviceKey::generate().map_err(sync_error)?;
+    new_node_team_with(
+        node,
+        (origin, pin, alt),
+        device_name,
+        &key,
+        MembershipPurpose::Questions,
+    )
+}
+
+/// [`new_node_team_at`] with the device key `key` of this Mac and the purpose `purpose`.
+/// `route`: the origin, the pin, and the tailnet alternatives.
+pub(super) fn new_node_team_with(
+    node: &dyn RunningNode,
+    (origin, pin, alt): (&str, &crate::net::pin::Pin, &[String]),
+    device_name: &str,
+    key: &DeviceKey,
+    purpose: MembershipPurpose,
+) -> Result<RelayMembership, NodeError> {
     let device = crate::sync::relay::clean_name(device_name, "Mac");
     let (team, device_id) =
         node.create_device_team(QUESTIONS_TEAM_NAME, &device, &key.public_key_b64u())?;
@@ -94,7 +112,7 @@ pub fn new_node_team_at(
             .pkcs8()
             .cloned()
             .unwrap_or_else(|| Zeroizing::new(Vec::new())),
-        purposes: BTreeSet::from([MembershipPurpose::Questions]),
+        purposes: BTreeSet::from([purpose]),
         created_at: 0,
         pin: Some(pin.text()),
         alt: alt.to_vec(),

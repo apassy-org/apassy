@@ -448,6 +448,30 @@ Apassy Connect (ADR 0037 stage 7; plan s7 unit M3) keeps the encrypted copy of a
 
 The account row, the sync state, and the link of the vault list are stored only after the first push worked. "This account is not on Apassy Connect, or its plan is read-only." means no plan that pushes: nothing turned on.
 
+**From iCloud Drive or another folder.** The Mac app and the desktop window (Linux) use the same steps:
+
+1. One normal sync with the folder. This computer merges the changes that it did not read yet, and the folder gets the changes that waited here. A synced file that an earlier sync confirmed and that is gone now stops the change here: Apassy does not write it again as part of the change. (Only a folder whose sync state never confirmed a file gets its first one.) Apassy remembers the hash of the file after this sync.
+2. The push to Connect, or the merge with the copy there. A Connect server without backups gets no copy.
+3. The wait until Connect confirms a backup version of exactly the state that was just sent ([mac-core-v1](../contracts/mac-core-v1/devices.md), "Sync options and actions").
+4. One more look at the folder. The file must still be there, be the newest one that this computer knows of, and have the hash of step 1. Any other file stops the change, also one that a folder sync of this app merged or wrote again in the meantime: the confirmed backup does not have it.
+5. The new place is saved, only for the same unlocked vault, the same folder, and the same account. A lock, a new unlock, a new passphrase, another folder, or a sign-out since step 1 stops it. Steps 4 and 5 run under one hold of the sync lock, so no folder sync of this app comes between them.
+
+Until step 5 the folder stays the place of the vault, also after an error, a cancel, or a lock. Apassy does not change the place when it cannot read the folder: the newest file is still in iCloud (wait for the download), the drive or the share is away, the synced file is gone (put it back, or select "Sync Now" to write it again), or the synced file has a new passphrase (type it first). To go on without the folder, turn sync off, then turn on Apassy Connect: a start from off has no steps 1, 3, and 4, and changes that exist only in the folder are then not in the copy. A duplicate that iCloud made ("Personal 2.apassy") is not read: when the folder has one, sync the Mac that wrote it before you change the place (section 16).
+
+"Apassy Connect did not confirm a backup of this vault yet." means that the folder still syncs as before; try again later (Connect takes a missing version within about an hour). The synced file stays in the folder after the change too. It gets no later changes of this Mac, so change the other Macs as well, and delete the file in Finder only when no Mac uses it.
+
+After an error Apassy removes only what this try made on this computer: its new sync state and, while the vault is still unlocked in the same session, its Connect row in the vault. The folder, its file, the old sync state, and the store at Connect stay; the next try uses the same store.
+
+A pasted device link of a vault on Apassy Connect does not take a vault out of its folder: the desktop window refuses it and names the "Apassy Connect" choice, which runs the steps above.
+
+What these steps do not promise:
+
+- The sync lock is inside one Apassy process. Another computer or the sync service can still write the file between the last look and the save, or later. The file stays in the folder, but this computer does not read it any more.
+- Apassy knows only what the folder shows. A change that iCloud or another service did not announce to this computer yet is not seen. When iCloud does not answer about the file, or for a service other than iCloud Drive, the file on this computer counts as the newest. An answer of iCloud counts for one second.
+- Between two tries, or before the first one, the normal folder sync writes a missing file again. A later change then sees that new file, not the loss.
+- The Mac app holds the sync lock for all steps, so its folder sync waits. The desktop window does not hold it while Connect answers: a folder sync in that time (for example after an edit here) gives "The synced file changed in the meantime", and the next try takes it. At the end the window waits for a running folder sync once, for at most 15 seconds, and it does not draw during that wait.
+- An edit on this computer after the push of step 2 is in the vault, but not in the confirmed backup. It goes to Connect with the next sync.
+
 ### 18.2 A second Mac of the same account
 
 The second Mac needs no link code. It holds the same vault (the same vault id, for example from a folder sync before), its account is signed in, and the first Mac added it to the store (step 3 of 18.1, or later: Settings › Connect on a Mac in the store adds the account's newer devices). On the second Mac, "Apassy relay" › "Apassy Connect" › "Turn on" takes the existing store, merges the copy, and pushes the merged vault. A Mac that the store does not list yet gets "This Mac is not in the Apassy Connect copy of this vault yet. On a Mac that syncs it through Apassy Connect, open Settings › Connect: that Mac adds this one. Then try again."
@@ -531,7 +555,7 @@ When no device of the account is left (every Mac, Linux computer, and iPhone of 
 1. Make or open a vault on the new computer (the start screen's Apassy Connect path needs another device of the account; it says so).
 2. Settings › Connect › "Recover an Account…" (the third button of the view without an account): the account ID, the 16 words (pasted or typed; case, spaces, and line breaks do not matter), and the name of this computer. "Recover…" asks for the owner check.
 3. Save the **new** recovery code with the account ID ("I Saved It"). The old code stops working.
-4. Settings › Connect shows the account again, with its plan, and says how many vault copies Connect deleted. The vaults on your devices are not touched. Each vault syncs through Apassy Connect again with "Sync Again…" in Settings › Vault › Sync (a new copy; the vault passphrase stays the same).
+4. Settings › Connect shows the account again, with its plan, and says how many vaults stopped syncing: Connect deleted their live copies. The vaults on your devices are not touched. Each vault that is still on a device syncs through Apassy Connect again with "Sync Again…" in Settings › Vault › Sync (a new copy; the vault passphrase stays the same). The backup versions at Connect stay ([connect-account-v1](../contracts/connect-account-v1.md) section 17). For a vault that is on no device any more, use "Restore a Backup…" in Settings › Account of the Mac app. It makes a new vault from a version, and needs the passphrase that the vault had then: the recovery code does not open it.
 
 Connect gives one answer for a wrong code, a wrong account ID, and an account that still has a device; the sheet says what to check, and to add the computer from a device that still works. A recovery that Connect did not answer is finished the next time Apassy reaches Connect. The iPhone has no recovery screen in this release. The steps are in [connect-account-v1](../contracts/connect-account-v1.md) section 9.
 

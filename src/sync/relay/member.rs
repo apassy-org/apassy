@@ -277,8 +277,14 @@ impl JoinedDevice {
 }
 
 /// The address of the relay membership `membership`: its origin with its pin and its
-/// alternatives when it keeps them (vault schema 28).
+/// alternatives when it keeps them (vault schema 28), and with the dialer of this process
+/// when it has one (`crate::sync::set_host_dialer`).
 pub fn membership_relay_url(membership: &RelayMembership) -> Result<RelayUrl, SyncError> {
     let trust = TlsTrust::from_pin_text(membership.pin.as_deref())?;
-    RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)
+    let url =
+        RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)?;
+    Ok(match crate::sync::relay_http::host_dialer() {
+        Some(dialer) => url.with_dialer(dialer),
+        None => url,
+    })
 }

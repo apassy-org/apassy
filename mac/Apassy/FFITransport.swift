@@ -39,7 +39,7 @@ final class FFITransport: CoreTransport, @unchecked Sendable {
             "folders", "item_folders", "links", "link_attempt", "link_cancel",
             "people", "people_confirm", "people_cancel",
             "questions", "question_items", "question_later",
-            "devices", "pair_status", "pair_code", "pair_cancel", "sync", "settings", "settings_visibility",
+            "devices", "pair_status", "pair_code", "pair_cancel", "requests_here", "requests_cancel", "sync", "settings", "settings_visibility",
         ]
         return [
             CardsDomain.readOperations, UpdatesDomain.readOperations, RemoteDomain.readOperations,

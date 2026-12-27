@@ -145,7 +145,10 @@ The authorize handler wakes `wait_pending`; the host loop polls `pending_connect
 **The Mac side** (`src/node/mod.rs`, `host.rs`): `Node::pending_connects()`, `Node::allow_connect(vault, id)` (behind
 `OwnerRequest::AllowConnect`, "Connect <name> to this Mac"), `Node::deny_connect(id)`. Allow: relay agent with no items
 → vault `add_cloud_agent` (kind `cloud`, `see_all = 0`, `client_id`, `connected_with = oauth`) → `decide_connect(Allow)`;
-if the vault save fails, the relay agent is revoked and the request denied. Name = `client_name`, or "MCP client"; a
+if the vault save fails, the relay agent is revoked and the request denied. An iPhone answer goes through
+`Node::answer_connect(vault, answer, authority)`. Its `ConnectAuthority` (vault session, questions team, device with
+requests on) is checked again under the vault lock in the step that decides, for Allow and Deny. If it does not hold
+any more, no agent stays and the request still waits. Name = `client_name`, or "MCP client"; a
 taken name becomes "Grok Bot 2". Every allowed connect makes a new agent with no credential, also for a `client_id`
 that has a live agent: a client id is public, so a reconnect would hand whoever sent it the agent and its credentials
 (security review of 0.5.16, finding 1). The old agent stays until the owner disconnects it. Activity rows:
@@ -180,8 +183,8 @@ token sheet. `Shared::add_agent` stays as the internal primitive of the CLI fall
 - **History** below Waiting: All / Asked You / Automatic / Denied, an agent menu, day groups; this Mac from
   `Vault::bouncer_log`, other Macs from feed `recent` (read-only).
 - **iPhone.** Run cards stay card v1. A connect request is card v2 `kind = connect` (`client_name`, `mac_name`, `code`),
-  answered with Face ID or denied, settled like a run. An old iPhone shows "Update Apassy to read this question" for
-  connect cards only. The Watch gets nothing new.
+  answered with Face ID or denied, settled like a run after the final check of
+  decision 4. An old iPhone shows "Update Apassy to read this question" for connect cards only. The Watch gets nothing new.
 - **Empty states**: frames 9c and 10a.
 
 ### 7. Logs

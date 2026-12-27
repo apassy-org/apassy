@@ -1922,6 +1922,57 @@ pub struct VaultStoreDeleted {
     pub team_id: TeamId,
 }
 
+/// A vault of the account with backup versions (`GET /v1/account/backups`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupVaultView {
+    pub vault_id: String,
+    /// The vault name of the newest version.
+    pub name: String,
+    /// The vault store that syncs the vault now; `null` after a recovery.
+    pub store: Option<String>,
+    pub versions: u64,
+    pub bytes: u64,
+    /// The time of the push of the newest version.
+    pub newest_at: u64,
+}
+
+/// Who signed the head of a backup version, as Connect knew it at the push.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupSigner {
+    /// The 65-byte public key, base64url.
+    pub public_key: String,
+    pub device_id: Option<String>,
+    pub account_id: Option<String>,
+}
+
+/// A backup version (`GET /v1/account/backups/{vault_id}`). A client takes the vault, the
+/// size, and the hash from the head text that it verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupView {
+    pub backup_id: String,
+    pub vault_id: String,
+    pub name: String,
+    /// The store of the push. It may be gone; it is never used again.
+    pub team_id: String,
+    pub version: u64,
+    pub size: u64,
+    /// Lowercase hexadecimal.
+    pub snapshot_sha256: String,
+    pub pushed_at: u64,
+    /// The head text of relay-sync-v1 section 8, base64url.
+    pub head: String,
+    /// The DER signature of the head text, base64url.
+    pub signature: String,
+    pub signer: BackupSigner,
+}
+
+/// `DELETE /v1/account/backups/{vault_id}` answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultBackupsDeleted {
+    pub vault_id: String,
+    pub deleted: u64,
+}
+
 /// `POST /v1/account/recover`. The recovery code never travels: the account's recovery
 /// key signs the request (`recovery_signature`), and `recovery_key` is the next one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -837,6 +837,30 @@ pub fn clear_local_route(origin: &str) {
         .remove(origin.as_str());
 }
 
+type HostDialer = Mutex<Option<Arc<dyn TunnelDialer>>>;
+
+fn host_dialer_slot() -> &'static HostDialer {
+    static DIALER: OnceLock<HostDialer> = OnceLock::new();
+    DIALER.get_or_init(|| Mutex::new(None))
+}
+
+/// The dialer of this process for the address of every stored membership
+/// (`membership_relay_url`): a second Mac reaches the node of the first Mac through Connect
+/// (connect-requests-v1 section 7). `None` takes it away. The iPhone core gives its
+/// addresses their dialer itself and sets none here.
+pub fn set_host_dialer(dialer: Option<Arc<dyn TunnelDialer>>) {
+    *host_dialer_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = dialer;
+}
+
+pub(crate) fn host_dialer() -> Option<Arc<dyn TunnelDialer>> {
+    host_dialer_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The local route of `url`, for the tests of the node (`crate::node::tailnet`).
 #[cfg(test)]
 pub(crate) fn local_route_for_test(url: &RelayUrl) -> Option<SocketAddr> {
@@ -2244,6 +2268,56 @@ pub(crate) fn exchange(url: &RelayUrl, request: &Request<'_>) -> Result<Answer, 
         Some(transport) if local_route(url).is_none() => exchange_external(transport, url, request),
         _ => exchange_tcp(url, request),
     }
+}
+
+/// A request of the Apple Watch that its iPhone sends for it (connect-requests-v1 section 8):
+/// the parts of an [`ExternalRequest`] that a relay call of the watch has.
+pub struct Forwarded<'a> {
+    pub method: &'a str,
+    /// The path with its query.
+    pub path: &'a str,
+    /// The access token of the watch, without `Bearer `.
+    pub bearer: Option<&'a str>,
+    pub body: Option<Zeroizing<Vec<u8>>>,
+    /// The watch waits this long; at most [`FORWARD_LIMIT`] here.
+    pub timeout: Duration,
+}
+
+/// The longest forwarded request: a long poll of 25 s and the margin of its answer.
+pub const FORWARD_LIMIT: Duration = Duration::from_secs(55);
+
+/// Send `request` to the relay at `url` with its pin, its alternatives, and its Connect route.
+/// The caller checked that the path is one that the watch may use.
+pub fn forward(url: &RelayUrl, request: Forwarded<'_>) -> Result<ExternalAnswer, HttpError> {
+    let method = match request.method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        _ => return Err(HttpError::Protocol),
+    };
+    if !request.path.starts_with('/') || !request.path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(HttpError::Protocol);
+    }
+    if request
+        .bearer
+        .is_some_and(|token| !valid_header_text(token) || token.contains(' '))
+    {
+        return Err(HttpError::Protocol);
+    }
+    let timeout = request.timeout.min(FORWARD_LIMIT);
+    let mut sent = Request::new(method, request.path.to_owned(), request.bearer);
+    if let Some(body) = request.body {
+        sent.body = Body::Json(body);
+    }
+    sent.wait = timeout.saturating_sub(EXTERNAL_MARGIN);
+    sent.deadline = Some(Instant::now() + timeout);
+    let answer = exchange(url, &sent)?;
+    Ok(ExternalAnswer {
+        status: answer.status,
+        headers: answer.headers,
+        body: answer.body,
+    })
 }
 
 /// One JSON `POST` without a bearer to `path` of a service that is not a relay: the push

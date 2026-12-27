@@ -310,6 +310,10 @@ fn the_iphone_joins_with_its_own_key_and_the_mac_confirms() {
     assert_eq!(status["state"], "account");
     assert_eq!(status["account_id"], mac.id());
     assert_eq!(status["device_name"], "Synthetic iPhone");
+    assert_eq!(
+        status["key_fingerprint"],
+        apassy::connect::key_fingerprint(&key)
+    );
     assert_eq!(status["plan"]["status"], "none");
     assert_eq!(status["dial_route"], false);
     // Both devices of the account, each verified by the iPhone.
@@ -557,6 +561,7 @@ fn a_revoke_on_the_mac_shows_removed_and_keeps_the_key_until_forget() {
         let status = call(&phone.core, json!({"op": "connect_status"}));
         assert_eq!(status["state"], "account");
         assert_eq!(status["removed"], true);
+        assert!(status.get("key_fingerprint").is_none(), "{status}");
         assert_eq!(status["account_id"], mac.id());
         assert!(phone.keys.has_key());
         assert!(phone.state_file().exists());
@@ -781,6 +786,7 @@ fn an_account_file_of_an_earlier_version_asks_to_join_again_and_forget_clears_it
     let status = call(&phone.core, json!({"op": "connect_status"}));
     assert_eq!(status["state"], "account", "{status}");
     assert_eq!(status["join_again"], true, "{status}");
+    assert!(status.get("key_fingerprint").is_none(), "{status}");
     assert!(status.get("removed").is_none(), "{status}");
     assert!(status["plan"].is_null(), "{status}");
     assert!(status.get("devices").is_none(), "{status}");
@@ -986,6 +992,11 @@ fn the_status_without_connect_keeps_the_last_plan_and_marks_it() {
     assert_eq!(stale["state"], "account");
     assert_eq!(stale["stale"], true);
     assert_eq!(stale["plan"], fresh["plan"]);
+    assert_eq!(
+        stale["key_fingerprint"],
+        apassy::connect::key_fingerprint(&phone.public_key())
+    );
+    assert_eq!(stale["key_fingerprint"], fresh["key_fingerprint"]);
     // The account stays on this iPhone.
     assert!(phone.state_file().exists());
     assert!(phone.keys.has_key());

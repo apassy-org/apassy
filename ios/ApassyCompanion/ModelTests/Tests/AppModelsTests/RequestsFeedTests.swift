@@ -63,6 +63,17 @@ struct RequestsFeedTests {
         #expect(rows(history, RequestsFilter(), feed) == [key("q", "B")])
     }
 
+    @Test("The same qid on two Macs of one vault is two requests")
+    func sameQidOnTwoMacs() {
+        var studio = row("q", outcome: "denied")
+        studio.id = "relay:A:t_studio0001:q"
+        studio.teamID = "t_studio0001"
+        let history = history([row("q"), studio])
+        let feed = Feed([card("q")], history: history, filter: RequestsFilter())
+        #expect(feed.waitingCount == 1)
+        #expect(rows(history, RequestsFilter(), feed) == [RequestKey(vaultID: "A", qid: "q", teamID: "t_studio0001")])
+    }
+
     @Test("An answered card stays until Done, is not counted, and then is a history row")
     func receiptUntilDone() {
         let history = history([row("q1", outcome: "approved"), row("q2")])

@@ -9,6 +9,13 @@ struct DevicesPane: View {
     @Environment(AppRouter.self) private var router: AppRouter?
     @State private var accountSheet: AccountDeviceSheetKind?
     @State private var removal: DeviceRemoval?
+    @State private var isAdding = false
+    /// What the Add Device sheet chose. It starts after that sheet closed.
+    @State private var addition: AddDeviceChoice?
+
+    /// Nil: the account is not read yet.
+    private var accountState: String? { account == nil ? "unsupported" : account?.snapshot?.state }
+    private var setup: DeviceSetup { .current(account: accountState) }
 
     var body: some View {
         if let model {
@@ -18,6 +25,7 @@ struct DevicesPane: View {
                 .onDisappear {
                     removal = nil
                     accountSheet = nil
+                    isAdding = false
                     Task { await model.hideDevices() }
                 }
                 .sheet(isPresented: Binding(
@@ -26,14 +34,29 @@ struct DevicesPane: View {
                 )) {
                     PairSheet(model: model) { router?.openSettings(section: "connect") }
                 }
-                .onChange(of: model.syncControls.sessionRevision) { accountSheet = nil }
+                .sheet(item: Binding(
+                    get: { model.requests.sheet },
+                    set: { if $0 == nil { model.requests.dismiss() } }
+                )) { step in
+                    RequestsSheet(step: step, model: model.requests) { router?.openSettings(section: "connect") }
+                }
+                .sheet(isPresented: $isAdding, onDismiss: { startAddition(model) }) {
+                    AddDeviceSheet(devices: model.devices, account: account?.snapshot, accountState: accountState) {
+                        addition = $0
+                    }
+                }
+                .onChange(of: model.syncControls.sessionRevision) {
+                    accountSheet = nil
+                    addition = nil
+                    isAdding = false
+                }
                 .sheet(item: $accountSheet) { kind in
                     if let account {
                         AccountDeviceSheet(kind: kind, account: account) { accountSheet = nil }
                     }
                 }
                 .sheet(item: $removal) { removal in
-                    RemoveDeviceSheet(removal: removal) { watches in
+                    RemoveDeviceSheet(removal: removal, setup: setup) { watches in
                         self.removal = nil
                         Task { await model.remove(removal.rows, watches: watches) }
                     }
@@ -44,65 +67,69 @@ struct DevicesPane: View {
     @ViewBuilder
     private func content(_ model: DevicesModel) -> some View {
         if let snapshot = model.devices {
-            let removable = snapshot.devices.filter { $0.canRemove }
-            let choices = snapshot.choices
+            let rows = snapshot.listed
+            let removable = rows.filter { $0.canRemove }
+            let requests = model.requests
             Form {
+                if let asks = snapshot.asks, !asks.isEmpty {
+                    Section {
+                        ForEach(asks) { askRow($0, rows: rows, requests: requests) }
+                    } header: {
+                        R9SectionHeader("Wants requests")
+                    }
+                }
                 Section {
                     if let account, account.snapshot != nil {
-                        ForEach(AccountDeviceModel.rows(snapshot.devices, account: account)) { row in
+                        ForEach(AccountDeviceModel.rows(snapshot.devices, asks: snapshot.asks ?? [], account: account)) { row in
                             if row.isAccountOnly, let device = row.account {
                                 accountRow(device, hostRow: row.existing, account: account)
                             } else if let device = row.existing {
-                                requestRow(device, removable: removable, model: model,
-                                           accountDevice: row.account)
+                                requestRow(device, linked: row.account, removable: removable, model: model)
                             }
                         }
                     } else {
-                        ForEach(snapshot.devices.sorted { first, second in
+                        ForEach(rows.sorted { first, second in
                             first.state != .thisMac && second.state == .thisMac
                         }) { row in
-                            requestRow(row, removable: removable, model: model)
+                            requestRow(row, linked: nil, removable: removable, model: model)
                         }
                     }
                 } header: {
-                    R9SectionHeader(account?.snapshot == nil ? "Devices that can answer" : "Devices")
+                    R9SectionHeader("Devices")
                 } footer: {
-                    Text("Requests reach every connected device. The first answer wins.")
+                    Text("The first answer wins.").help("A request shows on every device with requests on.")
                 }
-                if let problem = snapshot.problem {
+                if let failure = requests.listFailure {
+                    Section { DeviceFeedback(text: RequestsText.failure(failure)) }
+                }
+                if let move = snapshot.move {
+                    Section { moveRow(move, requests: requests) }
+                }
+                if let problem = RequestsText.problem(snapshot, setup: setup) {
                     Section {
                         LabeledContent {
-                            Button("Try Again") { Task { await model.retryThisMac() } }
+                            HStack(spacing: DS.s2) {
+                                if setup == .connect, snapshot.problemFailure?.requestsRecovery == .account {
+                                    Button("Go to Account") { router?.openSettings(section: "connect") }
+                                }
+                                Button("Try Again") { Task { await model.retryThisMac() } }
+                            }
+                            .fixedSize()
                         } label: {
-                            DeviceFeedback(text: problem).help("Your paired devices cannot reach this Mac now.")
+                            DeviceFeedback(text: problem)
+                                .help("Keep this Mac awake and online.")
                         }
                     }
                 }
                 Section {
                     LabeledContent {
-                        Menu {
-                            Section("Requests") { requestButtons(choices, model: model) }
-                            if let state = account?.snapshot?.state {
-                                Section("Apassy Connect Account") { accountButtons(state) }
-                            }
-                        } label: {
-                            Text("Add Device…")
-                        }
-                        .menuStyle(.borderedButton)
-                        .fixedSize()
-                        .disabled(model.removing || (choices.routes.isEmpty && account?.snapshot?.state != "open"
-                            && account?.snapshot?.state != "none"))
+                        Button("Add Device…") { isAdding = true }.disabled(model.removing)
                     } label: {
-                        Text(account?.snapshot == nil ? "Another iPhone or Apple Watch" : "What do you want to add?")
-                        if let note = snapshot.addNote {
-                            Text(deviceDisplayText(note))
-                        } else if let note = choices.macRouteNote {
-                            Text(note).help(PairChoices.macRouteHelp)
-                        }
+                        Text("Another iPhone, Apple Watch, or computer")
                     }
                 }
                 Section {
-                    let onlyThisMac = snapshot.devices.allSatisfy {
+                    let onlyThisMac = rows.allSatisfy {
                         $0.state == .thisMac || $0.canRemove || $0.state == .removing
                     }
                     LabeledContent {
@@ -116,7 +143,7 @@ struct DevicesPane: View {
                     }
                 }
                 if let failure = model.devicesFailure {
-                    Section { DeviceFeedback(text: failure.message) }
+                    Section { DeviceFeedback(text: RequestsText.list(failure, setup: setup)) }
                 }
             }
             .formStyle(.grouped)
@@ -138,43 +165,79 @@ struct DevicesPane: View {
         }
     }
 
-    /// A code for requests. It adds no device to the Connect account.
-    @ViewBuilder private func requestButtons(_ choices: PairChoices, model: DevicesModel) -> some View {
-        Button("iPhone for Requests") { Task { await model.startPairing(.iphone) } }
-            .help(choices.text ?? "The iPhone answers requests of this vault.")
-            .disabled(choices.routes.isEmpty)
-        Button("Apple Watch for Requests") { Task { await model.startPairing(.watch) } }
-            .help(watchHelp(choices))
-            .disabled(!choices.watch)
+    private func startAddition(_ model: DevicesModel) {
+        guard let choice = addition else { return }
+        addition = nil
+        switch choice {
+        case .account(let target): accountSheet = .add(target)
+        case .pair(let kind): Task { await model.startPairing(kind) }
+        case .openAccount: router?.openSettings(section: "connect")
+        }
     }
 
-    private func watchHelp(_ choices: PairChoices) -> String {
-        if choices.watch { return "The watch shows requests. It needs the Apassy relay." }
-        let needsRelay = "Pair an iPhone through the Apassy relay first."
-        return choices.routes.isEmpty ? choices.text ?? needsRelay : needsRelay
+    private func askRow(_ ask: DeviceAsk, rows: [DeviceRow], requests: DeviceRequestsModel) -> some View {
+        let name = deviceDisplayText(ask.name)
+        // The ask is the only row of this device, so it also offers what its account row did.
+        let device = account.flatMap { AccountDeviceModel.device(of: ask, in: rows, account: $0) }
+        return LabeledContent {
+            HStack(spacing: DS.s2) {
+                Button("Refuse") { Task { await requests.refuse(ask) } }
+                    .accessibilityLabel("Refuse \(name)")
+                Button("Allow…") { requests.present(.allow(ask)) }
+                    .accessibilityLabel("Allow \(name)")
+                if let device, device.removable, !device.this {
+                    Menu {
+                        Button("Remove from Account…", role: .destructive) { accountSheet = .remove(device) }
+                    } label: {
+                        Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .foregroundStyle(R9.mut)
+                    .accessibilityLabel("More for \(name)")
+                    .disabled(account?.snapshot?.state != "open")
+                }
+            }
+            .disabled(requests.isRunning || requests.pending.contains(ask.id))
+        } label: {
+            HStack(spacing: DS.s3) {
+                Tile(icon: ask.kind.settingsIcon, size: 28, tint: R9.mut)
+                VStack(alignment: .leading, spacing: DS.s0_5) {
+                    Text(name)
+                    Text("Key \(deviceDisplayText(ask.fingerprint))")
+                        .font(.callout.monospaced()).foregroundStyle(R9.mut)
+                        .help(ask.kind == .watch
+                            ? "The account key of the iPhone that asks for this watch."
+                            : "The account key of this device. Its name is only a label.")
+                    if ask.existing { Text("Paired already").font(.callout).foregroundStyle(R9.mut) }
+                }
+            }
+        }
     }
 
-    /// A code for the Connect account. It pairs nothing for requests.
-    @ViewBuilder private func accountButtons(_ state: String) -> some View {
-        Button("iPhone for Connect") { addToAccount(.iphone, state: state) }
-            .help("The iPhone joins your account. For requests, it also needs the code of iPhone for Requests.")
-            .disabled(state != "open" && state != "none")
-        // Released iPhone apps name this item.
-        Button("Mac or Linux Computer") { addToAccount(.computer, state: state) }
-            .help("The computer joins your account and gets your synced vaults.")
-            .disabled(state != "open" && state != "none")
+    private func moveRow(_ move: DeviceMove, requests: DeviceRequestsModel) -> some View {
+        LabeledContent {
+            Button("Move…") { requests.present(.move(move)) }
+                .disabled(!move.ready || requests.isRunning)
+        } label: {
+            Text("Move requests to Apassy Connect")
+            Text(RequestsText.missing(move) ?? "Your paired devices use another connection now.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
-    private func addToAccount(_ target: AccountDeviceTarget, state: String) {
-        if state == "none" { router?.openSettings(section: "connect") } else { accountSheet = .add(target) }
-    }
-
+    /// `linked`: the account device that the core joined with this row. It has no row of its own.
     private func requestRow(
-        _ row: DeviceRow, removable: [DeviceRow], model: DevicesModel, accountDevice: AccountDevice? = nil
+        _ row: DeviceRow, linked: AccountDevice?, removable: [DeviceRow], model: DevicesModel
     ) -> some View {
-        let detail = accountDevice != nil ? "Answers requests · Syncs vaults" :
-            (account?.snapshot != nil && !row.id.hasPrefix("linux:") ? "Answers requests" : nil)
-        return SettingsDeviceRow(row: row, disabled: model.removing, additionalDetail: detail) {
+        var removeAccount: (() -> Void)?
+        if let linked, linked.removable, !linked.this, account?.snapshot?.state == "open" {
+            removeAccount = { accountSheet = .remove(linked) }
+        }
+        return SettingsDeviceRow(
+            row: row, disabled: model.removing, requests: model.requests,
+            setUpAccount: { router?.openSettings(section: "connect") }, removeAccount: removeAccount
+        ) {
             let watches = removable.filter {
                 $0.kind == .watch && $0.parent == row.id && $0.state != .notRemoved
             }
@@ -203,7 +266,7 @@ struct DevicesPane: View {
                 Tile(icon: (hostRow?.kind ?? .mac).settingsIcon, size: 28, tint: R9.mut)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     Text(deviceDisplayText(device.name))
-                    Text("Syncs vaults").font(.callout).foregroundStyle(R9.mut)
+                    Text("In your account").font(.callout).foregroundStyle(R9.mut)
                 }
             }
         }
@@ -214,8 +277,13 @@ struct DevicesPane: View {
 private struct SettingsDeviceRow: View {
     let row: DeviceRow
     let disabled: Bool
-    var additionalDetail: String? = nil
+    let requests: DeviceRequestsModel
+    let setUpAccount: () -> Void
+    /// Removes the device from the Connect account. Nil: the row is of no such device.
+    let removeAccount: (() -> Void)?
     let remove: () -> Void
+
+    private var name: String { deviceDisplayText(row.name) }
 
     private var tag: String {
         switch row.state {
@@ -227,6 +295,11 @@ private struct SettingsDeviceRow: View {
         }
     }
 
+    private var removeTitle: String {
+        if row.state == .notRemoved { return "Retry Removal…" }
+        return removeAccount == nil ? "Remove…" : "Remove from Requests…"
+    }
+
     private var tone: Tone {
         switch row.state {
         case .ready: .success
@@ -236,21 +309,52 @@ private struct SettingsDeviceRow: View {
     }
 
     private var detail: String {
-        if let additionalDetail { return additionalDetail }
-        if row.removable, row.state == .offline, let lastSeen = row.lastSeen {
-            let relative = Date(timeIntervalSince1970: Double(lastSeen)).formatted(.relative(presentation: .named))
-            return "Last seen \(relative)."
+        if row.state == .thisMac { return RequestsText.here(requests.here) ?? "" }
+        // A Linux node and an account device say themselves what they do.
+        if row.requests == nil, row.kind == .linux { return row.answers }
+        return RequestsText.status(row)
+    }
+
+    @ViewBuilder private var hereAction: some View {
+        switch requests.here?.state {
+        case .noAccount: Button("Set Up Account…", action: setUpAccount)
+        case .off: Button("Get Requests…") { requests.present(.askHere) }
+        case .removed: Button("Ask Again…") { requests.present(.askHere) }
+        case .waiting where requests.here?.canStopAsking == true:
+            Button("Stop Asking") { Task { await requests.cancelAsk() } }
+                .help("If your other Mac allowed this Mac already, the requests still come here.")
+        default: EmptyView()
         }
-        return row.state == .thisMac ? "" : row.answers
     }
 
     var body: some View {
         LabeledContent {
             HStack(spacing: DS.s1_5) {
-                Tag(text: tag, tone: tone)
-                if row.canRemove {
+                if row.state == .thisMac {
+                    hereAction.disabled(requests.isRunning || requests.pending.contains(row.id))
+                }
+                if row.requests != .off || row.state == .notRemoved { Tag(text: tag, tone: tone) }
+                if row.requests == .on || row.requests == .off {
+                    Toggle("Requests on \(name)", isOn: Binding(
+                        get: { row.requests == .on },
+                        set: { on in
+                            if on { requests.present(.turnOn(row)) } else { Task { await requests.turnOff(row) } }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .help(RequestsText.switchHelp(row.kind))
+                    .disabled(disabled || requests.isRunning || requests.pending.contains(row.id))
+                }
+                if row.canRemove || removeAccount != nil {
                     Menu {
-                        Button(row.state == .notRemoved ? "Retry Removal…" : "Remove…", role: .destructive, action: remove)
+                        if row.canRemove {
+                            Button(removeTitle, role: .destructive, action: remove)
+                        }
+                        if let removeAccount {
+                            Button("Remove from Account…", role: .destructive, action: removeAccount)
+                        }
                     } label: {
                         Icon(name: "ellipsis").frame(width: DS.iconButton, height: DS.iconButton)
                             .contentShape(Rectangle())
@@ -273,7 +377,7 @@ private struct SettingsDeviceRow: View {
             HStack(spacing: DS.s3) {
                 Tile(icon: row.kind.settingsIcon, size: 28, tint: R9.mut)
                 VStack(alignment: .leading, spacing: DS.s0_5) {
-                    Text(deviceDisplayText(row.name))
+                    Text(name)
                     if !detail.isEmpty {
                         Text(deviceDisplayText(detail)).font(.callout).foregroundStyle(R9.mut)
                     }
@@ -285,17 +389,6 @@ private struct SettingsDeviceRow: View {
 
 private extension DeviceRow {
     var canRemove: Bool { removable && state != .thisMac && state != .removing }
-}
-
-private extension DeviceKind {
-    var settingsIcon: String {
-        switch self {
-        case .iphone: "smartphone"
-        case .watch: "watch"
-        case .mac: "laptop"
-        case .linux: "hard-drive"
-        }
-    }
 }
 
 struct DeviceFeedback: View {
@@ -335,6 +428,7 @@ private struct DeviceRemoval: Identifiable {
 
 private struct RemoveDeviceSheet: View {
     let removal: DeviceRemoval
+    let setup: DeviceSetup
     let remove: ([DeviceRow]) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String> = []
@@ -342,6 +436,10 @@ private struct RemoveDeviceSheet: View {
     var body: some View {
         DeviceFlowSheet(title: removal.title, icon: removal.icon) {
             Text(removal.consequence)
+            if setup == .connect {
+                Text("This ends requests only. Remove a lost device from your account too.")
+                    .font(.callout).foregroundStyle(R9.mut)
+            }
             ForEach(removal.watches) { watch in
                 Toggle("Also remove \(deviceDisplayText(watch.name))", isOn: Binding(
                     get: { selected.contains(watch.id) },
@@ -365,6 +463,14 @@ private struct RemoveDeviceSheet: View {
 #Preview("Devices · Light") {
     DevicesPane().environment(DevicesModel.preview()).frame(width: 490, height: 470)
         .preferredColorScheme(.light)
+}
+
+#Preview("Devices · Asks") {
+    DevicesPane().environment(DevicesModel.preview(.asks)).frame(width: 490, height: 600)
+}
+
+#Preview("Devices · Second Mac") {
+    DevicesPane().environment(DevicesModel.preview(.secondMacAllowed)).frame(width: 490, height: 470)
 }
 
 #Preview("Devices · Dark") {

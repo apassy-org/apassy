@@ -60,8 +60,10 @@ const UPDATED = "2026-11-21";
     </li>
     <li>
       When you make the account, Apassy shows a recovery code once. Keep it safe. If you lose every device and the
-      recovery code, we cannot give you access again. With the recovery code, you get access to the account, but the
-      stored vault copies are deleted, because a new device cannot check them.
+      recovery code, we cannot give you access again. With the recovery code, you get access to the account again. Your
+      vaults then stop syncing through Connect until you turn sync on again. The encrypted backups of your vaults that
+      Connect keeps are not deleted by the recovery. The recovery code does not open them: you need the passphrase that
+      the vault had at the time of the backup.
     </li>
     <li>
       You alone know your vault passphrase. We cannot read, reset, or recover it, or the contents of a vault. Keep

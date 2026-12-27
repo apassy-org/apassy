@@ -96,9 +96,10 @@ public actor FakeTransport: CoreTransport {
         additionalVault: FakeMultiVault.Scenario? = nil, devices: FakeDevices.State = .both
     ) {
         let settings = Self.settingsDomain()
-        let devices = Self.devicesDomain(devices)
-        callGates = settings.gates.merging(devices.gates) { first, _ in first }
-        for domain in [settings.handlers, devices.handlers] {
+        if devices.hasAccount { handlers["account"] = Self.openAccountHandler }
+        let deviceDomain = Self.devicesDomain(devices)
+        callGates = settings.gates.merging(deviceDomain.gates) { first, _ in first }
+        for domain in [settings.handlers, deviceDomain.handlers] {
             for (op, handler) in domain {
                 let existing = handlers.updateValue(handler, forKey: op)
                 precondition(existing == nil, "Duplicate fake operation: \(op)")
@@ -173,6 +174,8 @@ public actor FakeTransport: CoreTransport {
     public func registerCallGate(op: String, gate: CallGate?) {
         callGates[op] = gate
     }
+
+    func callGate(op: String) -> CallGate? { callGates[op] }
 
     /// Only secret calls use this handler.
     public func registerSecret(op: String, handler: @escaping SecretHandler) {

@@ -42,6 +42,7 @@ mod companion_activity;
 mod companion_owner;
 mod companion_store;
 mod connect_account;
+mod connect_backups;
 mod connect_link;
 mod connect_pairing;
 mod connect_share;

@@ -126,7 +126,7 @@ pub(super) fn add_schema_v13(tx: &rusqlite::Transaction<'_>) -> VaultResult<()> 
 }
 
 /// A random UUID version 4 in lowercase text.
-fn new_vault_id() -> VaultResult<String> {
+pub(super) fn new_vault_id() -> VaultResult<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| err(VaultErrorKind::Io))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

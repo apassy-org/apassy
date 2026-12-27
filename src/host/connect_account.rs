@@ -64,6 +64,7 @@ impl super::Host {
     }
 }
 
+pub mod backups;
 pub mod desk;
 pub mod feed;
 pub mod shared;

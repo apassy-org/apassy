@@ -44,20 +44,49 @@ public struct QuestionsVault: Codable, Sendable, Equatable, Identifiable {
     public var vaultName: String
     public var status: QuestionsStatus
     public var error: String?
+    /// The other Macs of the vault that serve their own requests, beside the team of `status`. Nil
+    /// without one, and from an older core.
+    public var macs: [QuestionsMac]?
 
     public var id: String { vaultID }
 
-    public init(vaultID: String, vaultName: String, status: QuestionsStatus, error: String? = nil) {
+    public init(
+        vaultID: String, vaultName: String, status: QuestionsStatus, error: String? = nil, macs: [QuestionsMac]? = nil
+    ) {
         self.vaultID = vaultID
         self.vaultName = vaultName
         self.status = status
         self.error = error
+        self.macs = macs
     }
 
     enum CodingKeys: String, CodingKey {
-        case status, error
+        case status, error, macs
         case vaultID = "vault_id"
         case vaultName = "vault_name"
+    }
+}
+
+/// A Mac that serves its own requests (Apassy Connect). This iPhone answers it with the row and the
+/// answer key that it has in the vault.
+public struct QuestionsMac: Codable, Sendable, Equatable, Identifiable {
+    public var teamID: String
+    public var macName: String
+    /// The code of the last failed call to this Mac, until one works. The other Macs go on.
+    public var error: String?
+
+    public var id: String { teamID }
+
+    public init(teamID: String, macName: String, error: String? = nil) {
+        self.teamID = teamID
+        self.macName = macName
+        self.error = error
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case teamID = "team_id"
+        case macName = "mac_name"
     }
 }
 
@@ -171,13 +200,22 @@ public struct RemoteQuestion: Codable, Sendable, Equatable, Identifiable {
     /// vault; nil from an older core (then it is the selected vault).
     public var vaultID: String?
     public var vaultName: String?
+    /// The team that carries the question. An answer names it: two Macs of one vault can have a
+    /// question with the same ID. Nil from an older core.
+    public var teamID: String?
+    /// The team is the own queue of a Mac, not the team of `QuestionsVault.status`.
+    public var ownQueue: Bool?
 
     public var id: String { qid }
+
+    /// The team of the question when it is the own queue of a Mac.
+    public var queueTeam: String? { ownQueue == true ? teamID : nil }
 
     public init(
         qid: String, state: State, askerName: String, createdAt: Int64, expiresAt: Int64, problem: String? = nil,
         card: QuestionCard? = nil, settle: QuestionSettle? = nil, answered: AnswerKind? = nil,
-        vaultID: String? = nil, vaultName: String? = nil, connect: ConnectRequestCard? = nil
+        vaultID: String? = nil, vaultName: String? = nil, connect: ConnectRequestCard? = nil,
+        teamID: String? = nil, ownQueue: Bool? = nil
     ) {
         self.qid = qid
         self.state = state
@@ -191,10 +229,14 @@ public struct RemoteQuestion: Codable, Sendable, Equatable, Identifiable {
         self.answered = answered
         self.vaultID = vaultID
         self.vaultName = vaultName
+        self.teamID = teamID
+        self.ownQueue = ownQueue
     }
 
     enum CodingKeys: String, CodingKey {
         case qid, state, problem, card, connect, settle, answered
+        case teamID = "team_id"
+        case ownQueue = "own_queue"
         case askerName = "asker_name"
         case createdAt = "created_at"
         case expiresAt = "expires_at"
@@ -676,6 +718,19 @@ public extension VaultService {
         async throws -> SentAnswer
     {
         try await questionAnswer(qid: qid, answer: answer, time: time, signature: signature)
+    }
+
+    /// A service with one team in each vault needs no `teamID`.
+    func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?, teamID: String?) async throws
+        -> PreparedAnswer
+    {
+        try await questionAnswerString(qid: qid, answer: answer, vaultID: vaultID)
+    }
+
+    func questionAnswer(
+        qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?, teamID: String?
+    ) async throws -> SentAnswer {
+        try await questionAnswer(qid: qid, answer: answer, time: time, signature: signature, vaultID: vaultID)
     }
 
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration {

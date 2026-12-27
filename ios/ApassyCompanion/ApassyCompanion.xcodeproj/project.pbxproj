@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		00DA596667674069A3E69886 /* InboxView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEF0032D16E75A0003ECAA5C /* InboxView.swift */; };
 		0370437ECFC2273A2AE90418 /* AddAppleWatchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CE1302D873CD254F82C8385 /* AddAppleWatchView.swift */; };
+		C0A17E5D2B9F4E6A8C013D74 /* AddDeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A17E5D2B9F4E6A8C013D73 /* AddDeviceView.swift */; };
 		0506ED95D4D2BD5CFC0B9311 /* PushRegistrar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A47ED2073D0F7DC0E0A74B8F /* PushRegistrar.swift */; };
 		0887595FD2EEB16D77D00124 /* SearchListLook.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08D3FB49C754F8F3268C6CAC /* SearchListLook.swift */; };
 		08C5D80B0F00BCBF99070DD0 /* R9SharingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1DA9652CEF241CA47B8CA2A /* R9SharingView.swift */; };
@@ -62,6 +63,7 @@
 		3B3AFEDD6540F5F588B8C4CA /* R9LibraryRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2DC2CE666A0F73A582462AA /* R9LibraryRows.swift */; };
 		3C9D4C120707FEF65A02F1B3 /* OwnerGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E4146357404F8C913371D3F /* OwnerGate.swift */; };
 		3CB47873C5153E7861A72035 /* ConnectingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C080380E74EB7E527297F3FA /* ConnectingView.swift */; };
+		C0A17E5D2B9F4E6A8C013D76 /* AskingMacView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A17E5D2B9F4E6A8C013D75 /* AskingMacView.swift */; };
 		3EB151FA4F3F4C95FDA98FE8 /* ApassyCompanionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB347F790915A1B646346265 /* ApassyCompanionApp.swift */; };
 		413FFCF50643061BDB362BB2 /* PrivacyCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ADC1C45326B2A085857E93A /* PrivacyCover.swift */; };
 		42902BD42A7B6ADF55C9E34B /* SharingMoveModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67FCC251FAB3974A61C6F164 /* SharingMoveModel.swift */; };
@@ -106,6 +108,9 @@
 		73FBB0FDD0BC645CA75F5C8B /* DeviceName.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11EB13920306DFE4830B5187 /* DeviceName.swift */; };
 		780A9C535EFAC432E38624DF /* ApassyVaultKit in Frameworks */ = {isa = PBXBuildFile; productRef = 99BE69B685B4EC5ED64407F8 /* ApassyVaultKit */; };
 		7906132D69CED2FDF48A42EA /* WatchLinkReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 48871AA30D05EC67A8035CE5 /* WatchLinkReceiver.swift */; };
+		797FDC86A6CDC859EF8FD8D9 /* ConnectVaultFlowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49264809EE04B75F64D99425 /* ConnectVaultFlowView.swift */; };
+		C0A17E5D2B9F4E6A8C013D72 /* ConnectRequestsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A17E5D2B9F4E6A8C013D71 /* ConnectRequestsModel.swift */; };
+		C0A17E5D2B9F4E6A8C013D78 /* WatchRequestsSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A17E5D2B9F4E6A8C013D77 /* WatchRequestsSetup.swift */; };
 		79FBF434DD9EB29288370B63 /* R9Form.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6DCAC8C58A4DC696B2967E6 /* R9Form.swift */; };
 		7C3184E037869027ECC7CDFE /* RequestsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9EE9019A903F7A1549BBB47 /* RequestsUITests.swift */; };
 		84215BBAA7A39A8F263EB0B1 /* R9TemplateForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49A1B28CDABA96819AE43B8E /* R9TemplateForm.swift */; };
@@ -356,6 +361,9 @@
 		3FB87687CF2CA06FDAA6537D /* RequestsHistorySection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RequestsHistorySection.swift; sourceTree = "<group>"; };
 		41C374A2CF7DBA6FA827CCAF /* DesignScenesUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignScenesUITests.swift; sourceTree = "<group>"; };
 		48871AA30D05EC67A8035CE5 /* WatchLinkReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchLinkReceiver.swift; sourceTree = "<group>"; };
+		49264809EE04B75F64D99425 /* ConnectVaultFlowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectVaultFlowView.swift; sourceTree = "<group>"; };
+		C0A17E5D2B9F4E6A8C013D71 /* ConnectRequestsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectRequestsModel.swift; sourceTree = "<group>"; };
+		C0A17E5D2B9F4E6A8C013D77 /* WatchRequestsSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchRequestsSetup.swift; sourceTree = "<group>"; };
 		49543318C503D2A5D9EE291F /* WristSigningAttempt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WristSigningAttempt.swift; sourceTree = "<group>"; };
 		49A1B28CDABA96819AE43B8E /* R9TemplateForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9TemplateForm.swift; sourceTree = "<group>"; };
 		4B638BEA8C5AEFE4F43F8601 /* R9VaultTransferView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9VaultTransferView.swift; sourceTree = "<group>"; };
@@ -420,6 +428,7 @@
 		9A81CC84B47B4D6261B3D739 /* RunDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunDetailView.swift; sourceTree = "<group>"; };
 		9AD81109F0D7E34046EDDB9F /* RunRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunRow.swift; sourceTree = "<group>"; };
 		9CE1302D873CD254F82C8385 /* AddAppleWatchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAppleWatchView.swift; sourceTree = "<group>"; };
+		C0A17E5D2B9F4E6A8C013D73 /* AddDeviceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddDeviceView.swift; sourceTree = "<group>"; };
 		9EA06335AC8A3110370D525D /* ConnectedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectedView.swift; sourceTree = "<group>"; };
 		9FBC7A235837F9EC932FCD18 /* R9.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9.swift; sourceTree = "<group>"; };
 		A1463B2A45464924A8C27763 /* R9Template.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9Template.swift; sourceTree = "<group>"; };
@@ -451,6 +460,7 @@
 		C03D253B246ED503A21556A3 /* GeneratorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratorModel.swift; sourceTree = "<group>"; };
 		C04F230D58852FBDB5E0359B /* ApassyNotifications.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ApassyNotifications.entitlements; sourceTree = "<group>"; };
 		C080380E74EB7E527297F3FA /* ConnectingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectingView.swift; sourceTree = "<group>"; };
+		C0A17E5D2B9F4E6A8C013D75 /* AskingMacView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskingMacView.swift; sourceTree = "<group>"; };
 		C367432632CB02AEBDD2CDF8 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		C3F0CF6762CBC19117E1833B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		C4D6C70F312773ED628831EA /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -765,6 +775,7 @@
 			isa = PBXGroup;
 			children = (
 				F58D1C2BB6F8A7EB17A42568 /* AppWelcomeView.swift */,
+				49264809EE04B75F64D99425 /* ConnectVaultFlowView.swift */,
 				0DF7DFEA48D20D1D42CD9980 /* CredentialExchangeView.swift */,
 				4D67D2AF1025706BFBD48574 /* DesignScenes.swift */,
 				7463C8BC62F2F34D33FC5007 /* DuplicatesView.swift */,
@@ -818,6 +829,8 @@
 				FBC58866E8D84D1709C08E7B /* AgentsReach.swift */,
 				BB4A7BA9C612A81A002BFFDC /* AnswerSigners.swift */,
 				389141C749F989D200366ED9 /* AppleWatchLink.swift */,
+				C0A17E5D2B9F4E6A8C013D71 /* ConnectRequestsModel.swift */,
+				C0A17E5D2B9F4E6A8C013D77 /* WatchRequestsSetup.swift */,
 				684F437C25C8B450F56C714A /* AppModel.swift */,
 				F822347FA7AB2283110B8D02 /* CoverPolicy.swift */,
 				37EB87FADDA39C0188CE2A54 /* CredentialRequestsModel.swift */,
@@ -1030,6 +1043,7 @@
 				D91C4E0931D5513AC581E7FC /* CheckWordsView.swift */,
 				9EA06335AC8A3110370D525D /* ConnectedView.swift */,
 				C080380E74EB7E527297F3FA /* ConnectingView.swift */,
+				C0A17E5D2B9F4E6A8C013D75 /* AskingMacView.swift */,
 				DE6991945EF405353B3EFE44 /* ConnectView.swift */,
 			);
 			path = Connect;
@@ -1059,6 +1073,7 @@
 			isa = PBXGroup;
 			children = (
 				9CE1302D873CD254F82C8385 /* AddAppleWatchView.swift */,
+				C0A17E5D2B9F4E6A8C013D73 /* AddDeviceView.swift */,
 				94464EB492A4DD83D9AC9C29 /* AdvancedSettingsView.swift */,
 				F76344E40653E5870D388064 /* DevicesSettingsView.swift */,
 				2043F8854A0C2B12C6D4E160 /* GeneralSettingsView.swift */,
@@ -1318,6 +1333,7 @@
 				BDA29AD6F844512AF111B181 /* AccessRequestsModel.swift in Sources */,
 				B9E78C434584B11B6067254E /* ActivityView.swift in Sources */,
 				0370437ECFC2273A2AE90418 /* AddAppleWatchView.swift in Sources */,
+				C0A17E5D2B9F4E6A8C013D74 /* AddDeviceView.swift in Sources */,
 				F3D5C01F585A08880162E5C5 /* AdvancedSettingsView.swift in Sources */,
 				8F9096C629FEF0D9D6BA1610 /* AgentDetailView.swift in Sources */,
 				B1275229D6C69F14A9B9D46A /* AgentsModel.swift in Sources */,
@@ -1333,6 +1349,9 @@
 				0F8B4851F0A8E3832FF629A5 /* ApprovalsView.swift in Sources */,
 				6B2670298B8143D54CCD9E3E /* CodeScannerPanel.swift in Sources */,
 				609072B00CF0B945807B0E6A /* CodeViews.swift in Sources */,
+				797FDC86A6CDC859EF8FD8D9 /* ConnectVaultFlowView.swift in Sources */,
+				C0A17E5D2B9F4E6A8C013D72 /* ConnectRequestsModel.swift in Sources */,
+				C0A17E5D2B9F4E6A8C013D78 /* WatchRequestsSetup.swift in Sources */,
 				C75F905D2E169F09022BA2A5 /* CoverPolicy.swift in Sources */,
 				142FD425EE8AE3FDADFDA131 /* CredentialExchangeModel.swift in Sources */,
 				2E32DF09D768D97DC6730172 /* CredentialExchangeView.swift in Sources */,
@@ -1490,6 +1509,7 @@
 				2FE1582C73F5CA476E799D7A /* ConnectView.swift in Sources */,
 				19659FEE50E1CD04F1B9383F /* ConnectedView.swift in Sources */,
 				3CB47873C5153E7861A72035 /* ConnectingView.swift in Sources */,
+				C0A17E5D2B9F4E6A8C013D76 /* AskingMacView.swift in Sources */,
 				88E00BF627180EAA528C5754 /* ExactIdentitiesView.swift in Sources */,
 				A9B284036D0D3D920DEC80B9 /* FactView.swift in Sources */,
 				49F591FEC1C53F9A716A42B6 /* KeychainWatchAnswerKeys.swift in Sources */,

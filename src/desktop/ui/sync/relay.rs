@@ -22,7 +22,9 @@
 //!
 //! "Turn on" keeps the relay state under a name of its own ([`STAGED`]) until the relay
 //! answered: a folder sync of the vault goes on until then, and stays when the relay
-//! refuses.
+//! refuses. A change from a folder to Apassy Connect is stricter, as in the Mac app: it
+//! takes the changes in the folder first, waits for the confirmed backup, and saves the
+//! new place in one step ([`DesktopApp::relay_change_to_connect`]).
 //!
 //! The link of "Add a Device…", a typed team code, and a pasted link for a vault of this
 //! Mac stay in memory only while their sheet is open. A lock drops them. The team code
@@ -59,6 +61,7 @@ use crate::desktop::{DesktopApp, Place};
 #[cfg(test)]
 use crate::host::devices::sync_words::connect_words;
 use crate::host::devices::sync_words::{self, problem, sentence};
+use crate::host::sync::controls::{self, ConnectCopy, CopyError, FolderTaken, Stage, Target};
 use crate::questions::device_link::{LinkedDeviceKind, shown_link_name, split_linked_device_name};
 use crate::questions::{QuestionsClient, TeamDevice};
 use crate::sync::{
@@ -99,6 +102,9 @@ const RECEIPTS_EVERY: Duration = Duration::from_secs(15);
 const QUIT_WAIT: Duration = Duration::from_secs(3);
 /// A relay call whose thread ended without an answer.
 const LOST: &str = "The relay call ended without an answer. Try again.";
+/// A pasted link names a vault store of the Connect account, but the vault syncs through a
+/// folder: only [`DesktopApp::relay_change_to_connect`] takes a vault out of its folder.
+const CONNECT_LINK_IN_FOLDER: &str = "This link is for a vault on Apassy Connect, and this vault syncs through a folder. Choose “Apassy Connect” here instead: it takes the changes in the folder first and waits for a backup. Folder sync stays on.";
 /// A cancel of a link that the relay did not hear.
 const NOT_CANCELLED: &str = concat!(
     "The relay did not hear that this ",
@@ -330,9 +336,22 @@ struct TurnedOn {
     refused: Option<String>,
 }
 
+/// The answer of a change from a folder to Apassy Connect
+/// ([`DesktopApp::relay_change_to_connect`]). The folder is still the place of the vault.
+struct ConnectChange {
+    target: Target,
+    /// The new sync state. Dropped, it leaves no file.
+    stage: Stage,
+    name: String,
+    /// What the sync with the folder and the push did, also before an error.
+    done: Vec<SyncOutcome>,
+    result: Result<(ConnectCopy, FolderTaken), String>,
+}
+
 /// The answer of a relay call of the owner.
 enum Reply {
     TurnedOn(Box<TurnedOn>),
+    ChangedToConnect(Box<ConnectChange>),
     Link(Result<LinkCode, SyncError>),
     Links(Result<Vec<PendingLink>, SyncError>),
     Handoff {
@@ -1211,6 +1230,52 @@ fn enable_error(error: SyncError, vault: &str, folder: bool, node: bool) -> Stri
     }
 }
 
+/// The vault syncs through Apassy Connect now; `outcome` is that of its first push.
+fn connect_on_text(name: &str, outcome: &SyncOutcome) -> String {
+    if outcome.merge.is_some() {
+        format!(
+            concat!(
+                "“{name}” syncs through Apassy Connect and merged with the copy of your other ",
+                crate::computer!(),
+                ". No link code was needed."
+            ),
+            name = name
+        )
+    } else {
+        format!(
+            "“{name}” syncs through Apassy Connect. Your other devices of the account get it in Settings › Vault › Sync › Apassy Connect, without a link code."
+        )
+    }
+}
+
+/// Take the changes in the folder of `target`, then make its copy at Connect with a
+/// confirmed backup. The sync op lock is held only for the folder, never while the account
+/// is locked or Connect answers, so the worker can sync the folder in that time:
+/// [`controls::commit_from_folder`] compares the file with the [`FolderTaken`] of this call.
+fn copy_folder_vault(
+    target: &Target,
+    relay: &RelaySync,
+    account: &Mutex<Option<crate::connect::ConnectAccount>>,
+    op: &Mutex<()>,
+    name: &str,
+    done: &mut Vec<SyncOutcome>,
+) -> Result<(ConnectCopy, FolderTaken), CopyError> {
+    let slot = target.slot();
+    let accept = |vault: &Vault| target.accept(vault);
+    let taken = {
+        let folder = target
+            .old_folder()
+            .and_then(|folder| folder.ok_or_else(controls::changed))
+            .map_err(CopyError::Unsafe)?;
+        let _op = lock(op);
+        controls::take_folder_changes(folder, slot, accept, done).map_err(CopyError::Unsafe)?
+    };
+    let mut account = lock(account);
+    let copy =
+        controls::enable_connect_copy(relay, slot, accept, account.as_mut(), name, true, done)?;
+    Ok((copy, taken))
+}
+
 /// Why the device of this Mac stays on the relay after "Turn off".
 fn kept_reason(error: SyncError) -> String {
     match error {
@@ -1594,6 +1659,7 @@ impl DesktopApp {
     fn relay_apply(&mut self, id: &str, reply: Reply) {
         match reply {
             Reply::TurnedOn(turned_on) => self.relay_turned_on(id, *turned_on),
+            Reply::ChangedToConnect(change) => self.relay_changed_to_connect(id, *change),
             Reply::Link(result) => {
                 if let Some(add) = self.sync.relay.add.as_mut().filter(|add| add.id == id) {
                     match result {
@@ -2068,19 +2134,8 @@ impl DesktopApp {
                     )
                 } else if connect && joined {
                     format!("“{name}” syncs through Apassy Connect and merged with the copy there.")
-                } else if connect && report.outcome.merge.is_some() {
-                    format!(
-                        concat!(
-                            "“{name}” syncs through Apassy Connect and merged with the copy of your other ",
-                            crate::computer!(),
-                            ". No link code was needed."
-                        ),
-                        name = name
-                    )
                 } else if connect {
-                    format!(
-                        "“{name}” syncs through Apassy Connect. Your other devices of the account get it in Settings › Vault › Sync › Apassy Connect, without a link code."
-                    )
+                    connect_on_text(name, &report.outcome)
                 } else if joined {
                     format!(
                         "“{name}” syncs through the Apassy relay and merged with the relay copy."
@@ -2466,6 +2521,9 @@ impl DesktopApp {
         } else {
             entry
         };
+        if entry.sync.as_ref().is_some_and(|link| !link.is_relay()) {
+            return self.relay_change_to_connect(entry, &url, account.account);
+        }
         let relay = self.relay_staged(&entry, &url);
         let before = entry.sync.clone();
         let slot = self.relay_slot();
@@ -2473,18 +2531,25 @@ impl DesktopApp {
         let job = relay.clone();
         self.relay_spawn_with(id, Job::TurnOn, Some(relay.clone()), move || {
             let mut guard = lock(&account.account);
-            let (result, refused) = match crate::host::sync::controls::enable_connect_copy(
+            // The vault leaves no folder here, so no backup is waited for.
+            let (result, refused) = match controls::enable_connect_copy(
                 &relay,
                 &slot,
                 same_file(&relay),
                 guard.as_mut(),
                 &name,
+                false,
+                &mut Vec::new(),
             ) {
-                Ok(report) => (Ok(report.enable), None),
-                Err(crate::sync::StoreError::Sync(error)) => (Err(error), None),
-                Err(other) => (
+                Ok(copy) => (Ok(copy.enable), None),
+                Err(CopyError::Store(crate::sync::StoreError::Sync(error))) => (Err(error), None),
+                Err(CopyError::Store(other)) => (
                     Err(SyncError::Relay(RelayRefusal::Error)),
                     Some(other.to_string()),
+                ),
+                Err(CopyError::Unsafe(error)) => (
+                    Err(SyncError::Relay(RelayRefusal::Error)),
+                    Some(error.message),
                 ),
             };
             drop(guard);
@@ -2501,6 +2566,83 @@ impl DesktopApp {
             }))
         });
         Ok(())
+    }
+
+    /// [`Self::relay_enable_connect`] for the vault `entry` that syncs through a folder. The
+    /// steps are those of the Mac app ([`controls`]): the folder stays the place of the
+    /// vault until its changes are here and Connect confirmed the backup of the push.
+    fn relay_change_to_connect(
+        &mut self,
+        entry: VaultEntry,
+        url: &RelayUrl,
+        account: crate::connect::AccountSlot,
+    ) -> Result<(), String> {
+        let target = Target::read(&self.host, &entry.id).map_err(|error| error.message)?;
+        let stage = Stage::new(&target).map_err(|error| error.message)?;
+        let relay = stage.relay(&target, url.as_str());
+        let op = self.host.sync.worker.op_lock();
+        let VaultEntry { id, name, .. } = entry;
+        self.relay_spawn_with(&id, Job::TurnOn, Some(relay.clone()), move || {
+            let mut done = Vec::new();
+            let result = copy_folder_vault(&target, &relay, &account, &op, &name, &mut done)
+                .map_err(|error| match error {
+                    CopyError::Unsafe(error) => error.message,
+                    CopyError::Store(crate::sync::StoreError::Sync(error)) => {
+                        enable_error(error, &name, true, false)
+                    }
+                    CopyError::Store(other) => format!("{other} Folder sync stays on."),
+                });
+            relay.forget();
+            Reply::ChangedToConnect(Box::new(ConnectChange {
+                target,
+                stage,
+                name,
+                done,
+                result,
+            }))
+        });
+        Ok(())
+    }
+
+    /// The answer of [`Self::relay_change_to_connect`]: save the new place, only for the
+    /// same vault session, folder, and account, and only when the synced file did not change
+    /// since the copy. After an error the folder sync is as before.
+    fn relay_changed_to_connect(&mut self, id: &str, change: ConnectChange) {
+        let ConnectChange {
+            target,
+            stage,
+            name,
+            done,
+            result,
+        } = change;
+        for outcome in &done {
+            self.sync_note_merge(id, outcome);
+        }
+        let saved = result.and_then(|(copy, taken)| {
+            let text = connect_on_text(&name, &copy.enable.outcome);
+            let target = target.clone().with_account_key(copy.account_key);
+            let link = copy.enable.link;
+            // This checks the session, the setting, the account and the file, and saves,
+            // under one hold of the sync op lock.
+            controls::commit_from_folder(&mut self.host, &target, &taken, link, stage)
+                .map(|()| text)
+                .map_err(|error| error.message)
+        });
+        match saved {
+            Ok(text) => {
+                self.relay_share_connect();
+                self.sync_refresh();
+                self.sync.relay.team_code.zeroize();
+                self.sync.relay.pair_input.zeroize();
+                self.relay_close_sheet(id, |sheet| matches!(sheet, SyncSheet::RelaySetup { .. }));
+                self.set_ok(text);
+            }
+            Err(text) => {
+                controls::drop_unused_store_row_in(&self.host, &target);
+                self.sync_refresh();
+                self.set_err(text);
+            }
+        }
     }
 
     /// Whether this Mac can sync through Apassy Connect now: an account that is signed
@@ -2933,6 +3075,12 @@ impl DesktopApp {
                 "Relay sync of this vault is turning on or off. Try again when it is done."
                     .to_owned(),
             );
+        }
+        // Checked here, also for the step that asks for a passphrase: the vault can have
+        // got its folder after the link was sent.
+        if self.sync.relay.store_join && entry.sync.as_ref().is_some_and(|link| !link.is_relay()) {
+            self.relay_end_joined(joined);
+            return Err(CONNECT_LINK_IN_FOLDER.to_owned());
         }
         // The address of the confirmed device, with the pin of a pinned link.
         let relay = self.relay_staged(&entry, joined.member().url());
@@ -7631,3 +7779,6 @@ mod departed_tests {
         assert!(refused_copy(&UiStatus::from_error(SyncError::ForkedCopy)));
     }
 }
+
+#[cfg(test)]
+mod folder_change_tests;

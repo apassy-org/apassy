@@ -9,8 +9,8 @@
 //! the [`AccountSigner`] in memory, erased on drop. It never goes into a sync copy, a log,
 //! or a request: Connect sees only the public key.
 //!
-//! The key signs **only** messages that begin with one of the twelve ECDSA tags of
-//! sections 5 and 16 ([`SIGNING_TAGS`]), each followed by its separator (`0x00`, or `\n` for the
+//! The key signs **only** messages that begin with one of the thirteen ECDSA tags of
+//! sections 5 and 16 and of connect-requests-v1 ([`SIGNING_TAGS`]), each followed by its separator (`0x00`, or `\n` for the
 //! head of relay-sync-v1 section 8). It refuses any other message, also the tags of the
 //! free Connect (`apassy-relay connect v1`) and of the entitlement token, which only
 //! Connect signs.
@@ -67,9 +67,14 @@ pub const SHARE_LIST_TAG: &str = "apassy-connect share-list v1";
 /// `POST /v1/account/peers/join`: the device of another account that answers a share code.
 pub const PEER_JOIN_TAG: &str = "apassy-connect peer-join v1";
 
-/// The twelve tags that the account device key signs (sections 5 and 16), and nothing
-/// else.
-pub const SIGNING_TAGS: [&str; 12] = [
+/// The records of connect-requests-v1: a device that asks for the requests of a vault, and
+/// the Mac that names their route (`crate::relay::requests`). They go through the vault
+/// only, never to Connect.
+pub const REQUESTS_TAG: &str = "apassy-connect requests v1";
+
+/// The thirteen tags that the account device key signs (sections 5 and 16, and
+/// connect-requests-v1), and nothing else.
+pub const SIGNING_TAGS: [&str; 13] = [
     ACCOUNT_TAG,
     SIGN_IN_TAG,
     JOIN_TAG,
@@ -82,6 +87,7 @@ pub const SIGNING_TAGS: [&str; 12] = [
     SYNC_HEAD_TAG,
     SHARE_LIST_TAG,
     PEER_JOIN_TAG,
+    REQUESTS_TAG,
 ];
 
 /// Whether `message` begins with an allowed tag and its separator.
@@ -815,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_twelve_tags_are_signed() {
+    fn only_the_thirteen_tags_are_signed() {
         let store = MemoryKeyStore::new();
         let signer = AccountSigner::open_or_create(&store).unwrap();
         let origin = "https://connect.example.test";
@@ -864,6 +870,7 @@ mod tests {
             signer
                 .sign_peer_join(origin, account, "K6tgKp", "acc_m3n5p7q2rb", "K6tgKp")
                 .unwrap(),
+            signer.sign(b"apassy-connect requests v1\0ask\0{}").unwrap(),
         ] {
             assert!(signature.len() <= 72);
         }
@@ -880,6 +887,8 @@ mod tests {
             b"apassy-connect share-safety v1\0words".to_vec(),
             b"apassy-connect share-link v1\0code".to_vec(),
             b"apassy-connect share-list v1".to_vec(),
+            b"apassy-connect requests v1".to_vec(),
+            b"apassy-connect requests-key v1\0ask".to_vec(),
             b"apassy-connect join-cancel v1".to_vec(),
             b"apassy-connect account v1".to_vec(),
             b"apassy-connect account v1x\0origin".to_vec(),

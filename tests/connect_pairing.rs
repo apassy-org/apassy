@@ -383,6 +383,167 @@ fn a_code_with_both_routes_pairs_an_iphone_through_the_dial() {
     assert_eq!(question.nonce, card.nonce);
 }
 
+/// Connect-requests-v1: an iPhone of the account asks through the vault, the Mac adds its exact
+/// key to the team on its node, and the iPhone reaches the node through the dial and reads a
+/// question. No code goes from one device to the other, and no other team is made.
+#[test]
+fn an_account_iphone_joins_without_a_code_and_reads_through_the_dial() {
+    use apassy::connect::AccountSigner;
+    use apassy::relay::requests::{
+        Account, SignedOffer, ask_key, existing_device, open_asks, publish_route, take_route,
+        write_ask,
+    };
+    use apassy::sync::{RelayMember, membership_relay_url};
+    use apassy::vault::TrustedDeviceKind;
+
+    let root = TempDir::new().expect("dir");
+    let node = node();
+    let membership =
+        new_questions_team_at(&mac_url(&node), &node.relay.team_code(), "Personal", "Mac")
+            .expect("node team");
+    let mut mac_vault = mac_vault(&root, &membership);
+    let mac = QuestionsClient::from_membership(&membership).expect("client");
+    let signer = || AccountSigner::with_key(DeviceKey::generate().expect("key"));
+    let (mac_signer, phone_signer) = (signer(), signer());
+    let account = Account {
+        origin: apassy::connect::configured_origin()
+            .trim_end_matches('/')
+            .to_owned(),
+        account_id: "acc_k7m2q4x3ca".to_owned(),
+        known: vec![
+            mac_signer.public_key().to_vec(),
+            phone_signer.public_key().to_vec(),
+        ],
+    };
+
+    // The copy of the vault on the iPhone. The test carries the rows that a sync would.
+    let mut phone_vault =
+        Vault::create(&root.path().join("phone.db"), PASS).expect("create the copy");
+    phone_vault.unlock(PASS).expect("unlock");
+    let identity = mac_vault.sync_identity().expect("identity").vault_id;
+    phone_vault
+        .adopt_replica_identity(&identity)
+        .expect("the same vault");
+
+    // The iPhone asks.
+    let answer = DeviceKey::generate().expect("answer key");
+    let key = ask_key(&mut phone_vault, &account.origin).expect("key");
+    let offer = SignedOffer::new(
+        TrustedDeviceKind::Iphone,
+        IPHONE,
+        &key,
+        Some(answer.public_key()),
+        now(),
+    )
+    .expect("offer");
+    write_ask(&mut phone_vault, &account, &phone_signer, &offer, now()).expect("ask");
+    for (name, value) in phone_vault
+        .requests_records("requests-ask-v1:")
+        .expect("asks")
+    {
+        mac_vault
+            .write_requests_record(&format!("requests-ask-v1:{name}"), &value)
+            .expect("carry");
+    }
+
+    // The Mac: exactly these keys, and a second try adds no second device.
+    let ask = open_asks(&mac_vault, &account, now())
+        .expect("asks")
+        .pop()
+        .expect("one ask");
+    assert_eq!(ask.offer.sign_key, key.public_key());
+    assert_eq!(existing_device(&mac_vault, &ask.offer).expect("row"), None);
+    let name = link_device_name(IPHONE, answer.public_key()).expect("name");
+    let number = mac.enroll_key(&name, &ask.offer.sign_key).expect("enroll");
+    assert_eq!(
+        mac.enroll_key(&name, &ask.offer.sign_key).expect("again"),
+        number
+    );
+    assert_eq!(node.relay.devices().len(), 2);
+    register_linked_device(
+        &mut mac_vault,
+        mac.team_id(),
+        number,
+        &name,
+        &ask.offer.sign_key,
+    )
+    .expect("register")
+    .expect("a row");
+    let mut shared = membership;
+    shared.alt = vec![route().text()];
+    publish_route(&mut mac_vault, &account, &mac_signer, &shared, now()).expect("route");
+
+    // The sync back.
+    phone_vault
+        .set_questions_team(mac.team_id())
+        .expect("the team");
+    for device in mac_vault.trusted_devices().expect("rows") {
+        phone_vault
+            .register_trusted_device(
+                &device.uuid,
+                &device.name,
+                device.kind,
+                &device.sign_key,
+                device.answer_key.as_deref(),
+            )
+            .expect("row");
+        phone_vault
+            .set_trusted_device_relay_id(
+                &device.uuid,
+                mac.team_id(),
+                device.relay_devices[mac.team_id()],
+            )
+            .expect("number");
+    }
+    let route_record = mac_vault
+        .read_vault_secret("requests-team-v1")
+        .expect("read")
+        .expect("the route");
+    phone_vault
+        .write_requests_record("requests-team-v1", &route_record)
+        .expect("carry");
+
+    // The iPhone takes the route and reads through the dial.
+    assert!(take_route(&mut phone_vault, &account, now()).expect("take"));
+    let member = questions_membership(&phone_vault)
+        .expect("read")
+        .expect("a membership");
+    assert_eq!(member.device_id, number);
+    assert_eq!(member.pin, Some(node.pin.text()));
+    let dialer = Arc::new(Dialer {
+        front: node.front,
+        dials: AtomicUsize::new(0),
+        reached: Mutex::new(Vec::new()),
+    });
+    let url = membership_relay_url(&member)
+        .expect("address")
+        .with_dialer(Arc::clone(&dialer) as Arc<dyn TunnelDialer>);
+    let phone = QuestionsClient::from_member(
+        RelayMember::with_url(
+            url,
+            &member.team_id,
+            member.device_id,
+            member.key_pkcs8.clone(),
+        )
+        .expect("member"),
+    );
+    let question_key = mac_vault.question_key().expect("read").expect("key");
+    let qid = new_qid().expect("qid");
+    let card = sealed(&question_key, b"synthetic card");
+    mac.post_question(&qid, "member", now() + 300, &card)
+        .expect("post");
+    let listed = phone
+        .list(0, Duration::ZERO)
+        .expect("list through the dial");
+    assert!(
+        listed
+            .questions
+            .iter()
+            .any(|question| question.qid == qid && question.ciphertext == card.ciphertext)
+    );
+    assert!(dialer.dials.load(Ordering::SeqCst) > 0, "through the dial");
+}
+
 /// Plan s7 section 5 and unit M5: "Move Approvals to Connect". After the iPhone paired
 /// through the code with the route, the vault asks through the node team while the
 /// hosted membership and its devices stay; they leave the hosted relay only after the
@@ -472,4 +633,172 @@ fn the_move_to_connect_retires_the_hosted_path_only_after_the_first_round_trip()
         matches!(refused, QuestionsError::Removed),
         "the next request: {refused:?}"
     );
+}
+
+/// Connect-requests-v1: the owner allowed a MacBook once on the first Mac. With the first Mac
+/// away, the MacBook asks through its own node, and an iPhone reads and answers there with the
+/// key that it has already.
+#[test]
+fn a_second_mac_serves_its_own_requests_while_the_first_one_is_away() {
+    use apassy::connect::AccountSigner;
+    use apassy::relay::requests::{Account, mac_queues, publish_queue, queue_recipients};
+    use apassy::vault::{MembershipPurpose, TrustedDeviceKind};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const MINI: &str = "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d";
+    const BOOK: &str = "1c8f6d4b-0e2a-4b3c-9d7e-5f1a2b3c4d5e";
+    const PHONE: &str = "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
+    let root = TempDir::new().expect("dir");
+    let (mini, book) = (node(), node());
+    let team = |node: &Node, name: &str| {
+        new_questions_team_at(&mac_url(node), &node.relay.team_code(), "Personal", name)
+            .expect("node team")
+    };
+    // The team on the node of the MacBook has the relay key that the first Mac allowed.
+    let shared = team(&mini, "Mac mini");
+    let mut own = team(&book, "MacBook");
+    own.purposes = BTreeSet::from([MembershipPurpose::RequestsMac]);
+    let (phone_key, answer) = (
+        DeviceKey::generate().expect("key"),
+        DeviceKey::generate().expect("key"),
+    );
+    let mini_client = QuestionsClient::from_membership(&shared).expect("client");
+    let book_number = mini_client
+        .enroll_key("MacBook", &own.public_key)
+        .expect("the MacBook");
+    let phone_name = link_device_name(IPHONE, answer.public_key()).expect("name");
+    let phone_number = mini_client
+        .enroll_key(&phone_name, phone_key.public_key())
+        .expect("the iPhone");
+    mini_client.close();
+
+    // The rows that a sync gives both devices, and the membership that each took.
+    let open = |name: &str, identity: Option<&str>, key: &DeviceKey, number: u64| {
+        let mut vault = Vault::create(&root.path().join(name), PASS).expect("create");
+        vault.unlock(PASS).expect("unlock");
+        if let Some(identity) = identity {
+            vault
+                .adopt_replica_identity(identity)
+                .expect("the same vault");
+        }
+        for (uuid, name, kind, sign, answer, number) in [
+            (
+                MINI,
+                "Mac mini",
+                TrustedDeviceKind::Mac,
+                shared.public_key.as_slice(),
+                None,
+                shared.device_id,
+            ),
+            (
+                BOOK,
+                "MacBook",
+                TrustedDeviceKind::Mac,
+                own.public_key.as_slice(),
+                None,
+                book_number,
+            ),
+            (
+                PHONE,
+                IPHONE,
+                TrustedDeviceKind::Iphone,
+                phone_key.public_key(),
+                Some(answer.public_key()),
+                phone_number,
+            ),
+        ] {
+            vault
+                .register_trusted_device(uuid, name, kind, sign, answer)
+                .expect("row");
+            vault
+                .set_trusted_device_relay_id(uuid, &shared.team_id, number)
+                .expect("number");
+        }
+        vault.set_questions_team(&shared.team_id).expect("team");
+        vault
+            .add_relay_membership(&RelayMembership {
+                team_id: shared.team_id.clone(),
+                relay_url: shared.relay_url.clone(),
+                device_id: number,
+                public_key: key.public_key().to_vec(),
+                key_pkcs8: key.pkcs8().expect("key").clone(),
+                purposes: BTreeSet::from([MembershipPurpose::Questions]),
+                created_at: 0,
+                pin: shared.pin.clone(),
+                alt: shared.alt.clone(),
+            })
+            .expect("membership");
+        vault
+    };
+    let book_key = DeviceKey::from_pkcs8(own.key_pkcs8.clone()).expect("key");
+    let mut book_vault = open("book.db", None, &book_key, book_number);
+    let identity = book_vault.sync_identity().expect("identity").vault_id;
+    let mut phone_vault = open("phone.db", Some(&identity), &phone_key, phone_number);
+    drop(mini);
+
+    // The MacBook adds the devices that the first Mac allowed, and names its queue.
+    book_vault.add_relay_membership(&own).expect("own queue");
+    let book_client = QuestionsClient::from_membership(&own).expect("client");
+    let mut numbers = BTreeMap::new();
+    for device in queue_recipients(&book_vault).expect("recipients") {
+        let number = book_client
+            .enroll_key(&device.name, &device.sign_key)
+            .expect("enroll");
+        numbers.insert(device.sign_key, number);
+    }
+    assert_eq!(numbers.len(), 2);
+    let signer = AccountSigner::with_key(DeviceKey::generate().expect("key"));
+    let account = Account {
+        origin: apassy::connect::configured_origin()
+            .trim_end_matches('/')
+            .to_owned(),
+        account_id: "acc_k7m2q4x3ca".to_owned(),
+        known: vec![signer.public_key().to_vec()],
+    };
+    own.alt.push(route().text());
+    publish_queue(&mut book_vault, &account, &signer, &own, &numbers, now()).expect("publish");
+    let asks = questions_membership(&book_vault)
+        .expect("read")
+        .expect("a membership");
+    assert_eq!(asks.team_id, own.team_id);
+
+    for (name, value) in book_vault
+        .requests_records("requests-mac-v1:")
+        .expect("the record")
+    {
+        phone_vault
+            .write_requests_record(&format!("requests-mac-v1:{name}"), &value)
+            .expect("carry");
+    }
+    let queues = mac_queues(&phone_vault, &account, now()).expect("queues");
+    assert_eq!(queues.len(), 1);
+    assert_eq!(queues[0].mac.uuid, BOOK);
+    let phone = QuestionsClient::from_membership(&queues[0].membership).expect("client");
+    let key = QuestionKey::from_bytes([7; 32]);
+    let qid = new_qid().expect("qid");
+    let card = sealed(&key, b"synthetic card");
+    book_client
+        .post_question(&qid, "member", now() + 300, &card)
+        .expect("post");
+    let listed = phone.list(0, Duration::ZERO).expect("list");
+    let question = listed
+        .questions
+        .iter()
+        .find(|question| question.qid == qid)
+        .expect("the question of the MacBook");
+    assert_eq!(
+        queues[0].mac.relay_devices.get(&own.team_id),
+        Some(&question.from_device_id)
+    );
+    phone
+        .post_answer(&qid, &sealed(&key, b"synthetic answer"))
+        .expect("answer");
+    let answers = book_client
+        .answers(&qid, 0, Duration::ZERO)
+        .expect("answers");
+    let from = book_vault
+        .trusted_device_by_relay_id(&own.team_id, answers.answers[0].device_id)
+        .expect("read")
+        .expect("a device of the queue");
+    assert_eq!(from.uuid, PHONE);
 }

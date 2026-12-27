@@ -116,15 +116,29 @@ pub enum MembershipPurpose {
     Questions,
     /// A shared vault (V3).
     Share,
+    /// The key of this device that waits for a Mac to allow its requests (contract
+    /// connect-requests-v1 section 3). It is in no relay team yet: the row names
+    /// [`REQUESTS_ASK_TEAM`], and no relay call uses it.
+    RequestsAsk,
+    /// The team of this Mac's own requests on its own node, beside the questions team that
+    /// another Mac holds (connect-requests-v1). It has the key of the membership in that
+    /// team. It is never the questions team of the vault, and no move sees it.
+    RequestsMac,
 }
 
+/// The team ID of a membership with the purpose `requests-ask`: a placeholder of the
+/// right form, never a team of a relay.
+pub const REQUESTS_ASK_TEAM: &str = "t_requestask";
+
 impl MembershipPurpose {
-    /// The stored name: `sync`, `questions`, or `share`.
+    /// The stored name: `sync`, `questions`, `share`, `requests-ask`, or `requests-mac`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sync => "sync",
             Self::Questions => "questions",
             Self::Share => "share",
+            Self::RequestsAsk => "requests-ask",
+            Self::RequestsMac => "requests-mac",
         }
     }
 
@@ -133,6 +147,8 @@ impl MembershipPurpose {
             "sync" => Some(Self::Sync),
             "questions" => Some(Self::Questions),
             "share" => Some(Self::Share),
+            "requests-ask" => Some(Self::RequestsAsk),
+            "requests-mac" => Some(Self::RequestsMac),
             _ => None,
         }
     }
@@ -384,7 +400,10 @@ pub(super) fn delete_removed_membership(conn: &Connection, public_key: &[u8]) ->
 
 /// Insert the new `membership`, inside the caller's transaction, with the checks of
 /// [`Vault::add_relay_membership`].
-fn insert_membership(conn: &Connection, membership: &RelayMembership) -> VaultResult<()> {
+pub(super) fn insert_membership(
+    conn: &Connection,
+    membership: &RelayMembership,
+) -> VaultResult<()> {
     if !membership.is_valid() || membership.purposes.is_empty() {
         return Err(err(VaultErrorKind::InvalidInput));
     }
@@ -676,7 +695,9 @@ fn require_item(conn: &Connection, item: i64) -> VaultResult<()> {
 impl Vault {
     // ---- Trusted devices ----
 
-    /// The trusted devices that are not removed, by registration time, name, and UUID.
+    /// The trusted devices that are not removed, by registration time, name, and UUID. On a
+    /// Mac with its own requests queue each one also has its number there
+    /// ([`Vault::add_own_queue_numbers`]).
     pub fn trusted_devices(&self) -> VaultResult<Vec<TrustedDevice>> {
         let conn = self.conn_ref()?;
         let mut stmt = conn
@@ -690,12 +711,52 @@ impl Vault {
         for row in rows {
             out.push(row.map_err(storage)?.into_device()?);
         }
+        self.add_own_queue_numbers(&mut out);
         Ok(out)
     }
 
     /// The trusted device `uuid`, or `None` when it is not registered or was removed.
     pub fn trusted_device(&self, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
-        live_device(self.conn_ref()?, uuid)
+        let mut found = live_device(self.conn_ref()?, uuid)?;
+        self.add_own_queue_numbers(found.as_mut_slice());
+        Ok(found)
+    }
+
+    /// Fill in the numbers of `devices` in the team of this Mac's own requests queue. They are
+    /// in this Mac's own record and never in the synced rows: two Macs that wrote the same
+    /// row would lose one of the two changes. Only a record that this Mac's relay key signed
+    /// counts; without one no device has a number there, and no answer counts.
+    fn add_own_queue_numbers(&self, devices: &mut [TrustedDevice]) {
+        let Ok(Some(own)) = crate::relay::requests::own_queue(self) else {
+            return;
+        };
+        for device in devices {
+            if let Some(number) = own.numbers.get(&device.sign_key) {
+                device
+                    .relay_devices
+                    .insert(own.membership.team_id.clone(), *number);
+            }
+        }
+    }
+
+    /// The UUID of the live Mac with the relay key `key`; `None` also when two rows have it.
+    pub(crate) fn live_mac_uuid(&self, key: &[u8]) -> VaultResult<Option<String>> {
+        let mut stmt = self
+            .conn_ref()?
+            .prepare(
+                "SELECT uuid FROM trusted_device
+                 WHERE deleted_at IS NULL AND kind = ?1 AND sign_key = ?2 LIMIT 2",
+            )
+            .map_err(storage)?;
+        let found = stmt
+            .query_map(
+                rusqlite::params![TrustedDeviceKind::Mac.as_str(), key],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(<[String; 1]>::try_from(found).ok().map(|[uuid]| uuid))
     }
 
     /// Whether `key` (a relay key or an answer key) belongs to a removed device. Such a
@@ -925,6 +986,46 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         delete_removed_membership(&tx, removed_key)?;
+        insert_membership(&tx, membership)?;
+        tx.commit().map_err(storage)
+    }
+
+    /// Put this device into the questions team of `membership` with a key that the vault holds
+    /// already (connect-requests-v1 section 6): the key that waits, or the key of its
+    /// membership in `old_team`. In one transaction the waiting row goes, `old_team` loses the
+    /// purpose `questions` (a questions-only row goes), and the new row comes.
+    /// `InvalidInput`: no such row holds exactly this key.
+    pub(crate) fn take_requests_membership(
+        &mut self,
+        old_team: Option<&str>,
+        membership: &RelayMembership,
+    ) -> VaultResult<()> {
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut held = false;
+        for team in [Some(REQUESTS_ASK_TEAM), old_team].into_iter().flatten() {
+            let Some(mut row) = load_memberships(&tx, Some(team))?.pop() else {
+                continue;
+            };
+            held |=
+                row.public_key == membership.public_key && row.key_pkcs8 == membership.key_pkcs8;
+            row.purposes.remove(&MembershipPurpose::Questions);
+            row.purposes.remove(&MembershipPurpose::RequestsAsk);
+            if row.purposes.is_empty() {
+                tx.execute("DELETE FROM relay_membership WHERE team_id = ?1", [team])
+            } else {
+                tx.execute(
+                    "UPDATE relay_membership SET purposes = ?1 WHERE team_id = ?2",
+                    (purposes_json(&row.purposes), team),
+                )
+            }
+            .map_err(storage)?;
+        }
+        if !held || key_removed(&tx, &membership.public_key)? {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
         insert_membership(&tx, membership)?;
         tx.commit().map_err(storage)
     }
