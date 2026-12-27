@@ -391,14 +391,28 @@ macOS uses two test groups. Linux uses four.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
 A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
 A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-app`.
-A run of a draft pull request uses only these two, when they apply, and so records no evidence for main (below).
+When both app jobs run, the six jobs need at most five Macs at once.
+The short `extension` check and `macos` take turns within that run.
+This keeps their check results separate. Other workflows can still occupy the available machines.
+The `mac-app` job builds the debug static library for the Swift app. The `macos`
+job builds it only when the app job does not cover it.
+On a draft, the only macOS jobs are `mac-app` and `ios-app` when they apply. This run records no evidence for main (below).
 `extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
-Only a push to `main` or a manual run builds the unsigned release binaries, the fifth macOS job.
+Only a push to `main` or a manual run builds the unsigned release binaries.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
 Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.
 
 Since November 2026 GitHub has had [too few arm64 Macs](https://github.com/orgs/community/discussions/211885): it cancels a job that gets no runner, usually after 15 minutes, with "The job was not acquired by Runner of type hosted even after multiple attempts". From 23 to 24 December 2026, 30 of 100 macOS job attempts here ended this way, each while the account had a free place.
-The workflow `ci-rerun.yml` reruns these jobs, after a failed CI run and every 20 minutes. It acts only when no other job of the run failed or was cancelled, on the newest run of an open pull request or of a push to `main`, and for up to six attempts. It never reruns Release. GitHub may not start Release after an automatic rerun of a `main` run turns green. When Release is missing for a release commit, start it by hand with the `ci_run_id` of that run. To see its decisions without a rerun: `python3 scripts/ci-rerun-unassigned.py --repository apassy-org/apassy --dry-run`.
+The workflow `ci-rerun.yml` checks the newest CI run of each open pull request or push to `main`.
+It runs after CI finishes with a failure or cancellation, with a scheduled check every ten minutes
+in case the event did not fire. It allows up to six attempts. Every unsuccessful job must have
+the GitHub annotation that no runner took it. A test failure, a timeout or a manual cancellation
+stops automatic retries. To inspect the decisions, run
+`python3 scripts/ci-rerun-unassigned.py --repository apassy-org/apassy --dry-run`.
+
+The workflow never reruns Release. GitHub may not start Release after an automatic rerun
+of a `main` run turns green. When Release is missing for a release commit, start it by hand
+with the `ci_run_id` of that run.
 
 The existing `macos` and `linux` checks remain. Release waits for the complete CI workflow to succeed.
 
@@ -422,7 +436,14 @@ Measured on 2026-11-02 with cached dependencies. Before nextest (draft run `4151
 With nextest (draft run `41532251208`, and manual run `41531190255` for macOS): the Linux test groups took 2.7 to 4.5 minutes (about one minute of it the build), the `relay (K)` jobs 2.8 and 4.0 minutes, the `linux` job 2.2 minutes, the `macos` job 3.1 minutes, and the macOS test groups 4.3 and 6.2 minutes.
 
 Rust dependency caches separate the OS, architecture, compiler, Cargo configuration, lockfile, and job group.
-The release build has its own cache. Only pushes to `main` save these caches; pull requests only restore them.
+The release build has its own cache. Only `main` can save shared caches. Pull requests only restore them.
+The separate `ci-ios-cache.yml` workflow builds the Simulator and macOS slices of the
+iPhone core on relevant pushes to `main` when the dependency cache is missing.
+It shares a key with `ios-app` that also identifies the Xcode build, Simulator SDK
+and core build script. Neither CI nor Release waits for the cache workflow.
+After eviction, an SDK update or a missed runner, select **Actions → CI iPhone cache → Run workflow**
+on `main` to rebuild the cache. Other branches skip the job.
+On a cache miss the iPhone job builds from the locked dependencies as usual.
 The advisory job caches the pinned `cargo-audit` executable and refreshes the advisory database on each run.
 On a qualifying main push, test and advisory results are reused as described below.
 
