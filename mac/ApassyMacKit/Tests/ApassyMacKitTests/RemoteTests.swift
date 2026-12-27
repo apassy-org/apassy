@@ -247,6 +247,75 @@ func RemoteConnectSaysWhyInOneLine(
 }
 
 @MainActor
+@Test func RemoteCredentialsConsentIncludesHiddenChangesAndDuplicateIDs() async throws {
+    let fake = await FakeRemote.transport(.onWithAgent)
+    let items = [
+        RemoteCredential(id: 1, name: "Key", kind: .apiKey, chosen: true, fixed: false),
+        RemoteCredential(id: 2, name: "Key", kind: .apiKey, chosen: false, fixed: false),
+        RemoteCredential(id: 3, name: "Key", kind: .login, chosen: false, fixed: false),
+    ]
+    await fake.register(op: "remote_credentials") { fake, _ in
+        try fake.success(RemoteCredentials(seen: "stamp", restricted: true, items: items))
+    }
+    let model = RemoteModel(core: MacCore(transport: fake))
+    defer { model.stop() }
+    await model.reload()
+    model.chooseCredentials(try #require(model.snapshot?.agents.first))
+    let choice = try #require(model.choice)
+    await model.loadCredentials(choice)
+    choice.toggle(items[0])
+    choice.toggle(items[1])
+    choice.search = "something else"
+    #expect(choice.matches.isEmpty)
+    #expect(choice.additions == [items[1]])
+    #expect(choice.removals == [items[0]])
+    #expect(choice.needsItemID(items[0]) && choice.needsItemID(items[1]))
+    #expect(!choice.needsItemID(items[2]))
+}
+
+@MainActor
+@Test func RemoteCredentialsCloseWithdrawsThePassphraseFallback() async throws {
+    let fake = await FakeRemote.transport(.onWithAgent)
+    let model = RemoteModel(core: MacCore(transport: fake), simulated: true)
+    defer { model.stop() }
+    await model.reload()
+    let agent = try #require(model.snapshot?.agents.first)
+    model.chooseCredentials(agent)
+    let choice = try #require(model.choice)
+    await model.loadCredentials(choice)
+    choice.toggle(try #require(choice.matches.first))
+    let saving = Task { await model.saveCredentials(choice) }
+    let touch = try await remoteCheck(model)
+    await model.usePassphrase(checkID: touch.checkID)
+    _ = try await remoteCheck(model, method: .passphrase)
+    model.closeCredentials()
+    #expect(model.ownerCheck == nil && model.choice == nil && !choice.hasList)
+    await saving.value
+    #expect(!model.changing)
+    model.chooseCredentials(agent)
+    let reopened = try #require(model.choice)
+    await model.loadCredentials(reopened)
+    #expect(reopened.wanted.isEmpty)
+}
+
+@MainActor
+@Test func RemoteCredentialsSyncFailureSurvivesFailedReload() async throws {
+    let fake = await FakeRemote.transport(.onWithAgent)
+    let model = RemoteModel(core: MacCore(transport: fake))
+    defer { model.stop() }
+    await model.reload()
+    model.chooseCredentials(try #require(model.snapshot?.agents.first))
+    let choice = try #require(model.choice)
+    await model.loadCredentials(choice)
+    choice.toggle(try #require(choice.matches.first))
+    await fake.register(op: "remote_credentials_save") { fake, _ in try fake.failure("sync_failed", "Saved.") }
+    await fake.register(op: "remote_credentials") { fake, _ in try fake.failure("remote_failed", "Read failed.") }
+    await model.saveCredentials(choice)
+    #expect(!choice.hasList && !choice.loading)
+    #expect(choice.message == "Saved, but the node could not update.")
+}
+
+@MainActor
 @Test func RemoteCredentialsHandleEmptyVaultAndAgentRemoval() async throws {
     let fake = await FakeRemote.transport(.onWithAgent)
     await fake.register(op: "remote_credentials") { fake, _ in

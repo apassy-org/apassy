@@ -28,7 +28,9 @@ private struct RemoteCredentialSheet: View {
                     Tile(icon: "key-round", size: DS.lead).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: DS.s0_5) {
                         Text("Choose Credentials").font(.headline).accessibilityAddTraits(.isHeader)
-                        Text(choice.agent.name).font(.callout).foregroundStyle(R9.mut).lineLimit(1)
+                        Text(choice.agent.name).font(.callout).foregroundStyle(R9.mut)
+                            .lineLimit(model.changing ? nil : 1)
+                            .help(choice.agent.name)
                     }
                     Spacer()
                     if choice.hasList {
@@ -36,7 +38,7 @@ private struct RemoteCredentialSheet: View {
                             .help("Each remote run still needs your approval.")
                     }
                 }
-                if choice.hasList && !choice.empty {
+                if choice.hasList && !choice.empty && !model.changing {
                     TextField("Search credentials", text: $choice.search)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Search credentials")
@@ -44,10 +46,21 @@ private struct RemoteCredentialSheet: View {
                 if let message = choice.message {
                     Text(message).font(.callout).foregroundStyle(R9.bad)
                 }
-                items.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if model.changing && choice.changed {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: DS.s3) {
+                                changes("Add", choice.additions)
+                                changes("Remove", choice.removals)
+                            }
+                        }
+                    } else {
+                        items.disabled(model.changing)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .padding(DS.s5)
-            .disabled(model.changing)
             Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
             footer.padding(.horizontal, DS.s5)
                 .frame(maxWidth: .infinity, minHeight: DS.tray)
@@ -86,23 +99,51 @@ private struct RemoteCredentialSheet: View {
         }
     }
 
+    @ViewBuilder private func changes(_ title: String, _ items: [RemoteCredential]) -> some View {
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: DS.s1) {
+                R9SectionHeader("\(title) · \(items.count)")
+                R9Card {
+                    ForEach(items) { item in
+                        if item.id != items.first?.id { Divider() }
+                        name(item).modifier(RemoteRow())
+                    }
+                }
+            }
+        }
+    }
+
+    private func name(_ item: RemoteCredential) -> some View {
+        HStack(spacing: DS.s2) {
+            Icon(name: item.kind.icon).foregroundStyle(R9.mut).accessibilityHidden(true)
+            Text(item.name).lineLimit(model.changing ? nil : 1).foregroundStyle(R9.fg)
+            if choice.needsItemID(item) {
+                Text("Item ID \(String(item.id))").font(.callout).foregroundStyle(R9.mut).fixedSize()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(label(item))
+    }
+
+    private func label(_ item: RemoteCredential) -> String {
+        let suffix = choice.needsItemID(item) ? ", Item ID \(item.id)" : ""
+        return "\(item.name), \(item.kind.title)\(suffix)"
+    }
+
     private func row(_ item: RemoteCredential) -> some View {
         let detail = item.fixed ? (item.chosen ? "Access set by another rule" : "Not for this agent") : item.kind.title
         return Toggle(isOn: Binding(
             get: { choice.wanted.contains(item.id) },
             set: { value in if choice.wanted.contains(item.id) != value { choice.toggle(item) } }
         )) {
-            HStack(spacing: DS.s2) {
-                Icon(name: item.kind.icon).foregroundStyle(R9.mut)
-                Text(item.name).lineLimit(1).foregroundStyle(R9.fg)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            name(item)
         }
         .toggleStyle(.checkbox)
         .disabled(item.fixed)
         .modifier(RemoteRow())
         .help("\(item.name) · \(detail)")
-        .accessibilityLabel("\(item.name), \(detail)")
+        .accessibilityLabel(item.fixed ? "\(label(item)), \(detail)" : label(item))
     }
 
     @ViewBuilder private var footer: some View {

@@ -9,7 +9,13 @@ public final class RemoteCredentialChoice: Identifiable {
     public fileprivate(set) var loading = true
     public fileprivate(set) var message: String?
     public fileprivate(set) var wanted: Set<UInt64> = []
-    fileprivate var list: RemoteCredentials?
+    private var duplicates: Set<UInt64> = []
+    fileprivate var list: RemoteCredentials? {
+        didSet {
+            let groups = Dictionary(grouping: list?.items ?? []) { "\($0.kind.rawValue):\($0.name)" }
+            duplicates = Set(groups.values.filter { $0.count > 1 }.flatMap { $0.map(\.id) })
+        }
+    }
     fileprivate let unlock: String?
 
     fileprivate init(agent: RemoteSnapshot.Agent, fromSetup: Bool, unlock: String?) {
@@ -28,6 +34,14 @@ public final class RemoteCredentialChoice: Identifiable {
     public var changed: Bool {
         restricted && wanted != Set(list?.items.filter(\.chosen).map(\.id) ?? [])
     }
+    public var additions: [RemoteCredential] {
+        list?.items.filter { !$0.chosen && wanted.contains($0.id) } ?? []
+    }
+    public var removals: [RemoteCredential] {
+        list?.items.filter { $0.chosen && !wanted.contains($0.id) } ?? []
+    }
+
+    public func needsItemID(_ item: RemoteCredential) -> Bool { duplicates.contains(item.id) }
 
     public func toggle(_ item: RemoteCredential) {
         guard restricted, !item.fixed else { return }
@@ -224,9 +238,13 @@ public final class RemoteModel: OwnerCheckHandling {
             case CoreError.notFound: removed(choice)
             case CoreError.changed, CoreError.remoteSyncFailed:
                 choice.clear()
-                choice.message = error as? CoreError == .changed
-                    ? "The list changed. Review it again." : "Saved, but the node could not update."
                 await loadCredentials(choice)
+                guard self.choice === choice else { return }
+                if error as? CoreError == .remoteSyncFailed {
+                    choice.message = CoreError.remoteSyncFailed.userMessage
+                } else if choice.hasList {
+                    choice.message = "The list changed. Review it again."
+                }
             default: choice.message = (error as? CoreError)?.userMessage ?? "Could not save credentials."
             }
         }

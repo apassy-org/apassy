@@ -113,10 +113,31 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     other.observe(FakeRemote.snapshot(.on, agents: [new]), vault: "b")
     #expect(other.step == .choosing, "An agent of another vault must not end the steps.")
     setup.observe(FakeRemote.snapshot(.on, agents: [old, new]), vault: "a")
-    #expect(setup.step == .added(name: "Hermes Agent"))
-    #expect(setup.addedAgent?.id == new.id)
+    #expect(setup.step == .added)
+    #expect(setup.addedAgents == [new])
     setup.observe(FakeRemote.snapshot(.on, agents: [old]), vault: "b")
-    #expect(setup.addedAgent == nil)
+    #expect(setup.addedAgents.isEmpty)
+}
+
+@Test(arguments: [true, false], [true, false])
+func onlineSetupShowsEveryNewAgent(together: Bool, token: Bool) {
+    let old = RemoteSnapshot.Agent(id: 1, name: "Old")
+    let first = RemoteSnapshot.Agent(id: 2, name: "Hermes Agent")
+    let second = RemoteSnapshot.Agent(id: 3, name: "Hermes Agent 2")
+    var setup = OnlineAgentSetup(vault: "a")
+    setup.choose(.hermes)
+    setup.next(FakeRemote.snapshot(.on, agents: [old]))
+    setup.usesToken = token
+    if !together {
+        setup.observe(FakeRemote.snapshot(.on, agents: [old, first]), vault: "a")
+        #expect(setup.addedAgents == [first])
+        #expect(setup.step == (token ? .instructions : .added))
+    }
+    setup.observe(FakeRemote.snapshot(.on, agents: [old, first, second]), vault: "a")
+    #expect(setup.addedAgents == [first, second])
+    #expect(setup.step == (token ? .instructions : .added))
+    setup.observe(FakeRemote.snapshot(.on, agents: [old, second]), vault: "a")
+    #expect(setup.addedAgents == [second])
 }
 
 @Test func onlineSetupKeepsTheStepsOfATokenAfterTheAgentAppears() {
@@ -127,11 +148,11 @@ func onlineSetupUsesAnyRouteWithAnAddress(_ state: FakeRemote.State) {
     // The Terminal command makes the agent before the owner gives the token to the app.
     setup.observe(FakeRemote.snapshot(.on, agents: [.init(id: 9, name: "Hermes Agent")]), vault: "a")
     #expect(setup.step == .instructions)
-    #expect(setup.addedName == "Hermes Agent")
+    #expect(setup.addedAgents.map(\.name) == ["Hermes Agent"])
     setup.observe(FakeRemote.snapshot(.on, agents: [
         .init(id: 9, name: "Hermes Agent"), .init(id: 10, name: "Another agent")
     ]), vault: "a")
-    #expect(setup.addedAgent?.id == 9)
+    #expect(setup.addedAgents.map(\.id) == [9, 10])
     #expect(setup.address == address)
 }
 

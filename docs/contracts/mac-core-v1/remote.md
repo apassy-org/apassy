@@ -92,6 +92,10 @@ It returns only active, unarchived items. Each has `id`, `name`, `kind` (as in t
 No fields, values, usernames or notes are returned. The choice does not make an item eligible
 for the node: its process binding, hosts and the other catalog checks still apply.
 
+Add Agent keeps the IDs present when instructions began. Each new agent has its own
+**Choose Credentials…** button, including later arrivals and agents added while the
+token steps stay open. The app does not infer a single target from arrival order.
+
 `never` stays unselected and fixed. An independent process or connector grant stays fixed.
 The chooser changes only the agent's `only` list, never `always_ask` or any other rule.
 An unrestricted agent (`restricted: false`) has no explicit list to edit: the sheet shows
@@ -99,7 +103,9 @@ the vault visibility read-only and refuses a save rather than silently switching
 Removing the last selected credential keeps a restricted agent restricted.
 
 `seen` is an opaque 64-character fingerprint of the unlock epoch, agent identity, access rules
-and displayed items with their revisions. Send it back unchanged. The save accepts at most
+and displayed items with their revisions. It also covers the environment variable, bound field,
+placeholder hosts, declaration (including provider and environment), restore review, short-lived
+mode and catalog UID. Those details stay in the core. Send `seen` back unchanged. The save accepts at most
 16 KiB and 500 distinct IDs. An invalid selection, including an unknown or archived ID or
 a change to a fixed row, is `invalid_input`. A stale snapshot is `changed`: reload rather
 than replaying the edit. The core compares the snapshot before prompting and again inside
@@ -107,12 +113,16 @@ one immediate vault transaction, without holding the vault switch lock across th
 
 Only additions require a fresh `remote` check (Touch ID or passphrase) for
 `ChangeGrants { agent_id, item_ids }`, with exactly the newly selected IDs. The sheet alone
-shows it. The core checks the epoch, route revision, proof and agent again before applying
-the whole change. A lock, switch or removal during the check invalidates it. A failed
+shows it, with the agent and every addition and removal, regardless of search. Credentials
+with the same name and kind also show their item IDs. The core checks the epoch, route
+revision, proof and agent again before applying the whole change. A lock, switch or
+revocation withdraws a pending prompt without waiting for a reply. A failed
 or cancelled check (`busy`, `owner_check_failed`, `cancelled`) saves nothing, including
 removals. A locked vault is `locked`; no node backend is `unavailable`.
 
-After commit, `sync_catalog` updates the running node's lists and invalidates removed
-access as for the desktop chooser. A stopped node reads the list at start. `sync_failed`
-means the vault **did save**, but the running node did not confirm the update. Reload the
-vault list and do not assume old sessions ended. Every remote run still asks the owner.
+After commit, the core refreshes the node catalog and invalidates removed access as for
+the desktop chooser. A start exposes its catalog to this refresh before its first read,
+until the running node takes over. A stopped node reads the list at start. `sync_failed`
+means the vault **did save**, but the node did not confirm the update. The sheet keeps
+this warning even if it cannot reload the list. Do not assume old sessions ended.
+Every remote run still asks the owner.
