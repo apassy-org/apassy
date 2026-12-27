@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use apassy::contracts::CredentialKind;
 use apassy::host::node::{register_test_remote_connect, register_test_remote_node};
 use apassy::node::NodeOptions;
 use apassy::node::backend::{
@@ -20,7 +21,8 @@ use apassy::node::backend::{
 use apassy::node::funnel::{CliOutput, TailscaleCli};
 use apassy::node::master_key::NoKeychain;
 use apassy::node::tunnel::{ConnectSetup, Failure, TunnelAuth};
-use apassy::vault::Vault;
+use apassy::vault::exceptions::ExceptionKind;
+use apassy::vault::{EnvDelivery, Field, ItemDraft, SecretValue, Vault};
 use apassy_mac_core::{
     ApassyMac, apassy_mac_call, apassy_mac_free, apassy_mac_free_string, apassy_mac_new,
 };
@@ -122,6 +124,8 @@ struct Counts {
     starts: AtomicUsize,
     stops: AtomicUsize,
     revocations: Mutex<Vec<u64>>,
+    catalog: Mutex<Vec<String>>,
+    reject_list: AtomicBool,
     reject_revoke_once: AtomicBool,
     stop_pause: Mutex<Option<Pause>>,
 }
@@ -199,8 +203,12 @@ impl RunningNode for FakeRunning {
         &self,
         _: &NodeTeamId,
         _: NodeAgentId,
-        _: &[String],
+        items: &[String],
     ) -> Result<(), NodeError> {
+        if self.counts.reject_list.load(Ordering::SeqCst) {
+            return Err(NodeError::new("test_failure", "List refused."));
+        }
+        *self.counts.catalog.lock().unwrap() = items.to_vec();
         Ok(())
     }
     fn revoke_agent(&self, _: &NodeTeamId, agent: NodeAgentId) -> Result<(), NodeError> {
@@ -359,9 +367,13 @@ impl Client {
     }
 
     fn answer_enable(&self, outcome: &str) -> Value {
+        self.answer_remote(json!({"op":"remote_on"}), outcome)
+    }
+
+    fn answer_remote(&self, request: Value, outcome: &str) -> Value {
         thread::scope(|scope| {
             let handle = &self.handle;
-            let response = scope.spawn(move || handle.call(json!({"op":"remote_on"})));
+            let response = scope.spawn(move || handle.call(request));
             let check = next_check(&self.events);
             assert_eq!(check["subject"], "remote");
             assert_eq!(check["method"], "touch_id");
@@ -454,6 +466,41 @@ impl Fixture {
         vault.lock().unwrap();
     }
 
+    fn with_credentials() -> Self {
+        let fixture = Self::new(true, false, 1);
+        fixture.update_vault(|vault| {
+            for index in 1..=2 {
+                let id = vault
+                    .add(ItemDraft {
+                        title: format!("Key {index}"),
+                        kind: CredentialKind::ApiKey,
+                        notes: "private note".into(),
+                        tags: Vec::new(),
+                        fields: vec![Field {
+                            name: "token".into(),
+                            value: SecretValue::new("synthetic-value-1234567890".into()),
+                            secret: true,
+                        }],
+                    })
+                    .unwrap()
+                    .id;
+                assert_eq!(id, index);
+                vault
+                    .set_env_binding_with(
+                        id,
+                        &format!("SYNTH_KEY_{index}"),
+                        "token",
+                        &EnvDelivery::Placeholder(vec!["api.example.com".into()]),
+                    )
+                    .unwrap();
+            }
+            vault
+                .add_agent_exception(fixture.agents[0], 1, ExceptionKind::Only)
+                .unwrap();
+        });
+        fixture
+    }
+
     fn pause_start(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (entered, started) = mpsc::channel();
         let (release, wait) = mpsc::channel();
@@ -474,6 +521,100 @@ impl Fixture {
         while self.stops() < count || self.funnel() {
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn remote_credentials_are_atomic_fresh_and_mirrored() {
+    let fixture = Fixture::with_credentials();
+    let client = fixture.open();
+    let handle = &client.handle;
+    handle.unlock();
+    handle.wait_remote(|state| state["running"] == true);
+    let id = fixture.agents[0];
+    let read = json!({"op":"remote_credentials","id":id});
+    let before = handle.ok(read.clone());
+    assert_eq!(
+        before["items"],
+        json!([
+            {"id":1,"name":"Key 1","kind":"api_key","chosen":true,"fixed":false},
+            {"id":2,"name":"Key 2","kind":"api_key","chosen":false,"fixed":false}
+        ])
+    );
+    assert!(!before.to_string().contains("synthetic-value"));
+    assert!(!before.to_string().contains("private note"));
+    let save = |seen: &Value, wanted: Vec<u64>| {
+        json!({
+            "op":"remote_credentials_save","id":id,"seen":seen["seen"],"wanted":wanted
+        })
+    };
+    let counts = &fixture.backend.counts;
+    let initial = counts.catalog.lock().unwrap().clone();
+    assert_eq!(initial.len(), 1);
+    let mixed = save(&before, vec![2]);
+    assert_eq!(
+        client.answer_remote(mixed.clone(), "cancelled")["error"]["code"],
+        "cancelled"
+    );
+    assert_eq!(handle.ok(read.clone()), before);
+    assert_eq!(client.answer_remote(mixed.clone(), "passed")["ok"], true);
+    let after = handle.ok(read.clone());
+    assert_eq!(after["items"][0]["chosen"], false);
+    assert_eq!(after["items"][1]["chosen"], true);
+    let updated = counts.catalog.lock().unwrap().clone();
+    assert_eq!(updated.len(), 1);
+    assert_ne!(initial, updated);
+    assert_eq!(handle.call(mixed)["error"]["code"], "changed");
+    assert_eq!(
+        handle.call(save(&after, vec![1; 501]))["error"]["code"],
+        "invalid_input"
+    );
+    handle.ok(save(&after, vec![]));
+    assert!(counts.catalog.lock().unwrap().is_empty());
+    let empty = handle.ok(read.clone());
+    counts.reject_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        client.answer_remote(save(&empty, vec![1]), "passed")["error"]["code"],
+        "sync_failed"
+    );
+    assert_eq!(handle.ok(read)["items"][0]["chosen"], true);
+}
+
+#[test]
+fn remote_credentials_refuse_a_lock_or_removal_during_the_prompt() {
+    for lock in [false, true] {
+        let fixture = Fixture::with_credentials();
+        let client = fixture.open();
+        let handle = &client.handle;
+        handle.unlock();
+        handle.wait_remote(|state| state["running"] == true);
+        let id = fixture.agents[0];
+        let read = json!({"op":"remote_credentials","id":id});
+        let list = handle.ok(read.clone());
+        thread::scope(|scope| {
+            let response = scope.spawn(|| {
+                handle.call(json!({
+                    "op":"remote_credentials_save","id":id,"seen":list["seen"],"wanted":[2]
+                }))
+            });
+            let check = next_check(&client.events);
+            assert_eq!(handle.ok(read.clone()), list);
+            if lock {
+                handle.ok(json!({"op":"lock"}));
+            } else {
+                handle.ok(json!({"op":"remote_agent_remove","id":id}));
+            }
+            handle.call(
+                json!({"op":"owner_check_finish","check_id":check["check_id"],"outcome":"passed"}),
+            );
+            assert_eq!(response.join().unwrap()["error"]["code"], "changed");
+        });
+        if lock {
+            handle.unlock();
+            assert_eq!(handle.ok(read)["items"], list["items"]);
+        } else {
+            assert_eq!(handle.call(read)["error"]["code"], "not_found");
         }
     }
 }

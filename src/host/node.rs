@@ -54,11 +54,13 @@ use super::{
     task::{Task, TaskPoll},
 };
 use crate::broker::SharedVault;
-use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate};
+use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate, OwnerProof};
 use crate::native::AuthCancel;
 use crate::node::backend::NodeError;
 use crate::node::tunnel::{CertState, ConnectReason, TunnelState};
-use crate::vault::{ActivityDecision, NewActivity, Vault};
+use crate::vault::{
+    ActivityDecision, CloudCredentials, NewActivity, Vault, VaultError, VaultErrorKind,
+};
 
 use super::Waker;
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
@@ -1184,6 +1186,17 @@ fn changed() -> NodeError {
     NodeError::new("changed", "The vault or the remote access setting changed.")
 }
 
+fn credential_error(error: VaultError) -> NodeError {
+    match error.kind() {
+        VaultErrorKind::Conflict => NodeError::new("changed", "The credential list changed."),
+        VaultErrorKind::NotFound => NodeError::new("not_found", "This remote agent is gone."),
+        VaultErrorKind::InvalidInput => {
+            NodeError::new("invalid_input", "Check the selected credentials.")
+        }
+        _ => NodeError::new("vault_error", "Apassy cannot access the credential list."),
+    }
+}
+
 fn with_epoch<T>(
     slot: &SharedVault,
     epoch: Epoch,
@@ -1250,6 +1263,24 @@ impl RemoteRequest {
             self.check_route(route)?;
         }
         let action = OwnerAction::TurnOnRemoteAccess;
+        let mut proof = self.authorize(prompt, &action)?;
+        self.set_route(true, |vault| {
+            proof
+                .check(&action, &vault.epoch())
+                .map_err(|refusal| NodeError::new("changed", refusal.message()))?;
+            route.map_or(Ok(()), |route| self.save_route(route))
+        })?;
+        if let Some(seed) = proof.take_window_seed() {
+            seed.apply();
+        }
+        Ok(())
+    }
+
+    fn authorize(
+        &self,
+        prompt: &Arc<OwnerPrompt>,
+        action: &OwnerAction,
+    ) -> Result<OwnerProof, NodeError> {
         if prompt.busy() {
             return Err(NodeError::new("busy", "An owner check is active."));
         }
@@ -1267,10 +1298,10 @@ impl RemoteRequest {
                 control.current(revision) && with_epoch(&vault, epoch, |_| ()).is_some()
             }),
         });
-        let mut proof = authorize_prompted(
+        authorize_prompted(
             prompt,
             &self.gate,
-            &action,
+            action,
             context,
             false,
             &AuthCancel::default(),
@@ -1282,15 +1313,67 @@ impl RemoteRequest {
                 NodeError::new("cancelled", error.message())
             }
             _ => NodeError::new("owner_check_failed", error.message()),
-        })?;
-        self.set_route(true, |vault| {
-            proof
-                .check(&action, &vault.epoch())
-                .map_err(|refusal| NodeError::new("changed", refusal.message()))?;
-            route.map_or(Ok(()), |route| self.save_route(route))
-        })?;
-        if let Some(seed) = proof.take_window_seed() {
+        })
+    }
+
+    pub fn credentials(&self, id: u64) -> Result<CloudCredentials, NodeError> {
+        with_epoch(&self.vault, self.epoch, |vault| vault.cloud_credentials(id))
+            .ok_or_else(changed)?
+            .map_err(credential_error)
+    }
+
+    pub fn save_credentials(
+        &self,
+        prompt: &Arc<OwnerPrompt>,
+        id: u64,
+        seen: &str,
+        wanted: &[u64],
+    ) -> Result<(), NodeError> {
+        let changes = self
+            .credentials(id)?
+            .changes(seen, wanted)
+            .map_err(credential_error)?;
+        let needs_check = !changes.add.is_empty();
+        let action = OwnerAction::ChangeGrants {
+            agent_id: id,
+            item_ids: changes.add,
+        };
+        let mut proof = needs_check
+            .then(|| self.authorize(prompt, &action))
+            .transpose()?;
+        with_epoch(&self.vault, self.epoch, |vault| {
+            if !self.control.current(self.revision) {
+                return Err(changed());
+            }
+            if let Some(proof) = &proof {
+                proof
+                    .check(&action, &vault.epoch())
+                    .map_err(|_| changed())?;
+            }
+            vault
+                .save_cloud_credentials(id, seen, wanted)
+                .map_err(|error| {
+                    if error.kind() == VaultErrorKind::NotFound {
+                        changed()
+                    } else {
+                        credential_error(error)
+                    }
+                })
+        })
+        .ok_or_else(changed)??;
+        if let Some(seed) = proof.as_mut().and_then(OwnerProof::take_window_seed) {
             seed.apply();
+        }
+        self.control.refresh();
+        if let Some(node) = &self.control.node
+            && node.serves() == Some(self.epoch)
+        {
+            node.sync_catalog().map_err(|_| {
+                NodeError::new(
+                    "sync_failed",
+                    "Saved in the vault. The running node could not update its list.",
+                )
+            })?;
         }
         Ok(())
     }
