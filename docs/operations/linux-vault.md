@@ -296,10 +296,10 @@ these, so against such a program the check is best effort, not a guarantee.
 
 ## Screen lock, sleep and inactivity
 
-The desktop observes the session over D-Bus (zbus, the client that the desktop
-already links) and applies the macOS rules: "Lock after inactivity" locks the
-vault, and the "How often to ask" window ends, at screen lock, sleep, user switch
-and session end.
+The desktop observes the session over D-Bus with zbus 6.9.0. AccessKit's
+accessibility bridge uses a separate copy of zbus 5. As on macOS, when the
+screen locks, the computer sleeps, the user switches or the session ends,
+"Lock after inactivity" locks the vault and the "How often to ask" window ends.
 
 "How often to ask" works as on macOS: after the passphrase or system authentication
 (polkit), Apassy does not ask again for the owner's own manual actions until the time
@@ -332,9 +332,13 @@ Apassy sees; a locker that reports to neither source is not seen. None (no sessi
 bus and no logind session: a container, SSH, a bare X server): approval reuse is
 off, every sensitive action needs a fresh check, and you lock manually; the
 inactivity time and the clock's sleep detection still apply. Each reuse also reads
-the lock state again; any error, timeout or lost stream ends the window and keeps
-reuse off until Apassy restarts. "How often to ask" and "Lock after inactivity" are
-stored per device in `device-policy.json` in the data directory (mode 0600, this
+the lock state again. Connection setup and each call have a 500 ms limit.
+An error, timeout or lost stream ends the window and disables reuse until
+Apassy restarts. Apassy does not reconnect a lost source during that time.
+Losing a source does not itself lock the vault.
+
+"How often to ask" and "Lock after inactivity" are stored per device in
+`device-policy.json` in the data directory (mode 0600, this
 user, no symlink); a damaged or too open file means "Every time" and "Never" in the
 desktop. The file is a plain file of your user: another process of the same user can
 change it, for example to a longer window. That is outside the Linux boundary (ADR
