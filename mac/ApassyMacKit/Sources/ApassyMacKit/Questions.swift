@@ -115,9 +115,11 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
     public var fields: [RequestField]? = nil
     public var card: CardRequest? = nil
     public var notificationKey: UInt64? = nil
-    /// The kind of action of a run, or `send_mail` or `fill_login`. `purpose` is what the agent says
+    /// The kind of action of a run, or `send_mail`, `fill_login` or `capture`. `purpose` is what the agent says
     /// that it needs a run for, and `note` is what Apassy says about a run that no agent described.
     public var effect: String? = nil
+    /// `purpose` is a sentence of Apassy with the words of the agent in it.
+    public var purposeIsMixed: Bool? = nil
     public var note: String? = nil
     public var folder: String? = nil
     public var variables: [String]? = nil
@@ -129,6 +131,7 @@ public struct Question: Codable, Equatable, Identifiable, Sendable {
         case whereToGet = "where_to_get"
         case whereDomain = "where_domain"
         case saveTo = "save_to"
+        case purposeIsMixed = "purpose_is_mixed"
         case card
         case notificationKey = "notification_key"
         case projectText = "project_text"
@@ -234,6 +237,7 @@ extension Question {
         fields = try data.decodeIfPresent([RequestField].self, forKey: .fields)
         card = try data.decodeIfPresent(CardRequest.self, forKey: .card)
         effect = try data.decodeIfPresent(String.self, forKey: .effect)
+        purposeIsMixed = try data.decodeIfPresent(Bool.self, forKey: .purposeIsMixed)
         note = try data.decodeIfPresent(String.self, forKey: .note)
         folder = try data.decodeIfPresent(String.self, forKey: .folder)
         variables = try data.decodeIfPresent([String].self, forKey: .variables)

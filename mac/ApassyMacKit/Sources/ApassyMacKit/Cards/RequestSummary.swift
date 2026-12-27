@@ -28,15 +28,17 @@ public struct RequestSummary: Equatable, Sendable {
 
     public let credentials: [String]
     public let credentialNote: String
-    /// The key belongs to another project: its note has the color of the headline.
-    public let isForeign: Bool
+    /// The key belongs to another project, or the command gets it: its note has a color.
+    public let isCredentialRisk: Bool
 
     /// The hosts as the owner reads them, without the usual port.
     public let hosts: [String]
     public let hostNote: String
 
-    /// The words of the agent. The card names the agent as their author.
+    /// What the request is for. `purposeLabel` names the author.
     public let purpose: String
+    /// "Codex says", or "Purpose" for a sentence that has words of Apassy too.
+    public let purposeLabel: String
     /// The words of Apassy about a run that no agent described.
     public let note: String
     public let command: String?
@@ -50,7 +52,8 @@ extension RequestSummary {
     /// A run of an agent on this Mac.
     public init(_ question: Question, vault: String) {
         let effect = RequestEffect(question.effect ?? question.action)
-        isForeign = question.isForeignProject
+        let isForeign = question.isForeignProject
+        isCredentialRisk = isForeign
         headline = effect.headline(production: question.production)
         // A run that a safety rule stopped, or that sends the key to a new place, is a risk too.
         let isRisk = question.production || isForeign || ["ForeignHost", "HookFlags"].contains(question.reason)
@@ -59,13 +62,15 @@ extension RequestSummary {
 
         agent = AgentBrand.display(question.agent)
         agentNote = Self.place(cloud: question.cloud, project: question.project?.label, folder: question.folder ?? "")
-        credentials = Self.named(question.credentials)
+        credentials = Self.named(question.credentials, effect)
         credentialNote = isForeign
-            ? "from another project" : Self.keys(question.credentials.count, production: question.production)
+            ? "from another project"
+            : Self.keys(question.credentials.count, production: question.production, effect)
         hosts = Self.shown(question.hosts)
         hostNote = Self.destinations(question.hosts.count)
 
         purpose = question.purpose ?? ""
+        purposeLabel = question.purposeIsMixed == true ? "Purpose" : "\(agent) says"
         note = question.note ?? ""
         command = question.command.flatMap { $0.isEmpty ? nil : $0 }
 
@@ -85,14 +90,14 @@ extension RequestSummary {
     /// An access request, or a run of another Mac.
     public init(_ ask: RequestAsk, rows: [CardRow], facts: [String]) {
         let effect = RequestEffect(ask.effect)
-        isForeign = false
+        isCredentialRisk = ask.limitedToHosts == false
         headline = effect.headline(production: ask.production)
         tone = effect == .delete ? .danger : (ask.production ? .caution : .calm)
         why = !ask.why.isEmpty ? ask.why : Self.environment(ask.environment)
 
         agent = AgentBrand.display(ask.agent)
         agentNote = Self.place(cloud: ask.cloud, project: ask.project, folder: ask.folder)
-        credentials = Self.named(ask.credentials)
+        credentials = Self.named(ask.credentials, effect)
         hosts = Self.shown(ask.hosts)
         switch ask.limitedToHosts {
         case true?:
@@ -102,11 +107,12 @@ extension RequestSummary {
             credentialNote = "the command gets the key"
             hostNote = ask.hosts.count == 1 ? "not limited to this host" : "not limited to these \(ask.hosts.count) hosts"
         case nil:
-            credentialNote = Self.keys(ask.credentials.count, production: ask.production)
+            credentialNote = Self.keys(ask.credentials.count, production: ask.production, effect)
             hostNote = Self.destinations(ask.hosts.count)
         }
 
         purpose = ask.purpose
+        purposeLabel = ask.purposeIsMixed ? "Purpose" : "\(agent) says"
         note = ask.note
         command = ask.command
 
@@ -125,11 +131,13 @@ extension RequestSummary {
         return folder.isEmpty ? "no project" : "in \(homeRelative(folder))"
     }
 
-    private static func named(_ credentials: [String]) -> [String] {
-        credentials.isEmpty ? ["A credential"] : credentials
+    private static func named(_ credentials: [String], _ effect: RequestEffect) -> [String] {
+        guard credentials.isEmpty else { return credentials }
+        return [effect == .capture ? "New value" : "A credential"]
     }
 
-    private static func keys(_ count: Int, production: Bool) -> String {
+    private static func keys(_ count: Int, production: Bool, _ effect: RequestEffect) -> String {
+        if effect == .capture { return "not saved yet" }
         if count > 1 { return production ? "\(count) keys, production" : "\(count) keys" }
         return production ? "production key" : "key"
     }

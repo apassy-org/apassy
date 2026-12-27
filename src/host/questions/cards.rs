@@ -845,14 +845,9 @@ fn remote_run_request(
     card: &crate::questions::envelope::Card,
     run: &crate::broker::approvals::QuestionInfo,
 ) -> RequestView {
-    let by_apassy = effect::made_by_apassy(&card.run.cwd);
-    let (purpose, note) = if by_apassy {
-        (&card.run.agent_request, card.run.purpose.clone())
-    } else if card.run.purpose.trim().is_empty() {
-        (&card.run.agent_request, String::new())
-    } else {
-        (&card.run.purpose, String::new())
-    };
+    let uses_credentials = !card.question.item_ids.is_empty();
+    let author = effect::author(&card.run.command, &card.run.cwd, uses_credentials);
+    let (purpose, note) = author.split(&card.run.purpose, &card.run.agent_request);
     RequestView {
         agent: card.run.agent.clone(),
         cloud: is_cloud_run(card, run),
@@ -868,13 +863,20 @@ fn remote_run_request(
             .as_ref()
             .map(|project| project.label.clone()),
         folder: card.run.cwd.clone(),
-        effect: effect::of_run(&card.run.command, &card.run.cwd, &card.question.action).into(),
+        effect: effect::of_run(
+            &card.run.command,
+            &card.run.cwd,
+            uses_credentials,
+            &card.question.action,
+        )
+        .into(),
         production: card.question.production
             || card.question.items.iter().any(|item| item.production),
         hosts: effect::destinations(&card.run.command),
         why: card.question.why.clone(),
-        purpose: purpose.clone(),
-        note,
+        purpose: purpose.into(),
+        purpose_is_mixed: author == effect::Author::Both,
+        note: note.into(),
         command: Some(escaped_command(&card.run.command)),
         ..RequestView::default()
     }
@@ -1320,7 +1322,7 @@ mod tests {
                     "remember": null
                 },
                 "question": {
-                    "id": "1", "item_ids": [], "items": [], "project": null, "action": "change",
+                    "id": "1", "item_ids": ["12"], "items": [], "project": null, "action": "change",
                     "production": false, "why": "", "valid_answers": ["once"]
                 }
             }))

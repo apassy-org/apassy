@@ -10,7 +10,7 @@ struct RequestSummaryContent<Notices: View>: View {
     var body: some View {
         Group { notices }.padding(.top, 12)
         RequestParties(summary: summary)
-        if !summary.purpose.isEmpty { DecisionText("\(summary.agent.name) says", summary.purpose) }
+        if !summary.purpose.isEmpty { DecisionText(summary.purposeLabel, summary.purpose) }
         if !summary.note.isEmpty {
             Text(verbatim: summary.note)
                 .font(.body)

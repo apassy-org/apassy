@@ -59,6 +59,7 @@
               "limited_to_hosts": true,
               "why": "",
               "purpose": "Check the test account.",
+              "purpose_is_mixed": false,
               "note": ""
             },
             "rows": [

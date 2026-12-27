@@ -665,8 +665,8 @@ struct RunOut {
     remember: Option<RememberOut>,
     /// The hosts that the command names. Nothing limits the run to them.
     hosts: Vec<String>,
-    /// Whether Apassy wrote `purpose`: the app shows it as the words of the agent otherwise.
-    purpose_by_apassy: bool,
+    /// Who wrote `purpose`: `agent`, `apassy`, or `both`.
+    purpose_author: &'static str,
 }
 
 #[derive(Serialize)]
@@ -681,7 +681,7 @@ struct QuestionInfoOut {
     items: Vec<ItemOut>,
     project: Option<ProjectOut>,
     action: String,
-    /// `action`, or `send_mail` for one mail of an approved mail task.
+    /// `action`, `send_mail` for one mail of an approved mail task, or `capture`.
     effect: String,
     production: bool,
     why: String,
@@ -1123,7 +1123,12 @@ fn card_out(card: &envelope::Card) -> CardOut {
                 .iter()
                 .map(|host| text(host))
                 .collect(),
-            purpose_by_apassy: effect::made_by_apassy(&card.run.cwd),
+            purpose_author: effect::author(
+                &card.run.command,
+                &card.run.cwd,
+                !card.question.item_ids.is_empty(),
+            )
+            .as_str(),
         },
         question: QuestionInfoOut {
             items: card
@@ -1143,8 +1148,13 @@ fn card_out(card: &envelope::Card) -> CardOut {
                 label: envelope::shown(&project.label, SHOWN_NAME),
             }),
             action: card.question.action.clone(),
-            effect: effect::of_run(&card.run.command, &card.run.cwd, &card.question.action)
-                .to_owned(),
+            effect: effect::of_run(
+                &card.run.command,
+                &card.run.cwd,
+                !card.question.item_ids.is_empty(),
+                &card.question.action,
+            )
+            .to_owned(),
             production: card.question.production,
             why: text(&card.question.why),
             valid_answers: card.question.valid_answers.clone(),
@@ -3860,7 +3870,7 @@ mod tests {
         assert_eq!(out["problem"], serde_json::Value::Null);
         assert_eq!(out["card"]["run"]["agent"], "claude-code");
         assert_eq!(out["card"]["run"]["hosts"], serde_json::json!([]));
-        assert_eq!(out["card"]["run"]["purpose_by_apassy"], false);
+        assert_eq!(out["card"]["run"]["purpose_author"], "agent");
         assert_eq!(out["card"]["question"]["effect"], "deploy");
     }
 }

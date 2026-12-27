@@ -18,7 +18,7 @@ struct RequestParties: View {
                 column(marks: [.agent(summary.agent)], names: [summary.agent], note: summary.agentNote)
                 column(
                     marks: summary.credentials.prefix(3).map { .credential($0) },
-                    names: summary.credentials, note: summary.credentialNote, isAlarming: summary.isForeign
+                    names: summary.credentials, note: summary.credentialNote, isAlarming: summary.isCredentialRisk
                 )
                 VStack(alignment: .leading, spacing: DS.s0_5) {
                     column(marks: [.destination], names: hostNames, note: summary.hostNote)

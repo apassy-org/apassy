@@ -23,13 +23,13 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
 - `request` (added 2026-12-27) is present for an access request and for a run of
   another computer. It has `agent`, `cloud`, `credentials`, `project` (or null),
   `folder`, `effect`, `production`, `environment`, `hosts`, `limited_to_hosts`,
-  `why`, `purpose`, `note`, and `command` (absent for an access request). The panel
+  `why`, `purpose`, `purpose_is_mixed`, `note`, and `command` (absent for an access request). The panel
   shows it as the effect, then agent, credentials and hosts, then the words of the
-  agent. `effect` is `read`, `change`, `deploy`, `delete`, `send_mail`, or empty when
-  the request names none. `limited_to_hosts` says whether Apassy gives the
+  agent. `effect` is `read`, `change`, `deploy`, `delete`, `send_mail`, `capture`, or
+  empty when the request names none. `limited_to_hosts` says whether Apassy gives the
   credential to `hosts` only; it is null for a run, which nothing limits. `purpose`
-  has only words of the agent, and `note` only words of Apassy: a run with an empty
-  folder was made by Apassy, so its purpose is a `note`. The `rows` of such a card
+  has only words of the agent, and `note` only words of Apassy, by the rules of
+  [questions](questions.md). `purpose_is_mixed` marks a sentence with words of both. The `rows` of such a card
   have only the rest (folder, variable, vault, identities), and the panel shows
   them in Details. A target of `request` or of these rows over the display limit
   still refuses Allow.

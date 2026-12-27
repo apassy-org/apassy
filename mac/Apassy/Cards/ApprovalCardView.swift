@@ -315,7 +315,8 @@ struct ApprovalCardView: View {
                 } else if let message = model.message {
                     Text(message).font(.system(size: 13)).foregroundStyle(R9.warn)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if !card.readOnly, model.unseenTargets.contains(question.id) {
+                } else if !card.readOnly, model.tray.automaticTouch == nil, model.unseenTargets.contains(question.id) {
+                    // A check that started by itself does not wait for the end, so there is no hint.
                     Text(scrollHint).font(.system(size: 13)).foregroundStyle(R9.mut)
                         .fixedSize(horizontal: false, vertical: true)
                 }

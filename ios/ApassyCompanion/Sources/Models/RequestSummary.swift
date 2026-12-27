@@ -15,6 +15,8 @@ struct RequestSummary: Equatable, Sendable {
     struct Party: Equatable, Sendable {
         let name: String
         let note: String
+        /// The note has a color: the command gets the key.
+        var isRisk = false
     }
 
     struct Detail: Equatable, Sendable {
@@ -38,8 +40,10 @@ struct RequestSummary: Equatable, Sendable {
     let hosts: [String]
     let hostNote: String
 
-    /// The words of the agent. The page names the agent as their author.
+    /// What the request is for. `purposeLabel` names the author.
     let purpose: String
+    /// "Codex says", or "Purpose" for a sentence that has words of Apassy too.
+    let purposeLabel: String
     /// The words of Apassy about a run that no agent described.
     let note: String
     let command: String?
@@ -63,7 +67,8 @@ extension RequestSummary {
         agent = Party(
             name: AgentName.display(run.agent), note: Self.place(project: question.project?.label, folder: run.cwd))
         credentials = question.items.isEmpty
-            ? [Party(name: "A credential", note: "")]
+            ? [effect == .capture
+                ? Party(name: "New value", note: "not saved yet") : Party(name: "A credential", note: "")]
             : question.items.map { Party(name: $0.name, note: Self.key($0)) }
         hosts = run.hosts ?? []
         hostNote = switch hosts.count {
@@ -72,8 +77,9 @@ extension RequestSummary {
         default: "\(hosts.count) destinations"
         }
 
-        // Only a run that Apassy itself made has no folder, and then the purpose is not the agent's.
-        let byApassy = run.purposeByApassy ?? run.cwd.isEmpty
+        // Without the core's word, only a run that Apassy itself made has no folder.
+        let byApassy = run.purposeAuthor.map { $0 == "apassy" } ?? run.cwd.isEmpty
+        purposeLabel = run.purposeAuthor == "both" ? "Purpose" : "\(agent.name) says"
         let agentPurpose = byApassy ? "" : run.purpose
         purpose = agentPurpose.isEmpty ? run.agentRequest : agentPurpose
         note = byApassy ? run.purpose : ""
@@ -113,7 +119,7 @@ extension RequestSummary {
         credentials = [
             Party(
                 name: AccessText.escaped(card.item.name),
-                note: limited ? "stays in Apassy" : "the command gets the key")
+                note: limited ? "stays in Apassy" : "the command gets the key", isRisk: !limited)
         ]
         let written = card.hosts.map(AccessText.escaped)
         hosts = written.map(Self.withoutUsualPort)
@@ -126,6 +132,7 @@ extension RequestSummary {
         }
 
         purpose = AccessText.escaped(card.reason)
+        purposeLabel = "\(agent.name) says"
         note = ""
         command = nil
 

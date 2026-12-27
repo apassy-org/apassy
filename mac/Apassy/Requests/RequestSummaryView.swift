@@ -39,7 +39,7 @@ struct RequestSummaryView: View {
                 if !warnings.isEmpty {
                     R9RequestAlarm(title: "Check this request", text: warnings.joined(separator: "\n"))
                 }
-                if !summary.purpose.isEmpty { RequestWords(author: summary.agent, text: summary.purpose) }
+                if !summary.purpose.isEmpty { RequestWords(label: summary.purposeLabel, text: summary.purpose) }
                 if !summary.note.isEmpty { RequestWords(text: summary.note) }
                 if let command = summary.command {
                     R9RequestCommand(command: command) { sawCommand = true }

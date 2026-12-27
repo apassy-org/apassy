@@ -60,6 +60,23 @@ import Testing
         #expect(summary.headline == "Send one email")
         #expect(summary.purpose.isEmpty)
         #expect(summary.note == "Send one message.")
+
+        #expect(RequestSummary(try question(), vault: "Personal").purposeLabel == "Claude Code says")
+        let fill = RequestSummary(
+            try question { $0.merge(["effect": "fill_login", "purpose_is_mixed": true]) { $1 } }, vault: "Personal")
+        #expect(fill.headline == "Fill in a login")
+        #expect(fill.purposeLabel == "Purpose")
+    }
+
+    /// A capture uses no key of the vault, so the card must not name one.
+    @Test func aCaptureNamesNoKey() throws {
+        let summary = RequestSummary(
+            try question {
+                $0.merge(["effect": "capture", "credentials": [String](), "action": "read", "production": false]) { $1 }
+            }, vault: "Personal")
+        #expect(summary.headline == "Capture a credential")
+        #expect(summary.credentials == ["New value"])
+        #expect(summary.credentialNote == "not saved yet")
     }
 
     @Test func anAccessRequestSaysWhereTheKeyWorks() {
@@ -71,6 +88,7 @@ import Testing
         #expect(limited.agentNote == "in /tmp/atlas")
         #expect(limited.why == "Environment not confirmed")
         #expect(limited.credentialNote == "stays in Apassy")
+        #expect(!limited.isCredentialRisk)
         #expect(limited.hosts == ["a.test", "b.test:8443"])
         #expect(limited.hostNote == "only these 2 hosts")
         #expect(limited.details == [.init("Port", "443")])
@@ -81,6 +99,7 @@ import Testing
         let real = RequestSummary(ask, rows: [], facts: [])
         #expect(real.headline == "Use a credential")
         #expect(real.credentialNote == "the command gets the key")
+        #expect(real.isCredentialRisk)
         #expect(real.hostNote == "not limited to these 2 hosts")
     }
 

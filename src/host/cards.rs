@@ -411,7 +411,8 @@ struct RequestView {
     credentials: Vec<String>,
     project: Option<String>,
     folder: String,
-    /// `read`, `change`, `deploy`, `delete`, `send_mail`, or empty when the request names none.
+    /// `read`, `change`, `deploy`, `delete`, `send_mail`, `capture`, or empty when the request
+    /// names none.
     effect: String,
     production: bool,
     /// `Development`, `Staging`, `Production`, or `Unconfirmed`. Empty: not reported.
@@ -424,6 +425,8 @@ struct RequestView {
     why: String,
     /// What the agent says that it needs this for.
     purpose: String,
+    /// `purpose` is a sentence of Apassy with the words of the agent in it.
+    purpose_is_mixed: bool,
     /// What the run does, in the words of Apassy, when no agent wrote a purpose.
     note: String,
     #[serde(skip_serializing_if = "Option::is_none")]

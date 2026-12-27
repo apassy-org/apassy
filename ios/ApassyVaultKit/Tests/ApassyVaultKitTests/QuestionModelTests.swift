@@ -44,7 +44,7 @@ import Testing
                  "run": {"id": "123456789012345", "agent": "claude-code", "command": ["npm", "run", "migrate"],
                    "cwd": "/tmp/synthetic-shop", "env_names": ["DATABASE_URL"], "purpose": "p", "risk": "r",
                    "user_request": "u", "request_source": "s", "agent_request": "a",
-                   "hosts": ["api.example.test"], "purpose_by_apassy": false,
+                   "hosts": ["api.example.test"], "purpose_author": "agent",
                    "remember": {"pattern": "npm run migrate", "approvals": 1, "needed": 3}},
                  "question": {"items": [{"item_id": "9", "name": "API token", "production": false,
                      "unconfirmed": true, "always_ask": false}],
@@ -66,7 +66,7 @@ import Testing
         #expect(open.answered == .deny)
         #expect(open.card?.run.remember?.needed == 3)
         #expect(open.card?.run.hosts == ["api.example.test"])
-        #expect(open.card?.run.purposeByApassy == false)
+        #expect(open.card?.run.purposeAuthor == "agent")
         #expect(open.card?.question.action == .deploy)
         #expect(open.card?.question.effect == "deploy")
         #expect(open.card?.question.items[0].unconfirmed == true)

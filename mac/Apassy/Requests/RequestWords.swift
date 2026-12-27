@@ -1,10 +1,10 @@
 import ApassyMacKit
 import SwiftUI
 
-/// A text that a request carries. With an author, its name is above the text, so the words of an
-/// agent never read as those of Apassy.
+/// A text that a request carries. The label names its author, so the words of an agent never read
+/// as those of Apassy.
 struct RequestWords: View {
-    var author: String?
+    var label: String?
     let text: String
 
     private static let lines = 3
@@ -14,8 +14,8 @@ struct RequestWords: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            if let author {
-                Text(verbatim: "\(author) says").font(.system(size: 12)).foregroundStyle(R9.mut)
+            if let label {
+                Text(verbatim: label).font(.system(size: 12)).foregroundStyle(R9.mut)
             }
             words
                 .lineLimit(isWhole ? nil : Self.lines)

@@ -388,7 +388,9 @@ The request card of the native Mac app now shows the effect of a request first (
   automatic check with another duration. A longer answer needs a selection in the "Once" menu
   and a check of its own. Before, the owner had to choose a duration and click Allow.
 - It does not start by itself when the request has more than four hosts. The panel folds a longer
-  list, and Allow waits until the owner opened it.
+  list, and Allow and the "Once" menu wait until the owner opened it. A run of another computer
+  keeps its rule of 2026-12-18 and starts at once: nothing limits a run to its hosts, and the
+  command on the card names each of them.
 - Folder, variable and project identity are in Details, one click away, and Allow does not wait
   for them. The card shows the project. The core keeps a request only while its folder gives that
   project, and a request without a project shows its folder on the card. Allow is still refused

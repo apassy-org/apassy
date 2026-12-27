@@ -3,6 +3,8 @@
 enum RequestEffect: String, Equatable, Sendable {
     case read, change, deploy, delete
     case sendMail = "send_mail"
+    /// A command or a file gives Apassy a credential to save. The run uses none.
+    case capture
     /// The request names no kind of action, or one that this app does not know.
     case unknown
 
@@ -17,6 +19,7 @@ enum RequestEffect: String, Equatable, Sendable {
         case .deploy: production ? "Deploy to production" : "Deploy"
         case .delete: production ? "Delete live data" : "Delete data"
         case .sendMail: "Send one email"
+        case .capture: "Capture a credential"
         case .unknown: production ? "Use a live credential" : "Use a credential"
         }
     }

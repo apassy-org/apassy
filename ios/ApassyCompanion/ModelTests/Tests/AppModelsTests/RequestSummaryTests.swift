@@ -70,11 +70,11 @@ import Testing
 
     /// Apassy writes the purpose of a mail send. The page must not name the agent as its author.
     @Test func theWordsOfApassyAreNotThoseOfTheAgent() throws {
-        for reported in [true, nil] {
+        for author in ["apassy", nil] {
             let summary = RequestSummary(
                 try card {
                     $0.run.cwd = ""
-                    $0.run.purposeByApassy = reported
+                    $0.run.purposeAuthor = author
                     $0.run.purpose = "Send one message of the approved task."
                     $0.run.agentRequest = ""
                     $0.question.effect = "send_mail"
@@ -83,6 +83,31 @@ import Testing
             #expect(summary.purpose.isEmpty)
             #expect(summary.note == "Send one message of the approved task.")
         }
+    }
+
+    /// A capture has the folder of the agent, but Apassy writes its purpose, and it uses no key.
+    @Test func aCaptureNamesNoKey() throws {
+        let summary = RequestSummary(
+            try card {
+                $0.run.purposeAuthor = "apassy"
+                $0.run.purpose = "Claude Code wants to capture the output of: example"
+                $0.run.agentRequest = "Save the new token."
+                $0.question.effect = "capture"
+                $0.question.production = false
+                $0.question.items = []
+            }, vault: nil)
+        #expect(summary.headline == "Capture a credential")
+        #expect(summary.credentials == [.init(name: "New value", note: "not saved yet")])
+        #expect(summary.purpose == "Save the new token.")
+        #expect(summary.purposeLabel == "Claude Code says")
+        #expect(summary.note == "Claude Code wants to capture the output of: example")
+    }
+
+    /// The purpose of a browser fill has words of both, so it gets the name of neither.
+    @Test func aSentenceOfBothHasANeutralLabel() throws {
+        let summary = RequestSummary(try card { $0.run.purposeAuthor = "both" }, vault: nil)
+        #expect(summary.purposeLabel == "Purpose")
+        #expect(summary.purpose == "Apply the new migration.")
     }
 
     @Test func aRunWithoutAProjectShowsItsFolder() throws {
@@ -110,7 +135,7 @@ import Testing
             receipt: nil)
         #expect(real.headline == "Change live data")
         #expect(real.tone == .caution)
-        #expect(real.credentials.map(\.note) == ["the command gets the key"])
+        #expect(real.credentials == [.init(name: "Synthetic API key", note: "the command gets the key", isRisk: true)])
         #expect(real.hosts == ["a.test", "b.test:8443"])
         #expect(real.hostNote == "not limited to these 2 hosts")
         #expect(real.remarks.first == "The process gets the real value. The listed destinations do not limit its network access.")

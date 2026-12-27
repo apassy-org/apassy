@@ -10,7 +10,7 @@ struct RequestParties: View {
                 R9AgentMark(name: summary.agent.name)
             }
             ForEach(Array(summary.credentials.enumerated()), id: \.offset) { _, credential in
-                RequestPartyRow(names: [credential.name], note: credential.note) {
+                RequestPartyRow(names: [credential.name], note: credential.note, isRisk: credential.isRisk) {
                     DecisionTileView(tile: .credential(credential.name))
                 }
             }

@@ -4,6 +4,7 @@ import SwiftUI
 struct RequestPartyRow<Mark: View>: View {
     let names: [String]
     let note: String
+    var isRisk = false
     @ViewBuilder let mark: Mark
 
     var body: some View {
@@ -15,7 +16,7 @@ struct RequestPartyRow<Mark: View>: View {
                         Text(verbatim: name).font(.body.weight(.semibold)).foregroundStyle(R9.fg)
                     }
                     if !note.isEmpty {
-                        Text(verbatim: note).font(.subheadline).foregroundStyle(R9.mut)
+                        Text(verbatim: note).font(.subheadline).foregroundStyle(isRisk ? R9.warn : R9.mut)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)

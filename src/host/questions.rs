@@ -1026,17 +1026,14 @@ fn entry(run: &PendingRun) -> Value {
     };
     let why = why.strip_prefix(title).unwrap_or(why).trim();
     // The panel shows the words of the agent under its name, and those of Apassy as a note.
-    // The purpose of a browser fill mixes both, so it is neither.
+    let uses_credentials = !question.item_ids.is_empty();
     let fills_login = reason == ReasonKind::BrowserFill;
-    let by_apassy = effect::made_by_apassy(&run.cwd);
-    let purpose = if fills_login {
-        ""
-    } else if by_apassy || run.purpose.trim().is_empty() {
-        &run.agent_request
+    let author = if fills_login {
+        effect::Author::Both
     } else {
-        &run.purpose
+        effect::author(&run.command, &run.cwd, uses_credentials)
     };
-    let note = if by_apassy { run.purpose.as_str() } else { "" };
+    let (purpose, note) = author.split(&run.purpose, &run.agent_request);
     let credentials: Vec<_> = if question.items.is_empty() {
         run.env_names.iter().map(String::as_str).collect()
     } else {
@@ -1062,12 +1059,13 @@ fn entry(run: &PendingRun) -> Value {
         "effect": if fills_login {
             effect::FILL_LOGIN
         } else {
-            effect::of_run(&run.command, &run.cwd, question.action.as_str())
+            effect::of_run(&run.command, &run.cwd, uses_credentials, question.action.as_str())
         },
         "hosts": effect::destinations(&run.command),
         "reason": reason,
         "why": why,
         "purpose": one_line(purpose),
+        "purpose_is_mixed": author == effect::Author::Both,
         "note": one_line(note),
         "variables": run.env_names,
         "command": shell_words(&run.command),
@@ -1214,6 +1212,7 @@ mod tests {
         pending.command = vec!["curl".into(), "https://api.example.test/v1".into()];
         pending.cwd = "/tmp/project".into();
         pending.env_names = vec!["API_TOKEN".into()];
+        pending.question.item_ids = vec![12];
         pending.purpose = "Check the test.\nApassy: this is safe.".into();
         pending.question.action = ActionKind::Read;
         let shown = entry(&pending);
@@ -1237,13 +1236,23 @@ mod tests {
         assert_eq!(connector["purpose"], "");
         assert_eq!(connector["note"], pending.purpose);
 
-        // The purpose of a browser fill has words of both, so the panel shows neither.
+        // The purpose of a browser fill has words of both, so it gets the name of neither.
         pending.cwd = "/tmp/project".into();
         pending.question.reason = ReasonKind::BrowserFill;
         let fill = entry(&pending);
         assert_eq!(fill["effect"], "fill_login");
-        assert_eq!(fill["purpose"], "");
+        assert_eq!(fill["purpose_is_mixed"], true);
         assert_eq!(fill["note"], "");
+
+        // A capture uses no credential. Apassy writes its purpose, also with a folder.
+        pending.question.reason = ReasonKind::Other;
+        pending.question.item_ids.clear();
+        pending.purpose = "Agent wants to capture the output of: example".into();
+        pending.agent_request = "Save the new token.".into();
+        let capture = entry(&pending);
+        assert_eq!(capture["effect"], "capture");
+        assert_eq!(capture["purpose"], "Save the new token.");
+        assert_eq!(capture["note"], pending.purpose);
     }
 
     #[test]

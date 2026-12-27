@@ -18,6 +18,8 @@ public struct RequestAsk: Codable, Equatable, Sendable {
     public var why = ""
     /// What the agent says that it needs this for.
     public var purpose = ""
+    /// `purpose` is a sentence of Apassy with the words of the agent in it.
+    public var purposeIsMixed = false
     /// What the run does, in the words of Apassy, when no agent wrote a purpose.
     public var note = ""
     public var command: String?
@@ -26,5 +28,6 @@ public struct RequestAsk: Codable, Equatable, Sendable {
         case agent, cloud, credentials, project, folder, effect, production, environment, hosts
         case why, purpose, note, command
         case limitedToHosts = "limited_to_hosts"
+        case purposeIsMixed = "purpose_is_mixed"
     }
 }

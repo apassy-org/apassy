@@ -42,7 +42,9 @@ struct RequestAnswerRow<Allow: View>: View {
                     if let durations {
                         PullDown(
                             durations: durations,
-                            isEnabled: model.tray.state == .answers && question.answers.once && !model.isSending,
+                            // A longer answer waits for the same targets as Allow.
+                            isEnabled: model.tray.state == .answers && question.answers.once && !model.isSending
+                                && !model.unseenTargets.contains(question.id),
                             open: { model.durationMenuDidOpen(for: question) },
                             dismiss: { Task { await model.durationMenuDidClose(for: question) } },
                             select: select
