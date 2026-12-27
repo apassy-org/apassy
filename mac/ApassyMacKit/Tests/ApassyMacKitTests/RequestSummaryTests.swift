@@ -121,6 +121,19 @@ import Testing
         }
     }
 
+    /// The Requests list reads the fields that the card moved out of its rows.
+    @Test func theRequestsListNamesTheKeyAndTheRisk() {
+        let access = R9WaitingRequest(question(of: .fixture(.access, hostile: true)), deadline: nil)
+        #expect(access.title == "Test credential")
+        // The agent filter of the page compares this name with the one of the vault.
+        #expect(access.agent == "Test agent")
+        #expect(access.project == "Demo")
+        #expect(access.marks.map(\.text) == ["Delete", "Production"])
+        #expect(R9WaitingRequest(question(of: .fixture(.access)), deadline: nil).marks.isEmpty)
+    }
+
+    private func question(of card: CardRequest) -> Question { Question(card: card) }
+
     private struct Answer: Decodable {
         let auto: Bool
         let choice: Int?

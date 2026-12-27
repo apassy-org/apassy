@@ -148,16 +148,18 @@ struct R9WaitingRequest: Identifiable {
         self.deadline = deadline
         var marks: [Mark] = []
         if let card = question.card {
-            let credentials = Self.values("Credential", in: card.rows)
+            // An access request and a run of another Mac have their own fields; a service has rows.
+            let ask = card.request
+            let credentials = ask?.credentials ?? Self.values("Credential", in: card.rows)
             icon = card.source.icon
             title = credentials.isEmpty ? card.title : credentials.joined(separator: ", ")
             subtitle = credentials.isEmpty ? "" : card.title
-            agent = Self.values("Agent", in: card.rows).first ?? ""
-            project = Self.values("Project", in: card.rows).first ?? ""
+            agent = ask?.agent ?? Self.values("Agent", in: card.rows).first ?? ""
+            project = ask?.project ?? Self.values("Project", in: card.rows).first ?? ""
             mac = card.device ?? "This Mac"
             readOnly = card.readOnly
-            if card.rows.contains(where: { $0.kind == .delete }) { marks.append(Self.delete) }
-            if card.rows.contains(where: { $0.kind == .production }) { marks.append(Self.production) }
+            if ask?.effect == RequestEffect.delete.rawValue { marks.append(Self.delete) }
+            if ask?.production == true { marks.append(Self.production) }
             if marks.isEmpty, !card.warnings.isEmpty {
                 marks.append(Mark(text: "Check request", tint: R9.warn, icon: "triangle-alert"))
             }
