@@ -1337,11 +1337,15 @@ mod second_mac {
             vault.set_questions_team(&shared.team_id).expect("team");
             vault
                 .add_relay_membership(&RelayMembership {
+                    team_id: shared.team_id.clone(),
+                    relay_url: shared.relay_url.clone(),
                     device_id: number,
                     public_key: key.public_key().to_vec(),
                     key_pkcs8: key.pkcs8().expect("key").clone(),
                     purposes: BTreeSet::from([MembershipPurpose::Questions]),
-                    ..shared.clone()
+                    created_at: shared.created_at,
+                    pin: shared.pin.clone(),
+                    alt: shared.alt.clone(),
                 })
                 .expect("membership");
             vault

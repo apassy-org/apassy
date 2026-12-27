@@ -981,6 +981,28 @@ fn a_queue_ends_with_the_trust_it_stands_on() {
     assert_eq!(count(vault, &f.known), 0);
 }
 
+/// An answer of the iPhone that waits for its decision on the MacBook ends with the trust of
+/// the MacBook itself, before any cleanup of its queue.
+#[test]
+fn a_waiting_connect_answer_ends_with_the_trust_of_its_own_mac() {
+    let mut f = family();
+    let vault = &mut f.vault;
+    serve(vault, &f.known, &f.book, 3, OWN, &[(&f.phone, 7)]);
+    let authority = crate::questions::ConnectAuthority::for_test(vault, OWN, &f.phone_uuid);
+    assert!(authority.holds(vault));
+
+    let epoch = vault.epoch();
+    assert!(vault.remove_trusted_device(&f.book.uuid).unwrap());
+    // Only the MacBook lost its trust: the session, the iPhone, and the local row of the queue
+    // are as before.
+    assert!(!vault.is_locked());
+    assert_eq!(vault.epoch(), epoch);
+    assert!(vault.answering_device(&f.phone_uuid).unwrap().is_some());
+    let own = vault.own_queue_membership().unwrap().unwrap();
+    assert_eq!(own.team_id, OWN);
+    assert!(!authority.holds(vault));
+}
+
 /// Only an address with the Connect route of the account goes into the record: a device far
 /// away has no other way to the Mac.
 #[test]

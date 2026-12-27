@@ -113,6 +113,14 @@ A device of the Apassy Connect account asks for the requests through the synced 
 | `requests_ask_cancel` | None | `{}`, also when the other Mac allowed this one first: the allowance wins, and the key stays. Read `requests_here` after it: `off`, or `on`, or `waiting` for `sync`. |
 | `requests_cancel` | None | `{}`. Ends the `requests_*` call that waits for an owner check, Connect, or the node. That call answers `cancelled`. |
 
+**This Mac's own queue** ([connect-requests-v1](../connect-requests-v1.md#71-each-macs-own-queue)). When
+`requests_here` is `on` through another Mac of the account, this Mac starts to serve its own requests from its
+own node. There is no operation, no owner check, and no field for it: `requests_here` still says `on`, and
+`devices` does not list the queue. The core adds and removes the devices of the queue by itself in the
+background. A device that was removed while this Mac was away leaves its queue in a later pass; its answers do
+not count after the removal reached this Mac with a sync. The queue ends when this Mac holds the requests
+itself, leaves the Connect account, or is removed. A version without queues asks through the other Mac.
+
 Only one of `requests_allow`, `requests_set`, `requests_move`, and `requests_ask` runs at a time.
 The owner checks have the subject `devices`. Read `devices` again after each `devices` event.
 

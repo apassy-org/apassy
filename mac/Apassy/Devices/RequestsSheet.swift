@@ -58,7 +58,8 @@ struct RequestsSheet: View {
             Text(RequestsText.scope(row.kind))
         case .move:
             Text("All your paired devices move together and keep their keys. If one cannot move, none does.")
-            Text("This Mac must then be awake and online for requests on your devices.")
+            Text("For Apple Watch requests, keep Apassy open on the paired iPhone, with the vault unlocked.")
+            Text("The Mac that asks must be awake and online. A Mac without its own Connect route also needs this Mac.")
                 .font(.callout).foregroundStyle(R9.mut)
         case .askHere:
             Text("Your other Mac holds the requests. Allow this Mac there, in Settings › Devices.")

@@ -83,6 +83,7 @@ struct AddDeviceSheet: View {
     @ViewBuilder private var watch: some View {
         Text("First add the iPhone of the watch and allow its requests.")
         Text("Then open Apassy on both and turn on requests for the watch on the iPhone.")
+        Text("To get requests on the watch, keep Apassy open on that iPhone, with the vault unlocked.")
         Text("The watch shows in Settings › Devices. Choose Allow… there.")
             .font(.callout).foregroundStyle(R9.mut)
     }

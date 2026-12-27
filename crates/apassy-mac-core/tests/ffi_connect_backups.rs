@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 #[path = "../../../tests/common/fake_connect.rs"]
 mod fake_connect;
 
-use fake_connect::{FakeBackup, FakeConnect};
+use fake_connect::FakeConnect;
+use fake_connect::backups::FakeBackup;
 
 const PASS: &str = "Synthetic open vault pass";
 const BACKUP_PASS: &str = "Synthetic backup vault pass";

@@ -5281,7 +5281,7 @@ impl FolderMac {
         let fields = head.fields.clone();
         self.connect.add_backup(
             &self.account,
-            super::connect_tests::fake_connect::FakeBackup {
+            super::connect_tests::fake_connect::backups::FakeBackup {
                 backup_id: "bak_aaaaaaaaaa".to_owned(),
                 vault_id: fields.vault_id,
                 name: "Personal".to_owned(),

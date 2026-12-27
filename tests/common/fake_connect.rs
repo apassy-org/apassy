@@ -411,9 +411,7 @@ mod share;
 mod links;
 
 #[path = "fake_connect_backups.rs"]
-mod backups;
-
-pub use backups::FakeBackup;
+pub mod backups;
 
 /// A running fake Connect.
 pub struct FakeConnect {

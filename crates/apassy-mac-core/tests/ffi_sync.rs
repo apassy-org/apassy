@@ -29,7 +29,8 @@ mod fake_connect;
 #[path = "../../../tests/common/fake_relay.rs"]
 mod fake_relay;
 
-use fake_connect::{FakeBackup, FakeConnect};
+use fake_connect::FakeConnect;
+use fake_connect::backups::FakeBackup;
 use fake_relay::{FakeRelay, StoredHead};
 
 impl fake_connect::StoreRelay for fake_relay::FakeRelay {

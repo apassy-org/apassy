@@ -19,7 +19,8 @@ use apassy::sync::{
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use tempfile::TempDir;
 
-use crate::common::fake_connect::{FakeBackup, FakeConnect};
+use crate::common::fake_connect::FakeConnect;
+use crate::common::fake_connect::backups::FakeBackup;
 
 const OLD_PASS: &str = "synthetic-old-vault-pass";
 const NEW_PASS: &str = "synthetic-new-vault-pass";

@@ -52,8 +52,9 @@ final class WatchRequestsSetup {
     @ObservationIgnored private var toldRevisions: [String: String] = [:]
     @ObservationIgnored private var isTelling = false
 
-    static let openText = "Open Apassy on your iPhone and unlock it."
-    static let otherVaultText = "Open the vault of this watch on your iPhone."
+    /// Fixed texts, not state: `nonisolated`, so a message handler off the main actor can reply with them.
+    nonisolated static let openText = "Open Apassy on your iPhone and unlock it."
+    nonisolated static let otherVaultText = "Open the vault of this watch on your iPhone."
 
     init(hooks: Hooks) {
         self.hooks = hooks

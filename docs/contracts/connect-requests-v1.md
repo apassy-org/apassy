@@ -3,15 +3,18 @@
 A device of an Apassy Connect account gets the requests of a vault without a code: it asks
 through the synced vault, and the owner allows its exact keys once on the Mac that holds the
 requests. The requests then go through the account tunnel ([connect-tunnel-v1](connect-tunnel-v1.md)).
+Each further Mac that the owner allowed then serves its own requests (section 7.1).
 
 Source: `src/relay/requests.rs`, `src/vault/requests.rs`, `src/host/requests.rs`,
-`src/connect/dial.rs`, `ios/ApassyCore/src/core/requests.rs`. Operations:
+`src/connect/dial.rs`, `ios/ApassyCore/src/core/requests.rs`,
+`ios/ApassyCore/src/core/mac_queues.rs`. Operations:
 [mac-core-v1 devices](mac-core-v1/devices.md) and [ios-core-v1](ios-core-v1.md) section 5.17.
 
 ## 1. What stays the same
 
-- The questions team is on the asking Mac's **own node** ([node-pairing-v1](node-pairing-v1.md)).
-  This contract makes no hosted questions team.
+- The questions team of the vault is on the **node of one Mac** ([node-pairing-v1](node-pairing-v1.md)).
+  This contract makes no hosted questions team. The own queue of another Mac (section 7.1) is a team on
+  the node of that Mac.
 - Requests, answers, digests, and the question key are those of
   [relay-questions-v1](relay-questions-v1.md) and
   [relay-access-request-v1](relay-access-request-v1.md).
@@ -30,9 +33,11 @@ write of a row wins. A row is never deleted; a closed one has the value `{"v":1,
 | `requests-ask-v1:<id>` | the device that asks | an ask (section 4) |
 | `requests-team-v1` | the Mac that holds the requests | the route (section 6) |
 | `requests-device-v1:<device uuid>` | the Mac that allowed the device | the link to its account device (section 5.1) |
+| `requests-mac-v1:<mac uuid>` | the Mac that serves its own requests | its own queue (section 7.1) |
 | `requests-off-v1:<device uuid>` | any device with the open vault | `{"v":1,"off":true\|false}` (section 9) |
 
-A name has only lowercase letters, digits, `-`, and `:`. A value that did not change is not
+A name has only lowercase letters, digits, `-`, and `:`, and at most 96 bytes. A value has at most 8 KiB,
+and one read selects the 256 newest records for a prefix and returns them in name order. A value that did not change is not
 written again, because a new trust record ends the open scoped access of the vault.
 
 An ask, a route, and a link are signed: `{"v":1,"body":"<JSON text>","account_key":"<b64u>","signature":"<b64u>"}`.
@@ -43,6 +48,9 @@ An ask, a route, and a link are signed: `{"v":1,"body":"<JSON text>","account_ke
 - The record counts only while that key is in the **verified** device list of the account, and
   only for the vault ID, the account ID, and the Connect origin in its body.
 - Any other record is left out without an error. A device name never decides anything.
+
+The record of a queue has the same form with the tag `mac` and one more field, `key_signature`
+(section 7.1).
 
 ## 3. The key that waits
 
@@ -185,6 +193,62 @@ session: the tailnet first, then the Connect dial, with the rules of ios-core-v1
 dialer closes when the vault locks. A pinned address of another node is never dialed with an account
 of another origin.
 
+### 7.1 Each Mac's own queue
+
+The questions team of the vault is the **primary** route. A Mac that the owner allowed in it serves its
+own requests from a second team on its own node, so they do not need the first Mac. In the operations of
+the iPhone such a team is an `own_queue`.
+
+**Start.** The Mac needs all of these. No new owner check is asked:
+
+- a live row and a number in the questions team that the vault names, on the pinned node of another Mac;
+- its own account key in the verified device list;
+- the first time, the link of section 5.1 for exactly that account key. A Mac that only a code paired has
+  none, and asks through the questions team as before.
+
+The Mac makes the team with the relay key that it has already. The membership is a local
+`relay_membership` row with the purpose `requests-mac`, and never syncs. The Mac adds each other live
+device that has a number in the questions team, by its exact relay key. A device that is off keeps its place.
+A device that cannot be added now does not hold back the others. Without a Connect route the Mac writes no
+new record, and the earlier one stays.
+
+**The record** `requests-mac-v1:<mac uuid>` is
+`{"v":1,"body":"<JSON text>","account_key":"<b64u>","signature":"<b64u>","key_signature":"<b64u>"}`.
+The body has `v`, `vault_id`, `account_id`, `origin`, `primary_team`, `mac` (the UUID of its row), `mac_key`,
+`team_id`, `relay_url`, `pin`, `alt`, `devices`, and `at`. `devices` has `{key, number}` for each device of
+the team, the Mac included: its relay key and its number there. Two signatures cover the body:
+
+- `signature`: the account key of the Mac, over `apassy-connect requests v1`, `mac`, and the body;
+- `key_signature`: the relay key `mac_key`, over `apassy-connect requests-key v1`, `mac`, and the body.
+
+The numbers are only in this record, not in the synced device rows.
+
+**A device uses the queue** only while all of these are true:
+
+- both signatures verify, and the account key is in the verified device list;
+- the vault, the account, and the origin are its own, and `primary_team` is the questions team that the
+  vault names;
+- `mac` is a live trusted Mac with exactly that relay key and a number in the questions team;
+- the address has a pin and a tunnel route through the origin of the account;
+- the device has a live row, a number in the questions team and in the record, and its requests are on.
+
+It uses the relay key that it has. The core of an iPhone reads this proof again right before an answer
+goes out. In the queue only the Mac and the device itself count, so a card of another asker is not shown.
+
+**Changes and end.** The tick of the Mac brings the team to the live devices, and writes the record again
+when a device, the pin, or an address changed. A removed device leaves the team only in a pass in which
+every other device has a known number. Before that its answers do not count, because its row is gone.
+
+The Mac drops its local queue membership when it takes over the questions team, leaves Connect,
+loses or changes its questions key, or is removed. It can use the primary team again only if it still
+belongs to that team and is trusted. While the questions team moves, the membership can stay out of use.
+The end does not delete, close, or rewrite the record. Other devices leave it out when a condition above
+fails, such as after the account key left the account. Until then such a queue can show as a Mac that does
+not answer.
+
+**Earlier versions.** A version without this record ignores it. It does not get the requests that a Mac
+sends through its own queue. A vault without such a record works as before.
+
 ## 8. The Apple Watch
 
 A watch has no account key and opens no dial.
@@ -197,17 +261,40 @@ A watch has no account key and opens no dial.
    watch opens it. `not_ready` until the Mac allowed the watch and the vault synced.
 4. The watch checks its own row and keys, and makes its replica.
 
+**The other Macs.** The sealed body also has `queues`: one entry `{mac, mac_number, number, team_id,
+relay_url, pin, alt}` for each own queue (section 7.1) that holds for the watch. A body with queues has
+`v` 2. Without one it has `v` 1 and no `queues`, as before. The apps call these entries the Macs of the
+handoff. The watch has no account, so it does not check the records: the iPhone did that when it sealed
+the body. The watch keeps the queues and the device UUIDs of the last handoff in the local record
+`requests-watch-v1` of its replica, at most 8 KiB. When the queues do not fit, the last ones are left out;
+the primary route stays. The next handoff replaces all of them.
+
+**New keys.** `requests_watch_revision` on the iPhone changes when the account or its verified devices, the
+questions team, the question key, a device row, a switch, the route, or a queue record changes. After a read
+of the requests the iPhone app compares it, and sends an open watch the message `refresh`, which holds no key.
+The watch then asks for its handoff again, after an answer that runs. A watch that is away gets the message at
+a later read, and asks by itself when it opens. Until the new handoff the watch uses the earlier one.
+
 The iPhone can take the ask of the watch back (`requests_watch_cancel`) while no Mac answered it. It
 needs the offer that the watch signed. The open ask must have the same relay key and answer key, and
 the account key of this iPhone. An ask of another iPhone stays. After an allowance there is nothing to
 take back: the owner removes the watch on the Mac.
 
+The watch sends `cancel` with its offer to the iPhone. The answer is `cancelled` (the ask is closed in the
+vault of the iPhone), `not_pending` (no ask is open, so a Mac can have allowed the watch), `not_allowed` (the
+ask has other keys or is of another iPhone, and stays), or an error text. `cancelled` does not wait for the
+sync, so a Mac can still allow the ask until the sync brings the cancel. After an error or no answer the ask
+can still be open.
+
+The offer, the ask, the cancel, the handoff, and the forwarded requests need Apassy open on the iPhone, with
+the vault of the watch unlocked. The iPhone keeps no message for later. A lock ends a forwarded request.
+
 The iPhone forwards the relay requests of the watch. It forwards only to the origin and the pin of
-the team that it uses itself, and only these paths: the sign-in, `GET /v1/questions`, one question
+a team that it uses itself, which is the primary route or a queue that holds now, and only these paths: the sign-in, `GET /v1/questions`, one question
 and its answers, the push handle, and the watch's own removal. The watch signs its own answers, so
 the iPhone cannot answer for it. The iPhone sees the short-lived relay token of the watch.
 
-Without the iPhone the watch reaches the Mac only through the direct route of
+Without the iPhone the watch reaches a Mac only through the direct route of
 [ios-core-v1](ios-core-v1.md) section 2.1.
 
 ## 9. The switch of one device
@@ -227,7 +314,13 @@ trust and changes the question key. The apps say this at the switch.
 
 ## 10. Limits
 
-- The asking Mac must be awake and online. No other computer stores its requests.
+- The asking Mac must be awake and online. No other computer stores its requests. A Mac without its own
+  queue also needs the Mac that holds the questions team.
+- An iPhone reads the feeds of the agents only through the questions team. A Mac with its own queue publishes
+  its feed there, so the iPhone gets no new feed of that Mac, and cannot remove its exceptions.
+- When a vault leaves an iPhone, or a watch forgets its replica, the device leaves each team that it can
+  reach. The iPhone tries again while the app runs, until a lock or a suspend; the watch tries once. A Mac
+  that is away can keep the device in its team until the owner removes it on a Mac.
 - An ask, an allowance, and the switch arrive with the next sync of the vault.
 - A Mac of version 0.5.30 does not know the switch and accepts answers of a device that is off.
   Update all Macs of the vault.
