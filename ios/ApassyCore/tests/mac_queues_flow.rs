@@ -21,14 +21,15 @@ use apassy::net::tls_front::{Front, FrontHandle, FrontOptions};
 use apassy::questions::access_request as access;
 use apassy::relay::membership::new_device_uuid;
 use apassy::relay::requests::{Account, publish_queue};
-use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
+use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, sign_in_message};
 use apassy::vault::{MembershipPurpose, RelayMembership, TrustedDeviceKind, Vault};
 use questions_fixture::*;
 use questions_relay::{FakeGateway, QuestionsRelay, now};
 use serde_json::{Value, json};
 
-/// The team of the queue of the second Mac.
-const OWN: &str = "t_9n4p6r8t2v";
+/// The team of the queue of the second Mac. As each relay makes it: `t_` and ten of `a-z2-7`. The
+/// client connects to no other team.
+const OWN: &str = "t_5n4p6r7t2v";
 const ORIGIN: &str = "https://connect.example.test";
 const DIAL: &str = "wss://connect.example.test/v1/tunnel/dial/node_k7m2q4x3ca";
 /// Less than the timeout of one relay call (30 s): the wait for a Mac that is away is over.
@@ -173,6 +174,12 @@ fn two_macs() -> (Setup, Second) {
             .unwrap();
         publish(vault, &second, &phone_key);
     });
+    // Without this, a test that expects nothing from the queue would pass for a wrong reason.
+    let shown = list(&setup);
+    assert_eq!(
+        shown["vaults"][0]["macs"][0]["team_id"], OWN,
+        "the queue has its route: {shown}"
+    );
     (setup, second)
 }
 
@@ -238,7 +245,7 @@ fn one_qid_on_two_macs_gets_two_answers() {
         assert_eq!(fails(&setup.core, request), "invalid_input", "{op}");
     }
     let mut unknown = deny(&shown, OWN);
-    unknown["team_id"] = json!("t_3c5x7z9b2d");
+    unknown["team_id"] = json!("t_3c5x7z6b2d");
     assert_eq!(fails(&setup.core, unknown), "not_routed");
     assert!(setup.relay.answers().is_empty() && second.relay.answers().is_empty());
 
@@ -552,6 +559,71 @@ fn the_iphone_forwards_only_to_a_queue_that_holds() {
     let seen = second.relay.log().len();
     assert_eq!(fails(&setup.core, read), "not_enabled");
     assert_eq!(second.relay.log().len(), seen);
+}
+
+/// A lock and a suspend end the request of the watch itself, not only its answer: the long poll of
+/// the second Mac still had most of its time.
+#[test]
+fn a_lock_ends_a_forwarded_request_at_the_queue() {
+    let (setup, second) = two_macs();
+    let watch = DeviceKey::generate().unwrap();
+    second.relay.add_device(watch.public_key());
+    let request = |method: &str, path: &str, token: Option<&str>, body: Option<Value>| {
+        let mut request = json!({"id": 1, "method": method, "url": format!("{}{path}", second.origin),
+                                 "headers": [], "timeout_ms": 50_000, "pin": second.pin});
+        if let Some(token) = token {
+            request["headers"] = json!([["Authorization", format!("Bearer {token}")]]);
+        }
+        if let Some(body) = body {
+            request["body_b64u"] = json!(encode_b64u(body.to_string().as_bytes()));
+        }
+        json!({"op": "requests_forward", "request": request.to_string()})
+    };
+    let result = |path: &str, body: Value| -> Value {
+        let answer = call(&setup.core, request("POST", path, None, Some(body)));
+        let answer: Value = serde_json::from_str(answer["answer"].as_str().unwrap()).unwrap();
+        assert_eq!(answer["status"], 200, "{answer}");
+        let body = decode_b64u(answer["body_b64u"].as_str().unwrap()).unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["result"].clone()
+    };
+    let public = encode_b64u(watch.public_key());
+    let challenge = result(
+        "/v1/auth/challenge",
+        json!({"team_id": OWN, "public_key": public}),
+    );
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let signature = watch
+        .sign(&sign_in_message(&second.origin, OWN, &public, nonce))
+        .unwrap();
+    let signed = result(
+        "/v1/auth/token",
+        json!({"nonce": nonce, "signature": encode_b64u(&signature)}),
+    );
+    let token = signed["token"].as_str().unwrap();
+    let poll = request("GET", "/v1/questions?since=1000&wait=25", Some(token), None);
+    let polls = || {
+        let log = second.relay.log();
+        log.iter()
+            .filter(|line| *line == "GET /v1/questions")
+            .count()
+    };
+    for op in ["lock", "suspend"] {
+        let before = polls();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| fails(&setup.core, poll.clone()));
+            let started = Instant::now();
+            while polls() == before {
+                assert!(started.elapsed() < SOON, "the poll is not at the Mac");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let locked = Instant::now();
+            call(&setup.core, json!({"op": op}));
+            assert_eq!(waiting.join().unwrap(), "locked", "{op}");
+            let took = locked.elapsed();
+            assert!(took < Duration::from_secs(10), "{op}: {took:?}");
+        });
+        call(&setup.core, json!({"op": "unlock", "passphrase": PASS}));
+    }
 }
 
 /// The value that tells the app to refresh its watch: it changes with the queue of a Mac, and not

@@ -67,7 +67,9 @@ use super::relay_crypto::{
     DeviceKey, HeadFields, MAX_SNAPSHOT_BYTES, NO_PREVIOUS, SignedHead, decode_b64u, hash_from_hex,
     link_code_team, safety_words, same_words, sha256_hex, sign_in_message, valid_team_code,
 };
-use super::relay_http::{self, Answer, Body, Cancel, HttpError, RelayUrl, Request, TlsTrust};
+use super::relay_http::{
+    self, Answer, Body, Cancel, EitherCancel, HttpError, RelayUrl, Request, TlsTrust,
+};
 use super::state::{self, ApprovedHead, SyncState, TransportKind};
 use super::transport::{Precondition, Remote, RemoteHead, SyncTransport};
 use super::{
@@ -538,6 +540,9 @@ impl Removal {
     }
 }
 
+/// How often a caller that waits for the sign-in of another one looks at its cancel.
+const CANCEL_STEP: Duration = Duration::from_millis(50);
+
 /// One sign-in of a [`Session`] at a time ([`Session::bearer_until`]).
 #[derive(Debug, Default)]
 struct SignIns {
@@ -557,22 +562,35 @@ impl Drop for SignInTurn<'_> {
 
 impl SignIns {
     /// Wait while another caller signs in, at most until `deadline`, then take the turn.
-    /// `Unreachable` when the deadline passed first, as a call that ran out of time.
-    fn take(&self, deadline: Option<Instant>) -> Result<SignInTurn<'_>, ApiError> {
+    /// `Unreachable` when the deadline passed first, as a call that ran out of time;
+    /// `Locked` when `cancel` closed first.
+    fn take(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&Cancel>,
+    ) -> Result<SignInTurn<'_>, ApiError> {
         let mut running = lock(&self.running);
         while *running {
-            running = match deadline {
+            if cancel.is_some_and(Cancel::is_closed) {
+                return Err(SyncError::Vault(VaultErrorKind::Locked).into());
+            }
+            let left = deadline.map(|end| end.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return Err(ApiError::Unreachable);
+            }
+            // A cancel wakes no waiter here, so one that has a cancel looks at it in steps.
+            let step = match cancel {
+                Some(_) => Some(left.map_or(CANCEL_STEP, |left| left.min(CANCEL_STEP))),
+                None => left,
+            };
+            running = match step {
                 None => self
                     .ended
                     .wait(running)
                     .unwrap_or_else(PoisonError::into_inner),
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(ApiError::Unreachable);
-                    }
+                Some(step) => {
                     self.ended
-                        .wait_timeout(running, left)
+                        .wait_timeout(running, step)
                         .unwrap_or_else(PoisonError::into_inner)
                         .0
                 }
@@ -833,8 +851,15 @@ impl Session {
     }
 
     /// Challenge and token (contract section 5). A `403 join_pending` is
-    /// `Relay(JoinPending)`.
-    fn sign_in(&self, deadline: Option<Instant>) -> Result<Token, ApiError> {
+    /// `Relay(JoinPending)`. [`Self::close`] ends it, and so does `cancel`: a relay that is
+    /// away never holds a caller that waits no more.
+    fn sign_in(
+        &self,
+        deadline: Option<Instant>,
+        cancel: Option<&Cancel>,
+    ) -> Result<Token, ApiError> {
+        let either = cancel.map(|cancel| EitherCancel::of(&self.cancel, cancel));
+        let ends = either.as_ref().map_or(&self.cancel, EitherCancel::cancel);
         let public_key = self.key.public_key_b64u();
         let mut request = json_request(
             "POST",
@@ -843,6 +868,7 @@ impl Session {
             &serde_json::json!({"team_id": self.team_id, "public_key": public_key}),
         );
         self.bind(&mut request, deadline);
+        request.cancel = Some(ends);
         // A challenge for a key that is no live device of the team gets `401`.
         let challenge: Challenge =
             call(&self.url, &request).map_err(|error| self.note_removed(error))?;
@@ -871,6 +897,7 @@ impl Session {
             }),
         );
         self.bind(&mut request, deadline);
+        request.cancel = Some(ends);
         // A `401` here is a sign-in that failed (the nonce ended, the relay started
         // again), not a removal (contract section 5): it passes by itself.
         let answer: TokenAnswer = call(&self.url, &request).map_err(|error| match error {
@@ -906,7 +933,7 @@ impl Session {
     /// The access token: the one in memory, or a new sign-in that ends by `deadline`. A
     /// closed session signs in no more.
     fn bearer(&self, deadline: Option<Instant>) -> Result<Zeroizing<String>, ApiError> {
-        self.bearer_until(deadline, None)
+        self.bearer_until(deadline, None, None)
     }
 
     /// [`Self::bearer`] with a token in memory only when it lasts past `until` too: an
@@ -918,20 +945,22 @@ impl Session {
     /// until its own `deadline`, and then takes its answer: its token, or the refusal
     /// that marked the device. So a refusal and a sign-in that works never cross: two
     /// sign-ins at once could leave a refused sync with no mark, or a mark with a
-    /// token in memory, which no later sign-in would clear.
+    /// token in memory, which no later sign-in would clear. `cancel` ends the sign-in of
+    /// this caller, or its wait; the next caller then signs in itself.
     fn bearer_until(
         &self,
         deadline: Option<Instant>,
         until: Option<Instant>,
+        cancel: Option<&Cancel>,
     ) -> Result<Zeroizing<String>, ApiError> {
         if let Some(ready) = self.bearer_ready(until) {
             return ready;
         }
-        let _turn = self.sign_ins.take(deadline)?;
+        let _turn = self.sign_ins.take(deadline, cancel)?;
         if let Some(ready) = self.bearer_ready(until) {
             return ready;
         }
-        let token = self.sign_in(deadline)?;
+        let token = self.sign_in(deadline, cancel)?;
         let value = token.value.clone();
         if !self.cancel.is_closed() {
             *lock(&self.token) = Some(token);
@@ -979,19 +1008,21 @@ impl Session {
         deadline: Option<Instant>,
         call: impl Fn(&str) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        self.authed_until(deadline, None, call)
+        self.authed_until(deadline, None, None, call)
     }
 
-    /// [`Self::authed_by`] with a token that lasts past `until` ([`Self::bearer_until`]).
+    /// [`Self::authed_by`] with a token that lasts past `until`, and a sign-in that `cancel`
+    /// ends too ([`Self::bearer_until`]).
     fn authed_until<T>(
         &self,
         deadline: Option<Instant>,
         until: Option<Instant>,
+        cancel: Option<&Cancel>,
         call: impl Fn(&str) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         let mut retried = false;
         loop {
-            let bearer = self.bearer_until(deadline, until)?;
+            let bearer = self.bearer_until(deadline, until, cancel)?;
             match call(&bearer) {
                 Err(ApiError::Relay { status: 401, .. }) if !retried => {
                     *lock(&self.token) = None;
@@ -2014,7 +2045,7 @@ impl SyncTransport for RelayTransport {
         let deadline = self.transfer_deadline();
         let pushed = self
             .session
-            .authed_until(self.deadline, deadline, |bearer| {
+            .authed_until(self.deadline, deadline, None, |bearer| {
                 let mut request = Request::new("PUT", "/v1/sync/snapshot".to_owned(), Some(bearer));
                 self.session.bind(&mut request, deadline);
                 request.headers.push(("If-Match", format!("\"{base}\"")));

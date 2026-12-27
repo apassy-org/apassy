@@ -19,6 +19,8 @@
 //! - "Move Approvals to Connect" keeps the hosted membership and its devices until the
 //!   first question went round through the new route, and only then takes them off.
 //! - A revoke on the node holds at the next request of the iPhone through the dial.
+//! - A second Mac serves its own requests while the first one is away ([`second_mac`]): there
+//!   the host, its node, and the dial are the ones of the product.
 
 use crate::common::fake_relay;
 
@@ -635,170 +637,855 @@ fn the_move_to_connect_retires_the_hosted_path_only_after_the_first_round_trip()
     );
 }
 
-/// Connect-requests-v1: the owner allowed a MacBook once on the first Mac. With the first Mac
-/// away, the MacBook asks through its own node, and an iPhone reads and answers there with the
-/// key that it has already.
-#[test]
-fn a_second_mac_serves_its_own_requests_while_the_first_one_is_away() {
-    use apassy::connect::AccountSigner;
-    use apassy::relay::requests::{Account, mac_queues, publish_queue, queue_recipients};
-    use apassy::vault::{MembershipPurpose, TrustedDeviceKind};
+/// Connect-requests-v1 with two Macs, each part the one of the product. The MacBook is a real
+/// `Host` in a process of its own: its device tick runs `settle`, which starts its node and
+/// serves its queue. This process is the first Mac until it goes away, the iPhone, and a
+/// Connect on the loopback that carries the dial of the iPhone to the tunnel of the MacBook.
+///
+/// Two processes: the node of a Mac gives its origin a local route in its process, so an iPhone
+/// in the same process would never dial.
+#[cfg(all(feature = "host", unix, debug_assertions))]
+mod second_mac {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::MutexGuard;
+    use std::sync::atomic::AtomicU32;
+    use std::thread::{self, JoinHandle};
+
+    use apassy::connect::dial::{DialAccount, DialState, Transport};
+    use apassy::connect::{
+        AccountSigner, AccountState, ConnectError, DeviceKeyStore, MemoryKeyStore, account_file,
+    };
+    use apassy::host::devices::Devices;
+    use apassy::host::node::{register_test_remote_connect, register_test_remote_node};
+    use apassy::host::{ConnectAccess, Host, HostOptions};
+    use apassy::node::NodeOptions;
+    use apassy::node::backend::{
+        AuditRow, CatalogItem, CreatedAgent, NewCloudAgent, NodeAgentId, NodeBackend, NodeConfig,
+        NodeError, NodeRunId, NodeSecret, NodeTailnet, NodeTeamId, PendingRun, RunState,
+        RunningNode, SyncReport,
+    };
+    use apassy::node::funnel::{CliOutput, TailscaleCli};
+    use apassy::node::master_key::NoKeychain;
+    use apassy::node::tunnel::frame::{self, CLOSE, Kind, OPEN, RESET};
+    use apassy::node::tunnel::ws::{self, Message};
+    use apassy::node::tunnel::{ConnectSetup, Failure, TunnelAuth};
+    use apassy::relay::requests::{Account, link_device, mac_queues, own_queue, serves_own_queue};
+    use apassy::sync::post_json;
+    use apassy::vault::{MembershipPurpose, TrustedDeviceKind};
+    use apassy::vaults::Registry;
+    use serde_json::{Value, json};
+
+    use super::*;
 
     const MINI: &str = "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d";
     const BOOK: &str = "1c8f6d4b-0e2a-4b3c-9d7e-5f1a2b3c4d5e";
     const PHONE: &str = "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
-    let root = TempDir::new().expect("dir");
-    let (mini, book) = (node(), node());
-    let team = |node: &Node, name: &str| {
-        new_questions_team_at(&mac_url(node), &node.relay.team_code(), "Personal", name)
-            .expect("node team")
-    };
-    // The team on the node of the MacBook has the relay key that the first Mac allowed.
-    let shared = team(&mini, "Mac mini");
-    let mut own = team(&book, "MacBook");
-    own.purposes = BTreeSet::from([MembershipPurpose::RequestsMac]);
-    let (phone_key, answer) = (
-        DeviceKey::generate().expect("key"),
-        DeviceKey::generate().expect("key"),
-    );
-    let mini_client = QuestionsClient::from_membership(&shared).expect("client");
-    let book_number = mini_client
-        .enroll_key("MacBook", &own.public_key)
-        .expect("the MacBook");
-    let phone_name = link_device_name(IPHONE, answer.public_key()).expect("name");
-    let phone_number = mini_client
-        .enroll_key(&phone_name, phone_key.public_key())
-        .expect("the iPhone");
-    mini_client.close();
+    /// The node of the MacBook at Connect. The one of the first Mac is [`NODE`].
+    const BOOK_NODE: &str = "node_aaaaaaaaaa";
+    const ZONE: &str = "node.example.test";
+    const TOKEN: &str = "tok-synthetic-second-mac";
+    const MAC_RECORDS: &str = "requests-mac-v1:";
+    const TEST: &str = "connect_pairing::second_mac::a_second_mac_serves_its_own_requests_while_the_first_one_is_away";
+    /// Set in the process of the MacBook: its data directory.
+    const MACBOOK_DIR: &str = "APASSY_TEST_SECOND_MAC_DIR";
+    /// What the MacBook gives the iPhone in place of a sync, in its data directory.
+    const HANDOFF: &str = "test-handoff.json";
+    const ACCOUNT_KEY: &str = "test-account-key";
+    /// The tick of the devices looks every 10 s, and the node starts between two looks.
+    const WAIT: Duration = Duration::from_secs(60);
 
-    // The rows that a sync gives both devices, and the membership that each took.
-    let open = |name: &str, identity: Option<&str>, key: &DeviceKey, number: u64| {
-        let mut vault = Vault::create(&root.path().join(name), PASS).expect("create");
-        vault.unlock(PASS).expect("unlock");
-        if let Some(identity) = identity {
-            vault
-                .adopt_replica_identity(identity)
-                .expect("the same vault");
-        }
-        for (uuid, name, kind, sign, answer, number) in [
-            (
-                MINI,
-                "Mac mini",
-                TrustedDeviceKind::Mac,
-                shared.public_key.as_slice(),
-                None,
-                shared.device_id,
-            ),
-            (
-                BOOK,
-                "MacBook",
-                TrustedDeviceKind::Mac,
-                own.public_key.as_slice(),
-                None,
-                book_number,
-            ),
-            (
-                PHONE,
-                IPHONE,
-                TrustedDeviceKind::Iphone,
-                phone_key.public_key(),
-                Some(answer.public_key()),
-                phone_number,
-            ),
-        ] {
-            vault
-                .register_trusted_device(uuid, name, kind, sign, answer)
-                .expect("row");
-            vault
-                .set_trusted_device_relay_id(uuid, &shared.team_id, number)
-                .expect("number");
-        }
-        vault.set_questions_team(&shared.team_id).expect("team");
-        vault
-            .add_relay_membership(&RelayMembership {
-                team_id: shared.team_id.clone(),
-                relay_url: shared.relay_url.clone(),
-                device_id: number,
-                public_key: key.public_key().to_vec(),
-                key_pkcs8: key.pkcs8().expect("key").clone(),
-                purposes: BTreeSet::from([MembershipPurpose::Questions]),
-                created_at: 0,
-                pin: shared.pin.clone(),
-                alt: shared.alt.clone(),
-            })
-            .expect("membership");
-        vault
-    };
-    let book_key = DeviceKey::from_pkcs8(own.key_pkcs8.clone()).expect("key");
-    let mut book_vault = open("book.db", None, &book_key, book_number);
-    let identity = book_vault.sync_identity().expect("identity").vault_id;
-    let mut phone_vault = open("phone.db", Some(&identity), &phone_key, phone_number);
-    drop(mini);
-
-    // The MacBook adds the devices that the first Mac allowed, and names its queue.
-    book_vault.add_relay_membership(&own).expect("own queue");
-    let book_client = QuestionsClient::from_membership(&own).expect("client");
-    let mut numbers = BTreeMap::new();
-    for device in queue_recipients(&book_vault).expect("recipients") {
-        let number = book_client
-            .enroll_key(&device.name, &device.sign_key)
-            .expect("enroll");
-        numbers.insert(device.sign_key, number);
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    assert_eq!(numbers.len(), 2);
-    let signer = AccountSigner::with_key(DeviceKey::generate().expect("key"));
-    let account = Account {
-        origin: apassy::connect::configured_origin()
-            .trim_end_matches('/')
-            .to_owned(),
-        account_id: "acc_k7m2q4x3ca".to_owned(),
-        known: vec![signer.public_key().to_vec()],
-    };
-    own.alt.push(route().text());
-    publish_queue(&mut book_vault, &account, &signer, &own, &numbers, now()).expect("publish");
-    let asks = questions_membership(&book_vault)
-        .expect("read")
-        .expect("a membership");
-    assert_eq!(asks.team_id, own.team_id);
 
-    for (name, value) in book_vault
-        .requests_records("requests-mac-v1:")
-        .expect("the record")
-    {
-        phone_vault
-            .write_requests_record(&format!("requests-mac-v1:{name}"), &value)
-            .expect("carry");
+    fn wait_for<T>(what: &str, check: impl FnMut() -> Option<T>) -> T {
+        wait_up_to(WAIT, what, check)
     }
-    let queues = mac_queues(&phone_vault, &account, now()).expect("queues");
-    assert_eq!(queues.len(), 1);
-    assert_eq!(queues[0].mac.uuid, BOOK);
-    let phone = QuestionsClient::from_membership(&queues[0].membership).expect("client");
-    let key = QuestionKey::from_bytes([7; 32]);
-    let qid = new_qid().expect("qid");
-    let card = sealed(&key, b"synthetic card");
-    book_client
-        .post_question(&qid, "member", now() + 300, &card)
-        .expect("post");
-    let listed = phone.list(0, Duration::ZERO).expect("list");
-    let question = listed
-        .questions
-        .iter()
-        .find(|question| question.qid == qid)
-        .expect("the question of the MacBook");
-    assert_eq!(
-        queues[0].mac.relay_devices.get(&own.team_id),
-        Some(&question.from_device_id)
-    );
-    phone
-        .post_answer(&qid, &sealed(&key, b"synthetic answer"))
-        .expect("answer");
-    let answers = book_client
-        .answers(&qid, 0, Duration::ZERO)
-        .expect("answers");
-    let from = book_vault
-        .trusted_device_by_relay_id(&own.team_id, answers.answers[0].device_id)
-        .expect("read")
-        .expect("a device of the queue");
-    assert_eq!(from.uuid, PHONE);
+
+    fn wait_up_to<T>(most: Duration, what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let end = Instant::now() + most;
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < end, "timed out: {what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn shared_key() -> QuestionKey {
+        QuestionKey::from_bytes([7; 32])
+    }
+
+    // ---- Connect: the registration of a node, its tunnel, and the dial to it. ----
+
+    type Writer = Arc<Mutex<TcpStream>>;
+
+    #[derive(Default)]
+    struct Routes {
+        /// The WebSocket of the node of the MacBook.
+        node: Mutex<Option<Writer>>,
+        /// The open dials by stream.
+        dials: Mutex<BTreeMap<u32, Writer>>,
+        last_stream: AtomicU32,
+        /// The dials that reached the node.
+        carried: AtomicUsize,
+    }
+
+    struct Connect {
+        origin: String,
+        routes: Arc<Routes>,
+    }
+
+    impl Connect {
+        fn start() -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+            let origin = format!("http://{}", listener.local_addr().expect("addr"));
+            let routes = Arc::new(Routes::default());
+            let served = Arc::clone(&routes);
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let routes = Arc::clone(&served);
+                    thread::spawn(move || routes.serve(stream));
+                }
+            });
+            Self { origin, routes }
+        }
+    }
+
+    fn answer(stream: &mut TcpStream, status: u16, body: &Value) -> Option<()> {
+        let body = body.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()
+    }
+
+    fn refuse(stream: &mut TcpStream, status: u16, code: &str) -> Option<()> {
+        let body = json!({"ok": false, "error": {"code": code, "message": "synthetic"}});
+        answer(stream, status, &body)
+    }
+
+    impl Routes {
+        fn serve(&self, mut stream: TcpStream) -> Option<()> {
+            // Byte by byte: what follows the head is a body or a WebSocket.
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).ok()?;
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).ok()?;
+            let mut lines = head.split("\r\n");
+            let mut first = lines.next()?.split(' ');
+            let (method, path) = (first.next()?, first.next()?);
+            let headers: Vec<(&str, &str)> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim(), value.trim()))
+                .collect();
+            let header = |wanted: &str| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| *value)
+            };
+            if header("authorization") != Some(format!("Bearer {TOKEN}").as_str()) {
+                return refuse(&mut stream, 401, "unauthenticated");
+            }
+            if (method, path) == ("POST", "/v1/tunnel/nodes") {
+                let mut body = vec![0; header("content-length")?.parse().ok()?];
+                stream.read_exact(&mut body).ok()?;
+                let asked: Value = serde_json::from_slice(&body).ok()?;
+                let label = BOOK_NODE.strip_prefix("node_")?;
+                let view = json!({"ok": true, "result": {
+                    "node_id": BOOK_NODE, "account_id": "acc_k7m2q4x3ca",
+                    "device_id": "dev_k7m2q4x3ca", "name": asked["name"], "pin": asked["pin"],
+                    "public_name": format!("{label}.{ZONE}"), "online": false,
+                    "created_at": 1_790_000_000u64,
+                }});
+                return answer(&mut stream, 200, &view);
+            }
+            let dialled = path.strip_prefix("/v1/tunnel/dial/");
+            if dialled.is_none() && path != "/v1/tunnel/node" {
+                return refuse(&mut stream, 404, "not_found");
+            }
+            let node = lock(&self.node).clone();
+            // Only the MacBook has a tunnel: the first Mac is away.
+            if dialled.is_some() && (dialled != Some(BOOK_NODE) || node.is_none()) {
+                return refuse(&mut stream, 503, "tunnel_offline");
+            }
+            let accept = ws::check_upgrade(method, headers.iter().copied()).ok()?;
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {}\r\n\r\n",
+                ws::SUBPROTOCOL
+            )
+            .ok()?;
+            let writer: Writer = Arc::new(Mutex::new(stream.try_clone().ok()?));
+            match node.filter(|_| dialled.is_some()) {
+                Some(node) => self.carry_dial(stream, &writer, &node),
+                None => self.carry_node(stream, &writer),
+            }
+        }
+
+        /// The frames of the node: the bytes of a stream go to its dial.
+        fn carry_node(&self, stream: TcpStream, node: &Writer) -> Option<()> {
+            *lock(&self.node) = Some(Arc::clone(node));
+            let mut reader = ws::Reader::server(stream, frame::MAX_MESSAGE);
+            loop {
+                let bytes = match reader.read_message() {
+                    Ok(Message::Binary(bytes)) => bytes,
+                    Ok(Message::Ping(payload)) => {
+                        send(node, ws::OP_PONG, &payload)?;
+                        continue;
+                    }
+                    Ok(Message::Pong(_)) => continue,
+                    _ => break,
+                };
+                let part = frame::decode(&bytes).ok()?;
+                if part.is_window() {
+                    continue;
+                }
+                let dial = lock(&self.dials).get(&part.stream).cloned();
+                if let Some(dial) = dial
+                    && !part.payload.is_empty()
+                {
+                    let _ = send(&dial, ws::OP_BINARY, &part.payload);
+                    let read = u32::try_from(part.payload.len()).ok()?;
+                    let credit = frame::window(part.stream, part.kind, read);
+                    send(node, ws::OP_BINARY, &credit)?;
+                }
+                if part.flags & (CLOSE | RESET) != 0
+                    && let Some(dial) = lock(&self.dials).remove(&part.stream)
+                {
+                    let end = ws::close_payload(ws::close::NORMAL);
+                    let _ = send(&dial, ws::OP_CLOSE, &end);
+                }
+            }
+            *lock(&self.node) = None;
+            Some(())
+        }
+
+        /// One dial: its bytes are a stream of the tunnel of the node.
+        fn carry_dial(&self, stream: TcpStream, dial: &Writer, node: &Writer) -> Option<()> {
+            let id = {
+                // The numbers of the streams grow in the order in which the node sees them.
+                let mut node = lock(node);
+                let id = self.last_stream.fetch_add(1, Ordering::SeqCst) + 1;
+                lock(&self.dials).insert(id, Arc::clone(dial));
+                let open = frame::encode(id, Kind::Device, OPEN, b"");
+                ws::write_frame(&mut *node, ws::OP_BINARY, &open, None).ok()?;
+                id
+            };
+            self.carried.fetch_add(1, Ordering::SeqCst);
+            let mut reader = ws::Reader::server(stream, 1024 * 1024);
+            loop {
+                match reader.read_message() {
+                    Ok(Message::Binary(bytes)) => {
+                        for part in bytes.chunks(frame::MAX_PAYLOAD) {
+                            let data = frame::encode(id, Kind::Device, 0, part);
+                            send(node, ws::OP_BINARY, &data)?;
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => send(dial, ws::OP_PONG, &payload)?,
+                    Ok(Message::Pong(_)) => {}
+                    _ => break,
+                }
+            }
+            if lock(&self.dials).remove(&id).is_some() {
+                let reset = frame::encode(id, Kind::Device, RESET, b"");
+                send(node, ws::OP_BINARY, &reset)?;
+            }
+            Some(())
+        }
+    }
+
+    fn send(to: &Writer, opcode: u8, payload: &[u8]) -> Option<()> {
+        ws::write_frame(&mut *lock(to), opcode, payload, None).ok()
+    }
+
+    /// The account of the iPhone, for its dial.
+    struct PhoneAccount(String);
+
+    impl DialAccount for PhoneAccount {
+        fn with_dial_token(
+            &self,
+            call: &mut dyn FnMut(&str, &str) -> Result<(), ConnectError>,
+        ) -> Result<Option<()>, ConnectError> {
+            call(&self.0, TOKEN).map(Some)
+        }
+    }
+
+    // ---- The node of the MacBook: the relay is the fake one, the rest is the product. ----
+
+    struct Backend(Arc<FakeRelay>);
+
+    impl NodeBackend for Backend {
+        fn start(&self, _config: NodeConfig) -> Result<Box<dyn RunningNode>, NodeError> {
+            Err(NodeError::new(
+                "not_supported",
+                "The node needs its device origin.",
+            ))
+        }
+
+        fn start_on_tailnet(
+            &self,
+            config: NodeConfig,
+            tailnet: Option<NodeTailnet>,
+        ) -> Result<Box<dyn RunningNode>, NodeError> {
+            let Some(tailnet) = tailnet else {
+                return self.start(config);
+            };
+            self.0.set_origin(&tailnet.node_origin);
+            Ok(Box::new(RelayNode(Arc::clone(&self.0))))
+        }
+    }
+
+    struct RelayNode(Arc<FakeRelay>);
+
+    /// The team of the cloud agents, which this test does not use.
+    const AGENTS: &str = "t_agentteama";
+
+    fn no_agents<T>() -> Result<T, NodeError> {
+        Err(NodeError::new("not_supported", "This node has no agents."))
+    }
+
+    impl RunningNode for RelayNode {
+        fn node_addr(&self) -> SocketAddr {
+            self.0
+                .url
+                .strip_prefix("http://")
+                .and_then(|addr| addr.parse().ok())
+                .expect("the address of the fake relay")
+        }
+        fn public_addr(&self) -> Option<SocketAddr> {
+            None
+        }
+        fn tailnet_addr(&self) -> Option<SocketAddr> {
+            Some(self.node_addr())
+        }
+        fn local_route_addr(&self) -> Option<SocketAddr> {
+            Some(self.node_addr())
+        }
+        fn create_team(&self, _name: &str) -> Result<NodeTeamId, NodeError> {
+            Ok(NodeTeamId(AGENTS.to_owned()))
+        }
+        fn has_team(&self, team: &NodeTeamId) -> bool {
+            team.0 == AGENTS || self.0.has_team(&team.0)
+        }
+        fn create_device_team(
+            &self,
+            name: &str,
+            device_name: &str,
+            public_key_b64u: &str,
+        ) -> Result<(NodeTeamId, u64), NodeError> {
+            let failed = || NodeError::new("relay_error", "The fake relay made no team.");
+            let body = json!({
+                "code": self.0.team_code(), "team": name, "owner": "owner",
+                "device_name": device_name, "public_key": public_key_b64u,
+            });
+            let url = RelayUrl::parse(&self.0.url).map_err(|_| failed())?;
+            let (_, answer) = post_json(
+                &url,
+                "/v1/teams",
+                body.to_string().as_bytes(),
+                Duration::from_secs(10),
+            )
+            .map_err(|_| failed())?;
+            let answer: Value = serde_json::from_slice(&answer).map_err(|_| failed())?;
+            let team = answer["result"]["team_id"].as_str().ok_or_else(failed)?;
+            let device = answer["result"]["device_id"].as_u64().ok_or_else(failed)?;
+            Ok((NodeTeamId(team.to_owned()), device))
+        }
+        fn check_value(&self, _value: &NodeSecret) -> Result<(), NodeError> {
+            Ok(())
+        }
+        fn sync_items(
+            &self,
+            _team: &NodeTeamId,
+            _items: &[CatalogItem],
+        ) -> Result<SyncReport, NodeError> {
+            Ok(SyncReport::default())
+        }
+        fn create_agent(
+            &self,
+            _team: &NodeTeamId,
+            _agent: &NewCloudAgent,
+        ) -> Result<CreatedAgent, NodeError> {
+            no_agents()
+        }
+        fn set_agent_items(
+            &self,
+            _team: &NodeTeamId,
+            _agent: NodeAgentId,
+            _items: &[String],
+        ) -> Result<(), NodeError> {
+            no_agents()
+        }
+        fn revoke_agent(&self, _team: &NodeTeamId, _agent: NodeAgentId) -> Result<(), NodeError> {
+            no_agents()
+        }
+        fn wait_pending(
+            &self,
+            _team: &NodeTeamId,
+            timeout: Duration,
+        ) -> Result<Vec<PendingRun>, NodeError> {
+            thread::sleep(timeout.min(Duration::from_millis(100)));
+            Ok(Vec::new())
+        }
+        fn release(
+            &self,
+            _team: &NodeTeamId,
+            _run: NodeRunId,
+            _values: Vec<NodeSecret>,
+            _reason: Option<&str>,
+        ) -> Result<RunState, NodeError> {
+            no_agents()
+        }
+        fn deny(
+            &self,
+            _team: &NodeTeamId,
+            _run: NodeRunId,
+            _reason: &str,
+        ) -> Result<RunState, NodeError> {
+            no_agents()
+        }
+        fn run_state(&self, _team: &NodeTeamId, _run: NodeRunId) -> Result<RunState, NodeError> {
+            no_agents()
+        }
+        fn recent_audit(
+            &self,
+            _team: &NodeTeamId,
+            _run: Option<NodeRunId>,
+            _limit: u32,
+        ) -> Result<Vec<AuditRow>, NodeError> {
+            Ok(Vec::new())
+        }
+        fn stop(self: Box<Self>) {}
+    }
+
+    struct NoTailscale;
+
+    impl TailscaleCli for NoTailscale {
+        fn run(&self, _args: &[&str]) -> Option<CliOutput> {
+            None
+        }
+    }
+
+    struct MacAccount(String);
+
+    impl TunnelAuth for MacAccount {
+        fn origin(&self) -> String {
+            self.0.clone()
+        }
+        fn with_token(
+            &self,
+            call: &mut dyn FnMut(&str) -> Result<(), Failure>,
+        ) -> Result<(), Failure> {
+            call(TOKEN)
+        }
+        fn entitled(&self) -> Result<(), Failure> {
+            Ok(())
+        }
+        fn has_account(&self) -> bool {
+            true
+        }
+        fn device_id(&self) -> Option<String> {
+            None
+        }
+        fn sign_out(&self) {}
+    }
+
+    /// The process of the MacBook. Nothing here writes its queue: only the tick of the host.
+    fn macbook(dir: &Path) {
+        let origin = apassy::connect::configured_origin();
+        let relay = Arc::new(FakeRelay::start());
+        // A real relay gives a team a random id. Each fake one counts from the same number, so
+        // without this team the queue would get the id of the questions team of the first Mac.
+        new_questions_team(&relay.url, &relay.team_code(), "Other", "Mac").expect("another team");
+        register_test_remote_node(
+            dir,
+            NodeOptions {
+                backend: Arc::new(Backend(Arc::clone(&relay))),
+                keys: Arc::new(NoKeychain),
+                cli: Arc::new(NoTailscale),
+                data_dir: dir.join("node"),
+            },
+        );
+        let mut setup = ConnectSetup::new(Arc::new(MacAccount(origin.clone())));
+        setup.acme = None;
+        setup.zone = ZONE.to_owned();
+        register_test_remote_connect(dir, setup);
+        let store = MemoryKeyStore::new();
+        store
+            .store(&std::fs::read(dir.join(ACCOUNT_KEY)).expect("the account key"))
+            .expect("store");
+        let mut host = Host::start(
+            Arc::new(|_| {}),
+            HostOptions {
+                data_dir: dir.to_owned(),
+                broker_socket: dir.join("broker.sock"),
+                owner_socket: dir.join("owner.sock"),
+                browser_socket: dir.join("browser.sock"),
+                updates: false,
+                question_feed: false,
+                connect: ConnectAccess::Test {
+                    store: Arc::new(store),
+                    origin,
+                },
+                ..HostOptions::default()
+            },
+        )
+        .expect("the host");
+        host.remote_control();
+        let shared = host.session().shared_vault();
+        lock(&shared)
+            .as_mut()
+            .expect("the last vault")
+            .unlock(PASS)
+            .expect("unlock");
+        let primary = lock(&shared)
+            .as_ref()
+            .and_then(|vault| questions_membership(vault).expect("read"))
+            .expect("the questions team of the first Mac");
+
+        let devices = Devices::default();
+        let own = wait_for("settle serves the own queue", || {
+            host.poll();
+            devices.tick(&host);
+            let slot = lock(&shared);
+            own_queue(slot.as_ref().expect("vault")).expect("read")
+        });
+        assert_ne!(own.membership.team_id, primary.team_id);
+        assert_eq!(own.membership.public_key, primary.public_key);
+        assert_eq!(
+            own.membership.purposes,
+            BTreeSet::from([MembershipPurpose::RequestsMac])
+        );
+        assert_eq!(own.numbers.len(), 3, "both Macs and the iPhone");
+        assert_eq!(relay.team_devices(&own.membership.team_id).len(), 3);
+        let (asks, records) = {
+            let slot = lock(&shared);
+            let vault = slot.as_ref().expect("vault");
+            assert_eq!(
+                vault.questions_team().expect("read"),
+                Some(primary.team_id),
+                "the first Mac keeps the questions team"
+            );
+            let records: BTreeMap<String, String> = vault
+                .requests_records(MAC_RECORDS)
+                .expect("the record")
+                .into_iter()
+                .map(|(name, value)| (name, String::from_utf8(value.to_vec()).expect("text")))
+                .collect();
+            (
+                questions_membership(vault)
+                    .expect("read")
+                    .expect("a membership"),
+                records,
+            )
+        };
+        assert_eq!(asks.team_id, own.membership.team_id);
+
+        let client = QuestionsClient::from_membership(&asks).expect("client");
+        let qid = new_qid().expect("qid");
+        client
+            .post_question(
+                &qid,
+                "member",
+                now() + 300,
+                &sealed(&shared_key(), b"synthetic card"),
+            )
+            .expect("post");
+        let handoff = json!({"qid": qid, "team": asks.team_id, "records": records});
+        std::fs::write(dir.join("handoff.new"), handoff.to_string()).expect("write");
+        std::fs::rename(dir.join("handoff.new"), dir.join(HANDOFF)).expect("rename");
+
+        let from = wait_for("the answer of the iPhone", || {
+            host.poll();
+            devices.tick(&host);
+            let answers = client.answers(&qid, 0, Duration::ZERO).expect("answers");
+            answers.answers.first().map(|answer| answer.device_id)
+        });
+        let device = lock(&shared)
+            .as_ref()
+            .expect("vault")
+            .trusted_device_by_relay_id(&asks.team_id, from)
+            .expect("read")
+            .expect("a device of the queue");
+        assert_eq!(device.uuid, PHONE);
+        client.close();
+        host.shutdown();
+    }
+
+    // ---- The first Mac, and what the sync gave the other two devices. ----
+
+    fn save_private(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    }
+
+    fn start_macbook(dir: &Path, origin: &str) -> JoinHandle<Output> {
+        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        command
+            .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(MACBOOK_DIR, dir)
+            .env("APASSY_CONNECT_URL", origin)
+            // Nothing of the person who runs the tests.
+            .env("HOME", dir);
+        thread::spawn(move || command.output().expect("spawn the MacBook"))
+    }
+
+    fn text(output: &Output) -> String {
+        format!(
+            "{:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+
+    /// The owner allowed a MacBook once on the first Mac. With the first Mac away, the MacBook
+    /// makes its own queue on its own node, and an iPhone reads and answers there through the
+    /// Connect dial with the key that it has already.
+    #[test]
+    fn a_second_mac_serves_its_own_requests_while_the_first_one_is_away() {
+        if let Some(dir) = std::env::var_os(MACBOOK_DIR) {
+            macbook(&PathBuf::from(dir));
+            return;
+        }
+        let root = TempDir::new().expect("dir");
+        let dir = root.path().join("book");
+        std::fs::create_dir(&dir).expect("the data directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let connect = Connect::start();
+
+        // The first Mac added the keys of the other two to the team on its node.
+        let mini = node();
+        let mut shared = new_questions_team_at(
+            &mac_url(&mini),
+            &mini.relay.team_code(),
+            "Personal",
+            "Mac mini",
+        )
+        .expect("node team");
+        let key = || DeviceKey::generate().expect("key");
+        let (book_key, phone_key, answer) = (key(), key(), key());
+        let first = QuestionsClient::from_membership(&shared).expect("client");
+        let book_number = first
+            .enroll_key("MacBook", book_key.public_key())
+            .expect("the MacBook");
+        let phone_name = link_device_name(IPHONE, answer.public_key()).expect("name");
+        let phone_number = first
+            .enroll_key(&phone_name, phone_key.public_key())
+            .expect("the iPhone");
+        first.close();
+        shared.alt.push(
+            TunnelRoute::new(&connect.origin, NODE)
+                .expect("the route of the first Mac")
+                .text(),
+        );
+
+        let open = |path: &Path, identity: Option<&str>, key: &DeviceKey, number: u64| {
+            let mut vault = Vault::create(path, PASS).expect("create");
+            vault.unlock(PASS).expect("unlock");
+            if let Some(identity) = identity {
+                vault
+                    .adopt_replica_identity(identity)
+                    .expect("the same vault");
+            }
+            for (uuid, name, kind, sign, answer, number) in [
+                (
+                    MINI,
+                    "Mac mini",
+                    TrustedDeviceKind::Mac,
+                    shared.public_key.as_slice(),
+                    None,
+                    shared.device_id,
+                ),
+                (
+                    BOOK,
+                    "MacBook",
+                    TrustedDeviceKind::Mac,
+                    book_key.public_key(),
+                    None,
+                    book_number,
+                ),
+                (
+                    PHONE,
+                    IPHONE,
+                    TrustedDeviceKind::Iphone,
+                    phone_key.public_key(),
+                    Some(answer.public_key()),
+                    phone_number,
+                ),
+            ] {
+                vault
+                    .register_trusted_device(uuid, name, kind, sign, answer)
+                    .expect("row");
+                vault
+                    .set_trusted_device_relay_id(uuid, &shared.team_id, number)
+                    .expect("number");
+            }
+            vault.set_questions_team(&shared.team_id).expect("team");
+            vault
+                .add_relay_membership(&RelayMembership {
+                    device_id: number,
+                    public_key: key.public_key().to_vec(),
+                    key_pkcs8: key.pkcs8().expect("key").clone(),
+                    purposes: BTreeSet::from([MembershipPurpose::Questions]),
+                    ..shared.clone()
+                })
+                .expect("membership");
+            vault
+        };
+        let book_path = dir.join("Personal.apassy");
+        let mut book_vault = open(&book_path, None, &book_key, book_number);
+        let identity = book_vault.sync_identity().expect("identity").vault_id;
+        let mut phone_vault = open(
+            &root.path().join("phone.db"),
+            Some(&identity),
+            &phone_key,
+            phone_number,
+        );
+
+        // The account of the MacBook, and the link that the first Mac wrote when the owner
+        // allowed exactly this account key.
+        let store = MemoryKeyStore::new();
+        let book_signer = AccountSigner::open_or_create(&store).expect("the account key");
+        let mini_signer = AccountSigner::with_key(key());
+        let mut state = AccountState::for_root(
+            &connect.origin,
+            "acc_k7m2q4x3ca",
+            "dev_k7m2q4x3ca",
+            "MacBook",
+            &book_signer.public_key_b64u(),
+            now(),
+        );
+        state.known.push(mini_signer.public_key_b64u());
+        save_private(
+            &account_file(&dir),
+            &serde_json::to_vec(&state).expect("the account"),
+        );
+        let account_key = store.read().expect("read").expect("the account key");
+        save_private(&dir.join(ACCOUNT_KEY), &account_key);
+        let account = Account::from(&state);
+        assert!(
+            !serves_own_queue(&book_vault, &account, &book_signer).expect("read"),
+            "not before the owner allowed it on the first Mac"
+        );
+        link_device(
+            &mut book_vault,
+            &account,
+            &mini_signer,
+            BOOK,
+            book_signer.public_key(),
+            now(),
+        )
+        .expect("link");
+        drop(book_vault);
+        let mut registry = Registry::new();
+        let id = registry.add("Personal", &book_path, now()).expect("add");
+        registry.mark_opened(&id, now()).expect("opened");
+        registry.save(&dir).expect("the vault list");
+
+        // The first Mac goes away before the MacBook starts: no address and no tunnel of it
+        // answers.
+        drop(mini);
+        let away = Transport::new(Arc::new(PhoneAccount(connect.origin.clone())), true);
+        let member = questions_membership(&phone_vault)
+            .expect("read")
+            .expect("the membership of the iPhone");
+        let first = QuestionsClient::from_member(away.member(&member).expect("member"));
+        assert!(first.list(0, Duration::ZERO).is_err(), "the first Mac");
+
+        let book = start_macbook(&dir, &connect.origin);
+        // Longer than the MacBook waits itself, so that its own failure shows.
+        let handoff = wait_up_to(WAIT * 2, "the queue of the MacBook", || {
+            // Its process ends only after the answer of the iPhone.
+            let ended = book.is_finished();
+            let handoff = std::fs::read(dir.join(HANDOFF)).ok();
+            (handoff.is_some() || ended).then_some(handoff)
+        });
+        let Some(handoff) = handoff else {
+            panic!("{}", text(&book.join().expect("the MacBook")));
+        };
+        let handoff: Value = serde_json::from_slice(&handoff).expect("the handoff");
+        let (qid, team) = (
+            handoff["qid"].as_str().expect("qid"),
+            handoff["team"].as_str().expect("team"),
+        );
+        for (name, value) in handoff["records"].as_object().expect("records") {
+            phone_vault
+                .write_requests_record(
+                    &format!("{MAC_RECORDS}{name}"),
+                    value.as_str().expect("a record").as_bytes(),
+                )
+                .expect("carry");
+        }
+
+        let queues = mac_queues(&phone_vault, &account, now()).expect("queues");
+        assert_eq!(queues.len(), 1);
+        let queue = &queues[0];
+        assert_eq!(queue.mac.uuid, BOOK);
+        assert_eq!(queue.membership.team_id, team);
+        assert_ne!(queue.membership.team_id, shared.team_id);
+        assert_eq!(queue.membership.public_key, phone_key.public_key());
+        assert_eq!(
+            queue.membership.alt,
+            [TunnelRoute::new(&connect.origin, BOOK_NODE)
+                .expect("route")
+                .text()],
+            "the dial is the only way that the record names beside the origin"
+        );
+        wait_for("the tunnel of the MacBook", || {
+            lock(&connect.routes.node).is_some().then_some(())
+        });
+        let transport = Transport::new(Arc::new(PhoneAccount(connect.origin.clone())), true);
+        let phone =
+            QuestionsClient::from_member(transport.member(&queue.membership).expect("member"));
+        let listed = phone
+            .list(0, Duration::ZERO)
+            .expect("list through the dial");
+        let question = listed
+            .questions
+            .iter()
+            .find(|question| question.qid == qid)
+            .expect("the question of the MacBook");
+        assert_eq!(
+            queue.mac.relay_devices.get(team),
+            Some(&question.from_device_id)
+        );
+        phone
+            .post_answer(qid, &sealed(&shared_key(), b"synthetic answer"))
+            .expect("answer through the dial");
+        assert!(transport.dials() > 0, "a dial reached Connect");
+        assert!(transport.dial_route(), "the node answered through it");
+        assert_eq!(transport.dial_state(), DialState::Connected);
+        assert!(connect.routes.carried.load(Ordering::SeqCst) > 0);
+
+        let output = book.join().expect("the MacBook");
+        assert!(output.status.success(), "{}", text(&output));
+        // A wrong test name runs nothing and succeeds.
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed"),
+            "{}",
+            text(&output)
+        );
+
+        // Off for the iPhone ends the queue for it, as it ends the questions team.
+        phone_vault.set_requests_on(PHONE, false).expect("off");
+        assert!(
+            mac_queues(&phone_vault, &account, now())
+                .expect("queues")
+                .is_empty()
+        );
+    }
 }

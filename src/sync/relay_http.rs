@@ -1018,6 +1018,34 @@ impl Drop for Held<'_> {
     }
 }
 
+/// A [`Cancel`] of one call that ends when either of two others closes: the session of the call
+/// (a lock), or the caller that waits no more. It closes neither of them.
+pub(crate) struct EitherCancel<'a> {
+    cancel: Arc<Cancel>,
+    _held: [Held<'a>; 2],
+}
+
+impl<'a> EitherCancel<'a> {
+    pub(crate) fn of(one: &'a Cancel, other: &'a Cancel) -> Self {
+        let cancel = Arc::new(Cancel::default());
+        // One that is closed already closes the new one here.
+        let hold = |parent: &'a Cancel| {
+            let child = Arc::clone(&cancel);
+            let number = parent.hold_pipe(Arc::new(move || child.close()));
+            Held(number.ok().map(|number| (parent, number)))
+        };
+        let held = [hold(one), hold(other)];
+        Self {
+            cancel,
+            _held: held,
+        }
+    }
+
+    pub(crate) fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+}
+
 /// The time left before `deadline`, at most `cap`. `Err(error)` when it passed.
 fn time_left(
     deadline: Option<Instant>,
@@ -2287,8 +2315,13 @@ pub struct Forwarded<'a> {
 pub const FORWARD_LIMIT: Duration = Duration::from_secs(55);
 
 /// Send `request` to the relay at `url` with its pin, its alternatives, and its Connect route.
-/// The caller checked that the path is one that the watch may use.
-pub fn forward(url: &RelayUrl, request: Forwarded<'_>) -> Result<ExternalAnswer, HttpError> {
+/// The caller checked that the path is one that the watch may use. `cancel` ends it
+/// ([`super::RelayMember::forward`]).
+pub(crate) fn forward(
+    url: &RelayUrl,
+    request: Forwarded<'_>,
+    cancel: &Cancel,
+) -> Result<ExternalAnswer, HttpError> {
     let method = match request.method {
         "GET" => "GET",
         "POST" => "POST",
@@ -2312,6 +2345,7 @@ pub fn forward(url: &RelayUrl, request: Forwarded<'_>) -> Result<ExternalAnswer,
     }
     sent.wait = timeout.saturating_sub(EXTERNAL_MARGIN);
     sent.deadline = Some(Instant::now() + timeout);
+    sent.cancel = Some(cancel);
     let answer = exchange(url, &sent)?;
     Ok(ExternalAnswer {
         status: answer.status,

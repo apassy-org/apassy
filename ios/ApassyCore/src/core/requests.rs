@@ -22,7 +22,7 @@ use apassy::relay::requests::{
     Account, HereState, MAC_PREFIX, Offer, ROUTE_RECORD, SignedOffer, WaitsFor, ask_key, asks_now,
     cancel_ask, cancel_watch_ask, here, seal_for_watch, take_route, waits_for, write_ask,
 };
-use apassy::sync::{Forwarded, HttpError, forward, sha256_hex};
+use apassy::sync::{Forwarded, HttpError, sha256_hex};
 
 use super::*;
 
@@ -448,8 +448,9 @@ impl Core {
     /// [`watch_may`]. That is the primary route of a vault, or the queue of another Mac that the
     /// open vault proves right now ([`Self::read_queues`]). A route that went while the request
     /// ran gives no answer. A failure of the relay is an answer in the form of the external transport.
-    /// A lock or a suspend while it runs is `locked`, whatever the relay answered: the answer can
-    /// hold a token of the watch, and this iPhone gives nothing out after a lock.
+    /// A lock, a suspend, or the end of the route ends the request itself. A lock or a suspend is
+    /// `locked`, whatever the relay answered: the answer can hold a token of the watch, and this
+    /// iPhone gives nothing out after a lock.
     fn requests_forward(&self, text: &str) -> CoreResult<Zeroizing<String>> {
         if text.len() > MAX_TEXT {
             return Err(damaged());
@@ -499,16 +500,13 @@ impl Core {
         }
         let bearer = wire.bearer().map_err(|()| damaged())?;
         let answer = match wire.body() {
-            Ok(body) => forward(
-                member.url(),
-                Forwarded {
-                    method: &wire.method,
-                    path,
-                    bearer,
-                    body,
-                    timeout: Duration::from_millis(wire.timeout_ms),
-                },
-            ),
+            Ok(body) => member.forward(Forwarded {
+                method: &wire.method,
+                path,
+                bearer,
+                body,
+                timeout: Duration::from_millis(wire.timeout_ms),
+            }),
             Err(()) => Err(HttpError::Protocol),
         };
         let mut state = guard(&self.questions);

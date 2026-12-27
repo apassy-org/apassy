@@ -18,14 +18,16 @@ use apassy::sync as relay_api;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use apassy::broker::SharedVault;
 use apassy::broker::approvals::{OwnerCheck, OwnerGate};
 use apassy::connect::{
     AccountSigner, ConnectAccount, ConnectClient, DeviceLink, MemoryKeyStore, account_file,
+    signer_policy,
 };
 use apassy::contracts::CredentialKind;
-use apassy::sync::{DeviceKey, HeadFields, RelayConfig, RelaySync, sha256_hex};
+use apassy::sync::{DeviceKey, HeadFields, RelayConfig, RelaySync, SyncError, sha256_hex};
 use apassy::vault::{Field, ItemDraft, SecretValue, TrustedDeviceKind, Vault};
 use apassy_core::Core;
 use fake_connect::{FakeConnect, StoreGuard, StoreRelay};
@@ -178,6 +180,18 @@ impl Mac {
             .expect("register");
     }
 
+    /// As the account feed of the Mac after a refresh: the signers of the device list that
+    /// verified, and when it was asked, go to the relay sync. Without it the Mac knows only
+    /// the devices of the time when it turned the sync on.
+    fn hand_over_signers(&mut self) {
+        let asked = Instant::now();
+        let view = self.account.view().expect("the device list");
+        assert!(view.list_verified);
+        self.sync
+            .set_account_signers(Some(signer_policy(self.account.state())));
+        self.sync.note_device_list(asked);
+    }
+
     /// The owner check that adds a device, with a vault of its own.
     fn confirm(&mut self, link: &DeviceLink) {
         let dir = TempDir::new().expect("dir");
@@ -294,6 +308,7 @@ fn world() -> World {
     let phone = new_phone(&connect);
     phone.join(&mut mac);
     mac.register_devices();
+    mac.hand_over_signers();
     World {
         connect,
         relay,
@@ -567,6 +582,57 @@ fn a_later_head_of_a_planted_device_is_not_merged() {
         "{status}"
     );
     assert_eq!(w.phone.titles(), ["Alpha"]);
+}
+
+/// The Mac turned the sync on before the iPhone joined: it merges nothing of the iPhone until
+/// a device list that verified holds its key.
+#[test]
+fn the_mac_merges_a_new_iphone_only_after_its_verified_list() {
+    let relay = Arc::new(FakeRelay::start());
+    let connect = FakeConnect::with_relay(Arc::clone(&relay) as _);
+    let mut mac = new_mac(&connect);
+    let phone = new_phone(&connect);
+    phone.join(&mut mac);
+    mac.register_devices();
+    phone.open(&mac.team);
+    call(
+        &phone.core,
+        json!({"op": "save", "id": null, "revision": null, "item":
+            {"title": "Gamma", "kind": "api_key", "fields": [
+                {"name": "service", "value": "synthetic", "secret": false},
+                {"name": "token", "value": "SYNTH-gamma", "secret": true}]}}),
+    );
+    assert_eq!(phone.sync()["pushed"], true);
+
+    // The store lists the iPhone, and that alone gives its key no trust.
+    assert_eq!(
+        mac.sync.sync(&mut mac.vault).unwrap_err(),
+        SyncError::ChecksDeviceList
+    );
+    assert_eq!(mac.titles(), ["Alpha"]);
+
+    mac.hand_over_signers();
+    mac.sync.sync(&mut mac.vault).expect("the Mac merges");
+    assert_eq!(mac.titles(), ["Alpha", "Gamma"]);
+}
+
+/// A device that Connect lists, but that no device of the account signed for, gets no trust
+/// from the hand-over: the fresh list ends the wait with a refusal.
+#[test]
+fn the_mac_refuses_a_planted_device_after_a_fresh_list() {
+    let mut w = world();
+    let (signer, number) = planted_device(&w);
+    let forged = head_by(&mut w, &signer, number);
+    w.relay.replace_store_from(&w.mac.team, vec![forged]);
+    assert_eq!(
+        w.mac.sync.sync(&mut w.mac.vault).unwrap_err(),
+        SyncError::ChecksDeviceList
+    );
+    w.mac.hand_over_signers();
+    assert_eq!(
+        w.mac.sync.sync(&mut w.mac.vault).unwrap_err(),
+        SyncError::Damaged
+    );
 }
 
 #[test]

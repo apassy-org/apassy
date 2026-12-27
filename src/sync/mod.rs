@@ -72,7 +72,7 @@ pub use relay_crypto::{
 pub use relay_http::{
     Cancel, DEFAULT_RELAY_URL, ExternalAnswer, ExternalRequest, FORWARD_LIMIT, Forwarded,
     HttpError, HttpTransport, KEPT_DIAL_IDLE, KeptDials, MAX_ALTERNATIVES, NodeRoute, RelayUrl,
-    TUNNEL_DIAL_PATH, TlsTrust, TunnelDialer, TunnelPipe, TunnelRoute, clear_local_route, forward,
+    TUNNEL_DIAL_PATH, TlsTrust, TunnelDialer, TunnelPipe, TunnelRoute, clear_local_route,
     post_json, probe_direct, set_host_dialer, set_http_transport, set_local_route, valid_node_id,
 };
 pub use state::{ApprovedHead, SyncState, TransportKind};

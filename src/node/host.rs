@@ -388,7 +388,8 @@ impl Shared {
         authority: Option<&ConnectAuthority>,
     ) -> Result<(u64, String), NodeError> {
         let current = |vault: &Vault| authority.is_none_or(|authority| authority.holds(vault));
-        let (ended, unsaved): (fn() -> NodeError, fn() -> NodeError) = match authority {
+        type FenceError = fn() -> NodeError;
+        let (ended, unsaved): (FenceError, FenceError) = match authority {
             Some(_) => (super::connect_answer_ended, super::connect_answer_ended),
             None => (vault_locked, agent_not_saved),
         };

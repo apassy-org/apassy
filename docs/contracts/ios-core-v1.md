@@ -1030,7 +1030,7 @@ a move keeps its state. The app shows the state of the answer, and `requests_set
 offer. An open ask of another iPhone, or with other keys, is `not_allowed` and stays. It never ends
 an allowance: when a Mac allowed the watch first, the owner removes the watch on the Mac.
 
-`requests_forward` blocks as long as the forwarded request. Call it off the main thread. It is for the paired Apple Watch only: the app passes the bytes between WatchConnectivity and the core. Its request holds a short-lived token of the watch: do not store or log it. A lock or a suspend while it runs gives `locked`, whatever the relay answered. The answer can hold a token of the watch, so the core drops it. The relay can have applied the request already.
+`requests_forward` blocks as long as the forwarded request. Call it off the main thread. It is for the paired Apple Watch only: the app passes the bytes between WatchConnectivity and the core. Its request holds a short-lived token of the watch: do not store or log it. A lock or a suspend while it runs ends the request at once and gives `locked`, whatever the relay answered. The answer can hold a token of the watch, so the core drops it. The relay can have applied the request already.
 
 After each `sync` the core takes a new route and applies the switch. Error codes: `connect_no_account`, `not_ready`, `not_enabled` (the request is for another team), `not_allowed` (the path is not one of the watch, or the ask is not of this iPhone and this offer), `answer_key_changed`, and `locked` (the vault is locked, or for `requests_forward` a lock or a suspend came while it ran).
 

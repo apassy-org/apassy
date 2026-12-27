@@ -593,7 +593,7 @@ mod tests {
     /// guard of an earlier version still counts for its own team.
     #[test]
     fn one_qid_on_two_macs_has_two_guards() {
-        let (first, second) = ("t_7k2m5q4x3c", "t_9n4p6r8t2v");
+        let (first, second) = ("t_7k2m5q4x3c", "t_5n4p6r7t2v");
         let mut guards = Guards::default();
         assert_eq!(guard_key(&guards, first, QID), format!("{first}/{QID}"));
         guards.entries.insert(QID.into(), entry(first));

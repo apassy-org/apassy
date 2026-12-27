@@ -996,7 +996,7 @@ fn a_connected_watch_moves_only_with_a_handoff_for_its_vault_and_keys() {
 /// a queue and a device that are not in it. The first Mac works all the time.
 #[test]
 fn a_watch_uses_only_the_queues_and_devices_of_its_last_handoff() {
-    const OWN: &str = "t_9n4p6r8t2v";
+    const OWN: &str = "t_5n4p6r7t2v";
     let mut mac = mac();
     let first = node(&mac.relay);
     let key = DeviceKey::generate().unwrap();

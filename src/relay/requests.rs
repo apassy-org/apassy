@@ -670,8 +670,12 @@ pub struct MacQueue {
     pub devices: Vec<TrustedDevice>,
 }
 
+/// The body of a queue record, the relay key that signed it, and the numbers of the devices by
+/// relay key.
+type OpenedMac = (MacBody, Vec<u8>, BTreeMap<Vec<u8>, u64>);
+
 /// The body of a queue record that the relay key in it signed, that key, and the numbers.
-fn open_mac(signed: &MacSigned) -> Option<(MacBody, Vec<u8>, BTreeMap<Vec<u8>, u64>)> {
+fn open_mac(signed: &MacSigned) -> Option<OpenedMac> {
     let body: MacBody = serde_json::from_str(&signed.body).ok()?;
     let mac_key = point(&body.mac_key)?;
     let signature = decode_b64u(&signed.key_signature)?;

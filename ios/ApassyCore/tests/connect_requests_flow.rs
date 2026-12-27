@@ -12,12 +12,13 @@ mod fake_relay;
 use apassy::sync as relay_api;
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use apassy::broker::SharedVault;
 use apassy::broker::approvals::{OwnerCheck, OwnerGate};
 use apassy::connect::{
     AccountSigner, ConnectAccount, ConnectClient, MemoryKeyStore, account_file, key_fingerprint,
+    signer_policy,
 };
 use apassy::relay::membership::{adopt_node_team, new_device_uuid};
 use apassy::relay::requests::{Account, Ask, SignedOffer, close_ask, open_asks, publish_route};
@@ -135,11 +136,24 @@ impl World {
             .sync
             .register_account_devices(&mut world.account)
             .expect("register");
+        world.hand_over_signers();
         world.call(json!({"op": "connect_vault_download", "team_id": team}));
         let opened =
             world.call(json!({"op": "connect_vault_open", "team_id": team, "passphrase": PASS}));
         assert_eq!(opened["unlocked"], true);
         world
+    }
+
+    /// As the account feed of the Mac after a refresh: the signers of the device list that
+    /// verified, and when it was asked, go to the relay sync. Without it the Mac knows only
+    /// the devices of the time when it turned the sync on.
+    fn hand_over_signers(&mut self) {
+        let asked = Instant::now();
+        let view = self.account.view().expect("the device list");
+        assert!(view.list_verified);
+        self.sync
+            .set_account_signers(Some(signer_policy(self.account.state())));
+        self.sync.note_device_list(asked);
     }
 
     fn join(&mut self) {

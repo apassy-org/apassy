@@ -881,7 +881,7 @@ mod tests {
     /// did.
     #[test]
     fn one_qid_on_two_macs_has_two_guards() {
-        const TEAM: &str = "t_9n4p6r8t2v";
+        const TEAM: &str = "t_5n4p6r7t2v";
         let dir = directory_for_test();
         let (first, second) = ("a".repeat(64), "b".repeat(64));
         let mut other = entry().of_queue(Some(TEAM));
@@ -907,7 +907,7 @@ mod tests {
         let plain = serde_json::to_string(&entry()).unwrap();
         assert!(!plain.contains("team_id"), "{plain}");
         // An entry that names another place than its ID is not taken.
-        journal.entries[0].team_id = Some("t_3c5x7z9b2d".into());
+        journal.entries[0].team_id = Some("t_3c5x7z6b2d".into());
         save_local(dir.path(), VAULT, &provider, &journal).unwrap();
         assert!(load_local(dir.path(), VAULT, None, &provider, AT).is_err());
     }

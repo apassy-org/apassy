@@ -4599,7 +4599,8 @@ mod requests_off_tests {
         let device = waiting.session.device(TrustedDeviceKind::Iphone, NUMBER);
         let uuid = device.row.uuid.as_str();
         let other = DeviceKey::generate().unwrap();
-        let changes: [(&str, &dyn Fn(&mut Vault)); 3] = [
+        type DeviceChange<'a> = (&'a str, &'a dyn Fn(&mut Vault));
+        let changes: [DeviceChange<'_>; 3] = [
             ("another number", &|vault| {
                 vault
                     .set_trusted_device_relay_id(uuid, TEAM, NUMBER + 1)
