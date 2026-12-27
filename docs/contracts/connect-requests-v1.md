@@ -184,6 +184,12 @@ After the change of the team nothing makes the move fail: a route that was not w
 by the next tick. This Mac leaves the old hosted team when that team is only for requests. It does not
 remove the other devices from it. After a failure the new team stays on the node without use.
 
+After a successful move, the Mac retires its old trusted device row if no local membership still
+uses that key. The removal syncs with the vault. A key still used for vault sync keeps its row.
+The Mac identifies its old row by its signing key, so another Mac with the same name keeps its
+pairing. The question key stays the same. If the cleanup write fails, the old row may remain in
+Devices even though the move succeeded.
+
 ## 7. A second Mac
 
 A second Mac asks as an iPhone does, without an answer key, after an owner check on that Mac. The check

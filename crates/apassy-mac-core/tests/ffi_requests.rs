@@ -269,7 +269,7 @@ impl World {
     }
 
     /// Another device changes the vault, and the sync brings it to this Mac.
-    fn from_other_device(&self, change: impl FnOnce(&mut Vault)) {
+    fn sync_from_other_device(&self, change: impl FnOnce(&mut Vault)) {
         let mut vault = self.other_copy();
         change(&mut vault);
         let push = self.others.path().join("push.apassy");
@@ -555,7 +555,7 @@ fn an_ask_that_changes_during_the_owner_check_is_not_allowed() {
     let ask = w.shown_ask();
     let other = key();
     let reply = w.core.allowed(allow(&ask), || {
-        w.from_other_device(|vault| w.phone.ask(vault, &w.phone.offer(&other)));
+        w.sync_from_other_device(|vault| w.phone.ask(vault, &w.phone.offer(&other)));
     });
     assert_eq!(reply["error"]["code"], "changed", "{reply}");
     let snapshot = w.devices_when(|snapshot| snapshot["asks"].as_array().unwrap().len() == 1);
@@ -592,7 +592,7 @@ fn an_ask_that_ends_during_the_owner_check_is_not_allowed() {
             if leaves {
                 w.connect.revoke(&w.phone.device_id);
             } else {
-                w.from_other_device(|vault| {
+                w.sync_from_other_device(|vault| {
                     apassy::relay::requests::close_ask(vault, &id).unwrap();
                 });
             }
@@ -847,7 +847,7 @@ fn an_ask_for_another_team_than_the_owner_saw_is_not_written() {
     let member = team_of_another_mac(&other);
     let w = World::new(|vault, phone| held_by_another_mac(vault, phone, &member));
     let reply = w.core.allowed(json!({"op":"requests_ask"}), || {
-        w.from_other_device(|vault| vault.set_questions_team("t_7k2m5q4x3d").unwrap());
+        w.sync_from_other_device(|vault| vault.set_questions_team("t_7k2m5q4x3d").unwrap());
     });
     assert_eq!(reply["error"]["code"], "changed", "{reply}");
     assert_eq!(w.core.ok(json!({"op":"requests_here"}))["state"], "off");
@@ -873,7 +873,7 @@ fn a_cancel_after_the_allowance_keeps_this_mac_working() {
         w.core.ok(json!({"op":"requests_here"})),
         json!({"state":"waiting","waiting_for":"approval"})
     );
-    w.from_other_device(|vault| {
+    w.sync_from_other_device(|vault| {
         let uuid = new_device_uuid().unwrap();
         vault
             .register_trusted_device(&uuid, "Synthetic Mac", TrustedDeviceKind::Mac, &own, None)
@@ -899,6 +899,7 @@ fn a_cancel_after_the_allowance_keeps_this_mac_working() {
 fn a_hosted_pairing_moves_to_this_mac_with_its_keys() {
     let relay = FakeRelay::start();
     let (w, hosted, number, uuid) = hosted_world(&relay, false);
+    let hosted_key = hosted.public_key.clone();
     let old_row = format!("q:{}:{number}", hosted.team_id);
     let request = json!({"op":"requests_move"});
 
@@ -912,7 +913,7 @@ fn a_hosted_pairing_moves_to_this_mac_with_its_keys() {
     assert!(rows(&snapshot, "q:")[0]["account_device"].is_null());
     w.core.refused(request.clone(), "not_ready");
 
-    w.from_other_device(|vault| w.phone.ask(vault, &w.phone.offer(&w.phone.answer)));
+    w.sync_from_other_device(|vault| w.phone.ask(vault, &w.phone.offer(&w.phone.answer)));
     let snapshot = w.devices_when(|snapshot| snapshot["move"]["ready"] == true);
     assert!(
         snapshot["asks"].as_array().unwrap().is_empty(),
@@ -969,6 +970,18 @@ fn a_hosted_pairing_moves_to_this_mac_with_its_keys() {
         device.answer_key.as_deref(),
         Some(phone.answer.public_key())
     );
+    // This Mac is one live row with its new key. The key that it left is trusted no more.
+    let macs: Vec<_> = vault
+        .trusted_devices()
+        .unwrap()
+        .into_iter()
+        .filter(|device| device.kind == TrustedDeviceKind::Mac)
+        .collect();
+    assert_eq!(macs.len(), 1);
+    let member = questions_membership(&vault).unwrap().unwrap();
+    assert_eq!(macs[0].sign_key, member.public_key);
+    assert_ne!(member.public_key, hosted_key);
+    assert!(vault.trusted_key_removed(&hosted_key).unwrap());
 }
 
 impl World {
@@ -1006,9 +1019,25 @@ fn switch(id: &str, on: bool) -> Value {
     json!({"op":"requests_set", "id":id, "on":on})
 }
 
-/// The paired device of `kind` in `vault`, its team, and its number there.
+/// The paired device of `kind` in the vault of this Mac, its team, and its number there.
 fn paired_device(vault: &Vault, kind: TrustedDeviceKind) -> (TrustedDevice, String, u64) {
     let team = questions_membership(vault).unwrap().unwrap().team_id;
+    device_in_team(vault, team, kind)
+}
+
+/// The paired device of `kind` in a synced copy. The membership of the Mac never syncs, so the
+/// team is the questions team that the vault names.
+fn synced_device(copy: &Vault, kind: TrustedDeviceKind) -> (TrustedDevice, String, u64) {
+    assert!(questions_membership(copy).unwrap().is_none());
+    let team = copy.questions_team().unwrap().expect("the synced team");
+    device_in_team(copy, team, kind)
+}
+
+fn device_in_team(
+    vault: &Vault,
+    team: String,
+    kind: TrustedDeviceKind,
+) -> (TrustedDevice, String, u64) {
     let device = vault
         .trusted_devices()
         .unwrap()
@@ -1044,7 +1073,7 @@ fn the_switch_keeps_the_pairing_and_on_needs_the_owner() {
     w.turn_off(&id);
     // The next sync carries the switch. The row, the keys, and the number stay.
     let copy = w.other_copy();
-    let (device, team, number) = paired_device(&copy, TrustedDeviceKind::Iphone);
+    let (device, team, number) = synced_device(&copy, TrustedDeviceKind::Iphone);
     assert_eq!(id, format!("q:{team}:{number}"));
     assert_eq!(device.sign_key, w.phone.sign.public_key());
     assert_eq!(
@@ -1067,7 +1096,7 @@ fn the_switch_keeps_the_pairing_and_on_needs_the_owner() {
     // Another device removes the iPhone while the owner reads the check.
     w.turn_off(&id);
     let reply = w.core.allowed(switch(&id, true), || {
-        w.from_other_device(|vault| {
+        w.sync_from_other_device(|vault| {
             assert!(vault.remove_trusted_device(&device.uuid).unwrap());
         });
     });
