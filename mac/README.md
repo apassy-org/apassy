@@ -79,6 +79,13 @@ Set `APASSY_FAKE_DEVICES` to select what Settings › Devices can pair: `both`, 
 `connectOnly`, `relayTeam`, `macTeam`, `otherMac`, `removing`, `noRoute`, `connectSetup`,
 `slowStart` or `startFailed`.
 
+The development app does not declare the `otpauth` scheme, so macOS never sends it the links of the owner.
+To test a setup link, name the app. Use a synthetic seed:
+
+```sh
+open -a "$apassy_app" 'otpauth://totp/GitHub:owner@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub'
+```
+
 Quit the app when the check is complete. Remove the temporary build directory after the app and build tools stop.
 
 To show a sample request, set `APASSY_FAKE_QUESTION` with the fake core.

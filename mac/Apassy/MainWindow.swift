@@ -54,6 +54,7 @@ struct MainWindow: View {
             }
             .modifier(OpenVaultPresentation(session: model))
             .modifier(SharingSheets(session: model))
+            .modifier(SetupCodePresentation(session: model, navigation: navigation))
             .modifier(AgentSetupPresentation())
             .alert("Apassy", isPresented: showError) {
                 Button("Dismiss", role: .cancel) { model.clearError() }
