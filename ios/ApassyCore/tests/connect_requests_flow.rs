@@ -195,7 +195,7 @@ impl World {
     }
 
     /// The iPhone pushes, then the Mac takes it and pushes what it has.
-    fn to_mac(&mut self) {
+    fn sync_to_mac(&mut self) {
         assert_eq!(
             self.call(json!({"op": "sync"}))["status"]["state"],
             "ok",
@@ -204,7 +204,7 @@ impl World {
         self.sync.sync(&mut self.vault).expect("the Mac syncs");
     }
 
-    fn to_phone(&mut self) {
+    fn sync_to_phone(&mut self) {
         self.sync.sync(&mut self.vault).expect("the Mac syncs");
         assert_eq!(self.call(json!({"op": "sync"}))["status"]["state"], "ok");
     }
@@ -287,11 +287,11 @@ fn the_iphone_asks_and_knows_what_it_waits_for() {
     let state = w.call(json!({"op": "requests_ask_cancel"}));
     assert_eq!(state["state"], "off", "{state}");
     assert!(state["waiting_for"].is_null(), "{state}");
-    w.to_mac();
+    w.sync_to_mac();
     assert!(w.asks().is_empty());
 
     w.call(ask);
-    w.to_mac();
+    w.sync_to_mac();
     let ask = w.asks().pop().expect("the ask of the iPhone");
     assert_eq!(ask.account_key, w.phone_key());
     assert_eq!(
@@ -311,7 +311,7 @@ fn the_iphone_asks_and_knows_what_it_waits_for() {
         )
         .expect("the row");
     close_ask(&mut w.vault, &ask.id).expect("close");
-    w.to_phone();
+    w.sync_to_phone();
     let state = w.state();
     assert_eq!(state["state"], "waiting", "{state}");
     assert_eq!(state["waiting_for"], "sync", "{state}");
@@ -331,22 +331,22 @@ fn a_cancel_that_crosses_the_allowance_keeps_the_iphone_working() {
     let mut w = World::new();
     let answer = key();
     w.call(json!({"op": "requests_ask", "answer_key": encode_b64u(answer.public_key())}));
-    w.to_mac();
+    w.sync_to_mac();
     let ask = w.asks().pop().expect("the ask of the iPhone");
 
     let state = w.call(json!({"op": "requests_ask_cancel"}));
     assert_eq!(state["state"], "off", "{state}");
     assert_eq!(state["asked"], false, "{state}");
     w.allow(&ask);
-    w.to_phone();
+    w.sync_to_phone();
     let on = w.state();
     assert_eq!(on["state"], "on", "{on}");
     assert_eq!(on["paired"], true, "{on}");
     assert_eq!(on["asked"], false, "{on}");
 
     // One more round, and one more cancel, change nothing.
-    w.to_mac();
-    w.to_phone();
+    w.sync_to_mac();
+    w.sync_to_phone();
     assert_eq!(w.call(json!({"op": "requests_ask_cancel"})), on);
     assert!(w.asks().is_empty());
     let row = w
@@ -374,7 +374,7 @@ fn the_iphone_takes_the_ask_of_its_watch_back() {
     assert_eq!(w.call(cancel(&offer)), json!({"cancelled": false}));
 
     w.call(json!({"op": "requests_watch_ask", "offer": offer}));
-    w.to_mac();
+    w.sync_to_mac();
     let ask = w.asks().pop().expect("the ask of the watch");
     assert_eq!(ask.offer.kind, TrustedDeviceKind::Watch);
     assert_eq!(ask.offer.sign_key, sign.public_key());
@@ -394,12 +394,12 @@ fn the_iphone_takes_the_ask_of_its_watch_back() {
     let forged = offer.replace(WATCH, "Synthetic Match");
     assert_ne!(forged, offer);
     assert_eq!(w.fail(cancel(&forged)), "invalid_input");
-    w.to_mac();
+    w.sync_to_mac();
     assert_eq!(w.asks().len(), 1, "the ask stays");
 
     assert_eq!(w.call(cancel(&offer)), json!({"cancelled": true}));
     assert_eq!(w.call(cancel(&offer)), json!({"cancelled": false}));
-    w.to_mac();
+    w.sync_to_mac();
     assert!(w.asks().is_empty());
 }
 
@@ -430,12 +430,12 @@ fn a_watch_connects_with_the_handoff_of_its_iphone() {
     let offer = offered["result"]["offer"].clone();
 
     w.call(json!({"op": "requests_watch_ask", "offer": offer}));
-    w.to_mac();
+    w.sync_to_mac();
     let ask = w.asks().pop().expect("the ask of the watch");
     let handoff = json!({"op": "requests_watch_handoff", "offer": offer});
     assert_eq!(w.fail(handoff.clone()), "not_ready");
     w.allow(&ask);
-    w.to_phone();
+    w.sync_to_phone();
     let sealed = w.call(handoff.clone())["handoff"].clone();
     assert_eq!(w.state()["state"], "off", "the iPhone asked for nothing");
     w.call(json!({"op": "lock"}));
