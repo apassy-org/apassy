@@ -11,14 +11,28 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   `can_allow` says whether the owner can allow the request. `device` names the
   other Mac. `notification_key` identifies the remote request to open after a click.
   `rows` supplies plain-text `label` and `value` fields with a `kind` for each
-  row. The kinds are `value`, `delete`, `production`, `destinations`, `origin`,
-  `recipient`, `target`, and `detail`. A `target` row contains an account,
-  credential, or similar value that the panel shows in full. Each destination
-  and recipient gets its own row. The panel keeps `detail` rows in Details. It places
+  row. The kinds are `value`, `origin`, `recipient`, `target`, and `detail`. A
+  `target` row contains an account, credential, or similar value that the panel
+  shows in full. Each recipient gets its own row. The panel keeps `detail` rows in Details. It places
   `warnings` outside the scroll area and shows `mail_body` in a separate box.
   `choices` lists the plain-text `label` and `detail` of each account or
-  access duration. Its index identifies the selected choice. `auto_start` gives the panel permission to start one
+  access duration. Its index identifies the selected choice. `default_choice` is
+  the index of Allow Once when the card has several durations; it is absent
+  otherwise. `auto_start` gives the panel permission to start one
   automatic check when the card is visible.
+- `request` (added 2026-12-27) is present for an access request and for a run of
+  another computer. It has `agent`, `cloud`, `credentials`, `project` (or null),
+  `folder`, `effect`, `production`, `environment`, `hosts`, `limited_to_hosts`,
+  `why`, `purpose`, `note`, and `command` (absent for an access request). The panel
+  shows it as the effect, then agent, credentials and hosts, then the words of the
+  agent. `effect` is `read`, `change`, `deploy`, `delete`, `send_mail`, or empty when
+  the request names none. `limited_to_hosts` says whether Apassy gives the
+  credential to `hosts` only; it is null for a run, which nothing limits. `purpose`
+  has only words of the agent, and `note` only words of Apassy: a run with an empty
+  folder was made by Apassy, so its purpose is a `note`. The `rows` of such a card
+  have only the rest (folder, variable, vault, identities), and the panel shows
+  them in Details. A target of `request` or of these rows over the display limit
+  still refuses Allow.
 - `attempt`. The current or last answer attempt, or null. It uses the
   [questions attempt fields](questions.md). The card answer `allow` appears as
   `once` in the attempt.
@@ -34,9 +48,9 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   leave a run that the owner opened from the menu or a notification. See
   [fixtures/cards.json](fixtures/cards.json).
 
-The first row of a group of target rows (`destinations`, `origin`, `recipient`,
-or `target`) has the label; the next rows of the group have an empty label. The
-panel shows the count in the label, for example "Destinations (10)". If the card
+The first row of a group of target rows (`origin`, `recipient`, or `target`) has
+the label; the next rows of the group have an empty label. The panel shows the
+count in the label, for example "Recipients (10)". If the card
 body does not fit, Allow waits until the last target value, including the last
 untyped fact, was visible. The automatic check does not wait (owner decision
 2026-12-18). Deny, Later, and Close do not wait.
@@ -58,6 +72,11 @@ index in `choice` with the Allow answer. Rust binds the owner check to the actio
 for that index. A missing or invalid index is refused. The selection cannot change
 during the check. A card with one account needs no index in the Allow answer.
 
+A card with durations has a `default_choice` (added 2026-12-27). The panel shows
+"Once" and sends that index without a selection of the owner. A longer duration
+always needs a selection and its own owner check: Rust refuses an automatic check
+with any other index.
+
 Use `post_choice(card, choices)` to post an account list. An empty list returns
 `Denied`. A single account behaves like `post` for that account. After
 `try_take` returns `Passed`, `chosen()` gives the index for a choice card.
@@ -76,8 +95,11 @@ fact can contain a target, so the same limit applies to every service fact.
 The panel sends `auto: true` only for an eligible card at the front of the
 queue: a service card, or the execution card of a run from another computer
 that is not a cloud run (ADR 0030, amendment of 2026-12-18), once for each
-asking computer and run digest in a vault session. Other local cards (access,
-mail, connect, credential requests) keep their buttons. Browser debugging, cards with several accounts, and cards with
+asking computer and run digest in a vault session. An access request also starts
+by itself, for Allow Once only (ADR 0030, amendment of 2026-12-27). It does not
+when it has more than four hosts: the panel folds a longer list, and Allow waits
+until the owner opened it. Other local cards (mail, connect, credential requests)
+keep their buttons. Browser debugging, cards with several accounts, and cards with
 more than eight facts require an explicit answer. An automatic check cannot use an open owner window. If the
 window covers an explicit click, the panel waits for the click. After an
 explicit Allow, Rust can reuse the window for `fresh: false`. Rust applies the
@@ -121,8 +143,8 @@ for new clicks when the app becomes active.
 ## Requests from another Mac
 
 A native Mac can send Allow Once or Deny for an execution question. The card
-shows the command as a list of individually quoted and escaped arguments.
-It shows every argument, so the display limit of 2,000 characters does not
+shows the command as one line. An argument that is not a plain word is quoted, and
+a hidden character in it is escaped. The line has every argument, so the display limit of 2,000 characters does not
 apply to the command and a longer command can receive Allow. The card limit
 of 32,768 bytes bounds its size.
 A native Mac can send a credential or dismiss a credential request. Credential cards supply

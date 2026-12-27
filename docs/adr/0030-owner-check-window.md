@@ -377,3 +377,22 @@ While the panel has focus only for Touch ID, it ignores the answer tray shortcut
 Escape, Command-Delete, Return and Command-Return. A click in the panel, Tab or Shift-Tab,
 or an explicit summon enables the usual shortcuts. Return still cannot allow a request
 while the automatic check waits.
+
+## Amendment — 2026-12-27: Touch ID at once for an access request
+
+The request card of the native Mac app now shows the effect of a request first (owner decision
+2026-12-27, variant "Skutek"). With it, two rules change:
+
+- An access request starts its Touch ID check by itself, as a run does, on this Mac and for a
+  request of another computer. The check gives Allow Once and nothing longer: Rust refuses an
+  automatic check with another duration. A longer answer needs a selection in the "Once" menu
+  and a check of its own. Before, the owner had to choose a duration and click Allow.
+- It does not start by itself when the request has more than four hosts. The panel folds a longer
+  list, and Allow waits until the owner opened it.
+- Folder, variable and project identity are in Details, one click away, and Allow does not wait
+  for them. The card shows the project. The core keeps a request only while its folder gives that
+  project, and a request without a project shows its folder on the card. Allow is still refused
+  when one of these values is over the display limit.
+- A cloud agent cannot post an access request: it needs a folder of the asking computer.
+- Unchanged: an account list has no first choice, mail, connect and credential cards keep their
+  buttons, and a request that follows an earlier owner check waits about one second.
