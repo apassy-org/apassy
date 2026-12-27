@@ -209,18 +209,24 @@ final class DesignScenesUITests: XCTestCase {
     /// 15 a request, and 16 a request with a risk.
     func testRequestScenes() {
         let app = launch("decisions")
-        for (scene, project, warns) in [("15-ios-request", "Atlas", false), ("16-ios-risk", "Mercury", true)] {
+        for (scene, project, effect, why) in [
+            ("15-ios-request", "Atlas", "Change live data", "First time in this project."),
+            ("16-ios-risk", "Mercury", "Delete live data", "This key belongs to another project."),
+        ] {
             let row = app.button(containing: "Stripe · Payments API key", "payments work in \(project)")
             XCTAssertTrue(row.waitForExistence(timeout: 20), scene)
             app.scroll(to: row, swipes: 3)
             row.tap()
-            XCTAssertTrue(app.anything(containing: "Allow Codex to use Stripe?").waitForExistence(timeout: 5), scene)
+            XCTAssertTrue(app.staticTexts[effect].waitForExistence(timeout: 5), scene)
+            XCTAssertTrue(app.staticTexts[why].exists, scene)
             XCTAssertTrue(app.button(containing: "Allow once with").waitForExistence(timeout: 5), scene)
             XCTAssertTrue(app.buttons["Deny"].exists, scene)
             XCTAssertTrue(app.buttons["Deny with comment"].exists, scene)
-            XCTAssertEqual(app.anything(containing: "Mercury is asking for a key from Atlas.").exists, warns, scene)
-            // The project that the Mac reports, without a tap: the purpose is only what the agent says.
-            XCTAssertTrue(app.anything(containing: "Project", project).exists, scene)
+            // Who gets which key for which place, without a tap: the purpose is only what the agent says.
+            XCTAssertTrue(app.anything(containing: "Codex", "in \(project)").exists, scene)
+            XCTAssertTrue(app.anything(containing: "Stripe · Payments API key", "production key").exists, scene)
+            XCTAssertTrue(app.anything(containing: "api.stripe.com", "destination").exists, scene)
+            XCTAssertTrue(app.staticTexts["Codex says"].exists, scene)
             capture(app, scene)
             app.goBack()
             XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5), scene)
