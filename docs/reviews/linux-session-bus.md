@@ -13,6 +13,14 @@ idle periods, synchronous calls and the wait for a sleep acknowledgement.
 The observer uses the same zruntime for timers and futures-lite to poll
 callers' futures and streams. Only tests enable `service` and `p2p`.
 
+The desktop starts observation synchronously during eframe window creation,
+before opening the vault. The system and session bus handshakes share a
+five-second deadline. Previously setup could wait indefinitely. Subsequent
+calls each have a 500 ms limit. Signal threads bound `async_drop` to 500 ms
+because a detached `RemoveMatch` write can hold the socket lock needed by
+`Connection::close`. The bus thread also bounds that close to 500 ms.
+Malformed state or sleep signals end reuse but leave monitoring in place.
+
 The new Linux crates are zbus and zbus_macros 6.9.0, zbus_utils 6.2.0,
 zruntime 0.2.5 and zocket 0.2.2. All are MIT licensed and require at most
 Rust 1.89. The workspace uses 1.97. zbus requires zcheapstr 1.3.0 and both

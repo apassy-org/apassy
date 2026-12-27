@@ -4,9 +4,18 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-ACCESSKIT = {
-    "accesskit_unix", "atspi", "atspi-common", "atspi-proxies",
-    "zbus-lockstep", "zbus-lockstep-macros",
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+# Check reverse dependencies as far as the window adapter. In particular,
+# atspi re-exports zbus, so checking only direct zbus dependencies is insufficient.
+USERS = {
+    "zbus": {"accesskit_unix", "atspi-common", "atspi-proxies"},
+    "atspi-common": {"accesskit_atspi_common", "atspi", "atspi-proxies"},
+    "atspi-proxies": {"atspi"},
+    "zbus-lockstep": {"atspi-common", "zbus-lockstep-macros"},
+    "zbus-lockstep-macros": {"atspi-common"},
+    "atspi": {"accesskit_unix"},
+    "accesskit_atspi_common": {"accesskit_unix"},
+    "accesskit_unix": {"accesskit_winit"},
 }
 
 
@@ -17,23 +26,26 @@ def affected(version):
 
 
 def check(packages):
-    old = {p["version"] for p in packages if p["name"] == "zbus" and affected(p["version"])}
+    old = [p for p in packages if p["name"] == "zbus" and affected(p["version"])]
     if not old:
         raise SystemExit("Remove RUSTSEC-2026-0724 from .cargo/audit.toml and retire this guard")
-    if any(not v.startswith("5.") for v in old):
-        raise SystemExit(f"Only AccessKit's zbus 5 is exempt, found {sorted(old)}")
+    if len(old) != 1 or old[0]["version"] != "5.19.0" or old[0].get("source") != CRATES_IO:
+        raise SystemExit("Only AccessKit's single crates.io copy of zbus 5.19.0 is exempt")
 
     # Cargo omits the version when a package name is unambiguous. A source
     # qualifier, when present, follows the version. Renames use the real name.
-    users = set()
+    used = False
     for package in packages:
         for dep in package.get("dependencies", []):
             words = dep.split()
-            if words[0] == "zbus" and (len(words) == 1 or words[1] in old):
-                users.add(package["name"])
-    if unexpected := users - ACCESSKIT:
-        raise SystemExit(f"Unexpected dependency on vulnerable zbus: {sorted(unexpected)}")
-    if not users:
+            name = words[0]
+            if name == "zbus":
+                if len(words) > 1 and words[1] != old[0]["version"]:
+                    continue
+                used = True
+            if name in USERS and package["name"] not in USERS[name]:
+                raise SystemExit(f"Unexpected dependency in the zbus exception: {package['name']} -> {dep}")
+    if not used:
         raise SystemExit("No AccessKit dependency on old zbus. Remove the exception and stale lock entries.")
 
 

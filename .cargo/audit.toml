@@ -1,7 +1,8 @@
 [advisories]
 # Only AccessKit's Linux AT-SPI bridge still needs zbus 5, which has no fix.
 # A peer can interrupt accessibility for the Linux window. The session observer
-# uses 6.9.0. cargo-audit ignores an ID globally, so CI checks every old edge.
+# uses 6.9.0. cargo-audit ignores an ID globally, so CI requires one crates.io
+# copy of 5.19.0 and checks the dependency chain up to accesskit_winit.
 # Remove this exception and its guard once AccessKit drops the affected zbus.
 # https://github.com/AccessKit/accesskit/issues/881
 # https://github.com/AccessKit/accesskit/issues/927

@@ -14,20 +14,20 @@
 //!
 //! A heartbeat thread reads the session state every [`HEARTBEAT`]: lock state, active
 //! state, the idle hint (`IdleHint`, `IdleSinceHint`). [`SessionObserver::verify`] reads
-//! the same state synchronously at each reuse of an owner check. Any error, timeout or
-//! closed stream is [`SessionEvent::SourceLost`]: the source counts as missing from then
-//! on, and nothing is reconnected until Apassy restarts.
+//! the same state synchronously at each reuse of an owner check. A failed reading or
+//! a lost stream reports [`SessionEvent::SourceLost`] and retires the source until
+//! restart. A malformed state or sleep signal also ends reuse, but observation continues.
 use crate::native::session_lock::{Observation, SessionEvent, SessionIdle, SuspendDetector};
 use futures_lite::{StreamExt, future};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::connection::Builder;
 use zbus::message::Type as MessageType;
 use zbus::{
-    Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath, OwnedVariant,
-    Structure, Variant,
+    AsyncDrop, Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath,
+    OwnedVariant, Structure, Variant,
 };
 use zruntime::{Event, SharedRuntime};
 
@@ -49,6 +49,8 @@ const SCREEN_SAVERS: [(&str, &str, &str); 2] = [
         "org.gnome.ScreenSaver",
     ),
 ];
+/// The two buses can be slow to start at login. Allow one shared setup window.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest wait for one D-Bus reply: the reuse probe runs before an owner action.
 pub const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 /// The heartbeat. The desktop's idle sample is stale after 32 seconds.
@@ -173,8 +175,7 @@ pub fn login1_signal(msg: &Message, session_path: Option<&str>) -> Login1Signal 
                 Ok((_, removed)) if session_path == Some(removed.as_str()) => {
                     Login1Signal::Events(vec![SessionEvent::SessionEnded])
                 }
-                Ok(_) => Login1Signal::Ignore,
-                Err(_) => Login1Signal::Events(vec![SessionEvent::SourceLost]),
+                _ => Login1Signal::Ignore,
             }
         }
         _ => Login1Signal::Ignore,
@@ -227,37 +228,65 @@ struct BusConnection {
     stop: Event,
 }
 
+struct Subscription {
+    stream: MessageStream,
+    runtime: SharedRuntime,
+}
+
 impl BusConnection {
-    fn open(builder: Builder<'static>) -> Option<Self> {
+    /// Start immediately. Waiting for the result later does not reset the deadline.
+    fn begin(builder: Builder<'static>, deadline: Instant) -> mpsc::Receiver<Self> {
         let (send, ready) = mpsc::channel();
-        std::thread::Builder::new()
+        // If spawning fails, send is dropped and the receiver sees a missing bus.
+        let _ = std::thread::Builder::new()
             .name("apassy-session-bus".into())
             .spawn(move || {
                 zbus::block_on(async move {
                     let runtime = SharedRuntime::current().ok()?;
                     let build = builder.method_timeout(REPLY_TIMEOUT).build();
-                    let conn = runtime.timeout(REPLY_TIMEOUT, build).await.ok()?.ok()?;
+                    let conn = runtime.timeout_at(deadline, build).await.ok()?.ok()?;
                     let stop = Event::new();
                     let done = stop.listen();
                     send.send(Self {
-                        conn,
-                        runtime,
+                        conn: conn.clone(),
+                        runtime: runtime.clone(),
                         stop,
                     })
                     .ok()?;
                     done.await;
+                    let _ = runtime.timeout(REPLY_TIMEOUT, conn.close()).await;
                     Some(())
                 })
-            })
-            .ok()?;
-        ready.recv_timeout(REPLY_TIMEOUT).ok()
+            });
+        ready
+    }
+
+    fn pair(system: Builder<'static>, session: Builder<'static>) -> (Option<Self>, Option<Self>) {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let system = BusConnection::begin(system, deadline);
+        let session = BusConnection::begin(session, deadline);
+        let wait = |ready: mpsc::Receiver<_>| {
+            ready
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        };
+        (wait(system), wait(session))
+    }
+
+    #[cfg(test)]
+    fn open(builder: Builder<'static>) -> Option<Self> {
+        Self::begin(builder, Instant::now() + CONNECT_TIMEOUT)
+            .recv_timeout(CONNECT_TIMEOUT)
+            .ok()
     }
 
     /// The caller only polls its own future. This also works inside another
     /// runtime: no nested zbus::block_on. Bound writes and AddMatch too, since
     /// method_timeout alone starts after the request has been sent.
     fn wait<T>(&self, request: impl Future<Output = zbus::Result<T>>) -> Option<T> {
-        future::block_on(self.runtime.timeout(REPLY_TIMEOUT, request))
+        // A nested blocking poll cannot yield to replenish an outer task's I/O budget.
+        let bounded = self.runtime.timeout(REPLY_TIMEOUT, request);
+        future::block_on(zruntime::unconstrained(bounded))
             .ok()?
             .ok()
     }
@@ -283,12 +312,16 @@ impl BusConnection {
         &self,
         rule: zbus::Result<MatchRule<'_>>,
         capacity: usize,
-    ) -> Option<MessageStream> {
-        self.wait(MessageStream::for_match_rule(
+    ) -> Option<Subscription> {
+        let stream = self.wait(MessageStream::for_match_rule(
             rule.ok()?,
             &self.conn,
             NonZeroUsize::new(capacity),
-        ))
+        ))?;
+        Some(Subscription {
+            stream,
+            runtime: self.runtime.clone(),
+        })
     }
 }
 
@@ -438,10 +471,8 @@ impl SessionObserver {
     /// Find what this session offers. Never fails: missing sources are `false` in
     /// [`SessionObserver::observation`].
     pub fn connect() -> Self {
-        Self::connect_with(
-            BusConnection::open(Builder::system()),
-            BusConnection::open(Builder::session()),
-        )
+        let (system, session) = BusConnection::pair(Builder::system(), Builder::session());
+        Self::connect_with(system, session)
     }
 
     /// [`SessionObserver::connect`] on given system and session bus connections.
@@ -605,8 +636,11 @@ impl Drop for SessionObserver {
 fn listen(
     shared: &Arc<Shared>,
     name: &str,
-    mut stream: MessageStream,
-    handle: fn(&Shared, &Message) -> bool,
+    Subscription {
+        mut stream,
+        runtime,
+    }: Subscription,
+    handle: fn(&Shared, &Message),
     lost: fn(&Shared),
 ) {
     let mut stop = shared.shutdown.listen();
@@ -623,21 +657,24 @@ fn listen(
                     async { Some(stream.next().await) },
                 ));
                 match item {
-                    None => return,
-                    Some(Some(Ok(msg))) if handle(&source, &msg) => {}
+                    None => break,
+                    Some(Some(Ok(msg))) => handle(&source, &msg),
                     _ => {
                         lost(&source);
-                        return;
+                        break;
                     }
                 }
             }
+            // Ordinary drop detaches RemoveMatch. Bound it here instead, since
+            // a blocked write would hold the same lock as Connection::close.
+            let _ = future::block_on(runtime.timeout(REPLY_TIMEOUT, stream.async_drop()));
         });
     if spawned.is_err() {
         lost(shared);
     }
 }
 
-fn spawn_login1(shared: &Arc<Shared>, stream: MessageStream) {
+fn spawn_login1(shared: &Arc<Shared>, stream: Subscription) {
     listen(
         shared,
         "apassy-session-logind",
@@ -649,36 +686,25 @@ fn spawn_login1(shared: &Arc<Shared>, stream: MessageStream) {
                 .and_then(|l| l.session.as_ref())
                 .map(|p| p.as_str());
             match login1_signal(msg, session) {
-                Login1Signal::Events(events) => {
-                    for event in events {
-                        if event == SessionEvent::SourceLost {
-                            return false;
-                        }
-                        shared.emit(event);
-                    }
-                }
+                Login1Signal::Events(events) => events.into_iter().for_each(|e| shared.emit(e)),
                 Login1Signal::Sleeping => shared.sleeping(),
                 Login1Signal::Woke => shared.take_inhibitor(),
                 Login1Signal::Ignore => {}
             }
-            true
         },
         Shared::lose_login,
     );
 }
 
-fn spawn_screen_saver(shared: &Arc<Shared>, stream: MessageStream) {
+fn spawn_screen_saver(shared: &Arc<Shared>, stream: Subscription) {
     listen(
         shared,
         "apassy-session-screensaver",
         stream,
         |shared, msg| {
-            match screen_saver_signal(msg) {
-                Some(SessionEvent::SourceLost) => return false,
-                Some(event) => shared.emit(event),
-                None => {}
+            if let Some(event) = screen_saver_signal(msg) {
+                shared.emit(event);
             }
-            true
         },
         |shared| shared.lose(|o| o.screen_saver = false),
     );
@@ -925,7 +951,6 @@ mod live_tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::time::Instant;
 
     const SESSION_PATH: &str = "/org/freedesktop/login1/session/_3apassy";
     const SAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
@@ -1148,18 +1173,15 @@ mod live_tests {
     fn extended_signal(unknown_field: bool) {
         let (server, client) = UnixStream::pair().unwrap();
         let mut wire = server.try_clone().unwrap();
-        let server = std::thread::spawn(move || {
-            BusConnection::open(
-                Builder::unix_stream(server)
-                    .server(zbus::Guid::generate())
-                    .p2p()
-                    .serve_at(SAVER_PATH, Saver(Arc::default())),
-            )
-            .unwrap()
-        });
-        let client = BusConnection::open(Builder::unix_stream(client).p2p()).unwrap();
-        let server = server.join().unwrap();
-        let (observer, events) = start_saver(client);
+        let (server, client) = BusConnection::pair(
+            Builder::unix_stream(server)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .serve_at(SAVER_PATH, Saver(Arc::default())),
+            Builder::unix_stream(client).p2p(),
+        );
+        let server = server.unwrap();
+        let (observer, events) = start_saver(client.unwrap());
         expect(&events, SessionEvent::Idle(SessionIdle::Unknown));
         let client = observer.shared.session_bus.as_ref().unwrap();
         let mut received = MessageStream::from(&client.conn);
@@ -1180,10 +1202,19 @@ mod live_tests {
             bytes[2] |= 0x80;
         }
         wire.write_all(&bytes).unwrap();
-        let raw = future::block_on(client.runtime.timeout(WAIT, received.next()))
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let raw = future::block_on(client.runtime.timeout(WAIT, async {
+            while let Some(item) = received.next().await {
+                let msg = item.unwrap();
+                if msg.message_type() == MessageType::Signal
+                    && msg.primary_header().serial_num() == signal.primary_header().serial_num()
+                    && msg.header().member().map(|m| m.as_str()) == Some("ActiveChanged")
+                {
+                    return msg;
+                }
+            }
+            panic!("stream closed before the extended signal");
+        }))
+        .expect("extended signal did not arrive");
         assert_eq!(raw.data().bytes(), bytes);
         expect(&events, SessionEvent::ScreenUnlocked);
         emit(&server.conn, SAVER_PATH, SAVER, "ActiveChanged", &true);
@@ -1204,9 +1235,44 @@ mod live_tests {
     #[test]
     fn a_silent_bus_cannot_hold_up_connection_setup() {
         let (_silent, client) = UnixStream::pair().unwrap();
-        let start = Instant::now();
-        assert!(BusConnection::open(Builder::unix_stream(client)).is_none());
-        assert!(start.elapsed() < WAIT);
+        let ready =
+            BusConnection::begin(Builder::unix_stream(client), Instant::now() + REPLY_TIMEOUT);
+        assert!(matches!(
+            ready.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn handshake_can_take_longer_than_a_method_reply() {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let (server, client) = UnixStream::pair().unwrap();
+        let ready = BusConnection::begin(
+            Builder::unix_stream(client).p2p(),
+            Instant::now() + CONNECT_TIMEOUT,
+        );
+        // Wait for the first authentication byte before delaying the peer.
+        let mut fds = [PollFd::new(&server, PollFlags::IN)];
+        assert_eq!(
+            poll(
+                &mut fds,
+                Some(&Timespec {
+                    tv_sec: 3,
+                    tv_nsec: 0
+                })
+            )
+            .unwrap(),
+            1
+        );
+        std::thread::sleep(REPLY_TIMEOUT + Duration::from_millis(100));
+        let _server = BusConnection::open(
+            Builder::unix_stream(server)
+                .server(zbus::Guid::generate())
+                .p2p(),
+        )
+        .unwrap();
+        let client = ready.recv_timeout(WAIT).unwrap();
+        assert_eq!(client.conn.method_timeout(), Some(REPLY_TIMEOUT));
     }
 
     #[test]
@@ -1259,33 +1325,80 @@ mod live_tests {
     }
 
     #[test]
-    fn malformed_signal_and_closed_stream_each_retire_the_source_once() {
-        for malformed in [true, false] {
-            let Some(bus) = Bus::start() else { return };
-            let server = BusConnection::open(
-                bus.builder()
-                    .name(SAVER)
-                    .serve_at(SAVER_PATH, Saver(Arc::default())),
-            )
-            .unwrap();
-            let (observer, events) = start_saver(bus.client().unwrap());
-            expect(&events, SessionEvent::Idle(SessionIdle::Unknown));
-            if malformed {
-                emit(&server.conn, SAVER_PATH, SAVER, "ActiveChanged", &7u32);
-                expect(&events, SessionEvent::SourceLost);
-            }
-            drop(bus);
-            if !malformed {
-                expect(&events, SessionEvent::SourceLost);
-            }
-            assert!(!observer.observation().screen_saver);
-            assert!(!observer.verify());
-            drop(observer);
-            assert!(matches!(
-                events.recv_timeout(WAIT),
-                Err(mpsc::RecvTimeoutError::Disconnected)
-            ));
+    fn malformed_bodies_end_reuse_but_preserve_signals_inhibitor_and_heartbeat() {
+        let (Some(system_bus), Some(session_bus)) = (Bus::start(), Bus::start()) else {
+            return;
+        };
+        let fake = Arc::new(Fake::default());
+        let (system, session) = serve(&fake, &system_bus, &session_bus);
+        let mut observer = SessionObserver::connect_with(system_bus.client(), session_bus.client());
+        let (send, events) = mpsc::channel();
+        observer.start(Arc::new(move |event| {
+            let _ = send.send(event);
+        }));
+        expect(&events, SessionEvent::Idle(SessionIdle::Active));
+        let before = observer.observation();
+        assert!(before.sleep_inhibitor && before.logind_session && before.screen_saver);
+
+        for (path, iface, member) in [
+            (SESSION_PATH, PROPERTIES, "PropertiesChanged"),
+            (MANAGER_PATH, MANAGER, "PrepareForSleep"),
+        ] {
+            emit(&system, path, iface, member, &7u32);
+            assert_eq!(events.recv_timeout(WAIT).unwrap(), SessionEvent::SourceLost);
+            // A malformed SessionRemoved is ignored, including on our manager path.
+            emit(&system, MANAGER_PATH, MANAGER, "SessionRemoved", &7u32);
+            emit(&system, SESSION_PATH, SESSION, "Lock", &());
+            assert_eq!(
+                events.recv_timeout(WAIT).unwrap(),
+                SessionEvent::ScreenLocked
+            );
         }
+        emit(&session, SAVER_PATH, SAVER, "ActiveChanged", &7u32);
+        assert_eq!(events.recv_timeout(WAIT).unwrap(), SessionEvent::SourceLost);
+        emit(&session, SAVER_PATH, SAVER, "ActiveChanged", &true);
+        assert_eq!(
+            events.recv_timeout(WAIT).unwrap(),
+            SessionEvent::ScreenLocked
+        );
+        assert_eq!(observer.observation(), before);
+        assert!(!released(&fake, 0));
+
+        // Run exactly one heartbeat without waiting ten seconds for the timer.
+        fake.locked.store(true, Ordering::SeqCst);
+        fake.saver.store(true, Ordering::SeqCst);
+        let (stop, wait) = mpsc::channel();
+        drop(stop);
+        heartbeat(&observer.shared, &wait);
+        assert_eq!(
+            events
+                .try_iter()
+                .filter(|e| *e == SessionEvent::ScreenLocked)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn closed_stream_retires_the_source_once() {
+        let Some(bus) = Bus::start() else { return };
+        let _server = BusConnection::open(
+            bus.builder()
+                .name(SAVER)
+                .serve_at(SAVER_PATH, Saver(Arc::default())),
+        )
+        .unwrap();
+        let (observer, events) = start_saver(bus.client().unwrap());
+        expect(&events, SessionEvent::Idle(SessionIdle::Unknown));
+        drop(bus);
+        expect(&events, SessionEvent::SourceLost);
+        assert!(!observer.observation().screen_saver);
+        assert!(!observer.verify());
+        drop(observer);
+        assert!(matches!(
+            events.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
     }
 
     #[test]
@@ -1317,16 +1430,17 @@ mod live_tests {
         heartbeat.notify(1);
         probe.notify(1);
         let weak = Arc::downgrade(&observer.shared);
+        let connection = observer.shared.session_bus.as_ref().unwrap().conn.clone();
         drop(observer);
         assert!(matches!(
             events.recv_timeout(WAIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         let deadline = Instant::now() + WAIT;
-        while weak.upgrade().is_some() {
+        while weak.upgrade().is_some() || !connection.is_closed() {
             assert!(
                 Instant::now() < deadline,
-                "listener still waiting for a signal"
+                "listener or connection still open"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
