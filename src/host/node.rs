@@ -1288,6 +1288,10 @@ impl RemoteRequest {
         let vault = self.vault.clone();
         let epoch = self.epoch;
         let revision = self.revision;
+        let agent = match action {
+            OwnerAction::ChangeGrants { agent_id, .. } => Some(*agent_id),
+            _ => None,
+        };
         let context = Arc::new(PromptContext {
             attempt: control.attempt.fetch_add(1, Ordering::Relaxed),
             subject: "remote",
@@ -1295,20 +1299,23 @@ impl RemoteRequest {
             item: None,
             deadline: prompt.deadline(),
             still_shown: Box::new(move || {
-                control.current(revision) && with_epoch(&vault, epoch, |_| ()).is_some()
+                control.current(revision)
+                    && with_epoch(&vault, epoch, |vault| {
+                        agent.is_none_or(|id| vault.cloud_agent_summary(id).is_ok())
+                    }) == Some(true)
             }),
         });
         authorize_prompted(
             prompt,
             &self.gate,
             action,
-            context,
+            context.clone(),
             false,
             &AuthCancel::default(),
             || Ok(()),
         )
         .map_err(|error| match error {
-            _ if !self.is_current() => changed(),
+            _ if !(context.still_shown)() => changed(),
             OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => {
                 NodeError::new("cancelled", error.message())
             }
@@ -1365,10 +1372,8 @@ impl RemoteRequest {
             seed.apply();
         }
         self.control.refresh();
-        if let Some(node) = &self.control.node
-            && node.serves() == Some(self.epoch)
-        {
-            node.sync_catalog().map_err(|_| {
+        if let Some(node) = &self.control.node {
+            node.sync_catalog_for_epoch(self.epoch).map_err(|_| {
                 NodeError::new(
                     "sync_failed",
                     "Saved in the vault. The running node could not update its list.",
@@ -1535,4 +1540,82 @@ pub fn register_test_remote_node(data_dir: &std::path::Path, options: NodeOption
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(data_dir.to_owned(), options);
     assert!(old.is_none(), "test data directories must be unique");
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use crate::host::owner_prompt::{OwnerPromptEvent, PromptOutcome};
+    use crate::vault::{EnvDelivery, Field, ItemDraft, SecretValue};
+
+    #[test]
+    fn remote_credentials_detect_binding_and_revision_changes_during_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut vault, items) = crate::node::tests::synthetic_vault(&directory);
+        let id = vault
+            .add_cloud_agent("Remote", &[items.httpbin], 1, 4_000_000_000)
+            .unwrap();
+        let epoch = vault.epoch();
+        let slot = Arc::new(Mutex::new(Some(vault)));
+        let request = RemoteRequest {
+            control: NativeNode::new(None, Arc::new(|_| {})).control,
+            gate: OwnerGate::new(slot.clone(), None),
+            vault: slot.clone(),
+            epoch,
+            revision: 0,
+            changing_node: false,
+        };
+        let (send, events) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: OwnerPromptEvent<'_>| {
+                if let OwnerPromptEvent::Check { check_id, .. } = event {
+                    send.send(check_id.to_owned()).unwrap();
+                }
+            },
+        )));
+        for binding in [true, false] {
+            let seen = request.credentials(id).unwrap().seen;
+            std::thread::scope(|scope| {
+                let saving =
+                    scope.spawn(|| request.save_credentials(&prompt, id, &seen, &[items.stripe]));
+                let check = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                with_epoch(&slot, epoch, |vault| {
+                    if binding {
+                        vault
+                            .set_env_binding_with(
+                                items.stripe,
+                                "SYNTH_STRIPE_KEY",
+                                "token",
+                                &EnvDelivery::Placeholder(vec!["other.example.com".into()]),
+                            )
+                            .unwrap();
+                    } else {
+                        let before = vault.details(items.stripe).unwrap().summary;
+                        vault
+                            .update(
+                                items.stripe,
+                                before.revision,
+                                ItemDraft {
+                                    title: before.title,
+                                    kind: before.kind,
+                                    notes: String::new(),
+                                    tags: Vec::new(),
+                                    fields: vec![Field {
+                                        name: "token".into(),
+                                        value: SecretValue::new("synthetic-replacement-123".into()),
+                                        secret: true,
+                                    }],
+                                },
+                            )
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+                assert!(prompt.finish(&check, PromptOutcome::Passed));
+                assert_eq!(saving.join().unwrap().unwrap_err().code, "changed");
+            });
+            let current = with_epoch(&slot, epoch, |vault| vault.agent_view(id).unwrap()).unwrap();
+            assert!(current.visible(items.httpbin) && !current.visible(items.stripe));
+        }
+    }
 }

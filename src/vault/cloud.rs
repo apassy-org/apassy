@@ -968,6 +968,39 @@ mod tests {
     }
 
     #[test]
+    fn cloud_credentials_preserve_independent_process_and_connector_grants() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, items) = vault_with_items(&dir, 4);
+        let id = vault
+            .add_cloud_agent("Remote", &[items[0]], 4, 2_000_000_000)
+            .unwrap();
+        vault
+            .set_exec_grant(id, items[1], "/synthetic", crate::vault::ExecMode::Ask)
+            .unwrap();
+        vault.set_grant(id, items[2], "read", true).unwrap();
+        let list = vault.cloud_credentials(id).unwrap();
+        assert!(
+            list.items[1..3]
+                .iter()
+                .all(|item| item.fixed && item.chosen)
+        );
+        assert!(
+            vault
+                .save_cloud_credentials(id, &list.seen, &[items[3]])
+                .is_err()
+        );
+        vault
+            .save_cloud_credentials(id, &list.seen, &items[1..])
+            .unwrap();
+        assert_eq!(
+            vault.exec_grants_for_agent(id).unwrap()[0].item_id,
+            items[1]
+        );
+        assert!(vault.has_grant(id, items[2], "read").unwrap());
+        assert_eq!(vault.cloud_agents().unwrap()[0].items, items[1..]);
+    }
+
+    #[test]
     fn cloud_credentials_preserve_exceptions_and_refuse_stale_or_invalid_choices() {
         let dir = tempfile::TempDir::new().unwrap();
         let (mut vault, items) = vault_with_items(&dir, 5);

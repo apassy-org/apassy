@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use ring::digest;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use super::{MAX_CLOUD_AGENT_ITEMS, list_items_in, storage};
 use crate::vault::exceptions::view_in;
+use crate::vault::sync::hash_value;
 use crate::vault::types::{VaultErrorKind, VaultResult, err};
 use crate::vault::{Vault, to_public_id, to_sql_id};
 
@@ -94,25 +96,37 @@ fn credentials_in(
     let view = view_in(conn, agent)?;
     let mut statement = conn
         .prepare(
-            "SELECT id, title, kind, revision,
-                    id IN (SELECT item_id FROM exec_grant WHERE agent_id = ?1
-                           UNION SELECT item_id FROM grant_rule WHERE agent_id = ?1)
-             FROM item WHERE NOT EXISTS (SELECT 1 FROM item_archive WHERE item_id = item.id)
-             ORDER BY id",
+            "SELECT item.id, item.title, item.kind,
+                    item.id IN (SELECT item_id FROM exec_grant WHERE agent_id = ?1
+                                UNION SELECT item_id FROM grant_rule WHERE agent_id = ?1),
+                    item.revision, binding.env_name, binding.field, binding.placeholder_hosts,
+                    policy.provider, policy.project, policy.environment, policy.risk,
+                    policy.scope, policy.reversibility, review.item_id, lease.enabled, cloud.uid
+             FROM item
+             LEFT JOIN env_binding binding ON binding.item_id = item.id
+             LEFT JOIN declaration policy ON policy.item_id = item.id
+             LEFT JOIN restore_review review ON review.item_id = item.id
+             LEFT JOIN short_lived lease ON lease.item_id = item.id
+             LEFT JOIN cloud_item cloud ON cloud.item_id = item.id
+             WHERE NOT EXISTS (SELECT 1 FROM item_archive WHERE item_id = item.id)
+             ORDER BY item.id",
         )
         .map_err(storage)?;
+    let columns = statement.column_count();
     let mut rows = statement.query([agent]).map_err(storage)?;
     let mut items = Vec::new();
-    let mut revisions = Vec::new();
+    let mut catalog = digest::Context::new(&digest::SHA256);
     while let Some(row) = rows.next().map_err(storage)? {
         let id = to_public_id(row.get(0).map_err(storage)?)?;
-        revisions.push(row.get::<_, i64>(3).map_err(storage)?);
+        for column in 0..columns {
+            hash_value(&mut catalog, row.get_ref(column).map_err(storage)?);
+        }
         items.push(CloudCredential {
             id,
             name: row.get(1).map_err(storage)?,
             kind: row.get(2).map_err(storage)?,
             chosen: view.visible(id),
-            fixed: !view.restricted || view.never.contains(&id) || row.get(4).map_err(storage)?,
+            fixed: !view.restricted || view.never.contains(&id) || row.get(3).map_err(storage)?,
         });
     }
     let snapshot = serde_json::to_vec(&(
@@ -123,8 +137,7 @@ fn credentials_in(
         view.listed,
         view.never,
         view.always_ask,
-        &items,
-        revisions,
+        catalog.finish().as_ref(),
     ))
     .map_err(storage)?;
     Ok(CloudCredentials {

@@ -277,7 +277,11 @@ unsafe impl Sync for Handle {}
 
 impl Handle {
     fn call(&self, request: Value) -> Value {
-        let request = CString::new(request.to_string()).unwrap();
+        self.call_text(request.to_string())
+    }
+
+    fn call_text(&self, request: String) -> Value {
+        let request = CString::new(request).unwrap();
         // SAFETY: The handle and request stay valid through the call.
         let reply = unsafe { apassy_mac_call(self.0, request.as_ptr()) };
         assert!(!reply.is_null());
@@ -468,37 +472,39 @@ impl Fixture {
 
     fn with_credentials() -> Self {
         let fixture = Self::new(true, false, 1);
-        fixture.update_vault(|vault| {
-            for index in 1..=2 {
-                let id = vault
-                    .add(ItemDraft {
-                        title: format!("Key {index}"),
-                        kind: CredentialKind::ApiKey,
-                        notes: "private note".into(),
-                        tags: Vec::new(),
-                        fields: vec![Field {
-                            name: "token".into(),
-                            value: SecretValue::new("synthetic-value-1234567890".into()),
-                            secret: true,
-                        }],
-                    })
-                    .unwrap()
-                    .id;
-                assert_eq!(id, index);
-                vault
-                    .set_env_binding_with(
-                        id,
-                        &format!("SYNTH_KEY_{index}"),
-                        "token",
-                        &EnvDelivery::Placeholder(vec!["api.example.com".into()]),
-                    )
-                    .unwrap();
-            }
-            vault
-                .add_agent_exception(fixture.agents[0], 1, ExceptionKind::Only)
-                .unwrap();
-        });
+        fixture.update_vault(|vault| Self::seed_credentials(vault, fixture.agents[0]));
         fixture
+    }
+
+    fn seed_credentials(vault: &mut Vault, agent: u64) {
+        for index in 1..=2 {
+            let id = vault
+                .add(ItemDraft {
+                    title: format!("Key {index}"),
+                    kind: CredentialKind::ApiKey,
+                    notes: "private note".into(),
+                    tags: Vec::new(),
+                    fields: vec![Field {
+                        name: "token".into(),
+                        value: SecretValue::new("synthetic-value-1234567890".into()),
+                        secret: true,
+                    }],
+                })
+                .unwrap()
+                .id;
+            assert_eq!(id, index);
+            vault
+                .set_env_binding_with(
+                    id,
+                    &format!("SYNTH_KEY_{index}"),
+                    "token",
+                    &EnvDelivery::Placeholder(vec!["api.example.com".into()]),
+                )
+                .unwrap();
+        }
+        vault
+            .add_agent_exception(agent, 1, ExceptionKind::Only)
+            .unwrap();
     }
 
     fn pause_start(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -582,6 +588,79 @@ fn remote_credentials_are_atomic_fresh_and_mirrored() {
 }
 
 #[test]
+fn remote_credentials_update_the_initial_catalog_before_start_finishes() {
+    let fixture = Fixture::with_credentials();
+    let (entered, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    *fixture.cli.1.lock().unwrap() = Some((entered, wait));
+    let client = fixture.open();
+    let handle = &client.handle;
+    handle.unlock();
+    started.recv_timeout(WAIT).unwrap();
+    let catalog = &fixture.backend.counts.catalog;
+    assert_eq!(catalog.lock().unwrap().len(), 1);
+    let id = fixture.agents[0];
+    let list = handle.ok(json!({"op":"remote_credentials","id":id}));
+    handle.ok(json!({"op":"remote_credentials_save","id":id,"seen":list["seen"],"wanted":[]}));
+    assert!(catalog.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+    handle.wait_remote(|state| state["running"] == true);
+    assert!(catalog.lock().unwrap().is_empty());
+}
+
+#[test]
+fn remote_credentials_fence_equal_ids_across_unlocked_vaults() {
+    let fixture = Fixture::with_credentials();
+    let path = fixture.dir.path().join("Work.vault");
+    let id = fixture.agents[0];
+    {
+        let mut work = Vault::create(&path, PASS).unwrap();
+        work.unlock(PASS).unwrap();
+        assert_eq!(
+            work.add_remote_agent("Agent 1", 1, 253_402_300_799, None)
+                .unwrap(),
+            id
+        );
+        Fixture::seed_credentials(&mut work, id);
+    }
+    let client = Client::new(fixture.dir.path());
+    let handle = &client.handle;
+    handle.ok(json!({"op":"vault_open","path":path}));
+    handle.ok(json!({"op":"vault_open","path":fixture.dir.path().join("test.vault")}));
+    handle.unlock();
+    handle.wait_remote(|state| state["running"] == true);
+    let work = || {
+        handle.ok(json!({"op":"multi_vault_status"}))["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vault| vault["active"] == false)
+            .unwrap()
+            .clone()
+    };
+    handle.ok(json!({"op":"multi_vault_unlock","vault":work()["id"],"passphrase":PASS}));
+    let next = work();
+    let unlock = handle.ok(json!({"op":"session"}))["unlock_id"].clone();
+    let read = json!({"op":"remote_credentials","id":id});
+    let before = handle.ok(read.clone());
+    let save = json!({"op":"remote_credentials_save","id":id,"seen":before["seen"],"wanted":[2]});
+    thread::scope(|scope| {
+        let response = scope.spawn(|| handle.call(save.clone()));
+        next_check(&client.events);
+        handle.ok(
+            json!({"op":"multi_vault_activate","vault":next["id"],"unlock_id":next["unlock_id"]}),
+        );
+        assert_eq!(response.join().unwrap()["error"]["code"], "changed");
+    });
+    let fenced = format!("{}{}", json!({"in_vault":unlock}), read);
+    assert_eq!(handle.call_text(fenced)["error"]["code"], "changed");
+    assert_eq!(handle.call(save)["error"]["code"], "changed");
+    let after = handle.ok(read);
+    assert_ne!(before["seen"], after["seen"]);
+    assert_eq!(before["items"], after["items"]);
+}
+
+#[test]
 fn remote_credentials_refuse_a_lock_or_removal_during_the_prompt() {
     for lock in [false, true] {
         let fixture = Fixture::with_credentials();
@@ -605,9 +684,16 @@ fn remote_credentials_refuse_a_lock_or_removal_during_the_prompt() {
             } else {
                 handle.ok(json!({"op":"remote_agent_remove","id":id}));
             }
-            handle.call(
-                json!({"op":"owner_check_finish","check_id":check["check_id"],"outcome":"passed"}),
-            );
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let event = client
+                    .events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if event["type"] == "cancel" && event["check_id"] == check["check_id"] {
+                    break;
+                }
+            }
             assert_eq!(response.join().unwrap()["error"]["code"], "changed");
         });
         if lock {

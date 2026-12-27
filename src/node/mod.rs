@@ -70,7 +70,7 @@ pub mod tunnel;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -730,6 +730,7 @@ pub struct Node {
     /// Held for the whole of a start: one start at a time, and a stop waits for the start
     /// on its way, so nothing (no Funnel route) is left after the stop returns.
     start_lock: Mutex<()>,
+    starting_catalog: Mutex<Weak<host::Shared>>,
     running: Mutex<Option<Running>>,
     /// Stops that wait for a start: the start gives up at its next step.
     stops_waiting: AtomicUsize,
@@ -835,6 +836,7 @@ impl Node {
             pairing_hold: Mutex::new(None),
             key: Mutex::new(None),
             start_lock: Mutex::new(()),
+            starting_catalog: Mutex::new(Weak::new()),
             running: Mutex::new(None),
             stops_waiting: AtomicUsize::new(0),
             serial: AtomicU64::new(0),
@@ -1232,6 +1234,7 @@ impl Node {
             return Err(remote_request_ended());
         }
         let result = self.start_inner(vault, broker, epoch);
+        *lock(&self.starting_catalog) = Weak::new();
         let port = self.funnel.port();
         let problem = result
             .as_ref()
@@ -1538,6 +1541,7 @@ impl Node {
         );
         shared.on_connects = Arc::clone(&self.on_connects);
         let shared = Arc::new(shared);
+        *lock(&self.starting_catalog) = Arc::downgrade(&shared);
         if let Err(failure) = self
             .check_not_stopping()
             .and_then(|()| shared.refresh(&[]).map(drop))
@@ -3544,6 +3548,17 @@ impl Node {
             .ok_or_else(|| error("node_stopped", "The node is not running."))?
             .refresh(&[])
             .map(drop)
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn sync_catalog_for_epoch(&self, epoch: [u8; 32]) -> Result<(), NodeError> {
+        let starting = lock(&self.starting_catalog).upgrade();
+        if let Some(shared) = starting.or_else(|| self.shared())
+            && shared.epoch() == epoch
+        {
+            shared.refresh(&[])?;
+        }
+        Ok(())
     }
 
     /// "Recent cloud activity": the newest masked audit rows of the node.
