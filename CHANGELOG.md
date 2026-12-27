@@ -4,6 +4,12 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Requests on Mac and iPhone:** a request now starts with what it does, for example **Read data** or **Change live data**. Below it you see the agent, the key and the host, then the agent's own words and the command. Only production and deleting have a color. The folder, the variable and the rest are in **Details**.
+- **Access requests on Mac:** Touch ID now starts by itself and allows one use. The **Once** menu has the longer durations. A request with more than four hosts still waits for you to open the list.
+- **Time left on a request:** the clock shows in the last minute only.
+
 ## [0.5.30] - 2026-12-24
 
 ### Added
