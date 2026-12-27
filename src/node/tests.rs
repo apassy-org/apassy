@@ -910,6 +910,24 @@ fn cli_remote_registration_revokes_after_new_unlock() {
     assert_cli_remote_revoked(&fx);
 }
 
+#[cfg(feature = "host")]
+#[test]
+fn a_catalog_sync_of_an_earlier_unlock_is_not_confirmed() {
+    let fx = fixture();
+    let before = fx.with_vault(|vault| vault.epoch());
+    fx.node.sync_catalog_for_epoch(before).unwrap();
+    fx.running();
+    fx.node.sync_catalog_for_epoch(before).unwrap();
+    let after = fx.with_vault(|vault| {
+        vault.lock().unwrap();
+        vault.unlock(PASS).unwrap();
+        assert!(fx.node.adopt(vault));
+        vault.epoch()
+    });
+    assert!(fx.node.sync_catalog_for_epoch(before).is_err());
+    fx.node.sync_catalog_for_epoch(after).unwrap();
+}
+
 #[test]
 fn cli_remote_registration_revokes_after_peer_disconnect() {
     let fx = fixture();

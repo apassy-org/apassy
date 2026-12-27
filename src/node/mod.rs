@@ -3553,12 +3553,15 @@ impl Node {
     #[cfg(feature = "host")]
     pub(crate) fn sync_catalog_for_epoch(&self, epoch: [u8; 32]) -> Result<(), NodeError> {
         let starting = lock(&self.starting_catalog).upgrade();
-        if let Some(shared) = starting.or_else(|| self.shared())
-            && shared.epoch() == epoch
-        {
-            shared.refresh(&[])?;
+        let Some(shared) = starting.or_else(|| self.shared()) else {
+            // A stopped node reads the list at its next start.
+            return Ok(());
+        };
+        // A new unlock took the node over after the save: nothing says that it has the list.
+        if shared.epoch() != epoch {
+            return Err(error("changed", "The unlock of the vault changed."));
         }
-        Ok(())
+        shared.refresh(&[]).map(drop)
     }
 
     /// "Recent cloud activity": the newest masked audit rows of the node.
