@@ -223,7 +223,21 @@ final class DesignScenesUITests: XCTestCase {
             XCTAssertTrue(app.anything(containing: "Project", project).exists, scene)
             capture(app, scene)
             app.goBack()
-            XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5), scene)
+            let options = app.buttons["Request options"]
+            let back = app.navigationBars.buttons["BackButton"]
+            // The Simulator can lose the end of a touch, as in `testLibraryScenes`. Tap once more only
+            // when this same request is still open.
+            if scene == "16-ios-risk", !options.waitForExistence(timeout: 5),
+                app.anything(containing: "Allow Codex to use Stripe?").exists,
+                app.anything(containing: "Mercury is asking for a key from Atlas.").exists,
+                app.anything(containing: "Project", project).exists,
+                app.canTap(back), !options.exists
+            {
+                XCTContext.runActivity(named: "The first tap on Back had no effect: tap once more") { _ in
+                    back.tap()
+                }
+            }
+            XCTAssertTrue(options.waitForExistence(timeout: 5), scene)
         }
     }
 }
