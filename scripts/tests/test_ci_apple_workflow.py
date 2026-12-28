@@ -188,11 +188,14 @@ class IosAppTests(unittest.TestCase):
         for name in ('Export the pictures of the design scenes', 'Save the pictures of the design scenes'):
             self.assertIn(gate, step(self.job, name))
         self.assertEqual(self.job.count(gate), 2)
-        self.assertIn('        if: failure()\n', step(self.job, 'Save the UI test results after a failure'))
+        diagnostics = step(self.job, 'Save the UI test results after a failure')
+        self.assertIn('        if: failure()\n', diagnostics)
+        self.assertIn('          path: ${{ runner.temp }}/ios-ui-tests/\n', diagnostics)
         self.assertEqual(self.job.count('ci-ios-app.sh ui-tests'), 1)
         self.assertEqual(self.job.count('ci-ios-app.sh build'), 1)
         self.assertIn('    timeout-minutes: 75\n', self.job)
-        self.assertIn('        timeout-minutes: 55\n', step(self.job, 'Run the UI tests on two iPhone Simulator clones'))
+        self.assertIn('        timeout-minutes: 55\n',
+                      step(self.job, 'Run two groups of UI tests on separate iPhone Simulators'))
 
 
 class IosCacheTests(unittest.TestCase):
