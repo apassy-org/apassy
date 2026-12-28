@@ -1,341 +1,38 @@
 name: CI
 
-# One run for each update of a pull request, and one for each push to main. A push
-# to another branch or a tag runs nothing: its pull request or main runs the same
-# code. The site has its own workflow, and design/ is not part of the app.
-# No pull request, draft or ready, runs UI tests: no Simulator, no browser and no review
-# pictures. The extension browser tests run on main and in manual runs. The iPhone UI tests
-# run only in a manual run: ios_ui for the tests alone, ios_scenes for the pictures too.
-# A pull request runs only the jobs that its changes need (scripts/ci_apple_changes.py);
-# portable and audit always run. An absent answer of that script runs the job. Main and
-# manual runs skip no job for this reason.
-# macOS runners are scarce, so a pull request uses at most three: macos (one short native
-# job, scripts/ci-macos-pr.sh, ready PRs only), mac-app and ios-build (drafts too, only when
-# that app changed). The full macOS checks run on every push to main and in manual runs:
-# macos with all its steps, test-build-macos, tests-macos, mac-app, ios-build,
-# extension-browser and release-binaries. ci-rerun.yml reruns a job that got no runner.
-# Main can reuse the Linux results of a ready PR that selected the full suite, never its
-# macOS results.
+# DISPOSABLE. Never merge. A warm-cache measurement of pull request #297, on its own branch only.
+# Four seed jobs build 72b0d44b as main would and save the caches. Then three fresh runners do
+# the work of a ready pull request on its merge commit 684bfc94: same tree, other commit.
+# The name CI and the path ci.yml let ci-rerun.yml rerun jobs that got no runner.
+# The steps are copies of ci.yml at 72b0d44b. The Rust dependency caches have a warm297- key, so
+# that the seeds always save and no cache of main is used.
 on:
-  workflow_dispatch:
-    inputs:
-      ios_ui:
-        description: Also run the iPhone UI tests, without review pictures
-        type: boolean
-        default: false
-      ios_scenes:
-        description: Also run the iPhone UI tests and save their review pictures
-        type: boolean
-        default: false
-      extension_screenshots:
-        description: Also save the review screenshots of the browser extension
-        type: boolean
-        default: false
   push:
-    branches: [main]
-    paths-ignore:
-      - "site/**"
-      - "design/**"
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - "site/**"
-      - "design/**"
+    branches: ["ci/warm-297-72b0d44b"]
 
 permissions:
   contents: read
 
-# A newer pull request commit cancels its older run. Main runs finish in order
-# of completion; Release checks the current main commit before publication.
-# A manual run has its own group: it must not cancel the main run of the same commit.
 concurrency:
-  group: ci-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.sha) || github.event.pull_request.number || github.sha }}
-  cancel-in-progress: true
+  group: ci-warm-297
+  cancel-in-progress: false
 
-# The limit is five macOS runners at once. A pull request needs at most three. Each other run
-# has seven macOS jobs that could run together, so two pairs run one after the other:
-# extension-browser with macos (group short-macos), and mac-app with release-binaries (group
-# mac-builds). The other three places are for the two test groups and ios-build.
-# test-build-macos ends before the test groups start, so it uses one of their places. In a
-# manual run with iPhone UI tests, two ios-ui jobs follow ios-build, so the two test groups
-# then share one place. Never put a third job in a group: GitHub cancels a second waiting job.
 jobs:
-  reuse-pr:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      checks: read
-    outputs:
-      reuse: ${{ steps.select.outputs.reuse }}
-      mac-app-changed: ${{ steps.apple-paths.outputs.mac }}
-      ios-app-changed: ${{ steps.apple-paths.outputs.ios }}
-      # For pull requests only. The jobs compare with 'false', so a missing output runs them.
-      rust-changed: ${{ steps.apple-paths.outputs.rust }}
-      macos-changed: ${{ steps.apple-paths.outputs.macos }}
-      linux-changed: ${{ steps.apple-paths.outputs.linux }}
-      relay-changed: ${{ steps.apple-paths.outputs.relay }}
-      worker-changed: ${{ steps.apple-paths.outputs.worker }}
-      node-changed: ${{ steps.apple-paths.outputs.node }}
-      vault-changed: ${{ steps.apple-paths.outputs.vault }}
-      isolation-changed: ${{ steps.apple-paths.outputs.isolation }}
-      extension-changed: ${{ steps.apple-paths.outputs.extension }}
+  seed-mac-app:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-26
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      # Prints one line NAME=true or NAME=false for each group of jobs, and full= for the
-      # whole suite. The first parent of a pull request's merge commit is its base, so the
-      # diff is the whole pull request. Without a base, everything counts as changed.
-      - name: Check which jobs the changes need
-        id: apple-paths
-        env:
-          BEFORE: ${{ github.event.before }}
-        run: |
-          case "$GITHUB_EVENT_NAME" in
-            push)
-              base="$BEFORE"
-              if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
-                git fetch --depth=1 origin "$base" || true
-              fi
-              ;;
-            *) base=HEAD^1 ;;
-          esac
-          if git cat-file -e "$base^{commit}" 2>/dev/null; then
-            python3 scripts/ci_apple_changes.py "$base" HEAD >>"$GITHUB_OUTPUT"
-          else
-            echo "::warning::The base commit is not available, so everything counts as changed."
-            printf '%s=true\n' mac ios rust macos linux relay worker node vault isolation extension full \
-              >>"$GITHUB_OUTPUT"
-          fi
-      - name: Look up green PR evidence (errors run the full suite)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        id: select
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-reuse-pr.py select
-      # A draft run skips macOS jobs, and a run without full=true skips other jobs, so
-      # neither records evidence for main.
-      - name: Record the actual synthetic merge tree
-        if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
-          steps.apple-paths.outputs.full == 'true'
-        run: python3 scripts/ci-reuse-pr.py record --record "$RUNNER_TEMP/tested-tree.json"
-      - name: Save PR tree evidence
-        if: >-
-          github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
-          steps.apple-paths.outputs.full == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-tested-tree-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/tested-tree.json
-          if-no-files-found: error
-          retention-days: 7
-
-  # The Node tests of the extension: no browser and no Mac. A pull request runs them when
-  # its changes need them; main and manual runs always do, unless main reuses a PR run.
-  extension:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.extension-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-      - name: Install Node test dependencies
-        working-directory: extension-tests
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run extension Node models
-        working-directory: extension-tests
-        run: node --test fixtures/login-journey/*.unit.mjs fixtures/passkey-bridge/*.unit.mjs fixtures/passkey-rp/unit-checks.mjs
-
-  # The browser tests of the extension: main and manual runs, never a pull request. A pull
-  # request run is thus no evidence for them, so this job ignores `reuse`.
-  # Not on macos-15-intel: it is half as fast, and the timing of the save offer tests
-  # fails there (run 51571137900).
-  extension-browser:
-    needs: reuse-pr
-    if: always() && !cancelled() && github.event_name != 'pull_request'
-    runs-on: macos-15
-    # One after the other with macos: see the limit above `jobs`.
-    concurrency:
-      group: ci-${{ github.run_id }}-short-macos
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-      - name: Install pinned Helium for synthetic extension tests
-        shell: bash
-        run: |
-          case "$(uname -m)" in
-            arm64) arch=arm64; sha=f9b2f312ebbaa9be09fc59a5de9191404dc008f1502434a6f319af2a4dccbac5 ;;
-            x86_64) arch=x86_64; sha=b2f7d2a8cd066c18e5d6f42d30227d77e7b39d1dc5e146fc0b09a3f225ecdadd ;;
-            *) exit 1 ;;
-          esac
-          image="$RUNNER_TEMP/helium.dmg"
-          mount="$RUNNER_TEMP/helium-volume"
-          curl --fail --location --retry 3 "https://github.com/imputnet/helium-macos/releases/download/0.20.3.1/helium_0.20.3.1_${arch}-macos.dmg" -o "$image"
-          printf '%s  %s\n' "$sha" "$image" | shasum -a 256 -c -
-          hdiutil attach "$image" -nobrowse -readonly -mountpoint "$mount"
-          trap 'hdiutil detach "$mount"' EXIT
-          ditto "$mount/Helium.app" /Applications/Helium.app
-      - name: Install Node test dependencies
-        working-directory: extension-tests
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run extension Playwright tests in isolated Helium profiles
-        working-directory: extension-tests
-        run: npm test
-      # Review screenshots of the field panel and the popup for the owner, on request
-      # (extension_screenshots). Evidence to look at, not a check: neither step can change
-      # the result of this job.
-      - name: Capture extension review screenshots
-        if: ${{ !cancelled() && inputs.extension_screenshots }}
-        continue-on-error: true
-        working-directory: extension-tests
-        run: npx playwright test --config playwright.screenshots.config.mjs
-      - name: Upload extension review screenshots
-        if: ${{ !cancelled() && inputs.extension_screenshots }}
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: extension-screenshots
-          path: extension-tests/review-screenshots/
-          if-no-files-found: warn
-          retention-days: 14
-
-  # A ready pull request that changes the Rust tests or the native code runs one short check
-  # here (scripts/ci-macos-pr.sh), on one runner. Main and manual runs do every other step,
-  # and test-build-macos and tests-macos run all Rust tests. A pull request run is thus no
-  # evidence for this job, and it ignores `reuse`.
-  macos:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && !github.event.pull_request.draft &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false' ||
-      needs.reuse-pr.outputs.macos-changed != 'false')
-    runs-on: macos-15
-    timeout-minutes: 90
-    # See extension-browser.
-    concurrency:
-      group: ci-${{ github.run_id }}-short-macos
-      cancel-in-progress: false
-    steps:
-      - name: Check out the repository
+      - name: Check out the seed commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The pull request check can compare the merge commit with its base.
-          fetch-depth: 2
-
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-
-      # The action keys dependencies by OS, architecture, compiler, lockfile,
-      # and Cargo configuration. PRs can restore caches but cannot save them.
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-quality
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-
-      # The cache above holds mostly Clippy results. This one holds the compiled test
-      # dependencies that test-build-macos saves on main (the same shared-key).
-      - name: Restore the Rust test dependencies
-        if: github.event_name == 'pull_request'
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: dev-tests-macos
-          cache-bin: false
-          save-if: false
-
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-
-      - name: Fetch Cargo dependencies
-        run: cargo +1.97.0 fetch --locked
-
-      # 'true' or 'false'. A missing output of reuse-pr counts as changed.
-      - name: Run the macOS checks of a pull request
-        if: github.event_name == 'pull_request'
-        env:
-          APASSY_PR_ROOT: ${{ needs.reuse-pr.outputs.rust-changed != 'false' }}
-          APASSY_PR_MACOS: ${{ needs.reuse-pr.outputs.macos-changed != 'false' }}
-        run: bash scripts/ci-macos-pr.sh
-
-      # From here on: main and manual runs only.
-      - name: Run shared macOS Rust and Swift quality checks
-        if: github.event_name != 'pull_request'
-        env:
-          APASSY_CI_EXPECTED_SHA: ${{ github.sha }}
-          APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
-        run: bash scripts/ci-macos-quality.sh
-
-      - name: Check Host without desktop dependencies
-        if: github.event_name != 'pull_request'
+          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          fetch-depth: 1
+      - name: Verify the seed source
         run: |
-          cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
-          tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
-          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
-            echo "Host must build without desktop dependencies."
-            exit 1
-          fi
-
-      # The quality checks lint the default member (the root package) and the test
-      # matrix runs it only, so the suspended start of the native helpers
-      # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
-      # and real-process tests here. One test at a time: a test counts the descriptors
-      # that other children inherit.
-      - name: Lint and test the suspended helper start
-        if: github.event_name != 'pull_request'
-        run: |
-          cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
-          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
-
-      # Select only the Watch core so another package's default features cannot
-      # silently switch SQLCipher from CommonCrypto to OpenSSL.
-      - name: Test the Watch core with CommonCrypto
-        if: github.event_name != 'pull_request'
-        env:
-          APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
-        run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow
-
-      - name: Lint and test the Mac app C interface
-        if: github.event_name != 'pull_request'
-        run: |
-          cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
-          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core
-
-  # A pull request that changes the Mac app runs this focused Swift check, drafts included.
-  # Main and manual runs always do; a pull request run is no evidence for them.
-  mac-app:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.mac-app-changed != 'false')
-    runs-on: macos-26
-    timeout-minutes: 45
-    # One after the other with release-binaries: see the limit above `jobs`.
-    concurrency:
-      group: ci-${{ github.run_id }}-mac-builds
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
       - name: Select Xcode 26
         env:
           XCODE_APP: /Applications/Xcode_26.3.app
@@ -360,20 +57,12 @@ jobs:
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
+        id: rust-deps
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: mac-app
+          shared-key: warm297-mac-app
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # Main saves the build results of the app, and a pull request starts from them.
-      # The build steps below always run.
-      - name: Restore the app build cache
-        id: apple-cache
-        if: github.event_name == 'pull_request'
-        uses: ./.github/actions/apple-build-cache
-        with:
-          app: mac
-          phase: restore
+          save-if: true
       - name: Build the Mac app static library
         env:
           APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
@@ -384,10 +73,7 @@ jobs:
         run: >-
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
-
-      # A pull request with the same Rust core as main skips this second build: main did it.
       - name: Check that a Rust change links Apassy Next again
-        if: github.event_name != 'pull_request' || steps.apple-cache.outputs.core-hit != 'true'
         run: |
           binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
           if [ -f "$binary.debug.dylib" ]; then
@@ -401,49 +87,89 @@ jobs:
           after=$(stat -f %m "$binary")
           echo "$(basename "$binary") modification time: $before -> $after"
           test "$after" -gt "$before"
-
       - name: Test the Swift to Rust connection
         run: |
           xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
-
-      # After the last app step, so only a build that passed is saved.
-      - name: Save the app build cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/apple-build-cache
+      # The save phase of .github/actions/apple-build-cache without its main-only guard: the same
+      # cache.py, keys, staging paths and pinned actions.
+      - name: Compute the cache keys
+        id: keys
+        run: python3 -I .github/actions/apple-build-cache/cache.py keys mac
+      - name: Look for a saved rust part
+        id: rust-saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          app: mac
-          phase: save
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+          lookup-only: true
+      - name: Look for a saved swift part
+        id: swift-saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+          lookup-only: true
+      - name: Collect the builds to save
+        id: stage
+        env:
+          RUST_HIT: ${{ steps.rust-saved.outputs.cache-hit }}
+          SWIFT_HIT: ${{ steps.swift-saved.outputs.cache-hit }}
+        run: python3 -I .github/actions/apple-build-cache/cache.py stage mac
+      - name: Save the rust part
+        if: steps.stage.outputs.save-rust == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+      - name: Save the swift part
+        if: steps.stage.outputs.save-swift == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+      - name: Confirm the saved rust part
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Confirm the saved swift part
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
 
-  # The iPhone app with the real vault core (scripts/ci-ios-app.sh). ios-build runs the core
-  # and model tests, and then compiles the app and its extensions: for a pull request that
-  # changes the iPhone app, drafts included, for each push to main and for a manual run.
-  # In a manual run with ios_ui or ios_scenes it builds the app and its UI tests once instead,
-  # ios-ui runs the UI tests in two groups on a runner each, and ios-app checks the results
-  # together. The runner has no watchOS 27 SDK, so the Apple Watch app is not built here
-  # (docs/operations/xcode-cloud.md).
-  #
-  # The artifacts between these jobs have no attempt in their names: a rerun of one job
-  # reads what the other jobs saved in an earlier attempt, and replaces only its own.
-  ios-build:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.ios-app-changed != 'false')
+  seed-ios-build:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
     runs-on: macos-26
     timeout-minutes: 65
-    outputs:
-      # The UI tests are compiled for one mode, so ios-ui and ios-app must use the same.
-      scenes: ${{ env.APASSY_IOS_SCENES }}
     env:
-      # '1' makes the review pictures: only a manual run that asks for them. With '0' every
-      # UI test of a manual run still runs.
-      APASSY_IOS_SCENES: ${{ inputs.ios_scenes && '1' || '0' }}
+      APASSY_IOS_SCENES: '0'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the seed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          fetch-depth: 1
+      - name: Verify the seed source
+        run: |
+          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
       - name: Select Xcode 26.6
         id: xcode
         env:
@@ -466,937 +192,276 @@ jobs:
         run: >-
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      # Main saves this cache, and pull requests only restore it.
       - name: Cache Rust dependencies
+        id: rust-deps
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: ${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
+          shared-key: warm297-${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      # Main saves the build results of the app, and a pull request starts from them.
-      # The build steps below always run.
-      - name: Restore the app build cache
-        id: apple-cache
-        if: github.event_name == 'pull_request'
-        uses: ./.github/actions/apple-build-cache
-        with:
-          app: ios
-          phase: restore
+          save-if: true
       - name: Build the iPhone vault core (Simulator and macOS)
         timeout-minutes: 25
         run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core
       - name: Test the iPhone models, multi-vault preview and core bridge
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh models
-      # Without the UI test inputs, only compile the app and its extensions: no Simulator.
       - name: Build the iPhone app and its extensions
-        if: ${{ !(inputs.ios_ui || inputs.ios_scenes) }}
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh app
-      # After the last app step, so only a build that passed is saved.
-      - name: Save the app build cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: ./.github/actions/apple-build-cache
-        with:
-          app: ios
-          phase: save
-      - name: Build the iPhone app, its extensions, and the UI tests
-        if: inputs.ios_ui || inputs.ios_scenes
-        timeout-minutes: 15
-        run: bash scripts/ci-ios-app.sh build
-      - name: Save the test build
-        if: inputs.ios_ui || inputs.ios_scenes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-test-build
-          path: ${{ runner.temp }}/ios-test-build.tar
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-          compression-level: 1
-
-  # Manual runs with ios_ui or ios_scenes only. The `if` has no status function such as
-  # always(), and ios-app has no `if`, so a job that did not succeed or did not run skips the
-  # jobs after it.
-  # The run still fails, and ci-rerun.yml can rerun a job that only got no runner. A
-  # job that ran and failed because of it would stop that rerun.
-  ios-ui:
-    needs: ios-build
-    if: inputs.ios_ui || inputs.ios_scenes
-    runs-on: macos-26
-    timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [flows, rest]
-    env:
-      APASSY_IOS_SHARD: ${{ matrix.shard }}
-      APASSY_IOS_SCENES: ${{ needs.ios-build.outputs.scenes }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The same Xcode as ios-build.
-      - name: Select Xcode 26.6
-        env:
-          XCODE_APP: /Applications/Xcode_26.6.app
-        run: |
-          if [ ! -d "$XCODE_APP" ]; then
-            shopt -s nullglob
-            installed=(/Applications/Xcode*.app)
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
-            exit 1
-          fi
-          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
-          xcodebuild -version
-      - name: Get the test build
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ios-test-build
-          path: ${{ runner.temp }}
-      - name: Run one group of UI tests on an iPhone Simulator
-        id: ui-tests
-        timeout-minutes: 55
-        run: bash scripts/ci-ios-app.sh ui-tests
-      # Also after failed UI tests: the pictures that exist help to find the cause.
-      - name: Export the pictures of the design scenes
-        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.ui-tests.outcome != 'skipped' }}
-        timeout-minutes: 5
-        run: bash scripts/ci-ios-app.sh scenes
-      # The test names and results, and the pictures. After a failure, what there is.
-      - name: Save the evidence of this group
-        if: ${{ !cancelled() && steps.ui-tests.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-evidence-${{ matrix.shard }}
-          path: ${{ runner.temp }}/ios-evidence/${{ matrix.shard }}/
-          if-no-files-found: ${{ steps.ui-tests.outcome == 'success' && 'error' || 'warn' }}
-          overwrite: true
-          retention-days: 2
-      # The .xcresult bundle of this group, with synthetic preview data.
-      - name: Save the UI test results after a failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-ui-tests-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ios-ui-tests/
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # The result of the iPhone UI tests: every UI test ran once and passed, and in review mode
-  # every picture is there. No Xcode, so it needs no macOS runner.
-  ios-app:
-    needs: [ios-build, ios-ui]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    env:
-      APASSY_IOS_SCENES: ${{ needs.ios-build.outputs.scenes }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Get the evidence of the group flows
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ios-evidence-flows
-          path: ${{ runner.temp }}/ios-evidence/flows
-      - name: Get the evidence of the group rest
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ios-evidence-rest
-          path: ${{ runner.temp }}/ios-evidence/rest
-      - name: Check the UI tests and pictures of both groups
-        id: verify
-        run: bash scripts/ci-ios-app.sh verify
-      # Keep partial captures for diagnosis if the combined check fails.
-      - name: Save the pictures of the design scenes
-        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.verify.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ios-design-scenes-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ios-design-scenes/*.png
-          if-no-files-found: ${{ steps.verify.outcome == 'success' && 'error' || 'warn' }}
-          retention-days: 7
-
-  portable:
-    needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-      - name: Install Rust format tooling
-        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt
-      - name: Check Rust format
-        run: cargo +1.97.0 fmt --all -- --check
-      - name: Run P0 Node model tests
-        run: node --test design/walkthrough/model.test.mjs
-
-      - name: Install Python 3.12
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-
-      - name: Test CI helpers
-        run: |
-          python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py'
-          python3 -m unittest discover -s scripts/tests -p 'test_build_app.py'
-          python3 -m unittest discover -s scripts/tests -p 'test_extension_package.py'
-          python3 -m unittest discover -s scripts/tests -p 'test_dmg_notary_retry.py'
-
-      - name: Test the bouncer brain server without torch
-        run: |
-          python3 -m venv "$RUNNER_TEMP/brain-venv"
-          "$RUNNER_TEMP/brain-venv/bin/pip" install --quiet 'fastapi==0.141.1' 'httpx==0.28.1'
-          "$RUNNER_TEMP/brain-venv/bin/python" -I -B -m unittest discover -s tests/basemodel -p 'test_*.py'
-          # The K1 bench script (implementation plan 0035, E2) without a server or torch.
-          "$RUNNER_TEMP/brain-venv/bin/python" -I -B tools/basemodel/bench.py --dry-run
-
-      - name: Check the browser extension version
-        run: |
-          python3 -I - <<'PYTHON'
-          import json, tomllib
-          with open('Cargo.toml', 'rb') as source:
-              app_version = tomllib.load(source)['package']['version']
-          with open('extension/manifest.json', encoding='utf-8') as source:
-              extension_version = json.load(source)['version']
-          if app_version != extension_version:
-              raise SystemExit('The browser extension version must match Cargo.toml.')
-          PYTHON
-
-      - name: Check coordinated release versions
-        run: |
-          python3 scripts/check-release-versions.py
-          python3 -m unittest discover -s scripts/tests -p 'test_release_versions.py'
-
-      - name: Check git diff whitespace
-        run: git diff --check
-
-  # Keep the existing macos/linux check names. Full Rust test coverage runs in
-  # the separate matrix below. Release waits for the entire CI workflow.
-  linux:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.linux-changed != 'false')
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal --component clippy
-
-      # The action keys dependencies by OS, architecture, compiler, lockfile,
-      # and Cargo configuration. PRs can restore caches but cannot save them.
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-quality
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-
-      - name: Run Clippy
-        run: cargo clippy --offline --locked --all-features --all-targets -- -D warnings
-
-      - name: Check Host without desktop dependencies
-        run: |
-          cargo clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
-          tree=$(cargo tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
-          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
-            echo "Host must build without desktop dependencies."
-            exit 1
-          fi
-
-      # The relay (ADR 0037) and the vault core of the iPhone app (ADR 0023) are
-      # workspace members outside the default members above. Both use the apassy
-      # library with the `vault` feature only. The relay job runs their tests.
-      - name: Run Clippy on the relay and the iPhone vault core
-        run: cargo clippy --offline --locked -p apassy-relay -p apassy-core --all-targets -- -D warnings
-
-      # The app binary (crates/apassy-app) is outside the default members: it joins the
-      # core with the relay crate for the Mac's own node (ADR 0037).
-      - name: Run Clippy on the app crate
-        run: cargo clippy --offline --locked -p apassy-app --all-targets -- -D warnings
-
-      - name: Check vault API compile failures
-        run: cargo test --offline --locked --features vault --doc
-
-      - name: Run Python fixture boundary tests
-        run: python3 tests/isolation/test_fixture_boundary.py
-
-      # The JSON Schemas in packs/schema/ describe the structure of a pack for editors
-      # and contributors. This step keeps them in step with the real files.
-      - name: Check the rule packs and provider files with the JSON Schemas
-        run: |
-          pipx run --spec check-jsonschema==0.38.2 check-jsonschema --check-metaschema packs/schema/*.json
-          pipx run --spec check-jsonschema==0.38.2 check-jsonschema --schemafile packs/schema/rule-pack.schema.json packs/*.json
-          pipx run --spec check-jsonschema==0.38.2 check-jsonschema --schemafile packs/schema/provider.schema.json packs/providers/*.json
-
-      # The loaders are the authority. The same check that CONTRIBUTING.md asks for.
-      - name: Check the rule packs and provider files with the loaders
-        run: cargo run --offline --locked --features vault --bin apassy-packs -- validate packs/*.json packs/providers/*.json
-
-  # The tests of the relay crate (ADR 0037) and of the vault core of the iPhone app
-  # (ADR 0023), and the relay end-to-end script with the real binaries. Both crates
-  # use the apassy library with the `vault` feature only, so one build serves both.
-  # relay-build compiles the tests once and saves them, and each relay job runs one slice.
-  # The checks that need more compilation stay here, after the upload.
-  # The linux job runs their Clippy, the portable job checks the format (`cargo fmt --all`).
-  relay-build:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.relay-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-relay
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Build the test archive
-        run: bash scripts/ci-nextest.sh archive relay "$RUNNER_TEMP/nextest-relay-linux.tar.zst"
-      - name: Save the test archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nextest-relay-linux
-          path: ${{ runner.temp }}/nextest-relay-linux.tar.zst
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-          compression-level: 0
-      # nextest does not run doc tests.
-      - name: Run the relay and iPhone vault core doc tests
-        run: cargo test --offline --locked -p apassy-relay -p apassy-core --doc
-      # The app crate is built on its own: built together with the relay, the core
-      # would get the desktop feature in the relay tests too.
-      - name: Run the app crate tests
-        run: cargo nextest run --profile ci --offline --locked -p apassy-app
-      - name: Run the relay end-to-end script
-        run: bash crates/apassy-relay/scripts/e2e.sh
-      # A test or the script that leaves a process running delays the end of the job:
-      # the runner then stops each leftover process. List them for the log.
-      - name: List leftover processes
-        if: always()
-        run: ps -eo pid,ppid,pgid,etimes,args --sort=pid | awk '$5 !~ /^\[/'
-
-  # See tests for the condition.
-  relay:
-    needs: relay-build
-    if: always() && !cancelled() && needs.relay-build.result == 'success'
-    name: relay (${{ matrix.slice }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: [1, 2]
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Get the test archive
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nextest-relay-linux
-          path: ${{ runner.temp }}
-      - name: Run the relay and iPhone vault core tests
-        env:
-          NEXTEST_TEST_THREADS: "8"
-          SLICE: ${{ matrix.slice }}
-        run: bash scripts/ci-nextest.sh run relay "$RUNNER_TEMP/nextest-relay-linux.tar.zst" "$SLICE" 2
-      - name: List leftover processes
-        if: always()
-        run: ps -eo pid,ppid,pgid,etimes,args --sort=pid | awk '$5 !~ /^\[/'
-
-  relay-worker:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.worker-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    defaults:
-      run:
-        working-directory: crates/apassy-relay/deploy/worker
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: crates/apassy-relay/deploy/worker/package-lock.json
-      - name: Run Worker tests
-        run: node --test 'test/*.test.ts'
-      # The push gateway (push-gateway-v1): the same Node test runner, no dependency.
-      - name: Run push gateway tests
-        working-directory: crates/apassy-relay/deploy/push-gateway
-        run: node --test 'test/*.test.ts'
-      - name: Install typecheck dependencies
-        run: npm ci --no-audit --no-fund
-      - name: Check Worker types
-        run: npx tsc -p tsconfig.json
-      # The gateway has no lockfile: its types are checked with the Worker's dependencies.
-      - name: Check push gateway types
-        working-directory: crates/apassy-relay/deploy/push-gateway
-        run: ../worker/node_modules/.bin/tsc -p tsconfig.json
-
-  # The Linux node (plan S2-S3, D8, units L1 to L3): `apassy-app` without the window
-  # builds, has no eframe in its dependency graph, and the packaging scripts make, install,
-  # and check a .tar.gz and a .deb of this debug build (packaging/linux/verify.sh: the
-  # units pass `systemd-analyze verify`, install.sh installs from a file:// directory).
-  # The release builds of both machines are in relay-image.yml.
-  linux-node:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.node-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-node
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-      - name: The node build has no eframe
-        run: |
-          mkdir -p target
-          cargo tree --offline --locked -p apassy-app --no-default-features --features node \
-            -e normal,build --prefix none > target/node-tree.txt
-          grep -q '^apassy-relay ' target/node-tree.txt
-          count="$(grep -c eframe target/node-tree.txt || true)"
-          if [ "$count" != 0 ]; then
-            echo "::error::apassy-app --no-default-features --features node resolves eframe ($count lines)."
-            grep eframe target/node-tree.txt
-            exit 1
-          fi
-      - name: Build the node without the window
-        run: cargo build --offline --locked -p apassy-app --no-default-features --features node --bin apassy-app
-      - name: Check the packaging scripts
-        run: >-
-          shellcheck packaging/linux/build.sh packaging/linux/tarball.sh packaging/linux/verify.sh
-          packaging/linux/apassy-team packaging/linux/deb/postinst
-          crates/apassy-relay/deploy/worker/public/install.sh
-      - name: Package and verify the debug build
-        run: |
-          mkdir -p target/node-dist
-          cp target/debug/apassy-app target/node-dist/apassy
-          strip target/node-dist/apassy
-          packaging/linux/build.sh --binary target/node-dist/apassy --arch x86_64 --out target/node-dist
-          rm target/node-dist/apassy
-          packaging/linux/verify.sh --dist target/node-dist --arch x86_64
-
-  # ADR 0045: the Linux vault tests on both native architectures; the packages are
-  # built by linux-vault-package below. Synthetic crypto/identity tests are separate
-  # from actual desktop and Chrome/Chromium runtime acceptance.
-  linux-vault:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.vault-changed != 'false')
-    name: linux-vault (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Linux desktop build dependencies
-        run: |
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxkbcommon-dev libwayland-dev libx11-dev libegl1-mesa-dev libgl1-mesa-dev shellcheck xvfb sway wl-clipboard dbus-daemon
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-linux-vault
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      # The clipboard tests start their own Xvfb and headless sway (wl-clipboard is the
-      # other client), the session observer tests their own dbus-daemons; the REQUIRE
-      # variables turn a missing program into a failure instead of a skip.
-      - name: Test Linux vault, browser identity, clipboard ownership and synthetic WebAuthn signatures
-        env:
-          APASSY_REQUIRE_X11: "1"
-          APASSY_REQUIRE_WAYLAND: "1"
-          APASSY_REQUIRE_DBUS: "1"
-        run: >-
-          cargo nextest run --profile ci --offline --locked -p apassy --all-features
-          --lib --test it -E 'test(/^browser::/) | test(/^browser_passkeys::/) | test(/^passkeys::/) | test(/^native::linux::/) | test(/^clipboard::/) | test(/^owner::serve::/) | test(/^owner_serve::/) | test(/^cli::browser::/) | test(/^desktop::ui::cli_tools::/) | test(/^desktop::ui::browser_settings::/) | test(/^vault::passkey::tests::passkeys_of_a_site/) | test(=vault::tests::a_wrong_passphrase_prints_no_sqlcipher_lines)'
-      - name: Test headless owner commands without a desktop
-        run: >-
-          cargo nextest run --profile ci --offline --locked -p apassy-app
-          --no-default-features --features node,owner,apassy/insecure-test-kdf
-          --bin apassy-app --test owner_serve --test entry_point
-          -E 'test(/^owner::tests::/) | binary(owner_serve) | binary(entry_point)'
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-      - name: Install the independent synthetic RP verifier
-        working-directory: extension-tests
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Build the real vault synthetic RP driver
-        run: cargo build --offline --locked --features vault,insecure-test-kdf --example passkey-rp-core
-      - name: Verify real vault create/get and persistence with the synthetic RP
-        working-directory: extension-tests
-        run: node fixtures/passkey-rp/core-checks.mjs
-      - name: Check vault packaging scripts
-        run: >-
-          shellcheck packaging/linux/build-vault.sh packaging/linux/build-vault-release.sh
-          packaging/linux/install-vault.sh packaging/linux/verify-vault.sh
-          crates/apassy-relay/deploy/worker/public/install.sh
-
-  # ADR 0045, unit L6: the Linux vault packages exactly as a release builds them
-  # (relay-image.yml, linux-vault): release mode, in Debian 11 (glibc 2.31) so that they
-  # run on Debian 12 and 13 and Ubuntu 22.04 and 24.04, by build-vault-release.sh. The
-  # checkout is the pull request's head commit, not its merge commit, so that the
-  # package records the commit it was built from. These artifacts are not downloads.
-  linux-vault-package:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.vault-changed != 'false')
-    name: linux-vault-package (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    container:
-      image: rust:1.97.0-bullseye@sha256:7373627c1378e62a7e4963df5b6ceb90422c5b87afd59e17943029d19ea31e9a
-    env:
-      CARGO_INCREMENTAL: "0"
-      ARCH: ${{ matrix.arch }}
-      APASSY_RELEASE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Install artifact inspection tools
-        run: |
-          test "$(uname -m)" = "$ARCH"
-          apt-get update
-          apt-get install -y --no-install-recommends binutils file python3 libdeflate-tools
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: release-linux-vault-bullseye
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Build and package the release build
-        run: |
-          # The container runs as root on a checkout of the runner's user.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          packaging/linux/build-vault-release.sh --arch "$ARCH" --out target/vault-dist
-          cat "target/vault-dist/SHA256SUMS-vault-$ARCH" "target/vault-dist/release-vault-linux-$ARCH.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: apassy-vault-linux-${{ matrix.arch }}
-          path: target/vault-dist/
-          if-no-files-found: error
-          retention-days: 7
-
-  # The packages of linux-vault-package on the runner (Ubuntu 24.04: install, owner
-  # refusal, removal, install.sh from a file:// directory) and in minimal Debian 12, 13
-  # and Ubuntu 22.04, 24.04 containers (dependencies, loading, the window under Xvfb).
-  linux-vault-verify:
-    needs: linux-vault-package
-    name: linux-vault-verify (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: apassy-vault-linux-${{ matrix.arch }}
-          path: target/vault-dist
-      - name: Install Xvfb
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb x11-utils
-      - name: Prepare protected package parents on disposable CI runner
-        # Hosted images make shared directories writable for tool provisioning.
-        # Normalize only the installer's shared parents, never recursively. The
-        # shipped installer must continue to refuse unsafe customer directories.
-        run: |
-          for path in /usr /usr/bin /usr/lib /usr/share /usr/share/applications /usr/share/doc /usr/share/polkit-1 /usr/share/polkit-1/actions; do
-            test ! -L "$path"
-            if [ -e "$path" ]; then
-              stat -c '%n owner=%u group=%g mode=%a' "$path"
-              test -d "$path"
-              test "$(stat -c %u "$path")" = 0
-              sudo chmod go-w "$path"
-              test -z "$(find "$path" -maxdepth 0 -perm /022 -print)"
-            fi
-          done
-      - name: Verify the packages
-        run: packaging/linux/verify-vault.sh --dist target/vault-dist --arch "${{ matrix.arch }}" --containers
-
-  audit:
-    needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Restore cargo-audit
-        id: audit-cache
+      # The save phase of .github/actions/apple-build-cache without its main-only guard: the same
+      # cache.py, keys, staging paths and pinned actions.
+      - name: Compute the cache keys
+        id: keys
+        run: python3 -I .github/actions/apple-build-cache/cache.py keys ios
+      - name: Look for a saved rust part
+        id: rust-saved
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-rust-1.97.0-v0.22.2
-      - name: Install cargo-audit 0.22.2
-        if: steps.audit-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: Limit the temporary zbus exception to AccessKit
-        run: python3 scripts/check_zbus.py
-      - name: Check RustSec advisories
-        run: |
-          cargo-audit --version | grep -Fx 'cargo-audit 0.22.2'
-          cargo audit
-      # The advisory database is refreshed on every run. Only the tool is cached.
-      # Bundled C code still needs the policy in docs/reviews/storage-dependencies.md.
-      - name: Save cargo-audit
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.audit-cache.outputs.cache-hit != 'true'
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+          lookup-only: true
+      - name: Look for a saved swift part
+        id: swift-saved
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+          lookup-only: true
+      - name: Collect the builds to save
+        id: stage
+        env:
+          RUST_HIT: ${{ steps.rust-saved.outputs.cache-hit }}
+          SWIFT_HIT: ${{ steps.swift-saved.outputs.cache-hit }}
+        run: python3 -I .github/actions/apple-build-cache/cache.py stage ios
+      - name: Save the rust part
+        if: steps.stage.outputs.save-rust == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-audit
-          key: ${{ steps.audit-cache.outputs.cache-primary-key }}
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+      - name: Save the swift part
+        if: steps.stage.outputs.save-swift == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+      - name: Confirm the saved rust part
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.rust-path }}
+          key: ${{ steps.keys.outputs.rust-key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Confirm the saved swift part
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.keys.outputs.swift-path }}
+          key: ${{ steps.keys.outputs.swift-key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
 
-  # The Rust tests of the apassy package run with cargo-nextest: each test in its own
-  # process, several at a time (.config/nextest.toml). One job for each system compiles
-  # them once and saves them (scripts/ci-nextest.sh). Linux then splits the tests into
-  # four slices and macOS into two; each test is in exactly one slice of its system.
-  # Linux and macOS have separate jobs, so Linux tests never wait for a macOS runner.
-  # The macOS build and slices run on main and in manual runs only, always: a pull request
-  # has its own short job (macos), which is no evidence for them.
-  #
-  # The archives have no attempt in their names: a rerun of one test group reads what the
-  # build saved in an earlier attempt, and a rerun of a build replaces only its own.
-  test-build-linux:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: dev-tests
-          cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Build the test archive
-        run: bash scripts/ci-nextest.sh archive root "$RUNNER_TEMP/nextest-root-linux.tar.zst"
-      - name: Save the test archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nextest-root-linux
-          path: ${{ runner.temp }}/nextest-root-linux.tar.zst
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-          compression-level: 0
-
-  test-build-macos:
-    needs: reuse-pr
-    if: always() && !cancelled() && github.event_name != 'pull_request'
+  seed-test-build-macos:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the seed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          fetch-depth: 1
+      - name: Verify the seed source
+        run: |
+          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # Also restored by macos in a pull request.
-          shared-key: dev-tests-macos
+          shared-key: warm297-dev-tests-macos
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: true
       - name: Fetch Cargo dependencies
         run: cargo fetch --locked
       - name: Install cargo-nextest 0.9.150
         run: bash scripts/ci-install-nextest.sh
       - name: Build the test archive
         run: bash scripts/ci-nextest.sh archive root "$RUNNER_TEMP/nextest-root-macos.tar.zst"
-      - name: Save the test archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nextest-root-macos
-          path: ${{ runner.temp }}/nextest-root-macos.tar.zst
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 2
-          compression-level: 0
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
+          cargo nextest --version
 
-  # The condition names the result of the build, so these jobs also run after a failed
-  # reuse-pr. A build that failed, was cancelled or got no runner skips them, and
-  # ci-rerun.yml can still rerun the run: a job that failed here would stop that rerun.
-  tests:
-    needs: test-build-linux
-    if: always() && !cancelled() && needs.test-build-linux.result == 'success'
-    name: tests (ubuntu-24.04, ${{ matrix.shard }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Get the test archive
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nextest-root-linux
-          path: ${{ runner.temp }}
-      # Many tests wait (for a timeout, a child process, or a socket), so each runner
-      # runs twice as many tests as it has processors. Slices count from 1.
-      - name: Run test group
-        env:
-          TEST_SHARD: ${{ matrix.shard }}
-          NEXTEST_TEST_THREADS: "8"
-        run: bash scripts/ci-nextest.sh run root "$RUNNER_TEMP/nextest-root-linux.tar.zst" "$((TEST_SHARD + 1))" 4
-
-  tests-macos:
-    needs: test-build-macos
-    if: always() && !cancelled() && needs.test-build-macos.result == 'success'
-    name: tests (macos-15, ${{ matrix.shard }})
+  seed-macos-quality:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
     runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-    # In a manual run with iPhone UI tests, the two groups run one after the other: see the
-    # limit above `jobs`.
-    concurrency:
-      group: ci-${{ github.run_id }}-tests-macos-${{ (inputs.ios_ui || inputs.ios_scenes) && 'short' || matrix.shard }}
-      cancel-in-progress: false
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the seed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          fetch-depth: 2
+      - name: Verify the seed source
+        run: |
+          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
       - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Get the test archive
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nextest-root-macos
-          path: ${{ runner.temp }}
-      # Many tests wait (for a timeout, a child process, or a socket), so each runner
-      # runs twice as many tests as it has processors. Slices count from 1.
-      - name: Run test group
-        env:
-          TEST_SHARD: ${{ matrix.shard }}
-          NEXTEST_TEST_THREADS: "6"
-        run: bash scripts/ci-nextest.sh run root "$RUNNER_TEMP/nextest-root-macos.tar.zst" "$((TEST_SHARD + 1))" 2
-
-  # The Linux sandbox (unit X1 of docs/design/implementation-plan-s5-env-0011.md,
-  # docs/operations/isolation-linux.md). Its tests need bubblewrap and unprivileged
-  # user namespaces, which the test matrix does not have, so they report a skip
-  # there. This job installs bubblewrap, records what the runner allows before any
-  # change (the measurement that the plan asks for), allows user namespaces, and
-  # runs the isolation tests with APASSY_REQUIRE_BWRAP=1: here a test fails, and
-  # never skips, when bubblewrap cannot run.
-  linux-isolation:
-    needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.isolation-changed != 'false')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: dev-isolation
+          shared-key: warm297-dev-quality-macos
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
+          save-if: true
       - name: Install cargo-nextest 0.9.150
         run: bash scripts/ci-install-nextest.sh
-      - name: Install bubblewrap
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          ls -l "$(command -v bwrap)"
-          bwrap --version
-      # The same namespace options as src/isolation/linux/bwrap.rs (namespace_args).
-      - name: Record user namespaces with the runner defaults
-        id: userns
-        run: |
-          uname -r
-          for knob in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces; do
-            file="/proc/sys/$(echo "$knob" | tr . /)"
-            if [ -e "$file" ]; then echo "$knob=$(cat "$file")"; else echo "$knob: not present"; fi
-          done
-          find /etc/apparmor.d -maxdepth 1 \( -iname '*bwrap*' -o -iname '*userns*' \) -printf '%f\n' | grep . || echo "no AppArmor profile named bwrap or userns"
-          if bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try \
-               --unshare-net --disable-userns --die-with-parent --new-session --as-pid-1 \
-               --ro-bind / / --dev /dev --proc /proc true; then
-            echo "measurement: bubblewrap makes the sandbox with the runner defaults"
-            echo "expect=netns" >> "$GITHUB_OUTPUT"
-          else
-            echo "measurement: bubblewrap cannot make the sandbox with the runner defaults (exit $?)"
-            echo "expect=none:userns_blocked" >> "$GITHUB_OUTPUT"
-          fi
-      # Judge finding L3: what a proxied run reports on the stock runner follows the
-      # measurement above: `none` with `userns_blocked` where user namespaces are
-      # restricted, `netns` where they are not.
-      - name: Check the network rule of a run with the runner defaults
+      - name: Fetch Cargo dependencies
+        run: cargo +1.97.0 fetch --locked
+      - name: Run shared macOS Rust and Swift quality checks
         env:
-          APASSY_EXPECT_RULE: ${{ steps.userns.outputs.expect }}
-        run: >-
-          cargo nextest run --profile ci --offline --locked --all-features
-          --test it -E 'test(=run_proxy::linux_proxied_run_reports_the_measured_rule)'
-          --no-capture
-      - name: Allow unprivileged user namespaces
+          APASSY_CI_EXPECTED_SHA: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
+        run: bash scripts/ci-macos-quality.sh
+      - name: Check Host without desktop dependencies
         run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
+          tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
+          if grep -E '^(eframe|egui|winit) ' <<< "$tree"; then
+            echo "Host must build without desktop dependencies."
+            exit 1
           fi
-          bwrap --unshare-user --unshare-ipc --unshare-pid --unshare-uts --unshare-cgroup-try \
-            --unshare-net --disable-userns --die-with-parent --new-session --as-pid-1 \
-            --ro-bind / / --dev /dev --proc /proc true
-          echo "bubblewrap makes the sandbox"
-      - name: Run the Linux isolation tests
+      # Preparation only: the three test commands below compile and do not run (--no-run).
+      - name: Lint and test the suspended helper start
+        run: |
+          cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --no-run
+      - name: Test the Watch core with CommonCrypto
         env:
-          APASSY_REQUIRE_BWRAP: "1"
-          NEXTEST_TEST_THREADS: "8"
-        run: >-
-          cargo nextest run --profile ci --offline --locked --all-features
-          --lib --test it -E 'test(/^isolation(::|_linux::)/) | test(/^broker::proxy::network::/) | test(/^run_proxy::linux_/) | test(=agent_run::a_placeholder_variable_gets_a_placeholder_and_the_run_proxy)'
-      - name: List leftover processes
-        if: always()
-        run: ps -eo pid,ppid,pgid,etimes,args --sort=pid | awk '$5 !~ /^\[/'
+          APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
+        run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow --no-run
+      - name: Lint and test the Mac app C interface
+        run: |
+          cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core --no-run
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
+          cargo nextest --version
 
-  release-binaries:
-    # No signing credentials enter this job. Its artifact is eligible for Release
-    # only after all CI jobs pass for a push to main in this repository, so a pull
-    # request does not build it, and no other job checks the Release build before main.
-    # Release publishes the SwiftUI app (ADR 0050, slice S10). The artifact holds the
-    # files of an ad hoc signed SwiftUI Release assembly: the Swift executable apassy,
-    # the Rust tools, and the Swift resource bundle. Release signs them again.
-    # Keep the job, step, and artifact names: scripts/ci-release-run.py selects them.
-    if: github.event_name != 'pull_request'
-    runs-on: macos-26
-    timeout-minutes: 60
-    # See mac-app.
-    concurrency:
-      group: ci-${{ github.run_id }}-mac-builds
-      cancel-in-progress: false
-    env:
-      APASSY_MAC_UI: swiftui
+  warm-macos:
+    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-15
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the merge commit of the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
+          fetch-depth: 2
+      - name: Verify the merge commit
+        run: |
+          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
+          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          git cat-file -e 'HEAD^1^{commit}'
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Rust dependencies
+        id: quality-deps
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: warm297-dev-quality-macos
+          cache-bin: false
+          save-if: false
+      - name: Restore the Rust test dependencies
+        id: test-deps
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: warm297-dev-tests-macos
+          cache-bin: false
+          save-if: false
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+      - name: Fetch Cargo dependencies
+        run: cargo +1.97.0 fetch --locked
+      - name: Run the macOS checks of a pull request
+        env:
+          APASSY_PR_ROOT: 'true'
+          APASSY_PR_MACOS: 'true'
+        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-macos-pr.sh
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
+          cargo nextest --version
+      - name: Check that this measurement was warm
+        if: ${{ !cancelled() }}
+        env:
+          HIT_QUALITY_DEPENDENCIES: ${{ steps.quality-deps.outputs.cache-hit }}
+          HIT_TEST_DEPENDENCIES: ${{ steps.test-deps.outputs.cache-hit }}
+        run: |
+          valid=true
+          for name in HIT_QUALITY_DEPENDENCIES HIT_TEST_DEPENDENCIES; do
+            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "${!name:-}" = true ] || valid=false
+          done
+          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$valid" != true ]; then
+            echo "::error::INVALID warm measurement: a cache was not restored exactly."
+            exit 1
+          fi
+
+  warm-mac-app:
+    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out the merge commit of the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
+          fetch-depth: 2
+      - name: Verify the merge commit
+        run: |
+          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
+          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          git cat-file -e 'HEAD^1^{commit}'
       - name: Select Xcode 26
         env:
           XCODE_APP: /Applications/Xcode_26.3.app
@@ -1416,52 +481,167 @@ jobs:
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
           echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
       - uses: ./.github/actions/setup-xcodegen
+      - name: Generate the Mac app Xcode project
+        run: scripts/mac-project.sh
       - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Cache release dependencies
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Rust dependencies
+        id: rust-deps
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: release-swiftui
+          shared-key: warm297-mac-app
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - name: Install Python 3.12
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+          save-if: false
+      - name: Restore the app build cache
+        id: apple-cache
+        uses: ./.github/actions/apple-build-cache
         with:
-          python-version: '3.12'
-      - name: Set the build identity
-        run: |
-          echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
-          echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      # The only Release build of CI, with its command checks and assembly checks.
-      # No base model: Release adds it when it builds the signed app.
-      - name: Build the SwiftUI release bundle
+          app: mac
+          phase: restore
+      - name: Build the Mac app static library
         env:
-          APASSY_SIGN_IDENTITY: '-'
-          APASSY_BASE_MODEL: ''
-        run: scripts/build-app.sh --check-commands
+          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
+        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
+      - name: Test ApassyMacKit
+        run: swift test --package-path mac/ApassyMacKit
+      - name: Build Apassy Next (Debug)
+        run: >-
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+      - name: Check that a Rust change links Apassy Next again
+        if: steps.apple-cache.outputs.core-hit != 'true'
+        run: |
+          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
+          if [ -f "$binary.debug.dylib" ]; then
+            binary="$binary.debug.dylib"
+          fi
+          before=$(stat -f %m "$binary")
+          sleep 1
+          touch crates/apassy-mac-core/src/lib.rs
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          after=$(stat -f %m "$binary")
+          echo "$(basename "$binary") modification time: $before -> $after"
+          test "$after" -gt "$before"
+      - name: Test the Swift to Rust connection
+        run: |
+          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
+      - name: Check that this measurement was warm
+        if: ${{ !cancelled() }}
+        env:
+          HIT_RUST_DEPENDENCIES: ${{ steps.rust-deps.outputs.cache-hit }}
+          HIT_CORE: ${{ steps.apple-cache.outputs.core-hit }}
+          HIT_SWIFT: ${{ steps.apple-cache.outputs.swift-hit }}
+        run: |
+          valid=true
+          for name in HIT_RUST_DEPENDENCIES HIT_CORE HIT_SWIFT; do
+            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "${!name:-}" = true ] || valid=false
+          done
+          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$valid" != true ]; then
+            echo "::error::INVALID warm measurement: a cache was not restored exactly."
+            exit 1
+          fi
 
-      - name: Record the artifact identity and hashes
-        run: |
-          args=(--directory "$RUNNER_TEMP/apassy-release"
-            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE"
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
-          python3 scripts/ci-release-artifact.py create "${args[@]}"
-          python3 scripts/ci-release-artifact.py verify "${args[@]}"
-      # The release path without the Developer ID: Release builds the app from these
-      # files (APASSY_PREBUILT_DIR). A failure here stops the artifact before Release.
-      - name: Assemble the app again from the artifact
-        env:
-          APASSY_SIGN_IDENTITY: '-'
-          APASSY_BASE_MODEL: ''
-          APASSY_PREBUILT_DIR: ${{ runner.temp }}/apassy-release
-          APASSY_PREBUILT_RUN_ID: ${{ github.run_id }}
-          APASSY_PREBUILT_RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: scripts/build-app.sh
-      - name: Save the unsigned release binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+  warm-ios-build:
+    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-26
+    timeout-minutes: 65
+    env:
+      APASSY_IOS_SCENES: '0'
+    steps:
+      - name: Check out the merge commit of the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: apassy-release-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/apassy-release/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+          persist-credentials: false
+          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
+          fetch-depth: 2
+      - name: Verify the merge commit
+        run: |
+          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
+          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
+          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          git cat-file -e 'HEAD^1^{commit}'
+      - name: Select Xcode 26.6
+        id: xcode
+        env:
+          XCODE_APP: /Applications/Xcode_26.6.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
+          echo "cache-key=ios-core-xcode26.6-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
+          echo "iOS Simulator SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
+      - name: Install Rust 1.97.0
+        run: >-
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+          --target aarch64-apple-ios-sim --target aarch64-apple-darwin
+      - name: Cache Rust dependencies
+        id: rust-deps
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: warm297-${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
+          cache-bin: false
+          save-if: false
+      - name: Restore the app build cache
+        id: apple-cache
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: ios
+          phase: restore
+      - name: Build the iPhone vault core (Simulator and macOS)
+        timeout-minutes: 25
+        run: GITHUB_EVENT_NAME=pull_request rustup run 1.97.0 bash scripts/ci-ios-app.sh core
+      - name: Test the iPhone models, multi-vault preview and core bridge
+        timeout-minutes: 15
+        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-ios-app.sh models
+      - name: Build the iPhone app and its extensions
+        timeout-minutes: 15
+        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-ios-app.sh app
+      - name: Log the tool versions
+        if: ${{ !cancelled() }}
+        run: |
+          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
+          sw_vers
+          xcodebuild -version
+          rustc +1.97.0 -vV
+          cargo +1.97.0 -V
+          xcrun swiftc --version
+      - name: Check that this measurement was warm
+        if: ${{ !cancelled() }}
+        env:
+          HIT_RUST_DEPENDENCIES: ${{ steps.rust-deps.outputs.cache-hit }}
+          HIT_CORE: ${{ steps.apple-cache.outputs.core-hit }}
+          HIT_SWIFT: ${{ steps.apple-cache.outputs.swift-hit }}
+        run: |
+          valid=true
+          for name in HIT_RUST_DEPENDENCIES HIT_CORE HIT_SWIFT; do
+            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "${!name:-}" = true ] || valid=false
+          done
+          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$valid" != true ]; then
+            echo "::error::INVALID warm measurement: a cache was not restored exactly."
+            exit 1
+          fi
