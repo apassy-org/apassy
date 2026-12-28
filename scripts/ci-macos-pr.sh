@@ -11,6 +11,9 @@
 # clipboard. main and manual runs do not use it: they run the whole suite on macOS
 # (scripts/ci-nextest.sh) and all checks of the job macos.
 #
+# The tests build without the feature `desktop`, the egui window: 30% of the root package.
+# The Mac app does not ship it, Linux tests it in each pull request, and main on macOS.
+#
 # Costly checks of a narrow area run only when the pull request changes that area. That
 # needs the merge commit and its parents (actions/checkout with fetch-depth: 2). Without
 # them, every check runs. The workflow installs Rust 1.97.0 with Clippy and cargo-nextest,
@@ -38,7 +41,6 @@ LIB_TESTS=(
   browser::wire::
   cli::browser::
   clipboard::
-  desktop::native_menu::
   # The sandbox rule of a run, and captures that must not reach the Keychain or protected files.
   broker::agent_items::
   broker::approvals::tests::macos_
@@ -46,7 +48,6 @@ LIB_TESTS=(
   broker::model_server::tests::launch_agents_
   broker::proxy::network::
   # Host code that only the Mac app has.
-  desktop::ui::vault_tests::settings_offer_the_model_install_
   host::auto_lock::
   host::browser::service_tests::
   host::engine::
@@ -61,11 +62,6 @@ LIB_TESTS=(
   node::tests::a_vault_switch_records_
   sync::cloud::
   sync::folder::
-  # Screens and words that Linux does not have.
-  desktop::ui::browser_settings::tests::an_old_chromium_manifest_shows_one_line
-  desktop::ui::browser_tests::the_debugging_group_is_drawn_only_with_a_row
-  desktop::ui::connect_tests::mac_connect_texts_are_unchanged
-  desktop::ui::wording_tests::mac_views_keep_their_mac_words
   # The bash 3.2 of macOS.
   cli::completions::tests::the_documented_bash_line_works_in_the_bash_of_macos
 )
@@ -79,8 +75,7 @@ IT_TESTS=(
   run_proxy::curl_gets_the_real_value_only_at_the_service
   run_proxy::on_macos_
   agent_path::sandboxed_adapter_uses_broker_but_cannot_read_vault
-  # Browser manifests and folder names as macOS has them.
-  cli_ux::audit_browser_json_reports_success_and_partial_manifest_changes
+  # Folder names as macOS has them.
   folder_sync::status_reports_duplicates_and_names
   # The real Swift helper and notifier, and the cancel of a native prompt.
   native_helper::
@@ -89,6 +84,10 @@ IT_TESTS=(
 
 # These build the Swift browser guard. They run when its code or its callers change.
 GUARD_TESTS=(browser_passkeys::)
+
+# The features of apassy in the tests of the C interface (crates/apassy-mac-core/Cargo.toml).
+# With the same ones here, one compiled library serves both.
+FEATURES=apassy/host,apassy/vault,apassy/insecure-test-kdf,apassy/test-clipboard
 
 # The C interface: the bridge of the platform services, the session, and the browser.
 FFI_SMOKE=(ffi_browser ffi_platform ffi_session)
@@ -237,14 +236,38 @@ if [[ "$macos_group" != false ]]; then
   nextest -p apassy-spawn --test-threads 1
 fi
 
+# The test programs of the C interface to run.
+ffi_programs=()
+if [[ "$macos_group" != false && "$ffi" != none ]]; then
+  if [[ "$ffi" == all ]]; then
+    for file in crates/apassy-mac-core/tests/ffi_*.rs; do
+      file="${file##*/}"
+      ffi_programs+=("${file%.rs}")
+    done
+  else
+    while IFS= read -r name; do
+      ffi_programs+=("$name")
+    done < <(printf '%s\n' "${FFI_SMOKE[@]}" ${ffi_tests[@]+"${ffi_tests[@]}"} | LC_ALL=C sort -u)
+  fi
+fi
+ffi_targets=()
+for name in ${ffi_programs[@]+"${ffi_programs[@]}"}; do ffi_targets+=(--test "$name"); done
+
 if [[ "$root_group" != false ]]; then
   if [[ "$guard" == true ]]; then IT_TESTS+=("${GUARD_TESTS[@]}"); fi
+  packages=(-p apassy)
+  filter="(binary_id(=apassy) & test(/^($(join "${LIB_TESTS[@]}"))/)) | (binary_id(=apassy::it) & test(/^($(join "${IT_TESTS[@]}"))/)) | binary_id(=apassy::bin/apassy-sandbox)"
+  if [[ ${#ffi_targets[@]} -gt 0 ]]; then
+    # In the same command, so that Cargo compiles apassy once for both.
+    packages+=(-p apassy-mac-core)
+    filter+=" | package(=apassy-mac-core)"
+  fi
   # Cargo also builds the programs that the integration tests start. No examples, and no
   # test programs of the other binaries. Six at a time: these tests start sandboxes and
   # wait for processes, sockets and files.
   NEXTEST_TEST_THREADS=6 \
-    nextest -p apassy --all-features --lib --bin apassy-sandbox --test it -E \
-      "(binary_id(=apassy) & test(/^($(join "${LIB_TESTS[@]}"))/)) | (binary_id(=apassy::it) & test(/^($(join "${IT_TESTS[@]}"))/)) | binary_id(=apassy::bin/apassy-sandbox)"
+    nextest "${packages[@]}" --features "$FEATURES" --lib --bin apassy-sandbox --test it \
+    ${ffi_targets[@]+"${ffi_targets[@]}"} -E "$filter"
 fi
 
 if [[ "$macos_group" != false ]]; then
@@ -253,14 +276,7 @@ if [[ "$macos_group" != false ]]; then
     APASSY_TEST_WATCH_CIPHER_PROVIDER=commoncrypto \
       nextest -p apassy-core --no-default-features --test watch_flow
   fi
-  case "$ffi" in
-    all) nextest -p apassy-mac-core ;;
-    smoke)
-      targets=(--lib)
-      while IFS= read -r name; do
-        targets+=(--test "$name")
-      done < <(printf '%s\n' "${FFI_SMOKE[@]}" ${ffi_tests[@]+"${ffi_tests[@]}"} | LC_ALL=C sort -u)
-      nextest -p apassy-mac-core "${targets[@]}"
-      ;;
-  esac
+  if [[ "$root_group" == false && ${#ffi_targets[@]} -gt 0 ]]; then
+    nextest -p apassy-mac-core --lib "${ffi_targets[@]}"
+  fi
 fi
