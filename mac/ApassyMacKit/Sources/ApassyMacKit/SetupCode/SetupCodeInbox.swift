@@ -1,10 +1,10 @@
 import Foundation
 import Observation
 
-/// Keeps a setup link from the moment that macOS delivers it until the main window can show it.
+/// Keeps a setup link from the moment that macOS delivers it until the owner saved or closed it.
 ///
 /// macOS delivers the link before the app finished its launch, and the vault can be locked. The link
-/// holds a secret, so it waits only in memory and for a limited time. A newer link takes its place.
+/// holds a secret, so it stays only in memory and for a limited time. A newer link takes its place.
 @MainActor @Observable
 public final class SetupCodeInbox {
     public static let lifetime: Duration = .seconds(600)
@@ -28,13 +28,16 @@ public final class SetupCodeInbox {
     @discardableResult
     public func receive(_ url: URL) -> Bool {
         guard url.scheme?.lowercased() == SetupCodeLink.scheme else { return false }
-        discard()
+        let new: SetupCodeLink
         do throws(SetupCodeLinkError) {
-            link = try SetupCodeLink(url)
+            new = try SetupCodeLink(url)
         } catch {
+            // A link that is not valid does not take the place of the one that waits.
             refusal = error.message
             return true
         }
+        discard()
+        link = new
         refusal = nil
         isWaiting = true
         sequence &+= 1
@@ -46,10 +49,21 @@ public final class SetupCodeInbox {
         return true
     }
 
-    /// Hands the link over once.
-    public func take() -> SetupCodeLink? {
-        defer { discard() }
+    /// Hands the waiting link to a sheet. End it with `close()` or `putBack()`.
+    public func open() -> SetupCodeLink? {
+        guard isWaiting else { return nil }
+        isWaiting = false
         return link
+    }
+
+    /// The owner saved the code or closed the sheet. A newer link still waits.
+    public func close() {
+        if !isWaiting { discard() }
+    }
+
+    /// The vault locked or changed under the open sheet. The link waits again for the rest of its time.
+    public func putBack() {
+        isWaiting = link != nil
     }
 
     public func discard() {

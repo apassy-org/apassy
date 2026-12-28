@@ -13,6 +13,7 @@ public final class SetupCodeForm: Identifiable {
     }
 
     static let codeLabel = "One-time password"
+    private static let changed = "The login changed. Choose it again."
     /// How many suggested logins show their username. Each one is a separate read.
     private static let maxUsernames = 8
 
@@ -167,7 +168,7 @@ public final class SetupCodeForm: Identifiable {
         guard let chosen else { throw CoreError.notFound }
         let form = try await editor.form(id: chosen.id, in: unlockID)
         guard form.revision == chosen.revision else {
-            throw ItemEditFailure(code: "conflict", message: "The login changed. Choose it again.")
+            throw ItemEditFailure(code: "conflict", message: Self.changed)
         }
         return try await save(ItemEditorDraft(form), original: form)
     }
@@ -176,7 +177,11 @@ public final class SetupCodeForm: Identifiable {
         var draft = draft
         defer { draft.wipeInputs() }
         let index: Int
-        if let replaces, let old = draft.details.firstIndex(where: { $0.draft.label == replaces }) {
+        if let replaces {
+            // The button said "Replace Code", so the save never adds a second one.
+            guard let old = draft.details.firstIndex(where: { $0.draft.label == replaces }) else {
+                throw ItemEditFailure(code: "conflict", message: Self.changed)
+            }
             index = old
         } else {
             guard draft.canAddDetail else {

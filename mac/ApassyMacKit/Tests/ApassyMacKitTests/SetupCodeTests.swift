@@ -11,6 +11,7 @@ private let gitHub = "otpauth://totp/GitHub:owner@example.com?secret=\(seed)&iss
         ("OTPAUTH://TOTP/Acme%20Co:me%40acme.test?secret=\(seed)", "Acme Co", "me@acme.test", "Acme Co"),
         ("otpauth://totp/me?secret=\(seed)&issuer=Big+Corp&digits=8&period=60&algorithm=sha256", "Big Corp", "me", "Big Corp"),
         ("otpauth://totp/me?secret=\(seed)", "", "me", "me"),
+        ("otpauth://totp/me?secret=JBSW+Y3DP+EHPK+3PXP", "", "me", "me"),
         // Some services omit the label.
         ("otpauth://totp?secret=\(seed)", "", "", "One-time password"),
         ("otpauth://totp/a%0Ab%E2%80%AE:me?secret=\(seed)", "ab", "me", "ab"),
@@ -35,7 +36,7 @@ private let gitHub = "otpauth://totp/GitHub:owner@example.com?secret=\(seed)&iss
         "otpauth://totp/me?secret=", "otpauth://totp/me?secret=ABCDEFGH", "otpauth://totp/me?secret=JBSWY3DPEHPK3PX1",
         "otpauth://totp/me?secret=\(seed)A", "otpauth://totp/me?secret=\(seed)&secret=\(seed)",
         "otpauth://totp/me?secret=\(seed)&digits=5", "otpauth://totp/me?secret=\(seed)&period=10",
-        "otpauth://totp/me?secret=\(seed)&algorithm=MD5", "otpauth://totp/me#?secret=%ZZ",
+        "otpauth://totp/me?secret=\(seed)&algorithm=MD5", "otpauth://totp/me?secret=\(seed)&algorithm=%C5%BFha1", "otpauth://totp/me#?secret=%ZZ",
         "otpauth://totp/\(String(repeating: "a", count: 2048))?secret=\(seed)",
     ] {
         #expect(throws: SetupCodeLinkError.invalid) { try SetupCodeLink(text) }
@@ -65,18 +66,33 @@ private let gitHub = "otpauth://totp/GitHub:owner@example.com?secret=\(seed)&iss
     #expect(inbox.receive(try #require(URL(string: "otpauth://totp/First?secret=\(seed)"))))
     #expect(inbox.receive(try #require(URL(string: gitHub))))
     #expect(inbox.sequence == 2)
-    #expect(inbox.take()?.issuer == "GitHub")
-    #expect(inbox.take() == nil)
-    #expect(!inbox.isWaiting)
-
+    // A link that is not valid leaves the waiting one alone.
     #expect(inbox.receive(try #require(URL(string: "otpauth://hotp/me?secret=\(seed)&counter=1"))))
     #expect(inbox.refusal == SetupCodeLinkError.counterBased.message)
-    #expect(!inbox.isWaiting)
+    #expect(inbox.sequence == 2)
+    #expect(inbox.open()?.issuer == "GitHub")
+    #expect(inbox.open() == nil)
+
+    // A lock under the open sheet keeps the link. The owner's close ends it.
+    inbox.putBack()
+    #expect(inbox.isWaiting)
+    #expect(inbox.open()?.issuer == "GitHub")
+    inbox.close()
+    inbox.putBack()
+    #expect(inbox.open() == nil)
+
+    // The end of one sheet does not end a link that came while it was open.
+    #expect(inbox.receive(try #require(URL(string: gitHub))))
+    #expect(inbox.open() != nil)
+    #expect(inbox.receive(try #require(URL(string: "otpauth://totp/Second?secret=\(seed)"))))
+    inbox.close()
+    #expect(inbox.open()?.account == "Second")
 
     let late = SetupCodeInbox(sleep: { _ in })
     #expect(late.receive(try #require(URL(string: gitHub))))
     try await waitUntil { !late.isWaiting }
-    #expect(late.take() == nil)
+    late.putBack()
+    #expect(late.open() == nil)
     tick.finish()
 }
 

@@ -79,7 +79,9 @@ public struct SetupCodeLink: Sendable, CustomStringConvertible, CustomDebugStrin
                 continue
             }
             guard ["secret", "algorithm", "digits", "period"].contains(name) else { continue }
-            guard seen.insert(name).inserted, let value = decode(raw) else { throw .invalid }
+            // The core reads a plus sign as a space, and it knows no letters outside ASCII here.
+            guard seen.insert(name).inserted, let value = decode(Substring(raw.replacing("+", with: " "))),
+                  value.utf8.allSatisfy({ $0 < 128 }) else { throw .invalid }
             let valid = switch name {
             case "secret": isKey(value)
             case "algorithm": ["SHA1", "SHA256", "SHA512"].contains(value.uppercased())

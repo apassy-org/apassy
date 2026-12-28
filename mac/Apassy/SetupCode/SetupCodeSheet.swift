@@ -2,7 +2,8 @@ import ApassyMacKit
 import SwiftUI
 
 /// Opens "Save One-Time Code" for a setup link when the vault is unlocked. While another sheet is
-/// open, macOS shows this one after it. A lock or another active vault closes it.
+/// open, macOS shows this one after it. A lock or another active vault closes it, and the link waits
+/// for the next unlocked vault.
 struct SetupCodePresentation: ViewModifier {
     let session: SessionModel
     let navigation: R9WindowNavigation
@@ -28,7 +29,7 @@ struct SetupCodePresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: $form) { form in
+            .sheet(item: shownForm) { form in
                 SetupCodeSheet(form: form, session: session) { saved in
                     navigation.openItem(saved.id, in: session)
                 }
@@ -41,11 +42,21 @@ struct SetupCodePresentation: ViewModifier {
             .onChange(of: mark, initial: true) { old, mark in
                 if form != nil, !mark.isUnlocked || mark.vault != old.vault {
                     form = nil
+                    inbox?.putBack()
                 } else if form == nil, mark.isUnlocked, !mark.isWorking, let inbox, let editor,
-                          let link = inbox.take() {
+                          let link = inbox.open() {
                     form = SetupCodeForm(link: link, core: session.core, editor: editor)
                 }
             }
+    }
+
+    /// SwiftUI writes nil only when the owner closes the sheet or the save ends.
+    private var shownForm: Binding<SetupCodeForm?> {
+        Binding { form } set: { new in
+            guard new == nil, form != nil else { return }
+            form = nil
+            inbox?.close()
+        }
     }
 
     private var showsRefusal: Binding<Bool> {
@@ -148,7 +159,7 @@ struct SetupCodeSheet: View {
             }
             HStack(spacing: DS.s2) {
                 if session.vaults.count > 1, let vault = session.session?.vault {
-                    Text("Saves to \(vault.name)")
+                    Text(verbatim: "Saves to \(vault.name)")
                         .font(.system(size: 13))
                         .foregroundStyle(R9.mut)
                         .lineLimit(1)
