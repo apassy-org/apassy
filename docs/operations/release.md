@@ -78,6 +78,12 @@ the relay crate's version, and `packaging/linux/build.sh` names the packages wit
 The app crate `crates/apassy-app`, which the packages install as `apassy`, must have
 the same version.
 
+Before merging a release candidate, select its branch in **Actions → CI → Run workflow**
+and enable `ios_ui`. Confirm that both iPhone groups, the combined `ios-app`
+check and `extension-browser` pass for the candidate commit. This is a manual
+pre-release check. For review pictures or the embedded Watch app, see
+[iPhone checks](xcode-cloud.md#github-actions).
+
 Before publication, use Python 3.12 to check the exact release commit:
 
 ```sh
@@ -389,19 +395,21 @@ Later step, not done yet. Decision ([D17](../design/implementation-plan-misc.md#
 CI runs the quality checks, advisory check, and test groups at the same time.
 macOS uses two test groups. Linux uses four.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
-A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
-A change to the Mac app adds `mac-app`. The iPhone checks use one Mac for
-`ios-build`, then two Macs for the `ios-ui` groups. The final `ios-app`
-check runs on Linux.
-CI limits each run to five concurrent Macs. When the run would need a sixth,
-`extension` and `macos` take turns. When it would need a seventh, the two
-macOS Rust test groups also take turns. A manual run with `ios_scenes` also
-serializes `mac-app` and `release-binaries` when both run. Each job keeps its
-own check result. Other workflows can still occupy the available machines.
+A ready pull request uses three macOS jobs by default, `macos` and two Rust
+test groups. Changes to the Mac and iPhone apps can add `mac-app` and
+`ios-build`. All five can run at once. The extension's Node tests run on Linux.
+Pull requests skip UI tests and screenshots.
+
+A manual run with `ios_ui` or `ios_scenes` uses one Mac for `ios-build`,
+then two Macs for the `ios-ui` groups. The final `ios-app` check runs on Linux.
+CI limits each run to five concurrent Macs. Outside pull requests, when a run
+would need a sixth, `extension-browser` and `macos` take turns. With iPhone UI
+tests, the two macOS Rust test groups also take turns, as do `mac-app` and
+`release-binaries` when both run. Other workflows can still occupy available machines.
 The `mac-app` job builds the debug static library for the Swift app. The `macos`
 job builds it only when the app job does not cover it.
-On a draft, the only macOS jobs are `mac-app`, `ios-build` and the two `ios-ui` groups when they apply. This run records no evidence for main (below).
-`extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
+On a draft, the only macOS jobs are `mac-app` and `ios-build` when they apply. This run records no evidence for main (below).
+`extension-browser` runs on `macos-15` on pushes to `main` and manual runs. The Intel runner took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
 Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.
@@ -497,7 +505,8 @@ Existing job names stay stable; reused jobs show as skipped, and the successful
 push run remains the Release gate. The lookup job alone adds `actions: read` and `checks: read`.
 Its summary links the reuse decision to the source run ID and exact tree.
 
-The main push always runs `release-binaries`. Its binaries embed
+The main push always runs `extension-browser` because PR evidence excludes UI tests.
+It also runs `release-binaries`. Its binaries embed
 `APASSY_BUILD_COMMIT` (also consumed by `src/host/update/manifest.rs`), so adopting
 PR binaries would misidentify the published main commit. Release continues to
 verify the exact push run, attempt, commit, artifact digest, and binary manifest;

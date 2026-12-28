@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/ci-ios-app.sh'
@@ -101,6 +102,7 @@ class IosParallelTests(unittest.TestCase):
     touch "$products/Debug-iphonesimulator/Core.o" "$products/Debug-iphonesimulator/libcore.a"
     exit "${BUILD_STATUS:-0}"
 fi
+[ "$1" != build ] || exit "${BUILD_STATUS:-0}"
 while [ "$1" != -resultBundlePath ]; do shift; done
 [ -n "${NO_BUNDLE:-}" ] || mkdir "$2" || exit 98
 exit "${TEST_STATUS:-0}"
@@ -227,6 +229,38 @@ esac
                 path.write_text(source.replace(line, ''))
                 self.assertNotEqual(self.run_phase('build', '0').returncode, 0)
                 self.assertEqual(self.calls('xcodebuild'), [])
+
+    # The build of a pull request
+
+    def test_a_pull_request_compiles_the_app_without_ui_tests_or_a_simulator(self):
+        self.passes('app', '0')
+        self.assertEqual(self.calls('xcrun'), [], 'No Simulator is selected or started')
+        builds = self.calls('xcodebuild')
+        self.assertEqual(len(builds), 1)
+        self.assertTrue(builds[0].startswith('xcodebuild build -quiet '))
+        self.assertIn(f' -project {APP}/ApassyCompanionCI.xcodeproj -scheme ApassyCompanion ', builds[0])
+        self.assertIn(' -destination generic/platform=iOS Simulator ', builds[0])
+        self.assertIn(' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO ', builds[0])
+        self.assertEqual(list(self.machines['build'].iterdir()), [], 'Nothing to upload')
+        self.assertNotIn('ApassyWatch', ''.join(
+            line for line in (self.root / APP / 'ApassyCompanionCI.yml').read_text().splitlines(True)
+            if not line.lstrip().startswith('#')))
+
+    def test_a_failed_compile_fails_the_phase(self):
+        self.assertEqual(self.run_phase('app', '0', BUILD_STATUS='65').returncode, 65)
+
+    def test_the_build_action_of_the_scheme_has_no_ui_tests(self):
+        """`xcodebuild build` compiles the build action only, so a pull request skips the UI tests."""
+        scheme = ElementTree.parse(
+            ROOT / APP / 'ApassyCompanion.xcodeproj/xcshareddata/xcschemes/ApassyCompanion.xcscheme').getroot()
+
+        def targets(action):
+            return [item.get('BlueprintName') for item in scheme.find(action).iter('BuildableReference')]
+        self.assertEqual(targets('BuildAction'), ['ApassyCompanion'])
+        self.assertIn('ApassyCompanionUITests', targets('TestAction'))
+        # XcodeGen writes the scheme of the throwaway project from these lines.
+        self.assertIn('    scheme:\n      testTargets: [ApassyCompanionUITests]\n',
+                      (ROOT / APP / 'project.yml').read_text())
 
     # The mode
 

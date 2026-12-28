@@ -43,16 +43,18 @@ def condition(job_text):
     return folded.group(1) if folded else re.search(r'^    if: (.*)\n', job_text, re.M).group(1)
 
 
-def context(event, draft=None, mac=False, ios=False, scenes=False, capture=None, result='success'):
+def context(event, draft=None, mac=False, ios=False, ui=None, capture=None, shots=None, reuse='',
+            result='success'):
+    """`ui`, `capture` and `shots` are the inputs of a manual run; other events have none."""
     text = {True: 'true', False: 'false'}
     values = {
         'github.event_name': event, 'github.event.pull_request.draft': draft,
-        'inputs.ios_scenes': capture, 'needs.reuse-pr.result': result,
-        'needs.reuse-pr.outputs.reuse': '',
+        'inputs.ios_ui': ui, 'inputs.ios_scenes': capture, 'inputs.extension_screenshots': shots,
+        'needs.reuse-pr.result': result,
+        'needs.reuse-pr.outputs.reuse': reuse,
         'steps.apple-paths.outputs.mac': text[mac], 'steps.apple-paths.outputs.ios': text[ios],
         'needs.reuse-pr.outputs.mac-app-changed': text[mac],
         'needs.reuse-pr.outputs.ios-app-changed': text[ios],
-        'needs.reuse-pr.outputs.ios-scenes-changed': text[scenes],
     }
     for name in ('cap-macos', 'cap-tests'):
         cap = re.search(rf'^      {name}: \$\{{\{{ (.*) \}}\}}\n', job(CI, 'reuse-pr'), re.M).group(1)
@@ -67,8 +69,24 @@ def all_runs():
             yield context('pull_request', draft=False, mac=mac, ios=ios)
             yield context('pull_request', draft=True, mac=mac, ios=ios)
             yield context('push', mac=mac, ios=ios)
-            yield context('workflow_dispatch', mac=mac, ios=ios, capture=False)
-            yield context('workflow_dispatch', mac=mac, ios=ios, capture=True)
+            yield context('push', mac=mac, ios=ios, reuse='true')
+            for ui in (True, False):
+                for capture in (True, False):
+                    yield context('workflow_dispatch', mac=mac, ios=ios, ui=ui, capture=capture)
+
+
+def runs(name, values):
+    """A job runs: its `if` holds, and so does that of the iPhone job before it."""
+    text = job(CI, name)
+    if name == 'ios-app':
+        return runs('ios-ui', values)
+    return bool(evaluate(condition(text), values)) and (name != 'ios-ui' or runs('ios-build', values))
+
+
+def step_runs(step_text, values):
+    """The `if` of a step, with or without the expression marks."""
+    found = re.search(r'^        if: (?:\$\{\{ )?(.*?)(?: \}\})?\n', step_text, re.M)
+    return not found or bool(evaluate(found.group(1), values))
 
 
 def concurrency_group(job_text, values, default):
@@ -107,12 +125,12 @@ def macos_groups(values, ios_stage='ios-ui'):
     ios-ui needs ios-build, so a run has the jobs of one of these stages at a time.
     """
     groups = Counter()
-    for name in ('extension', 'macos', 'mac-app', 'release-binaries'):
+    for name in ('extension-browser', 'macos', 'mac-app', 'release-binaries'):
         text = job(CI, name)
         if evaluate(condition(text), values):
             groups[concurrency_group(text, values, name)] += 1
     groups.update(matrix_groups(values, 'macos-15'))
-    if evaluate(condition(job(CI, 'ios-build')), values):
+    if runs(ios_stage, values):
         stage = job(CI, ios_stage)
         for shard in shards(stage) if 'matrix:' in stage else ['']:
             groups[concurrency_group(stage, {**values, 'matrix.shard': shard}, ios_stage + shard)] += 1
@@ -151,13 +169,12 @@ class PathTests(unittest.TestCase):
 
     def test_an_absent_base_counts_as_a_change_of_everything(self):
         for before in ('', '0' * 40):
-            self.assertEqual(self.outputs('push', before), ['mac=true', 'ios=true', 'scenes=true'])
+            self.assertEqual(self.outputs('push', before), ['mac=true', 'ios=true'])
 
-    def test_the_job_passes_the_three_outputs_on(self):
+    def test_the_job_passes_the_outputs_on(self):
         text = job(CI, 'reuse-pr')
         self.assertIn('fetch-depth: 2\n', text)
-        for output, name in (('mac-app-changed', 'mac'), ('ios-app-changed', 'ios'),
-                             ('ios-scenes-changed', 'scenes')):
+        for output, name in (('mac-app-changed', 'mac'), ('ios-app-changed', 'ios')):
             self.assertIn(f'      {output}: ${{{{ steps.apple-paths.outputs.{name} }}}}\n', text)
 
 
@@ -171,6 +188,14 @@ class RunnerLimitTests(unittest.TestCase):
                     # GitHub cancels a third job of a group.
                     self.assertLessEqual(max(groups.values(), default=0), 2)
 
+    def test_no_macos_job_of_a_pull_request_waits_for_another(self):
+        """Both macOS Rust groups run at the same time."""
+        for mac in (True, False):
+            for ios in (True, False):
+                values = context('pull_request', draft=False, mac=mac, ios=ios)
+                self.assertEqual(set(macos_groups(values, 'ios-build').values()), {1})
+                self.assertEqual(len(set(matrix_groups(values, 'macos-15'))), 2)
+
     def test_jobs_wait_only_when_the_run_needs_more_than_five_runners(self):
         for values in all_runs():
             groups = macos_groups(values)
@@ -179,34 +204,95 @@ class RunnerLimitTests(unittest.TestCase):
 
     def test_the_number_of_macos_jobs_of_each_run(self):
         for values, expected in (
-                (context('pull_request', draft=False, mac=True, ios=True), 7),
-                (context('pull_request', draft=False, ios=True), 6),
-                (context('pull_request', draft=False, mac=True), 5),
-                (context('pull_request', draft=True, mac=True, ios=True), 3),
+                (context('pull_request', draft=False, mac=True, ios=True), 5),
+                (context('pull_request', draft=False, ios=True), 4),
+                (context('pull_request', draft=False, mac=True), 4),
+                (context('pull_request', draft=False), 3),
+                (context('pull_request', draft=True, mac=True, ios=True), 2),
                 (context('push', mac=True, ios=True), 6),
-                (context('workflow_dispatch', capture=True), 7),
-                (context('workflow_dispatch', mac=True, capture=True), 8)):
+                (context('push', mac=True, ios=True, reuse='true'), 2),
+                (context('workflow_dispatch', ui=False, capture=False), 5),
+                (context('workflow_dispatch', ui=True, capture=False), 7),
+                (context('workflow_dispatch', ui=False, capture=True), 7),
+                (context('workflow_dispatch', mac=True, ui=True, capture=False), 8)):
             with self.subTest(values=values):
-                self.assertEqual(sum(macos_groups(values).values()), expected)
+                self.assertEqual(max(sum(macos_groups(values, stage).values())
+                                     for stage in ('ios-build', 'ios-ui')), expected)
 
     def test_the_count_above_knows_every_macos_job(self):
         names = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
         self.assertEqual({name for name in names if 'macos-' in code(job(CI, name))},
-                         {'extension', 'macos', 'mac-app', 'ios-build', 'ios-ui', 'tests', 'release-binaries'})
+                         {'extension-browser', 'macos', 'mac-app', 'ios-build', 'ios-ui', 'tests',
+                          'release-binaries'})
         self.assertNotIn('self-hosted', code(CI))
 
     def test_linux_test_groups_never_wait(self):
         for values in all_runs():
             groups = matrix_groups(values, 'ubuntu-24.04')
-            self.assertEqual((len(groups), len(set(groups))), (4, 4))
+            expected = 0 if values['needs.reuse-pr.outputs.reuse'] == 'true' else 4
+            self.assertEqual((len(groups), len(set(groups))), (expected, expected))
 
     def test_a_waiting_job_is_never_cancelled_by_the_group(self):
-        for name in ('extension', 'macos', 'mac-app', 'tests', 'release-binaries'):
+        for name in ('extension-browser', 'macos', 'mac-app', 'tests', 'release-binaries'):
             self.assertIn('      cancel-in-progress: false\n', job(CI, name))
 
     def test_a_manual_run_does_not_cancel_the_main_run(self):
         self.assertIn("github.event_name == 'workflow_dispatch' && format('manual-{0}', github.sha)",
                       CI.split('\njobs:\n')[0])
+
+
+class NoUiTestsOnPullRequestsTests(unittest.TestCase):
+    """The owner's rule: no automatic UI tests in pull requests, draft or ready."""
+
+    def test_no_ui_command_runs_in_a_pull_request(self):
+        ui = r'ci-ios-app\.sh (?:build|ui-tests|scenes|verify)|npm test|playwright|[Hh]elium|simctl|ios-test-build'
+        jobs = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
+        found = set()
+        for name in jobs:
+            text = code(job(CI, name))
+            if not re.search(ui, text):
+                continue
+            found.add(name)
+            for draft in (True, False):
+                values = context('pull_request', draft=draft, mac=True, ios=True)
+                if not runs(name, values):
+                    continue
+                for text_of_step in re.split(r'(?m)^(?=      - )', text)[1:]:
+                    if re.search(ui, text_of_step):
+                        self.assertFalse(step_runs(text_of_step, values), f'{name}: {text_of_step}')
+        self.assertEqual(found, {'extension-browser', 'ios-build', 'ios-ui', 'ios-app'})
+
+    def test_the_browser_tests_run_on_main_and_in_manual_runs(self):
+        for values in all_runs():
+            with self.subTest(values=values):
+                self.assertEqual(runs('extension-browser', values), values['github.event_name'] != 'pull_request')
+        # Also when main reuses the evidence of a pull request, or the lookup job failed.
+        self.assertTrue(runs('extension-browser', context('push', reuse='true')))
+        self.assertTrue(runs('extension-browser', context('push', result='failure')))
+        browser = job(CI, 'extension-browser')
+        self.assertNotIn('        if:', step(browser, 'Run extension Playwright tests in isolated Helium profiles'))
+
+    def test_the_node_tests_of_the_extension_need_no_mac(self):
+        text = job(CI, 'extension')
+        self.assertIn('    runs-on: ubuntu-24.04\n', text)
+        self.assertIn('run: node --test fixtures/login-journey/*.unit.mjs fixtures/passkey-bridge/*.unit.mjs '
+                      'fixtures/passkey-rp/unit-checks.mjs\n', step(text, 'Run extension Node models'))
+        for draft in (True, False):
+            self.assertTrue(runs('extension', context('pull_request', draft=draft)))
+        self.assertTrue(runs('extension', context('push')))
+        self.assertFalse(runs('extension', context('push', reuse='true')))
+
+    def test_the_extension_screenshots_need_a_request(self):
+        for name in ('Capture extension review screenshots', 'Upload extension review screenshots'):
+            text = step(job(CI, 'extension-browser'), name)
+            for values, expected in ((context('push'), False), (context('workflow_dispatch', shots=False), False),
+                                     (context('workflow_dispatch', shots=True), True)):
+                self.assertEqual(step_runs(text, values), expected)
+
+    def test_each_manual_input_is_an_optional_switch(self):
+        inputs = CI.split('\n    inputs:\n')[1].split('\n  push:\n')[0]
+        self.assertEqual(re.findall(r'^      (\w+):$', inputs, re.M), ['ios_ui', 'ios_scenes', 'extension_screenshots'])
+        self.assertEqual((inputs.count('type: boolean'), inputs.count('default: false')), (3, 3))
 
 
 class MacCoreTests(unittest.TestCase):
@@ -233,18 +319,35 @@ class IosJobTests(unittest.TestCase):
         expression = re.search(r'^      APASSY_IOS_SCENES: \$\{\{ (.*) \}\}\n', self.build, re.M).group(1)
         return evaluate(expression, context(**values))
 
-    def test_pictures_need_a_ready_scene_change_or_a_manual_request(self):
-        self.assertEqual(self.scenes(event='pull_request', draft=False, ios=True, scenes=True), '1')
-        self.assertEqual(self.scenes(event='workflow_dispatch', capture=True), '1')
-        self.assertEqual(self.scenes(event='pull_request', draft=True, ios=True, scenes=True), '0')
-        self.assertEqual(self.scenes(event='pull_request', draft=False, ios=True), '0')
+    def test_pictures_need_a_manual_request(self):
+        for ui in (True, False):
+            self.assertEqual(self.scenes(event='workflow_dispatch', ui=ui, capture=True), '1')
+            self.assertEqual(self.scenes(event='workflow_dispatch', ui=ui, capture=False), '0')
+        for draft in (True, False):
+            self.assertEqual(self.scenes(event='pull_request', draft=draft, ios=True), '0')
 
-    def test_the_jobs_run_for_drafts_and_never_for_a_push(self):
-        runs = condition(self.build)
-        self.assertTrue(evaluate(runs, context('pull_request', draft=True, ios=True)))
-        self.assertTrue(evaluate(runs, context('workflow_dispatch', capture=True)))
-        self.assertFalse(evaluate(runs, context('workflow_dispatch', ios=True, capture=False)))
-        self.assertFalse(evaluate(runs, context('push', ios=True, scenes=True)))
+    def test_each_kind_of_run_has_its_iphone_jobs(self):
+        names = ('ios-build', 'ios-ui', 'ios-app')
+        for values, expected in (
+                (context('pull_request', draft=True, ios=True), (True, False, False)),
+                (context('pull_request', draft=False, ios=True), (True, False, False)),
+                (context('pull_request', draft=False), (False, False, False)),
+                (context('push', ios=True), (False, False, False)),
+                (context('workflow_dispatch', ios=True, ui=False, capture=False), (False, False, False)),
+                (context('workflow_dispatch', ui=True, capture=False), (True, True, True)),
+                (context('workflow_dispatch', ui=False, capture=True), (True, True, True))):
+            with self.subTest(values=values):
+                self.assertEqual(tuple(runs(name, values) for name in names), expected)
+
+    def test_a_pull_request_only_compiles_the_app(self):
+        manual = ['Build the iPhone app, its extensions, and the UI tests', 'Save the test build']
+        for values, compiled in ((context('pull_request', draft=False, ios=True), True),
+                                 (context('workflow_dispatch', ui=True, capture=False), False)):
+            self.assertEqual(step_runs(step(self.build, 'Build the iPhone app and its extensions'), values), compiled)
+            for name in manual:
+                self.assertEqual(step_runs(step(self.build, name), values), not compiled)
+        for name in (CORE_STEP, 'Test the iPhone models, multi-vault preview and core bridge'):
+            self.assertNotIn('        if:', step(self.build, name))
 
     def test_every_job_uses_the_mode_of_the_build(self):
         self.assertIn('    outputs:\n', self.build)
@@ -257,8 +360,8 @@ class IosJobTests(unittest.TestCase):
         # fail after a job without a runner, and then ci-rerun.yml would not rerun the run.
         self.assertIn('    needs: ios-build\n', self.ui)
         self.assertIn('    needs: [ios-build, ios-ui]\n', self.app)
-        for text in (self.ui, self.app):
-            self.assertNotRegex(text, r'(?m)^    if:')
+        self.assertEqual(condition(self.ui), "github.event_name == 'workflow_dispatch'")
+        self.assertNotRegex(self.app, r'(?m)^    if:')
         for text in (self.build, self.ui, self.app):
             self.assertNotIn('continue-on-error', text)
             self.assertNotIn('secrets.', text)
@@ -266,7 +369,7 @@ class IosJobTests(unittest.TestCase):
 
     def test_one_build_serves_two_runners(self):
         phases = [re.findall(r'ci-ios-app\.sh (\w\S*)', code(text)) for text in (self.build, self.ui, self.app)]
-        self.assertEqual(phases, [['core', 'models', 'build'], ['ui-tests', 'scenes'], ['verify']])
+        self.assertEqual(phases, [['core', 'models', 'app', 'build'], ['ui-tests', 'scenes'], ['verify']])
         self.assertEqual(shards(self.ui), SHARDS)
         self.assertIn('      fail-fast: false\n', self.ui)
         self.assertIn('      APASSY_IOS_SHARD: ${{ matrix.shard }}\n', self.ui)

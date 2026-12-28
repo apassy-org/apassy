@@ -30,10 +30,13 @@
 
 - Open each pull request as a draft (`gh pr create --draft`) and keep it a draft
   while you still push fixes. Mark it ready (`gh pr ready`) when the work is
-  complete; that runs the full suite, macOS test groups included.
-- A draft run skips the macOS jobs `macos`, `extension` and `tests` because macOS
+  complete. That runs the full PR suite, macOS test groups included.
+- A draft run skips `macos` and the macOS groups of `tests` because macOS
   runners are scarce. A green draft run is not a green PR: merge only after the
   run of the ready PR succeeds.
+- Pull requests skip iPhone and browser UI tests. Before a release, run CI
+  manually on the release candidate with `ios_ui` selected. See
+  `docs/operations/xcode-cloud.md` for screenshots and Apple Watch coverage.
 - GitHub cancels a macOS job that gets no runner ("not acquired by Runner"). That is
   not a failure of the code. `ci-rerun.yml` reruns such jobs of the newest CI run, up
   to six attempts; do not rerun them by hand before that.
