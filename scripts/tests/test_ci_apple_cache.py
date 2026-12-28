@@ -386,6 +386,15 @@ echo "note: native-static-libs: -lSystem" >&2
         self.assertEqual(self.build(GITHUB_ACTIONS='true')[0], 'compile')
         self.assertEqual(helper.read_text(encoding='utf-8'), 'helper')
 
+    def test_a_debug_build_selects_both_packages_for_the_helpers(self):
+        """Without apassy-mac-core, Cargo compiles a second apassy library with other dependencies."""
+        cargo = self.root / 'tools/cargo'
+        cargo.write_text(cargo.read_text(encoding='utf-8').replace(
+            'set -eu\n', 'set -eu\necho "arguments $*" >>"$LOG"\n'), encoding='utf-8')
+        library, helpers = (line for line in self.build(GITHUB_ACTIONS='true') if line.startswith('arguments '))
+        self.assertIn(' -p apassy-mac-core --lib ', library)
+        self.assertIn(' -p apassy-mac-core -p apassy --features apassy/host,apassy/vault ', helpers)
+
     def test_a_new_commit_replaces_every_cargo_output(self):
         self.build(GITHUB_ACTIONS='true')
         self.build(GITHUB_ACTIONS='true', FAKE_COMMIT='bbb')
