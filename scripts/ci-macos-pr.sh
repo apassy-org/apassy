@@ -12,7 +12,8 @@
 # (scripts/ci-nextest.sh) and all checks of the job macos.
 #
 # The tests build without the feature `desktop`, the egui window: 30% of the root package.
-# The Mac app does not ship it, Linux tests it in each pull request, and main on macOS.
+# The Mac app does not ship it. Linux tests it in each pull request, and main on macOS. That
+# includes the tests with a `desktop` gate in the modules below, such as native_auth_cancel::gate.
 #
 # Costly checks of a narrow area run only when the pull request changes that area. That
 # needs the merge commit and its parents (actions/checkout with fetch-depth: 2). Without

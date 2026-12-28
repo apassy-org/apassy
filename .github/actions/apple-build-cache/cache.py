@@ -44,7 +44,7 @@ APPS = {
     'mac': {
         'sdks': ('macosx',),
         'rust': {
-            # The last three make the Xcode project: a change of its wiring must run the relink check.
+            # The last three make the Xcode project that links the library.
             'inputs': RUST_INPUTS + ('native/ApassyHelper/', 'scripts/build-mac-core.sh', 'mac/project.yml',
                                      'scripts/mac-project.sh', '.github/actions/setup-xcodegen/'),
             'unused': RUST_UNUSED,

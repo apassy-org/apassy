@@ -77,10 +77,9 @@ def mac_only(attribute):
     return cfg_holds(list(tokens), 'macos') and not cfg_holds(list(tokens), 'linux')
 
 
-def in_mac_build(source):
-    """Whether the gates of a whole file, `#![cfg(...)]`, hold in the macOS build of a pull request."""
-    gates = [line for line in joined_attributes(source) if line.startswith('#![cfg(')]
-    return all(cfg_holds(CFG_TOKEN.findall(gate)[2:], 'macos') for gate in gates)
+def builds_on_mac(attribute):
+    """Whether the macOS build of a pull request compiles what the attribute stands on."""
+    return not CFG_START.match(attribute) or cfg_holds(CFG_TOKEN.findall(attribute)[2:], 'macos')
 
 
 def joined_attributes(source):
@@ -99,10 +98,15 @@ def joined_attributes(source):
     return lines
 
 
-def scan(source, module, mac=False):
-    """The tests of one rustfmt-formatted file as (name, macOS only), and its macOS-only files."""
+def scan(source, module, mac=False, built=False):
+    """The tests of one rustfmt-formatted file as (name, macOS only), and its macOS-only files.
+
+    With `built`, only the tests that the macOS build of a pull request compiles.
+    """
     tests, gated_files, attributes, stack = [], set(), [], []
     lines = joined_attributes(source)
+    if built and not all(builds_on_mac(line) for line in lines if line.startswith('#![')):
+        return tests, gated_files
     mac = mac or any(mac_only(line) for line in lines if line.startswith('#!['))
     for line in lines:
         if stack and line == stack[-1][0] + '}':
@@ -113,15 +117,17 @@ def scan(source, module, mac=False):
         if re.match(r'\s*//', line):
             continue
         only_mac = any(mac_only(text) for text in attributes)
-        path = [module, *(name for _, name, _ in stack)]
-        inherited = mac or any(gate for _, _, gate in stack)
+        compiled = all(builds_on_mac(text) for text in attributes)
+        path = [module, *(name for _, name, _, _ in stack)]
+        inherited = mac or any(gate for _, _, gate, _ in stack)
         if found := MODULE.fullmatch(line):
             if found[3] == ' {':
-                stack.append((found[1], found[2], only_mac))
+                stack.append((found[1], found[2], only_mac, compiled))
             elif only_mac:
                 gated_files.add('::'.join([*path, found[2]]))
         elif (found := FUNCTION.match(line)) and any(text.strip() == '#[test]' for text in attributes):
-            tests.append(('::'.join([*path, found[1]]), only_mac or inherited))
+            if not built or compiled and all(gate for _, _, _, gate in stack):
+                tests.append(('::'.join([*path, found[1]]), only_mac or inherited))
         attributes = []
     return tests, gated_files
 
@@ -138,7 +144,7 @@ def library_tests():
         gated |= scan(source, module)[1]
     for module, source in files.items():
         only_mac = any(module == name or module.startswith(name + '::') for name in gated)
-        found += scan(source, module, only_mac)[0]
+        found += scan(source, module, only_mac, built=True)[0]
     return found
 
 
@@ -146,8 +152,8 @@ def integration_tests():
     found = []
     for path in sorted([*(ROOT / 'tests').glob('*.rs'), ROOT / 'tests/isolation/product_profile.rs']):
         module = 'isolation_profile' if path.stem == 'product_profile' else path.stem
-        if module != 'it' and in_mac_build(path.read_text()):
-            found += scan(path.read_text(), module)[0]
+        if module != 'it':
+            found += scan(path.read_text(), module, built=True)[0]
     return found
 
 
@@ -378,6 +384,9 @@ class MacPullRequestTests(unittest.TestCase):
         self.assertEqual(self.ffi(self.checks()), 'all')
 
     def test_the_selected_programs_exist(self):
+        # The script finds the programs by this name.
+        for path in (ROOT / MAC_CORE / 'tests').glob('*.rs'):
+            self.assertTrue(path.name.startswith('ffi_'), path.name)
         for name in SMOKE:
             self.assertIn('#[test]', (ROOT / MAC_CORE / f'tests/{name}.rs').read_text())
         self.assertIn('#[test]', (ROOT / 'ios/ApassyCore/tests/watch_flow.rs').read_text())
@@ -415,6 +424,18 @@ class MacPullRequestTests(unittest.TestCase):
                     self.assertEqual(scan(inner, 'm')[0], [('m::case', expected)])
         with self.assertRaises(ValueError):
             scan('#[cfg(new_predicate)]\n#[test]\nfn case() {}\n', 'm')
+
+    def test_the_scanner_leaves_out_what_the_mac_build_does_not_compile(self):
+        test = '#[test]\nfn case() {}\n'
+        nested = 'mod inner {\n    #[test]\n    fn case() {}\n}\n'
+        for predicate, expected in [('feature = "desktop"', False), ('all(unix, feature = "desktop")', False),
+                                    ('target_os = "linux"', False), ('feature = "vault"', True),
+                                    ('target_os = "macos"', True)]:
+            for source in (f'#![cfg({predicate})]\n{test}', f'#[cfg({predicate})]\n{test}',
+                           f'#[cfg({predicate})]\n{nested}'):
+                with self.subTest(source=source):
+                    self.assertEqual(len(scan(source, 'm', built=True)[0]), int(expected))
+                    self.assertEqual(len(scan(source, 'm')[0]), 1)
 
     def test_tests_that_need_macos_only_at_run_time_stay_selected(self):
         self.pull_request('src/broker/run.rs')
