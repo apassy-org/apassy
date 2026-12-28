@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Record PR merge-tree evidence and conservatively select it for main CI reuse.
 
-Only a run of a ready (not draft) pull request runs the full PR suite and records
-evidence. A draft run skips most macOS jobs and records none. No PR run has UI tests, so
+Only a ready PR with full=true from the component selector records evidence.
+Drafts and partial runs record none. No PR run has UI tests, so
 ci.yml runs the extension browser tests on main also when it reuses a PR run.
 """
 

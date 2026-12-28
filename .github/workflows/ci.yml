@@ -6,11 +6,15 @@ name: CI
 # No pull request, draft or ready, runs UI tests: no Simulator, no browser and no review
 # pictures. The extension browser tests run on main and in manual runs. The iPhone UI tests
 # run only in a manual run: ios_ui for the tests alone, ios_scenes for the pictures too.
-# A draft pull request also skips the macOS jobs macos and tests, and the Release builds:
+# A pull request runs only the jobs that its changes need (scripts/ci_apple_changes.py);
+# portable and audit always run. An absent answer of that script runs the job. Main and
+# manual runs skip no job for this reason, except the Apple jobs, as before.
+# A draft pull request also skips the macOS jobs macos, test-build-macos and tests-macos:
 # GitHub has too few macOS runners. ci-rerun.yml reruns a job that got no runner.
 # The targeted Swift job still runs its Debug tests, and a PR that changes the iPhone app
-# runs ios-build, draft or not. Marking a PR ready for review runs the full PR suite. Only
-# that run can be reused on main.
+# runs ios-build, draft or not. No pull request builds the Release app: release-binaries
+# does that on main. Only the run of a ready PR that selected the full suite can be
+# reused on main.
 on:
   workflow_dispatch:
     inputs:
@@ -59,9 +63,20 @@ jobs:
       reuse: ${{ steps.select.outputs.reuse }}
       mac-app-changed: ${{ steps.apple-paths.outputs.mac }}
       ios-app-changed: ${{ steps.apple-paths.outputs.ios }}
+      # For pull requests only. The jobs compare with 'false', so a missing output runs them.
+      rust-changed: ${{ steps.apple-paths.outputs.rust }}
+      macos-changed: ${{ steps.apple-paths.outputs.macos }}
+      linux-changed: ${{ steps.apple-paths.outputs.linux }}
+      relay-changed: ${{ steps.apple-paths.outputs.relay }}
+      worker-changed: ${{ steps.apple-paths.outputs.worker }}
+      node-changed: ${{ steps.apple-paths.outputs.node }}
+      vault-changed: ${{ steps.apple-paths.outputs.vault }}
+      isolation-changed: ${{ steps.apple-paths.outputs.isolation }}
+      extension-changed: ${{ steps.apple-paths.outputs.extension }}
       # The limit is five macOS runners at once. A ready pull request needs at most five:
       # macos, two test groups, mac-app and ios-build. Other runs need extension-browser,
       # macos, two test groups and release-binaries (not all when main reuses a PR run).
+      # test-build-macos ends before the test groups start, so it uses one of their places.
       # On top come mac-app (one) and, in a manual run with iPhone UI tests, two ios-ui jobs
       # (they start after ios-build).
       # cap-macos: six or more, so extension-browser and macos run one after the other.
@@ -74,9 +89,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # Prints mac= and ios=. The first parent of a pull request's merge commit is
-      # its base, so the diff is the whole pull request. Without a base, both count as changed.
-      - name: Check for Mac and iPhone app changes
+      # Prints one line NAME=true or NAME=false for each group of jobs, and full= for the
+      # whole suite. The first parent of a pull request's merge commit is its base, so the
+      # diff is the whole pull request. Without a base, everything counts as changed.
+      - name: Check which jobs the changes need
         id: apple-paths
         env:
           BEFORE: ${{ github.event.before }}
@@ -93,8 +109,9 @@ jobs:
           if git cat-file -e "$base^{commit}" 2>/dev/null; then
             python3 scripts/ci_apple_changes.py "$base" HEAD >>"$GITHUB_OUTPUT"
           else
-            echo "::warning::The base commit is not available, so the Mac and iPhone apps count as changed."
-            printf '%s\n' mac=true ios=true >>"$GITHUB_OUTPUT"
+            echo "::warning::The base commit is not available, so everything counts as changed."
+            printf '%s=true\n' mac ios rust macos linux relay worker node vault isolation extension full \
+              >>"$GITHUB_OUTPUT"
           fi
       - name: Look up green PR evidence (errors run the full suite)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -103,12 +120,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-reuse-pr.py select
-      # A draft run skips macOS jobs, so it records no evidence for main.
+      # A draft run skips macOS jobs, and a run without full=true skips other jobs, so
+      # neither records evidence for main.
       - name: Record the actual synthetic merge tree
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        if: >-
+          github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+          steps.apple-paths.outputs.full == 'true'
         run: python3 scripts/ci-reuse-pr.py record --record "$RUNNER_TEMP/tested-tree.json"
       - name: Save PR tree evidence
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+        if: >-
+          github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+          steps.apple-paths.outputs.full == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-tested-tree-${{ github.run_id }}-${{ github.run_attempt }}
@@ -116,10 +138,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The Node tests of the extension: no browser, so every run has them, on Linux.
+  # The Node tests of the extension: no browser and no Mac. A pull request runs them when
+  # its changes need them; main and manual runs always do, unless main reuses a PR run.
   extension:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.extension-changed != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -198,7 +223,9 @@ jobs:
 
   macos:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.macos-changed != 'false')
     runs-on: macos-15
     # See extension-browser.
     concurrency:
@@ -343,34 +370,6 @@ jobs:
           xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
-
-      # A ready pull request checks the SwiftUI Release build that release-binaries
-      # builds for each push to main.
-      - name: Install Python 3.12 for the Release artifact check
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: '3.12'
-      - name: Set the Mac Release build identity
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
-        run: |
-          {
-            echo "APASSY_BUILD_COMMIT=$(git rev-parse HEAD)"
-            echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } >>"$GITHUB_ENV"
-      - name: Build once and check SwiftUI Release commands, assembly, and artifact
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
-        env:
-          APASSY_MAC_UI: swiftui
-          APASSY_SIGN_IDENTITY: '-'
-          APASSY_BASE_MODEL: ''
-        run: |
-          scripts/build-app.sh --check-commands
-          args=(--directory "$RUNNER_TEMP/apassy-swiftui-artifact"
-            --commit "$APASSY_BUILD_COMMIT" --date "$APASSY_BUILD_DATE"
-            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT")
-          python3 scripts/ci-release-artifact.py create "${args[@]}"
-          python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
   # The iPhone app with the real vault core (scripts/ci-ios-app.sh). ios-build runs the core
   # and model tests. For a pull request that changes the iPhone app, drafts included, it then
@@ -621,7 +620,9 @@ jobs:
   # the separate matrix below. Release waits for the entire CI workflow.
   linux:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.linux-changed != 'false')
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the repository
@@ -688,18 +689,15 @@ jobs:
   # The tests of the relay crate (ADR 0037) and of the vault core of the iPhone app
   # (ADR 0023), and the relay end-to-end script with the real binaries. Both crates
   # use the apassy library with the `vault` feature only, so one build serves both.
-  # Two jobs build the same targets and each runs one slice of the tests; the first
-  # also runs the doc tests and the end-to-end script. Both use one cache key.
+  # relay-build compiles the tests once and saves them, and each relay job runs one slice.
+  # The checks that need more compilation stay here, after the upload.
   # The linux job runs their Clippy, the portable job checks the format (`cargo fmt --all`).
-  relay:
+  relay-build:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
-    name: relay (${{ matrix.slice }})
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.relay-changed != 'false')
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: [1, 2]
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: "0"
@@ -719,24 +717,25 @@ jobs:
         run: cargo fetch --locked
       - name: Install cargo-nextest 0.9.150
         run: bash scripts/ci-install-nextest.sh
-      - name: Run the relay and iPhone vault core tests
-        env:
-          NEXTEST_TEST_THREADS: "8"
-          SLICE: ${{ matrix.slice }}
-        run: >-
-          cargo nextest run --profile ci --offline --locked -p apassy-relay -p apassy-core
-          --partition "slice:$SLICE/2"
+      - name: Build the test archive
+        run: bash scripts/ci-nextest.sh archive relay "$RUNNER_TEMP/nextest-relay-linux.tar.zst"
+      - name: Save the test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-relay-linux
+          path: ${{ runner.temp }}/nextest-relay-linux.tar.zst
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+          compression-level: 0
       # nextest does not run doc tests.
       - name: Run the relay and iPhone vault core doc tests
-        if: matrix.slice == 1
         run: cargo test --offline --locked -p apassy-relay -p apassy-core --doc
       # The app crate is built on its own: built together with the relay, the core
       # would get the desktop feature in the relay tests too.
       - name: Run the app crate tests
-        if: matrix.slice == 1
         run: cargo nextest run --profile ci --offline --locked -p apassy-app
       - name: Run the relay end-to-end script
-        if: matrix.slice == 1
         run: bash crates/apassy-relay/scripts/e2e.sh
       # A test or the script that leaves a process running delays the end of the job:
       # the runner then stops each leftover process. List them for the log.
@@ -744,9 +743,44 @@ jobs:
         if: always()
         run: ps -eo pid,ppid,pgid,etimes,args --sort=pid | awk '$5 !~ /^\[/'
 
+  # See tests for the condition.
+  relay:
+    needs: relay-build
+    if: always() && !cancelled() && needs.relay-build.result == 'success'
+    name: relay (${{ matrix.slice }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+      - name: Get the test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-relay-linux
+          path: ${{ runner.temp }}
+      - name: Run the relay and iPhone vault core tests
+        env:
+          NEXTEST_TEST_THREADS: "8"
+          SLICE: ${{ matrix.slice }}
+        run: bash scripts/ci-nextest.sh run relay "$RUNNER_TEMP/nextest-relay-linux.tar.zst" "$SLICE" 2
+      - name: List leftover processes
+        if: always()
+        run: ps -eo pid,ppid,pgid,etimes,args --sort=pid | awk '$5 !~ /^\[/'
+
   relay-worker:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.worker-changed != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     defaults:
@@ -784,7 +818,9 @@ jobs:
   # The release builds of both machines are in relay-image.yml.
   linux-node:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.node-changed != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -836,7 +872,9 @@ jobs:
   # from actual desktop and Chrome/Chromium runtime acceptance.
   linux-vault:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.vault-changed != 'false')
     name: linux-vault (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -911,7 +949,9 @@ jobs:
   # package records the commit it was built from. These artifacts are not downloads.
   linux-vault-package:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.vault-changed != 'false')
     name: linux-vault-package (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -1039,60 +1079,152 @@ jobs:
           key: ${{ steps.audit-cache.outputs.cache-primary-key }}
 
   # The Rust tests of the apassy package run with cargo-nextest: each test in its own
-  # process, several at a time (.config/nextest.toml). Linux splits the tests into
-  # four slices and macOS into two; `--partition slice:K/N` gives each test to
-  # exactly one slice of its OS. The tests use the processors of the runner fully,
-  # so a slice takes about 1/N of the CPU time of the suite.
-  tests:
+  # process, several at a time (.config/nextest.toml). One job for each system compiles
+  # them once and saves them (scripts/ci-nextest.sh). Linux then splits the tests into
+  # four slices and macOS into two; each test is in exactly one slice of its system.
+  # Linux and macOS have separate jobs, so Linux tests never wait for a macOS runner.
+  #
+  # The archives have no attempt in their names: a rerun of one test group reads what the
+  # build saved in an earlier attempt, and a rerun of a build replaces only its own.
+  test-build-linux:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
-    name: tests (${{ matrix.os }}, ${{ matrix.shard }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # A draft pull request runs the Linux groups only.
-        os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
-        shard: [0, 1, 2, 3]
-        exclude:
-          - os: macos-15
-            shard: 2
-          - os: macos-15
-            shard: 3
-    # In a manual run with iPhone UI tests, the two macOS groups run one after the other
-    # (cap-tests of reuse-pr). Every Linux group always has its own name.
-    concurrency:
-      group: ci-${{ github.run_id }}-tests-${{ matrix.os }}-${{ needs.reuse-pr.outputs.cap-tests == 'true' && matrix.os == 'macos-15' && 'short' || matrix.shard }}
-      cancel-in-progress: false
-    env:
-      TEST_SHARD_COUNT: ${{ matrix.os == 'macos-15' && 2 || 4 }}
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal
-      # The keys of the earlier serial groups (three on macOS, four on Linux): their
-      # caches hold the same dependencies, built with the same features.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: dev-tests-${{ matrix.os == 'macos-15' && '3' || '4' }}-${{ matrix.shard }}
+          key: dev-tests
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Fetch Cargo dependencies
         run: cargo fetch --locked
       - name: Install cargo-nextest 0.9.150
         run: bash scripts/ci-install-nextest.sh
+      - name: Build the test archive
+        run: bash scripts/ci-nextest.sh archive root "$RUNNER_TEMP/nextest-root-linux.tar.zst"
+      - name: Save the test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-root-linux
+          path: ${{ runner.temp }}/nextest-root-linux.tar.zst
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+          compression-level: 0
+
+  test-build-macos:
+    needs: reuse-pr
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false')
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: dev-tests
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+      - name: Build the test archive
+        run: bash scripts/ci-nextest.sh archive root "$RUNNER_TEMP/nextest-root-macos.tar.zst"
+      - name: Save the test archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nextest-root-macos
+          path: ${{ runner.temp }}/nextest-root-macos.tar.zst
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+          compression-level: 0
+
+  # The condition names the result of the build, so these jobs also run after a failed
+  # reuse-pr. A build that failed, was cancelled or got no runner skips them, and
+  # ci-rerun.yml can still rerun the run: a job that failed here would stop that rerun.
+  tests:
+    needs: test-build-linux
+    if: always() && !cancelled() && needs.test-build-linux.result == 'success'
+    name: tests (ubuntu-24.04, ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+      - name: Get the test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-root-linux
+          path: ${{ runner.temp }}
       # Many tests wait (for a timeout, a child process, or a socket), so each runner
       # runs twice as many tests as it has processors. Slices count from 1.
       - name: Run test group
         env:
           TEST_SHARD: ${{ matrix.shard }}
-          NEXTEST_TEST_THREADS: ${{ matrix.os == 'macos-15' && '6' || '8' }}
-        run: >-
-          cargo nextest run --profile ci --offline --locked --all-features --all-targets
-          --partition "slice:$((TEST_SHARD + 1))/$TEST_SHARD_COUNT"
+          NEXTEST_TEST_THREADS: "8"
+        run: bash scripts/ci-nextest.sh run root "$RUNNER_TEMP/nextest-root-linux.tar.zst" "$((TEST_SHARD + 1))" 4
+
+  tests-macos:
+    needs: [reuse-pr, test-build-macos]
+    if: always() && !cancelled() && needs.test-build-macos.result == 'success'
+    name: tests (macos-15, ${{ matrix.shard }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    # In a manual run with iPhone UI tests, the two groups run one after the other
+    # (cap-tests of reuse-pr).
+    concurrency:
+      group: ci-${{ github.run_id }}-tests-macos-${{ needs.reuse-pr.outputs.cap-tests == 'true' && 'short' || matrix.shard }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+      - name: Get the test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nextest-root-macos
+          path: ${{ runner.temp }}
+      # Many tests wait (for a timeout, a child process, or a socket), so each runner
+      # runs twice as many tests as it has processors. Slices count from 1.
+      - name: Run test group
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
+          NEXTEST_TEST_THREADS: "6"
+        run: bash scripts/ci-nextest.sh run root "$RUNNER_TEMP/nextest-root-macos.tar.zst" "$((TEST_SHARD + 1))" 2
 
   # The Linux sandbox (unit X1 of docs/design/implementation-plan-s5-env-0011.md,
   # docs/operations/isolation-linux.md). Its tests need bubblewrap and unprivileged
@@ -1103,7 +1235,9 @@ jobs:
   # never skips, when bubblewrap cannot run.
   linux-isolation:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.isolation-changed != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -1182,7 +1316,7 @@ jobs:
   release-binaries:
     # No signing credentials enter this job. Its artifact is eligible for Release
     # only after all CI jobs pass for a push to main in this repository, so a pull
-    # request does not build it; mac-app builds the same bundle on a ready pull request.
+    # request does not build it, and no other job checks the Release build before main.
     # Release publishes the SwiftUI app (ADR 0050, slice S10). The artifact holds the
     # files of an ad hoc signed SwiftUI Release assembly: the Swift executable apassy,
     # the Rust tools, and the Swift resource bundle. Release signs them again.
@@ -1235,7 +1369,7 @@ jobs:
         run: |
           echo "APASSY_BUILD_COMMIT=$GITHUB_SHA" >> "$GITHUB_ENV"
           echo "APASSY_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
-      # The same Release build, command checks, and assembly checks as mac-app.
+      # The only Release build of CI, with its command checks and assembly checks.
       # No base model: Release adds it when it builds the signed app.
       - name: Build the SwiftUI release bundle
         env:

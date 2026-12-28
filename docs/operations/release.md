@@ -22,7 +22,9 @@ attestations, SBOM, `latest.json`, and image names.
   artifact with `APASSY_PREBUILT_DIR`, the release path with an ad hoc signature, and only then
   uploads `apassy-release-COMMIT-ATTEMPT`.
   The job, step, and artifact names stay, because `scripts/ci-release-run.py` selects them.
-- CI job `mac-app` runs the same Release build only on a ready pull request.
+- On a pull request, `mac-app` checks Debug, Swift tests, relinking and the
+  Rust bridge. To check a Release build before merging, run CI manually on the
+  candidate branch. The signing workflow accepts only the build from `main`.
 - Release job `macos` runs on `macos-26` with `APASSY_MAC_UI=swiftui`. It refuses an egui artifact,
   builds `Apassy.app` from the verified files, and checks `CFBundleIdentifier` `com.wydrox.apassy`,
   `CFBundleExecutable` `apassy`, `CFBundleName` `Apassy`, `ApassyMacUI` `swiftui`, the build
@@ -392,12 +394,13 @@ Later step, not done yet. Decision ([D17](../design/implementation-plan-misc.md#
 
 ## CI duration and binary artifacts
 
-CI runs the quality checks, advisory check, and test groups at the same time.
-macOS uses two test groups. Linux uses four.
+CI can run quality checks, the advisory check and test compilation at the same time.
+The [component selection rules](checks.md#configured-ci) apply to pull requests.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
-A ready pull request uses three macOS jobs by default, `macos` and two Rust
-test groups. Changes to the Mac and iPhone apps can add `mac-app` and
-`ios-build`. All five can run at once. The extension's Node tests run on Linux.
+A ready pull request can use up to five Macs at once. For Rust,
+`test-build-macos` finishes before the two test groups start. Both groups
+can run alongside `macos`, `mac-app` and `ios-build`. The Linux groups
+can start as soon as their own build finishes. The extension's Node tests run on Linux.
 Pull requests skip UI tests and screenshots.
 
 A manual run with `ios_ui` or `ios_scenes` uses one Mac for `ios-build`,
@@ -412,7 +415,7 @@ On a draft, the only macOS jobs are `mac-app` and `ios-build` when they apply. T
 `extension-browser` runs on `macos-15` on pushes to `main` and manual runs. The Intel runner took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
-Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs the full suite.
+Open a pull request as a draft while you still push to it, and mark it ready (`gh pr ready`) when it is complete. The ready event runs all PR checks selected for the change.
 
 Since November 2026 GitHub has had [too few arm64 Macs](https://github.com/orgs/community/discussions/211885): it cancels a job that gets no runner, usually after 15 minutes, with "The job was not acquired by Runner of type hosted even after multiple attempts". From 23 to 24 December 2026, 30 of 100 macOS job attempts here ended this way, each while the account had a free place.
 The workflow `ci-rerun.yml` checks the newest CI run of each open pull request or push to `main`.
@@ -429,18 +432,28 @@ with the `ci_run_id` of that run.
 The existing `macos` and `linux` checks remain. Release waits for the complete CI workflow to succeed.
 
 The test groups run the Rust tests of the apassy package with [cargo-nextest](https://nexte.st), version 0.9.150, which `scripts/ci-install-nextest.sh` installs after it checks the SHA-256 of the release archive.
-Each group runs `cargo nextest run --profile ci --offline --locked --all-features --all-targets --partition slice:K/N`, with N = 2 on macOS and 4 on Linux.
-The slices take every target of the package from Cargo, and each test is in exactly one slice of its OS.
+The jobs `test-build-linux` and `test-build-macos` each build a nextest archive with
+`--all-features --all-targets`. Every group checks out the same sources and downloads
+its system's archive from the same workflow run. The build jobs keep these test
+artifacts for two days, including for retries. Once an archive expires, rerun its
+build and dependent jobs together. These test artifacts never enter Release.
+
+Each group runs `cargo nextest run` with the CI profile and a partition
+`slice:K/N`, with N = 2 on macOS and 4 on Linux. Each selected test belongs
+to one slice on its system. On PRs, Linux also covers portable cases omitted
+from the Mac run. Manual runs keep the full suite on both systems.
 nextest runs each test in its own process, so the tests do not share process-wide state (the active rule packs, the live-wait registry, the relay rate limits, the sync workers).
 A Linux group runs eight tests at a time and a macOS group six: twice the processors of the runner, because many tests wait for a timeout, a child process, or a socket.
 The processors are still the limit: under nextest the tests keep all of them busy, so more groups, not more threads, make a group shorter.
 A test that uses a resource outside its process (a fixed port, a fixed path, an environment-dependent location, the Keychain) runs in the `serial` test group of `.config/nextest.toml`, one at a time.
 On macOS, the native helper tests (`it::native_helper::`) are in it: they build the Swift helper and notifier into fixed paths.
 nextest stops a test after five minutes. In CI it runs a failed test once more and reports a test that then passes as FLAKY: on a busy runner a test can miss a deadline of a few seconds. A FLAKY test needs a fix, not the retry.
-nextest does not run doc tests: the `linux` and `macos` jobs run `cargo test --features vault --doc`, and the `relay` job runs the doc tests of the relay and the iPhone vault core.
+The `linux` and `macos` jobs run `cargo test --features vault --doc` separately.
 
-The two `relay (K)` jobs test the relay crate and the iPhone vault core (`ios/ApassyCore`) with `cargo nextest run -p apassy-relay -p apassy-core --partition slice:K/2`; `relay (1)` also runs their doc tests and the relay end-to-end script.
-Both crates use the apassy library with the `vault` feature only, so it and SQLCipher build once in each job, and both jobs share the cache key `dev-relay`.
+The two `relay (K)` jobs share a separate Linux archive from `relay-build` for the
+relay and iPhone vault core (`ios/ApassyCore`). These crates use the vault feature
+without the desktop feature. The build job also runs both crates' doc tests,
+the app crate tests and the relay end-to-end script.
 The `linux` job runs Clippy for both crates.
 The vault core has no macOS code; the `macos` job keeps the Swift and Xcode checks.
 
@@ -484,8 +497,9 @@ Only a push to `main` may reuse a completed, successful CI run from a merged PR
 whose head repository is this repository. The new `reuse-pr` job records
 `github.sha` (the synthetic PR merge commit), its Git tree, PR head, run ID, and
 attempt in a seven-day `ci-tested-tree-RUN-ATTEMPT` artifact, schema 2 with
-`"suite": "full"`. Only a run of a ready (not draft) PR records it; a draft run
-skips macOS jobs and records nothing. Recording happens in
+`"suite": "full"`. Only a ready PR for which the component selector returns
+`full=true` records it. Drafts and runs that skip component groups provide no
+evidence for reuse. Recording happens in
 the PR run itself; that entire run must subsequently succeed. After "Re-run failed
 jobs", the evidence of an earlier attempt counts, because every attempt tests the same
 commit; the newest evidence of the run is used. The lookup checks

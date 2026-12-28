@@ -30,8 +30,9 @@
 
 - Open each pull request as a draft (`gh pr create --draft`) and keep it a draft
   while you still push fixes. Mark it ready (`gh pr ready`) when the work is
-  complete. That runs the full PR suite, macOS test groups included.
-- A draft run skips `macos` and the macOS groups of `tests` because macOS
+  complete. That runs all PR checks selected for the changed components,
+  including the macOS test groups when relevant.
+- A draft run skips `macos`, `test-build-macos` and `tests-macos` because macOS
   runners are scarce. A green draft run is not a green PR: merge only after the
   run of the ready PR succeeds.
 - Pull requests skip iPhone and browser UI tests. Before a release, run CI

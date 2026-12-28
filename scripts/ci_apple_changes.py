@@ -1,17 +1,32 @@
 #!/usr/bin/env python3
-"""Select the Apple jobs of ci.yml that a change needs.
+"""Select the jobs of ci.yml that a change needs.
 
     python3 scripts/ci_apple_changes.py BASE HEAD >>"$GITHUB_OUTPUT"
 
-Prints exactly two lines, each `true` or `false`:
+Prints one line for each output, always in this order, each `true` or `false`:
 
-    mac=     the job mac-app: the Swift Mac app and the Rust code that it links
-    ios=     ios-build of a pull request: core, model and bridge tests, and the app build
+    mac=        the job mac-app: the Swift Mac app and the Rust code that it links
+    ios=        ios-build of a pull request: core, model and bridge tests, and the app build
+    rust=       the tests of the root package, on Linux and macOS
+    macos=      macos: quality checks, the Mac app C interface, the Watch core
+    linux=      linux: Clippy, doc tests, rule packs
+    relay=      relay: tests of the relay, the iPhone core and the app crate, and e2e.sh
+    worker=     relay-worker: the edge Worker and the push gateway
+    node=       linux-node: the build and the packages of the Linux node
+    vault=      linux-vault, linux-vault-package and linux-vault-verify
+    isolation=  linux-isolation
+    extension=  extension: the Node tests of the browser extension
+    full=       every group from rust to extension is true. Only then can a ready pull
+                request record evidence that main reuses
 
-The iPhone UI tests and pictures are for manual runs only, so no change selects them.
-Every doubt selects both: an unknown commit, a git error, or a workflow that this
-script cannot split into jobs. The exit status is then still 0, with the reason on
-stderr. Draft, push and manual rules belong to the workflow, not here.
+The jobs portable and audit always run, so no output names them. The iPhone UI tests and
+pictures are for manual runs only, so no change selects them.
+
+mac and ios list their inputs. The groups work the other way: GROUP_RULES lists the paths
+that need fewer groups, and any other path selects every group. Every doubt selects
+everything: an unknown commit, a git error, or a workflow that this script cannot split
+into jobs. The exit status is then still 0, with the reason on stderr. Draft, push and
+manual rules belong to the workflow, not here.
 """
 import re
 import subprocess
@@ -20,6 +35,12 @@ import sys
 MAC, IOS = 'mac', 'ios'
 ALL = frozenset({MAC, IOS})
 WORKFLOW = '.github/workflows/ci.yml'
+
+RUST, MACOS, LINUX, RELAY, WORKER = 'rust', 'macos', 'linux', 'relay', 'worker'
+NODE, VAULT, ISOLATION, EXTENSION = 'node', 'vault', 'isolation', 'extension'
+FULL = 'full'
+GROUP_ORDER = (RUST, MACOS, LINUX, RELAY, WORKER, NODE, VAULT, ISOLATION, EXTENSION)
+GROUPS = frozenset(GROUP_ORDER)
 
 # In each path list, a name that ends with "/" is a directory; any other name is one file.
 
@@ -42,16 +63,18 @@ MAC_INPUTS = (
     # Read by the tests of ApassyMacKit.
     'docs/contracts/mac-core-v1/fixtures/', 'tests/fixtures/vault-transfer/',
 )
-# Rust modules behind cfg(target_os = "linux") (some also in cfg(test), which mac-app does
-# not build). A change of the gate itself is in the parent module, which is not listed.
+# Rust modules behind cfg(target_os = "linux") and deployment code outside the Mac build.
+# A change of the gate itself is in the parent module, which is not listed.
 # src/native/session_lock.rs is shared code.
 MAC_UNUSED = (
     'src/browser/caller_linux.rs', 'src/clipboard/linux.rs', 'src/clipboard/wayland.rs',
     'src/clipboard/x11.rs', 'src/isolation/linux/', 'src/native/linux.rs', 'src/native/linux/',
     'packaging/linux/', 'crates/apassy-relay/docs/',
+    'crates/apassy-relay/deploy/worker/', 'crates/apassy-relay/deploy/push-gateway/',
 )
-# The relay crate, which the Mac app links, embeds these two Linux files.
-MAC_EMBEDDED = ('packaging/linux/apassy-node.service', 'packaging/linux/apassy-team')
+# The relay crate linked by the Mac app embeds the service, shim and public share page.
+MAC_EMBEDDED = ('packaging/linux/apassy-node.service', 'packaging/linux/apassy-team',
+                'crates/apassy-relay/deploy/worker/public/')
 
 # Not src/: the Linux jobs lint and test apassy-core with the shared Rust code.
 IOS_INPUTS = (
@@ -65,8 +88,85 @@ IOS_INPUTS = (
 # Xcode Cloud hook.
 IOS_UNUSED = ('ios/ApassyCompanion/Watch/', 'ios/ApassyCompanion/UITests/', 'ios/ApassyCompanion/ci_scripts/')
 
-# The jobs of ci.yml by effect. A job in neither list selects everything, and so does
-# any change outside the jobs (triggers, permissions, env, concurrency).
+# These files can change any Rust build, wherever they are.
+BUILD_FILES = frozenset({'Cargo.toml', 'Cargo.lock', 'build.rs', 'rust-toolchain', 'rust-toolchain.toml'})
+# One test program (tests/it.rs) holds these files; tests/common/ and tests/fixtures/ are shared
+# with other crates, so they are not in a rule.
+ROOT_TEST = re.compile(r'tests/[^/]+\.rs')
+ROOT_TEST_GROUPS = frozenset({RUST, MACOS, LINUX, VAULT, ISOLATION})
+
+# The first rule that holds a path decides. A path in no rule selects every group, so a new
+# directory runs everything until somebody adds it here. Before you add or narrow a rule,
+# search for readers of the path: include_str!, #[path], CARGO_MANIFEST_DIR, the scripts of
+# each job, and the Node tests. Tests read some documents and Swift sources too.
+GROUP_RULES = (
+    # no_shipped_build_enables_the_reduced_kdf (src/vault/test_kdf.rs) reads every workflow and
+    # every scripts/*.sh.
+    ((WORKFLOW,), GROUPS),
+    (('.github/workflows/',), {RUST}),
+    (('scripts/build-ios-core.sh', 'scripts/ci-ios-app.sh', 'scripts/ios-testflight.sh'), {RUST}),
+    # The jobs portable and audit run these.
+    (('scripts/tests/', 'scripts/check_zbus.py', 'scripts/check-site-plans.py',
+      'scripts/check-release-versions.py', '.cargo/audit.toml'), ()),
+
+    # Documents that Rust tests read, then all others.
+    (('docs/contracts/mac-core-v1/fixtures/',), {RUST, MACOS}),
+    (('docs/contracts/', 'docs/product/plans.md', 'docs/operations/cli.md'), {RUST}),
+    (('docs/', 'design/', 'site/', 'deploy/plugins/', 'README.md', 'AGENTS.md', 'CHANGELOG.md',
+      'CONTRIBUTING.md', 'SECURITY.md'), ()),
+
+    # Swift: mac-app and ios-build check it. Tests of the root package read three files.
+    (('mac/Apassy/main.swift', 'ios/ApassyCompanion/Sources/Vault/VaultText.swift',
+      'ios/ApassyCompanionKit/Tests/ApassyCompanionKitTests/Vectors.swift'), {RUST}),
+    (('mac/', 'ios/ApassyCompanion/', 'ios/ApassyCompanionKit/', 'ios/ApassyVaultKit/', 'ios/README.md'), ()),
+    (('ios/ApassyCore/',), {MACOS, LINUX, RELAY}),
+    # Linux tests of src/browser/ embed the browser guard; tests on macOS compile the rest.
+    (('native/ApassyBrowserGuard/',), GROUPS),
+    (('native/',), {RUST, MACOS}),
+
+    # Desktop tests embed extension files, and the vault package ships the directory.
+    (('extension/',), {RUST, VAULT, EXTENSION}),
+    # linux-vault installs these packages and runs core-checks.mjs.
+    (('extension-tests/fixtures/passkey-rp/', 'extension-tests/package.json',
+      'extension-tests/package-lock.json'), {VAULT, EXTENSION}),
+    (('extension-tests/',), {EXTENSION}),
+
+    # The relay embeds the share page, and the package checks run install.sh.
+    (('crates/apassy-relay/deploy/worker/public/',), GROUPS),
+    # tests/contracts.rs embeds apns.ts.
+    (('crates/apassy-relay/deploy/worker/src/apns.ts',), {RUST, WORKER}),
+    (('crates/apassy-relay/deploy/worker/', 'crates/apassy-relay/deploy/push-gateway/'), {WORKER}),
+    # A relay test embeds OPERATIONS.md.
+    (('crates/apassy-relay/docs/OPERATIONS.md',), {RELAY}),
+    (('crates/apassy-relay/docs/', 'crates/apassy-relay/README.md', 'crates/apassy-relay/CHANGELOG.md',
+      'crates/apassy-relay/AGENTS.md'), ()),
+    # The root package compiles the first two, and one of its tests reads each program.
+    (('crates/apassy-relay/src/server/tunnel/', 'crates/apassy-relay/src/server/smtp_transport.rs',
+      'crates/apassy-relay/src/bin/'), GROUPS),
+    (('crates/apassy-relay/src/',), {MACOS, LINUX, RELAY, NODE, VAULT}),
+    (('crates/apassy-relay/tests/', 'crates/apassy-relay/examples/', 'crates/apassy-relay/scripts/e2e.sh'),
+     {LINUX, RELAY}),
+
+    (('crates/apassy-app/',), {RUST, MACOS, LINUX, RELAY, NODE, VAULT}),
+    (('crates/apassy-mac-core/',), {MACOS}),
+    # Every Rust job compiles the root library.
+    (('src/',), GROUPS - {WORKER, EXTENSION}),
+
+    # apassy-node.service and apassy-team are embedded in the relay, so they are in no rule.
+    (('packaging/linux/build.sh', 'packaging/linux/verify.sh', 'packaging/linux/README.md',
+      'packaging/linux/deb/'), {NODE}),
+    (('packaging/linux/build-vault.sh', 'packaging/linux/build-vault-release.sh',
+      'packaging/linux/install-vault.sh', 'packaging/linux/verify-vault.sh', 'packaging/linux/VAULT.md',
+      'packaging/linux/apassy.desktop', 'packaging/linux/com.wydrox.apassy.json',
+      'packaging/linux/com.wydrox.apassy.policy'), {VAULT}),
+    (('packaging/linux/tarball.sh', 'packaging/linux/NOTICE'), {NODE, VAULT}),
+    # Run by hand on a devbox.
+    (('packaging/linux/acceptance/',), ()),
+)
+
+# The jobs of ci.yml by their effect on mac and ios; a change of ci.yml selects every group.
+# A job in neither list selects both, and so does any change outside the jobs (triggers,
+# permissions, env, concurrency).
 APPLE_JOBS = {
     'mac-app': {MAC},
     'ios-build': {IOS},
@@ -75,6 +175,8 @@ OTHER_JOBS = frozenset({
     'extension', 'extension-browser', 'macos', 'portable', 'linux', 'relay', 'relay-worker',
     'linux-node', 'linux-vault', 'linux-vault-package', 'linux-vault-verify', 'audit', 'tests', 'linux-isolation',
     'release-binaries',
+    # Each builds the tests that other jobs run.
+    'test-build-linux', 'test-build-macos', 'relay-build', 'tests-macos',
     # Manual runs only: no pull request runs them.
     'ios-ui', 'ios-app',
 })
@@ -141,7 +243,7 @@ def needed_jobs(section):
 
 
 def workflow_changes(old, new):
-    """The outputs that a change of ci.yml from `old` to `new` selects."""
+    """The Apple outputs that a change of ci.yml from `old` to `new` selects."""
     old_common, old_jobs = split_workflow(old)
     new_common, new_jobs = split_workflow(new)
     if old_common != new_common:
@@ -161,7 +263,7 @@ def workflow_changes(old, new):
 
 
 def path_changes(path):
-    """The outputs that a change of one file selects; ci.yml is judged separately."""
+    """The Apple outputs that a change of one file selects; ci.yml is judged separately."""
     if within(path, EVERYTHING):
         return ALL
     selected = set()
@@ -177,6 +279,18 @@ def path_changes(path):
     return selected
 
 
+def path_groups(path):
+    """The groups that a change of one file selects: every group for an unknown path."""
+    if path.rsplit('/', 1)[-1] in BUILD_FILES:
+        return GROUPS
+    if ROOT_TEST.fullmatch(path):
+        return ROOT_TEST_GROUPS
+    for inputs, groups in GROUP_RULES:
+        if within(path, inputs):
+            return frozenset(groups)
+    return GROUPS
+
+
 def git(*args):
     return subprocess.run(('git', *args), check=True, stdout=subprocess.PIPE).stdout
 
@@ -187,14 +301,15 @@ def select(base, head):
     # Without renames, a moved file counts at its old and its new path. -z: no quoting.
     output = git('diff', '--name-only', '--no-renames', '--no-relative', '--no-ext-diff', '-z', base, head, '--')
     paths = [name.decode('utf-8', 'surrogateescape') for name in output.split(b'\0') if name]
-    selected = set()
+    selected, groups = set(), set()
     for path in paths:
         selected |= path_changes(path)
+        groups |= path_groups(path)
     if WORKFLOW in paths and selected != ALL:
         # Fails, and so selects everything, when either commit has no ci.yml.
         old, new = (git('cat-file', 'blob', f'{commit}:{WORKFLOW}').decode('utf-8') for commit in (base, head))
         selected |= workflow_changes(old, new)
-    return selected
+    return selected | groups
 
 
 def main(args):
@@ -202,9 +317,11 @@ def main(args):
         base, head = args
         selected = select(base, head)
     except Exception as error:  # Never skip a check because this script failed.
-        print(f'ci_apple_changes: {error!r}; selecting every Apple check', file=sys.stderr)
-        selected = ALL
-    print('\n'.join(f'{name}={"true" if name in selected else "false"}' for name in (MAC, IOS)))
+        print(f'ci_apple_changes: {error!r}; selecting every check', file=sys.stderr)
+        selected = ALL | GROUPS
+    if GROUPS <= selected:
+        selected = selected | {FULL}
+    print('\n'.join(f'{name}={"true" if name in selected else "false"}' for name in (MAC, IOS, *GROUP_ORDER, FULL)))
 
 
 if __name__ == '__main__':
