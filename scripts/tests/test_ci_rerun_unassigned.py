@@ -152,10 +152,15 @@ class WorkflowTests(unittest.TestCase):
         def header(name):
             return text.split(f'\n  {name}:\n')[1].split('    steps:\n')[0]
 
-        self.assertIn('&& !github.event.pull_request.draft\n', header('macos'))
+        for name in ('macos', 'test-build-macos'):
+            self.assertIn('&& !github.event.pull_request.draft &&\n', header(name))
+        # Without its build, tests-macos does not run.
+        self.assertIn("&& needs.test-build-macos.result == 'success'\n", header('tests-macos'))
         self.assertIn("github.event_name != 'pull_request'", header('extension-browser'))
         self.assertIn('runs-on: ubuntu-24.04', header('extension'))
-        self.assertIn('github.event.pull_request.draft && \'["ubuntu-24.04"]\'', header('tests'))
+        for name in ('test-build-linux', 'tests'):
+            self.assertIn('runs-on: ubuntu-24.04', header(name))
+            self.assertNotIn('pull_request.draft', header(name))
 
 
 if __name__ == '__main__':

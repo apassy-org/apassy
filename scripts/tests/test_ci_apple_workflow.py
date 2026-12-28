@@ -20,6 +20,16 @@ RERUN = (ROOT / '.github/workflows/ci-rerun.yml').read_text()
 CORE_STEP = 'Build the iPhone vault core (Simulator and macOS)'
 MAC_BUILD_STEP = 'Build the Mac app static library'
 SHARDS = ['flows', 'rest']
+# The path outputs that only pull requests use, and the jobs that each one selects.
+SELECTED = {
+    'rust': {'test-build-linux', 'test-build-macos', 'tests', 'tests-macos'},
+    'macos': {'macos'}, 'linux': {'linux'}, 'relay': {'relay-build', 'relay'},
+    'worker': {'relay-worker'}, 'node': {'linux-node'},
+    'vault': {'linux-vault', 'linux-vault-package', 'linux-vault-verify'},
+    'isolation': {'linux-isolation'}, 'extension': {'extension'},
+}
+# The jobs that run the tests of an archive, and the job that builds it.
+PRODUCERS = {'tests': 'test-build-linux', 'tests-macos': 'test-build-macos', 'relay': 'relay-build'}
 
 
 def code(text):
@@ -30,11 +40,13 @@ def code(text):
 def evaluate(expression, values):
     """The value of a GitHub expression that uses only these operators and names."""
     expression = ' '.join(expression.split())
-    for name, value in {'always()': True, 'cancelled()': False, **values}.items():
-        expression = expression.replace(name, repr(value))
+    values = {'always()': True, 'cancelled()': False, **values}
+    # The longest name first: `outputs.mac` is also the start of `outputs.macos`.
+    for name in sorted(values, key=len, reverse=True):
+        expression = expression.replace(name, repr(values[name]))
     expression = expression.replace('&&', ' and ').replace('||', ' or ')
     expression = re.sub(r'!(?!=)', ' not ', expression)
-    return eval(expression.strip(), {'__builtins__': {}})  # The text is from this repository.
+    return eval(expression.strip(), {'__builtins__': {}, 'false': False, 'true': True})
 
 
 def condition(job_text):
@@ -44,8 +56,9 @@ def condition(job_text):
 
 
 def context(event, draft=None, mac=False, ios=False, ui=None, capture=None, shots=None, reuse='',
-            result='success'):
-    """`ui`, `capture` and `shots` are the inputs of a manual run; other events have none."""
+            result='success', skip=(), full=True):
+    """`ui`, `capture` and `shots` are the inputs of a manual run; other events have none.
+    `skip` has the names of SELECTED that the change does not need."""
     text = {True: 'true', False: 'false'}
     values = {
         'github.event_name': event, 'github.event.pull_request.draft': draft,
@@ -55,6 +68,8 @@ def context(event, draft=None, mac=False, ios=False, ui=None, capture=None, shot
         'steps.apple-paths.outputs.mac': text[mac], 'steps.apple-paths.outputs.ios': text[ios],
         'needs.reuse-pr.outputs.mac-app-changed': text[mac],
         'needs.reuse-pr.outputs.ios-app-changed': text[ios],
+        'steps.apple-paths.outputs.full': text[full],
+        **{f'needs.reuse-pr.outputs.{name}-changed': text[name not in skip] for name in SELECTED},
     }
     for name in ('cap-macos', 'cap-tests'):
         cap = re.search(rf'^      {name}: \$\{{\{{ (.*) \}}\}}\n', job(CI, 'reuse-pr'), re.M).group(1)
@@ -68,6 +83,8 @@ def all_runs():
         for ios in (True, False):
             yield context('pull_request', draft=False, mac=mac, ios=ios)
             yield context('pull_request', draft=True, mac=mac, ios=ios)
+            for skip in (['rust'], ['macos'], ['rust', 'macos']):
+                yield context('pull_request', draft=False, mac=mac, ios=ios, skip=skip)
             yield context('push', mac=mac, ios=ios)
             yield context('push', mac=mac, ios=ios, reuse='true')
             for ui in (True, False):
@@ -76,15 +93,24 @@ def all_runs():
 
 
 def runs(name, values):
-    """A job runs: its `if` holds, and so does that of the iPhone job before it."""
+    """A job runs: its `if` holds, and so does that of the job before it."""
     text = job(CI, name)
     if name == 'ios-app':
         return runs('ios-ui', values)
+    if name == 'linux-vault-verify':
+        return runs('linux-vault-package', values)
+    if name in PRODUCERS:
+        producer = PRODUCERS[name]
+        result = 'success' if runs(producer, values) else 'skipped'
+        values = {f'needs.{producer}.result': result, **values}
     return bool(evaluate(condition(text), values)) and (name != 'ios-ui' or runs('ios-build', values))
 
 
 def step_runs(step_text, values):
     """The `if` of a step, with or without the expression marks."""
+    folded = re.search(r'^        if: >-\n((?:          .*\n)+?)(?=        \S)', step_text, re.M)
+    if folded:
+        return bool(evaluate(folded.group(1), values))
     found = re.search(r'^        if: (?:\$\{\{ )?(.*?)(?: \}\})?\n', step_text, re.M)
     return not found or bool(evaluate(found.group(1), values))
 
@@ -108,28 +134,30 @@ def field(step_text, name):
     return re.search(rf'^          {re.escape(name)}: (.*)\n', step_text, re.M).group(1)
 
 
-def matrix_groups(values, system):
-    """The concurrency group of each job of the test matrix on one system."""
-    text = job(CI, 'tests')
-    if not evaluate(condition(text), values) or (
-            system == 'macos-15' and values['github.event.pull_request.draft']):
+def matrix_groups(values, name):
+    """The concurrency group of each job of one test matrix."""
+    if not runs(name, values):
         return []
-    excluded = re.findall(r'^          - os: (.*)\n            shard: (.*)\n', text, re.M)
-    return [concurrency_group(text, {**values, 'matrix.os': system, 'matrix.shard': int(shard)}, None)
-            for shard in shards(text) if (system, shard) not in excluded]
+    text = job(CI, name)
+    return [concurrency_group(text, {**values, 'matrix.shard': int(shard)}, f'{name}-{shard}')
+            for shard in shards(text)]
 
 
-def macos_groups(values, ios_stage='ios-ui'):
+def macos_groups(values, ios_stage='ios-ui', test_stage='tests-macos'):
     """How many macOS jobs of a run share each concurrency group.
 
-    ios-ui needs ios-build, so a run has the jobs of one of these stages at a time.
+    ios-ui needs ios-build, and tests-macos needs test-build-macos, so a run has the jobs
+    of one stage of each pair at a time.
     """
     groups = Counter()
     for name in ('extension-browser', 'macos', 'mac-app', 'release-binaries'):
         text = job(CI, name)
         if evaluate(condition(text), values):
             groups[concurrency_group(text, values, name)] += 1
-    groups.update(matrix_groups(values, 'macos-15'))
+    if test_stage == 'tests-macos':
+        groups.update(matrix_groups(values, test_stage))
+    elif runs(test_stage, values):
+        groups[test_stage] += 1
     if runs(ios_stage, values):
         stage = job(CI, ios_stage)
         for shard in shards(stage) if 'matrix:' in stage else ['']:
@@ -140,7 +168,7 @@ def macos_groups(values, ios_stage='ios-ui'):
 class PathTests(unittest.TestCase):
     def outputs(self, event, before=''):
         script = textwrap.dedent(
-            code(step(job(CI, 'reuse-pr'), 'Check for Mac and iPhone app changes')).split('run: |\n')[1])
+            code(step(job(CI, 'reuse-pr'), 'Check which jobs the changes need')).split('run: |\n')[1])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1',
@@ -169,32 +197,36 @@ class PathTests(unittest.TestCase):
 
     def test_an_absent_base_counts_as_a_change_of_everything(self):
         for before in ('', '0' * 40):
-            self.assertEqual(self.outputs('push', before), ['mac=true', 'ios=true'])
+            self.assertEqual(self.outputs('push', before),
+                             [f'{name}=true' for name in ('mac', 'ios', *SELECTED, 'full')])
 
     def test_the_job_passes_the_outputs_on(self):
         text = job(CI, 'reuse-pr')
         self.assertIn('fetch-depth: 2\n', text)
-        for output, name in (('mac-app-changed', 'mac'), ('ios-app-changed', 'ios')):
+        for output, name in (('mac-app-changed', 'mac'), ('ios-app-changed', 'ios'),
+                             *((f'{name}-changed', name) for name in SELECTED)):
             self.assertIn(f'      {output}: ${{{{ steps.apple-paths.outputs.{name} }}}}\n', text)
 
 
 class RunnerLimitTests(unittest.TestCase):
     def test_no_run_asks_for_more_than_five_macos_runners(self):
         for values in all_runs():
-            for stage in ('ios-build', 'ios-ui'):
-                groups = macos_groups(values, stage)
-                with self.subTest(values=values, stage=stage):
-                    self.assertLessEqual(len(groups), 5)
-                    # GitHub cancels a third job of a group.
-                    self.assertLessEqual(max(groups.values(), default=0), 2)
+            for ios_stage in ('ios-build', 'ios-ui'):
+                for test_stage in ('test-build-macos', 'tests-macos'):
+                    groups = macos_groups(values, ios_stage, test_stage)
+                    with self.subTest(values=values, ios_stage=ios_stage, test_stage=test_stage):
+                        self.assertLessEqual(len(groups), 5)
+                        # GitHub cancels a third job of a group.
+                        self.assertLessEqual(max(groups.values(), default=0), 2)
 
     def test_no_macos_job_of_a_pull_request_waits_for_another(self):
         """Both macOS Rust groups run at the same time."""
         for mac in (True, False):
             for ios in (True, False):
                 values = context('pull_request', draft=False, mac=mac, ios=ios)
-                self.assertEqual(set(macos_groups(values, 'ios-build').values()), {1})
-                self.assertEqual(len(set(matrix_groups(values, 'macos-15'))), 2)
+                for test_stage in ('test-build-macos', 'tests-macos'):
+                    self.assertEqual(set(macos_groups(values, 'ios-build', test_stage).values()), {1})
+                self.assertEqual(len(set(matrix_groups(values, 'tests-macos'))), 2)
 
     def test_jobs_wait_only_when_the_run_needs_more_than_five_runners(self):
         for values in all_runs():
@@ -221,19 +253,23 @@ class RunnerLimitTests(unittest.TestCase):
 
     def test_the_count_above_knows_every_macos_job(self):
         names = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
-        self.assertEqual({name for name in names if 'macos-' in code(job(CI, name))},
-                         {'extension-browser', 'macos', 'mac-app', 'ios-build', 'ios-ui', 'tests',
-                          'release-binaries'})
+        self.assertEqual({name for name in names if re.search(r'macos-\d', code(job(CI, name)))},
+                         {'extension-browser', 'macos', 'mac-app', 'ios-build', 'ios-ui', 'test-build-macos',
+                          'tests-macos', 'release-binaries'})
         self.assertNotIn('self-hosted', code(CI))
 
     def test_linux_test_groups_never_wait(self):
         for values in all_runs():
-            groups = matrix_groups(values, 'ubuntu-24.04')
-            expected = 0 if values['needs.reuse-pr.outputs.reuse'] == 'true' else 4
+            groups = matrix_groups(values, 'tests')
+            expected = 4 if runs('test-build-linux', values) else 0
             self.assertEqual((len(groups), len(set(groups))), (expected, expected))
+        # Neither for a macOS runner.
+        for name in ('test-build-linux', 'tests', 'relay-build', 'relay'):
+            self.assertNotRegex(job(CI, name), r'(?m)^    needs: .*macos')
+            self.assertNotIn('    concurrency:\n', job(CI, name))
 
     def test_a_waiting_job_is_never_cancelled_by_the_group(self):
-        for name in ('extension-browser', 'macos', 'mac-app', 'tests', 'release-binaries'):
+        for name in ('extension-browser', 'macos', 'mac-app', 'tests-macos', 'release-binaries'):
             self.assertIn('      cancel-in-progress: false\n', job(CI, name))
 
     def test_a_manual_run_does_not_cancel_the_main_run(self):

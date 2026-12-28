@@ -1,7 +1,8 @@
-"""The Apple job selection of CI, on real git diffs in small temporary repositories."""
+"""The job selection of CI, on real git diffs in small temporary repositories."""
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,8 @@ SPEC.loader.exec_module(changes)
 
 NONE, MAC, IOS, BOTH = set(), {'mac'}, {'ios'}, {'mac', 'ios'}
 ALL = BOTH
+GROUPS = {'rust', 'macos', 'linux', 'relay', 'worker', 'node', 'vault', 'isolation', 'extension'}
+RELAY = 'crates/apassy-relay'
 APP = 'ios/ApassyCompanion'
 KIT = 'ios/ApassyVaultKit/Sources'
 WORKFLOW = '''name: CI
@@ -70,7 +73,8 @@ class PathTests(unittest.TestCase):
     def test_unrelated_files(self):
         self.check(NONE, 'README.md', 'docs/operations/checks.md', 'scripts/check_zbus.py',
                    '.cargo/audit.toml', 'scripts/tests/test_ci_zbus.py', 'site/src/a.astro',
-                   'extension-tests/tests/a.mjs',
+                   'extension-tests/tests/a.mjs', f'{RELAY}/deploy/worker/src/index.ts',
+                   f'{RELAY}/deploy/push-gateway/src/gateway.ts',
                    '.github/workflows/release.yml', 'mac/README.md', 'ios/README.md',
                    'crates/apassy-relay/docs/diagram.svg', 'macros/a.rs', 'Cargo.toml.bak')
 
@@ -81,7 +85,7 @@ class PathTests(unittest.TestCase):
                    'packaging/Info.plist', 'packaging/AppIcon.icns', 'sandbox/apassy-agent-host.sb',
                    'extension/manifest.json', 'tools/basemodel/manifest.json', 'scripts/build-app.sh',
                    'scripts/build-credential-provider.sh', 'scripts/mac-project.sh',
-                   'docs/contracts/mac-core-v1/fixtures/menu.json')
+                   'docs/contracts/mac-core-v1/fixtures/menu.json', f'{RELAY}/deploy/worker/public/share.js')
 
     def test_linux_only_sources(self):
         self.check(NONE, 'src/native/linux.rs', 'src/native/linux/session_bus.rs',
@@ -143,6 +147,109 @@ class PathTests(unittest.TestCase):
             with self.subTest(name=name):
                 path = ROOT / name
                 self.assertTrue(path.is_dir() if name.endswith('/') else path.is_file())
+
+
+class GroupTests(unittest.TestCase):
+    def check(self, expected, *paths):
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(changes.path_groups(path), expected)
+
+    def test_unknown_and_shared_paths_select_every_group(self):
+        self.check(GROUPS, 'new-directory/a.txt', 'notes.md', 'ios/NewKit/A.swift', 'crates/new/src/lib.rs', '-docs',
+                   'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '.config/nextest.toml',
+                   'ios/ApassyCore/Cargo.toml', 'mac/build.rs', 'crates/apassy-mac-core/Cargo.toml',
+                   'crates/apassy-spawn/src/lib.rs', f'{RELAY}/vendor/tiny_http/src/lib.rs', 'release-versions.json',
+                   'tests/fixtures/connect-billing-v1/plans.json', 'tests/common/fake_relay.rs',
+                   'tests/isolation/test_fixture_boundary.py', 'packs/git.json', 'sandbox/apassy-agent-host.sb',
+                   'tools/basemodel/manifest.json', 'licenses/THIRD-PARTY-NOTICES.md', 'LICENSE')
+
+    def test_ci_files(self):
+        self.check(GROUPS, changes.WORKFLOW, 'scripts/ci_apple_changes.py', 'scripts/ci-install-nextest.sh',
+                   'scripts/ci-reuse-pr.py', 'scripts/ci-macos-quality.sh', 'scripts/build-app.sh',
+                   '.github/actions/setup-xcodegen/action.yml')
+        self.check({'rust'}, '.github/workflows/release.yml', 'scripts/ci-ios-app.sh')
+        self.check(NONE, 'scripts/check_zbus.py', 'scripts/tests/test_ci_zbus.py', '.cargo/audit.toml')
+
+    def test_documents(self):
+        self.check(NONE, 'README.md', 'docs/adr/0001.md', 'docs/operations/checks.md', 'site/src/a.astro',
+                   f'{RELAY}/docs/SPEC.md', f'{RELAY}/README.md', 'packaging/linux/acceptance/README.md')
+        self.check({'rust'}, 'docs/contracts/connect-account-v1.md', 'docs/product/plans.md', 'docs/operations/cli.md')
+        self.check({'rust', 'macos'}, 'docs/contracts/mac-core-v1/fixtures/cards.json')
+        self.check({'relay'}, f'{RELAY}/docs/OPERATIONS.md')
+
+    def test_swift(self):
+        self.check(NONE, 'mac/Apassy/MainWindow.swift', 'mac/ApassyMacKit/Package.swift',
+                   f'{APP}/Sources/Models/AppModel.swift', f'{KIT}/ApassyVaultKit/Models.swift')
+        self.check({'rust'}, 'mac/Apassy/main.swift', f'{APP}/Sources/Vault/VaultText.swift',
+                   'ios/ApassyCompanionKit/Tests/ApassyCompanionKitTests/Vectors.swift')
+        self.check({'rust', 'macos'}, 'native/ApassyHelper/Auth.swift', 'native/ApassyNotify/main.swift')
+        self.check(GROUPS, 'native/ApassyBrowserGuard/main.swift')
+
+    def test_rust(self):
+        self.check(GROUPS - {'worker', 'extension'}, 'src/vault/mod.rs', 'src/native/linux.rs')
+        self.check({'rust', 'macos', 'linux', 'vault', 'isolation'}, 'tests/contracts.rs', 'tests/it.rs')
+        self.check({'macos', 'linux', 'relay'}, 'ios/ApassyCore/src/lib.rs')
+        self.check({'macos'}, 'crates/apassy-mac-core/src/ffi.rs')
+        self.check(GROUPS - {'worker', 'extension', 'isolation'}, 'crates/apassy-app/src/owner.rs')
+
+    def test_relay_and_worker(self):
+        self.check({'macos', 'linux', 'relay', 'node', 'vault'}, f'{RELAY}/src/server/links.rs')
+        self.check(GROUPS, f'{RELAY}/src/server/tunnel/ws.rs', f'{RELAY}/src/server/smtp_transport.rs',
+                   f'{RELAY}/src/bin/apassy-team.rs', f'{RELAY}/deploy/worker/public/install.sh', f'{RELAY}/Dockerfile')
+        self.check({'linux', 'relay'}, f'{RELAY}/tests/e2e.rs', f'{RELAY}/scripts/e2e.sh')
+        self.check({'worker'}, f'{RELAY}/deploy/worker/src/index.ts', f'{RELAY}/deploy/worker/package-lock.json',
+                   f'{RELAY}/deploy/push-gateway/src/gateway.ts')
+        self.check({'rust', 'worker'}, f'{RELAY}/deploy/worker/src/apns.ts')
+
+    def test_extension(self):
+        self.check({'rust', 'vault', 'extension'}, 'extension/background.js', 'extension/manifest.json')
+        self.check({'extension'}, 'extension-tests/fixtures/login-journey/save.unit.mjs')
+        self.check({'vault', 'extension'}, 'extension-tests/fixtures/passkey-rp/core-checks.mjs',
+                   'extension-tests/package-lock.json')
+
+    def test_linux_packages(self):
+        self.check({'node'}, 'packaging/linux/build.sh', 'packaging/linux/deb/postinst')
+        self.check({'vault'}, 'packaging/linux/build-vault.sh', 'packaging/linux/VAULT.md')
+        self.check({'node', 'vault'}, 'packaging/linux/tarball.sh')
+        self.check(GROUPS, 'packaging/linux/apassy-team', 'packaging/linux/apassy-node.service',
+                   'packaging/linux/new.sh')
+
+    def test_each_rule_names_known_groups_and_existing_paths(self):
+        for inputs, groups in changes.GROUP_RULES:
+            self.assertLessEqual(set(groups), GROUPS)
+            self.assertIsInstance(inputs, tuple)
+            for name in inputs:
+                with self.subTest(name=name):
+                    path = ROOT / name
+                    self.assertTrue(path.is_dir() if name.endswith('/') else path.is_file())
+
+    def test_files_that_rust_names_select_the_tests_that_read_them(self):
+        """A new include_str! of a document or a Swift file must get a rule.
+
+        Finds only whole paths in one string literal, not paths that code puts together.
+        """
+        owners = (('src', 'rust'), ('tests', 'rust'), (f'{RELAY}/src', 'relay'), (f'{RELAY}/tests', 'relay'),
+                  ('crates/apassy-app', 'relay'), ('crates/apassy-mac-core/src', 'macos'),
+                  ('crates/apassy-mac-core/tests', 'macos'), ('ios/ApassyCore/src', 'relay'),
+                  ('ios/ApassyCore/tests', 'relay'))
+        literal = re.compile(r'"/?((?:\.\./)*[\w.-]+(?:/[\w.+-]+)+)"')
+        found = set()
+        for directory, group in owners:
+            package = ROOT if directory in ('src', 'tests') else ROOT.joinpath(*directory.split('/')[:2])
+            for source in sorted((ROOT / directory).rglob('*.rs')):
+                for name in literal.findall(source.read_text(encoding='utf-8')):
+                    for base in (source.parent, package):
+                        target = Path(os.path.normpath(base / name))
+                        if not target.is_file() or ROOT not in target.parents:
+                            continue
+                        path = target.relative_to(ROOT).as_posix()
+                        found.add(path)
+                        with self.subTest(source=source.relative_to(ROOT).as_posix(), path=path):
+                            self.assertIn(group, changes.path_groups(path))
+        # The search itself works.
+        self.assertLessEqual({'docs/operations/cli.md', 'docs/product/plans.md', 'mac/Apassy/main.swift',
+                              f'{RELAY}/deploy/worker/src/apns.ts', f'{RELAY}/docs/OPERATIONS.md'}, found)
 
 
 class WorkflowTests(unittest.TestCase):
@@ -255,23 +362,25 @@ class GitTests(unittest.TestCase):
         self.git('add', '-A')
         self.git('commit', '-q', '-m', 'change')
 
-    def check(self, expected, *args, cwd=None):
-        """The two literal lines, and status 0 in every case."""
+    def check(self, expected, *args, groups=NONE, cwd=None):
+        """The literal lines in their order, and status 0 in every case."""
         result = subprocess.run((sys.executable, str(SCRIPT), *(args or ('HEAD^1', 'HEAD'))), env=self.env,
                                 cwd=cwd or self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        lines = ''.join(f'{name}={str(name in expected).lower()}\n' for name in ('mac', 'ios'))
+        selected = expected | groups | ({'full'} if groups == GROUPS else set())
+        lines = ''.join(f'{name}={str(name in selected).lower()}\n' for name in (
+            'mac', 'ios', 'rust', 'macos', 'linux', 'relay', 'worker', 'node', 'vault', 'isolation', 'extension', 'full'))
         self.assertEqual(result.stdout, lines, result.stderr)
         return result.stderr
 
     def test_audit_only_pull_request(self):
-        """PR #295: the audit job, its script and its test start no Apple app."""
+        """PR #295: the audit job, its script and its test start no Apple app. ci.yml starts each group."""
         self.write(changes.WORKFLOW, WORKFLOW.replace('cargo audit', 'cargo audit --deny warnings'))
         self.write('.cargo/audit.toml', '[advisories]\n')
         self.write('scripts/check_zbus.py', 'print(2)\n')
         self.write('scripts/tests/test_ci_zbus.py', 'print(3)\n')
         self.commit()
-        self.assertEqual(self.check(NONE), '')
+        self.assertEqual(self.check(NONE, groups=GROUPS), '')
 
     def test_merge_commit_holds_the_whole_pull_request(self):
         main = self.git('rev-parse', '--abbrev-ref', 'HEAD')
@@ -296,6 +405,25 @@ class GitTests(unittest.TestCase):
         self.git('config', 'diff.renames', 'true')
         self.check(IOS)
 
+    def test_groups_of_a_pull_request_add_up(self):
+        self.write(f'{RELAY}/deploy/worker/src/index.ts', 'x\n')
+        self.write('extension-tests/tests/a.spec.mjs', 'x\n')
+        self.write('docs/a.md', 'x\n')
+        self.commit()
+        self.check(NONE, groups={'worker', 'extension'})
+        # A move out of a component still runs its tests, and so does a deletion.
+        self.git('mv', f'{RELAY}/deploy/worker/src/index.ts', 'docs/index.ts')
+        self.commit()
+        self.check(NONE, groups={'worker'})
+        (self.repo / 'extension-tests/tests/a.spec.mjs').unlink()
+        self.commit()
+        self.check(NONE, groups={'extension'})
+        # One unknown path is enough for everything.
+        self.write('docs/a.md', 'y\n')
+        self.write('unknown/a', 'x\n')
+        self.commit()
+        self.check(NONE, groups=GROUPS)
+
     def test_unusual_file_names(self):
         for name in ('mac/new\nline.swift', 'mac/tab\t"quote".swift', 'mac/zażółć 🍏.swift', 'mac/ -- .swift'):
             with self.subTest(name=name):
@@ -304,9 +432,11 @@ class GitTests(unittest.TestCase):
                 self.check(MAC)
         # A name that only contains an Apple path, also after a line break.
         self.write('docs/x\nmac/a.swift', 'x\n')
-        self.write('-docs', 'x\n')
         self.commit()
         self.check(NONE)
+        self.write('-docs', 'x\n')
+        self.commit()
+        self.check(NONE, groups=GROUPS)
 
     def test_run_from_a_subdirectory(self):
         self.write(f'{APP}/Sources/Models/A.swift', 'x\n')
@@ -317,15 +447,15 @@ class GitTests(unittest.TestCase):
     def test_every_error_selects_everything(self):
         for args in (('', 'HEAD'), ('0' * 40, 'HEAD'), ('missing', 'HEAD'), ('--help', 'HEAD'), ('HEAD',)):
             with self.subTest(args=args):
-                self.assertIn('selecting every Apple check', self.check(ALL, *args))
+                self.assertIn('selecting every check', self.check(ALL, *args, groups=GROUPS))
         self.git('rm', '-q', changes.WORKFLOW)
         self.commit()
-        self.assertIn('selecting every Apple check', self.check(ALL))
+        self.assertIn('selecting every check', self.check(ALL, groups=GROUPS))
 
     def test_ambiguous_workflow_selects_everything(self):
         self.write(changes.WORKFLOW, WORKFLOW.replace('- run: cargo audit', '- *shared'))
         self.commit()
-        self.assertIn('Ambiguous', self.check(ALL))
+        self.assertIn('Ambiguous', self.check(ALL, groups=GROUPS))
 
     def test_no_change(self):
         self.check(NONE, 'HEAD', 'HEAD')
