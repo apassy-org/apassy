@@ -30,11 +30,11 @@
 
 - Open each pull request as a draft (`gh pr create --draft`) and keep it a draft
   while you still push fixes. Mark it ready (`gh pr ready`) when the work is
-  complete. That runs all PR checks selected for the changed components,
-  including the macOS test groups when relevant.
-- A draft run skips `macos`, `test-build-macos` and `tests-macos` because macOS
-  runners are scarce. A green draft run is not a green PR: merge only after the
-  run of the ready PR succeeds.
+  complete. A ready PR adds focused native Rust checks in `macos` when needed.
+  Merge only after the ready run succeeds.
+- Both draft and ready PRs build the affected Apple apps. Linux runs the
+  selected Rust suites. The full macOS quality checks and both macOS Rust
+  test groups run on `main` and in manual CI runs, even after a green PR.
 - Pull requests skip iPhone and browser UI tests. Before a release, run CI
   manually on the release candidate with `ios_ui` selected. See
   `docs/operations/xcode-cloud.md` for screenshots and Apple Watch coverage.

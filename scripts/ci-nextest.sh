@@ -14,6 +14,9 @@
 # suite, commit, platform, workspace path, and nextest version. `run` stops before the
 # first test when one of them differs. The receipt finds mistakes, not attacks: use
 # only an archive that the same workflow run made.
+#
+# Every run executes the whole suite. A pull request makes no archive on macOS:
+# scripts/ci-macos-pr.sh runs its macOS tests.
 set -euo pipefail
 
 fail() {
@@ -25,55 +28,6 @@ usage() {
   echo "usage: ci-nextest.sh archive SUITE PATH | run SUITE PATH INDEX COUNT" >&2
   exit 2
 }
-
-# Tests that a macOS runner leaves out in a pull request, because the Linux slices of
-# the same pull request run them. Each one is a pure function of its input or of files
-# in the repository: no platform code, process, network, clock, vault, or cryptography.
-# The names are exact, so a new test runs on both systems until someone adds it here.
-# Keep out each test that protects secrets. scripts/tests/test_ci_nextest.py checks
-# that each name exists and that its file has no platform code.
-PORTABLE_ROOT_TESTS=(
-  action_kind::commands_are_classified_by_hard_rules
-  action_kind::unknown_commands_are_never_read
-  action_kind::analysis_can_only_raise_the_kind
-  action_kind::names_round_trip_and_the_more_dangerous_kind_wins
-  action_kind::only_a_certain_read_is_a_read
-  action_kind::neutral_flags_keep_a_read_and_other_flags_raise_it
-  action_kind::git_path_global_options_keep_read_classification_precise
-  action_kind::git_path_global_options_do_not_hide_writes_or_code_execution
-  action_kind::git_path_global_options_do_not_hide_shell_marks_or_output_files
-  action_kind::the_fallback_is_never_certain
-  action_kind::a_rule_gives_a_certain_kind
-  action_kind::the_analysis_can_make_a_certain_kind_uncertain
-  action_kind::printing_the_environment_is_never_a_read
-  analysis_replay::analysis_matches_golden_replay
-  contracts::frozen_ui_types_use_snake_case_and_version_one
-  contracts::credential_metadata_accepts_five_kinds_without_secrets
-  contracts::credential_metadata_rejects_unknown_fields_invalid_ids_and_zero_versions
-  contracts::rule_draft_accepts_covered_clauses_and_unresolved_issues
-  contracts::rule_draft_rejects_uncovered_and_mismatched_clauses
-  contracts::rule_draft_enforces_clause_count_usage_limit_and_issue_detail_bounds
-  contracts::activation_requires_matching_confirmation_and_resolved_clauses
-  contracts::agent_request_accepts_named_operations_and_registered_destinations
-  contracts::agent_request_rejects_urls_sql_credentials_and_conversation
-  contracts::agent_request_rejects_unsupported_kinds_and_invalid_bounds
-  contracts::canonical_request_json_is_deterministic_and_is_not_a_digest
-  contracts::bound_digest_rejects_invalid_lengths_and_does_not_hash
-  contracts::event_and_decision_envelopes_are_bounded
-  detect::every_pack_prefix_names_its_provider_variable_and_hosts
-  detect::a_key_gets_the_title_and_line_of_the_mockup
-  detect::a_stripe_test_key_is_a_development_key
-  detect::a_value_without_a_signal_is_a_custom_credential_with_default_sources
-  detect::a_dotenv_file_gives_one_item_for_each_line
-  detect::a_single_key_value_line_is_one_entry
-  detect::a_postgres_url_is_split_into_fields
-  detect::mongodb_srv_redis_and_amqp_urls
-  detect::an_otpauth_link_is_a_one_time_password
-  detect::the_suggestion_form_lists_the_signal_fields
-  detect::a_short_key_with_equals_is_a_raw_value_not_a_key_value_line
-  detect::a_single_line_is_key_value_for_a_variable_style_key_a_provider_variable_or_export
-  detect::a_multi_line_dotenv_takes_lowercase_keys_and_needs_every_line_to_be_an_assignment
-)
 
 [[ $# -ge 1 ]] || usage
 mode="$1"
@@ -177,13 +131,5 @@ done
 
 arguments=(--profile ci --binaries-metadata "$binaries" --cargo-metadata "$metadata"
   --target-dir-remap "$root/target" --partition "slice:$index/$count")
-if [[ "$suite" == root && "$platform" == Darwin-* && "${GITHUB_EVENT_NAME:-}" == pull_request ]]; then
-  names=""
-  for name in "${PORTABLE_ROOT_TESTS[@]}"; do
-    names+="${names:+ | }test(=$name)"
-  done
-  arguments+=(-E "not (binary_id(=apassy::it) & ($names))")
-  echo "Pull request on macOS: ${#PORTABLE_ROOT_TESTS[@]} portable tests run only in the Linux slices."
-fi
 
 exec cargo nextest run "${arguments[@]}"

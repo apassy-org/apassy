@@ -161,7 +161,13 @@ phase_core() {
     cargo fetch --locked
     # Offline after the locked fetch, so the build uses exactly Cargo.lock. The dev profile is
     # enough here: the UI tests use the preview vault. The macOS slice is for swift test.
-    CARGO_NET_OFFLINE=true APASSY_CORE_PROFILE=dev bash scripts/build-ios-core.sh sim mac
+    local options=()
+    # The models phase does not run CoreMultiVaultQuestionsTests, the only user of this example.
+    if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
+        options=(--without-questions-macs)
+    fi
+    CARGO_NET_OFFLINE=true APASSY_CORE_PROFILE=dev \
+        bash scripts/build-ios-core.sh ${options[@]+"${options[@]}"} sim mac
 }
 
 phase_models() {

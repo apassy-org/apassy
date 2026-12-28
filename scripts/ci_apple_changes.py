@@ -6,9 +6,9 @@
 Prints one line for each output, always in this order, each `true` or `false`:
 
     mac=        the job mac-app: the Swift Mac app and the Rust code that it links
-    ios=        ios-build of a pull request: core, model and bridge tests, and the app build
-    rust=       the tests of the root package, on Linux and macOS
-    macos=      macos: quality checks, the Mac app C interface, the Watch core
+    ios=        ios-build: core, model and bridge tests, and the app build
+    rust=       the tests of the root package on Linux, and its part of the job macos
+    macos=      the native part of the job macos: the Mac app C interface, the Watch core
     linux=      linux: Clippy, doc tests, rule packs
     relay=      relay: tests of the relay, the iPhone core and the app crate, and e2e.sh
     worker=     relay-worker: the edge Worker and the push gateway
@@ -17,10 +17,11 @@ Prints one line for each output, always in this order, each `true` or `false`:
     isolation=  linux-isolation
     extension=  extension: the Node tests of the browser extension
     full=       every group from rust to extension is true. Only then can a ready pull
-                request record evidence that main reuses
+                request record evidence, and main reuses it for the Linux jobs only
 
 The jobs portable and audit always run, so no output names them. The iPhone UI tests and
-pictures are for manual runs only, so no change selects them.
+pictures are for manual runs only, so no change selects them. Main and manual runs do every
+macOS job whatever this script prints: the outputs limit pull requests only.
 
 mac and ios list their inputs. The groups work the other way: GROUP_RULES lists the paths
 that need fewer groups, and any other path selects every group. Every doubt selects
@@ -44,8 +45,9 @@ GROUPS = frozenset(GROUP_ORDER)
 
 # In each path list, a name that ends with "/" is a directory; any other name is one file.
 
-# This script, and the action that makes both Xcode projects.
-EVERYTHING = ('scripts/ci_apple_changes.py', '.github/actions/setup-xcodegen/')
+# This script, and the actions that make both Xcode projects and restore both app builds.
+EVERYTHING = ('scripts/ci_apple_changes.py', '.github/actions/setup-xcodegen/',
+              '.github/actions/apple-build-cache/')
 
 # Both apps build from the one Cargo workspace. A dependency that only Linux names can
 # still move a shared version in Cargo.lock (rustix did, for the iPhone build), so the
@@ -176,7 +178,9 @@ OTHER_JOBS = frozenset({
     'linux-node', 'linux-vault', 'linux-vault-package', 'linux-vault-verify', 'audit', 'tests', 'linux-isolation',
     'release-binaries',
     # Each builds the tests that other jobs run.
-    'test-build-linux', 'test-build-macos', 'relay-build', 'tests-macos',
+    'test-build-linux', 'relay-build',
+    # Main and manual runs only.
+    'test-build-macos', 'tests-macos',
     # Manual runs only: no pull request runs them.
     'ios-ui', 'ios-app',
 })

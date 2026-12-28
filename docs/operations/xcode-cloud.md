@@ -7,7 +7,7 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 
 | What | GitHub CI, iPhone checks | Xcode Cloud, `Apassy iOS tests` |
 | --- | --- | --- |
-| Starts on | Relevant pull requests, including drafts, or a manual run with `ios_ui` or `ios_scenes` | Manual branch builds only |
+| Starts on | Relevant pull requests including drafts, CI pushes to `main` and manual CI runs | Manual branch builds only |
 | Tools | Xcode 26.6, iOS 26 Simulator SDK | Xcode 27, one iPhone 17 Simulator with the latest iOS |
 | iPhone app, AutoFill and notification extensions | Compiled from a temporary project | Compiled from the committed project |
 | UI tests | Manual runs only, on two separate Macs | Manual runs only |
@@ -18,10 +18,15 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 ## GitHub Actions
 
 `scripts/ci-ios-app.sh` generates `ApassyCompanionCI` from the XcodeGen spec. It omits
-the two watch targets because the runner lacks the watchOS 27 SDK. On a pull
-request, `ios-build` builds the vault core, runs the model and bridge tests,
+the two watch targets because the runner lacks the watchOS 27 SDK. By default,
+`ios-build` prepares the vault core, runs the model and bridge tests,
 and compiles the app and its extensions for a generic arm64 Simulator destination.
 It does not boot a Simulator, compile UI tests or upload a test build.
+
+The PR bridge checks select `PreviewMultiVaultTests`, `CoreMultiVaultTests` and
+`CoreSharingTests`. They do not use the `questions_macs` fixture, so the PR
+build skips that example. The full core build on `main` and manual runs still
+prepares it for `CoreMultiVaultQuestionsTests`.
 
 For a release candidate or an on-demand UI check, open **Actions → CI → Run workflow**
 and select the branch. Choose `ios_ui` for all UI tests or `ios_scenes` to include

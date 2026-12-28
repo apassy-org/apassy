@@ -15,15 +15,19 @@ from test_ci_release_workflow import job, step
 
 ROOT = Path(__file__).parents[2]
 CI = (ROOT / '.github/workflows/ci.yml').read_text()
-CACHE = (ROOT / '.github/workflows/ci-ios-cache.yml').read_text()
 RERUN = (ROOT / '.github/workflows/ci-rerun.yml').read_text()
 CORE_STEP = 'Build the iPhone vault core (Simulator and macOS)'
 MAC_BUILD_STEP = 'Build the Mac app static library'
 SHARDS = ['flows', 'rest']
-# The path outputs that only pull requests use, and the jobs that each one selects.
+MAIN_ONLY_SAVE = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+# Every macOS job outside the UI tests: main and manual runs always run all of them.
+FULL_MACOS = {'extension-browser', 'macos', 'mac-app', 'ios-build', 'test-build-macos', 'tests-macos',
+              'release-binaries'}
+# The path outputs that only pull requests use, and the jobs that each one alone selects.
+# The job macos needs `rust` or `macos`, so neither output alone can skip it.
 SELECTED = {
-    'rust': {'test-build-linux', 'test-build-macos', 'tests', 'tests-macos'},
-    'macos': {'macos'}, 'linux': {'linux'}, 'relay': {'relay-build', 'relay'},
+    'rust': {'test-build-linux', 'tests'},
+    'macos': set(), 'linux': {'linux'}, 'relay': {'relay-build', 'relay'},
     'worker': {'relay-worker'}, 'node': {'linux-node'},
     'vault': {'linux-vault', 'linux-vault-package', 'linux-vault-verify'},
     'isolation': {'linux-isolation'}, 'extension': {'extension'},
@@ -71,9 +75,6 @@ def context(event, draft=None, mac=False, ios=False, ui=None, capture=None, shot
         'steps.apple-paths.outputs.full': text[full],
         **{f'needs.reuse-pr.outputs.{name}-changed': text[name not in skip] for name in SELECTED},
     }
-    for name in ('cap-macos', 'cap-tests'):
-        cap = re.search(rf'^      {name}: \$\{{\{{ (.*) \}}\}}\n', job(CI, 'reuse-pr'), re.M).group(1)
-        values[f'needs.reuse-pr.outputs.{name}'] = text[bool(evaluate(cap, values))]
     return values
 
 
@@ -87,6 +88,9 @@ def all_runs():
                 yield context('pull_request', draft=False, mac=mac, ios=ios, skip=skip)
             yield context('push', mac=mac, ios=ios)
             yield context('push', mac=mac, ios=ios, reuse='true')
+            for event in ('pull_request', 'push'):
+                yield context(event, draft=False if event == 'pull_request' else None, mac=mac, ios=ios,
+                              result='failure')
             for ui in (True, False):
                 for capture in (True, False):
                     yield context('workflow_dispatch', mac=mac, ios=ios, ui=ui, capture=capture)
@@ -113,6 +117,11 @@ def step_runs(step_text, values):
         return bool(evaluate(folded.group(1), values))
     found = re.search(r'^        if: (?:\$\{\{ )?(.*?)(?: \}\})?\n', step_text, re.M)
     return not found or bool(evaluate(found.group(1), values))
+
+
+def step_names(job_text):
+    """The names of the steps of a job, in their order. An action without a name is not in it."""
+    return re.findall(r'^      - name: (.*)\n', job_text, re.M)
 
 
 def concurrency_group(job_text, values, default):
@@ -219,34 +228,49 @@ class RunnerLimitTests(unittest.TestCase):
                         # GitHub cancels a third job of a group.
                         self.assertLessEqual(max(groups.values(), default=0), 2)
 
-    def test_no_macos_job_of_a_pull_request_waits_for_another(self):
-        """Both macOS Rust groups run at the same time."""
-        for mac in (True, False):
-            for ios in (True, False):
-                values = context('pull_request', draft=False, mac=mac, ios=ios)
+    def test_a_pull_request_uses_at_most_three_macos_runners_and_none_waits(self):
+        for values in all_runs():
+            if values['github.event_name'] != 'pull_request':
+                continue
+            for ios_stage in ('ios-build', 'ios-ui'):
                 for test_stage in ('test-build-macos', 'tests-macos'):
-                    self.assertEqual(set(macos_groups(values, 'ios-build', test_stage).values()), {1})
-                self.assertEqual(len(set(matrix_groups(values, 'tests-macos'))), 2)
+                    groups = macos_groups(values, ios_stage, test_stage)
+                    with self.subTest(values=values, ios_stage=ios_stage, test_stage=test_stage):
+                        self.assertLessEqual(len(groups), 3)
+                        self.assertLessEqual(set(groups.values()), {1})
+
+    def test_the_macos_test_groups_wait_only_for_the_iphone_ui_tests(self):
+        for values, expected in ((context('push'), 2), (context('push', reuse='true'), 2),
+                                 (context('workflow_dispatch', ui=False, capture=False), 2),
+                                 (context('workflow_dispatch', ui=True, capture=False), 1),
+                                 (context('workflow_dispatch', ui=False, capture=True), 1)):
+            with self.subTest(values=values):
+                groups = matrix_groups(values, 'tests-macos')
+                self.assertEqual((len(groups), len(set(groups))), (2, expected))
 
     def test_jobs_wait_only_when_the_run_needs_more_than_five_runners(self):
         for values in all_runs():
-            groups = macos_groups(values)
+            # The stage with the most jobs: without UI tests, the iPhone jobs end with ios-build.
+            groups = macos_groups(values, 'ios-ui' if runs('ios-ui', values) else 'ios-build')
             with self.subTest(values=values):
                 self.assertEqual(len(groups), min(5, sum(groups.values())))
 
     def test_the_number_of_macos_jobs_of_each_run(self):
         for values, expected in (
-                (context('pull_request', draft=False, mac=True, ios=True), 5),
-                (context('pull_request', draft=False, ios=True), 4),
-                (context('pull_request', draft=False, mac=True), 4),
-                (context('pull_request', draft=False), 3),
+                (context('pull_request', draft=False, mac=True, ios=True), 3),
+                (context('pull_request', draft=False, ios=True), 2),
+                (context('pull_request', draft=False, mac=True), 2),
+                (context('pull_request', draft=False), 1),
+                (context('pull_request', draft=False, mac=True, ios=True, skip=['rust', 'macos']), 2),
+                (context('pull_request', draft=False, skip=['rust', 'macos']), 0),
                 (context('pull_request', draft=True, mac=True, ios=True), 2),
-                (context('push', mac=True, ios=True), 6),
-                (context('push', mac=True, ios=True, reuse='true'), 2),
-                (context('workflow_dispatch', ui=False, capture=False), 5),
-                (context('workflow_dispatch', ui=True, capture=False), 7),
-                (context('workflow_dispatch', ui=False, capture=True), 7),
-                (context('workflow_dispatch', mac=True, ui=True, capture=False), 8)):
+                (context('pull_request', draft=True), 0),
+                (context('push', mac=True, ios=True), 7),
+                (context('push'), 7),
+                (context('push', reuse='true'), 7),
+                (context('workflow_dispatch', ui=False, capture=False), 7),
+                (context('workflow_dispatch', ui=True, capture=False), 8),
+                (context('workflow_dispatch', ui=False, capture=True), 8)):
             with self.subTest(values=values):
                 self.assertEqual(max(sum(macos_groups(values, stage).values())
                                      for stage in ('ios-build', 'ios-ui')), expected)
@@ -254,8 +278,7 @@ class RunnerLimitTests(unittest.TestCase):
     def test_the_count_above_knows_every_macos_job(self):
         names = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
         self.assertEqual({name for name in names if re.search(r'macos-\d', code(job(CI, name)))},
-                         {'extension-browser', 'macos', 'mac-app', 'ios-build', 'ios-ui', 'test-build-macos',
-                          'tests-macos', 'release-binaries'})
+                         FULL_MACOS | {'ios-ui'})
         self.assertNotIn('self-hosted', code(CI))
 
     def test_linux_test_groups_never_wait(self):
@@ -331,20 +354,115 @@ class NoUiTestsOnPullRequestsTests(unittest.TestCase):
         self.assertEqual((inputs.count('type: boolean'), inputs.count('default: false')), (3, 3))
 
 
-class MacCoreTests(unittest.TestCase):
-    def test_exactly_one_job_builds_the_debug_core(self):
-        text = step(job(CI, 'macos'), MAC_BUILD_STEP)
-        build = re.search(r'^        if: (.*)\n', text, re.M).group(1)
-        self.assertIn('run: scripts/build-mac-core.sh debug\n', text)
-        self.assertIn('scripts/build-mac-core.sh debug\n', step(job(CI, 'mac-app'), MAC_BUILD_STEP))
-        for mac in (True, False):
-            values = context('pull_request', draft=False, mac=mac)
-            self.assertNotEqual(evaluate(build, values), evaluate(condition(job(CI, 'mac-app')), values))
-        # A failed reuse-pr skips mac-app, whatever its outputs say.
-        self.assertTrue(evaluate(build, context('pull_request', draft=False, mac=True, result='failure')))
+class MacosJobTests(unittest.TestCase):
+    """One short native job in a ready pull request; every macOS check on main."""
 
-    def test_the_rust_checks_of_the_core_always_run(self):
-        self.assertNotIn('        if:', step(job(CI, 'macos'), 'Lint and test the Mac app C interface'))
+    # Both kinds of run prepare the job in the same way.
+    SETUP = ['Check out the repository', 'Install Rust 1.97.0', 'Cache Rust dependencies',
+             'Install cargo-nextest 0.9.150', 'Fetch Cargo dependencies']
+    PULL_REQUEST = ['Restore the Rust test dependencies', 'Run the macOS checks of a pull request']
+    MAIN = ['Run shared macOS Rust and Swift quality checks', 'Check Host without desktop dependencies',
+            'Lint and test the suspended helper start', 'Test the Watch core with CommonCrypto',
+            'Lint and test the Mac app C interface']
+
+    def setUp(self):
+        self.macos, self.mac_app = job(CI, 'macos'), job(CI, 'mac-app')
+
+    def test_no_pull_request_result_skips_a_macos_job_on_main(self):
+        # Green evidence, no change to either app, nothing selected, or a failed lookup.
+        for event, inputs in (('push', {}), ('workflow_dispatch', {'ui': False, 'capture': False}),
+                              ('workflow_dispatch', {'ui': True, 'capture': False})):
+            for reuse in ('true', 'false', ''):
+                for result in ('success', 'failure'):
+                    for changed in (True, False):
+                        values = context(event, mac=changed, ios=changed, reuse=reuse, result=result,
+                                         skip=() if changed else SELECTED, full=changed, **inputs)
+                        with self.subTest(values=values):
+                            self.assertEqual({name for name in FULL_MACOS if not runs(name, values)}, set())
+        for name in FULL_MACOS:
+            self.assertNotIn('outputs.reuse', code(job(CI, name)))
+
+    def test_a_pull_request_runs_one_native_job_and_no_full_matrix(self):
+        for skip, needed in (((), True), (['rust'], True), (['macos'], True), (['rust', 'macos'], False)):
+            for draft in (True, False):
+                values = context('pull_request', draft=draft, skip=skip)
+                with self.subTest(skip=skip, draft=draft):
+                    self.assertEqual({name for name in FULL_MACOS if runs(name, values)},
+                                     {'macos'} if needed and not draft else set())
+        self.assertIn('    runs-on: macos-15\n', self.macos)
+        self.assertNotIn('matrix', code(self.macos))
+
+    def test_each_affected_app_is_checked_in_drafts_too(self):
+        for draft in (True, False):
+            for mac in (True, False):
+                for ios in (True, False):
+                    values = context('pull_request', draft=draft, mac=mac, ios=ios)
+                    self.assertEqual((runs('mac-app', values), runs('ios-build', values)), (mac, ios))
+
+    def test_a_missing_answer_or_a_failed_lookup_checks_both_apps(self):
+        for draft in (True, False):
+            for result in ('success', 'failure'):
+                values = context('pull_request', draft=draft, result=result)
+                values.update({f'needs.reuse-pr.outputs.{name}-app-changed': '' for name in ('mac', 'ios')})
+                for name in ('mac-app', 'ios-build'):
+                    self.assertTrue(runs(name, values), name)
+
+    def test_a_cancelled_run_starts_no_macos_job(self):
+        for event, draft in (('pull_request', False), ('push', None), ('workflow_dispatch', None)):
+            values = {**context(event, draft=draft, mac=True, ios=True), 'cancelled()': True}
+            for name in FULL_MACOS - {'release-binaries', 'tests-macos'}:
+                self.assertFalse(evaluate(condition(job(CI, name)), values), name)
+
+    def test_the_steps_of_a_pull_request_and_of_main(self):
+        names = step_names(self.macos)
+        self.assertEqual(sorted(names), sorted(self.SETUP + self.PULL_REQUEST + self.MAIN))
+        for values, expected in (
+                (context('pull_request', draft=False), self.SETUP + self.PULL_REQUEST),
+                (context('push'), self.SETUP + self.MAIN),
+                (context('push', reuse='true', skip=SELECTED), self.SETUP + self.MAIN),
+                (context('push', result='failure'), self.SETUP + self.MAIN),
+                (context('workflow_dispatch', ui=False, capture=False), self.SETUP + self.MAIN),
+                (context('workflow_dispatch', ui=True, capture=False), self.SETUP + self.MAIN)):
+            with self.subTest(values=values):
+                self.assertEqual({name for name in names if step_runs(step(self.macos, name), values)}, set(expected))
+        self.assertIn('run: bash scripts/ci-macos-quality.sh\n', step(self.macos, self.MAIN[0]))
+        self.assertNotIn('continue-on-error', self.macos)
+
+    def test_the_pull_request_script_gets_both_selections(self):
+        check = step(self.macos, 'Run the macOS checks of a pull request')
+        self.assertIn('        run: bash scripts/ci-macos-pr.sh\n', check)
+        self.assertEqual(CI.count('scripts/ci-macos-pr.sh\n'), 1)
+        # The script finds the changed files between the merge commit and its parents.
+        self.assertEqual(field(step(self.macos, 'Check out the repository'), 'fetch-depth'), '2')
+        # An absent answer counts as a change.
+        for rust in ('true', 'false', ''):
+            for macos in ('true', 'false', ''):
+                values = {**context('pull_request', draft=False), 'needs.reuse-pr.outputs.rust-changed': rust,
+                          'needs.reuse-pr.outputs.macos-changed': macos}
+                passed = [evaluate(field(check, name)[len('${{ '):-len(' }}')], values)
+                          for name in ('APASSY_PR_ROOT', 'APASSY_PR_MACOS')]
+                with self.subTest(rust=rust, macos=macos):
+                    self.assertEqual(passed, [rust != 'false', macos != 'false'])
+                    # The job never starts with nothing to check.
+                    self.assertEqual(runs('macos', values), any(passed))
+
+    def test_the_mac_app_job_always_builds_and_tests(self):
+        for name in (MAC_BUILD_STEP, 'Test ApassyMacKit', 'Build Apassy Next (Debug)',
+                     'Test the Swift to Rust connection'):
+            self.assertNotIn('        if:', step(self.mac_app, name))
+        self.assertIn('scripts/build-mac-core.sh debug\n', step(self.mac_app, MAC_BUILD_STEP))
+        self.assertIn('run: swift test --package-path mac/ApassyMacKit\n', step(self.mac_app, 'Test ApassyMacKit'))
+        self.assertNotIn('continue-on-error', self.mac_app)
+
+    def test_only_a_pull_request_with_the_core_of_main_skips_the_relink_check(self):
+        relink = step(self.mac_app, 'Check that a Rust change links Apassy Next again')
+        for hit in ('true', 'false', ''):
+            core = {'steps.apple-cache.outputs.core-hit': hit}
+            for draft in (True, False):
+                values = {**context('pull_request', draft=draft, mac=True), **core}
+                self.assertEqual(step_runs(relink, values), hit != 'true')
+            for event in ('push', 'workflow_dispatch'):
+                self.assertTrue(step_runs(relink, {**context(event), **core}))
 
 
 class IosJobTests(unittest.TestCase):
@@ -368,20 +486,29 @@ class IosJobTests(unittest.TestCase):
                 (context('pull_request', draft=True, ios=True), (True, False, False)),
                 (context('pull_request', draft=False, ios=True), (True, False, False)),
                 (context('pull_request', draft=False), (False, False, False)),
-                (context('push', ios=True), (False, False, False)),
-                (context('workflow_dispatch', ios=True, ui=False, capture=False), (False, False, False)),
+                (context('pull_request', draft=True), (False, False, False)),
+                (context('push', ios=True), (True, False, False)),
+                (context('push'), (True, False, False)),
+                (context('push', reuse='true'), (True, False, False)),
+                (context('workflow_dispatch', ui=False, capture=False), (True, False, False)),
                 (context('workflow_dispatch', ui=True, capture=False), (True, True, True)),
                 (context('workflow_dispatch', ui=False, capture=True), (True, True, True))):
             with self.subTest(values=values):
                 self.assertEqual(tuple(runs(name, values) for name in names), expected)
 
-    def test_a_pull_request_only_compiles_the_app(self):
+    def test_only_a_run_with_ui_tests_builds_them(self):
         manual = ['Build the iPhone app, its extensions, and the UI tests', 'Save the test build']
         for values, compiled in ((context('pull_request', draft=False, ios=True), True),
+                                 (context('pull_request', draft=True, ios=True), True),
+                                 (context('push'), True), (context('push', reuse='true'), True),
+                                 (context('workflow_dispatch', ui=False, capture=False), True),
+                                 (context('workflow_dispatch', ui=False, capture=True), False),
                                  (context('workflow_dispatch', ui=True, capture=False), False)):
-            self.assertEqual(step_runs(step(self.build, 'Build the iPhone app and its extensions'), values), compiled)
-            for name in manual:
-                self.assertEqual(step_runs(step(self.build, name), values), not compiled)
+            with self.subTest(values=values):
+                self.assertEqual(step_runs(step(self.build, 'Build the iPhone app and its extensions'), values),
+                                 compiled)
+                for name in manual:
+                    self.assertEqual(step_runs(step(self.build, name), values), not compiled)
         for name in (CORE_STEP, 'Test the iPhone models, multi-vault preview and core bridge'):
             self.assertNotIn('        if:', step(self.build, name))
 
@@ -396,7 +523,7 @@ class IosJobTests(unittest.TestCase):
         # fail after a job without a runner, and then ci-rerun.yml would not rerun the run.
         self.assertIn('    needs: ios-build\n', self.ui)
         self.assertIn('    needs: [ios-build, ios-ui]\n', self.app)
-        self.assertEqual(condition(self.ui), "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(condition(self.ui), 'inputs.ios_ui || inputs.ios_scenes')
         self.assertNotRegex(self.app, r'(?m)^    if:')
         for text in (self.build, self.ui, self.app):
             self.assertNotIn('continue-on-error', text)
@@ -482,46 +609,113 @@ class IosJobTests(unittest.TestCase):
         self.assertEqual(field(save, 'path'), '${{ runner.temp }}/ios-ui-tests/')
 
 
-class IosCacheTests(unittest.TestCase):
-    def setUp(self):
-        self.build, self.cache = job(CI, 'ios-build'), job(CACHE, 'core')
-        self.restore = step(self.build, 'Restore Rust dependencies')
-        self.save = step(self.cache, 'Cache Rust dependencies')
+class CacheTrustTests(unittest.TestCase):
+    """Only a push to main saves a cache that pull requests can read."""
 
-    def test_only_main_can_warm_the_cache(self):
-        self.assertIn('          save-if: false\n', self.restore)
-        save = re.search(r'^          save-if: \$\{\{ (.*) \}\}\n', self.save, re.M).group(1)
-        for ref in ('refs/heads/main', 'refs/heads/other', 'refs/tags/main', 'refs/pull/42/merge'):
-            for event in ('push', 'workflow_dispatch', 'pull_request'):
-                values = {'github.ref': ref, 'github.event_name': event}
-                with self.subTest(ref=ref, event=event):
-                    self.assertEqual(evaluate(condition(self.cache), values), ref == 'refs/heads/main')
-                    self.assertEqual(evaluate(save, values), ref == 'refs/heads/main' and event != 'pull_request')
-        events = CACHE.split('\non:\n')[1].split('\npermissions:')[0]
-        self.assertEqual(re.findall(r'^  (\w+):', events, re.M), ['workflow_dispatch', 'push'])
-        self.assertIn('    branches: [main]\n', events)
-        for path in ('Cargo.lock', '"**/Cargo.toml"', 'rust-toolchain.toml', '".cargo/**"',
-                     'scripts/build-ios-core.sh', 'scripts/ci-ios-app.sh', '.github/workflows/ci-ios-cache.yml'):
-            self.assertIn(f'      - {path}\n', events)
+    # The app, its job, and the last step that builds the app when main saves the cache.
+    APPS = (('mac', 'mac-app', 'Test the Swift to Rust connection'),
+            ('ios', 'ios-build', 'Build the iPhone app and its extensions'))
+    RUNS = [(event, ref) for event in ('push', 'workflow_dispatch', 'pull_request')
+            for ref in ('refs/heads/main', 'refs/heads/other', 'refs/tags/main', 'refs/pull/42/merge')]
 
-    def test_both_jobs_compute_the_same_key(self):
-        for name in ('Select Xcode 26.6', 'Install Rust 1.97.0'):
-            self.assertEqual(code(step(self.build, name)), code(step(self.cache, name)))
-        pattern = r'uses: Swatinem/rust-cache@[0-9a-f]{40}|shared-key: .*|cache-bin: .*'
-        self.assertEqual(re.findall(pattern, self.restore), re.findall(pattern, self.save))
-        self.assertEqual(len(re.findall(pattern, self.save)), 3)
-        self.assertIn('    runs-on: macos-26\n', self.build)
-        self.assertIn('    runs-on: macos-26\n', self.cache)
-        command = '        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core\n'
-        self.assertIn(command, step(self.build, CORE_STEP))
-        self.assertIn(command, step(self.cache, CORE_STEP))
+    def test_every_rust_cache_is_saved_by_main_only(self):
+        uses = re.split(r'uses: Swatinem/rust-cache@', code(CI))[1:]
+        self.assertTrue(uses)
+        for text in uses:
+            # The action saves by default, so each use needs its own save-if.
+            text = re.split(r'(?m)^      - |^  \S', text)[0]
+            save = re.search(r'^          save-if: (.*)\n', text, re.M)
+            self.assertIsNotNone(save, text)
+            self.assertIn(save.group(1), ('false', MAIN_ONLY_SAVE))
+        for event, ref in self.RUNS:
+            values = {'github.event_name': event, 'github.ref': ref}
+            self.assertEqual(evaluate(MAIN_ONLY_SAVE[len('${{ '):-len(' }}')], values),
+                             (event, ref) == ('push', 'refs/heads/main'))
 
-    def test_the_cache_workflow_is_small_and_has_no_trust(self):
-        self.assertIn('\npermissions:\n  contents: read\n\n', CACHE)
-        self.assertIn('    timeout-minutes: 30\n', self.cache)
-        for text in ('secrets.', 'write', 'upload-artifact', 'APASSY_SIGN'):
-            self.assertNotIn(text, CACHE)
-        self.assertEqual(re.findall(r'ci-ios-app\.sh (\w\S*)', code(self.cache)), ['core'])
+    def test_pull_requests_restore_the_app_builds_and_main_saves_them(self):
+        for app, name, _ in self.APPS:
+            text = job(CI, name)
+            self.assertEqual(text.count('uses: ./.github/actions/apple-build-cache\n'), 2)
+            restore, save = step(text, 'Restore the app build cache'), step(text, 'Save the app build cache')
+            for part, phase in ((restore, 'restore'), (save, 'save')):
+                self.assertIn('        uses: ./.github/actions/apple-build-cache\n', part)
+                self.assertEqual((field(part, 'app'), field(part, 'phase')), (app, phase))
+            self.assertIn('        id: apple-cache\n', restore)
+            for event, ref in self.RUNS:
+                values = {**context(event), 'github.ref': ref}
+                with self.subTest(app=app, event=event, ref=ref):
+                    self.assertEqual(step_runs(restore, values), event == 'pull_request')
+                    self.assertEqual(step_runs(save, values), (event, ref) == ('push', 'refs/heads/main'))
+
+    def test_the_action_itself_saves_on_main_only(self):
+        """A second guard: a wrong `phase` or `if` in ci.yml still cannot save from a pull request."""
+        folder = ROOT / '.github/actions/apple-build-cache'
+        action = code((folder / 'action.yml').read_text())
+        saves = [text for text in re.split(r'(?m)^(?=    - )', action) if 'uses: actions/cache/save@' in text]
+        self.assertEqual(len(saves), 2)
+        for text in saves:
+            found = re.search(r'^      if: (?:>-\n((?:        .*\n)+)|(.*)\n)', text, re.M)
+            for event, ref in self.RUNS:
+                for phase in ('restore', 'save'):
+                    values = {'github.event_name': event, 'github.ref': ref, 'inputs.phase': phase,
+                              'steps.stage.outputs.save-rust': 'true', 'steps.stage.outputs.save-swift': 'true'}
+                    with self.subTest(event=event, ref=ref, phase=phase):
+                        self.assertEqual(evaluate(found.group(1) or found.group(2), values),
+                                         (event, ref, phase) == ('push', 'refs/heads/main', 'save'))
+        # `actions/cache` alone also saves. An inexact match would mix the builds of other inputs.
+        self.assertNotIn('uses: actions/cache@', action)
+        self.assertNotIn('restore-keys', action)
+        limit = re.search(r'^MAX_BYTES = (\d+) \* 1024 \*\* 3\b', (folder / 'cache.py').read_text(), re.M)
+        self.assertLessEqual(int(limit.group(1)), 5)
+
+    def test_no_other_job_or_workflow_touches_the_app_builds(self):
+        jobs = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
+        self.assertEqual({name for name in jobs if 'apple-build-cache' in code(job(CI, name))},
+                         {name for _, name, _ in self.APPS})
+        # The other direct uses of actions/cache are those of cargo-audit.
+        self.assertEqual({name for name in jobs if 'uses: actions/cache' in code(job(CI, name))}, {'audit'})
+        for path in (ROOT / '.github/workflows').glob('*.yml'):
+            if path.name != 'ci.yml':
+                self.assertNotRegex(path.read_text(), r'apple-build-cache|dev-tests-macos|ios-core-xcode', path.name)
+
+    def test_the_cache_is_restored_before_the_build_and_saved_after_it(self):
+        for _, name, last in self.APPS:
+            names = step_names(job(CI, name))
+            first = MAC_BUILD_STEP if name == 'mac-app' else CORE_STEP
+            self.assertLess(names.index('Restore the app build cache'), names.index(first))
+            self.assertGreater(names.index('Save the app build cache'), names.index(last))
+            # The condition has no status function, so a failed step before it saves nothing.
+            self.assertNotRegex(step(job(CI, name), 'Save the app build cache'),
+                                r'always\(\)|cancelled\(\)|failure\(\)')
+
+    def test_only_the_relink_check_reads_the_result_of_the_cache(self):
+        # A hit never skips a build or a test.
+        self.assertEqual(code(CI).count('steps.apple-cache.'), 1)
+        self.assertIn('steps.apple-cache.outputs.core-hit',
+                      step(job(CI, 'mac-app'), 'Check that a Rust change links Apassy Next again'))
+
+    def test_the_iphone_core_cache_depends_on_xcode_and_the_build_script(self):
+        text = job(CI, 'ios-build')
+        cache = step(text, 'Cache Rust dependencies')
+        self.assertEqual(field(cache, 'shared-key'),
+                         "${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}")
+        self.assertEqual(field(cache, 'save-if'), MAIN_ONLY_SAVE)
+        self.assertIn('echo "cache-key=ios-core-xcode26.6-$build-sdk$sdk"', step(text, 'Select Xcode 26.6'))
+        self.assertIn('        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core\n', step(text, CORE_STEP))
+
+    def test_the_pull_request_job_restores_the_test_dependencies_of_main(self):
+        restore = step(job(CI, 'macos'), 'Restore the Rust test dependencies')
+        save = step(job(CI, 'test-build-macos'), 'Cache Rust dependencies')
+        self.assertEqual(field(restore, 'shared-key'), field(save, 'shared-key'))
+        self.assertEqual((field(restore, 'save-if'), field(save, 'save-if')), ('false', MAIN_ONLY_SAVE))
+        for name in ('macos', 'test-build-macos'):
+            self.assertIn('    runs-on: macos-15\n', job(CI, name))
+
+    def test_the_workflow_has_no_secrets_and_only_reads(self):
+        self.assertIn('\npermissions:\n  contents: read\n', CI)
+        self.assertNotIn('secrets.', code(CI))
+        self.assertNotIn('pull_request_target', CI)
+        self.assertNotRegex(code(CI), r'(?m)^      [a-z-]+: write$')
 
 
 class RerunTests(unittest.TestCase):

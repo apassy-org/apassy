@@ -100,7 +100,8 @@ class PathTests(unittest.TestCase):
         self.check(BOTH, 'Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml',
                    'crates/apassy-spawn/Cargo.toml', 'crates/apassy-relay/vendor/tiny_http/Cargo.toml',
                    'tests/fixtures/vault-transfer/wire.json')
-        self.check(ALL, '.github/actions/setup-xcodegen/action.yml', 'scripts/ci_apple_changes.py')
+        self.check(ALL, '.github/actions/setup-xcodegen/action.yml', '.github/actions/apple-build-cache/action.yml',
+                   'scripts/ci_apple_changes.py')
 
     def test_ios_inputs(self):
         self.check(IOS, f'{APP}/Sources/Models/WatchSessionDelegate.swift', f'{APP}/Sources/Vault/VaultTransferWire.swift',
@@ -166,8 +167,9 @@ class GroupTests(unittest.TestCase):
 
     def test_ci_files(self):
         self.check(GROUPS, changes.WORKFLOW, 'scripts/ci_apple_changes.py', 'scripts/ci-install-nextest.sh',
-                   'scripts/ci-reuse-pr.py', 'scripts/ci-macos-quality.sh', 'scripts/build-app.sh',
-                   '.github/actions/setup-xcodegen/action.yml')
+                   'scripts/ci-reuse-pr.py', 'scripts/ci-macos-quality.sh', 'scripts/ci-macos-pr.sh',
+                   'scripts/build-app.sh', '.github/actions/setup-xcodegen/action.yml',
+                   '.github/actions/apple-build-cache/action.yml')
         self.check({'rust'}, '.github/workflows/release.yml', 'scripts/ci-ios-app.sh')
         self.check(NONE, 'scripts/check_zbus.py', 'scripts/tests/test_ci_zbus.py', '.cargo/audit.toml')
 
@@ -324,7 +326,8 @@ class WorkflowTests(unittest.TestCase):
         jobs = changes.split_workflow(text)[1]
         self.assertLessEqual({'reuse-pr', *changes.APPLE_JOBS}, jobs.keys())
         self.assertEqual(jobs.keys() - changes.APPLE_JOBS.keys() - {'reuse-pr'}, changes.OTHER_JOBS)
-        for job in ('audit', 'linux', 'relay-worker', 'extension', 'extension-browser', 'ios-ui', 'ios-app'):
+        for job in ('audit', 'linux', 'relay-worker', 'extension', 'extension-browser', 'macos', 'test-build-macos',
+                    'tests-macos', 'release-binaries', 'ios-ui', 'ios-app'):
             with self.subTest(job=job):
                 self.check(NONE, f'\n  {job}:\n', f'\n  {job}:\n    continue-on-error: true\n', text)
         self.check(MAC, '\n  mac-app:\n', '\n  mac-app:\n    continue-on-error: true\n', text)

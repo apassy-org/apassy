@@ -8,13 +8,14 @@ name: CI
 # run only in a manual run: ios_ui for the tests alone, ios_scenes for the pictures too.
 # A pull request runs only the jobs that its changes need (scripts/ci_apple_changes.py);
 # portable and audit always run. An absent answer of that script runs the job. Main and
-# manual runs skip no job for this reason, except the Apple jobs, as before.
-# A draft pull request also skips the macOS jobs macos, test-build-macos and tests-macos:
-# GitHub has too few macOS runners. ci-rerun.yml reruns a job that got no runner.
-# The targeted Swift job still runs its Debug tests, and a PR that changes the iPhone app
-# runs ios-build, draft or not. No pull request builds the Release app: release-binaries
-# does that on main. Only the run of a ready PR that selected the full suite can be
-# reused on main.
+# manual runs skip no job for this reason.
+# macOS runners are scarce, so a pull request uses at most three: macos (one short native
+# job, scripts/ci-macos-pr.sh, ready PRs only), mac-app and ios-build (drafts too, only when
+# that app changed). The full macOS checks run on every push to main and in manual runs:
+# macos with all its steps, test-build-macos, tests-macos, mac-app, ios-build,
+# extension-browser and release-binaries. ci-rerun.yml reruns a job that got no runner.
+# Main can reuse the Linux results of a ready PR that selected the full suite, never its
+# macOS results.
 on:
   workflow_dispatch:
     inputs:
@@ -51,6 +52,13 @@ concurrency:
   group: ci-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}', github.sha) || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
+# The limit is five macOS runners at once. A pull request needs at most three. Each other run
+# has seven macOS jobs that could run together, so two pairs run one after the other:
+# extension-browser with macos (group short-macos), and mac-app with release-binaries (group
+# mac-builds). The other three places are for the two test groups and ios-build.
+# test-build-macos ends before the test groups start, so it uses one of their places. In a
+# manual run with iPhone UI tests, two ios-ui jobs follow ios-build, so the two test groups
+# then share one place. Never put a third job in a group: GitHub cancels a second waiting job.
 jobs:
   reuse-pr:
     runs-on: ubuntu-24.04
@@ -73,17 +81,6 @@ jobs:
       vault-changed: ${{ steps.apple-paths.outputs.vault }}
       isolation-changed: ${{ steps.apple-paths.outputs.isolation }}
       extension-changed: ${{ steps.apple-paths.outputs.extension }}
-      # The limit is five macOS runners at once. A ready pull request needs at most five:
-      # macos, two test groups, mac-app and ios-build. Other runs need extension-browser,
-      # macos, two test groups and release-binaries (not all when main reuses a PR run).
-      # test-build-macos ends before the test groups start, so it uses one of their places.
-      # On top come mac-app (one) and, in a manual run with iPhone UI tests, two ios-ui jobs
-      # (they start after ios-build).
-      # cap-macos: six or more, so extension-browser and macos run one after the other.
-      # cap-tests: seven or more, so the two macOS test groups do the same.
-      # Eight need a manual run with iPhone UI tests: see mac-app.
-      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && github.event_name != 'pull_request') || inputs.ios_ui || inputs.ios_scenes }}
-      cap-tests: ${{ inputs.ios_ui || inputs.ios_scenes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,11 +166,9 @@ jobs:
     needs: reuse-pr
     if: always() && !cancelled() && github.event_name != 'pull_request'
     runs-on: macos-15
-    # When the run needs a sixth macOS runner, this job and macos run one after the other
-    # (cap-macos of reuse-pr).
-    # Only these two jobs may use the group: GitHub cancels a second waiting job.
+    # One after the other with macos: see the limit above `jobs`.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'extension-browser' }}
+      group: ci-${{ github.run_id }}-short-macos
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -221,21 +216,29 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # A ready pull request that changes the Rust tests or the native code runs one short check
+  # here (scripts/ci-macos-pr.sh), on one runner. Main and manual runs do every other step,
+  # and test-build-macos and tests-macos run all Rust tests. A pull request run is thus no
+  # evidence for this job, and it ignores `reuse`.
   macos:
     needs: reuse-pr
     if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.macos-changed != 'false')
+      always() && !cancelled() && !github.event.pull_request.draft &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false' ||
+      needs.reuse-pr.outputs.macos-changed != 'false')
     runs-on: macos-15
+    timeout-minutes: 90
     # See extension-browser.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'macos' }}
+      group: ci-${{ github.run_id }}-short-macos
       cancel-in-progress: false
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The pull request check can compare the merge commit with its base.
+          fetch-depth: 2
 
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
@@ -249,13 +252,40 @@ jobs:
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
+      # The cache above holds mostly Clippy results. This one holds the compiled test
+      # dependencies that test-build-macos saves on main (the same shared-key).
+      - name: Restore the Rust test dependencies
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: dev-tests-macos
+          cache-bin: false
+          save-if: false
+
+      - name: Install cargo-nextest 0.9.150
+        run: bash scripts/ci-install-nextest.sh
+
+      - name: Fetch Cargo dependencies
+        run: cargo +1.97.0 fetch --locked
+
+      # 'true' or 'false'. A missing output of reuse-pr counts as changed.
+      - name: Run the macOS checks of a pull request
+        if: github.event_name == 'pull_request'
+        env:
+          APASSY_PR_ROOT: ${{ needs.reuse-pr.outputs.rust-changed != 'false' }}
+          APASSY_PR_MACOS: ${{ needs.reuse-pr.outputs.macos-changed != 'false' }}
+        run: bash scripts/ci-macos-pr.sh
+
+      # From here on: main and manual runs only.
       - name: Run shared macOS Rust and Swift quality checks
+        if: github.event_name != 'pull_request'
         env:
           APASSY_CI_EXPECTED_SHA: ${{ github.sha }}
           APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
         run: bash scripts/ci-macos-quality.sh
 
       - name: Check Host without desktop dependencies
+        if: github.event_name != 'pull_request'
         run: |
           cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
           tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
@@ -268,11 +298,9 @@ jobs:
       # matrix runs it only, so the suspended start of the native helpers
       # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
       # and real-process tests here. One test at a time: a test counts the descriptors
-      # that other children inherit. The quality step above fetched the dependencies.
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-
+      # that other children inherit.
       - name: Lint and test the suspended helper start
+        if: github.event_name != 'pull_request'
         run: |
           cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
@@ -280,31 +308,29 @@ jobs:
       # Select only the Watch core so another package's default features cannot
       # silently switch SQLCipher from CommonCrypto to OpenSSL.
       - name: Test the Watch core with CommonCrypto
+        if: github.event_name != 'pull_request'
         env:
           APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
         run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow
 
       - name: Lint and test the Mac app C interface
+        if: github.event_name != 'pull_request'
         run: |
           cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
           cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core
 
-      # mac-app does the same build. Build here when that job does not run: no change to
-      # the Mac app, or a failed reuse-pr, which skips mac-app.
-      - name: Build the Mac app static library
-        if: needs.reuse-pr.result != 'success' || needs.reuse-pr.outputs.mac-app-changed != 'true'
-        run: scripts/build-mac-core.sh debug
-
-  # This focused Swift check also runs on draft PRs with changes to the Mac app.
+  # A pull request that changes the Mac app runs this focused Swift check, drafts included.
+  # Main and manual runs always do; a pull request run is no evidence for them.
   mac-app:
     needs: reuse-pr
-    if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.mac-app-changed != 'false')
     runs-on: macos-26
     timeout-minutes: 45
-    # A manual run with iPhone UI tests can need eight macOS runners: mac-app and release-binaries,
-    # and no other job, then also run one after the other.
+    # One after the other with release-binaries: see the limit above `jobs`.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ (inputs.ios_ui || inputs.ios_scenes) && 'mac-builds' || 'mac-app' }}
+      group: ci-${{ github.run_id }}-mac-builds
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -339,6 +365,15 @@ jobs:
           key: mac-app
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Main saves the build results of the app, and a pull request starts from them.
+      # The build steps below always run.
+      - name: Restore the app build cache
+        id: apple-cache
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: restore
       - name: Build the Mac app static library
         env:
           APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
@@ -350,7 +385,9 @@ jobs:
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
           -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
 
+      # A pull request with the same Rust core as main skips this second build: main did it.
       - name: Check that a Rust change links Apassy Next again
+        if: github.event_name != 'pull_request' || steps.apple-cache.outputs.core-hit != 'true'
         run: |
           binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
           if [ -f "$binary.debug.dylib" ]; then
@@ -371,20 +408,29 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
 
+      # After the last app step, so only a build that passed is saved.
+      - name: Save the app build cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: save
+
   # The iPhone app with the real vault core (scripts/ci-ios-app.sh). ios-build runs the core
-  # and model tests. For a pull request that changes the iPhone app, drafts included, it then
-  # compiles the app and its extensions, and that is all. In a manual run with ios_ui or
-  # ios_scenes it builds the app and its UI tests once, ios-ui runs the UI tests in two groups
-  # on a runner each, and ios-app checks the results together. Never a push. The runner has no
-  # watchOS 27 SDK, so the Apple Watch app is not built here (docs/operations/xcode-cloud.md).
+  # and model tests, and then compiles the app and its extensions: for a pull request that
+  # changes the iPhone app, drafts included, for each push to main and for a manual run.
+  # In a manual run with ios_ui or ios_scenes it builds the app and its UI tests once instead,
+  # ios-ui runs the UI tests in two groups on a runner each, and ios-app checks the results
+  # together. The runner has no watchOS 27 SDK, so the Apple Watch app is not built here
+  # (docs/operations/xcode-cloud.md).
   #
   # The artifacts between these jobs have no attempt in their names: a rerun of one job
   # reads what the other jobs saved in an earlier attempt, and replaces only its own.
   ios-build:
     needs: reuse-pr
     if: >-
-      (github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true') ||
-      inputs.ios_ui || inputs.ios_scenes
+      always() && !cancelled() &&
+      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.ios-app-changed != 'false')
     runs-on: macos-26
     timeout-minutes: 65
     outputs:
@@ -420,31 +466,46 @@ jobs:
         run: >-
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      # Restore only: ci-ios-cache.yml saves this cache on main. Keep the Xcode, Rust, and
-      # shared-key lines the same in both files, or the key does not match.
-      - name: Restore Rust dependencies
+      # Main saves this cache, and pull requests only restore it.
+      - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: ${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
           cache-bin: false
-          save-if: false
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Main saves the build results of the app, and a pull request starts from them.
+      # The build steps below always run.
+      - name: Restore the app build cache
+        id: apple-cache
+        if: github.event_name == 'pull_request'
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: ios
+          phase: restore
       - name: Build the iPhone vault core (Simulator and macOS)
         timeout-minutes: 25
         run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core
       - name: Test the iPhone models, multi-vault preview and core bridge
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh models
-      # A pull request only compiles the app and its extensions: no UI tests, no Simulator.
+      # Without the UI test inputs, only compile the app and its extensions: no Simulator.
       - name: Build the iPhone app and its extensions
-        if: github.event_name == 'pull_request'
+        if: ${{ !(inputs.ios_ui || inputs.ios_scenes) }}
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh app
+      # After the last app step, so only a build that passed is saved.
+      - name: Save the app build cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: ios
+          phase: save
       - name: Build the iPhone app, its extensions, and the UI tests
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.ios_ui || inputs.ios_scenes
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh build
       - name: Save the test build
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.ios_ui || inputs.ios_scenes
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-test-build
@@ -454,13 +515,14 @@ jobs:
           retention-days: 2
           compression-level: 1
 
-  # Manual runs only. The `if` has no status function such as always(), and ios-app has no
-  # `if`, so a job that did not succeed or did not run skips the jobs after it.
+  # Manual runs with ios_ui or ios_scenes only. The `if` has no status function such as
+  # always(), and ios-app has no `if`, so a job that did not succeed or did not run skips the
+  # jobs after it.
   # The run still fails, and ci-rerun.yml can rerun a job that only got no runner. A
   # job that ran and failed because of it would stop that rerun.
   ios-ui:
     needs: ios-build
-    if: github.event_name == 'workflow_dispatch'
+    if: inputs.ios_ui || inputs.ios_scenes
     runs-on: macos-26
     timeout-minutes: 70
     strategy:
@@ -1083,6 +1145,8 @@ jobs:
   # them once and saves them (scripts/ci-nextest.sh). Linux then splits the tests into
   # four slices and macOS into two; each test is in exactly one slice of its system.
   # Linux and macOS have separate jobs, so Linux tests never wait for a macOS runner.
+  # The macOS build and slices run on main and in manual runs only, always: a pull request
+  # has its own short job (macos), which is no evidence for them.
   #
   # The archives have no attempt in their names: a rerun of one test group reads what the
   # build saved in an earlier attempt, and a rerun of a build replaces only its own.
@@ -1123,9 +1187,7 @@ jobs:
 
   test-build-macos:
     needs: reuse-pr
-    if: >-
-      always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft &&
-      (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false')
+    if: always() && !cancelled() && github.event_name != 'pull_request'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -1137,7 +1199,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: dev-tests
+          # Also restored by macos in a pull request.
+          shared-key: dev-tests-macos
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Fetch Cargo dependencies
@@ -1191,7 +1254,7 @@ jobs:
         run: bash scripts/ci-nextest.sh run root "$RUNNER_TEMP/nextest-root-linux.tar.zst" "$((TEST_SHARD + 1))" 4
 
   tests-macos:
-    needs: [reuse-pr, test-build-macos]
+    needs: test-build-macos
     if: always() && !cancelled() && needs.test-build-macos.result == 'success'
     name: tests (macos-15, ${{ matrix.shard }})
     runs-on: macos-15
@@ -1200,10 +1263,10 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-    # In a manual run with iPhone UI tests, the two groups run one after the other
-    # (cap-tests of reuse-pr).
+    # In a manual run with iPhone UI tests, the two groups run one after the other: see the
+    # limit above `jobs`.
     concurrency:
-      group: ci-${{ github.run_id }}-tests-macos-${{ needs.reuse-pr.outputs.cap-tests == 'true' && 'short' || matrix.shard }}
+      group: ci-${{ github.run_id }}-tests-macos-${{ (inputs.ios_ui || inputs.ios_scenes) && 'short' || matrix.shard }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1326,7 +1389,7 @@ jobs:
     timeout-minutes: 60
     # See mac-app.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ (inputs.ios_ui || inputs.ios_scenes) && 'mac-builds' || 'release-binaries' }}
+      group: ci-${{ github.run_id }}-mac-builds
       cancel-in-progress: false
     env:
       APASSY_MAC_UI: swiftui
