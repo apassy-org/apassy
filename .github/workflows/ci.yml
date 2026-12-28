@@ -1,7 +1,7 @@
 name: CI
 
 # DISPOSABLE. Never merge. The second warm-cache measurement of pull request #297.
-# The jobs are generated from ci.yml at 1cbf3d44. seed-mac-app builds that commit as main
+# The jobs are generated from ci.yml at fe253df2. seed-mac-app builds that commit as main
 # would, and saves the Xcode compilation cache. The warm jobs do the work of two typical pull
 # requests on top of it: warm-*-swift changes Rust, ApassyMacKit and the app, and
 # warm-mac-app-rust changes Rust only. The Rust dependency caches are those of the first
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 1cbf3d4417db33d4ba29720b46af74583a5680a9
+          ref: fe253df23df653ef705375f03d17b28282deb616
           # The relink check compares the merge commit with its base.
           fetch-depth: 2
       - name: Select Xcode 26
@@ -155,7 +155,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 369b8c74b5ddd8650e6abd1f54ce19b76472d444
+          ref: d12cd8c59cad81a87f724149fa9a85bab3fbff08
           # The relink check compares the merge commit with its base.
           fetch-depth: 2
       - name: Select Xcode 26
@@ -282,7 +282,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 6b1bd3a8dde32a6e164c9f65fb98fd5d0bff501c
+          ref: x
           # The relink check compares the merge commit with its base.
           fetch-depth: 2
       - name: Select Xcode 26
@@ -409,7 +409,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 369b8c74b5ddd8650e6abd1f54ce19b76472d444
+          ref: d12cd8c59cad81a87f724149fa9a85bab3fbff08
           # The pull request check can compare the merge commit with its base.
           fetch-depth: 2
 

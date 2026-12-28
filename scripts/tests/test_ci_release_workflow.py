@@ -74,10 +74,10 @@ class CiReleaseArtifactTests(unittest.TestCase):
         for name in ('Build the Mac app static library', 'Test ApassyMacKit', 'Build Apassy Next (Debug)',
                      'Test the Swift to Rust connection'):
             self.assertNotIn('        if:', step(mac_app, name))
-        # Main always checks the relink. A pull request skips it only with the Rust core of main.
+        # Main always checks the relink. A pull request skips it only with the Rust and Xcode wiring of main.
         relink = step(mac_app, 'Check that a Rust change links Apassy Next again')
         self.assertIn("if: github.event_name != 'pull_request' || "
-                      "steps.apple-cache.outputs.core-hit != 'true'\n", relink)
+                      "steps.wiring.outputs.changed != 'false'\n", relink)
         self.assertNotIn('-configuration Release', mac_app)
         jobs = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
         for text in ('scripts/build-app.sh', 'ci-release-artifact.py'):
