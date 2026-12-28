@@ -17,14 +17,20 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 ## GitHub Actions
 
 `scripts/ci-ios-app.sh` generates `ApassyCompanionCI` from the XcodeGen spec. It omits
-the two watch targets because the runner lacks the watchOS 27 SDK. It enables
-parallel testing in this temporary project only. Xcode builds the app and UI tests
-once, then schedules the test classes across two Simulator clones. The clones have
-separate app data. They share the runner's CPU and memory.
+the two watch targets because the runner lacks the watchOS 27 SDK. Xcode builds the
+app and UI tests once. The script starts two groups in parallel after both iPhone
+Simulators are ready. The Simulators share the runner's CPU and memory and keep
+separate app data.
+
+The first group runs `ConnectUITests`, `RequestsUITests` and `LibraryUITests`.
+The second runs every other class, including new ones. The groups reflect the
+measured test durations. When a group regularly takes longer than the other,
+check the times in the job log before moving a class.
 
 Both modes run all UI tests against synthetic vaults. CI checks the names and
-outcomes in the Xcode result bundle against the test sources. To diagnose a
-failure, open the `ios-ui-tests-<attempt>` result bundle in Xcode.
+outcomes across both Xcode result bundles against the test sources. To diagnose
+a failure, download `ios-ui-tests-<attempt>` and open the affected group's
+`.xcresult` bundle in Xcode.
 
 - Functional runs (`APASSY_IOS_SCENES=0`) skip the review images and the appearance
   switches used to capture them. This includes draft pull requests. XCTest still
