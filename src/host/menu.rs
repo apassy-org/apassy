@@ -1,3 +1,4 @@
+// Measurement only: a changed source file.
 //! Vault status and credential search for the native Mac menu.
 
 use std::cmp::Reverse;
