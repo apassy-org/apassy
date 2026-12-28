@@ -96,10 +96,14 @@ cp "$core/include/apassy_mac_core.h" "$core/include/module.modulemap" "$output/"
 printf '%s\n' "$flags" > "$output/link-flags.txt"
 
 helpers=(apassy-mcp apassy-hook apassy-sandbox)
-helper_args=(--locked -p apassy --features "$host_features" --target "$target")
 if [[ "$profile" == release ]]; then
-    helper_args+=(--release)
+    helper_args=(--locked -p apassy --features "$host_features" --target "$target" --release)
     helpers+=(apassy-browser-host)
+else
+    # With apassy-mac-core selected too, Cargo gives the shared dependencies the features of
+    # the command above, and reuses its apassy library. Without it, it compiles a second one.
+    helper_args=(--locked -p apassy-mac-core -p apassy
+        --features "apassy/${host_features//,/,apassy/}" --target "$target")
 fi
 for helper in "${helpers[@]}"; do
     helper_args+=(--bin "$helper")

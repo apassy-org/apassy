@@ -1,3 +1,4 @@
+// Measurement only: a changed source file.
 import Foundation
 import Testing
 @testable import ApassyMacKit

@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/ci-macos-pr.sh'
 MAC_CORE = 'crates/apassy-mac-core'
 SMOKE = ['ffi_browser', 'ffi_platform', 'ffi_session']
+FEATURES = ['host', 'vault', 'insecure-test-kdf', 'test-clipboard']
+FFI_FILTER = ' | package(=apassy-mac-core)'
 
 FAKE_TOOL = r'''#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -38,8 +40,12 @@ MODULE = re.compile(r'(\s*)(?:pub(?:\([^)]*\))? )?mod (\w+)( \{|;)$')
 FUNCTION = re.compile(r'\s*(?:pub(?:\([^)]*\))? )?fn (\w+)')
 
 
+# The features of the root package that scripts/ci-macos-pr.sh leaves out. Linux has all of them.
+WITHOUT = ('desktop', 'storage-probe')
+
+
 def cfg_holds(tokens, system):
-    """Evaluate one `cfg` predicate for `macos` or `linux`, as a test build with all features."""
+    """Evaluate one `cfg` predicate for the tests of a pull request on `macos` or `linux`."""
     name, _, value = (part.strip(' "') for part in tokens.pop(0).partition('='))
     if tokens and tokens[0] == '(':
         tokens.pop(0)
@@ -55,8 +61,10 @@ def cfg_holds(tokens, system):
         return value == system
     if name == 'target_vendor':
         return (value == 'apple') == (system == 'macos')
+    if name == 'feature':
+        return system == 'linux' or value not in WITHOUT
     # The same on both systems, so these never make a test macOS-only.
-    if name in ('test', 'debug_assertions', 'unix', 'feature', 'target_arch'):
+    if name in ('test', 'debug_assertions', 'unix', 'target_arch'):
         return True
     raise ValueError(f'unknown cfg predicate: {name}')
 
@@ -116,7 +124,8 @@ def library_tests():
     files, gated, found = {}, set(), []
     for path in sorted((ROOT / 'src').rglob('*.rs')):
         parts = path.relative_to(ROOT / 'src').with_suffix('').parts
-        if parts[0] in ('bin', 'lib', 'main'):
+        # The module desktop needs the feature of its name.
+        if parts[0] in ('bin', 'lib', 'main', 'desktop'):
             continue
         files['::'.join(parts[:-1] if parts[-1] == 'mod' else parts)] = path.read_text()
     for module, source in files.items():
@@ -212,6 +221,14 @@ class MacPullRequestTests(unittest.TestCase):
                                                  '--locked', '--no-tests', 'fail'])
                 self.assertEqual(arguments[9], '-p')
                 name = arguments[10]
+                if arguments[11:13] == ['-p', 'apassy-mac-core']:
+                    # One command for both packages: split it, with the options of each.
+                    del arguments[11:13]
+                    self.assertEqual(arguments[-1][-len(FFI_FILTER):], FFI_FILTER)
+                    arguments[-1] = arguments[-1][:-len(FFI_FILTER)]
+                    programs = arguments.index('it') + 1
+                    found['apassy-mac-core'] = {**call, 'args': [*arguments[:11], '--lib', *arguments[programs:-2]]}
+                    del arguments[programs:-2]
             self.assertNotIn(name, found)
             found[name] = call
         return found
@@ -219,7 +236,8 @@ class MacPullRequestTests(unittest.TestCase):
     def selection(self, checks):
         """The name prefixes of each test program in the filter of the root package."""
         arguments = checks['apassy']['args']
-        self.assertEqual(arguments[11:-1], ['--all-features', '--lib', '--bin', 'apassy-sandbox', '--test', 'it', '-E'])
+        self.assertEqual(arguments[11:-1], ['--features', ','.join(f'apassy/{name}' for name in FEATURES),
+                                            '--lib', '--bin', 'apassy-sandbox', '--test', 'it', '-E'])
         expression = re.fullmatch(
             r'\(binary_id\(=apassy\) & test\(/\^\(([a-z0-9_:|]+)\)/\)\) \| '
             r'\(binary_id\(=apassy::it\) & test\(/\^\(([a-z0-9_:|]+)\)/\)\) \| '
@@ -232,11 +250,11 @@ class MacPullRequestTests(unittest.TestCase):
         if MAC_CORE.split('/')[1] not in checks:
             return []
         arguments = checks['apassy-mac-core']['args'][11:]
-        if not arguments:
-            return 'all'
         self.assertEqual(arguments[0], '--lib')
         self.assertEqual(set(arguments[1::2]), {'--test'})
-        return arguments[2::2]
+        programs = arguments[2::2]
+        everything = sorted(path.stem for path in (self.repo / MAC_CORE / 'tests').glob('ffi_*.rs'))
+        return 'all' if programs == everything else programs
 
     def test_an_ordinary_change_runs_only_the_focused_checks(self):
         self.pull_request('src/broker/run.rs')
@@ -273,16 +291,23 @@ class MacPullRequestTests(unittest.TestCase):
 
     def test_a_failed_check_fails_the_run(self):
         self.pull_request('Cargo.lock')
-        for match in ('xcrun', ' clippy ', '-p apassy-spawn --test-threads', '-p apassy ', '-p apassy-core',
-                      '-p apassy-mac-core'):
+        for match in ('xcrun', ' clippy ', '-p apassy-spawn --test-threads', '-p apassy ', '-p apassy-core'):
             with self.subTest(match=match):
                 self.assertEqual(self.run_script(FAIL_MATCH=match).returncode, 23)
+        self.assertEqual(self.run_script(FAIL_MATCH='-p apassy-mac-core', APASSY_PR_ROOT='false').returncode, 23)
+
+    def test_the_root_package_has_the_features_of_the_c_interface(self):
+        """Then one compiled library serves both. Cargo adds the features of the dev-dependency."""
+        manifest = (ROOT / MAC_CORE / 'Cargo.toml').read_text()
+        lines = re.findall(r'^apassy = \{.*features = \[(.*)\] \}$', manifest, re.M)
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', ' '.join(lines))), sorted(FEATURES))
 
     def test_without_the_merge_commit_every_check_runs(self):
         # An ordinary commit, then a merge commit whose parents the checkout does not have.
         self.write('README.md')
         self.commit()
-        everything = ['helper', 'lint', 'apassy-spawn', 'apassy', 'apassy-core', 'apassy-mac-core']
+        everything = ['helper', 'lint', 'apassy-spawn', 'apassy-mac-core', 'apassy', 'apassy-core']
         self.pull_request('README.md')
         merge = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.repo, text=True)
         for name, prepare in [('plain commit', lambda: self.git('checkout', '-q', 'main')),
@@ -358,7 +383,8 @@ class MacPullRequestTests(unittest.TestCase):
             ('target_os = "macos"', True),
             ('not(target_os = "linux")', True),
             ('not(any(target_os = "linux", target_os = "android"))', True),
-            ('all(feature = "desktop", not(target_os = "linux"))', True),
+            ('all(feature = "vault", not(target_os = "linux"))', True),
+            ('all(feature = "desktop", not(target_os = "linux"))', False),  # main runs it
             ('all(feature = "vault", any(target_os = "macos", target_os = "ios"))', True),
             ('not(all(target_os = "linux", feature = "session-bus"))', True),
             ('not(not(target_vendor = "apple"))', True),
@@ -366,7 +392,7 @@ class MacPullRequestTests(unittest.TestCase):
             ('not(target_os = "macos")', False),
             ('any(target_os = "macos", target_os = "linux")', False),
             ('any(test, not(target_os = "linux"))', False),
-            ('all(target_os = "macos", not(feature = "desktop"))', False),  # in no build here
+            ('all(target_os = "macos", not(feature = "desktop"))', True),
             ('all(unix, test)', False),
         ]:
             broken = predicate.replace('(', '(\n    ').replace(', ', ',\n    ')

@@ -1,11 +1,12 @@
 name: CI
 
-# DISPOSABLE. Never merge. A warm-cache measurement of pull request #297, on its own branch only.
-# Four seed jobs build 72b0d44b as main would and save the caches. Then three fresh runners do
-# the work of a ready pull request on its merge commit 684bfc94: same tree, other commit.
+# DISPOSABLE. Never merge. The second warm-cache measurement of pull request #297.
+# The jobs are generated from ci.yml at 1cbf3d44. seed-mac-app builds that commit as main
+# would, and saves the Xcode compilation cache. The warm jobs do the work of two typical pull
+# requests on top of it: warm-*-swift changes Rust, ApassyMacKit and the app, and
+# warm-mac-app-rust changes Rust only. The Rust dependency caches are those of the first
+# measurement on this branch (the same Cargo.lock).
 # The name CI and the path ci.yml let ci-rerun.yml rerun jobs that got no runner.
-# The steps are copies of ci.yml at 72b0d44b. The Rust dependency caches have a warm297- key, so
-# that the seeds always save and no cache of main is used.
 on:
   push:
     branches: ["ci/warm-297-72b0d44b"]
@@ -19,21 +20,19 @@ concurrency:
 
 jobs:
   seed-mac-app:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    if: github.ref == 'refs/heads/ci/warm-297-72b0d44b'
     runs-on: macos-26
     timeout-minutes: 45
+    # One after the other with release-binaries: see the limit above `jobs`.
     steps:
-      - name: Check out the seed commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          fetch-depth: 1
-      - name: Verify the seed source
-        run: |
-          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
+          ref: 1cbf3d4417db33d4ba29720b46af74583a5680a9
+          # The relink check compares the merge commit with its base.
+          fetch-depth: 2
       - name: Select Xcode 26
+        id: xcode
         env:
           XCODE_APP: /Applications/Xcode_26.3.app
         run: |
@@ -50,6 +49,9 @@ jobs:
             *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
           esac
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
+          echo "compilation-key=xcode-cas-mac-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
+          echo "sources=$(git rev-parse HEAD:mac)" >>"$GITHUB_OUTPUT"
           echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
       - uses: ./.github/actions/setup-xcodegen
       - name: Generate the Mac app Xcode project
@@ -57,12 +59,29 @@ jobs:
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
-        id: rust-deps
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: warm297-mac-app
           cache-bin: false
-          save-if: true
+          save-if: false
+      # Main saves the build results of the app, and a pull request starts from them.
+      # The build steps below always run.
+      - name: Restore the app build cache
+        id: apple-cache
+        if: false
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: restore
+      # Xcode finds each compiled file by the content of its inputs, so an older cache is safe:
+      # what does not match is compiled. Main always starts without one and saves a full one.
+      - name: Restore the Xcode compilation cache
+        if: false
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+          restore-keys: ${{ steps.xcode.outputs.compilation-key }}-
       - name: Build the Mac app static library
         env:
           APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
@@ -72,8 +91,24 @@ jobs:
       - name: Build Apassy Next (Debug)
         run: >-
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
-          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO
+          COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+
+      # The files that connect the Rust library with Xcode. Any doubt counts as a change.
+      - name: Check whether the Rust and Xcode wiring changed
+        id: wiring
+        if: false
+        run: |
+          changed=true
+          if git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- mac/project.yml scripts/build-mac-core.sh scripts/mac-project.sh \
+              crates/apassy-mac-core/Cargo.toml .github/actions/setup-xcodegen .github/workflows/ci.yml; then
+            changed=false
+          fi
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
+      # A second build. A pull request that leaves the wiring as it is skips it: main did it.
       - name: Check that a Rust change links Apassy Next again
+        if: true || steps.wiring.outputs.changed != 'false'
         run: |
           binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
           if [ -f "$binary.debug.dylib" ]; then
@@ -83,97 +118,50 @@ jobs:
           sleep 1
           touch crates/apassy-mac-core/src/lib.rs
           xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
-            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
           after=$(stat -f %m "$binary")
           echo "$(basename "$binary") modification time: $before -> $after"
           test "$after" -gt "$before"
+
       - name: Test the Swift to Rust connection
         run: |
           xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
-            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
           "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
-      # The save phase of .github/actions/apple-build-cache without its main-only guard: the same
-      # cache.py, keys, staging paths and pinned actions.
-      - name: Compute the cache keys
-        id: keys
-        run: python3 -I .github/actions/apple-build-cache/cache.py keys mac
-      - name: Look for a saved rust part
-        id: rust-saved
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-          lookup-only: true
-      - name: Look for a saved swift part
-        id: swift-saved
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-          lookup-only: true
-      - name: Collect the builds to save
-        id: stage
-        env:
-          RUST_HIT: ${{ steps.rust-saved.outputs.cache-hit }}
-          SWIFT_HIT: ${{ steps.swift-saved.outputs.cache-hit }}
-        run: python3 -I .github/actions/apple-build-cache/cache.py stage mac
-      - name: Save the rust part
-        if: steps.stage.outputs.save-rust == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-      - name: Save the swift part
-        if: steps.stage.outputs.save-swift == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-      - name: Confirm the saved rust part
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-      - name: Confirm the saved swift part
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
 
-  seed-ios-build:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+      - name: Save the Xcode compilation cache
+        if: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+      # After the last app step, so only a build that passed is saved.
+      - name: Save the app build cache
+        if: false
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: save
+
+  warm-mac-app-swift:
+    needs: seed-mac-app
+    if: github.ref == 'refs/heads/ci/warm-297-72b0d44b'
     runs-on: macos-26
-    timeout-minutes: 65
-    env:
-      APASSY_IOS_SCENES: '0'
+    timeout-minutes: 45
+    # One after the other with release-binaries: see the limit above `jobs`.
     steps:
-      - name: Check out the seed commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          fetch-depth: 1
-      - name: Verify the seed source
-        run: |
-          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
-      - name: Select Xcode 26.6
+          ref: 369b8c74b5ddd8650e6abd1f54ce19b76472d444
+          # The relink check compares the merge commit with its base.
+          fetch-depth: 2
+      - name: Select Xcode 26
         id: xcode
         env:
-          XCODE_APP: /Applications/Xcode_26.6.app
+          XCODE_APP: /Applications/Xcode_26.3.app
         run: |
           if [ ! -d "$XCODE_APP" ]; then
             shopt -s nullglob
@@ -182,167 +170,295 @@ jobs:
             exit 1
           fi
           export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            2[6-9].*|[3-9][0-9].*) ;;
+            *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
+          esac
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
-          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
           build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
-          echo "cache-key=ios-core-xcode26.6-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
-          echo "iOS Simulator SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+          echo "compilation-key=xcode-cas-mac-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
+          echo "sources=$(git rev-parse HEAD:mac)" >>"$GITHUB_OUTPUT"
+          echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
       - uses: ./.github/actions/setup-xcodegen
-      - name: Install Rust 1.97.0
-        run: >-
-          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-          --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      - name: Cache Rust dependencies
-        id: rust-deps
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: warm297-${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
-          cache-bin: false
-          save-if: true
-      - name: Build the iPhone vault core (Simulator and macOS)
-        timeout-minutes: 25
-        run: rustup run 1.97.0 bash scripts/ci-ios-app.sh core
-      - name: Test the iPhone models, multi-vault preview and core bridge
-        timeout-minutes: 15
-        run: bash scripts/ci-ios-app.sh models
-      - name: Build the iPhone app and its extensions
-        timeout-minutes: 15
-        run: bash scripts/ci-ios-app.sh app
-      # The save phase of .github/actions/apple-build-cache without its main-only guard: the same
-      # cache.py, keys, staging paths and pinned actions.
-      - name: Compute the cache keys
-        id: keys
-        run: python3 -I .github/actions/apple-build-cache/cache.py keys ios
-      - name: Look for a saved rust part
-        id: rust-saved
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-          lookup-only: true
-      - name: Look for a saved swift part
-        id: swift-saved
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-          lookup-only: true
-      - name: Collect the builds to save
-        id: stage
-        env:
-          RUST_HIT: ${{ steps.rust-saved.outputs.cache-hit }}
-          SWIFT_HIT: ${{ steps.swift-saved.outputs.cache-hit }}
-        run: python3 -I .github/actions/apple-build-cache/cache.py stage ios
-      - name: Save the rust part
-        if: steps.stage.outputs.save-rust == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-      - name: Save the swift part
-        if: steps.stage.outputs.save-swift == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-      - name: Confirm the saved rust part
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.rust-path }}
-          key: ${{ steps.keys.outputs.rust-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-      - name: Confirm the saved swift part
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ steps.keys.outputs.swift-path }}
-          key: ${{ steps.keys.outputs.swift-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-
-  seed-test-build-macos:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - name: Check out the seed commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          fetch-depth: 1
-      - name: Verify the seed source
-        run: |
-          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          # Also restored by macos in a pull request.
-          shared-key: warm297-dev-tests-macos
-          cache-bin: false
-          save-if: true
-      - name: Fetch Cargo dependencies
-        run: cargo fetch --locked
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Build the test archive
-        run: bash scripts/ci-nextest.sh archive root "$RUNNER_TEMP/nextest-root-macos.tar.zst"
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-          cargo nextest --version
-
-  seed-macos-quality:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
-    runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-      - name: Check out the seed commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          fetch-depth: 2
-      - name: Verify the seed source
-        run: |
-          test "$(git rev-parse HEAD)" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
+      - name: Generate the Mac app Xcode project
+        run: scripts/mac-project.sh
       - name: Install Rust 1.97.0
         run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          shared-key: warm297-mac-app
+          cache-bin: false
+          save-if: false
+      # Main saves the build results of the app, and a pull request starts from them.
+      # The build steps below always run.
+      - name: Restore the app build cache
+        id: apple-cache
+        if: true
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: restore
+      # Xcode finds each compiled file by the content of its inputs, so an older cache is safe:
+      # what does not match is compiled. Main always starts without one and saves a full one.
+      - name: Restore the Xcode compilation cache
+        if: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+          restore-keys: ${{ steps.xcode.outputs.compilation-key }}-
+      - name: Build the Mac app static library
+        env:
+          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
+        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
+      - name: Test ApassyMacKit
+        run: swift test --package-path mac/ApassyMacKit
+      - name: Build Apassy Next (Debug)
+        run: >-
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO
+          COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+
+      # The files that connect the Rust library with Xcode. Any doubt counts as a change.
+      - name: Check whether the Rust and Xcode wiring changed
+        id: wiring
+        if: true
+        run: |
+          changed=true
+          if git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- mac/project.yml scripts/build-mac-core.sh scripts/mac-project.sh \
+              crates/apassy-mac-core/Cargo.toml .github/actions/setup-xcodegen .github/workflows/ci.yml; then
+            changed=false
+          fi
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
+      # A second build. A pull request that leaves the wiring as it is skips it: main did it.
+      - name: Check that a Rust change links Apassy Next again
+        if: false || steps.wiring.outputs.changed != 'false'
+        run: |
+          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
+          if [ -f "$binary.debug.dylib" ]; then
+            binary="$binary.debug.dylib"
+          fi
+          before=$(stat -f %m "$binary")
+          sleep 1
+          touch crates/apassy-mac-core/src/lib.rs
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+          after=$(stat -f %m "$binary")
+          echo "$(basename "$binary") modification time: $before -> $after"
+          test "$after" -gt "$before"
+
+      - name: Test the Swift to Rust connection
+        run: |
+          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
+
+      - name: Save the Xcode compilation cache
+        if: false
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+      # After the last app step, so only a build that passed is saved.
+      - name: Save the app build cache
+        if: false
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: save
+
+  warm-mac-app-rust:
+    needs: seed-mac-app
+    if: github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-26
+    timeout-minutes: 45
+    # One after the other with release-binaries: see the limit above `jobs`.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 6b1bd3a8dde32a6e164c9f65fb98fd5d0bff501c
+          # The relink check compares the merge commit with its base.
+          fetch-depth: 2
+      - name: Select Xcode 26
+        id: xcode
+        env:
+          XCODE_APP: /Applications/Xcode_26.3.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          case "$sdk" in
+            2[6-9].*|[3-9][0-9].*) ;;
+            *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
+          esac
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
+          echo "compilation-key=xcode-cas-mac-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
+          echo "sources=$(git rev-parse HEAD:mac)" >>"$GITHUB_OUTPUT"
+          echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
+      - uses: ./.github/actions/setup-xcodegen
+      - name: Generate the Mac app Xcode project
+        run: scripts/mac-project.sh
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: warm297-mac-app
+          cache-bin: false
+          save-if: false
+      # Main saves the build results of the app, and a pull request starts from them.
+      # The build steps below always run.
+      - name: Restore the app build cache
+        id: apple-cache
+        if: true
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: restore
+      # Xcode finds each compiled file by the content of its inputs, so an older cache is safe:
+      # what does not match is compiled. Main always starts without one and saves a full one.
+      - name: Restore the Xcode compilation cache
+        if: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+          restore-keys: ${{ steps.xcode.outputs.compilation-key }}-
+      - name: Build the Mac app static library
+        env:
+          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
+        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
+      - name: Test ApassyMacKit
+        run: swift test --package-path mac/ApassyMacKit
+      - name: Build Apassy Next (Debug)
+        run: >-
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO
+          COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+
+      # The files that connect the Rust library with Xcode. Any doubt counts as a change.
+      - name: Check whether the Rust and Xcode wiring changed
+        id: wiring
+        if: true
+        run: |
+          changed=true
+          if git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null &&
+            git diff --quiet 'HEAD^1' HEAD -- mac/project.yml scripts/build-mac-core.sh scripts/mac-project.sh \
+              crates/apassy-mac-core/Cargo.toml .github/actions/setup-xcodegen .github/workflows/ci.yml; then
+            changed=false
+          fi
+          echo "changed=$changed" >>"$GITHUB_OUTPUT"
+      # A second build. A pull request that leaves the wiring as it is skips it: main did it.
+      - name: Check that a Rust change links Apassy Next again
+        if: false || steps.wiring.outputs.changed != 'false'
+        run: |
+          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
+          if [ -f "$binary.debug.dylib" ]; then
+            binary="$binary.debug.dylib"
+          fi
+          before=$(stat -f %m "$binary")
+          sleep 1
+          touch crates/apassy-mac-core/src/lib.rs
+          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+          after=$(stat -f %m "$binary")
+          echo "$(basename "$binary") modification time: $before -> $after"
+          test "$after" -gt "$before"
+
+      - name: Test the Swift to Rust connection
+        run: |
+          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO \
+            COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/xcode-cas" build
+          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
+
+      - name: Save the Xcode compilation cache
+        if: false
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xcode-cas
+          key: ${{ steps.xcode.outputs.compilation-key }}-${{ steps.xcode.outputs.sources }}
+      # After the last app step, so only a build that passed is saved.
+      - name: Save the app build cache
+        if: false
+        uses: ./.github/actions/apple-build-cache
+        with:
+          app: mac
+          phase: save
+
+  warm-macos-swift:
+    if: github.ref == 'refs/heads/ci/warm-297-72b0d44b'
+    runs-on: macos-15
+    timeout-minutes: 90
+    # See extension-browser.
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 369b8c74b5ddd8650e6abd1f54ce19b76472d444
+          # The pull request check can compare the merge commit with its base.
+          fetch-depth: 2
+
+      - name: Install Rust 1.97.0
+        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
+
+      # The action keys dependencies by OS, architecture, compiler, lockfile,
+      # and Cargo configuration. PRs can restore caches but cannot save them.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
           shared-key: warm297-dev-quality-macos
           cache-bin: false
-          save-if: true
+          save-if: false
+
+      # The cache above holds mostly Clippy results. This one holds the compiled test
+      # dependencies that test-build-macos saves on main (the same shared-key).
+      - name: Restore the Rust test dependencies
+        if: true
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: warm297-dev-tests-macos
+          cache-bin: false
+          save-if: false
+
       - name: Install cargo-nextest 0.9.150
         run: bash scripts/ci-install-nextest.sh
+
       - name: Fetch Cargo dependencies
         run: cargo +1.97.0 fetch --locked
-      - name: Run shared macOS Rust and Swift quality checks
+
+      # 'true' or 'false'. A missing output of reuse-pr counts as changed.
+      - name: Run the macOS checks of a pull request
+        if: true
         env:
-          APASSY_CI_EXPECTED_SHA: 72b0d44b5968143ceaf9eaae32323d2bce060ae5
+          APASSY_PR_ROOT: 'true'
+          APASSY_PR_MACOS: 'true'
+        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-macos-pr.sh
+
+      # From here on: main and manual runs only.
+      - name: Run shared macOS Rust and Swift quality checks
+        if: false
+        env:
+          APASSY_CI_EXPECTED_SHA: ${{ github.sha }}
           APASSY_CI_RECEIPT: ${{ runner.temp }}/macos-quality.json
         run: bash scripts/ci-macos-quality.sh
+
       - name: Check Host without desktop dependencies
+        if: false
         run: |
           cargo +1.97.0 clippy --locked -p apassy --no-default-features --features openssl,vault,host --lib -- -D warnings
           tree=$(cargo +1.97.0 tree --locked -p apassy --no-default-features --features openssl,vault,host -e normal --prefix none)
@@ -350,298 +466,28 @@ jobs:
             echo "Host must build without desktop dependencies."
             exit 1
           fi
-      # Preparation only: the three test commands below compile and do not run (--no-run).
+
+      # The quality checks lint the default member (the root package) and the test
+      # matrix runs it only, so the suspended start of the native helpers
+      # (crates/apassy-spawn, the crate with the `unsafe` system calls) gets its own lint
+      # and real-process tests here. One test at a time: a test counts the descriptors
+      # that other children inherit.
       - name: Lint and test the suspended helper start
+        if: false
         run: |
           cargo +1.97.0 clippy --offline --locked -p apassy-spawn --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
-          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --no-run
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-spawn --test-threads 1
+
+      # Select only the Watch core so another package's default features cannot
+      # silently switch SQLCipher from CommonCrypto to OpenSSL.
       - name: Test the Watch core with CommonCrypto
+        if: false
         env:
           APASSY_TEST_WATCH_CIPHER_PROVIDER: commoncrypto
-        run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow --no-run
+        run: cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-core --no-default-features --test watch_flow
+
       - name: Lint and test the Mac app C interface
+        if: false
         run: |
           cargo +1.97.0 clippy --offline --locked -p apassy-mac-core --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks -D unsafe_op_in_unsafe_fn
-          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core --no-run
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-          cargo nextest --version
-
-  warm-macos:
-    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
-    runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-      - name: Check out the merge commit of the pull request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
-          fetch-depth: 2
-      - name: Verify the merge commit
-        run: |
-          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
-          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          git cat-file -e 'HEAD^1^{commit}'
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-      - name: Cache Rust dependencies
-        id: quality-deps
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: warm297-dev-quality-macos
-          cache-bin: false
-          save-if: false
-      - name: Restore the Rust test dependencies
-        id: test-deps
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: warm297-dev-tests-macos
-          cache-bin: false
-          save-if: false
-      - name: Install cargo-nextest 0.9.150
-        run: bash scripts/ci-install-nextest.sh
-      - name: Fetch Cargo dependencies
-        run: cargo +1.97.0 fetch --locked
-      - name: Run the macOS checks of a pull request
-        env:
-          APASSY_PR_ROOT: 'true'
-          APASSY_PR_MACOS: 'true'
-        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-macos-pr.sh
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-          cargo nextest --version
-      - name: Check that this measurement was warm
-        if: ${{ !cancelled() }}
-        env:
-          HIT_QUALITY_DEPENDENCIES: ${{ steps.quality-deps.outputs.cache-hit }}
-          HIT_TEST_DEPENDENCIES: ${{ steps.test-deps.outputs.cache-hit }}
-        run: |
-          valid=true
-          for name in HIT_QUALITY_DEPENDENCIES HIT_TEST_DEPENDENCIES; do
-            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
-            [ "${!name:-}" = true ] || valid=false
-          done
-          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$valid" != true ]; then
-            echo "::error::INVALID warm measurement: a cache was not restored exactly."
-            exit 1
-          fi
-
-  warm-mac-app:
-    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - name: Check out the merge commit of the pull request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
-          fetch-depth: 2
-      - name: Verify the merge commit
-        run: |
-          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
-          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          git cat-file -e 'HEAD^1^{commit}'
-      - name: Select Xcode 26
-        env:
-          XCODE_APP: /Applications/Xcode_26.3.app
-        run: |
-          if [ ! -d "$XCODE_APP" ]; then
-            shopt -s nullglob
-            installed=(/Applications/Xcode*.app)
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
-            exit 1
-          fi
-          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
-          sdk="$(xcrun --sdk macosx --show-sdk-version)"
-          case "$sdk" in
-            2[6-9].*|[3-9][0-9].*) ;;
-            *) echo "::error::The Mac app needs macOS SDK 26 or later. Found $sdk."; exit 1 ;;
-          esac
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
-          echo "macOS SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
-      - uses: ./.github/actions/setup-xcodegen
-      - name: Generate the Mac app Xcode project
-        run: scripts/mac-project.sh
-      - name: Install Rust 1.97.0
-        run: rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-      - name: Cache Rust dependencies
-        id: rust-deps
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: warm297-mac-app
-          cache-bin: false
-          save-if: false
-      - name: Restore the app build cache
-        id: apple-cache
-        uses: ./.github/actions/apple-build-cache
-        with:
-          app: mac
-          phase: restore
-      - name: Build the Mac app static library
-        env:
-          APASSY_MAC_CORE_BUILD_DIR: ${{ github.workspace }}/crates/apassy-mac-core/build/Debug
-        run: rustup run 1.97.0 bash scripts/build-mac-core.sh debug
-      - name: Test ApassyMacKit
-        run: swift test --package-path mac/ApassyMacKit
-      - name: Build Apassy Next (Debug)
-        run: >-
-          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS'
-          -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
-      - name: Check that a Rust change links Apassy Next again
-        if: steps.apple-cache.outputs.core-hit != 'true'
-        run: |
-          binary="$RUNNER_TEMP/dd/Build/Products/Debug/Apassy Next.app/Contents/MacOS/apassy"
-          if [ -f "$binary.debug.dylib" ]; then
-            binary="$binary.debug.dylib"
-          fi
-          before=$(stat -f %m "$binary")
-          sleep 1
-          touch crates/apassy-mac-core/src/lib.rs
-          xcodebuild -project mac/Apassy.xcodeproj -scheme Apassy -configuration Debug -destination 'platform=macOS' \
-            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
-          after=$(stat -f %m "$binary")
-          echo "$(basename "$binary") modification time: $before -> $after"
-          test "$after" -gt "$before"
-      - name: Test the Swift to Rust connection
-        run: |
-          xcodebuild -project mac/Apassy.xcodeproj -scheme ApassyCoreSmoke -destination 'platform=macOS' \
-            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build
-          "$RUNNER_TEMP/dd/Build/Products/Debug/ApassyCoreSmoke"
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-      - name: Check that this measurement was warm
-        if: ${{ !cancelled() }}
-        env:
-          HIT_RUST_DEPENDENCIES: ${{ steps.rust-deps.outputs.cache-hit }}
-          HIT_CORE: ${{ steps.apple-cache.outputs.core-hit }}
-          HIT_SWIFT: ${{ steps.apple-cache.outputs.swift-hit }}
-        run: |
-          valid=true
-          for name in HIT_RUST_DEPENDENCIES HIT_CORE HIT_SWIFT; do
-            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
-            [ "${!name:-}" = true ] || valid=false
-          done
-          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$valid" != true ]; then
-            echo "::error::INVALID warm measurement: a cache was not restored exactly."
-            exit 1
-          fi
-
-  warm-ios-build:
-    needs: [seed-mac-app, seed-ios-build, seed-test-build-macos, seed-macos-quality]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/warm-297-72b0d44b'
-    runs-on: macos-26
-    timeout-minutes: 65
-    env:
-      APASSY_IOS_SCENES: '0'
-    steps:
-      - name: Check out the merge commit of the pull request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: 684bfc944426b38d4417371a20bede4fb3ad62b6
-          fetch-depth: 2
-      - name: Verify the merge commit
-        run: |
-          test "$(git rev-parse HEAD)" = 684bfc944426b38d4417371a20bede4fb3ad62b6
-          test "$(git rev-parse 'HEAD^{tree}')" = 6b09d5b60851af4d8e11c4d53ef98d46727ea747
-          test "$(git rev-parse 'HEAD^2')" = 72b0d44b5968143ceaf9eaae32323d2bce060ae5
-          git cat-file -e 'HEAD^1^{commit}'
-      - name: Select Xcode 26.6
-        id: xcode
-        env:
-          XCODE_APP: /Applications/Xcode_26.6.app
-        run: |
-          if [ ! -d "$XCODE_APP" ]; then
-            shopt -s nullglob
-            installed=(/Applications/Xcode*.app)
-            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
-            exit 1
-          fi
-          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
-          sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
-          build="$(xcodebuild -version | awk '/^Build version/ { print $3 }')"
-          echo "cache-key=ios-core-xcode26.6-$build-sdk$sdk" >>"$GITHUB_OUTPUT"
-          echo "iOS Simulator SDK $sdk, $(xcodebuild -version | tr '\n' ' ')"
-      - uses: ./.github/actions/setup-xcodegen
-      - name: Install Rust 1.97.0
-        run: >-
-          rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
-          --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      - name: Cache Rust dependencies
-        id: rust-deps
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: warm297-${{ steps.xcode.outputs.cache-key }}-${{ hashFiles('scripts/build-ios-core.sh') }}
-          cache-bin: false
-          save-if: false
-      - name: Restore the app build cache
-        id: apple-cache
-        uses: ./.github/actions/apple-build-cache
-        with:
-          app: ios
-          phase: restore
-      - name: Build the iPhone vault core (Simulator and macOS)
-        timeout-minutes: 25
-        run: GITHUB_EVENT_NAME=pull_request rustup run 1.97.0 bash scripts/ci-ios-app.sh core
-      - name: Test the iPhone models, multi-vault preview and core bridge
-        timeout-minutes: 15
-        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-ios-app.sh models
-      - name: Build the iPhone app and its extensions
-        timeout-minutes: 15
-        run: GITHUB_EVENT_NAME=pull_request bash scripts/ci-ios-app.sh app
-      - name: Log the tool versions
-        if: ${{ !cancelled() }}
-        run: |
-          echo "image ${ImageOS:-?} ${ImageVersion:-?}, $(uname -m), $(sysctl -n hw.ncpu) processors"
-          sw_vers
-          xcodebuild -version
-          rustc +1.97.0 -vV
-          cargo +1.97.0 -V
-          xcrun swiftc --version
-      - name: Check that this measurement was warm
-        if: ${{ !cancelled() }}
-        env:
-          HIT_RUST_DEPENDENCIES: ${{ steps.rust-deps.outputs.cache-hit }}
-          HIT_CORE: ${{ steps.apple-cache.outputs.core-hit }}
-          HIT_SWIFT: ${{ steps.apple-cache.outputs.swift-hit }}
-        run: |
-          valid=true
-          for name in HIT_RUST_DEPENDENCIES HIT_CORE HIT_SWIFT; do
-            echo "$name=${!name:-missing}" | tee -a "$GITHUB_STEP_SUMMARY"
-            [ "${!name:-}" = true ] || valid=false
-          done
-          echo "warm measurement valid=$valid" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$valid" != true ]; then
-            echo "::error::INVALID warm measurement: a cache was not restored exactly."
-            exit 1
-          fi
+          cargo +1.97.0 nextest run --profile ci --offline --locked -p apassy-mac-core

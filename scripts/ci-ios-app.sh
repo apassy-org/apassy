@@ -201,7 +201,8 @@ phase_app() {
     xcodebuild build -quiet \
         -project "$app/ApassyCompanionCI.xcodeproj" -scheme ApassyCompanion \
         -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" \
-        ARCHS=arm64 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
+        ARCHS=arm64 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
+        COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_CAS_PATH="$work/xcode-cas"
 }
 
 phase_build() {

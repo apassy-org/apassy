@@ -454,15 +454,48 @@ class MacosJobTests(unittest.TestCase):
         self.assertIn('run: swift test --package-path mac/ApassyMacKit\n', step(self.mac_app, 'Test ApassyMacKit'))
         self.assertNotIn('continue-on-error', self.mac_app)
 
-    def test_only_a_pull_request_with_the_core_of_main_skips_the_relink_check(self):
+    def test_only_a_pull_request_with_the_wiring_of_main_skips_the_relink_check(self):
         relink = step(self.mac_app, 'Check that a Rust change links Apassy Next again')
-        for hit in ('true', 'false', ''):
-            core = {'steps.apple-cache.outputs.core-hit': hit}
+        wiring = step(self.mac_app, 'Check whether the Rust and Xcode wiring changed')
+        self.assertIn('        id: wiring\n', wiring)
+        for changed in ('true', 'false', ''):
+            answer = {'steps.wiring.outputs.changed': changed}
             for draft in (True, False):
-                values = {**context('pull_request', draft=draft, mac=True), **core}
-                self.assertEqual(step_runs(relink, values), hit != 'true')
+                values = {**context('pull_request', draft=draft, mac=True), **answer}
+                self.assertTrue(step_runs(wiring, values))
+                self.assertEqual(step_runs(relink, values), changed != 'false')
             for event in ('push', 'workflow_dispatch'):
-                self.assertTrue(step_runs(relink, {**context(event), **core}))
+                self.assertTrue(step_runs(relink, {**context(event), **answer}))
+
+    def test_the_wiring_check_compares_the_merge_commit_with_its_base(self):
+        self.assertIn('          fetch-depth: 2\n', self.mac_app)
+        script = textwrap.dedent(
+            step(self.mac_app, 'Check whether the Rust and Xcode wiring changed').split('run: |\n')[1])
+        paths = re.search(r'HEAD -- (.*?); then', script, re.S).group(1).replace('\\\n', ' ').split()
+        for name in paths:
+            self.assertTrue((ROOT / name).exists(), name)
+        for changed, merge, expected in (('mac/project.yml', True, 'true'), ('src/lib.rs', True, 'false'),
+                                         ('src/lib.rs', False, 'true')):
+            with self.subTest(changed=changed, merge=merge), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                env = dict(os.environ, GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1',
+                           GITHUB_OUTPUT=str(root / 'output'))
+
+                def git(*args):
+                    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', *args],
+                                   cwd=root, env=env, check=True, capture_output=True)
+                git('init', '-q', '-b', 'main')
+                git('commit', '-qm', 'base', '--allow-empty')
+                git('checkout', '-q', '-b', 'change')
+                (root / changed).parent.mkdir(parents=True)
+                (root / changed).write_text('x')
+                git('add', changed)
+                git('commit', '-qm', 'change')
+                if merge:
+                    git('checkout', '-q', 'main')
+                    git('merge', '-q', '--no-ff', '-m', 'merge', 'change')
+                subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, check=True, capture_output=True)
+                self.assertEqual((root / 'output').read_text(), f'changed={expected}\n')
 
 
 class IosJobTests(unittest.TestCase):
@@ -672,8 +705,9 @@ class CacheTrustTests(unittest.TestCase):
         jobs = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
         self.assertEqual({name for name in jobs if 'apple-build-cache' in code(job(CI, name))},
                          {name for _, name, _ in self.APPS})
-        # The other direct uses of actions/cache are those of cargo-audit.
-        self.assertEqual({name for name in jobs if 'uses: actions/cache' in code(job(CI, name))}, {'audit'})
+        # The other direct uses of actions/cache: cargo-audit, and Xcode's compilation cache.
+        self.assertEqual({name for name in jobs if 'uses: actions/cache' in code(job(CI, name))},
+                         {'audit', 'mac-app', 'ios-build'})
         for path in (ROOT / '.github/workflows').glob('*.yml'):
             if path.name != 'ci.yml':
                 self.assertNotRegex(path.read_text(), r'apple-build-cache|dev-tests-macos|ios-core-xcode', path.name)
@@ -688,11 +722,39 @@ class CacheTrustTests(unittest.TestCase):
             self.assertNotRegex(step(job(CI, name), 'Save the app build cache'),
                                 r'always\(\)|cancelled\(\)|failure\(\)')
 
-    def test_only_the_relink_check_reads_the_result_of_the_cache(self):
+    def test_no_step_reads_the_result_of_the_cache(self):
         # A hit never skips a build or a test.
-        self.assertEqual(code(CI).count('steps.apple-cache.'), 1)
-        self.assertIn('steps.apple-cache.outputs.core-hit',
-                      step(job(CI, 'mac-app'), 'Check that a Rust change links Apassy Next again'))
+        self.assertNotIn('steps.apple-cache.', code(CI))
+
+    def test_main_alone_saves_the_xcode_compilation_cache(self):
+        script = (ROOT / 'scripts/ci-ios-app.sh').read_text()
+        for app, name, last in self.APPS:
+            text = job(CI, name)
+            restore = step(text, 'Restore the Xcode compilation cache')
+            save = step(text, 'Save the Xcode compilation cache')
+            self.assertIn('uses: actions/cache/restore@', restore)
+            self.assertIn('uses: actions/cache/save@', save)
+            for value in ('path', 'key'):
+                self.assertEqual(field(restore, value), field(save, value))
+            # Another version of Xcode never matches; other sources do.
+            prefix = '${{ steps.xcode.outputs.compilation-key }}-'
+            self.assertEqual(field(restore, 'restore-keys'), prefix)
+            self.assertEqual(field(save, 'key'), prefix + '${{ steps.xcode.outputs.sources }}')
+            self.assertIn(f'echo "compilation-key=xcode-cas-{app}-$build-sdk$sdk"', text)
+            self.assertIn(f'echo "sources=$(git rev-parse HEAD:{app})"', text)
+            names = step_names(text)
+            self.assertGreater(names.index('Save the Xcode compilation cache'), names.index(last))
+            for event, ref in self.RUNS:
+                values = {**context(event), 'github.ref': ref}
+                with self.subTest(app=app, event=event, ref=ref):
+                    self.assertEqual(step_runs(restore, values), event == 'pull_request')
+                    self.assertEqual(step_runs(save, values), (event, ref) == ('push', 'refs/heads/main'))
+            # Every app build of the job uses the directory that the steps carry.
+            builds = text if app == 'mac' else script.split('phase_app() {')[1].split('\n}\n')[0]
+            place = '$RUNNER_TEMP/xcode-cas' if app == 'mac' else '$work/xcode-cas'
+            self.assertEqual(field(save, 'path'), '${{ runner.temp }}/xcode-cas')
+            self.assertEqual(builds.count(f'COMPILATION_CACHE_CAS_PATH="{place}"'), 3 if app == 'mac' else 1)
+            self.assertEqual(builds.count('COMPILATION_CACHE_ENABLE_CACHING=YES'), 3 if app == 'mac' else 1)
 
     def test_the_iphone_core_cache_depends_on_xcode_and_the_build_script(self):
         text = job(CI, 'ios-build')

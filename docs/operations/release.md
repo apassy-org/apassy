@@ -22,8 +22,8 @@ attestations, SBOM, `latest.json`, and image names.
   artifact with `APASSY_PREBUILT_DIR`, the release path with an ad hoc signature, and only then
   uploads `apassy-release-COMMIT-ATTEMPT`.
   The job, step, and artifact names stay, because `scripts/ci-release-run.py` selects them.
-- On a pull request, `mac-app` checks Debug, Swift tests, relinking and the
-  Rust bridge. To check a Release build before merging, run CI manually on the
+- On a pull request, `mac-app` checks Debug, Swift tests and the Rust bridge, and
+  relinking when the wiring of Rust and Xcode changes. To check a Release build before merging, run CI manually on the
   candidate branch. The signing workflow accepts only the build from `main`.
 - Release job `macos` runs on `macos-26` with `APASSY_MAC_UI=swiftui`. It refuses an egui artifact,
   builds `Apassy.app` from the verified files, and checks `CFBundleIdentifier` `com.wydrox.apassy`,
