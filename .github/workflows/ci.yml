@@ -3,17 +3,27 @@ name: CI
 # One run for each update of a pull request, and one for each push to main. A push
 # to another branch or a tag runs nothing: its pull request or main runs the same
 # code. The site has its own workflow, and design/ is not part of the app.
-# A draft pull request skips the macOS jobs macos, extension and tests, and the
-# Release builds: GitHub has too few macOS runners. ci-rerun.yml reruns a job that
-# got no runner.
-# The targeted Swift job still runs its Debug tests, and a PR that changes the
-# iPhone app runs ios-build, ios-ui and ios-app, draft or not. Marking a PR ready for
-# review runs the full suite. Only that run can be reused on main.
+# No pull request, draft or ready, runs UI tests: no Simulator, no browser and no review
+# pictures. The extension browser tests run on main and in manual runs. The iPhone UI tests
+# run only in a manual run: ios_ui for the tests alone, ios_scenes for the pictures too.
+# A draft pull request also skips the macOS jobs macos and tests, and the Release builds:
+# GitHub has too few macOS runners. ci-rerun.yml reruns a job that got no runner.
+# The targeted Swift job still runs its Debug tests, and a PR that changes the iPhone app
+# runs ios-build, draft or not. Marking a PR ready for review runs the full PR suite. Only
+# that run can be reused on main.
 on:
   workflow_dispatch:
     inputs:
+      ios_ui:
+        description: Also run the iPhone UI tests, without review pictures
+        type: boolean
+        default: false
       ios_scenes:
-        description: Also run the iPhone job and save its review pictures
+        description: Also run the iPhone UI tests and save their review pictures
+        type: boolean
+        default: false
+      extension_screenshots:
+        description: Also save the review screenshots of the browser extension
         type: boolean
         default: false
   push:
@@ -49,22 +59,23 @@ jobs:
       reuse: ${{ steps.select.outputs.reuse }}
       mac-app-changed: ${{ steps.apple-paths.outputs.mac }}
       ios-app-changed: ${{ steps.apple-paths.outputs.ios }}
-      ios-scenes-changed: ${{ steps.apple-paths.outputs.scenes }}
-      # The limit is five macOS runners at once. Four jobs (macos, extension, two test
-      # groups) always run. On top come mac-app (one), release-binaries (one, never on a
-      # pull request) and the iPhone jobs (two: ios-ui starts after ios-build).
-      # cap-macos: six or more, so extension and macos run one after the other.
+      # The limit is five macOS runners at once. A ready pull request needs at most five:
+      # macos, two test groups, mac-app and ios-build. Other runs need extension-browser,
+      # macos, two test groups and release-binaries (not all when main reuses a PR run).
+      # On top come mac-app (one) and, in a manual run with iPhone UI tests, two ios-ui jobs
+      # (they start after ios-build).
+      # cap-macos: six or more, so extension-browser and macos run one after the other.
       # cap-tests: seven or more, so the two macOS test groups do the same.
-      # Eight need a manual run with ios_scenes: see mac-app.
-      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && github.event_name != 'pull_request') || (steps.apple-paths.outputs.ios == 'true' && github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
-      cap-tests: ${{ (steps.apple-paths.outputs.mac == 'true' && steps.apple-paths.outputs.ios == 'true' && github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
+      # Eight need a manual run with iPhone UI tests: see mac-app.
+      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && github.event_name != 'pull_request') || inputs.ios_ui || inputs.ios_scenes }}
+      cap-tests: ${{ inputs.ios_ui || inputs.ios_scenes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 2
-      # Prints mac=, ios= and scenes=. The first parent of a pull request's merge commit is
-      # its base, so the diff is the whole pull request. Without a base, all count as changed.
+      # Prints mac= and ios=. The first parent of a pull request's merge commit is
+      # its base, so the diff is the whole pull request. Without a base, both count as changed.
       - name: Check for Mac and iPhone app changes
         id: apple-paths
         env:
@@ -83,7 +94,7 @@ jobs:
             python3 scripts/ci_apple_changes.py "$base" HEAD >>"$GITHUB_OUTPUT"
           else
             echo "::warning::The base commit is not available, so the Mac and iPhone apps count as changed."
-            printf '%s\n' mac=true ios=true scenes=true >>"$GITHUB_OUTPUT"
+            printf '%s\n' mac=true ios=true >>"$GITHUB_OUTPUT"
           fi
       - name: Look up green PR evidence (errors run the full suite)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -105,17 +116,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Not on macos-15-intel: it is half as fast, and the timing of the save offer tests
-  # fails there (run 51571137900).
+  # The Node tests of the extension: no browser, so every run has them, on Linux.
   extension:
     needs: reuse-pr
-    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
+    if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+      - name: Install Node test dependencies
+        working-directory: extension-tests
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run extension Node models
+        working-directory: extension-tests
+        run: node --test fixtures/login-journey/*.unit.mjs fixtures/passkey-bridge/*.unit.mjs fixtures/passkey-rp/unit-checks.mjs
+
+  # The browser tests of the extension: main and manual runs, never a pull request. A pull
+  # request run is thus no evidence for them, so this job ignores `reuse`.
+  # Not on macos-15-intel: it is half as fast, and the timing of the save offer tests
+  # fails there (run 51571137900).
+  extension-browser:
+    needs: reuse-pr
+    if: always() && !cancelled() && github.event_name != 'pull_request'
     runs-on: macos-15
-    # When the run needs a sixth macOS runner, extension and macos run one after the other
+    # When the run needs a sixth macOS runner, this job and macos run one after the other
     # (cap-macos of reuse-pr).
     # Only these two jobs may use the group: GitHub cancels a second waiting job.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'extension' }}
+      group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'extension-browser' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,21 +175,19 @@ jobs:
       - name: Install Node test dependencies
         working-directory: extension-tests
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run extension Node models
-        working-directory: extension-tests
-        run: node --test fixtures/login-journey/*.unit.mjs fixtures/passkey-bridge/*.unit.mjs fixtures/passkey-rp/unit-checks.mjs
       - name: Run extension Playwright tests in isolated Helium profiles
         working-directory: extension-tests
         run: npm test
-      # Review screenshots of the field panel and the popup for the owner. Evidence to
-      # look at, not a check: neither step can change the result of this job.
+      # Review screenshots of the field panel and the popup for the owner, on request
+      # (extension_screenshots). Evidence to look at, not a check: neither step can change
+      # the result of this job.
       - name: Capture extension review screenshots
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.extension_screenshots }}
         continue-on-error: true
         working-directory: extension-tests
         run: npx playwright test --config playwright.screenshots.config.mjs
       - name: Upload extension review screenshots
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.extension_screenshots }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -169,7 +200,7 @@ jobs:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
-    # See extension.
+    # See extension-browser.
     concurrency:
       group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'macos' }}
       cancel-in-progress: false
@@ -243,10 +274,10 @@ jobs:
     if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
     runs-on: macos-26
     timeout-minutes: 45
-    # A manual run with ios_scenes can need eight macOS runners: mac-app and release-binaries,
+    # A manual run with iPhone UI tests can need eight macOS runners: mac-app and release-binaries,
     # and no other job, then also run one after the other.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'mac-builds' || 'mac-app' }}
+      group: ci-${{ github.run_id }}-${{ (inputs.ios_ui || inputs.ios_scenes) && 'mac-builds' || 'mac-app' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -341,12 +372,12 @@ jobs:
           python3 scripts/ci-release-artifact.py create "${args[@]}"
           python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
-  # The iPhone app with the real vault core, in three jobs (scripts/ci-ios-app.sh):
-  # ios-build runs the model tests and builds the app and its UI tests once, ios-ui runs
-  # the UI tests in two groups on a runner each, and ios-app checks the results together.
-  # Pull requests that change the iPhone app, drafts included, and manual runs with
-  # ios_scenes; never a push. The runner has no watchOS 27 SDK, so the Apple Watch app is
-  # not built here (docs/operations/xcode-cloud.md).
+  # The iPhone app with the real vault core (scripts/ci-ios-app.sh). ios-build runs the core
+  # and model tests. For a pull request that changes the iPhone app, drafts included, it then
+  # compiles the app and its extensions, and that is all. In a manual run with ios_ui or
+  # ios_scenes it builds the app and its UI tests once, ios-ui runs the UI tests in two groups
+  # on a runner each, and ios-app checks the results together. Never a push. The runner has no
+  # watchOS 27 SDK, so the Apple Watch app is not built here (docs/operations/xcode-cloud.md).
   #
   # The artifacts between these jobs have no attempt in their names: a rerun of one job
   # reads what the other jobs saved in an earlier attempt, and replaces only its own.
@@ -354,16 +385,16 @@ jobs:
     needs: reuse-pr
     if: >-
       (github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true') ||
-      (github.event_name == 'workflow_dispatch' && inputs.ios_scenes)
+      inputs.ios_ui || inputs.ios_scenes
     runs-on: macos-26
     timeout-minutes: 65
     outputs:
       # The UI tests are compiled for one mode, so ios-ui and ios-app must use the same.
       scenes: ${{ env.APASSY_IOS_SCENES }}
     env:
-      # '1' makes the review pictures: a ready pull request that changes a design scene, or a
-      # manual run that asks for them. With '0' every UI test still runs.
-      APASSY_IOS_SCENES: ${{ ((github.event_name == 'pull_request' && !github.event.pull_request.draft && needs.reuse-pr.outputs.ios-scenes-changed == 'true') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes)) && '1' || '0' }}
+      # '1' makes the review pictures: only a manual run that asks for them. With '0' every
+      # UI test of a manual run still runs.
+      APASSY_IOS_SCENES: ${{ inputs.ios_scenes && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -404,10 +435,17 @@ jobs:
       - name: Test the iPhone models, multi-vault preview and core bridge
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh models
+      # A pull request only compiles the app and its extensions: no UI tests, no Simulator.
+      - name: Build the iPhone app and its extensions
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 15
+        run: bash scripts/ci-ios-app.sh app
       - name: Build the iPhone app, its extensions, and the UI tests
+        if: github.event_name == 'workflow_dispatch'
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh build
       - name: Save the test build
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-test-build
@@ -417,11 +455,13 @@ jobs:
           retention-days: 2
           compression-level: 1
 
-  # No `if` here or in ios-app: a job that did not succeed skips the jobs after it.
+  # Manual runs only. The `if` has no status function such as always(), and ios-app has no
+  # `if`, so a job that did not succeed or did not run skips the jobs after it.
   # The run still fails, and ci-rerun.yml can rerun a job that only got no runner. A
   # job that ran and failed because of it would stop that rerun.
   ios-ui:
     needs: ios-build
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-26
     timeout-minutes: 70
     strategy:
@@ -483,7 +523,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The result of the iPhone checks: every UI test ran once and passed, and in review mode
+  # The result of the iPhone UI tests: every UI test ran once and passed, and in review mode
   # every picture is there. No Xcode, so it needs no macOS runner.
   ios-app:
     needs: [ios-build, ios-ui]
@@ -1019,8 +1059,8 @@ jobs:
             shard: 2
           - os: macos-15
             shard: 3
-    # When the run needs a seventh macOS runner, the two macOS groups run one after the
-    # other (cap-tests of reuse-pr). Every Linux group always has its own name.
+    # In a manual run with iPhone UI tests, the two macOS groups run one after the other
+    # (cap-tests of reuse-pr). Every Linux group always has its own name.
     concurrency:
       group: ci-${{ github.run_id }}-tests-${{ matrix.os }}-${{ needs.reuse-pr.outputs.cap-tests == 'true' && matrix.os == 'macos-15' && 'short' || matrix.shard }}
       cancel-in-progress: false
@@ -1152,7 +1192,7 @@ jobs:
     timeout-minutes: 60
     # See mac-app.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'mac-builds' || 'release-binaries' }}
+      group: ci-${{ github.run_id }}-${{ (inputs.ios_ui || inputs.ios_scenes) && 'mac-builds' || 'release-binaries' }}
       cancel-in-progress: false
     env:
       APASSY_MAC_UI: swiftui

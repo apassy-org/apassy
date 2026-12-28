@@ -14,7 +14,7 @@ changes = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(changes)
 
 NONE, MAC, IOS, BOTH = set(), {'mac'}, {'ios'}, {'mac', 'ios'}
-SCENES, ALL = {'ios', 'scenes'}, {'mac', 'ios', 'scenes'}
+ALL = BOTH
 APP = 'ios/ApassyCompanion'
 KIT = 'ios/ApassyVaultKit/Sources'
 WORKFLOW = '''name: CI
@@ -41,7 +41,7 @@ jobs:
             *) echo mac && true ;;
           esac
 
-  ios-app:
+  ios-build:
     needs: [reuse-pr]
     runs-on: macos-26
     steps:
@@ -98,44 +98,48 @@ class PathTests(unittest.TestCase):
                    'tests/fixtures/vault-transfer/wire.json')
         self.check(ALL, '.github/actions/setup-xcodegen/action.yml', 'scripts/ci_apple_changes.py')
 
-    def test_ios_without_pictures(self):
+    def test_ios_inputs(self):
         self.check(IOS, f'{APP}/Sources/Models/WatchSessionDelegate.swift', f'{APP}/Sources/Vault/VaultTransferWire.swift',
                    f'{APP}/ModelTests/Tests/AppModelsTests/A.swift', f'{APP}/AutoFill/AutoFillModel.swift',
                    'ios/ApassyCore/src/lib.rs', 'ios/ApassyCore/Cargo.toml', f'{KIT}/ApassyVaultKit/Models.swift',
                    'ios/ApassyVaultKit/Package.swift', 'scripts/build-ios-core.sh',
                    'licenses/THIRD-PARTY-NOTICES.md', 'tests/fixtures/credential-request-v1/card-body.json')
 
-    def test_ios_with_pictures(self):
-        self.check(SCENES, f'{APP}/Sources/Views/Pairing/QRScannerView.swift',
+    def test_ios_app_sources(self):
+        self.check(IOS, f'{APP}/Sources/Views/Pairing/QRScannerView.swift',
                    f'{APP}/Sources/Views/Shared/CodeScannerPanel.swift', f'{APP}/Sources/Views/Shared/R9.swift',
                    f'{APP}/Sources/Demo/AppShell.swift', f'{APP}/Sources/Previews/PreviewData.swift',
                    f'{APP}/Sources/ApassyCompanionApp.swift', f'{APP}/Sources/Vault/CredentialLooks.swift',
                    f'{APP}/Resources/Assets.xcassets/AccentColor.colorset/Contents.json',
-                   f'{APP}/UITests/DesignScenesUITests.swift', f'{APP}/project.yml', f'{APP}/Info.plist',
+                   f'{APP}/project.yml', f'{APP}/Info.plist',
                    f'{APP}/ApassyCompanion.xcodeproj/project.pbxproj', 'scripts/ci-ios-app.sh',
                    f'{KIT}/ApassyVaultDemo/DemoVault.swift', f'{KIT}/ApassyVaultKit/SharingPreview.swift',
                    f'{KIT}/ApassyVaultKit/PreviewVaultService+DesignScenes.swift',
                    f'{APP}/Sources/NewArea/A.swift', 'ios/NewKit/A.swift')
 
-    def test_text_and_models_can_change_a_captured_screen(self):
+    def test_ios_text_and_models(self):
         kit = 'ios/ApassyCompanionKit/Sources/ApassyCompanionKit'
-        self.check(SCENES, f'{APP}/Sources/Vault/VaultText.swift', f'{APP}/Sources/Vault/SharingText.swift',
+        self.check(IOS, f'{APP}/Sources/Vault/VaultText.swift', f'{APP}/Sources/Vault/SharingText.swift',
                    f'{APP}/Sources/Vault/R9Template.swift', f'{APP}/Sources/Vault/SearchRecents.swift',
                    f'{APP}/Sources/Models/Decisions.swift', f'{APP}/Sources/Models/AppModel.swift',
-                   f'{APP}/Sources/Vault/VaultModel.swift', f'{kit}/Presentation.swift', f'{kit}/TextRules.swift')
-        self.check(IOS, f'{kit}/Transport.swift')
+                   f'{APP}/Sources/Vault/VaultModel.swift', f'{kit}/Presentation.swift', f'{kit}/TextRules.swift',
+                   f'{kit}/Transport.swift')
 
-    def test_watch_app_is_not_built_by_ios_app(self):
+    def test_ui_tests_do_not_start_the_ios_build(self):
+        """A pull request does not compile them."""
+        self.check(NONE, f'{APP}/UITests/DesignScenesUITests.swift', f'{APP}/UITests/New/A.swift')
+        self.check(IOS, f'{APP}/UITestsNew.swift')
+
+    def test_watch_app_is_not_built_by_ios_build(self):
         self.check(NONE, f'{APP}/Watch/Sources/App/WatchLaunch.swift', f'{APP}/Watch/Info.plist',
                    f'{APP}/ci_scripts/ci_post_clone.sh')
-        self.check(SCENES, f'{APP}/Sources/Models/AppleWatchLink.swift', f'{APP}/WatchLink.swift')
+        self.check(IOS, f'{APP}/Sources/Models/AppleWatchLink.swift', f'{APP}/WatchLink.swift')
 
     def test_each_listed_path_exists(self):
         """A moved input must not leave a stale entry behind."""
         optional = {'rust-toolchain', 'build.rs', '.gitattributes'}
         for name in {*changes.EVERYTHING, *changes.SHARED_BUILD, *changes.SHARED_UNUSED, *changes.MAC_INPUTS,
-                     *changes.MAC_UNUSED, *changes.MAC_EMBEDDED, *changes.IOS_INPUTS, *changes.IOS_UNUSED,
-                     *changes.SCENE_INPUTS, *changes.SCENE_UNUSED} - optional:
+                     *changes.MAC_UNUSED, *changes.MAC_EMBEDDED, *changes.IOS_INPUTS, *changes.IOS_UNUSED} - optional:
             with self.subTest(name=name):
                 path = ROOT / name
                 self.assertTrue(path.is_dir() if name.endswith('/') else path.is_file())
@@ -156,8 +160,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_apple_jobs(self):
         self.check(MAC, 'echo mac', 'echo changed')
-        self.check(SCENES, 'echo ios', 'echo changed')
-        self.check(SCENES, '      - run: echo ios\n', '      - run: echo ios\n      - run: echo last\n')
+        self.check(IOS, 'echo ios', 'echo changed')
+        self.check(IOS, '      - run: echo ios\n', '      - run: echo ios\n      - run: echo last\n')
         self.check(MAC, '  mac-app:\n', '  mac-app:\n    timeout-minutes: 5\n')
         # A deeper comment can be script text, so it counts for its own job only.
         self.check(MAC, '          esac\n', '          esac\n          # note\n')
@@ -179,7 +183,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_a_job_that_an_apple_job_needs(self):
         text = WORKFLOW.replace('needs: [reuse-pr]', 'needs: [reuse-pr, audit]')
-        self.check(SCENES, 'cargo audit', 'cargo audit --quiet', text)
+        self.check(IOS, 'cargo audit', 'cargo audit --quiet', text)
 
     def test_yaml_that_can_hide_a_change(self):
         cases = {
@@ -213,13 +217,11 @@ class WorkflowTests(unittest.TestCase):
         jobs = changes.split_workflow(text)[1]
         self.assertLessEqual({'reuse-pr', *changes.APPLE_JOBS}, jobs.keys())
         self.assertEqual(jobs.keys() - changes.APPLE_JOBS.keys() - {'reuse-pr'}, changes.OTHER_JOBS)
-        for job in ('audit', 'linux', 'relay-worker'):
+        for job in ('audit', 'linux', 'relay-worker', 'extension', 'extension-browser', 'ios-ui', 'ios-app'):
             with self.subTest(job=job):
                 self.check(NONE, f'\n  {job}:\n', f'\n  {job}:\n    continue-on-error: true\n', text)
         self.check(MAC, '\n  mac-app:\n', '\n  mac-app:\n    continue-on-error: true\n', text)
-        for job in ('ios-build', 'ios-ui', 'ios-app'):
-            with self.subTest(job=job):
-                self.check(SCENES, f'\n  {job}:\n', f'\n  {job}:\n    continue-on-error: true\n', text)
+        self.check(IOS, '\n  ios-build:\n', '\n  ios-build:\n    continue-on-error: true\n', text)
         self.check(ALL, '\n  reuse-pr:\n', '\n  reuse-pr:\n    continue-on-error: true\n', text)
 
 
@@ -254,11 +256,11 @@ class GitTests(unittest.TestCase):
         self.git('commit', '-q', '-m', 'change')
 
     def check(self, expected, *args, cwd=None):
-        """The three literal lines, and status 0 in every case."""
+        """The two literal lines, and status 0 in every case."""
         result = subprocess.run((sys.executable, str(SCRIPT), *(args or ('HEAD^1', 'HEAD'))), env=self.env,
                                 cwd=cwd or self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        lines = ''.join(f'{name}={str(name in expected).lower()}\n' for name in ('mac', 'ios', 'scenes'))
+        lines = ''.join(f'{name}={str(name in expected).lower()}\n' for name in ('mac', 'ios'))
         self.assertEqual(result.stdout, lines, result.stderr)
         return result.stderr
 
@@ -292,7 +294,7 @@ class GitTests(unittest.TestCase):
         self.git('mv', f'{APP}/Sources/Views/A.swift', 'docs/A.swift')
         self.commit()
         self.git('config', 'diff.renames', 'true')
-        self.check(SCENES)
+        self.check(IOS)
 
     def test_unusual_file_names(self):
         for name in ('mac/new\nline.swift', 'mac/tab\t"quote".swift', 'mac/zażółć 🍏.swift', 'mac/ -- .swift'):
@@ -310,7 +312,7 @@ class GitTests(unittest.TestCase):
         self.write(f'{APP}/Sources/Models/A.swift', 'x\n')
         self.commit()
         self.git('config', 'diff.relative', 'true')
-        self.check(SCENES, cwd=self.repo / 'mac')
+        self.check(IOS, cwd=self.repo / 'mac')
 
     def test_every_error_selects_everything(self):
         for args in (('', 'HEAD'), ('0' * 40, 'HEAD'), ('missing', 'HEAD'), ('--help', 'HEAD'), ('HEAD',)):

@@ -3,13 +3,13 @@
 
     python3 scripts/ci_apple_changes.py BASE HEAD >>"$GITHUB_OUTPUT"
 
-Prints exactly three lines, each `true` or `false`:
+Prints exactly two lines, each `true` or `false`:
 
     mac=     the job mac-app: the Swift Mac app and the Rust code that it links
-    ios=     ios-build, both ios-ui groups and the final ios-app check
-    scenes=  the pictures of the design scenes too (implies ios)
+    ios=     ios-build of a pull request: core, model and bridge tests, and the app build
 
-Every doubt selects all three: an unknown commit, a git error, or a workflow that this
+The iPhone UI tests and pictures are for manual runs only, so no change selects them.
+Every doubt selects both: an unknown commit, a git error, or a workflow that this
 script cannot split into jobs. The exit status is then still 0, with the reason on
 stderr. Draft, push and manual rules belong to the workflow, not here.
 """
@@ -17,8 +17,8 @@ import re
 import subprocess
 import sys
 
-MAC, IOS, SCENES = 'mac', 'ios', 'scenes'
-ALL = frozenset({MAC, IOS, SCENES})
+MAC, IOS = 'mac', 'ios'
+ALL = frozenset({MAC, IOS})
 WORKFLOW = '.github/workflows/ci.yml'
 
 # In each path list, a name that ends with "/" is a directory; any other name is one file.
@@ -61,36 +61,22 @@ IOS_INPUTS = (
     # Read by ModelTests.
     'tests/fixtures/credential-request-v1/', 'tests/fixtures/vault-transfer/',
 )
-# ios-build does not build the watch app or run the Xcode Cloud hook.
-IOS_UNUSED = ('ios/ApassyCompanion/Watch/', 'ios/ApassyCompanion/ci_scripts/')
-
-# Models also provide text, icons and ordering for the captured screens. Include
-# new files in Sources by default. Exclude only known nonvisual inputs there.
-SCENE_INPUTS = ('ios/', 'scripts/ci-ios-app.sh')
-SCENE_UNUSED = (
-    'ios/ApassyCore/', 'ios/ApassyCompanionKit/', 'ios/ApassyVaultKit/',
-    'ios/ApassyCompanion/ModelTests/', 'ios/ApassyCompanion/Sources/Models/WatchSessionDelegate.swift',
-    'ios/ApassyCompanion/Sources/Vault/VaultTransferWire.swift', 'ios/ApassyCompanion/Sources/PushRegistrar.swift',
-    'ios/ApassyCompanion/AutoFill/', 'ios/ApassyCompanion/Notifications/',
-    'ios/ApassyCompanion/Privacy/', 'ios/ApassyCompanion/Apassy.entitlements',
-)
-# The kits supply display text and the preview vault that fills the scenes.
-SCENE_DATA = re.compile(
-    r'ios/ApassyCompanionKit/Sources/ApassyCompanionKit/(Presentation|TextRules)\.swift'
-    r'|ios/ApassyVaultKit/Sources/(ApassyVaultDemo/.*|.*Preview[^/]*)', re.S)
+# On a pull request, ios-build does not build the watch app or the UI tests, or run the
+# Xcode Cloud hook.
+IOS_UNUSED = ('ios/ApassyCompanion/Watch/', 'ios/ApassyCompanion/UITests/', 'ios/ApassyCompanion/ci_scripts/')
 
 # The jobs of ci.yml by effect. A job in neither list selects everything, and so does
 # any change outside the jobs (triggers, permissions, env, concurrency).
 APPLE_JOBS = {
     'mac-app': {MAC},
-    'ios-build': {IOS, SCENES},
-    'ios-ui': {IOS, SCENES},
-    'ios-app': {IOS, SCENES},
+    'ios-build': {IOS},
 }
 OTHER_JOBS = frozenset({
-    'extension', 'macos', 'portable', 'linux', 'relay', 'relay-worker', 'linux-node', 'linux-vault',
-    'linux-vault-package', 'linux-vault-verify', 'audit', 'tests', 'linux-isolation',
+    'extension', 'extension-browser', 'macos', 'portable', 'linux', 'relay', 'relay-worker',
+    'linux-node', 'linux-vault', 'linux-vault-package', 'linux-vault-verify', 'audit', 'tests', 'linux-isolation',
     'release-binaries',
+    # Manual runs only: no pull request runs them.
+    'ios-ui', 'ios-app',
 })
 JOB = re.compile(r'  ([A-Za-z_][A-Za-z0-9_-]*):[ ]*(#.*)?')
 # An anchor, alias or merge key where YAML can start a value: it can carry an edit from
@@ -188,8 +174,6 @@ def path_changes(path):
     if within(path, IOS_INPUTS) and not within(path, IOS_UNUSED) and (
             path.startswith('licenses/') or not path.endswith('.md')):
         selected.add(IOS)
-        if SCENE_DATA.fullmatch(path) or (within(path, SCENE_INPUTS) and not within(path, SCENE_UNUSED)):
-            selected.add(SCENES)
     return selected
 
 
@@ -220,7 +204,7 @@ def main(args):
     except Exception as error:  # Never skip a check because this script failed.
         print(f'ci_apple_changes: {error!r}; selecting every Apple check', file=sys.stderr)
         selected = ALL
-    print('\n'.join(f'{name}={"true" if name in selected else "false"}' for name in (MAC, IOS, SCENES)))
+    print('\n'.join(f'{name}={"true" if name in selected else "false"}' for name in (MAC, IOS)))
 
 
 if __name__ == '__main__':

@@ -149,9 +149,13 @@ class WorkflowTests(unittest.TestCase):
 
     def test_a_draft_uses_no_macos_test_jobs(self):
         text = (ROOT / '.github/workflows/ci.yml').read_text()
-        for name in ['extension', 'macos']:
-            body = text.split(f'\n  {name}:\n')[1].split('    steps:\n')[0]
-            self.assertIn('&& !github.event.pull_request.draft\n', body)
+        def header(name):
+            return text.split(f'\n  {name}:\n')[1].split('    steps:\n')[0]
+
+        self.assertIn('&& !github.event.pull_request.draft\n', header('macos'))
+        self.assertIn("github.event_name != 'pull_request'", header('extension-browser'))
+        self.assertIn('runs-on: ubuntu-24.04', header('extension'))
+        self.assertIn('github.event.pull_request.draft && \'["ubuntu-24.04"]\'', header('tests'))
 
 
 if __name__ == '__main__':

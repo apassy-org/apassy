@@ -4,10 +4,13 @@
 #
 #   scripts/ci-ios-app.sh core      # the real vault core: iOS Simulator and macOS slices
 #   scripts/ci-ios-app.sh models    # swift test: the app models, preview and core bridge
+#   scripts/ci-ios-app.sh app       # pull requests: only compile the app and its extensions
 #   scripts/ci-ios-app.sh build     # build the app and the UI tests once, into ios-test-build.tar
 #   scripts/ci-ios-app.sh ui-tests  # run one shard of the UI tests on one iPhone Simulator (iOS 26)
 #   scripts/ci-ios-app.sh scenes    # export the pictures of the design scenes of that shard
 #   scripts/ci-ios-app.sh verify    # check the evidence of both shards; needs no Xcode, runs on Linux
+#
+# A pull request runs core, models and app. A manual run with UI tests runs the others instead of app.
 #
 # Each shard has its own macOS runner: two Simulators on one hosted Mac are slower than one. The
 # runners share only files in $RUNNER_TEMP, which the workflow carries between them:
@@ -22,9 +25,9 @@
 # changes of the appearance for them. Give build, ui-tests, scenes and verify the same value.
 #
 # The runner has no watchOS 27 SDK, and the shipping project embeds the Apple Watch app. The
-# build phase therefore generates a throwaway project, ApassyCompanionCI, from a copy of
-# project.yml without the two watch targets. With APASSY_IOS_SCENES=0 it also compiles the UI tests
-# without the review pictures. Every other line of the spec stays as it is, so
+# app and build phases therefore generate a throwaway project, ApassyCompanionCI, from a copy of
+# project.yml without the two watch targets. With APASSY_IOS_SCENES=0, build also compiles the UI
+# tests without the review pictures. Every other line of the spec stays as it is, so
 # Xcode and Xcode Cloud are not affected. This proves nothing about the watch app.
 #
 # It writes the throwaway project into the checkout and restores tracked files there, so it
@@ -176,14 +179,29 @@ phase_models() {
         --filter 'PreviewMultiVaultTests|CoreMultiVaultTests|CoreSharingTests'
 }
 
-phase_build() {
-    rm -f "${work:?}/ios-test-build.tar"
+generate_project() {
     write_spec
-    echo "$pictures" >"$work/ios-scenes-mode"
     xcodegen generate --spec "$app/ApassyCompanionCI.yml"
     # XcodeGen also writes the Info.plist and entitlements files. Build with the committed ones.
     git diff --stat -- "$app"
     git restore -- "$app"
+}
+
+# The `build` action of the scheme has the app and its extensions; the UI tests are only in its test
+# action. The generic destination needs no Simulator. The vault core has an arm64 slice only, and the
+# Swift packages do not have the EXCLUDED_ARCHS of the project. Nothing runs this app: no signing.
+phase_app() {
+    generate_project
+    xcodebuild build -quiet \
+        -project "$app/ApassyCompanionCI.xcodeproj" -scheme ApassyCompanion \
+        -destination 'generic/platform=iOS Simulator' -derivedDataPath "$derived" \
+        ARCHS=arm64 CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO
+}
+
+phase_build() {
+    rm -f "${work:?}/ios-test-build.tar"
+    generate_project
+    echo "$pictures" >"$work/ios-scenes-mode"
     local simulator
     simulator=$(pick_simulator)
     # Signed to run locally (no team, no secrets): the Simulator needs the entitlements.
@@ -425,12 +443,13 @@ PYTHON
 case "${1:-}" in
 core) phase_core ;;
 models) phase_models ;;
+app) phase_app ;;
 build) phase_build ;;
 ui-tests) phase_ui_tests ;;
 scenes) phase_scenes ;;
 verify) phase_verify ;;
 *)
-    echo "usage: scripts/ci-ios-app.sh core|models|build|ui-tests|scenes|verify" >&2
+    echo "usage: scripts/ci-ios-app.sh core|models|app|build|ui-tests|scenes|verify" >&2
     exit 2
     ;;
 esac
