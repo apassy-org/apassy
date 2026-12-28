@@ -217,7 +217,9 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.check(NONE, f'\n  {job}:\n', f'\n  {job}:\n    continue-on-error: true\n', text)
         self.check(MAC, '\n  mac-app:\n', '\n  mac-app:\n    continue-on-error: true\n', text)
-        self.check(SCENES, '\n  ios-app:\n', '\n  ios-app:\n    continue-on-error: true\n', text)
+        for job in ('ios-build', 'ios-ui', 'ios-app'):
+            with self.subTest(job=job):
+                self.check(SCENES, f'\n  {job}:\n', f'\n  {job}:\n    continue-on-error: true\n', text)
         self.check(ALL, '\n  reuse-pr:\n', '\n  reuse-pr:\n    continue-on-error: true\n', text)
 
 

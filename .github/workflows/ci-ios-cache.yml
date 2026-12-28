@@ -1,6 +1,6 @@
 name: CI iPhone cache
 
-# Saves the Rust dependencies of the iPhone vault core for the ios-app job of ci.yml.
+# Saves the Rust dependencies of the iPhone vault core for the ios-build job of ci.yml.
 # Only main may save a cache that every pull request can read. This workflow builds
 # the core alone, without secrets, tests or a release. Neither CI nor Release waits for it.
 on:
@@ -55,7 +55,7 @@ jobs:
         run: >-
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt --component clippy
           --target aarch64-apple-ios-sim --target aarch64-apple-darwin
-      # Keep the Xcode, Rust, and shared-key lines the same as in ios-app of ci.yml.
+      # Keep the Xcode, Rust, and shared-key lines the same as in ios-build of ci.yml.
       - name: Cache Rust dependencies
         id: cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

@@ -1,11 +1,12 @@
-"""scripts/ci-ios-app.sh with inert tools: the two shards of the UI tests, the review pictures, and
-the check of the results. Never a Simulator, Xcode, XcodeGen or the network."""
+"""scripts/ci-ios-app.sh with inert tools: one build, a runner for each shard of the UI tests, the
+review pictures, and the check of the evidence. Never a Simulator, Xcode, XcodeGen or the network."""
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -15,7 +16,8 @@ APP = 'ios/ApassyCompanion'
 UITESTS = ROOT / APP / 'UITests'
 CONDITION = 'APASSY_NO_REVIEW_PICTURES'
 UDID = '00000000-0000-0000-0000-000000000017'
-CLONE = '00000000-0000-0000-0000-000000000018'
+SHARDS = ('flows', 'rest')
+PNG = b'\x89PNG\r\n\x1a\n'
 FLOWS = ['ConnectUITests', 'RequestsUITests', 'LibraryUITests']
 SOURCE = '''import XCTest
 
@@ -29,12 +31,23 @@ final class ConnectUITests: XCTestCase {
     private func helper() {}
 }
 
+final class RequestsUITests: XCTestCase {
+    func testOne() {
+    }
+}
+
+final class LibraryUITests: XCTestCase {
+    func testOne() {
+    }
+}
+
 final class AgentsUITests: XCTestCase {
     @MainActor func testOne() async throws {
     }
 }
 '''
-FLOWS_CASES = ('ConnectUITests/testOne()', 'ConnectUITests/testTwo()')
+FLOWS_CASES = ('ConnectUITests/testOne()', 'ConnectUITests/testTwo()', 'RequestsUITests/testOne()',
+               'LibraryUITests/testOne()')
 REST_CASES = ('AgentsUITests/testOne()',)
 
 
@@ -68,31 +81,29 @@ class IosParallelTests(unittest.TestCase):
         (self.root / APP / 'UITests').mkdir(parents=True)
         shutil.copy2(ROOT / APP / 'project.yml', self.root / APP)
         (self.root / APP / 'UITests/SomeUITests.swift').write_text(SOURCE)
-        self.work = self.base / 'work'
-        self.work.mkdir()
+        # The build, each shard and the check have their own machine: nothing but the carried files is shared.
+        self.machines = {name: self.base / f'runner-{name}' for name in ('build', *SHARDS, 'linux')}
+        for path in self.machines.values():
+            path.mkdir()
         self.bin = self.base / 'bin'
         self.bin.mkdir()
         log = '''printf '%s %s\\n' "${0##*/}" "$*" >> "$CALLS"\n'''
         for name in ['git', 'xcodegen']:
             self.tool(name, log)
-        # A shard passes only while the other one runs too: each waits for the start of the other.
         self.tool('xcodebuild', log + '''if [ "$1" = build-for-testing ]; then
-    mkdir -p "$RUNNER_TEMP/ios-dd/Build/Products"
-    touch "$RUNNER_TEMP/ios-dd/Build/Products/Apassy.xctestrun"
-    exit 0
+    products="$RUNNER_TEMP/ios-dd/Build/Products"
+    app="$products/Debug-iphonesimulator/ApassyCompanion.app"
+    mkdir -p "$app" "$products/Debug-iphonesimulator/Core.swiftmodule" "$RUNNER_TEMP/ios-dd/Logs"
+    [ -n "${NO_TESTRUN:-}" ] || touch "$products/Apassy.xctestrun"
+    touch "$app/ApassyCompanion"
+    chmod 755 "$app/ApassyCompanion"
+    [ -L "$app/link" ] || ln -s ApassyCompanion "$app/link"
+    touch "$products/Debug-iphonesimulator/Core.o" "$products/Debug-iphonesimulator/libcore.a"
+    exit "${BUILD_STATUS:-0}"
 fi
 while [ "$1" != -resultBundlePath ]; do shift; done
-mkdir "$2" || exit 98
-shard=$(basename "$2" .xcresult)
-case "$shard" in flows) other=rest status=${FLOWS_STATUS:-0} ;; *) other=flows status=${REST_STATUS:-0} ;; esac
-for _ in $(seq 100); do
-    [ ! -d "$RUNNER_TEMP/ios-ui-tests/$other.xcresult" ] || break
-    sleep 0.1
-done
-[ -d "$RUNNER_TEMP/ios-ui-tests/$other.xcresult" ] || exit 99
-[ "$shard" != "${SLOW_SHARD:-}" ] || sleep 1
-echo "finished $shard" >> "$CALLS"
-exit "$status"
+[ -n "${NO_BUNDLE:-}" ] || mkdir "$2" || exit 98
+exit "${TEST_STATUS:-0}"
 ''')
         self.tool('xcrun', log + '''shard=
 output=
@@ -107,10 +118,9 @@ done
 case "$*" in
 *--show-sdk-version) echo 26.5 ;;
 'simctl list devices available --json') cat "$FIXTURES/devices.json" ;;
-'simctl clone '*) echo "$CLONE" ;;
-'simctl bootstatus '"$CLONE"*) exit "${CLONE_BOOT_STATUS:-0}" ;;
+'simctl bootstatus '*) exit "${BOOT_STATUS:-0}" ;;
 'xcresulttool get test-results summary '*) cat "$FIXTURES/summary-$shard.json" ;;
-'xcresulttool get test-results tests '*) cat "$FIXTURES/cases-$shard.json" ;;
+'xcresulttool get test-results tests '*) cat "$FIXTURES/tests-$shard.json" ;;
 'xcresulttool export attachments '*) cp -R "$FIXTURES/attachments-$shard" "$output" ;;
 esac
 ''')
@@ -121,9 +131,9 @@ esac
         self.results('flows', FLOWS_CASES)
         self.results('rest', REST_CASES)
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', CALLS=str(self.base / 'calls'),
-                        FIXTURES=str(self.fixtures), CLONE=CLONE, RUNNER_TEMP=str(self.work), GITHUB_ACTIONS='true')
-        for name in ['APASSY_IOS_SCENES', 'UI_TESTS_OUTCOME', 'FLOWS_STATUS', 'REST_STATUS', 'SLOW_SHARD',
-                     'CLONE_BOOT_STATUS']:
+                        FIXTURES=str(self.fixtures), GITHUB_ACTIONS='true')
+        for name in ['APASSY_IOS_SCENES', 'APASSY_IOS_SHARD', 'NO_TESTRUN', 'BUILD_STATUS', 'NO_BUNDLE',
+                     'TEST_STATUS', 'BOOT_STATUS']:
             self.env.pop(name, None)
 
     def tool(self, name, body):
@@ -137,19 +147,47 @@ esac
     def results(self, shard, names, counts=None, **other):
         """The results of one shard: all `names` passed, but for `counts` and `other`, see `cases`."""
         self.fixture(f'summary-{shard}', summary(len(names), len(names)) if counts is None else counts)
-        self.fixture(f'cases-{shard}', cases(names, **other))
+        self.fixture(f'tests-{shard}', cases(names, **other))
 
-    def run_phase(self, phase, scenes=None, **changes):
-        env = dict(self.env, **changes)
+    def run_phase(self, phase, scenes=None, shard=None, **changes):
+        machine = shard if shard in SHARDS else 'linux' if phase == 'verify' else 'build'
+        env = dict(self.env, RUNNER_TEMP=str(self.machines[machine]), **changes)
         if scenes is not None:
             env['APASSY_IOS_SCENES'] = scenes
+        if shard is not None:
+            env['APASSY_IOS_SHARD'] = shard
         return subprocess.run(['bash', str(self.root / 'scripts/ci-ios-app.sh'), phase], env=env,
                               capture_output=True, text=True, timeout=30)
 
-    def passes(self, phase, scenes=None, **changes):
-        result = self.run_phase(phase, scenes, **changes)
+    def passes(self, phase, scenes=None, shard=None, **changes):
+        result = self.run_phase(phase, scenes, shard, **changes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
+
+    def build(self, scenes='0'):
+        """Build once and carry the archive to the runner of each shard."""
+        self.passes('build', scenes)
+        for shard in SHARDS:
+            shutil.copy2(self.machines['build'] / 'ios-test-build.tar', self.machines[shard])
+
+    def evidence(self, shard, machine=None):
+        return self.machines[machine or shard] / 'ios-evidence' / shard
+
+    def carry(self, scenes='0'):
+        """Evidence on the Linux runner as ui-tests writes it, from the current fixtures."""
+        for shard in SHARDS:
+            folder = self.evidence(shard, 'linux')
+            shutil.rmtree(folder, ignore_errors=True)
+            folder.mkdir(parents=True)
+            (folder / 'xcodebuild-status').write_text('0\n')
+            (folder / 'scenes-mode').write_text(f'{scenes}\n')
+            for kind in ('summary', 'tests'):
+                shutil.copy2(self.fixtures / f'{kind}-{shard}.json', folder / f'{kind}.json')
+
+    def refused(self, message, scenes='0'):
+        result = self.run_phase('verify', scenes)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stderr)
 
     def calls(self, start=''):
         path = self.base / 'calls'
@@ -199,150 +237,257 @@ esac
                 self.assertEqual(self.calls(), [])
 
     def test_the_later_phases_need_the_mode_of_the_build(self):
-        self.passes('build', '0')
-        result = self.run_phase('ui-tests', '1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('built with APASSY_IOS_SCENES=0', result.stderr)
-        self.assertEqual(self.calls('xcodebuild test-without-building'), [])
-        self.passes('ui-tests', '0')
-        self.assertNotEqual(self.run_phase('scenes', '1').returncode, 0)
+        self.build('0')
+        self.passes('ui-tests', '0', 'rest')
+        for phase, shard in (('ui-tests', 'flows'), ('scenes', 'rest')):
+            result = self.run_phase(phase, '1', shard)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('built with APASSY_IOS_SCENES=0', result.stderr)
+        self.assertEqual(len(self.calls('xcodebuild test-without-building')), 1)
+        self.assertEqual(self.calls('xcrun xcresulttool export'), [])
+        self.carry('0')
+        self.refused('shard rest: ran with APASSY_IOS_SCENES=0, but verify has 1', '1')
+
+    def test_the_phases_of_a_shard_need_its_name(self):
+        for phase in ('ui-tests', 'scenes'):
+            for shard in (None, '', 'both', 'flows rest'):
+                with self.subTest(phase=phase, shard=shard):
+                    result = self.run_phase(phase, '0', shard)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('APASSY_IOS_SHARD must be flows or rest', result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_script_runs_on_a_github_runner_only(self):
+        for phase in ('build', 'verify'):
+            self.assertEqual(self.run_phase(phase, '0', GITHUB_ACTIONS='').returncode, 1)
+        self.assertEqual(self.calls(), [])
+
+    # The archive of the build
+
+    def test_the_archive_has_what_the_tests_need_and_no_more(self):
+        self.build()
+        products = 'ios-dd/Build/Products'
+        app = f'{products}/Debug-iphonesimulator/ApassyCompanion.app'
+        with tarfile.open(self.machines['build'] / 'ios-test-build.tar') as archive:
+            self.assertEqual(sorted(archive.getnames()), sorted([
+                'ios-scenes-mode', f'{products}/Apassy.xctestrun', app, f'{app}/ApassyCompanion', f'{app}/link']))
+        self.passes('ui-tests', '0', 'rest')
+        unpacked = self.machines['rest'] / app
+        self.assertTrue(os.access(unpacked / 'ApassyCompanion', os.X_OK))
+        self.assertEqual(os.readlink(unpacked / 'link'), 'ApassyCompanion')
+
+    def test_a_failed_build_leaves_no_archive(self):
+        for changes in ({'BUILD_STATUS': '65'}, {'NO_TESTRUN': '1'}):
+            with self.subTest(changes=changes):
+                self.passes('build', '0')
+                shutil.rmtree(self.machines['build'] / 'ios-dd')
+                self.assertNotEqual(self.run_phase('build', '0', **changes).returncode, 0)
+                self.assertFalse((self.machines['build'] / 'ios-test-build.tar').exists())
+
+    def test_no_test_starts_without_a_good_archive(self):
+        self.assertNotEqual(self.run_phase('ui-tests', '0', 'flows').returncode, 0)
+        archive = self.machines['flows'] / 'ios-test-build.tar'
+        archive.write_bytes(b'damaged' * 200)
+        self.assertNotEqual(self.run_phase('ui-tests', '0', 'flows').returncode, 0)
+        source = self.base / 'source'
+        products = source / 'ios-dd/Build/Products'
+        products.mkdir(parents=True)
+        (source / 'ios-scenes-mode').write_text('0\n')
+        for names in ((), ('First', 'Second')):
+            for name in names:
+                (products / f'{name}.xctestrun').touch()
+            with tarfile.open(archive, 'w') as stream:
+                for name in ('ios-scenes-mode', 'ios-dd'):
+                    stream.add(source / name, name)
+            result = self.run_phase('ui-tests', '0', 'flows')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('expected one .xctestrun', result.stderr)
+        self.assertEqual(self.calls('xcodebuild'), [])
 
     # The run
 
-    def shard_runs(self):
-        """The one test call of each shard: flows, rest."""
-        runs = self.calls('xcodebuild test-without-building')
-        self.assertEqual(len(runs), 2)
-        return [next(run for run in runs if f'/ios-ui-tests/{shard}.xcresult' in run) for shard in ('flows', 'rest')]
+    def shard_run(self, shard):
+        """The one test call of the shard."""
+        runs = [run for run in self.calls('xcodebuild test-without-building')
+                if f'/ios-ui-tests/{shard}.xcresult' in run]
+        self.assertEqual(len(runs), 1)
+        return runs[0]
 
-    def test_one_build_and_two_shards_at_the_same_time(self):
-        self.passes('build', '0')
-        self.passes('ui-tests', '0')
-        self.assertEqual(len(self.calls('xcodebuild build-for-testing')), 1)
-        runs = self.shard_runs()
-        for run, shard, udid in zip(runs, ('flows', 'rest'), (UDID, CLONE)):
-            self.assertIn(f' -xctestrun {self.work}/ios-dd/Build/Products/Apassy.xctestrun ', run)
-            self.assertIn(f' -destination platform=iOS Simulator,id={udid} ', run)
-            self.assertIn(f' -derivedDataPath {self.work}/ios-dd-{shard} ', run)
+    def test_one_build_and_one_simulator_for_each_shard(self):
+        self.build()
+        for shard in SHARDS:
+            before = len(self.calls())
+            self.passes('ui-tests', '0', shard)
+            calls = self.calls()[before:]
+            run = self.shard_run(shard)
+            boot = f'xcrun simctl bootstatus {UDID} -b'
+            self.assertEqual([call for call in calls if call.startswith('xcrun simctl') and ' list ' not in call],
+                             [boot])
+            self.assertLess(calls.index(boot), calls.index(run))
+            work = self.machines[shard]
+            self.assertIn(f' -xctestrun {work}/ios-dd/Build/Products/Apassy.xctestrun ', run)
+            self.assertIn(f' -destination platform=iOS Simulator,id={UDID} ', run)
+            self.assertIn(f' -derivedDataPath {work}/ios-dd-{shard} ', run)
             self.assertIn(' -parallel-testing-enabled NO -test-timeouts-enabled YES '
                           '-maximum-test-execution-time-allowance 300 ', run)
             for flag in ['-project', '-scheme', '-retry-tests-on-failure', '-test-iterations', '-worker-count']:
                 self.assertNotIn(flag, run)
+            self.assertEqual([path.name for path in (work / 'ios-evidence').iterdir()], [shard])
+        self.assertEqual(len(self.calls('xcodebuild build-for-testing')), 1)
+        self.assertEqual(len(self.calls('xcodebuild test-without-building')), 2)
 
     def test_the_shards_select_complementary_suites(self):
-        self.passes('build', '0')
-        self.passes('ui-tests', '0')
-        flows, rest = self.shard_runs()
+        self.build()
         selection = r'-(only|skip)-testing:ApassyCompanionUITests/(\w+)(?= |$)'
-        self.assertEqual(re.findall(selection, flows), [('only', suite) for suite in FLOWS])
-        self.assertEqual(re.findall(selection, rest), [('skip', suite) for suite in FLOWS])
+        for shard, kind in (('flows', 'only'), ('rest', 'skip')):
+            self.passes('ui-tests', '0', shard)
+            self.assertEqual(re.findall(selection, self.shard_run(shard)), [(kind, suite) for suite in FLOWS])
         sources = '\n'.join(path.read_text() for path in UITESTS.glob('*.swift'))
         for suite in FLOWS:
             self.assertRegex(sources, rf'\bclass {suite}: XCTestCase\b', 'A renamed suite spoils the balance')
 
-    def test_both_simulators_are_ready_before_the_first_test(self):
-        """The clone copies the migrated data of the first boot, and simctl clones no booted Simulator."""
-        self.passes('build', '0')
-        self.passes('ui-tests', '0')
-        self.assertEqual([call.split()[2:4] for call in self.calls('xcrun simctl') if ' list ' not in call], [
-            ['bootstatus', UDID], ['shutdown', UDID], ['clone', UDID], ['boot', UDID], ['boot', CLONE],
-            ['bootstatus', UDID], ['bootstatus', CLONE]])
-        calls = self.calls()
-        self.assertLess(calls.index(f'xcrun simctl bootstatus {CLONE} -b'),
-                        min(calls.index(run) for run in self.shard_runs()))
-
-    def test_no_test_starts_without_both_simulators(self):
-        self.passes('build', '0')
-        self.assertEqual(self.run_phase('ui-tests', '0', CLONE_BOOT_STATUS='7').returncode, 7)
+    def test_no_test_starts_without_a_simulator(self):
+        self.build()
+        self.assertEqual(self.run_phase('ui-tests', '0', 'flows', BOOT_STATUS='7').returncode, 7)
         self.assertEqual(self.calls('xcodebuild test-without-building'), [])
 
-    def test_the_products_must_have_exactly_one_test_run(self):
-        self.passes('build', '0')
-        products = self.work / 'ios-dd/Build/Products'
-        (products / 'Second.xctestrun').touch()
-        self.refused('expected one .xctestrun')
-        for path in products.iterdir():
-            path.unlink()
-        self.refused('expected one .xctestrun')
-        self.assertEqual(self.calls('xcodebuild test-without-building'), [])
-
-    def test_a_failed_shard_keeps_its_status_and_waits_for_the_other(self):
-        self.passes('build', '0')
-        for failed, slow in [('flows', 'rest'), ('rest', 'flows')]:
-            with self.subTest(failed=failed):
-                (self.base / 'calls').unlink()
-                result = self.run_phase('ui-tests', '0', SLOW_SHARD=slow, **{f'{failed.upper()}_STATUS': '65'})
+    def test_a_failed_shard_keeps_its_status_and_its_evidence(self):
+        self.build()
+        for shard in SHARDS:
+            with self.subTest(shard=shard):
+                result = self.run_phase('ui-tests', '0', shard, TEST_STATUS='65')
                 self.assertEqual(result.returncode, 65, result.stdout + result.stderr)
-                self.assertEqual(self.calls('finished'), [f'finished {failed}', f'finished {slow}'])
-                self.assertRegex(result.stdout, rf'shard {failed} ended with status 65 after \d+ s')
-                self.assertRegex(result.stdout, rf'shard {slow} ended with status 0 after \d+ s')
-                for shard in ('flows', 'rest'):
-                    self.assertTrue((self.work / f'ios-ui-tests/{shard}.xcresult').is_dir())
+                self.assertRegex(result.stdout, rf'shard {shard} ended with status 65 after \d+ s')
+                self.assertTrue((self.machines[shard] / f'ios-ui-tests/{shard}.xcresult').is_dir())
+                self.assertEqual(sorted(path.name for path in self.evidence(shard).iterdir()),
+                                 ['scenes-mode', 'summary.json', 'tests.json', 'xcodebuild-status'])
+                self.assertEqual((self.evidence(shard) / 'xcodebuild-status').read_text(), '65\n')
 
-    # The results
+    def test_a_shard_without_readable_results_fails(self):
+        self.build()
+        for kind in ('summary', 'tests'):
+            with self.subTest(kind=kind):
+                self.results('rest', REST_CASES)
+                (self.fixtures / f'{kind}-rest.json').unlink()
+                result = self.run_phase('ui-tests', '0', 'rest')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'no {kind} from the results of shard rest', result.stderr)
+                self.assertFalse((self.evidence('rest') / f'{kind}.json').exists())
+                # The status of xcodebuild stays the first reason.
+                self.assertEqual(self.run_phase('ui-tests', '0', 'rest', TEST_STATUS='65').returncode, 65)
 
-    def refused(self, message):
-        result = self.run_phase('ui-tests', '0')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn(message, result.stderr)
+    # The check of the evidence
+
+    def test_the_phases_work_together_in_both_modes(self):
+        names = self.pictures()
+        # Both shards have a file 0.png.
+        self.export_fixture('flows', names[:5])
+        self.export_fixture('rest', names[5:])
+        for scenes in ('0', '1'):
+            with self.subTest(scenes=scenes):
+                self.build(scenes)
+                for shard in SHARDS:
+                    self.passes('ui-tests', scenes, shard)
+                    self.passes('scenes', scenes, shard)
+                    target = self.evidence(shard, 'linux')
+                    shutil.rmtree(target, ignore_errors=True)
+                    shutil.copytree(self.evidence(shard), target)
+                before = self.calls()
+                self.passes('verify', scenes)
+                self.assertEqual(self.calls(), before, 'verify uses no tool of Apple')
+                folder = self.machines['linux'] / 'ios-design-scenes'
+                found = sorted(path.stem for path in folder.iterdir()) if folder.exists() else []
+                self.assertEqual(found, names if scenes == '1' else [])
+
+    def test_missing_or_damaged_evidence_is_refused(self):
+        for shard in SHARDS:
+            message = f'shard {shard}: missing or damaged evidence'
+            for name in ('summary.json', 'tests.json', 'xcodebuild-status', 'scenes-mode'):
+                with self.subTest(shard=shard, missing=name):
+                    self.carry()
+                    (self.evidence(shard, 'linux') / name).unlink()
+                    self.refused(message)
+            for name in ('summary.json', 'tests.json'):
+                for text in ('', '{"testNodes": [', '[]', 'null'):
+                    with self.subTest(shard=shard, damaged=name, text=text):
+                        self.carry()
+                        (self.evidence(shard, 'linux') / name).write_text(text)
+                        self.refused(message)
+            with self.subTest(shard=shard):
+                self.carry()
+                shutil.rmtree(self.evidence(shard, 'linux'))
+                self.refused(message)
+
+    def test_a_failed_xcodebuild_is_refused_with_complete_results(self):
+        self.carry()
+        (self.evidence('rest', 'linux') / 'xcodebuild-status').write_text('65\n')
+        self.refused('shard rest: xcodebuild ended with status 65')
+
+    def test_a_suite_of_flows_must_be_in_the_sources(self):
+        (self.root / APP / 'UITests/SomeUITests.swift').write_text(SOURCE.replace('LibraryUITests', 'OtherUITests'))
+        self.carry()
+        self.refused('suites of shard flows without a test in the sources: LibraryUITests')
 
     def test_complete_results_pass(self):
-        self.passes('build', '0')
-        output = self.passes('ui-tests', '0').stdout
-        self.assertIn('shard flows: 2 UI tests of ConnectUITests', output)
+        self.carry()
+        output = self.passes('verify', '0').stdout
+        self.assertIn('shard flows: 4 UI tests of ConnectUITests, LibraryUITests, RequestsUITests', output)
         self.assertIn('shard rest: 1 UI tests of AgentsUITests', output)
-        self.assertIn('3 UI tests ran, 3 in the sources', output)
+        self.assertIn('5 UI tests ran, 5 in the sources', output)
 
     def test_a_lost_test_of_either_shard_is_named(self):
-        self.passes('build', '0')
-        self.results('flows', FLOWS_CASES[:1])
+        self.results('flows', FLOWS_CASES[:1] + FLOWS_CASES[2:])
+        self.carry()
         self.refused('did not run: ConnectUITests/testTwo')
         self.results('flows', FLOWS_CASES)
         self.results('rest', ())
+        self.carry()
         self.refused('did not run: AgentsUITests/testOne')
 
     def test_a_test_in_both_shards_is_refused(self):
-        self.passes('build', '0')
         self.results('rest', REST_CASES + FLOWS_CASES[:1])
+        self.carry()
         self.refused('ran more than once: ConnectUITests/testOne')
 
     def test_complete_results_in_the_wrong_shards_are_refused(self):
-        self.passes('build', '0')
-        self.results('flows', FLOWS_CASES[:1])
-        self.results('rest', REST_CASES + FLOWS_CASES[1:])
+        self.results('flows', FLOWS_CASES[:1] + FLOWS_CASES[2:])
+        self.results('rest', REST_CASES + FLOWS_CASES[1:2])
+        self.carry()
         self.refused('ConnectUITests/testTwo ran in rest, expected flows')
         self.results('flows', ())
         self.results('rest', REST_CASES + FLOWS_CASES)
+        self.carry()
         self.refused('shard flows: no UI tests ran')
 
     def test_no_test_at_all_fails(self):
-        self.passes('build', '0')
-        for shard in ('flows', 'rest'):
+        for shard in SHARDS:
             self.fixture(f'summary-{shard}', summary(0, 0))
-            self.fixture(f'cases-{shard}', {'testNodes': []})
-        self.refused('did not run: AgentsUITests/testOne, ConnectUITests/testOne, ConnectUITests/testTwo')
+            self.fixture(f'tests-{shard}', {'testNodes': []})
+        self.carry()
+        self.refused('did not run: AgentsUITests/testOne, ConnectUITests/testOne, ConnectUITests/testTwo, '
+                     'LibraryUITests/testOne, RequestsUITests/testOne')
 
     def test_failed_skipped_and_expected_failures_are_refused(self):
-        self.passes('build', '0')
         for result, counts in [('Failed', {'failed': 1}), ('Skipped', {'skipped': 1}),
                                ('Expected Failure', {'expected': 1})]:
             with self.subTest(result=result):
-                self.results('flows', FLOWS_CASES, summary(2, 1, **counts), testTwo=result)
+                self.results('flows', FLOWS_CASES, summary(4, 3, **counts), testTwo=result)
+                self.carry()
                 self.refused('did not pass: ConnectUITests/testTwo')
 
     def test_incomplete_counts_are_refused(self):
-        self.passes('build', '0')
         for shard, names in [('flows', FLOWS_CASES), ('rest', REST_CASES)]:
             count = len(names)
             for counts in [summary(count + 1, count), summary(count, count - 1), {}]:
                 with self.subTest(shard=shard, counts=counts):
                     self.results(shard, names, counts)
+                    self.carry()
                     self.refused(f'shard {shard}: expected {count} passed tests and nothing else')
             self.results(shard, names)
 
     def test_an_unknown_test_is_refused(self):
-        self.passes('build', '0')
         self.results('rest', REST_CASES + ('ThirdUITests/testOne()',))
+        self.carry()
         self.refused('not found in the sources: ThirdUITests/testOne')
 
     def test_the_check_finds_every_test_of_the_real_sources(self):
@@ -352,15 +497,17 @@ esac
         count = sum(len(re.findall(r'^[^/\n]*\bfunc test\w*\(', path.read_text(), re.M))
                     for path in UITESTS.glob('*.swift'))
         self.assertGreater(count, 0)
-        self.passes('build', '0')
-        self.assertIn(f'{count} in the sources', self.run_phase('ui-tests', '0').stdout)
+        self.carry()
+        self.assertIn(f'{count} in the sources', self.run_phase('verify', '0').stdout)
 
     # The pictures
 
     def test_a_routine_run_exports_nothing(self):
-        self.passes('build', '0')
-        self.passes('ui-tests', '0')
-        self.passes('scenes', '0')
+        self.build('0')
+        for shard in SHARDS:
+            self.passes('ui-tests', '0', shard)
+            self.passes('scenes', '0', shard)
+            self.assertFalse((self.evidence(shard) / 'pictures').exists())
         self.assertEqual(self.calls('xcrun xcresulttool export'), [])
 
     def pictures(self):
@@ -377,53 +524,71 @@ esac
         folder.mkdir()
         attachments = []
         for index, name in enumerate(names):
-            (folder / f'{index}.png').write_bytes(b'png')
+            (folder / f'{index}.png').write_bytes(PNG)
             attachments.append({
                 'exportedFileName': f'{index}.png',
                 'suggestedHumanReadableName': f'{name}_0_{UDID}.png'})
         (folder / 'manifest.json').write_text(json.dumps([{'attachments': attachments}]))
 
-    def test_missing_results_fail_export_after_successful_ui_tests(self):
-        self.assertNotEqual(self.run_phase('scenes', '1', UI_TESTS_OUTCOME='success').returncode, 0)
-        self.passes('scenes', '1', UI_TESTS_OUTCOME='failure')
-        self.assertEqual(self.calls('xcrun xcresulttool export'), [])
+    def test_a_failed_shard_exports_the_pictures_that_it_has(self):
+        names = self.pictures()
+        self.build('1')
+        self.assertEqual(self.run_phase('ui-tests', '1', 'rest', TEST_STATUS='65').returncode, 65)
+        self.export_fixture('rest', names[:3] + ['a-failure'])
+        self.passes('scenes', '1', 'rest')
+        folder = self.evidence('rest') / 'pictures'
+        self.assertEqual(sorted(path.stem for path in folder.iterdir()), names[:3])
+        # One lost file does not lose the others.
+        (self.fixtures / 'attachments-rest/0.png').unlink()
+        result = self.run_phase('scenes', '1', 'rest')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'picture {names[0]} is lost', result.stderr)
+        self.assertEqual(sorted(path.stem for path in folder.iterdir()), names[1:3])
+
+    def test_a_shard_without_a_readable_bundle_fails_the_export(self):
+        self.build('1')
+        self.passes('ui-tests', '1', 'flows')
+        self.assertNotEqual(self.run_phase('scenes', '1', 'flows').returncode, 0, 'The export fails')
+        self.export_fixture('flows', [])
+        (self.fixtures / 'attachments-flows/manifest.json').write_text('[')
+        self.assertNotEqual(self.run_phase('scenes', '1', 'flows').returncode, 0, 'The manifest is damaged')
+        self.assertEqual(self.run_phase('ui-tests', '1', 'flows', TEST_STATUS='70', NO_BUNDLE='1').returncode, 70)
+        result = self.run_phase('scenes', '1', 'flows')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('no UI test results of shard flows', result.stderr)
+
+    def carry_pictures(self, shard, names):
+        folder = self.evidence(shard, 'linux') / 'pictures'
+        folder.mkdir()
+        for name in names:
+            (folder / f'{name}.png').write_bytes(PNG)
+        return folder
 
     def test_a_review_run_needs_all_47_pictures(self):
         names = self.pictures()
         self.assertEqual(len(names), 47)
-        self.passes('build', '1')
-        self.passes('ui-tests', '1')
-        # Both shards have a file 0.png, so the exports must not share a folder.
-        self.export_fixture('flows', names[:5])
-        self.export_fixture('rest', names[5:])
-        self.assertIn('47 of 47 pictures', self.passes('scenes', '1').stdout)
-        self.assertEqual(sorted(path.stem for path in (self.work / 'ios-design-scenes').iterdir()), names)
-        self.export_fixture('flows', names[1:5])
-        result = self.run_phase('scenes', '1')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f'missing: {names[0]}', result.stdout)
-        self.passes('scenes', '1', UI_TESTS_OUTCOME='failure')
+        self.carry('1')
+        flows = self.carry_pictures('flows', names[:5])
+        self.carry_pictures('rest', names[5:])
+        self.assertIn('47 of 47 pictures', self.passes('verify', '1').stdout)
+        final = self.machines['linux'] / 'ios-design-scenes'
+        self.assertEqual(sorted(path.stem for path in final.iterdir()), names)
+        (flows / f'{names[0]}.png').write_bytes(b'')
+        self.refused(f'shard flows: {names[0]}.png is not a PNG file', '1')
+        (flows / f'{names[0]}.png').unlink()
+        self.refused(f'missing pictures: {names[0]}', '1')
+        self.assertEqual(sorted(path.stem for path in final.iterdir()), names[1:])
 
-    def test_one_lost_bundle_keeps_the_pictures_of_the_other(self):
+    def test_one_lost_shard_keeps_the_pictures_of_the_other(self):
         names = self.pictures()
-        self.passes('build', '1')
-        self.passes('ui-tests', '1')
         for lost, kept in [('flows', 'rest'), ('rest', 'flows')]:
-            for damage in ['export', 'bundle']:
-                with self.subTest(lost=lost, damage=damage):
-                    bundle = self.work / f'ios-ui-tests/{lost}.xcresult'
-                    # Even with all pictures in the other bundle, a success needs both.
-                    self.export_fixture(kept, names)
-                    self.export_fixture(lost, [])
-                    if damage == 'export':
-                        shutil.rmtree(self.fixtures / f'attachments-{lost}')
-                    else:
-                        bundle.rmdir()
-                    result = self.passes('scenes', '1', UI_TESTS_OUTCOME='failure')
-                    self.assertIn(f'no attachments from shard {lost}', result.stderr)
-                    self.assertEqual(len(list((self.work / 'ios-design-scenes').iterdir())), 47)
-                    self.assertNotEqual(self.run_phase('scenes', '1').returncode, 0)
-                    bundle.mkdir(exist_ok=True)
+            with self.subTest(lost=lost):
+                self.carry('1')
+                shutil.rmtree(self.evidence(lost, 'linux'))
+                # Even with all pictures in the other shard, a success needs both.
+                self.carry_pictures(kept, names)
+                self.refused(f'shard {lost}: missing or damaged evidence', '1')
+                self.assertEqual(len(list((self.machines['linux'] / 'ios-design-scenes').iterdir())), 47)
 
     def test_the_sources_make_review_pictures_only_behind_the_switch(self):
         support = (UITESTS / 'UITestSupport.swift').read_text()

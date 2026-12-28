@@ -7,8 +7,8 @@ name: CI
 # Release builds: GitHub has too few macOS runners. ci-rerun.yml reruns a job that
 # got no runner.
 # The targeted Swift job still runs its Debug tests, and a PR that changes the
-# iPhone app runs ios-app, draft or not. Marking a PR ready for review runs the
-# full suite. Only that run can be reused on main.
+# iPhone app runs ios-build, ios-ui and ios-app, draft or not. Marking a PR ready for
+# review runs the full suite. Only that run can be reused on main.
 on:
   workflow_dispatch:
     inputs:
@@ -50,10 +50,14 @@ jobs:
       mac-app-changed: ${{ steps.apple-paths.outputs.mac }}
       ios-app-changed: ${{ steps.apple-paths.outputs.ios }}
       ios-scenes-changed: ${{ steps.apple-paths.outputs.scenes }}
-      # True when the run would ask for six macOS runners; the limit is five. Four jobs
-      # (macos, extension, two test groups) always run. mac-app, ios-app, and
-      # release-binaries (never on a pull request) come on top.
-      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && (github.event_name != 'pull_request' || steps.apple-paths.outputs.ios == 'true')) || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
+      # The limit is five macOS runners at once. Four jobs (macos, extension, two test
+      # groups) always run. On top come mac-app (one), release-binaries (one, never on a
+      # pull request) and the iPhone jobs (two: ios-ui starts after ios-build).
+      # cap-macos: six or more, so extension and macos run one after the other.
+      # cap-tests: seven or more, so the two macOS test groups do the same.
+      # Eight need a manual run with ios_scenes: see mac-app.
+      cap-macos: ${{ (steps.apple-paths.outputs.mac == 'true' && github.event_name != 'pull_request') || (steps.apple-paths.outputs.ios == 'true' && github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
+      cap-tests: ${{ (steps.apple-paths.outputs.mac == 'true' && steps.apple-paths.outputs.ios == 'true' && github.event_name == 'pull_request') || (github.event_name == 'workflow_dispatch' && inputs.ios_scenes) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +111,8 @@ jobs:
     needs: reuse-pr
     if: always() && !cancelled() && needs.reuse-pr.outputs.reuse != 'true' && !github.event.pull_request.draft
     runs-on: macos-15
-    # When the run needs a sixth macOS runner, extension and macos run one after the other.
+    # When the run needs a sixth macOS runner, extension and macos run one after the other
+    # (cap-macos of reuse-pr).
     # Only these two jobs may use the group: GitHub cancels a second waiting job.
     concurrency:
       group: ci-${{ github.run_id }}-${{ needs.reuse-pr.outputs.cap-macos == 'true' && 'short-macos' || 'extension' }}
@@ -238,10 +243,10 @@ jobs:
     if: needs.reuse-pr.outputs.mac-app-changed == 'true' && needs.reuse-pr.outputs.reuse != 'true'
     runs-on: macos-26
     timeout-minutes: 45
-    # A manual run with pictures would need seven macOS runners: mac-app and ios-app,
+    # A manual run with ios_scenes can need eight macOS runners: mac-app and release-binaries,
     # and no other job, then also run one after the other.
     concurrency:
-      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'apple-apps' || 'mac-app' }}
+      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'mac-builds' || 'mac-app' }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,22 +341,25 @@ jobs:
           python3 scripts/ci-release-artifact.py create "${args[@]}"
           python3 scripts/ci-release-artifact.py verify "${args[@]}"
 
-  # The iPhone app with the real vault core: the model tests on macOS, then one build and
-  # two concurrent groups of UI tests on separate Simulators (scripts/ci-ios-app.sh). Pull requests
-  # that change the iPhone app, drafts included, and manual runs with ios_scenes; never a
-  # push. The runner has no watchOS 27 SDK, so the Apple Watch app is not built here
-  # (docs/operations/xcode-cloud.md).
-  ios-app:
+  # The iPhone app with the real vault core, in three jobs (scripts/ci-ios-app.sh):
+  # ios-build runs the model tests and builds the app and its UI tests once, ios-ui runs
+  # the UI tests in two groups on a runner each, and ios-app checks the results together.
+  # Pull requests that change the iPhone app, drafts included, and manual runs with
+  # ios_scenes; never a push. The runner has no watchOS 27 SDK, so the Apple Watch app is
+  # not built here (docs/operations/xcode-cloud.md).
+  #
+  # The artifacts between these jobs have no attempt in their names: a rerun of one job
+  # reads what the other jobs saved in an earlier attempt, and replaces only its own.
+  ios-build:
     needs: reuse-pr
     if: >-
       (github.event_name == 'pull_request' && needs.reuse-pr.outputs.ios-app-changed == 'true') ||
       (github.event_name == 'workflow_dispatch' && inputs.ios_scenes)
     runs-on: macos-26
-    timeout-minutes: 75
-    # See mac-app.
-    concurrency:
-      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'apple-apps' || 'ios-app' }}
-      cancel-in-progress: false
+    timeout-minutes: 65
+    outputs:
+      # The UI tests are compiled for one mode, so ios-ui and ios-app must use the same.
+      scenes: ${{ env.APASSY_IOS_SCENES }}
     env:
       # '1' makes the review pictures: a ready pull request that changes a design scene, or a
       # manual run that asks for them. With '0' every UI test still runs.
@@ -399,33 +407,115 @@ jobs:
       - name: Build the iPhone app, its extensions, and the UI tests
         timeout-minutes: 15
         run: bash scripts/ci-ios-app.sh build
-      - name: Run two groups of UI tests on separate iPhone Simulators
+      - name: Save the test build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-test-build
+          path: ${{ runner.temp }}/ios-test-build.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+          compression-level: 1
+
+  # No `if` here or in ios-app: a job that did not succeed skips the jobs after it.
+  # The run still fails, and ci-rerun.yml can rerun a job that only got no runner. A
+  # job that ran and failed because of it would stop that rerun.
+  ios-ui:
+    needs: ios-build
+    runs-on: macos-26
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [flows, rest]
+    env:
+      APASSY_IOS_SHARD: ${{ matrix.shard }}
+      APASSY_IOS_SCENES: ${{ needs.ios-build.outputs.scenes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same Xcode as ios-build.
+      - name: Select Xcode 26.6
+        env:
+          XCODE_APP: /Applications/Xcode_26.6.app
+        run: |
+          if [ ! -d "$XCODE_APP" ]; then
+            shopt -s nullglob
+            installed=(/Applications/Xcode*.app)
+            echo "::error::$XCODE_APP is not on this runner image. Installed Xcode: ${installed[*]:-none}"
+            exit 1
+          fi
+          export DEVELOPER_DIR="$XCODE_APP/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >>"$GITHUB_ENV"
+          xcodebuild -version
+      - name: Get the test build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-test-build
+          path: ${{ runner.temp }}
+      - name: Run one group of UI tests on an iPhone Simulator
         id: ui-tests
         timeout-minutes: 55
         run: bash scripts/ci-ios-app.sh ui-tests
-      # Also after a success: a person compares them with the agreed design.
+      # Also after failed UI tests: the pictures that exist help to find the cause.
       - name: Export the pictures of the design scenes
         if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.ui-tests.outcome != 'skipped' }}
         timeout-minutes: 5
-        env:
-          UI_TESTS_OUTCOME: ${{ steps.ui-tests.outcome }}
         run: bash scripts/ci-ios-app.sh scenes
-      - name: Save the pictures of the design scenes
-        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.ui-tests.outcome != 'skipped' }}
+      # The test names and results, and the pictures. After a failure, what there is.
+      - name: Save the evidence of this group
+        if: ${{ !cancelled() && steps.ui-tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ios-design-scenes-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ios-design-scenes/*.png
-          if-no-files-found: ignore
-          retention-days: 7
-      # Each test group writes its own .xcresult bundle with synthetic preview data.
+          name: ios-evidence-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ios-evidence/${{ matrix.shard }}/
+          if-no-files-found: ${{ steps.ui-tests.outcome == 'success' && 'error' || 'warn' }}
+          overwrite: true
+          retention-days: 2
+      # The .xcresult bundle of this group, with synthetic preview data.
       - name: Save the UI test results after a failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ios-ui-tests-${{ github.run_attempt }}
+          name: ios-ui-tests-${{ matrix.shard }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ios-ui-tests/
           if-no-files-found: ignore
+          retention-days: 7
+
+  # The result of the iPhone checks: every UI test ran once and passed, and in review mode
+  # every picture is there. No Xcode, so it needs no macOS runner.
+  ios-app:
+    needs: [ios-build, ios-ui]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      APASSY_IOS_SCENES: ${{ needs.ios-build.outputs.scenes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the evidence of the group flows
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-evidence-flows
+          path: ${{ runner.temp }}/ios-evidence/flows
+      - name: Get the evidence of the group rest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ios-evidence-rest
+          path: ${{ runner.temp }}/ios-evidence/rest
+      - name: Check the UI tests and pictures of both groups
+        id: verify
+        run: bash scripts/ci-ios-app.sh verify
+      # Keep partial captures for diagnosis if the combined check fails.
+      - name: Save the pictures of the design scenes
+        if: ${{ !cancelled() && env.APASSY_IOS_SCENES == '1' && steps.verify.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-design-scenes-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ios-design-scenes/*.png
+          if-no-files-found: ${{ steps.verify.outcome == 'success' && 'error' || 'warn' }}
           retention-days: 7
 
   portable:
@@ -921,10 +1011,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A draft pull request runs the Linux groups only. A ready pull request
-        # runs four macOS jobs (two test groups, macos, extension) and a push to main
-        # five (release-binaries). When the app jobs make it six, cap-macos of reuse-pr
-        # runs macos and extension in turn: within the five-runner macOS limit.
+        # A draft pull request runs the Linux groups only.
         os: ${{ fromJSON(github.event.pull_request.draft && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
         shard: [0, 1, 2, 3]
         exclude:
@@ -932,6 +1019,11 @@ jobs:
             shard: 2
           - os: macos-15
             shard: 3
+    # When the run needs a seventh macOS runner, the two macOS groups run one after the
+    # other (cap-tests of reuse-pr). Every Linux group always has its own name.
+    concurrency:
+      group: ci-${{ github.run_id }}-tests-${{ matrix.os }}-${{ needs.reuse-pr.outputs.cap-tests == 'true' && matrix.os == 'macos-15' && 'short' || matrix.shard }}
+      cancel-in-progress: false
     env:
       TEST_SHARD_COUNT: ${{ matrix.os == 'macos-15' && 2 || 4 }}
     steps:
@@ -1058,6 +1150,10 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 60
+    # See mac-app.
+    concurrency:
+      group: ci-${{ github.run_id }}-${{ github.event_name == 'workflow_dispatch' && inputs.ios_scenes && 'mac-builds' || 'release-binaries' }}
+      cancel-in-progress: false
     env:
       APASSY_MAC_UI: swiftui
     steps:
