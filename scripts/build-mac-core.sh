@@ -10,7 +10,8 @@ fi
 
 export MACOSX_DEPLOYMENT_TARGET=26.0
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
-export APASSY_MAC_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+APASSY_MAC_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || true)"
+export APASSY_MAC_COMMIT
 export APASSY_BUILD_COMMIT APASSY_BUILD_DATE
 target=aarch64-apple-darwin
 host_features=host,vault
@@ -18,13 +19,48 @@ core=crates/apassy-mac-core
 output=${APASSY_MAC_CORE_BUILD_DIR:-"$core/build"}
 mkdir -p "$output"
 
+# Debug builds in GitHub CI run this script several times, also from Xcode, and start from a
+# cache (.github/actions/apple-build-cache). Xcode sets SDKROOT, which makes Cargo run the
+# C build scripts again. Without it, rustc and cc find the same SDK with xcrun.
+ci_debug=0
+if [[ "${GITHUB_ACTIONS:-}" == true && "$profile" == debug ]]; then
+    ci_debug=1
+    unset SDKROOT
+fi
+
+# Everything that shapes the Debug helper: its flags, the compiler, the SDK and the sources.
+helper_identity() {
+    {
+        printf '%s\n' "${helper_flags[@]}"
+        xcrun --sdk macosx swiftc --version
+        xcrun --sdk macosx --show-sdk-build-version
+        shasum -a 256 native/ApassyHelper/*.swift
+    } | shasum -a 256 | cut -d ' ' -f 1
+}
+
 debug_clipboard=0
 if [[ "$profile" == debug ]]; then
     sdk=$(xcrun --sdk macosx --show-sdk-path)
-    xcrun --sdk macosx swiftc -sdk "$sdk" -O -swift-version 5 -warnings-as-errors \
-        -D APASSY_HELPER_DEBUG_CLIPBOARD -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET" \
-        -framework AppKit -framework LocalAuthenticationEmbeddedUI \
-        -o "$output/apassy-helper" native/ApassyHelper/*.swift
+    helper_flags=(-sdk "$sdk" -O -swift-version 5 -warnings-as-errors
+        -D APASSY_HELPER_DEBUG_CLIPBOARD -target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET"
+        -framework AppKit -framework LocalAuthenticationEmbeddedUI)
+    helper="$output/apassy-helper"
+    stamp="$helper.stamp"
+    identity=
+    if [[ "$ci_debug" == 1 ]]; then
+        identity=$(helper_identity)
+    fi
+    # The stamp also has the hash of the program, so a damaged or replaced one is built again.
+    if [[ -n "$identity" && -x "$helper" && -f "$stamp" &&
+        "$(cat "$stamp")" == "$identity $(shasum -a 256 <"$helper")" ]]; then
+        echo "build-mac-core: the Debug helper is up to date"
+    else
+        rm -f "$stamp"
+        xcrun --sdk macosx swiftc "${helper_flags[@]}" -o "$helper" native/ApassyHelper/*.swift
+        if [[ -n "$identity" ]]; then
+            printf '%s\n' "$identity $(shasum -a 256 <"$helper")" >"$stamp"
+        fi
+    fi
     debug_clipboard=1
 fi
 

@@ -8,8 +8,8 @@ import subprocess
 import sys
 import unittest
 
-from test_ci_apple_workflow import (CI, PRODUCERS, SELECTED, all_runs, code, condition, context, evaluate, field,
-                                    runs, step_runs)
+from test_ci_apple_workflow import (CI, FULL_MACOS, PRODUCERS, SELECTED, all_runs, code, condition, context, evaluate,
+                                    field, runs, step_runs)
 from test_ci_release_workflow import job, step
 
 # Consumer: suite, artifact, matrix key and values, the slice argument, the number of slices.
@@ -40,6 +40,9 @@ class SelectionTests(unittest.TestCase):
             values = context('pull_request', draft=False, mac=True, ios=True, skip=[output])
             with self.subTest(output=output):
                 self.assertEqual(before - {name for name in JOBS if runs(name, values)}, jobs)
+        # Either of two outputs selects the job macos.
+        values = context('pull_request', draft=False, mac=True, ios=True, skip=['rust', 'macos'])
+        self.assertEqual(before - {name for name in JOBS if runs(name, values)}, SELECTED['rust'] | {'macos'})
 
     def test_portable_and_audit_always_run_on_a_pull_request(self):
         for draft in (True, False):
@@ -55,6 +58,7 @@ class SelectionTests(unittest.TestCase):
                 # linux-vault-verify has no `if`, so GitHub skips it after a failed reuse-pr.
                 for name in jobs - ({'linux-vault-verify'} if result == 'failure' else set()):
                     self.assertTrue(runs(name, values), name)
+            self.assertTrue(runs('macos', values))
 
     def test_other_events_ignore_the_selection(self):
         for event in ('push', 'workflow_dispatch'):
@@ -64,6 +68,11 @@ class SelectionTests(unittest.TestCase):
         for jobs in SELECTED.values():
             for name in jobs:
                 self.assertFalse(runs(name, context('push', reuse='true')), name)
+
+    def test_main_reuses_no_macos_result(self):
+        """A pull request runs a short macOS check, so its evidence covers the Linux jobs only."""
+        values = context('push', reuse='true', skip=SELECTED)
+        self.assertEqual({name for name in JOBS if runs(name, values)}, FULL_MACOS)
 
     def test_only_a_full_run_of_a_ready_pull_request_records_evidence(self):
         for name in ('Record the actual synthetic merge tree', 'Save PR tree evidence'):
@@ -95,6 +104,12 @@ class ArchiveTests(unittest.TestCase):
         for values in all_runs():
             for name, producer in PRODUCERS.items():
                 self.assertEqual(runs(name, values), runs(producer, values))
+
+    def test_the_macos_archive_is_for_main_and_manual_runs(self):
+        for values in all_runs():
+            for name in ('test-build-macos', 'tests-macos'):
+                with self.subTest(name=name, values=values):
+                    self.assertEqual(runs(name, values), values['github.event_name'] != 'pull_request')
 
     def test_the_archive_goes_from_the_build_to_its_tests(self):
         for name, (suite, artifact, *_) in SUITES.items():

@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
@@ -226,38 +225,17 @@ class NextestArchiveTests(unittest.TestCase):
         shutil.rmtree(self.repo / 'target')
         return args
 
-    def test_only_the_root_suite_of_a_mac_pull_request_is_filtered(self):
-        for suite, system, event in [('root', 'Linux', 'pull_request'), ('root', 'Darwin', 'push'),
-                                     ('root', 'Darwin', 'workflow_dispatch'), ('root', 'Darwin', ''),
-                                     ('relay', 'Darwin', 'pull_request')]:
-            with self.subTest(suite=suite, system=system, event=event):
-                self.assertNotIn('-E', self.run_arguments(suite, system, event))
-        args = self.run_arguments('root', 'Darwin', 'pull_request')
-        self.assertIn('slice:1/2', args)
-        self.assertEqual(args.count('-E'), 1)
-
-    def test_the_filter_names_existing_tests_without_platform_code(self):
-        args = self.run_arguments('root', 'Darwin', 'pull_request')
-        expression = args[args.index('-E') + 1]
-        match = re.fullmatch(r'not \(binary_id\(=apassy::it\) & \((.+)\)\)', expression)
-        self.assertIsNotNone(match, expression)
-        names = []
-        for term in match.group(1).split(' | '):
-            exact = re.fullmatch(r'test\(=([a-z0-9_]+)::([a-z0-9_]+)\)', term)
-            self.assertIsNotNone(exact, term)
-            names.append(exact.groups())
-        self.assertEqual(len(names), len(set(names)))
-        platform_code = re.compile(
-            r'target_os|target_family|target_vendor|target_arch|cfg!?\((not\()?(unix|windows)|'
-            r'std::(process|os|thread)|Command::new|tempfile')
-        for module in sorted({module for module, _ in names}):
-            source = (ROOT / f'tests/{module}.rs').read_text()
-            with self.subTest(module=module):
-                self.assertIsNone(platform_code.search(source))
-            for name in [name for owner, name in names if owner == module]:
-                with self.subTest(module=module, name=name):
-                    # Column 0: a test of the module itself, with no other attribute.
-                    self.assertRegex(source, rf'(?m)^#\[test\]\nfn {name}\(\)')
+    def test_no_system_or_event_filters_the_suite(self):
+        for suite in ('root', 'relay'):
+            for system in ('Linux', 'Darwin'):
+                expected = None
+                for event in ('pull_request', 'push', 'workflow_dispatch', ''):
+                    with self.subTest(suite=suite, system=system, event=event):
+                        args = self.run_arguments(suite, system, event)
+                        self.assertEqual(args[-2:], ['--partition', 'slice:1/2'])
+                        self.assertFalse({'-E', '--filterset', '--skip', '--'} & set(args))
+                        self.assertEqual(args, expected or args)
+                        expected = args
 
 
 if __name__ == '__main__':

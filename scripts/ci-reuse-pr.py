@@ -2,8 +2,9 @@
 """Record PR merge-tree evidence and conservatively select it for main CI reuse.
 
 Only a ready PR with full=true from the component selector records evidence.
-Drafts and partial runs record none. No PR run has UI tests, so
-ci.yml runs the extension browser tests on main also when it reuses a PR run.
+Drafts and partial runs record none. The evidence covers the Linux jobs only: a PR
+runs a short macOS check and no UI tests, so ci.yml runs every macOS job on main also
+when it reuses a PR run.
 """
 
 import argparse

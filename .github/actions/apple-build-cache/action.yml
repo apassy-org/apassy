@@ -1,0 +1,102 @@
+name: Apple app build cache
+description: >-
+  Restore or save the compiled Debug Rust core and Swift test packages of one Apple app.
+  Only a push to main saves. A cache matches exactly or not at all. The caller always runs
+  the normal build and test commands: Cargo and SwiftPM check every restored file.
+inputs:
+  app:
+    description: mac or ios
+    required: true
+  phase:
+    description: restore (before the Rust build step) or save (after the last app step)
+    required: true
+outputs:
+  core-hit:
+    description: "'true' when the Rust build of the same inputs was restored, otherwise 'false'"
+    value: ${{ steps.activate.outputs.core-hit || 'false' }}
+  swift-hit:
+    description: "'true' when the Swift packages of the same inputs were restored, otherwise 'false'"
+    value: ${{ steps.activate.outputs.swift-hit || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Compute the cache keys
+      id: keys
+      shell: bash
+      env:
+        CACHE_APP: ${{ inputs.app }}
+        CACHE_PHASE: ${{ inputs.phase }}
+      run: |
+        case "$CACHE_PHASE" in
+          restore | save) ;;
+          *) echo "::error::phase must be restore or save, not '$CACHE_PHASE'"; exit 2 ;;
+        esac
+        python3 -I "$GITHUB_ACTION_PATH/cache.py" keys "$CACHE_APP"
+
+    # No restore-keys: a cache of other inputs is never used.
+    - name: Restore the Rust build
+      id: rust
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.rust-path }}
+        key: ${{ steps.keys.outputs.rust-key }}
+    - name: Restore the Swift packages
+      id: swift
+      if: inputs.phase == 'restore'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.swift-path }}
+        key: ${{ steps.keys.outputs.swift-key }}
+    - name: Put the restored builds in place
+      id: activate
+      if: inputs.phase == 'restore'
+      shell: bash
+      env:
+        CACHE_APP: ${{ inputs.app }}
+        RUST_HIT: ${{ steps.rust.outputs.cache-hit }}
+        SWIFT_HIT: ${{ steps.swift.outputs.cache-hit }}
+      run: python3 -I "$GITHUB_ACTION_PATH/cache.py" activate "$CACHE_APP"
+
+    # Main only. A pull request must never write a cache that another run reads.
+    - name: Look for a saved Rust build
+      id: rust-saved
+      if: inputs.phase == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.rust-path }}
+        key: ${{ steps.keys.outputs.rust-key }}
+        lookup-only: true
+    - name: Look for saved Swift packages
+      id: swift-saved
+      if: inputs.phase == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.swift-path }}
+        key: ${{ steps.keys.outputs.swift-key }}
+        lookup-only: true
+    - name: Collect the builds to save
+      id: stage
+      if: inputs.phase == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        CACHE_APP: ${{ inputs.app }}
+        RUST_HIT: ${{ steps.rust-saved.outputs.cache-hit }}
+        SWIFT_HIT: ${{ steps.swift-saved.outputs.cache-hit }}
+      run: python3 -I "$GITHUB_ACTION_PATH/cache.py" stage "$CACHE_APP"
+    - name: Save the Rust build
+      if: >-
+        inputs.phase == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        steps.stage.outputs.save-rust == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.rust-path }}
+        key: ${{ steps.keys.outputs.rust-key }}
+    - name: Save the Swift packages
+      if: >-
+        inputs.phase == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        steps.stage.outputs.save-swift == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.keys.outputs.swift-path }}
+        key: ${{ steps.keys.outputs.swift-key }}
