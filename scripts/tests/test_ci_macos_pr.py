@@ -77,6 +77,12 @@ def mac_only(attribute):
     return cfg_holds(list(tokens), 'macos') and not cfg_holds(list(tokens), 'linux')
 
 
+def in_mac_build(source):
+    """Whether the gates of a whole file, `#![cfg(...)]`, hold in the macOS build of a pull request."""
+    gates = [line for line in joined_attributes(source) if line.startswith('#![cfg(')]
+    return all(cfg_holds(CFG_TOKEN.findall(gate)[2:], 'macos') for gate in gates)
+
+
 def joined_attributes(source):
     """The lines of the source, with each `cfg` that rustfmt broke over lines as one line."""
     lines, pending = [], ''
@@ -140,7 +146,7 @@ def integration_tests():
     found = []
     for path in sorted([*(ROOT / 'tests').glob('*.rs'), ROOT / 'tests/isolation/product_profile.rs']):
         module = 'isolation_profile' if path.stem == 'product_profile' else path.stem
-        if module != 'it':
+        if module != 'it' and in_mac_build(path.read_text()):
             found += scan(path.read_text(), module)[0]
     return found
 
