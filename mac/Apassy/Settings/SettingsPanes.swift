@@ -1,13 +1,21 @@
 import AppKit
 import ApassyMacKit
 import SwiftUI
+import WebKit
 
 struct GeneralPane: View {
     let notifications: SettingsSnapshot.Notifications
     let model: SettingsModel
+    @State private var supportChatOpen = false
 
     var body: some View {
         Form {
+            if supportChatURL != nil {
+            Section("Support") {
+                Button("Support chat…") { supportChatOpen = true }
+                Text("AI helps with general questions. Other requests go to our team. Never share secrets or vault data.").font(.caption)
+            }
+            }
             Section {
                 LabeledContent("Status") {
                     Text(notifications.text).foregroundStyle(R9.mut)
@@ -35,6 +43,14 @@ struct GeneralPane: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $supportChatOpen) {
+            VStack(alignment: .trailing) {
+                Button("Close") { supportChatOpen = false }.padding(8)
+                if let url = supportChatURL {
+                    SupportChatWebView(url: url).frame(minWidth: 420, minHeight: 540)
+                }
+            }
+        }
     }
 }
 
@@ -230,4 +246,35 @@ struct VaultPane: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         present(.backup(url.path))
     }
+}
+
+private struct SupportChatWebView: NSViewRepresentable {
+    let url: URL
+    func makeNSView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: .zero, configuration: configuration)
+        view.navigationDelegate = context.coordinator
+        view.load(URLRequest(url: url))
+        return view
+    }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = navigationAction.request.url, url.scheme == "https" else { decisionHandler(.cancel); return }
+            if url.host == "support.wyderka.cc" { decisionHandler(.allow) }
+            else {
+                if navigationAction.navigationType == .linkActivated { NSWorkspace.shared.open(url) }
+                decisionHandler(.cancel)
+            }
+        }
+    }
+}
+
+private var supportChatURL: URL? {
+    // Public website routing identifier for the anonymous Chatwoot chat. No account data or history token is added.
+    var components = URLComponents(string: "https://support.wyderka.cc/widget")
+    components?.queryItems = [URLQueryItem(name: "website_token", value: "1G77JQjoyawaWRbaym4AmqwY")]
+    return components?.url
 }

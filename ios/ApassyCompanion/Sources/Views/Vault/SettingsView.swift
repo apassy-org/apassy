@@ -1,5 +1,6 @@
 import ApassyVaultKit
 import SwiftUI
+import SafariServices
 
 /// Settings: Apassy Connect first, then the groups of the Mac Settings window (ADR 0026 §3 and §8).
 /// Each group is a page of its own; the root shows the groups and the state of the connections.
@@ -23,6 +24,7 @@ struct SettingsView: View {
     /// Not there on the screens without a vault.
     @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var path: [Page] = []
+    @State private var supportChatOpen = false
 
     init(initialPage: Page? = nil) {
         _path = State(initialValue: initialPage.map { [$0] } ?? [])
@@ -61,6 +63,13 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.folders")
                     }
                 }
+                Section("Support") {
+                    Button { supportChatOpen = true } label: {
+                        SettingsGroupRow(title: "Support chat", detail: "General questions and help from our team", symbol: "bubble.left.and.bubble.right")
+                    }
+                    Text("AI helps with general questions. Other requests go to our team. Never share credentials or vault contents.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section {
                     NavigationLink(value: Page.general) {
                         SettingsGroupRow(
@@ -96,6 +105,9 @@ struct SettingsView: View {
                 } header: {
                     R9SectionHeader("Status")
                 }
+            }
+            .sheet(isPresented: $supportChatOpen) {
+                if let url = supportChatURL { SupportChatSafari(url: url) }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -349,4 +361,17 @@ struct DevicesView: View {
             self.error = error.localizedDescription
         }
     }
+}
+
+private struct SupportChatSafari: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url: url) }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+
+private var supportChatURL: URL? {
+    // Public website routing identifier for the anonymous Chatwoot chat. No account data or history token is added.
+    var components = URLComponents(string: "https://support.wyderka.cc/widget")
+    components?.queryItems = [URLQueryItem(name: "website_token", value: "1G77JQjoyawaWRbaym4AmqwY")]
+    return components?.url
 }
