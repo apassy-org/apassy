@@ -390,13 +390,17 @@ CI runs the quality checks, advisory check, and test groups at the same time.
 macOS uses two test groups. Linux uses four.
 The account has five macOS runners, the [standard macOS concurrency limit](https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners) for Free, Pro, and Team plans, shared by all runs and workflows.
 A run of a ready pull request uses four macOS jobs: `macos`, `extension`, and the two macOS test groups.
-A change to the Mac app adds `mac-app`, and a change to the iPhone app adds `ios-app`.
-When both app jobs run, the six jobs need at most five Macs at once.
-The short `extension` check and `macos` take turns within that run.
-This keeps their check results separate. Other workflows can still occupy the available machines.
+A change to the Mac app adds `mac-app`. The iPhone checks use one Mac for
+`ios-build`, then two Macs for the `ios-ui` groups. The final `ios-app`
+check runs on Linux.
+CI limits each run to five concurrent Macs. When the run would need a sixth,
+`extension` and `macos` take turns. When it would need a seventh, the two
+macOS Rust test groups also take turns. A manual run with `ios_scenes` also
+serializes `mac-app` and `release-binaries` when both run. Each job keeps its
+own check result. Other workflows can still occupy the available machines.
 The `mac-app` job builds the debug static library for the Swift app. The `macos`
 job builds it only when the app job does not cover it.
-On a draft, the only macOS jobs are `mac-app` and `ios-app` when they apply. This run records no evidence for main (below).
+On a draft, the only macOS jobs are `mac-app`, `ios-build` and the two `ios-ui` groups when they apply. This run records no evidence for main (below).
 `extension` stays on `macos-15`: on `macos-15-intel` it took twice as long, and a save offer test failed on its timing (run `51571137900`).
 Only a push to `main` or a manual run builds the unsigned release binaries.
 On 2026-11-02, fourteen pull request runs in one hour each queued their macOS jobs for 9 to 36 minutes, while their Linux jobs started at once.
@@ -439,7 +443,7 @@ Rust dependency caches separate the OS, architecture, compiler, Cargo configurat
 The release build has its own cache. Only `main` can save shared caches. Pull requests only restore them.
 The separate `ci-ios-cache.yml` workflow builds the Simulator and macOS slices of the
 iPhone core on relevant pushes to `main` when the dependency cache is missing.
-It shares a key with `ios-app` that also identifies the Xcode build, Simulator SDK
+It shares a key with `ios-build` that also identifies the Xcode build, Simulator SDK
 and core build script. Neither CI nor Release waits for the cache workflow.
 After eviction, an SDK update or a missed runner, select **Actions → CI iPhone cache → Run workflow**
 on `main` to rebuild the cache. Other branches skip the job.

@@ -6,7 +6,7 @@
 Prints exactly three lines, each `true` or `false`:
 
     mac=     the job mac-app: the Swift Mac app and the Rust code that it links
-    ios=     the job ios-app: the iPhone app and its UI tests
+    ios=     ios-build, both ios-ui groups and the final ios-app check
     scenes=  the pictures of the design scenes too (implies ios)
 
 Every doubt selects all three: an unknown commit, a git error, or a workflow that this
@@ -61,7 +61,7 @@ IOS_INPUTS = (
     # Read by ModelTests.
     'tests/fixtures/credential-request-v1/', 'tests/fixtures/vault-transfer/',
 )
-# ios-app does not build the watch app or run the Xcode Cloud hook.
+# ios-build does not build the watch app or run the Xcode Cloud hook.
 IOS_UNUSED = ('ios/ApassyCompanion/Watch/', 'ios/ApassyCompanion/ci_scripts/')
 
 # Models also provide text, icons and ordering for the captured screens. Include
@@ -81,7 +81,12 @@ SCENE_DATA = re.compile(
 
 # The jobs of ci.yml by effect. A job in neither list selects everything, and so does
 # any change outside the jobs (triggers, permissions, env, concurrency).
-APPLE_JOBS = {'mac-app': {MAC}, 'ios-app': {IOS, SCENES}}
+APPLE_JOBS = {
+    'mac-app': {MAC},
+    'ios-build': {IOS, SCENES},
+    'ios-ui': {IOS, SCENES},
+    'ios-app': {IOS, SCENES},
+}
 OTHER_JOBS = frozenset({
     'extension', 'macos', 'portable', 'linux', 'relay', 'relay-worker', 'linux-node', 'linux-vault',
     'linux-vault-package', 'linux-vault-verify', 'audit', 'tests', 'linux-isolation',

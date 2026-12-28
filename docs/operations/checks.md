@@ -132,7 +132,7 @@ A draft pull request skips `macos`, `extension` and the macOS test groups ([CI d
 
 For pull requests, `scripts/ci_apple_changes.py` compares the merge commit with its
 first parent. The selection covers the entire pull request, including files moved or
-deleted in earlier commits. The two app jobs can run on a draft.
+deleted in earlier commits. Both apps can run their checks on a draft.
 For example, an edit confined to the Linux session observer or to the audit job
 does not start either app. A change to the shared Cargo lockfile starts both
 because it can change an Apple dependency. If the base is unavailable or the
@@ -140,8 +140,7 @@ workflow diff is ambiguous, CI selects both apps and requests review images on
 a ready pull request.
 
 - `mac-app` builds and tests the SwiftUI app and its Rust bridge. A ready pull request also checks the Release assembly.
-- `ios-app` runs the model and bridge tests, builds the app and runs its UI tests. See [Simulator coverage](xcode-cloud.md#github-actions) for the visual review artifacts.
-
+- `ios-build` runs the model and bridge tests and builds the app and UI tests once. Two `ios-ui` jobs test that build on separate Macs. The final `ios-app` job verifies the combined results. See [Simulator coverage](xcode-cloud.md#github-actions) for the visual review artifacts.
 - `macos` (`macos-15`): the extension version, `cargo fmt --all -- --check`, the Swift typecheck of the native helper, Clippy with all features, `cargo check --features desktop --bin apassy`, `cargo test --features vault --doc`, the Node model tests, the Python fixture, CI helper, bouncer brain, and release-version tests, and `git diff --check`.
 - `linux` (`ubuntu-24.04`): Clippy with all features, Clippy for the relay and the iPhone vault core, `cargo test --features vault --doc`, the Python fixture tests, and the rule packs and provider files two times: with the JSON Schemas in `packs/schema/`, and with `apassy-packs validate`.
 - `relay (1)` and `relay (2)` (`ubuntu-24.04`): one half each of `cargo nextest run --profile ci -p apassy-relay -p apassy-core --partition slice:K/2`; `relay (1)` also runs the doc tests of both crates and `crates/apassy-relay/scripts/e2e.sh`.

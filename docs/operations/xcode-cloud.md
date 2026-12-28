@@ -5,10 +5,10 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 
 ## Coverage
 
-| What | GitHub CI, job `ios-app` | Xcode Cloud, `Apassy iOS tests` |
+| What | GitHub CI, iPhone checks | Xcode Cloud, `Apassy iOS tests` |
 | --- | --- | --- |
 | Starts on | Pull requests affecting the iPhone app or its checks, including drafts. See below for review pictures. | Pull requests that change `ios/` or `scripts/build-ios-core.sh`, or by hand |
-| Tools | Xcode 26.6, two parallel test workers on one macOS runner with iOS 26 | Xcode 27, one iPhone 17 Simulator with the latest iOS |
+| Tools | Xcode 26.6, one iOS 26 Simulator per macOS test runner | Xcode 27, one iPhone 17 Simulator with the latest iOS |
 | iPhone app, AutoFill and notification extensions, UI tests | Yes, from a throwaway project | Yes, from the committed project |
 | Vault core | Simulator and macOS slices, dev profile | Simulator and watch Simulator slices, release profile |
 | App models, multi-vault preview and real multi-vault and sharing bridge tests | Yes, on macOS | No |
@@ -17,35 +17,46 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 ## GitHub Actions
 
 `scripts/ci-ios-app.sh` generates `ApassyCompanionCI` from the XcodeGen spec. It omits
-the two watch targets because the runner lacks the watchOS 27 SDK. Xcode builds the
-app and UI tests once. The script starts two groups in parallel after both iPhone
-Simulators are ready. The Simulators share the runner's CPU and memory and keep
-separate app data.
+the two watch targets because the runner lacks the watchOS 27 SDK. The `ios-build`
+job builds the app and UI tests once and packages the Simulator products and
+`.xctestrun` file together. Both `ios-ui` jobs download that build from the same
+workflow run. Each uses `test-without-building` on its own Mac. The jobs can run
+in parallel, but each waits for GitHub to assign it a runner.
 
-The first group runs `ConnectUITests`, `RequestsUITests` and `LibraryUITests`.
-The second runs every other class, including new ones. The groups reflect the
+The `flows` group runs `ConnectUITests`, `RequestsUITests` and `LibraryUITests`.
+The `rest` group runs every other class, including new ones. The groups reflect the
 measured test durations. When a group regularly takes longer than the other,
 check the times in the job log before moving a class.
 
-Both modes run all UI tests against synthetic vaults. CI checks the names and
-outcomes across both Xcode result bundles against the test sources. To diagnose
-a failure, download `ios-ui-tests-<attempt>` and open the affected group's
+Both modes run all UI tests against synthetic vaults. Each group exports its
+results as JSON. The final `ios-app` job on Linux checks that every test in the
+Swift sources passed exactly once in its assigned group. To diagnose a test
+failure, download `ios-ui-tests-<shard>-<attempt>` and open the group's
 `.xcresult` bundle in Xcode.
+
+Check the result of the entire CI run. If the build or either group fails,
+GitHub skips the final `ios-app` check. The intermediate `ios-test-build`,
+`ios-evidence-flows` and `ios-evidence-rest` artifacts stay available for two
+days. A retry of one group within the same workflow run can reuse the build
+and the other group's results. Once either artifact expires, start a new
+full run to regenerate the inputs for both groups.
 
 - Functional runs (`APASSY_IOS_SCENES=0`) skip the review images and the appearance
   switches used to capture them. This includes draft pull requests. XCTest still
   collects failure diagnostics.
 - A ready pull request affecting the screens, preview data or capture tools also
   produces `ios-design-scenes-<attempt>` (`APASSY_IOS_SCENES=1`). A successful
-  capture must include all 47 expected images. A failed run may have only some.
+  capture must include all 47 expected images. If verification fails, the
+  combined artifact keeps the available images. If a group fails before
+  verification, look in its `ios-evidence-<shard>` artifact instead.
   To request the images separately, choose **Actions → CI → Run workflow** and
   enable `ios_scenes`. This is a manual CI run, including the other CI jobs.
 
 The committed Xcode scheme and Xcode Cloud keep their original capture behavior.
 
-Changes confined to the Watch app or Xcode Cloud hooks do not start `ios-app`.
-Rust source edits confined to `src/` also skip this job. A change to the shared
-`Cargo.lock` starts it because it can change dependencies linked into the app.
+Changes confined to the Watch app or Xcode Cloud hooks skip these iPhone checks.
+Rust source edits confined to `src/` also skip them. A change to the shared
+`Cargo.lock` starts them because it can change dependencies linked into the app.
 Use Xcode Cloud to verify the committed project, including its embedded Watch app.
 Simulator checks cannot verify Face ID, the Secure Enclave, push delivery or signing
 on a physical device.
