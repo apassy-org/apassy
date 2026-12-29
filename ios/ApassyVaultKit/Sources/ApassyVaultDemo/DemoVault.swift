@@ -113,9 +113,10 @@ public enum DemoVault {
             run: QuestionRun(
                 id: "900000000000001", agent: "claude-code", command: ["stripe", "payouts", "list", "--limit", "10"],
                 cwd: "/Users/demo/Dev/acme-billing", envNames: ["STRIPE_SECRET_KEY"],
-                purpose: "List the last payouts.", risk: "production credential: always asks the owner",
+                purpose: "List the last payouts.",
+                risk: "This is a production key, and there is no rule for reading in acme-billing yet.",
                 userRequest: "Check the last payouts.", requestSource: "from the host hook",
-                agentRequest: "Read the payouts with the Stripe key."),
+                agentRequest: "Read the payouts with the Stripe key.", hosts: ["api.stripe.com"]),
             question: QuestionInfo(
                 items: [
                     .init(itemID: "101", name: "Stripe live key", production: true, unconfirmed: false, alwaysAsk: false)

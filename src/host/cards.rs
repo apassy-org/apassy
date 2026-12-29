@@ -21,6 +21,8 @@ pub use crate::owner::socket::PeerGone;
 
 const MAX_FACTS: usize = 256;
 const MAX_AUTOMATIC_FACTS: usize = 8;
+/// The destinations of an access request that the panel shows without a click.
+const MAX_AUTOMATIC_HOSTS: usize = 4;
 const MAX_DISPLAY_CHARS: usize = 2_000;
 
 /// The facts shown to the owner and the exact action for the proof. Only the
@@ -246,18 +248,16 @@ impl Pending {
             && self.card.facts.iter().all(|fact| fits_display(fact))
             && fits_display(&self.card.title)
             && action_targets_fit(&self.card.action)
+            && self
+                .content
+                .request
+                .as_ref()
+                .is_none_or(|request| request.targets().all(|value| fits_display(value)))
             && self.content.rows.iter().all(|row| {
-                // `render` never cuts a remote command, so the display limit cannot hide
-                // part of it. `Card::parse` bounds its size (`MAX_CARD_BYTES`).
-                row.escaped_command
-                    || !matches!(
-                        row.kind,
-                        RowKind::Destinations
-                            | RowKind::Origin
-                            | RowKind::Recipient
-                            | RowKind::Target
-                    )
-                    || fits_display(&row.value)
+                !matches!(
+                    row.kind,
+                    RowKind::Origin | RowKind::Recipient | RowKind::Target
+                ) || fits_display(&row.value)
             })
             && self.content.credential_fields.iter().all(|field| fits_display(&field.name)
                 && crate::questions::access_request::display_text(&field.name) == field.name)
@@ -268,9 +268,26 @@ impl Pending {
             })
     }
 
-    /// A service card, or the run card of another computer that is not a cloud run
-    /// (`local::Target::starts_automatically`), starts its owner check by itself. Other
-    /// local cards (access, mail, connect, credential) keep their buttons.
+    /// The one-time answer among the durations of an access request.
+    fn default_choice(&self) -> Option<usize> {
+        self.local.as_ref()?;
+        self.choices
+            .iter()
+            .position(|choice| local::allows_once(&choice.action))
+    }
+
+    /// Whether the panel shows every destination of an access request at once. It folds a
+    /// longer list, and the owner must open it before Allow.
+    fn shows_every_host(&self) -> bool {
+        self.content.request.as_ref().is_none_or(|request| {
+            request.limited_to_hosts.is_none() || request.hosts.len() <= MAX_AUTOMATIC_HOSTS
+        })
+    }
+
+    /// A service card, the run card of another computer that is not a cloud run, or an
+    /// access request (`local::Target::starts_automatically`) starts its owner check by
+    /// itself. The check of an access request allows once. Other local cards (mail, connect,
+    /// credential) keep their buttons.
     fn auto_start(&self) -> bool {
         self.local
             .as_ref()
@@ -278,7 +295,8 @@ impl Pending {
             && self.card.facts.len() <= MAX_AUTOMATIC_FACTS
             && self.can_allow()
             && !self.auto_started.load(Ordering::Relaxed)
-            && self.choices.len() < 2
+            && (self.choices.len() < 2 || self.default_choice().is_some())
+            && self.shows_every_host()
             && !matches!(self.card.action, OwnerAction::BrowserDebugging { .. })
     }
 
@@ -364,12 +382,18 @@ struct CardView {
     auto_start: bool,
     priority: bool,
     choices: Vec<ChoiceView>,
+    /// The choice that Allow means without another selection: the one-time answer of an
+    /// access request. A list of accounts has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_choice: Option<usize>,
     device: Option<String>,
     notification_key: Option<u64>,
 }
 
 #[derive(Clone, Default, Serialize)]
 struct CardContent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<RequestView>,
     rows: Vec<CardRow>,
     warnings: Vec<String>,
     mail_body: Option<String>,
@@ -377,22 +401,78 @@ struct CardContent {
     credential_fields: Vec<crate::questions::credential_request::CardField>,
 }
 
+/// What an access request, or a run of another computer, asks for: the fields that the
+/// panel puts first. The rows of such a card have only the rest, for its Details.
+#[derive(Clone, Default, Serialize)]
+struct RequestView {
+    agent: String,
+    /// A cloud agent, as far as this computer can tell.
+    cloud: bool,
+    credentials: Vec<String>,
+    project: Option<String>,
+    folder: String,
+    /// `read`, `change`, `deploy`, `delete`, `send_mail`, `capture`, or empty when the request
+    /// names none.
+    effect: String,
+    production: bool,
+    /// `Development`, `Staging`, `Production`, or `Unconfirmed`. Empty: not reported.
+    environment: &'static str,
+    hosts: Vec<String>,
+    /// Whether Apassy gives the credential to `hosts` only. `None`: a run, where a command
+    /// names its hosts and nothing limits it to them.
+    limited_to_hosts: Option<bool>,
+    /// Why the owner is asked, in the words of Apassy.
+    why: String,
+    /// What the agent says that it needs this for.
+    purpose: String,
+    /// `purpose` is a sentence of Apassy with the words of the agent in it.
+    purpose_is_mixed: bool,
+    /// What the run does, in the words of Apassy, when no agent wrote a purpose.
+    note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+impl RequestView {
+    /// Every value that names who gets what and where. The panel shows each one in full.
+    fn targets(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.agent)
+            .chain(&self.credentials)
+            .chain(&self.project)
+            .chain(&self.hosts)
+    }
+
+    /// `command` stays as it is: [`escaped_command`] says why.
+    fn render(&mut self) {
+        for value in [
+            &mut self.agent,
+            &mut self.folder,
+            &mut self.effect,
+            &mut self.why,
+            &mut self.purpose,
+            &mut self.note,
+        ]
+        .into_iter()
+        .chain(&mut self.credentials)
+        .chain(&mut self.project)
+        .chain(&mut self.hosts)
+        {
+            *value = display(value);
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct CardRow {
     label: &'static str,
     value: String,
     kind: RowKind,
-    #[serde(skip)]
-    escaped_command: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RowKind {
     Value,
-    Delete,
-    Production,
-    Destinations,
     Origin,
     Recipient,
     Target,
@@ -402,30 +482,34 @@ enum RowKind {
 impl CardRow {
     fn new(label: &'static str, value: impl Into<String>, kind: RowKind) -> Self {
         let value = value.into();
-        Self {
-            label,
-            value,
-            kind,
-            escaped_command: false,
-        }
-    }
-
-    fn command(argv: &[String]) -> Self {
-        Self {
-            label: "Command",
-            value: format!("{argv:?}"),
-            kind: RowKind::Target,
-            escaped_command: true,
-        }
+        Self { label, value, kind }
     }
 
     fn render(&mut self) {
-        // The size of remote argv is bounded by the signed card. Keep every argument
-        // and preserve the escaping of its quoted representation.
-        if !self.escaped_command {
-            self.value = display(&self.value);
-        }
+        self.value = display(&self.value);
     }
+}
+
+/// Every argument of a remote command, as a shell line. An argument with other characters than
+/// those of a plain word is quoted, and a hidden character in it is escaped. Nothing cuts the
+/// line, so the display limit cannot hide a part of it: `Card::parse` bounds its size
+/// (`MAX_CARD_BYTES`).
+fn escaped_command(argv: &[String]) -> String {
+    let words: Vec<String> = argv
+        .iter()
+        .map(|arg| {
+            let plain = !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c));
+            if plain {
+                arg.clone()
+            } else {
+                format!("{arg:?}")
+            }
+        })
+        .collect();
+    words.join(" ")
 }
 
 #[derive(Serialize)]
@@ -860,6 +944,9 @@ impl CardDesk {
                 for row in &mut content.rows {
                     row.render();
                 }
+                if let Some(request) = &mut content.request {
+                    request.render();
+                }
                 let device = pending.local.as_ref().and_then(local::Target::device);
                 let priority = interrupted_run.is_some() && pending.can_interrupt_run();
                 Some(CardView {
@@ -883,6 +970,7 @@ impl CardDesk {
                             detail: display(&choice.detail),
                         })
                         .collect(),
+                    default_choice: pending.default_choice(),
                     device: device.map(display),
                     notification_key: pending
                         .local
@@ -942,7 +1030,7 @@ impl CardDesk {
         if automatic
             && (answer != CardAnswer::Allow
                 || !pending.auto_start()
-                || choice.is_some()
+                || choice != pending.default_choice()
                 || state.ran_automatically(&pending))
         {
             return Err(QuestionError::NotOffered);
@@ -1560,6 +1648,91 @@ mod tests {
     }
 
     #[test]
+    fn an_access_request_starts_with_allow_once_and_never_with_a_longer_answer() {
+        use crate::questions::access_request::Choice;
+        let action = |choice| OwnerAction::AnswerRemoteAccess {
+            qid: "qid".into(),
+            digest: "digest".into(),
+            asker: "Mac mini".into(),
+            choice,
+        };
+        let durations = [
+            Choice::AllowOnce,
+            Choice::UntilLock,
+            Choice::Today,
+            Choice::For24Hours,
+            Choice::Always,
+        ];
+        for (case, offered, hosts, expected) in [
+            ("durations", &durations[..], 4, true),
+            ("folded destinations", &durations[..], 5, false),
+            ("no one-time answer", &durations[1..], 1, false),
+            ("cannot allow", &[][..], 1, false),
+        ] {
+            let (desk, _) = CardDesk::fake();
+            let prompt = Arc::new(OwnerPrompt::new(Some(
+                |_: super::super::owner_prompt::OwnerPromptEvent<'_>| {},
+            )));
+            desk.attach_test_prompt(EPOCH, prompt, Arc::new(|_| {}));
+            let target = local::Target::Remote {
+                source: crate::questions::worker::AnswerSource::gone(),
+                id: 7,
+                qid: "qid".into(),
+                digest: "digest".into(),
+                device: "Mac mini".into(),
+                kind: local::RemoteKind::Access(
+                    offered.to_vec(),
+                    crate::questions::worker::RemoteAccessAnswerState::Open,
+                ),
+                automatic: false,
+            };
+            let choices = target.choices();
+            desk.state().insert(Pending {
+                card: Card {
+                    source: "access",
+                    action: action(Choice::AllowOnce),
+                    fresh: true,
+                    ..card()
+                },
+                choices,
+                local: Some(target),
+                content: CardContent {
+                    request: Some(RequestView {
+                        hosts: (0..hosts).map(|n| format!("h{n}.example.test")).collect(),
+                        limited_to_hosts: Some(true),
+                        ..RequestView::default()
+                    }),
+                    ..CardContent::default()
+                },
+                auto_started: AtomicBool::new(false),
+                epoch: EPOCH,
+                status: Mutex::new(Status::Waiting),
+            });
+            let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+            let shown = &snapshot["questions"][0];
+            assert_eq!(shown["auto_start"], expected, "{case}");
+            let id = shown["id"].as_u64().unwrap();
+            let gate = || OwnerGate::new(Arc::new(Mutex::new(None)), None);
+            // A longer answer always needs a click.
+            for choice in [None, Some(1), Some(4)] {
+                assert_eq!(
+                    desk.answer_with_choice(gate(), id, CardAnswer::Allow, choice, true),
+                    Err(crate::host::questions::QuestionError::NotOffered),
+                    "{case} {choice:?}"
+                );
+            }
+            if expected {
+                assert_eq!(shown["default_choice"], 0, "{case}");
+                assert!(
+                    desk.answer_with_choice(gate(), id, CardAnswer::Allow, Some(0), true)
+                        .is_ok(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_remote_run_starts_by_itself_once_also_under_a_new_qid() {
         use crate::questions::Choice as RunChoice;
         let (desk, _) = CardDesk::fake();
@@ -1672,17 +1845,14 @@ mod tests {
         let (desk, _) = CardDesk::fake();
         desk.set_epoch(Some(EPOCH));
         let long = "x".repeat(MAX_DISPLAY_CHARS + 1);
-        for (case, row, allowed) in [
-            (
-                "command",
-                CardRow::command(&[long.clone(), "last".into()]),
-                true,
-            ),
-            (
-                "target",
-                CardRow::new("Credential", long.clone(), RowKind::Target),
-                false,
-            ),
+        let command = RequestView {
+            command: Some(escaped_command(&[long.clone(), "last".into()])),
+            ..RequestView::default()
+        };
+        let row = CardRow::new("Credential", long.clone(), RowKind::Target);
+        for (case, request, rows, allowed) in [
+            ("command", Some(command), Vec::new(), true),
+            ("target", None, vec![row], false),
         ] {
             let card = card();
             let pending = desk.state().insert(Pending {
@@ -1690,7 +1860,8 @@ mod tests {
                 choices: Vec::new(),
                 local: None,
                 content: CardContent {
-                    rows: vec![row],
+                    request,
+                    rows,
                     ..CardContent::default()
                 },
                 auto_started: AtomicBool::new(false),
@@ -1701,7 +1872,7 @@ mod tests {
             let shown = &snapshot["questions"][0];
             assert_eq!(shown["can_allow"], allowed, "{case}");
             if allowed {
-                assert_eq!(shown["rows"][0]["value"], format!(r#"["{long}", "last"]"#));
+                assert_eq!(shown["request"]["command"], format!("{long} last"));
             }
             assert_eq!(pending.finish(proof(&card), None), allowed, "{case}");
             if !allowed {

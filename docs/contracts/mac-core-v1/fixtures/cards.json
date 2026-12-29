@@ -31,5 +31,62 @@
         "interruption": 2
       }
     }
+  },
+  "access": {
+    "request": {"op": "cards"},
+    "reply": {
+      "ok": true,
+      "result": {
+        "questions": [
+          {
+            "id": 8,
+            "title": "Codex requests Stripe test",
+            "source": "access",
+            "facts": [
+              "Apassy supplies the credential only to the listed hosts and ports while access is active.",
+              "Apassy checks each command and can ask you again."
+            ],
+            "request": {
+              "agent": "Codex",
+              "cloud": false,
+              "credentials": ["Stripe test"],
+              "project": "atlas",
+              "folder": "/tmp/synthetic/atlas",
+              "effect": "read",
+              "production": false,
+              "environment": "Development",
+              "hosts": ["api.example.test:443"],
+              "limited_to_hosts": true,
+              "why": "",
+              "purpose": "Check the test account.",
+              "purpose_is_mixed": false,
+              "note": ""
+            },
+            "rows": [
+              {"label": "Folder", "value": "/tmp/synthetic/atlas", "kind": "target"},
+              {"label": "Variable", "value": "STRIPE_SECRET_KEY", "kind": "target"},
+              {"label": "Vault", "value": "Personal", "kind": "detail"}
+            ],
+            "warnings": [],
+            "mail_body": null,
+            "seconds_left": 240,
+            "read_only": false,
+            "can_allow": true,
+            "auto_start": true,
+            "priority": false,
+            "choices": [
+              {"label": "Allow Once", "detail": ""},
+              {"label": "Today", "detail": "Until midnight on the requesting Mac"}
+            ],
+            "default_choice": 0,
+            "device": null,
+            "notification_key": null
+          }
+        ],
+        "attempt": null,
+        "interrupted_run": null,
+        "interruption": null
+      }
+    }
   }
 }

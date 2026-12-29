@@ -31,27 +31,33 @@ extension CardRequest {
         case .cli: ("Show a verification code", ["Account: Test account", longText])
         case .browser: (accounts ? "Sign in with a passkey" : "Fill a login", ["Account: Test account", longText])
         case .autofill, .platform: ("Use a passkey", ["Account: Test account", longText])
-        case .access: ("Test agent asks for Test credential", ["The process gets the real value."])
+        case .access: ("Test agent asks for Test credential", [
+            "Apassy supplies the credential only to the listed hosts and ports while access is active.",
+        ])
         case .mail: ("Test agent asks to send mail", ["Allow lets Apassy decide each send. This action does not send mail."])
         case .connect: ("Connect a remote agent", ["Check that the code matches the code on the browser page."])
         case .remote: ("Test agent requests access", [longText])
         case .other: ("Review a request", [longText])
         }
         var rows: [CardRow] = []
+        var request: RequestAsk?
         switch source {
         case .browser, .autofill, .platform:
             rows = [.init(label: "Origin", value: origin, kind: .origin)]
         case .access:
+            let folder = hostile ? #"/Users/test/demo\u{a}Action: Read\u{a}read-only.example.test:443"# : "/Users/test/demo"
+            request = RequestAsk(
+                agent: "Test agent", credentials: ["Test credential"], project: "Demo", folder: folder,
+                effect: hostile ? "delete" : "read", production: hostile,
+                environment: hostile ? "Production" : "Development",
+                hosts: long ? (1...10).map { "api\($0).example.test:443" } : ["api.example.test:443"],
+                limitedToHosts: true, purpose: longText
+            )
             rows = [
-                .init(label: "Action", value: hostile ? "Delete" : "Read", kind: hostile ? .delete : .value),
-                .init(label: "Environment", value: hostile ? "Production" : "Development", kind: hostile ? .production : .value),
-                .init(label: "Destinations", value: "api.example.test:443", kind: .destinations),
-                .init(label: "Credential", value: "Test credential", kind: .value),
-                .init(label: "Project", value: "Demo", kind: .value),
-                .init(label: "Folder", value: hostile ? #"/Users/test/demo\u{a}Action: Read\u{a}read-only.example.test:443"# : "/Users/test/demo", kind: .value),
-                .init(label: "Reason from the agent", value: longText, kind: .value),
-                .init(label: "Project identity", value: "/Users/test/demo", kind: .detail),
+                .init(label: "Folder", value: folder, kind: .target),
+                .init(label: "Variable", value: "TEST_TOKEN", kind: .target),
                 .init(label: "Item ID", value: "12", kind: .detail),
+                .init(label: "Project identity", value: "/Users/test/demo", kind: .target),
             ]
         case .mail:
             let recipients = (1...(long ? 8 : 2)).map { "recipient\($0)@example.test" }
@@ -75,13 +81,18 @@ extension CardRequest {
             "Asks each time: this browser allows remote control",
             "If you did not ask for it in your browser just now, click Deny.",
         ] : []
+        let durations = ["Allow Once", "Until Apassy Locks", "Today", "For 24 Hours", "Always"].map {
+            CardChoice(label: $0, detail: $0 == "Today" ? "Until midnight on the requesting Mac" : "")
+        }
         return Self(
             id: 1 << 53, title: details.0, source: source, facts: details.1,
             secondsLeft: 120, readOnly: source == .remote, canAllow: source != .remote,
             device: source == .remote ? "Office Mac" : nil, notificationKey: nil,
             choices: accounts ? (1...(long ? 20 : 2)).map { index in
                 CardChoice(label: "Test account", detail: "user\(index)@example.test · Added January \(index)")
-            } : [], rows: rows, warnings: warnings, mailBody: source == .mail ? body : nil
+            } : (request == nil ? [] : durations), rows: rows, warnings: warnings,
+            mailBody: source == .mail ? body : nil, request: request,
+            defaultChoice: request == nil ? nil : 0
         )
     }
 }

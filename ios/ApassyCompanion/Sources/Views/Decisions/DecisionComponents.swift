@@ -267,34 +267,6 @@ struct DecisionText: View {
     }
 }
 
-/// What the request is for, in the words of the agent: the label says so. The name of the project of
-/// the Mac is in bold where the agent uses it.
-struct DecisionPurpose: View {
-    let text: String
-    var project: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            R9SectionHeader("Purpose")
-            Text(marked)
-                .font(.body)
-                .foregroundStyle(R9.fg)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var marked: AttributedString {
-        // Plain text of an agent: no Markdown is read from it.
-        var marked = AttributedString(text)
-        if let project, let word = WholeWord.ranges(of: project, in: text).last, let range = Range(word, in: marked) {
-            marked[range].font = .body.weight(.semibold)
-        }
-        return marked
-    }
-}
-
 /// The whole command as `CommandDisplay` writes it, and the folder where it runs.
 struct DecisionCommand: View {
     let line: String
@@ -331,7 +303,7 @@ struct DecisionCommand: View {
 /// A decision as a full screen: the asking Mac and the time left in the bar, the content on one
 /// surface, and the answers at a fixed place at the bottom. At the accessibility text sizes the
 /// answers follow the content, so they do not cover the request.
-struct DecisionPage<Content: View, Actions: View>: View {
+struct DecisionPage<Hero: View, Content: View, Actions: View>: View {
     /// The name of the page for VoiceOver and the back button.
     let title: String
     /// The Mac that asks, as the visible title; nil shows `title`.
@@ -339,22 +311,30 @@ struct DecisionPage<Content: View, Actions: View>: View {
     /// When the answer is too late; nil hides the time.
     var deadline: Date?
     var showsActions = true
+    /// The headline, from edge to edge under the bar.
+    @ViewBuilder let hero: () -> Hero
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    private var hasHero: Bool { Hero.self != EmptyView.self }
+
     var body: some View {
         let inline = typeSize.isAccessibilitySize
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                content()
-                if showsActions, inline { DecisionBar(content: actions) }
+            VStack(alignment: .leading, spacing: 0) {
+                hero()
+                VStack(alignment: .leading, spacing: 20) {
+                    content()
+                    if showsActions, inline { DecisionBar(content: actions) }
+                }
+                .padding(.horizontal, R9.inset)
+                .padding(.top, hasHero ? 4 : 20)
+                .padding(.bottom, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, R9.inset)
-            .padding(.vertical, 20)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .r9BarLine()
+        .modifier(DecisionPageEdge(hasLine: !hasHero))
         .r9SurfaceBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsActions, !inline {
@@ -382,6 +362,26 @@ struct DecisionPage<Content: View, Actions: View>: View {
                     .sharedBackgroundVisibility(.hidden)
             }
         }
+    }
+}
+
+extension DecisionPage where Hero == EmptyView {
+    init(
+        title: String, device: String? = nil, deadline: Date? = nil, showsActions: Bool = true,
+        @ViewBuilder content: @escaping () -> Content, @ViewBuilder actions: @escaping () -> Actions
+    ) {
+        self.init(
+            title: title, device: device, deadline: deadline, showsActions: showsActions, hero: { EmptyView() },
+            content: content, actions: actions)
+    }
+}
+
+/// The line under the bar of a page without a headline of its own.
+private struct DecisionPageEdge: ViewModifier {
+    let hasLine: Bool
+
+    func body(content: Content) -> some View {
+        if hasLine { content.r9BarLine() } else { content }
     }
 }
 

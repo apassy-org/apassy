@@ -541,11 +541,12 @@ The **questions team** of a vault is its relay membership with the purpose `ques
  "card": {"asker_device": "0b7e5c3a-…", "created_at": 1790000000, "digest": "f3b3…",
           "run": {"id": "123456789012345", "agent": "claude-code", "command": ["npm", "run", "migrate"],
                   "cwd": "/tmp/synthetic-shop", "env_names": ["DATABASE_URL"], "purpose": "…", "risk": "…",
-                  "user_request": "…", "request_source": "…", "agent_request": "…", "remember": null},
+                  "user_request": "…", "request_source": "…", "agent_request": "…", "remember": null,
+                  "hosts": [], "purpose_author": "agent"},
           "question": {"items": [{"item_id": "9", "name": "API token", "production": false,
                                   "unconfirmed": true, "always_ask": false}],
                        "project": {"key": "/tmp/synthetic-shop/.git", "label": "synthetic-shop"},
-                       "action": "deploy", "production": true, "why": "…",
+                       "action": "deploy", "effect": "deploy", "production": true, "why": "…",
                        "valid_answers": ["once", "production:deploy", "correct_environment"]}},
  "settle": null}
 ```
@@ -553,6 +554,7 @@ The **questions team** of a vault is its relay membership with the purpose `ques
 - `state` is `open`, `settled`, or `expired` (an open question past its `expires_at` on the iPhone's clock is `expired`). A question leaves the list 10 minutes after it ended.
 - `card` is present only when every check of relay-questions-v1 section 7.3 passed: the envelope opens with the key of its `key_id` and the AAD of the relay's clear values; the JSON has exactly the fields within the limits; `v` is 1 and `qid` matches; the core computes the digest v2 itself and gets `digest`; `asker.device` is a live `trusted_device` whose device number in the questions team, when set, equals the relay's `from_device_id`. Else `card` is null and `problem` says why: "Sync this vault to read this question." (no key with that `key_id`), "Update Apassy to read this question." (another `v`, an unknown or a missing field, an unknown answer text), or "This question could not be read." (anything else).
 - Every text of `card` is for display: control and format characters replaced by `?`, the folder and the project key shortened (the rules of `shown_path`). The core keeps the exact card; an answer never sends display text back.
+- `run.hosts`, `run.purpose_author` and `question.effect` (added 2026-12-27) come from the core of the iPhone, not from the card of the Mac. `hosts` are those that the command names; nothing limits the run to them. `purpose_author` is `agent`, `apassy`, or `both`, and the app must not show words of one as those of the other. It is `apassy` for a run without a folder (a connector operation or a mail send) and for a run without a credential (a capture), where `agent_request` has the words of the agent. It is `both` for a browser fill, which gets a neutral label. `effect` is `action`, `send_mail` for one send of an approved mail task, or `capture` for a run without a credential. An older core sends none of them.
 - `settle` is `{"outcome", "device_name", "device_kind", "kind", "at", "replaced_by"}` when the settle envelope opens, else null. `answered` is the kind of the answer that this process sent, while it remembers it.
 
 Answers (relay-questions-v1 sections 5.3, 9, and 13):
