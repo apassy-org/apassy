@@ -296,10 +296,11 @@ these, so against such a program the check is best effort, not a guarantee.
 
 ## Screen lock, sleep and inactivity
 
-The desktop observes the session over D-Bus (zbus, the client that the desktop
-already links) and applies the macOS rules: "Lock after inactivity" locks the
-vault, and the "How often to ask" window ends, at screen lock, sleep, user switch
-and session end.
+The desktop observes the session over D-Bus with zbus 6.9.0. AccessKit's
+accessibility bridge uses a separate copy of zbus 5. A screen lock, sleep,
+a user switch or the end of the session ends the "How often to ask" window.
+These events lock the vault only when "Lock after inactivity" is set to
+"When the screen locks or the computer sleeps".
 
 "How often to ask" works as on macOS: after the passphrase or system authentication
 (polkit), Apassy does not ask again for the owner's own manual actions until the time
@@ -317,8 +318,8 @@ Sources:
 - `org.freedesktop.ScreenSaver` or `org.gnome.ScreenSaver` on the session bus:
   `ActiveChanged` and `GetActive`.
 - The clocks: a suspend gap (`CLOCK_BOOTTIME` ran, `CLOCK_MONOTONIC` did not)
-  counts as a sleep, also with no bus. Without the inhibitor the vault locks at
-  the wake, before any other work.
+  counts as a sleep, also with no bus. Without the inhibitor, the session lock
+  rule takes effect on wake.
 
 Inactivity always counts input in the Apassy window; agent requests never reset
 it. When the desktop maintains logind's idle hint (`IdleSinceHint` was set; GNOME
@@ -332,9 +333,14 @@ Apassy sees; a locker that reports to neither source is not seen. None (no sessi
 bus and no logind session: a container, SSH, a bare X server): approval reuse is
 off, every sensitive action needs a fresh check, and you lock manually; the
 inactivity time and the clock's sleep detection still apply. Each reuse also reads
-the lock state again; any error, timeout or lost stream ends the window and keeps
-reuse off until Apassy restarts. "How often to ask" and "Lock after inactivity" are
-stored per device in `device-policy.json` in the data directory (mode 0600, this
+the lock state again. The two buses connect in parallel with a shared five-second
+limit. Each call has a 500 ms limit. A failed reading or lost stream disables
+reuse and retires the source until restart. A malformed state or sleep signal
+also disables reuse, but Apassy keeps listening and checking the source.
+Losing a source does not itself lock the vault.
+
+"How often to ask" and "Lock after inactivity" are stored per device in
+`device-policy.json` in the data directory (mode 0600, this
 user, no symlink); a damaged or too open file means "Every time" and "Never" in the
 desktop. The file is a plain file of your user: another process of the same user can
 change it, for example to a longer window. That is outside the Linux boundary (ADR
