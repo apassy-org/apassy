@@ -3,7 +3,7 @@
 Date: 2026-09-26.
 Source: `Cargo.lock` at commit `768bbf3`, the additions for the iPhone companion (ADR 0020) on 2026-09-30, and the storage stack (SQLCipher 4.20.0, rusqlite 0.42.0) on 2026-11-12. Review: [storage dependencies](../docs/reviews/storage-dependencies.md).
 
-This file lists the licenses of the storage stack, the TLS stack, eframe/egui, and the QR code crate.
+This file lists the licenses of the storage stack, the TLS stack, eframe/egui, the Linux session observer, and the QR code crate.
 The license texts are in the subdirectories of `licenses/`. They are verbatim copies from the crate sources in `~/.cargo/registry/src/`, except `egui/LICENSE-MIT`. That file comes from the egui repository at the crate commit `49682f8b`, because the egui crates do not include a license file.
 
 ## Scope and limits
@@ -138,6 +138,20 @@ The `default_fonts` feature embeds four fonts in the binary:
 | `emoji-icon-font.ttf` | MIT (John Slegers) | `egui-default-fonts/emoji-icon-font-mit-license.txt` |
 
 The OFL and the Ubuntu Font Licence permit embedding in an application. They do not permit the sale of the font files alone. Reserved font names ("Bitstream", "Vera") must not be used for a modified font.
+
+## Linux session observer
+
+[Dependency review](../docs/reviews/linux-session-bus.md), 2026-12-27.
+
+| Component | Version | License used | Text |
+| --- | --- | --- | --- |
+| zbus, zbus_macros | 6.9.0 | MIT | `zbus/LICENSE` |
+| zbus_utils | 6.2.0 | MIT | `zbus/LICENSE` |
+| zruntime | 0.2.5 | MIT | `zruntime/LICENSE` |
+| zocket | 0.2.2 | MIT | `zocket/LICENSE` |
+| zcheapstr | 1.3.0 | MIT | `zcheapstr/LICENSE` |
+| futures-lite | 2.6.1 | MIT | `futures-lite/LICENSE-MIT`, `futures-lite/LICENSE-THIRD-PARTY` |
+| libc | 0.2.191 | MIT | `libc/LICENSE-MIT` |
 
 ## QR code
 

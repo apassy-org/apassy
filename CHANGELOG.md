@@ -10,6 +10,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 - **Access requests on Mac:** Touch ID now starts by itself and allows one use. The **Once** menu has the longer durations. A request with more than four hosts still waits for you to open the list.
 - **Time left on a request:** the clock shows in the last minute only.
 
+### Security
+
+- **Linux:** Apassy keeps detecting screen locks and sleep after D-Bus messages with unfamiliar header fields or flags.
+
 ## [0.5.30] - 2026-12-24
 
 ### Added

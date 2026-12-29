@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::common;
+use crate::support::swift_build;
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const PASS: &str = "isolation-pass-ok";
@@ -259,7 +260,6 @@ fn dev_helper() -> &'static Path {
     HELPER.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("isolation-helper");
-        std::fs::create_dir_all(&out_dir).expect("helper dir");
         let out = out_dir.join("apassy-helper");
         let mut sources: Vec<PathBuf> = std::fs::read_dir(root.join("native/ApassyHelper"))
             .expect("helper sources")
@@ -272,17 +272,17 @@ fn dev_helper() -> &'static Path {
         } else {
             "x86_64"
         };
-        let building = building_path(&out);
-        let status = Command::new("xcrun")
-            .args(["--sdk", "macosx", "swiftc", "-Onone", "-swift-version", "5"])
-            .args(["-D", "APASSY_HELPER_DEV"])
-            .args(["-target", &format!("{arch}-apple-macos15.0"), "-o"])
-            .arg(&building)
-            .args(&sources)
-            .status()
-            .expect("run xcrun: the helper checks need Xcode. This is a failure, not a skip.");
-        assert!(status.success(), "swiftc failed to build the helper");
-        std::fs::rename(&building, &out).expect("put the helper in place");
+        swift_build::once_per_run(&out, |building| {
+            let status = Command::new("xcrun")
+                .args(["--sdk", "macosx", "swiftc", "-Onone", "-swift-version", "5"])
+                .args(["-D", "APASSY_HELPER_DEV"])
+                .args(["-target", &format!("{arch}-apple-macos15.0"), "-o"])
+                .arg(building)
+                .args(&sources)
+                .status()
+                .expect("run xcrun: the helper checks need Xcode. This is a failure, not a skip.");
+            assert!(status.success(), "swiftc failed to build the helper");
+        });
         out
     })
 }
@@ -295,7 +295,6 @@ fn dev_notifier() -> &'static Path {
     NOTIFIER.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("isolation-notifier");
-        std::fs::create_dir_all(&out_dir).expect("notifier dir");
         let out = out_dir.join("ApassyNotify");
         let mut sources: Vec<PathBuf> = std::fs::read_dir(root.join("native/ApassyNotify"))
             .expect("notifier sources")
@@ -310,28 +309,21 @@ fn dev_notifier() -> &'static Path {
         } else {
             "x86_64"
         };
-        let building = building_path(&out);
-        let status = Command::new("xcrun")
-            .args(["--sdk", "macosx", "swiftc", "-Onone", "-swift-version", "5"])
-            .args(["-D", "APASSY_HELPER_DEV"])
-            .args(["-target", &format!("{arch}-apple-macos15.0"), "-o"])
-            .arg(&building)
-            .args(&sources)
-            .status()
-            .expect("run xcrun: the notifier checks need Xcode. This is a failure, not a skip.");
-        assert!(status.success(), "swiftc failed to build the notifier");
-        std::fs::rename(&building, &out).expect("put the notifier in place");
+        swift_build::once_per_run(&out, |building| {
+            let status = Command::new("xcrun")
+                .args(["--sdk", "macosx", "swiftc", "-Onone", "-swift-version", "5"])
+                .args(["-D", "APASSY_HELPER_DEV"])
+                .args(["-target", &format!("{arch}-apple-macos15.0"), "-o"])
+                .arg(building)
+                .args(&sources)
+                .status()
+                .expect(
+                    "run xcrun: the notifier checks need Xcode. This is a failure, not a skip.",
+                );
+            assert!(status.success(), "swiftc failed to build the notifier");
+        });
         out
     })
-}
-
-/// A name next to `out` for this process to build into. A test runner that runs each
-/// test in its own process (cargo-nextest) builds the helpers in several processes at
-/// once: each one writes its own file and renames it over `out`, so a test that copies
-/// `out` always reads a whole program.
-fn building_path(out: &Path) -> PathBuf {
-    let name = out.file_name().expect("file name").to_string_lossy();
-    out.with_file_name(format!(".{name}.{}.building", std::process::id()))
 }
 
 /// The programs of the app bundle, relative to `Apassy.app`.
