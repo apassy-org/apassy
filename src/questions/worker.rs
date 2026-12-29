@@ -2258,6 +2258,10 @@ impl Shared {
                 }
             };
             match next {
+                Next::Nothing => {}
+                // The run ended after the snapshot above, here or with an answer that the
+                // reader took. It must not go out; the next step settles what is posted.
+                _ if !self.still_waits(run.id) => {}
                 Next::Ask => self.ask(&active, &run, age, None),
                 Next::Retry => self.post(&active, run.id),
                 Next::Replace => {
@@ -2266,10 +2270,13 @@ impl Shared {
                         self.ask(&active, &run, age, Some(old));
                     }
                 }
-                Next::Nothing => {}
             }
         }
         self.publish();
+    }
+
+    fn still_waits(&self, run_id: u64) -> bool {
+        self.queue.pending().iter().any(|run| run.id == run_id)
     }
 
     /// Copy the open questions to the view.
@@ -4464,6 +4471,28 @@ mod requests_off_tests {
             }
         }
 
+        /// The question of the run after a post that did not reach the relay.
+        fn unposted(&self) -> Asked {
+            Asked {
+                run_id: self.run.id,
+                agent: self.run.agent.clone(),
+                qid: self.reading.qid.clone(),
+                key: self.reading.key.clone(),
+                digest: question_digest_v2_hex(&self.run),
+                to: TO_MEMBER,
+                expires_at: self.reading.expires_at,
+                card: Sealed::new(&self.reading.key, b"synthetic", b"synthetic").unwrap(),
+                posted: false,
+                next_try: Instant::now(),
+                tries: 0,
+                last_answer: 0,
+                applying: false,
+                ended: None,
+                finished: false,
+                applied: BTreeMap::new(),
+            }
+        }
+
         /// Check and apply the answer `choice` with the right key of `device`.
         fn judge(&self, device: &Device, choice: &Choice) -> Verdict {
             let phone = device.row.kind == TrustedDeviceKind::Iphone;
@@ -4587,6 +4616,43 @@ mod requests_off_tests {
                     ..
                 }
             ));
+            assert_eq!(waiting.waiter.join().unwrap(), ApprovalOutcome::Denied);
+        }
+    }
+
+    /// The run ends while the poster waits for the vault with an older snapshot of the queue.
+    /// The poster does not post its question, neither anew nor as the next try of a post that
+    /// failed: another device would show an ended run.
+    #[test]
+    fn a_run_that_ended_after_the_snapshot_is_not_posted() {
+        for tried in [false, true] {
+            let waiting = Waiting::new();
+            let shared = &waiting.session.shared;
+            {
+                let mut state = lock(&shared.state);
+                state.active = Some(waiting.session.active.clone());
+                // The session counts as fresh for the whole test.
+                state.checked_at = Some(Instant::now() + Duration::from_secs(60));
+                if tried {
+                    state.asked.insert(waiting.run.id, waiting.unposted());
+                }
+            }
+            std::thread::scope(|scope| {
+                let vault = lock(&shared.vault);
+                let step = scope.spawn(|| shared.post_step());
+                // Time for the snapshot; the step then waits for the vault.
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!step.is_finished());
+                assert!(shared.queue.deny(waiting.run.id));
+                drop(vault);
+            });
+            let state = lock(&shared.state);
+            assert!(state.active.is_some());
+            // The next step takes the end of the run and drops the unposted question.
+            assert_eq!(state.asked.len(), usize::from(tried), "tried: {tried}");
+            assert!(state.asked.values().all(|asked| asked.tries == 0));
+            assert!(state.local_only.is_empty(), "tried: {tried}");
+            drop(state);
             assert_eq!(waiting.waiter.join().unwrap(), ApprovalOutcome::Denied);
         }
     }
