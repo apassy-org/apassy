@@ -1,7 +1,7 @@
 # Remote agents
 
 The native Mac app uses the node from the [cloud agents contract](../cloud-agents-v1.md).
-The owner can turn the public route on or off and remove agents on the Agents page.
+The owner can turn the public route on or off, choose credentials and remove agents on the Agents page.
 
 | Operation | Input | Result |
 | --- | --- | --- |
@@ -11,6 +11,8 @@ The owner can turn the public route on or off and remove agents on the Agents pa
 | `remote_route` | `route`, `connect` or `funnel` | `{}` after the save. A running node starts again on that route. `connect` without an account is `no_account`, and nothing changes. |
 | `remote_off` | None | `{}` after the save. The node refuses agents at once. It stops on a worker, and can start again for paired devices only. |
 | `remote_agent_remove` | `id`, a vault agent ID | `{"restart": bool}` after Apassy saves the revocation. When the running node could not apply it, Apassy stops the node and retries on its next start. An offline node applies it at its next start. |
+| `remote_credentials` | `id`, a vault agent ID | `{seen, restricted, items}`, the credential choice below. |
+| `remote_credentials_save` | `id`, `seen` from the read, `wanted` (all selected item IDs) | `{}` after the vault save and, for a running node, catalog sync. |
 | `remote_retry` | Optional `port` | `{}` after Apassy requests a new status check and start. If present, the port is 8443 or 10000. A tunnel that waits with a `reason` starts again too. |
 
 The result of `remote` has these fields.
@@ -80,3 +82,47 @@ An unlocked vault with its route on, or with a device paired to this Mac, starts
 stop an active node. A start that failed for a reason that can pass is tried again after 60
 seconds, and after 5 seconds while the Connect account still opens. The core checks the epoch and route after a start. A result from
 an earlier session cannot become the active node for a later session.
+
+## Choosing credentials
+
+Both operations require an unlocked vault with a node backend, not a running public route.
+An unknown, local or revoked agent is `not_found`. The read uses the active unlock fence.
+It returns only active, unarchived items. Each has `id`, `name`, `kind` (as in the library),
+`chosen` (visible under the agent's vault rules) and `fixed` (cannot change here).
+No fields, values, usernames or notes are returned. The choice does not make an item eligible
+for the node: its process binding, hosts and the other catalog checks still apply.
+
+Add Agent keeps the IDs present when instructions began. Each new agent has its own
+**Choose Credentials…** button, including later arrivals and agents added while the
+token steps stay open. The app does not infer a single target from arrival order.
+
+`never` stays unselected and fixed. An independent process or connector grant stays fixed.
+The chooser changes only the agent's `only` list, never `always_ask` or any other rule.
+An unrestricted agent (`restricted: false`) has no explicit list to edit: the sheet shows
+the vault visibility read-only and refuses a save rather than silently switching modes.
+Removing the last selected credential keeps a restricted agent restricted.
+
+`seen` is an opaque 64-character fingerprint of the unlock epoch, agent identity, access rules
+and displayed items with their revisions. It also covers the environment variable, bound field,
+placeholder hosts, declaration (including provider and environment), restore review, short-lived
+mode and catalog UID. Those details stay in the core. Send `seen` back unchanged. The save accepts at most
+16 KiB and 500 distinct IDs. An invalid selection, including an unknown or archived ID or
+a change to a fixed row, is `invalid_input`. A stale snapshot is `changed`: reload rather
+than replaying the edit. The core compares the snapshot before prompting and again inside
+one immediate vault transaction, without holding the vault switch lock across the prompt.
+
+Only additions require a fresh `remote` check (Touch ID or passphrase) for
+`ChangeGrants { agent_id, item_ids }`, with exactly the newly selected IDs. The sheet alone
+shows it, with the agent and every addition and removal, regardless of search. Credentials
+with the same name and kind also show their item IDs. The core checks the epoch, route
+revision, proof and agent again before applying the whole change. A lock, switch or
+revocation withdraws a pending prompt without waiting for a reply. A failed
+or cancelled check (`busy`, `owner_check_failed`, `cancelled`) saves nothing, including
+removals. A locked vault is `locked`; no node backend is `unavailable`.
+
+After commit, the core refreshes the node catalog and invalidates removed access as for
+the desktop chooser. A start exposes its catalog to this refresh before its first read,
+until the running node takes over. A stopped node reads the list at start. `sync_failed`
+means the vault **did save**, but the node did not confirm the update. The sheet keeps
+this warning even if it cannot reload the list. Do not assume old sessions ended.
+Every remote run still asks the owner.

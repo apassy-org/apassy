@@ -18,6 +18,8 @@ pub(super) const OPS: &[&str] = &[
     "remote_off",
     "remote_route",
     "remote_agent_remove",
+    "remote_credentials",
+    "remote_credentials_save",
     "remote_retry",
 ];
 
@@ -73,8 +75,15 @@ struct Choose {
 }
 
 #[derive(Deserialize)]
-struct Remove {
+struct Agent {
     id: u64,
+}
+
+#[derive(Deserialize)]
+struct SaveCredentials {
+    id: u64,
+    seen: String,
+    wanted: Vec<u64>,
 }
 
 #[derive(Deserialize)]
@@ -102,9 +111,25 @@ pub(super) fn call(state: &State, host: &Mutex<Host>, op: &str, input: &str) -> 
         "remote_off" => request.off(),
         "remote_agent_remove" => {
             let restart = request
-                .remove(parse::<Remove>(input)?.id)
+                .remove(parse::<Agent>(input)?.id)
                 .map_err(node_error)?;
             return Ok(Reply::Json(json!({"restart": restart})));
+        }
+        "remote_credentials" => {
+            let list = request
+                .credentials(parse::<Agent>(input)?.id)
+                .map_err(node_error)?;
+            return Ok(Reply::Json(json!(list)));
+        }
+        "remote_credentials_save" => {
+            if input.len() > 16 * 1024 {
+                return Err(Error::invalid_input());
+            }
+            let save = parse::<SaveCredentials>(input)?;
+            if save.seen.len() != 64 || save.wanted.len() > apassy::vault::MAX_CLOUD_AGENT_ITEMS {
+                return Err(Error::invalid_input());
+            }
+            request.save_credentials(&state.prompt, save.id, &save.seen, &save.wanted)
         }
         "remote_retry" => request.retry(parse::<Retry>(input)?.port),
         _ => return Err(Error::invalid_input()),
@@ -118,7 +143,8 @@ fn node_error(error: apassy::node::backend::NodeError) -> Error {
         "busy" => "busy",
         "cancelled" => "cancelled",
         "changed" => "changed",
-        "invalid_port" => "invalid_input",
+        "invalid_port" | "invalid_input" => "invalid_input",
+        "sync_failed" => "sync_failed",
         "no_account" => "no_account",
         "not_found" => "not_found",
         "owner_check_failed" => "owner_check_failed",

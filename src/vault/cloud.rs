@@ -25,6 +25,9 @@ use super::schema18::ONLY_MARKER_ITEM;
 use super::types::{VaultErrorKind, VaultResult, err};
 use super::{Vault, fresh_epoch, to_public_id, to_sql_id};
 
+#[cfg(any(feature = "host", test))]
+pub(super) mod credentials;
+
 /// The ports of the public listener: the dynamic range, so no service of the system
 /// has it by convention.
 pub const CLOUD_PORT_MIN: u16 = 49152;
@@ -35,6 +38,21 @@ pub const CLOUD_TOKEN_DAYS: [u32; 3] = [30, 90, 365];
 pub const DEFAULT_CLOUD_TOKEN_DAYS: u32 = 90;
 /// A cloud agent has at most this many items (the limit of the node's item list).
 pub const MAX_CLOUD_AGENT_ITEMS: usize = 500;
+
+fn list_items_in(tx: &rusqlite::Transaction<'_>, agent: i64, items: &[u64]) -> VaultResult<()> {
+    restrict_in(tx, agent)?;
+    let at = to_sql_time(now_unix())?;
+    for item in items {
+        tx.execute(
+            "INSERT OR IGNORE INTO agent_exception (agent_id, item_id, kind, created_at)
+             VALUES (?1, ?2, 'only', ?3)",
+            (agent, to_sql_id(*item)?, at),
+        )
+        .map_err(storage)?;
+    }
+    Ok(())
+}
+
 /// The length of a node team id, such as `t_7k2m5q4x3c`, is at most this.
 const MAX_TEAM_ID_BYTES: usize = 64;
 
@@ -273,15 +291,7 @@ impl Vault {
         )
         .map_err(storage)?;
         let agent = tx.last_insert_rowid();
-        restrict_in(&tx, agent)?;
-        for item in items {
-            tx.execute(
-                "INSERT OR IGNORE INTO agent_exception (agent_id, item_id, kind, created_at)
-                 VALUES (?1, ?2, 'only', ?3)",
-                (agent, to_sql_id(*item)?, at),
-            )
-            .map_err(storage)?;
-        }
+        list_items_in(&tx, agent, items)?;
         tx.execute(
             "INSERT INTO cloud_agent
                  (agent_id, relay_agent_id, token_expires_at, last_used_at, client_id, connected_with)
@@ -955,6 +965,96 @@ mod tests {
             })
             .collect();
         (vault, items)
+    }
+
+    #[test]
+    fn cloud_credentials_preserve_independent_process_and_connector_grants() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, items) = vault_with_items(&dir, 4);
+        let id = vault
+            .add_cloud_agent("Remote", &[items[0]], 4, 2_000_000_000)
+            .unwrap();
+        vault
+            .set_exec_grant(id, items[1], "/synthetic", crate::vault::ExecMode::Ask)
+            .unwrap();
+        vault.set_grant(id, items[2], "read", true).unwrap();
+        let list = vault.cloud_credentials(id).unwrap();
+        assert!(
+            list.items[1..3]
+                .iter()
+                .all(|item| item.fixed && item.chosen)
+        );
+        assert!(
+            vault
+                .save_cloud_credentials(id, &list.seen, &[items[3]])
+                .is_err()
+        );
+        vault
+            .save_cloud_credentials(id, &list.seen, &items[1..])
+            .unwrap();
+        assert_eq!(
+            vault.exec_grants_for_agent(id).unwrap()[0].item_id,
+            items[1]
+        );
+        assert!(vault.has_grant(id, items[2], "read").unwrap());
+        assert_eq!(vault.cloud_agents().unwrap()[0].items, items[1..]);
+    }
+
+    #[test]
+    fn cloud_credentials_preserve_exceptions_and_refuse_stale_or_invalid_choices() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (mut vault, items) = vault_with_items(&dir, 5);
+        let id = vault
+            .add_cloud_agent("Remote", &items[..2], 4, 2_000_000_000)
+            .unwrap();
+        vault
+            .add_agent_exception(id, items[1], ExceptionKind::Never)
+            .unwrap();
+        vault
+            .add_agent_exception(id, items[2], ExceptionKind::AlwaysAsk)
+            .unwrap();
+        let before = vault.cloud_credentials(id).unwrap();
+        vault.set_archived(items[3], true).unwrap();
+        vault.delete(items[4], 1).unwrap();
+        assert_eq!(
+            vault
+                .save_cloud_credentials(id, &before.seen, &[items[2]])
+                .unwrap_err()
+                .kind(),
+            VaultErrorKind::Conflict
+        );
+        let list = vault.cloud_credentials(id).unwrap();
+        assert_eq!(list.items.len(), 3);
+        assert!(list.items[0].chosen);
+        assert!(list.items[1].fixed && !list.items[1].chosen);
+        for invalid in [items[1], items[3], items[4], 999] {
+            assert!(
+                vault
+                    .save_cloud_credentials(id, &list.seen, &[invalid])
+                    .is_err()
+            );
+            assert_eq!(vault.cloud_credentials(id).unwrap().seen, list.seen);
+        }
+        vault
+            .save_cloud_credentials(id, &list.seen, &[items[2]])
+            .unwrap();
+        let view = vault.agent_view(id).unwrap();
+        assert!(!view.visible(items[0]) && !view.visible(items[1]) && view.visible(items[2]));
+        assert!(view.never.contains(&items[1]) && view.always_ask.contains(&items[2]));
+        assert!(view.listed.contains(&items[1]));
+        vault.set_agent_sees_all(id, true).unwrap();
+        let all = vault.cloud_credentials(id).unwrap();
+        assert!(!all.restricted && all.items.iter().all(|item| item.fixed));
+        assert!(vault.save_cloud_credentials(id, &all.seen, &[]).is_err());
+        assert!(!vault.agent_view(id).unwrap().restricted);
+        let (local, _) = vault.register_agent("Local").unwrap();
+        vault.revoke_agent(id).unwrap();
+        for other in [id, local.id, 999, 0, u64::MAX] {
+            assert_eq!(
+                vault.cloud_credentials(other).unwrap_err().kind(),
+                VaultErrorKind::NotFound
+            );
+        }
     }
 
     #[test]

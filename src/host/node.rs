@@ -54,11 +54,13 @@ use super::{
     task::{Task, TaskPoll},
 };
 use crate::broker::SharedVault;
-use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate};
+use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerGate, OwnerProof};
 use crate::native::AuthCancel;
 use crate::node::backend::NodeError;
 use crate::node::tunnel::{CertState, ConnectReason, TunnelState};
-use crate::vault::{ActivityDecision, NewActivity, Vault};
+use crate::vault::{
+    ActivityDecision, CloudCredentials, NewActivity, Vault, VaultError, VaultErrorKind,
+};
 
 use super::Waker;
 use super::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
@@ -1184,6 +1186,17 @@ fn changed() -> NodeError {
     NodeError::new("changed", "The vault or the remote access setting changed.")
 }
 
+fn credential_error(error: VaultError) -> NodeError {
+    match error.kind() {
+        VaultErrorKind::Conflict => NodeError::new("changed", "The credential list changed."),
+        VaultErrorKind::NotFound => NodeError::new("not_found", "This remote agent is gone."),
+        VaultErrorKind::InvalidInput => {
+            NodeError::new("invalid_input", "Check the selected credentials.")
+        }
+        _ => NodeError::new("vault_error", "Apassy cannot access the credential list."),
+    }
+}
+
 fn with_epoch<T>(
     slot: &SharedVault,
     epoch: Epoch,
@@ -1250,39 +1263,7 @@ impl RemoteRequest {
             self.check_route(route)?;
         }
         let action = OwnerAction::TurnOnRemoteAccess;
-        if prompt.busy() {
-            return Err(NodeError::new("busy", "An owner check is active."));
-        }
-        let control = self.control.clone();
-        let vault = self.vault.clone();
-        let epoch = self.epoch;
-        let revision = self.revision;
-        let context = Arc::new(PromptContext {
-            attempt: control.attempt.fetch_add(1, Ordering::Relaxed),
-            subject: "remote",
-            question: None,
-            item: None,
-            deadline: prompt.deadline(),
-            still_shown: Box::new(move || {
-                control.current(revision) && with_epoch(&vault, epoch, |_| ()).is_some()
-            }),
-        });
-        let mut proof = authorize_prompted(
-            prompt,
-            &self.gate,
-            &action,
-            context,
-            false,
-            &AuthCancel::default(),
-            || Ok(()),
-        )
-        .map_err(|error| match error {
-            _ if !self.is_current() => changed(),
-            OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => {
-                NodeError::new("cancelled", error.message())
-            }
-            _ => NodeError::new("owner_check_failed", error.message()),
-        })?;
+        let mut proof = self.authorize(prompt, &action)?;
         self.set_route(true, |vault| {
             proof
                 .check(&action, &vault.epoch())
@@ -1291,6 +1272,113 @@ impl RemoteRequest {
         })?;
         if let Some(seed) = proof.take_window_seed() {
             seed.apply();
+        }
+        Ok(())
+    }
+
+    fn authorize(
+        &self,
+        prompt: &Arc<OwnerPrompt>,
+        action: &OwnerAction,
+    ) -> Result<OwnerProof, NodeError> {
+        if prompt.busy() {
+            return Err(NodeError::new("busy", "An owner check is active."));
+        }
+        let control = self.control.clone();
+        let vault = self.vault.clone();
+        let epoch = self.epoch;
+        let revision = self.revision;
+        let agent = match action {
+            OwnerAction::ChangeGrants { agent_id, .. } => Some(*agent_id),
+            _ => None,
+        };
+        let context = Arc::new(PromptContext {
+            attempt: control.attempt.fetch_add(1, Ordering::Relaxed),
+            subject: "remote",
+            question: None,
+            item: None,
+            deadline: prompt.deadline(),
+            still_shown: Box::new(move || {
+                control.current(revision)
+                    && with_epoch(&vault, epoch, |vault| {
+                        agent.is_none_or(|id| vault.cloud_agent_summary(id).is_ok())
+                    }) == Some(true)
+            }),
+        });
+        authorize_prompted(
+            prompt,
+            &self.gate,
+            action,
+            context.clone(),
+            false,
+            &AuthCancel::default(),
+            || Ok(()),
+        )
+        .map_err(|error| match error {
+            _ if !(context.still_shown)() => changed(),
+            OwnerAuthError::Cancelled | OwnerAuthError::TouchIdCancelled => {
+                NodeError::new("cancelled", error.message())
+            }
+            _ => NodeError::new("owner_check_failed", error.message()),
+        })
+    }
+
+    pub fn credentials(&self, id: u64) -> Result<CloudCredentials, NodeError> {
+        with_epoch(&self.vault, self.epoch, |vault| vault.cloud_credentials(id))
+            .ok_or_else(changed)?
+            .map_err(credential_error)
+    }
+
+    pub fn save_credentials(
+        &self,
+        prompt: &Arc<OwnerPrompt>,
+        id: u64,
+        seen: &str,
+        wanted: &[u64],
+    ) -> Result<(), NodeError> {
+        let changes = self
+            .credentials(id)?
+            .changes(seen, wanted)
+            .map_err(credential_error)?;
+        let needs_check = !changes.add.is_empty();
+        let action = OwnerAction::ChangeGrants {
+            agent_id: id,
+            item_ids: changes.add,
+        };
+        let mut proof = needs_check
+            .then(|| self.authorize(prompt, &action))
+            .transpose()?;
+        with_epoch(&self.vault, self.epoch, |vault| {
+            if !self.control.current(self.revision) {
+                return Err(changed());
+            }
+            if let Some(proof) = &proof {
+                proof
+                    .check(&action, &vault.epoch())
+                    .map_err(|_| changed())?;
+            }
+            vault
+                .save_cloud_credentials(id, seen, wanted)
+                .map_err(|error| {
+                    if error.kind() == VaultErrorKind::NotFound {
+                        changed()
+                    } else {
+                        credential_error(error)
+                    }
+                })
+        })
+        .ok_or_else(changed)??;
+        if let Some(seed) = proof.as_mut().and_then(OwnerProof::take_window_seed) {
+            seed.apply();
+        }
+        self.control.refresh();
+        if let Some(node) = &self.control.node {
+            node.sync_catalog_for_epoch(self.epoch).map_err(|_| {
+                NodeError::new(
+                    "sync_failed",
+                    "Saved in the vault. The running node could not update its list.",
+                )
+            })?;
         }
         Ok(())
     }
@@ -1452,4 +1540,82 @@ pub fn register_test_remote_node(data_dir: &std::path::Path, options: NodeOption
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(data_dir.to_owned(), options);
     assert!(old.is_none(), "test data directories must be unique");
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use crate::host::owner_prompt::{OwnerPromptEvent, PromptOutcome};
+    use crate::vault::{EnvDelivery, Field, ItemDraft, SecretValue};
+
+    #[test]
+    fn remote_credentials_detect_binding_and_revision_changes_during_approval() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut vault, items) = crate::node::tests::synthetic_vault(&directory);
+        let id = vault
+            .add_cloud_agent("Remote", &[items.httpbin], 1, 4_000_000_000)
+            .unwrap();
+        let epoch = vault.epoch();
+        let slot = Arc::new(Mutex::new(Some(vault)));
+        let request = RemoteRequest {
+            control: NativeNode::new(None, Arc::new(|_| {})).control,
+            gate: OwnerGate::new(slot.clone(), None),
+            vault: slot.clone(),
+            epoch,
+            revision: 0,
+            changing_node: false,
+        };
+        let (send, events) = mpsc::channel();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            move |event: OwnerPromptEvent<'_>| {
+                if let OwnerPromptEvent::Check { check_id, .. } = event {
+                    send.send(check_id.to_owned()).unwrap();
+                }
+            },
+        )));
+        for binding in [true, false] {
+            let seen = request.credentials(id).unwrap().seen;
+            std::thread::scope(|scope| {
+                let saving =
+                    scope.spawn(|| request.save_credentials(&prompt, id, &seen, &[items.stripe]));
+                let check = events.recv_timeout(Duration::from_secs(5)).unwrap();
+                with_epoch(&slot, epoch, |vault| {
+                    if binding {
+                        vault
+                            .set_env_binding_with(
+                                items.stripe,
+                                "SYNTH_STRIPE_KEY",
+                                "token",
+                                &EnvDelivery::Placeholder(vec!["other.example.com".into()]),
+                            )
+                            .unwrap();
+                    } else {
+                        let before = vault.details(items.stripe).unwrap().summary;
+                        vault
+                            .update(
+                                items.stripe,
+                                before.revision,
+                                ItemDraft {
+                                    title: before.title,
+                                    kind: before.kind,
+                                    notes: String::new(),
+                                    tags: Vec::new(),
+                                    fields: vec![Field {
+                                        name: "token".into(),
+                                        value: SecretValue::new("synthetic-replacement-123".into()),
+                                        secret: true,
+                                    }],
+                                },
+                            )
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+                assert!(prompt.finish(&check, PromptOutcome::Passed));
+                assert_eq!(saving.join().unwrap().unwrap_err().code, "changed");
+            });
+            let current = with_epoch(&slot, epoch, |vault| vault.agent_view(id).unwrap()).unwrap();
+            assert!(current.visible(items.httpbin) && !current.visible(items.stripe));
+        }
+    }
 }

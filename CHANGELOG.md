@@ -7,6 +7,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 ### Added
 
 - **Add a remote agent on the Mac:** Add Agent now has **This Mac** and **Remote**. Remote has steps for ChatGPT and Dots, Hermes Agent, Grok Bot and other apps with remote MCP. It shows why this Mac has no public address and lets you copy the address when it works. These apps are not tested with Apassy yet.
+- **Choose credentials for a remote agent on the Mac:** open **Choose Credentials…** in Agents › Remote or just after adding an agent. Adding credentials asks for Touch ID or your passphrase. Removing them needs no check. You still approve each run.
 - **Setup links for one-time codes on the Mac:** Apassy opens `otpauth://` links. Choose Apassy under **Set Up Codes In** in System Settings › General › AutoFill & Passwords, then pick the login that gets the code, or make a new one.
 
 ### Changed

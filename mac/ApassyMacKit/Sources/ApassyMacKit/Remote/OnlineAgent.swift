@@ -139,16 +139,14 @@ public struct OnlineAgentSetup: Equatable, Sendable {
         /// No address works yet. The owner chooses a route, or repairs it.
         case connection
         case instructions
-        /// The vault has a new remote agent. The name comes from its app.
-        case added(name: String)
+        case added
     }
 
     public private(set) var step = Step.choosing
     public private(set) var agent = OnlineAgent.chatGPT
     /// The address of the instructions. It stays while the copy of the core loads again.
     public private(set) var address: String?
-    /// The new agent. With a token it comes before its app has the token, so the steps stay.
-    public private(set) var addedName: String?
+    public private(set) var addedAgents: [RemoteSnapshot.Agent] = []
     public var usesToken = false
     /// The agents before the owner went to the app. Nil until a snapshot has them.
     private var known: Set<UInt64>?
@@ -168,7 +166,6 @@ public struct OnlineAgentSetup: Equatable, Sendable {
         case .connection where snapshot?.shownAddress != nil: step = .instructions
         default: return
         }
-        known = nil
         observe(snapshot, vault: vault)
     }
 
@@ -178,7 +175,7 @@ public struct OnlineAgentSetup: Equatable, Sendable {
         case .choosing, .added: return
         }
         known = nil
-        addedName = nil
+        addedAgents = []
         usesToken = false
     }
 
@@ -186,7 +183,6 @@ public struct OnlineAgentSetup: Equatable, Sendable {
     public mutating func repairConnection() {
         guard step == .instructions else { return }
         step = .connection
-        known = nil
     }
 
     /// Follow the core. An agent of another vault is not the one that the owner adds here.
@@ -195,15 +191,14 @@ public struct OnlineAgentSetup: Equatable, Sendable {
             self = OnlineAgentSetup(vault: vault)
             return
         }
-        guard step == .instructions, let snapshot, snapshot.unlocked, snapshot.loaded else { return }
+        guard step == .instructions || step == .added,
+              let snapshot, snapshot.unlocked, snapshot.loaded else { return }
         address = snapshot.shownAddress
         guard let known else {
             self.known = Set(snapshot.agents.map(\.id))
             return
         }
-        if let new = snapshot.agents.filter({ !known.contains($0.id) }).max(by: { $0.id < $1.id }) {
-            addedName = new.name
-            if !usesToken { step = .added(name: new.name) }
-        }
+        addedAgents = snapshot.agents.filter { !known.contains($0.id) }
+        if !addedAgents.isEmpty && !usesToken { step = .added }
     }
 }

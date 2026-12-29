@@ -82,6 +82,10 @@ Set `APASSY_FAKE_DEVICES` to select what Settings › Devices can pair: `both`, 
 Set `APASSY_FAKE_REMOTE` to a state of remote access for Agents › Remote and the Add Agent sheet, for
 example `off`, `on`, `policy`, `notInstalled`, `connectNoAddress` or `connectOffline`. With
 `onThenAgent`, a synthetic agent connects after 20 seconds. The names are in `FakeRemote.State`.
+Use `APASSY_FAKE_STATE=unlocked APASSY_FAKE_REMOTE=onWithAgent` with `-ApassyFakeCore YES`
+to try **Choose Credentials…** in Agents › Remote. With `onThenAgent`, open Add Agent › Remote
+before the agent connects to try the same sheet from the last step or the open token steps.
+Adding a credential shows the simulated Touch ID button with a passphrase alternative.
 
 The development app does not declare the `otpauth` scheme, so macOS never sends it the links of the owner.
 To test a setup link, name the app. Use a synthetic seed:

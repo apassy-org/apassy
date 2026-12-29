@@ -188,6 +188,22 @@ struct RemoteRequest: Codable, Sendable {
     var port: UInt16? = nil
     var visible: Bool? = nil
     var route: RemoteSnapshot.Route? = nil
+    var seen: String? = nil
+    var wanted: [UInt64]? = nil
+}
+
+public struct RemoteCredential: Identifiable, Codable, Equatable, Sendable {
+    public let id: UInt64
+    public let name: String
+    public let kind: CredentialKind
+    public let chosen: Bool
+    public let fixed: Bool
+}
+
+struct RemoteCredentials: Codable, Sendable {
+    let seen: String
+    let restricted: Bool
+    let items: [RemoteCredential]
 }
 
 struct RemoteMutation: Decodable, Sendable {

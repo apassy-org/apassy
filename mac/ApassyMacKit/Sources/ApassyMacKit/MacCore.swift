@@ -49,7 +49,7 @@ public extension CoreTransport {
 public struct CoreError: Error, Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case invalidInput, noVault, locked, wrongPassphrase, notFound, exists
-        case notWaiting, changed, busy, notOffered, syncedCopy
+        case notWaiting, changed, busy, notOffered, syncedCopy, remoteSyncFailed
         case cancelled, unavailable, needsPassphrase, transportFailed(String), `internal`(String)
     }
 
@@ -69,6 +69,7 @@ public struct CoreError: Error, Equatable, Sendable {
     public static let exists = Self(.exists)
     public static let notWaiting = Self(.notWaiting)
     public static let changed = Self(.changed)
+    public static let remoteSyncFailed = Self(.remoteSyncFailed)
     public static let busy = Self(.busy)
     public static let notOffered = Self(.notOffered)
     /// `vault_open` refused the file: it is a synced copy, which opens through Use a Vault from Another Mac.
@@ -107,6 +108,7 @@ public struct CoreError: Error, Equatable, Sendable {
         case .needsPassphrase: "Enter your passphrase to unlock the vault."
         case .notWaiting: "The request ended."
         case .changed: "The request changed."
+        case .remoteSyncFailed: "Saved, but the node could not update."
         case .busy: "An owner check is active."
         case .notOffered: "This answer is not available."
         case .syncedCopy: "Use a Vault from Another Mac to open this synced copy."
@@ -208,6 +210,7 @@ struct CoreFailure: Codable {
         case "needs_passphrase": .needsPassphrase
         case "not_waiting": .notWaiting
         case "changed": .changed
+        case "sync_failed": .remoteSyncFailed
         case "busy": .busy
         case "not_offered": .notOffered
         case "synced_copy": .syncedCopy

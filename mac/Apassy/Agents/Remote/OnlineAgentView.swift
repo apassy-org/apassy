@@ -9,6 +9,7 @@ struct OnlineAgentView: View {
     var vault: String?
     let close: () -> Void
     private static let tokenSteps = "token-steps"
+    private static let newAgents = "new-agents"
 
     @Environment(RemoteModel.self) private var remote: RemoteModel?
     @Environment(AppRouter.self) private var router: AppRouter?
@@ -30,6 +31,9 @@ struct OnlineAgentView: View {
                 .onChange(of: setup.usesToken) { _, shown in
                     if shown { withAnimation { scroll.scrollTo(Self.tokenSteps, anchor: .top) } }
                 }
+                .onChange(of: setup.addedAgents.map(\.id)) { _, ids in
+                    if !ids.isEmpty { scroll.scrollTo(Self.newAgents, anchor: .top) }
+                }
             }
             Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
             footer
@@ -46,14 +50,22 @@ struct OnlineAgentView: View {
         }
         .onChange(of: snapshot, initial: true) { _, next in setup.observe(next, vault: vault) }
         .onChange(of: vault) { _, next in setup.observe(snapshot, vault: next) }
+        .modifier(RemoteCredentialPresenter(model: remote, fromSetup: true))
     }
 
     @ViewBuilder private var content: some View {
         switch setup.step {
         case .choosing: choices
         case .connection: connection
-        case .instructions: instructions
-        case .added(let name): added(name)
+        case .instructions:
+            instructions
+            if !setup.addedAgents.isEmpty { added }
+        case .added:
+            if setup.addedAgents.isEmpty {
+                note("The agent was removed.")
+            } else {
+                added
+            }
         }
     }
 
@@ -147,11 +159,25 @@ struct OnlineAgentView: View {
         .padding(.top, DS.s2)
     }
 
-    @ViewBuilder private func added(_ name: String) -> some View {
-        Label { Text(verbatim: "\(name) is added.").font(.headline) } icon: {
-            Icon(name: "circle-check").foregroundStyle(Color.successText)
+    private var added: some View {
+        R9Card {
+            ForEach(setup.addedAgents) { agent in
+                if agent.id != setup.addedAgents.first?.id { divider }
+                HStack(spacing: DS.s2) {
+                    Icon(name: "circle-check").foregroundStyle(Color.successText).accessibilityHidden(true)
+                    Text(verbatim: "\(agent.name) is added.").lineLimit(1).help(agent.name)
+                    Spacer(minLength: DS.s1)
+                    if let remote {
+                        Button("Choose Credentials…") { remote.chooseCredentials(agent, fromSetup: true) }
+                            .fixedSize()
+                            .disabled(remote.changing || snapshot?.unlocked != true)
+                            .accessibilityLabel("Choose credentials for \(agent.name)")
+                    }
+                }
+                .modifier(RemoteRow())
+            }
         }
-        note("It has no credentials. This version of Apassy for Mac cannot choose them yet.")
+        .id(Self.newAgents)
     }
 
     // MARK: Parts
@@ -231,10 +257,7 @@ struct OnlineAgentView: View {
                 PrimaryButton(title: "Continue", enabled: address != nil) { setup.next(snapshot) }
             case .instructions:
                 back
-                if let name = setup.addedName {
-                    Icon(name: "circle-check").foregroundStyle(Color.successText)
-                    Text(verbatim: "\(name) is added.").font(.callout).lineLimit(1)
-                } else if setup.address != nil {
+                if setup.addedAgents.isEmpty && setup.address != nil {
                     ProgressView().controlSize(.small)
                     Text("Waiting for the agent…").font(.callout).foregroundStyle(R9.mut)
                 }

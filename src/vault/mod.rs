@@ -114,6 +114,8 @@ pub use candidate::{
     RealOutcome, ShadowAnswer, ShadowEntry, ShadowSummary, THIS_MAC_HOST, model_label,
     valid_model_version,
 };
+#[cfg(feature = "host")]
+pub use cloud::credentials::CloudCredentials;
 pub use cloud::{
     CLOUD_PORT_MAX, CLOUD_PORT_MIN, CLOUD_TOKEN_DAYS, CloudAgent, CloudNodeSetting, CloudRun,
     ConnectedWith, DEFAULT_CLOUD_TOKEN_DAYS, MAX_CLIENT_ID_BYTES, MAX_CLOUD_AGENT_ITEMS,

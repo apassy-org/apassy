@@ -2,6 +2,62 @@ import Foundation
 import Observation
 
 @MainActor @Observable
+public final class RemoteCredentialChoice: Identifiable {
+    public let agent: RemoteSnapshot.Agent
+    public let fromSetup: Bool
+    public var search = ""
+    public fileprivate(set) var loading = true
+    public fileprivate(set) var message: String?
+    public fileprivate(set) var wanted: Set<UInt64> = []
+    private var duplicates: Set<UInt64> = []
+    fileprivate var list: RemoteCredentials? {
+        didSet {
+            let groups = Dictionary(grouping: list?.items ?? []) { "\($0.kind.rawValue):\($0.name)" }
+            duplicates = Set(groups.values.filter { $0.count > 1 }.flatMap { $0.map(\.id) })
+        }
+    }
+    fileprivate let unlock: String?
+
+    fileprivate init(agent: RemoteSnapshot.Agent, fromSetup: Bool, unlock: String?) {
+        self.agent = agent
+        self.fromSetup = fromSetup
+        self.unlock = unlock
+    }
+
+    public var hasList: Bool { list != nil }
+    public var restricted: Bool { list?.restricted == true }
+    public var empty: Bool { list?.items.isEmpty == true }
+    public var matches: [RemoteCredential] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return list?.items.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) } ?? []
+    }
+    public var changed: Bool {
+        restricted && wanted != Set(list?.items.filter(\.chosen).map(\.id) ?? [])
+    }
+    public var additions: [RemoteCredential] {
+        list?.items.filter { !$0.chosen && wanted.contains($0.id) } ?? []
+    }
+    public var removals: [RemoteCredential] {
+        list?.items.filter { $0.chosen && !wanted.contains($0.id) } ?? []
+    }
+
+    public func needsItemID(_ item: RemoteCredential) -> Bool { duplicates.contains(item.id) }
+
+    public func toggle(_ item: RemoteCredential) {
+        guard restricted, !item.fixed else { return }
+        if wanted.remove(item.id) == nil { wanted.insert(item.id) }
+    }
+
+    fileprivate func clear() {
+        search = ""
+        wanted = []
+        list = nil
+        message = nil
+        loading = false
+    }
+}
+
+@MainActor @Observable
 public final class RemoteModel: OwnerCheckHandling {
     public private(set) var snapshot: RemoteSnapshot?
     public private(set) var message: String?
@@ -9,6 +65,8 @@ public final class RemoteModel: OwnerCheckHandling {
     public private(set) var isSending = false
     public private(set) var changing = false
     public private(set) var sessionRevision = 0
+    public private(set) var choice: RemoteCredentialChoice?
+    @ObservationIgnored private var unlock: String?
 
     public let simulated: Bool
     private let core: MacCore
@@ -34,6 +92,7 @@ public final class RemoteModel: OwnerCheckHandling {
     deinit { ownerReader?.cancel() }
 
     public func stop() {
+        closeCredentials()
         revision += 1
         eventReload.cancel()
         ownerReader?.cancel()
@@ -46,6 +105,8 @@ public final class RemoteModel: OwnerCheckHandling {
         let sessionChanged = event.topics.contains("session")
         guard sessionChanged || event.topics.contains("remote") else { return nil }
         if sessionChanged {
+            closeCredentials()
+            unlock = nil
             sessionRevision += 1
             revision += 1
             snapshot = nil
@@ -58,10 +119,17 @@ public final class RemoteModel: OwnerCheckHandling {
         revision += 1
         let request = revision
         do {
+            let currentUnlock = await core.activeUnlockID
             let next: RemoteSnapshot = try await core.send(RemoteRequest(op: "remote"))
             guard request == revision, !Task.isCancelled else { return }
             snapshot = next
-            if !next.unlocked { clearCheck() }
+            unlock = currentUnlock
+            if !next.unlocked {
+                closeCredentials()
+                clearCheck()
+            } else if let choice, next.loaded, !next.agents.contains(where: { $0.id == choice.agent.id }) {
+                removed(choice)
+            }
         } catch {
             guard request == revision, !Task.isCancelled else { return }
             message = (error as? CoreError)?.userMessage ?? "Apassy cannot complete the remote access operation."
@@ -96,6 +164,90 @@ public final class RemoteModel: OwnerCheckHandling {
 
     public func retry(port: UInt16? = nil) async {
         await change(RemoteRequest(op: "remote_retry", port: port))
+    }
+
+    public func chooseCredentials(_ agent: RemoteSnapshot.Agent, fromSetup: Bool = false) {
+        guard !changing, choice == nil, snapshot?.unlocked == true,
+              snapshot?.agents.contains(where: { $0.id == agent.id }) == true else { return }
+        choice = RemoteCredentialChoice(agent: agent, fromSetup: fromSetup, unlock: unlock)
+    }
+
+    public func closeCredentials() {
+        guard let choice else { return }
+        withdrawCheck()
+        choice.clear()
+        self.choice = nil
+    }
+
+    private func withdrawCheck() {
+        checkRevision = nil
+        if let id = ownerCheck?.checkID {
+            clearCheck()
+            Task { [core] in try? await core.ownerCheckFinish(id, outcome: .cancelled) }
+        }
+    }
+
+    private func removed(_ choice: RemoteCredentialChoice) {
+        withdrawCheck()
+        choice.clear()
+        choice.message = "This agent was removed."
+    }
+
+    public func loadCredentials(_ choice: RemoteCredentialChoice) async {
+        guard self.choice === choice else { return }
+        choice.loading = true
+        defer { choice.loading = false }
+        do {
+            let request = RemoteRequest(op: "remote_credentials", id: choice.agent.id)
+            let list: RemoteCredentials = try await VaultFence.$unlockID.withValue(choice.unlock) {
+                try await core.send(request)
+            }
+            guard self.choice === choice, choice.loading else { return }
+            choice.list = list
+            choice.wanted = Set(list.items.filter(\.chosen).map(\.id))
+        } catch {
+            guard self.choice === choice, choice.loading else { return }
+            switch error {
+            case CoreError.notFound: removed(choice)
+            case CoreError.changed, CoreError.locked, CoreError.noVault: closeCredentials()
+            default: choice.message = "Could not load credentials."
+            }
+        }
+    }
+
+    public func saveCredentials(_ choice: RemoteCredentialChoice) async {
+        guard self.choice === choice, !changing, !choice.loading, choice.changed, let list = choice.list else { return }
+        changing = true
+        checkRevision = sessionRevision
+        choice.message = nil
+        defer {
+            changing = false
+            checkRevision = nil
+            clearCheck()
+        }
+        do {
+            let _: RemoteMutation = try await core.send(RemoteRequest(
+                op: "remote_credentials_save", id: choice.agent.id, seen: list.seen, wanted: choice.wanted.sorted()
+            ))
+            if self.choice === choice { closeCredentials() }
+        } catch {
+            guard self.choice === choice, choice.hasList else { return }
+            switch error {
+            case CoreError.cancelled: choice.message = "Check cancelled."
+            case CoreError.locked, CoreError.noVault: closeCredentials()
+            case CoreError.notFound: removed(choice)
+            case CoreError.changed, CoreError.remoteSyncFailed:
+                choice.clear()
+                await loadCredentials(choice)
+                guard self.choice === choice else { return }
+                if error as? CoreError == .remoteSyncFailed {
+                    choice.message = CoreError.remoteSyncFailed.userMessage
+                } else if choice.hasList {
+                    choice.message = "The list changed. Review it again."
+                }
+            default: choice.message = (error as? CoreError)?.userMessage ?? "Could not save credentials."
+            }
+        }
     }
 
     private func change(_ request: RemoteRequest) async {

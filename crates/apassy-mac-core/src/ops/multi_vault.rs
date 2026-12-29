@@ -64,6 +64,7 @@ pub(super) const LOCK_ALL_BEFORE: &[&str] =
 const FENCED: &[&str] = &[
     "agent_add",
     "agent_remove",
+    "remote_credentials",
     "device_remove",
     "history_act",
     "item_create",
