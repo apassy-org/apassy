@@ -18,6 +18,8 @@ mod support {
     #[cfg(feature = "vault")]
     pub mod companion;
     pub mod fake_native;
+    #[cfg(target_os = "macos")]
+    pub mod swift_build;
     #[cfg(feature = "vault")]
     pub mod zip_fixture;
 }

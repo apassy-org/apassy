@@ -16,8 +16,10 @@ final class DesignScenesUITests: XCTestCase {
         return app
     }
 
-    /// The scene as it is now, dark and light. The next scene starts dark again.
+    /// The scene as it is now, dark and light. The next scene starts dark again. A routine CI run makes
+    /// no pictures, so it does not change the appearance or wait for it.
     private func capture(_ app: XCUIApplication, _ scene: String, line: UInt = #line) {
+        guard ReviewPictures.areOn else { return }
         for name in ["dark", "light"] {
             XCTAssertTrue(app.setAppearance(dark: name == "dark"), "\(scene) is not \(name)", line: line)
             // The glass of the buttons and the status bar change their look after the surface.

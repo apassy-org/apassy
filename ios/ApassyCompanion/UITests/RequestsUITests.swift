@@ -204,7 +204,8 @@ final class RequestsUITests: XCTestCase {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
         // The request with the shortest time left is first, so this card is the second one.
-        for _ in 0..<30 where !app.canTap(allow) {
+        for _ in 0..<30 {
+            if app.canTap(allow) { break }
             start.press(forDuration: 0.1, thenDragTo: end)
         }
         attach(app, "native-accessibility-text")
@@ -278,6 +279,7 @@ final class RequestsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Access expired"].exists)
         XCTAssertFalse(app.buttons["access.deny"].isEnabled)
         XCTAssertFalse(app.buttons["access.allow-once"].isEnabled)
+        guard ReviewPictures.areOn else { return }
         // iOS has no launch argument for the appearance: `-AppleInterfaceStyle` is one of macOS.
         XCTAssertTrue(app.setAppearance(dark: true), "The picture must be dark, as its name says")
         attach(app,"iphone-access-expired-accessibility-dark")

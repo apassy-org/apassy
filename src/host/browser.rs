@@ -1999,6 +1999,22 @@ mod service_tests {
 
     const WAIT: Duration = Duration::from_secs(8);
 
+    /// Let the workers that sent an answer end. A worker answers before it closes its vault
+    /// connection. Under cargo-nextest the process exits when the test returns, and a worker
+    /// still inside the vault code then crashes it with SIGSEGV.
+    fn workers_end(host: &Host) {
+        let deadline = Instant::now() + WAIT;
+        while host
+            .browser
+            .completion
+            .iter()
+            .any(|running| matches!(running.task.poll(), TaskPoll::Waiting))
+        {
+            assert!(Instant::now() < deadline, "The browser worker did not end.");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     struct FillFixture {
         host: Host,
         item: u64,
@@ -2130,7 +2146,10 @@ mod service_tests {
                     "A second browser card opened without a new owner check."
                 );
                 match reply.recv_timeout(Duration::from_millis(5)) {
-                    Ok(response) => return response,
+                    Ok(response) => {
+                        workers_end(&self.host);
+                        return response;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => assert!(Instant::now() < deadline),
                     Err(err) => panic!("Browser reply stopped: {err}"),
                 }
@@ -2451,6 +2470,7 @@ mod service_tests {
             }
         };
         assert!(matches!(response.data, Data::PasskeyCreated { .. }));
+        workers_end(&host.lock().unwrap());
     }
 
     #[test]

@@ -11,6 +11,17 @@ enum PreviewVaultID {
     static let passphrase = "preview passphrase"
 }
 
+/// The pictures for a person to compare with the design. They are on in Xcode and in Xcode Cloud. Only a
+/// routine run of `scripts/ci-ios-app.sh` (`APASSY_IOS_SCENES=0`) sets the condition that turns them
+/// off. The checks of a test and the pictures that XCTest makes of a failure do not depend on it.
+enum ReviewPictures {
+    #if APASSY_NO_REVIEW_PICTURES
+        static let areOn = false
+    #else
+        static let areOn = true
+    #endif
+}
+
 /// What the suites share to find the R9 rows. A row of a list is one button whose label starts with
 /// its name; its place, its type, and its marks follow.
 @MainActor
@@ -65,8 +76,15 @@ extension XCUIApplication {
 
     /// Scroll down, then back up, until `element` can be tapped.
     func scroll(to element: XCUIElement, swipes: Int = 6) {
-        for _ in 0..<swipes where !canTap(element) { swipeUp() }
-        for _ in 0..<(2 * swipes) where !canTap(element) { swipeDown() }
+        // Return at once: each check asks the app several times, and takes up to a second on CI.
+        for _ in 0..<swipes {
+            if canTap(element) { return }
+            swipeUp()
+        }
+        for _ in 0..<(2 * swipes) {
+            if canTap(element) { return }
+            swipeDown()
+        }
     }
 
     /// `isHittable` fails the test, and does not return false, for an element without a point to tap:
@@ -101,7 +119,10 @@ extension XCUIApplication {
     func pickerButton(_ identifier: String) -> XCUIElement {
         let button = buttons[identifier]
         _ = button.waitForExistence(timeout: 5)
-        for _ in 0..<4 where !(button.exists && button.isHittable) { swipeUp() }
+        for _ in 0..<4 {
+            if button.exists && button.isHittable { break }
+            swipeUp()
+        }
         XCTAssertTrue(button.exists, identifier)
         return button
     }
@@ -183,8 +204,10 @@ extension XCUIElement {
 }
 
 extension XCTestCase {
+    /// A review picture: nothing in a routine CI run (`ReviewPictures`).
     @MainActor
     func keepScreenshot(_ app: XCUIApplication, _ name: String) {
+        guard ReviewPictures.areOn else { return }
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways

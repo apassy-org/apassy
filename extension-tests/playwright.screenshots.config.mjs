@@ -1,7 +1,6 @@
-// Review screenshots of the field panel and the popup, for the owner to look at before
-// a merge. CI runs this after the tests, as a step that cannot fail the job, and uploads
-// review-screenshots/ as the artifact "extension-screenshots". It is not part of
-// `npm test`: a screenshot is evidence to look at, not a check.
+// Select extension_screenshots in a manual CI run to capture the field panel and popup.
+// CI uploads review-screenshots/ as "extension-screenshots" for visual review.
+// These optional steps run after npm test and cannot fail the job.
 
 import { defineConfig } from "@playwright/test";
 
