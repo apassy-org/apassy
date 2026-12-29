@@ -2466,6 +2466,14 @@ fn authenticated(
         }
         ("DELETE", ["vaults", team]) => {
             let before = state.stores.len();
+            let vault = state
+                .stores
+                .iter()
+                .find(|store| store.account == account && store.team_id == *team)
+                .map(|store| store.vault_id.clone());
+            if let Some(vault) = vault {
+                backups::delete_vault(state, &account, &vault);
+            }
             state
                 .stores
                 .retain(|store| !(store.account == account && store.team_id == *team));

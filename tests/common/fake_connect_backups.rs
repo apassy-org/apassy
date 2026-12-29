@@ -1,8 +1,8 @@
 //! The backup versions of connect-account-v1 section 17 in the fake Connect: the two
 //! lists and the download, for the account that made the store only (`404 not_found` for
 //! any other). A test puts the versions in ([`FakeConnect::add_backup`]), so it chooses
-//! the bytes, the head, and the signer, also those of a lying Connect. A recovery and the
-//! end of a store leave them, as section 17.4 says. Before the first call of
+//! the bytes, the head, and the signer, also those of a lying Connect. A recovery
+//! leaves them, and the owner's deletion of a store takes them, as section 17.4 says. Before the first call of
 //! [`FakeConnect::add_backup`] the lists are empty; [`FakeConnect::without_backups`] plays
 //! a server from before the section.
 
@@ -46,6 +46,22 @@ impl FakeConnect {
             .push((account.to_owned(), backup));
     }
 
+    /// How many versions `account` has of `vault`.
+    pub fn backup_count(&self, account: &str, vault: &str) -> usize {
+        of_vault(&lock(&self.shared), account, vault).count()
+    }
+
+    /// Another vault of `account` with the versions of `vault`.
+    pub fn copy_backups(&self, account: &str, vault: &str, other: &str) {
+        let mut state = lock(&self.shared);
+        let copies: Vec<FakeBackup> = of_vault(&state, account, vault).cloned().collect();
+        for mut backup in copies {
+            backup.vault_id = other.to_owned();
+            backup.backup_id = format!("{}x", backup.backup_id);
+            state.backups.versions.push((account.to_owned(), backup));
+        }
+    }
+
     /// Change the version `backup_id`: a damaged file, or a lying Connect.
     pub fn change_backup(&self, backup_id: &str, change: impl FnOnce(&mut FakeBackup)) {
         let mut state = lock(&self.shared);
@@ -62,6 +78,14 @@ impl FakeConnect {
     pub fn without_backups(&self) {
         lock(&self.shared).backups.unsupported = true;
     }
+}
+
+/// The owner deleted the store of `vault`: its versions go too.
+pub(super) fn delete_vault(state: &mut State, account: &str, vault: &str) {
+    state
+        .backups
+        .versions
+        .retain(|(owner, backup)| owner != account || backup.vault_id != vault);
 }
 
 fn of_vault<'a>(

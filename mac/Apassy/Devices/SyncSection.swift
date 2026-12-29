@@ -467,7 +467,7 @@ struct SyncDecisionSheet: View {
                 Text("The latest changes are only on this Mac.").foregroundStyle(Color.warningText)
             }
             if controls.canDeleteCopy {
-                Toggle(row.kind == .connect ? "Also delete the copy at Apassy Connect" : "Also delete the copy on the server",
+                Toggle(row.kind == .connect ? "Also delete the copy and its backups at Apassy Connect" : "Also delete the copy on the server",
                        isOn: $deleteCopy)
                     .disabled(controls.busy)
             }

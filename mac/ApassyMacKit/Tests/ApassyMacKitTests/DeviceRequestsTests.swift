@@ -169,10 +169,11 @@ struct DeviceRequestsTests {
 
     // MARK: Cancel, lock, and sign-out
 
-    @Test(arguments: ["cancel", "lock", "session"])
+    @Test(arguments: ["cancel", "lock", "unlock"])
     func aStepThatWaitsEnds(_ ending: String) async throws {
-        let (model, _, calls) = await makeModel(.asks)
+        let (model, fake, calls) = await makeModel(.asks)
         defer { model.stop() }
+        try await useSession(fake, model, unlockID: "first")
         let ask = try #require(model.devices?.asks?.first)
         model.requests.present(.allow(ask))
         let step = Task { await model.requests.confirm() }
@@ -180,7 +181,8 @@ struct DeviceRequestsTests {
         switch ending {
         case "cancel": model.requests.dismiss()
         case "lock": model.prepareToLock()
-        default: model.receive(CoreEvent(topics: ["session"]))
+        // A lock and an unlock that came as one event.
+        default: try await useSession(fake, model, unlockID: "second")
         }
         #expect(model.requests.sheet == nil)
         #expect(model.requests.check.ownerCheck == nil)
@@ -190,6 +192,24 @@ struct DeviceRequestsTests {
         #expect(model.requests.failure == nil)
         await model.loadDevices()
         #expect(model.devices?.asks?.contains(ask) == true, "Nothing was allowed.")
+    }
+
+    /// The core sends `session` also for the Touch ID setting and to show the window.
+    @Test func aSessionEventWithoutALockKeepsTheStep() async throws {
+        let (model, fake, calls) = await makeModel(.asks)
+        defer { model.stop() }
+        try await useSession(fake, model, unlockID: "first")
+        let ask = try #require(model.devices?.asks?.first)
+        model.requests.present(.allow(ask))
+        let step = Task { await model.requests.confirm() }
+        let check = try await waitForCheck(model)
+        try await useSession(fake, model, unlockID: "first")
+        #expect(model.requests.sheet == .allow(ask))
+        #expect(calls.ops("requests_cancel").isEmpty)
+        await model.requests.check.finishTouch(check.checkID, outcome: .passed)
+        await step.value
+        #expect(model.requests.sheet == nil)
+        #expect(model.devices?.asks?.contains(ask) == false, "The step ended with the allowance.")
     }
 
     /// The cancel can reach the core before the step. The step then still asks the owner.
@@ -557,6 +577,19 @@ struct DeviceRequestsTests {
         model.start()
         await model.showDevices()
         return (model, fake, calls)
+    }
+
+    /// A `session` event of the vault with this unlock, until the model read it and the list again.
+    private func useSession(_ fake: FakeTransport, _ model: DevicesModel, unlockID: String) async throws {
+        await fake.register(op: "session") { _, _ in
+            """
+            {"ok":true,"result":{"state":"unlocked","vault":{"name":"Personal","path":"/fake/Personal.apassy"},\
+            "touch_id_unlock":false,"unlock_id":"\(unlockID)"}}
+            """
+        }
+        model.receive(CoreEvent(topics: ["session"]))
+        #expect(model.devices == nil)
+        try await waitUntil { model.devices != nil }
     }
 
     private func waitForCheck(_ model: DevicesModel) async throws -> OwnerCheck {

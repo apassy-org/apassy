@@ -265,7 +265,8 @@ A watch has no account key and opens no dial.
 2. The owner allows the exact keys of the watch on the Mac.
 3. The iPhone seals the question handoff and the route to the relay key of the watch (P-256 ECDH
    with a new key, HKDF-SHA256 and ChaCha20-Poly1305, info and AAD `apassy-connect-watch-handoff-v1`). Only that
-   watch opens it. `not_ready` until the Mac allowed the watch and the vault synced.
+   watch opens it. `not_ready` until the Mac allowed the watch and the vault synced. `not_allowed` after the
+   Mac refused the ask: the owner can ask again on the iPhone.
 4. The watch checks its own row and keys, and makes its replica.
 
 **The other Macs.** The sealed body also has `queues`: one entry `{mac, mac_number, number, team_id,

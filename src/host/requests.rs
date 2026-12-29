@@ -36,8 +36,8 @@ use crate::relay::membership::{
 };
 use crate::relay::pairing::pairing_route;
 use crate::relay::requests::{
-    Account, Ask, HereState, Offer, SignedOffer, WaitsFor, allow_ask, ask_key, cancel_ask,
-    close_ask, device_links, existing_device, here, link_device, open_asks, own_queue,
+    Account, Ask, HereState, Offer, SignedOffer, WaitsFor, allow_ask, ask_key, asks_now,
+    cancel_ask, close_ask, device_links, existing_device, here, link_device, open_asks, own_queue,
     publish_queue, publish_route, queue_recipients, read_route, serves_own_queue, take_route,
     waits_for, write_ask,
 };
@@ -902,6 +902,8 @@ pub fn requests_here(host: &Host) -> Result<Here> {
             "no_account"
         } else {
             match here(vault)?.0 {
+                // A Mac that the owner turned off asks with the key of its membership.
+                HereState::Off if asks_now(vault)? => "waiting",
                 HereState::Off => "off",
                 HereState::Waiting => "waiting",
                 HereState::On => "on",
@@ -909,7 +911,7 @@ pub fn requests_here(host: &Host) -> Result<Here> {
             }
         };
         let waiting_for = match state {
-            "waiting" => waits_for(vault)?,
+            "waiting" => waits_for(vault)?.or(Some(WaitsFor::Approval)),
             _ => None,
         };
         Ok(Here { state, waiting_for })

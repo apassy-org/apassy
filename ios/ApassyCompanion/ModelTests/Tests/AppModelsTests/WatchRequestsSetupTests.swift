@@ -14,6 +14,8 @@ struct WatchRequestsSetupTests {
         /// How many times a Mac did not allow the watch yet.
         var waits = 0
         func setWaits(_ value: Int) { waits = value }
+        private var refuses = false
+        func setRefuses(_ value: Bool) { refuses = value }
 
         private(set) var cancels: [String] = []
         private var cancelResult: Result<Bool, VaultError> = .success(true)
@@ -38,6 +40,7 @@ struct WatchRequestsSetupTests {
         }
         func requestsWatchHandoff(offer: String) throws -> String {
             handoffs += 1
+            if refuses { throw VaultError(.notAllowed, "synthetic") }
             if waits > 0 {
                 waits -= 1
                 throw VaultError(.notReady, "synthetic")
@@ -153,6 +156,49 @@ struct WatchRequestsSetupTests {
         #expect(fixture.setup.step == .delivered)
         fixture.session = nil
         #expect(await fixture.handoff() == WatchRequestsMessage.errorReply(WatchRequestsSetup.openText))
+    }
+
+    @Test("a refusal of the Mac shows on the iPhone and the watch, and the owner can ask again")
+    func refusal() async {
+        let fixture = Fixture()
+        let refused = WatchRequestsMessage.errorReply(WatchRequestsSetup.refusedText + " Ask again on your iPhone.")
+        await fixture.setup.ask()
+        await fixture.calls.setRefuses(true)
+        #expect(await fixture.handoff() == refused)
+        #expect(fixture.setup.step == .failed(WatchRequestsSetup.refusedText))
+        #expect(await fixture.handoff() == refused)
+
+        // While a new ask goes out, the core still knows the end of the earlier one.
+        fixture.afterOffer = { [unowned fixture] in
+            #expect(await fixture.handoff() == WatchRequestsMessage.notReadyReply())
+        }
+        await fixture.setup.ask()
+        await fixture.calls.setRefuses(false)
+        #expect(fixture.setup.step == .waiting(sent: true))
+        #expect(await fixture.handoff() == WatchRequestsMessage.handoffReply("sealed"))
+        #expect(fixture.setup.step == .delivered)
+    }
+
+    @Test("a connected watch asks for nothing, so the iPhone sees the refusal itself")
+    func refusalOfAConnectedWatch() async {
+        let fixture = Fixture()
+        await fixture.setup.ask()
+        await fixture.setup.refreshWatch()
+        #expect(fixture.setup.step == .waiting(sent: true))
+        await fixture.calls.setRefuses(true)
+        await fixture.setup.refreshWatch()
+        #expect(fixture.setup.step == .failed(WatchRequestsSetup.refusedText))
+    }
+
+    @Test("after a cancel of the watch a refusal says nothing new")
+    func refusalAfterACancel() async {
+        let fixture = Fixture()
+        await fixture.setup.ask()
+        _ = await fixture.cancel()
+        await fixture.setup.cancelSync?.value
+        await fixture.calls.setRefuses(true)
+        #expect(await fixture.handoff() == WatchRequestsMessage.notReadyReply())
+        #expect(fixture.setup.step == .cancelled(sent: true))
     }
 
     @Test("a cancel of the watch passes its offer on, and syncs")

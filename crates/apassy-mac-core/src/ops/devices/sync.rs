@@ -499,12 +499,7 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
                 } else {
                     None
                 };
-                controls::turn_off(
-                    &job.host,
-                    &job.target,
-                    &job.cancel,
-                    proof.as_ref().map(|(action, proof)| (action, proof)),
-                )?;
+                controls::turn_off(&job.host, &job.target, &job.cancel, proof)?;
                 Ok(Done::default())
             })
         }

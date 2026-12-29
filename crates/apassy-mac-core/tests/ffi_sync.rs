@@ -65,6 +65,8 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
 
 const PASS: &str = "Synthetic sync controls passphrase";
 const WAIT: Duration = Duration::from_secs(12);
+/// Turning off with the copy deletes the vault store at Connect, which takes the backup versions.
+const DELETE_STORE: &str = "DELETE /v1/account/vaults/";
 
 struct Client {
     core: *mut ApassyMac,
@@ -912,7 +914,7 @@ fn deletion_needs_a_fresh_owner_check_and_keeps_the_local_vault() {
     client.owner_check(off, false);
     assert_eq!(client.finish(off)["error"]["code"], "cancelled");
     assert_eq!(client.row(&id)["kind"], "connect");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
 
     let check = client.off_check(&id);
     let off = client.start(
@@ -920,9 +922,122 @@ fn deletion_needs_a_fresh_owner_check_and_keeps_the_local_vault() {
     );
     client.owner_check(off, true);
     assert_eq!(client.finish(off)["step"], "done");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
     assert!(path.is_file());
     assert!(link(root.path(), &id).is_none());
+}
+
+/// "Also delete the copy and its backups": the versions of this vault go with its store, and those
+/// of another vault stay. Without the deletion both stay.
+#[test]
+fn deleting_the_copy_deletes_the_backups_of_this_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    vault.keep_pushed();
+    assert_eq!(vault.client.finish(attempt)["step"], "done");
+    let (account, connect) = (&vault.cloud.account_id, &vault.cloud.connect);
+    connect.copy_backups(account, &vault.vault_id, "v_syntheticother");
+    let versions = |id: &str| connect.backup_count(account, id);
+    assert_eq!(
+        (versions(&vault.vault_id), versions("v_syntheticother")),
+        (1, 1)
+    );
+
+    let turn_off = |delete: bool| {
+        let check = vault.client.off_check(&vault.id);
+        assert_eq!(check["can_delete"], true, "{check}");
+        let off = vault.client.start(json!({
+            "op":"sync_off", "vault":vault.id, "delete_copy":delete, "attempt":check["attempt"],
+        }));
+        if delete {
+            vault.client.owner_check(off, true);
+        }
+        let flow = vault.client.finish(off);
+        assert_eq!(flow["step"], "done", "{flow}");
+        assert!(link(root.path(), &vault.id).is_none());
+    };
+    turn_off(false);
+    assert!(connect.store_of(account, &vault.vault_id).is_some());
+    assert_eq!(versions(&vault.vault_id), 1);
+
+    let on = vault.start();
+    assert_eq!(vault.client.finish(on)["step"], "done");
+    turn_off(true);
+    assert!(connect.store_of(account, &vault.vault_id).is_none());
+    assert_eq!(
+        (versions(&vault.vault_id), versions("v_syntheticother")),
+        (0, 1)
+    );
+}
+
+/// Connect does not delete the store: sync stays on. After `409` the core asks once more, because
+/// the store is out of service then and no later try could look at its devices.
+#[test]
+fn a_failed_deletion_keeps_the_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    for (status, code, requests) in [(500, "relay_error", 1), (409, "conflict", 2)] {
+        let before = cloud.connect.count(DELETE_STORE);
+        cloud.connect.answer_route_error(DELETE_STORE, status, code);
+        assert_eq!(delete_copy(&client, &id)["step"], "failed");
+        cloud.connect.clear_route_errors();
+        assert_eq!(cloud.connect.count(DELETE_STORE) - before, requests);
+        assert_eq!(client.row(&id)["kind"], "connect");
+        assert!(link(root.path(), &id).is_some());
+    }
+}
+
+/// Connect deleted the store, and its answer was lost: the core looks, and sync ends here.
+#[test]
+fn a_lost_answer_of_the_deletion_still_ends_the_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, path) = connected(root.path(), &cloud);
+    cloud.connect.lose_next_answers(DELETE_STORE, 1);
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert!(link(root.path(), &id).is_none());
+    assert!(path.is_file());
+}
+
+/// A rebuilt vault list has no `connect` label. The vault still syncs with its account key, so the
+/// deletion takes the store with the backups, not only the live copy.
+#[test]
+fn the_store_is_deleted_also_without_the_label_of_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    drop(client);
+    let mut registry = Registry::read(root.path()).unwrap().unwrap();
+    let sync = &mut registry.entry_mut(&id).unwrap().sync;
+    let mut label = serde_json::to_value(sync.take().unwrap()).unwrap();
+    assert_eq!(label["relay"]["connect"].take(), true);
+    label["relay"].as_object_mut().unwrap().remove("connect");
+    *sync = Some(serde_json::from_value(label).unwrap());
+    registry.save(root.path()).unwrap();
+    assert!(!link(root.path(), &id).unwrap().relay.unwrap().connect);
+
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    wait_for(|| (client.off_check(&id)["can_delete"] == true).then_some(()));
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+}
+
+/// Turn sync off with the copy, with a passed owner check. Returns the end of the flow.
+fn delete_copy(client: &Client, id: &str) -> Value {
+    let check = client.off_check(id);
+    assert_eq!(check["can_delete"], true, "{check}");
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
+    );
+    client.owner_check(off, true);
+    client.finish(off)
 }
 
 #[test]
@@ -1206,7 +1321,7 @@ fn the_copy_is_deleted_only_while_this_mac_is_the_last_device() {
             .add_store_device(&team, "Synthetic Mac mini", &[4; 65]);
     });
     assert_eq!(client.finish(off)["error"]["code"], "changed");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert_eq!(client.row(&id)["kind"], "connect");
 
     // With two devices the check offers no deletion, and the op refuses it.
@@ -1216,7 +1331,7 @@ fn the_copy_is_deleted_only_while_this_mac_is_the_last_device() {
     let refused = client
         .call(json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}));
     assert_eq!(refused["error"]["code"], "changed");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert!(path.is_file());
     assert!(link(root.path(), &id).is_some());
 }
@@ -1228,17 +1343,18 @@ fn a_cancel_after_the_delete_request_is_too_late_and_the_result_is_done() {
     let (client, id, path) = connected(root.path(), &cloud);
     let check = client.off_check(&id);
     assert_eq!(check["can_delete"], true);
-    let hold = cloud.relay.hold("DELETE /v1/sync", Duration::from_secs(8));
+    cloud
+        .connect
+        .slow_next_answers(DELETE_STORE, 1, Duration::from_secs(1));
     let off = client.start(
         json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
     );
     client.owner_check(off, true);
-    hold.wait_entered();
+    wait_for(|| (cloud.connect.count(DELETE_STORE) == 1).then_some(()));
     client.ok(json!({"op":"sync_cancel", "attempt":off}));
-    hold.release();
     let flow = client.finish(off);
     assert_eq!(flow["step"], "done", "{flow}");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
     assert!(link(root.path(), &id).is_none());
     assert!(path.is_file());
 }
@@ -1687,7 +1803,7 @@ fn sync_cancel_during_the_owner_check_ends_the_check_and_deletes_nothing() {
     let flow = client.finish(off);
     assert_eq!(flow["step"], "failed");
     assert_eq!(flow["error"]["code"], "cancelled");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert_eq!(client.row(&id)["kind"], "connect");
     assert!(link(root.path(), &id).is_some());
     assert!(path.is_file());

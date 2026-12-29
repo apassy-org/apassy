@@ -45,6 +45,8 @@ final class WatchRequestsSetup {
     @ObservationIgnored private var writing: Task<Void, any Error>?
     /// The last offer that the watch cancelled. An ask that is not written yet stops at it.
     @ObservationIgnored private var cancelledOffer: String?
+    /// The offer of the last ask, to see its end.
+    @ObservationIgnored private var sentOffer: String?
     /// The sync after a cancel.
     @ObservationIgnored private(set) var cancelSync: Task<Void, Never>?
 
@@ -55,6 +57,7 @@ final class WatchRequestsSetup {
     /// Fixed texts, not state: `nonisolated`, so a message handler off the main actor can reply with them.
     nonisolated static let openText = "Open Apassy on your iPhone and unlock it."
     nonisolated static let otherVaultText = "Open the vault of this watch on your iPhone."
+    nonisolated static let refusedText = "Your Mac did not allow this watch."
 
     init(hooks: Hooks) {
         self.hooks = hooks
@@ -66,6 +69,7 @@ final class WatchRequestsSetup {
     func reset() {
         generation += 1
         step = .ready
+        sentOffer = nil
         toldRevisions = [:]
         Task { [server] in await server.reset() }
     }
@@ -82,12 +86,25 @@ final class WatchRequestsSetup {
         guard !isTelling, let session = hooks.session(), let service = hooks.service(session.vaultID) else { return }
         isTelling = true
         defer { isTelling = false }
+        await checkAsk(session, service)
         guard let revision = try? await service.requestsWatchRevision(), hooks.session() == session,
             toldRevisions[session.vaultID] != revision
         else { return }
         if await hooks.notify(session.vaultID), hooks.session() == session {
             toldRevisions[session.vaultID] = revision
         }
+    }
+
+    /// A connected watch does not ask for its keys while it waits, so a refusal of the Mac shows here.
+    private func checkAsk(_ session: RequestsSession, _ service: any WatchRequestsCalling) async {
+        guard case .waiting = step, let offer = sentOffer else { return }
+        let current = generation
+        do {
+            _ = try await service.requestsWatchHandoff(offer: offer)
+        } catch let error as VaultError where error.code == .notAllowed {
+            guard isCurrent(current, session), case .waiting = step else { return }
+            step = .failed(Self.refusedText)
+        } catch {}
     }
 
     /// Ask a Mac to allow the watch in the open vault.
@@ -102,6 +119,7 @@ final class WatchRequestsSetup {
         step = .asking
         writing = nil
         cancelledOffer = nil
+        sentOffer = nil
         do {
             let offer = try await hooks.begin(session.vaultID)
             guard isCurrent(current, session) else { return }
@@ -116,7 +134,10 @@ final class WatchRequestsSetup {
             let sent = await hooks.sync()
             guard isCurrent(current, session) else { return }
             // The watch can have its keys already: a Mac allowed it before.
-            if step == .asking { step = .waiting(sent: sent) }
+            if step == .asking {
+                step = .waiting(sent: sent)
+                sentOffer = offer
+            }
         } catch {
             guard isCurrent(current, session) else { return }
             step = .failed(error.localizedDescription)
@@ -187,6 +208,7 @@ final class WatchRequestsSetup {
         guard session.vaultID == vaultID, let service = hooks.service(vaultID) else {
             return WatchRequestsMessage.errorReply(Self.otherVaultText)
         }
+        let current = generation
         do {
             var sealed: String
             do {
@@ -206,6 +228,16 @@ final class WatchRequestsSetup {
             return WatchRequestsMessage.handoffReply(sealed)
         } catch let error as VaultError where error.code == .notReady {
             return WatchRequestsMessage.notReadyReply()
+        } catch let error as VaultError where error.code == .notAllowed {
+            guard hooks.session() == session else { return WatchRequestsMessage.errorReply(Self.openText) }
+            // The answer can be about the ask before the one that goes out now.
+            guard current == generation, step != .asking else { return WatchRequestsMessage.notReadyReply() }
+            switch step {
+            case .cancelled, .notPending: return WatchRequestsMessage.notReadyReply()
+            case .waiting: step = .failed(Self.refusedText)
+            case .ready, .asking, .delivered, .failed: break
+            }
+            return WatchRequestsMessage.errorReply(Self.refusedText + " Ask again on your iPhone.")
         } catch {
             return WatchRequestsMessage.errorReply(error.localizedDescription)
         }

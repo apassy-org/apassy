@@ -1494,7 +1494,7 @@ pub fn turn_off(
     host: &Mutex<Host>,
     target: &Target,
     cancel: &ActionCancel,
-    proof: Option<(&OwnerAction, &OwnerProof)>,
+    proof: Option<(OwnerAction, OwnerProof)>,
 ) -> Result<()> {
     target.require(host, cancel)?;
     let _op = target.op_lock(cancel)?;
@@ -1509,15 +1509,54 @@ pub fn turn_off(
             return Err(changed());
         }
         target.require(host, cancel)?;
-        target.with_vault(|vault| proof.check(action, &vault.epoch()).map_err(|_| changed()))?;
-        cancel.enter_final_step()?;
-        relay.delete_relay_copy(KeySource::Memory)?;
+        // `connect` is only a label, and a rebuilt vault list loses it: the key decides too.
+        if link.connect || relay.uses_account_key() {
+            delete_connect_store(target, cancel, link, &action, proof)?;
+        } else {
+            target
+                .with_vault(|vault| proof.check(&action, &vault.epoch()).map_err(|_| changed()))?;
+            cancel.enter_final_step()?;
+            relay.delete_relay_copy(KeySource::Memory)?;
+        }
         // The copy is gone: the link goes too, even after a lock in the meantime.
         return commit_with(host, target, cancel, None, None, Commit::AfterFinal);
     }
     // Stop local sync first. An optional device removal never runs before the
     // registry commits, since losing its reply must not keep sync on locally.
     commit(host, target, cancel, None, None)
+}
+
+/// Delete the vault store of `link` at Apassy Connect: the live copy and every backup version
+/// of the vault. `DELETE /v1/sync` would keep the versions (connect-account-v1 section 17.4).
+fn delete_connect_store(
+    target: &Target,
+    cancel: &ActionCancel,
+    link: &RelayLink,
+    action: &OwnerAction,
+    proof: OwnerProof,
+) -> Result<()> {
+    target
+        .account
+        .with_account(|account| {
+            Ok((|| {
+                if cancel.is_cancelled()
+                    || target.account.epoch() != Some(target.epoch)
+                    || account.client().origin() != link.url.trim_end_matches('/')
+                {
+                    return Err(changed());
+                }
+                target.with_vault(|vault| {
+                    proof.check(action, &vault.epoch()).map_err(|_| changed())
+                })?;
+                cancel.enter_final_step()?;
+                match account.delete_vault_store(&link.team_id, proof, &target.epoch) {
+                    // The store went after the last look at its devices.
+                    Ok(()) | Err(ConnectError::NotFound) => Ok(()),
+                    Err(error) => Err(connect_error(error)),
+                }
+            })())
+        })
+        .map_err(connect_error)?
 }
 
 pub fn delete_action(target: &Target) -> Result<OwnerAction> {

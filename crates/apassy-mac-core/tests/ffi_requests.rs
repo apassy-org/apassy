@@ -839,6 +839,51 @@ fn this_mac_asks_another_mac_in_the_words_of_connect() {
     assert_eq!(w.core.ok(here), off);
 }
 
+/// The owner turned the requests of this Mac off on the other Mac. This Mac asks again with the key
+/// that it has: it says that it waits, and the ask can be taken back.
+#[test]
+fn a_mac_that_was_turned_off_shows_and_takes_back_its_new_ask() {
+    let other = key();
+    let member = team_of_another_mac(&other);
+    let w = World::new(|vault, phone| {
+        held_by_another_mac(vault, phone, &member);
+        let own = key();
+        let uuid = new_device_uuid().unwrap();
+        vault
+            .register_trusted_device(
+                &uuid,
+                "Synthetic Mac",
+                TrustedDeviceKind::Mac,
+                own.public_key(),
+                None,
+            )
+            .unwrap();
+        vault
+            .set_trusted_device_relay_id(&uuid, &member.team_id, 2)
+            .unwrap();
+        vault
+            .add_relay_membership(&RelayMembership {
+                device_id: 2,
+                public_key: own.public_key().to_vec(),
+                key_pkcs8: own.pkcs8().unwrap().clone(),
+                ..team_of_another_mac(&other)
+            })
+            .unwrap();
+        vault.set_requests_on(&uuid, false).unwrap();
+    });
+    let here = json!({"op":"requests_here"});
+    let off = json!({"state":"off","waiting_for":null});
+    assert_eq!(w.core.ok(here.clone()), off);
+    let reply = w.core.allowed(json!({"op":"requests_ask"}), || {});
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        w.core.ok(here.clone()),
+        json!({"state":"waiting","waiting_for":"approval"})
+    );
+    assert_eq!(w.core.ok(json!({"op":"requests_ask_cancel"})), json!({}));
+    assert_eq!(w.core.ok(here), off);
+}
+
 /// The questions team of the vault changes while the owner reads the check: that check does not
 /// cover the new team, and no ask is written.
 #[test]

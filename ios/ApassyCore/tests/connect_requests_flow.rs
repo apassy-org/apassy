@@ -403,6 +403,46 @@ fn the_iphone_takes_the_ask_of_its_watch_back() {
     assert!(w.asks().is_empty());
 }
 
+/// The Mac refuses the watch: the iPhone says so instead of "not ready", also for a watch that the
+/// vault trusts already, and a new ask waits again.
+#[test]
+fn a_refused_watch_is_not_allowed_until_the_iphone_asks_again() {
+    let mut w = World::new();
+    let offer = watch_offer(&key(), &key());
+    let ask = json!({"op": "requests_watch_ask", "offer": offer});
+    let handoff = json!({"op": "requests_watch_handoff", "offer": offer});
+    assert_eq!(w.fail(handoff.clone()), "not_ready", "no ask yet");
+    for _ in 0..2 {
+        w.call(ask.clone());
+        w.sync_to_mac();
+        assert_eq!(w.fail(handoff.clone()), "not_ready");
+        let open = w.asks().pop().expect("the ask of the watch");
+        close_ask(&mut w.vault, &open.id).expect("the Mac refuses");
+        w.sync_to_phone();
+        assert_eq!(w.fail(handoff.clone()), "not_allowed");
+    }
+    w.call(ask);
+    w.sync_to_mac();
+    let open = w.asks().pop().expect("the ask of the watch");
+    w.allow(&open);
+    w.sync_to_phone();
+    assert!(w.call(handoff.clone())["handoff"].is_string());
+
+    // The owner turned the watch off on the Mac. It asks again, and the Mac refuses.
+    let watch = (w.vault.trusted_devices().expect("devices").into_iter())
+        .find(|device| device.kind == TrustedDeviceKind::Watch)
+        .expect("the row of the watch");
+    w.vault.set_requests_on(&watch.uuid, false).expect("off");
+    w.sync_to_phone();
+    w.call(json!({"op": "requests_watch_ask", "offer": offer}));
+    w.sync_to_mac();
+    assert_eq!(w.fail(handoff.clone()), "not_ready");
+    let open = w.asks().pop().expect("the ask of the watch");
+    close_ask(&mut w.vault, &open.id).expect("the Mac refuses");
+    w.sync_to_phone();
+    assert_eq!(w.fail(handoff), "not_allowed");
+}
+
 /// The whole way of a watch: its offer, the ask of the iPhone, the owner on the Mac, the sealed
 /// handoff, and the replica. The iPhone gives no handoff while it is locked, and its own requests
 /// stay as they were.

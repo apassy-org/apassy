@@ -20,7 +20,8 @@ use std::time::Duration;
 use apassy::connect::{AccountSigner, AccountState};
 use apassy::relay::requests::{
     Account, HereState, MAC_PREFIX, Offer, ROUTE_RECORD, SignedOffer, WaitsFor, ask_key, asks_now,
-    cancel_ask, cancel_watch_ask, here, seal_for_watch, take_route, waits_for, write_ask,
+    cancel_ask, cancel_watch_ask, here, seal_for_watch, take_route, waits_for, watch_ask_ended,
+    write_ask,
 };
 use apassy::sync::{Forwarded, HttpError, sha256_hex};
 
@@ -377,17 +378,24 @@ impl Core {
         })
     }
 
-    /// `requests_watch_handoff`: `not_ready` until a Mac allowed the watch.
+    /// `requests_watch_handoff`: `not_ready` until a Mac allowed the watch, and `not_allowed` when
+    /// the ask ended without an allowance.
     fn requests_watch_handoff(&self, offer: &SignedOffer) -> CoreResult<String> {
         let at = now();
         let offer = watch_offer(offer, at)?;
         let account = self.account_known().ok_or_else(no_account)?;
         self.with_vault(|vault| {
-            seal_for_watch(vault, &account, &offer, at).map_err(|error| match error.kind() {
-                VaultErrorKind::NotFound => {
-                    CoreError::new("not_ready", "Allow this watch on your Mac first.")
-                }
-                _ => error.into(),
+            let error = match seal_for_watch(vault, &account, &offer, at) {
+                Ok(sealed) => return Ok(sealed),
+                Err(error) => error,
+            };
+            if error.kind() != VaultErrorKind::NotFound {
+                return Err(error.into());
+            }
+            Err(if watch_ask_ended(vault, &account, &offer, at)? {
+                CoreError::new("not_allowed", "Your Mac did not allow this watch.")
+            } else {
+                CoreError::new("not_ready", "Allow this watch on your Mac first.")
             })
         })
     }

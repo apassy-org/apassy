@@ -108,7 +108,7 @@ A device of the Apassy Connect account asks for the requests through the synced 
 | `requests_refuse` | `ask` | `{}`. Ends the ask. No owner check. |
 | `requests_set` | `id` of a device row, `on` | `{}`. Off works at once and keeps the device paired. On needs a fresh owner check. Off is not a revocation. An iPhone can turn itself on again. For a lost device use `device_remove` ([the switch](../connect-requests-v1.md#9-the-switch-of-one-device)). |
 | `requests_move` | None | `{}`. Moves all paired devices to this Mac after a fresh owner check. They keep their keys. It reads the device list of the old relay before the check and again before the change ([conditions](../connect-requests-v1.md#move-from-a-hosted-team)). An error leaves the requests where they were. |
-| `requests_here` | None | `{state, waiting_for}`. `state`: `this_mac` (no other Mac holds the requests), `no_account`, `off`, `waiting`, `on`, or `removed`. `waiting_for` is null, except with `waiting`: `approval` (the owner must allow this Mac on the other one; this Mac does not know whether the ask arrived there yet) or `sync` (this Mac is allowed, and the rest comes with a next sync). |
+| `requests_here` | None | `{state, waiting_for}`. `state`: `this_mac` (no other Mac holds the requests), `no_account`, `off`, `waiting`, `on`, or `removed`. `waiting_for` is null, except with `waiting`: `approval` (the owner must allow this Mac on the other one; this Mac does not know whether the ask arrived there yet; also when the owner turned this Mac off there and it asked again) or `sync` (this Mac is allowed, and the rest comes with a next sync). |
 | `requests_ask` | None | `{}`. This Mac asks another Mac, after an owner check for this account and this team. `changed` when one of them changed during the check. |
 | `requests_ask_cancel` | None | `{}`, also when the other Mac allowed this one first: the allowance wins, and the key stays. Read `requests_here` after it: `off`, or `on`, or `waiting` for `sync`. |
 | `requests_cancel` | None | `{}`. Ends the `requests_*` call that waits for an owner check, Connect, or the node. That call answers `cancelled`. |
@@ -283,6 +283,10 @@ without deletion stays possible: `sync_off_check`, then `sync_off` with
 gives `can_delete: false`, so `sync_off` with `delete_copy: true` fails with `changed`;
 a vault that becomes shared after the check fails with `unavailable` before any
 request to delete the copy.
+For a vault on Apassy Connect, `delete_copy: true` deletes the vault store
+(`DELETE /v1/account/vaults/{team_id}`): the live copy and all backup versions of the vault
+([connect-account-v1](../connect-account-v1.md) section 17.4). On another relay it deletes the copy with
+`DELETE /v1/sync`. Without `delete_copy` both stay.
 Copy deletion checks the device list just before the request. The relay can admit a new device before it applies the request.
 
 ## Use a vault from another Mac

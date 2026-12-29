@@ -473,7 +473,7 @@ An end gives no one access: a lying Connect can end a share this way, never star
 
 Added on 2026-12-26. Additive: no route, field, or answer of the sections above changes, and a server from before this section answers `404 not_found` on these routes (a client then says that this server keeps no versions).
 
-**The clients.** The Mac app lists the versions and restores one as a new vault ("Restore a Backup…" in Settings › Account; [mac-core-v1](mac-core-v1/connect.md), "Backups"; `src/connect/backups.rs`). The iPhone reads no versions: it opens the live copy of a vault store ([ios-core-v1](ios-core-v1.md) section 5.14a). No client calls the `DELETE` route of 17.2 yet.
+**The clients.** The Mac app lists the versions and restores one as a new vault ("Restore a Backup…" in Settings › Account; [mac-core-v1](mac-core-v1/connect.md), "Backups"; `src/connect/backups.rs`). The iPhone reads no versions: it opens the live copy of a vault store ([ios-core-v1](ios-core-v1.md) section 5.14a). No client calls the `DELETE` route of 17.2 yet. "Turn Off Sync" with "Also delete the copy and its backups at Apassy Connect" on the Mac deletes the vault store (17.4), so the versions go too.
 
 **Sync is not a backup.** A store keeps one live copy: a deletion or a bad merge on one device reaches it at once, and a recovery deletes it. So Connect also keeps earlier versions of each vault, apart from its store: the exact bytes of a push (SQLCipher ciphertext under the passphrase that the vault had then), with the signed head of relay-sync-v1 section 8 and the public key that signed it. The versions are a copy at one operator, kept within the limits below. They do not replace a backup file of the owner.
 

@@ -1018,7 +1018,7 @@ Added 2026-12-27. Role `app` only. Contract: [connect-requests-v1](connect-reque
 | `requests_set` | `on` | the state. The app asks for Face ID before `on: true`; the core does not. Off is a preference, not a revocation. A lost iPhone must be removed on a Mac. |
 | `requests_watch_ask` | `offer` of `watch_requests_offer` | `{}`; the app then syncs the vault |
 | `requests_watch_cancel` | the same `offer` | `{"cancelled": true}`; the app then syncs the vault. `false`: no ask of this watch is open (a Mac allowed or refused it, it was taken back, or it is too old). |
-| `requests_watch_handoff` | the same `offer` | `{"handoff": "…"}`, or `not_ready` |
+| `requests_watch_handoff` | the same `offer` | `{"handoff": "…"}`, or `not_ready` until a Mac allowed the watch and the vault synced, or `not_allowed` when the ask ended without an allowance (a Mac refused it, or it was taken back) |
 | `requests_watch_revision` | none | `{"revision": "…"}`, or `{"revision": null}` without an account or without a watch in the vault |
 | `requests_forward` | `request`: the request text of section 2.1 | `{"answer": "…"}`: the answer text of section 2.1 |
 

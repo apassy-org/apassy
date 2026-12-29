@@ -472,6 +472,31 @@ pub fn cancel_watch_ask(
     Ok(true)
 }
 
+/// Whether the ask of the watch of `offer` ended without an allowance: a Mac refused it, or it
+/// was taken back. [`allow_ask`] writes the row, the route, and the end of the ask in one
+/// transaction, so an ended ask without them was not allowed.
+pub fn watch_ask_ended(
+    vault: &Vault,
+    account: &Account,
+    offer: &Offer,
+    now: u64,
+) -> VaultResult<bool> {
+    let ended = vault
+        .read_vault_secret(&format!("{ASK_PREFIX}{}", ask_id(&offer.sign_key)))?
+        .is_some_and(|value| value.as_slice() == CLOSED);
+    if !ended {
+        return Ok(false);
+    }
+    let Some(row) = existing_device(vault, offer)? else {
+        return Ok(true);
+    };
+    // A move writes the row before the route: without a route the rest is on its way.
+    let Some(route) = read_route(vault, account, now)? else {
+        return Ok(false);
+    };
+    Ok(!row.relay_devices.contains_key(&route.team_id) || !vault.requests_on(&row.uuid)?)
+}
+
 /// Keep which device of the account the trusted device `uuid` is: the one whose account key
 /// signed the ask that the owner allowed. The app shows one row for both; no right comes from
 /// it. A watch gets no link: the account key of its ask is that of its iPhone. The same link

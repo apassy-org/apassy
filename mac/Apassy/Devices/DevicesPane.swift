@@ -46,6 +46,7 @@ struct DevicesPane: View {
                     }
                 }
                 .onChange(of: model.syncControls.sessionRevision) {
+                    removal = nil
                     accountSheet = nil
                     addition = nil
                     isAdding = false

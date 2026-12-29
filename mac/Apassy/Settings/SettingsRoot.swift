@@ -169,7 +169,11 @@ struct SettingsRoot: View, AppDomain {
 
     @ViewBuilder
     private func pane(_ section: SettingsSection, _ model: SettingsModel) -> some View {
-        if let settings = model.snapshot {
+        if section == .devices {
+            // It has its own state and needs no settings. A session event clears the settings for a
+            // moment; the pane, and the sheet of a step that waits for the owner, stay.
+            DevicesPane()
+        } else if let settings = model.snapshot {
             switch section {
             case .general:
                 GeneralPane(notifications: settings.notifications, model: model)
@@ -181,7 +185,7 @@ struct SettingsRoot: View, AppDomain {
             case .approvals:
                 ApprovalsPane(approvals: settings.approvals, model: model)
             case .devices:
-                DevicesPane()
+                EmptyView() // Above.
             case .updates:
                 UpdatesRoot()
             case .tools:

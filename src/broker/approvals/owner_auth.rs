@@ -580,8 +580,8 @@ pub enum OwnerAction {
     /// account again after it. Connect is not asked.
     ForgetOldConnectAccount,
     /// Delete a vault store of the Apassy Connect account (connect-account-v1 section 8):
-    /// the relay copy of one vault and its snapshots go at Connect. The proof names the
-    /// store by its relay team.
+    /// the relay copy of one vault, its snapshots, and its backup versions (section 17.4) go
+    /// at Connect. The proof names the store by its relay team.
     DeleteVaultStore {
         team_id: String,
     },
@@ -1421,7 +1421,7 @@ impl OwnerAction {
                 "forget the Apassy Connect account on this device".to_owned()
             }
             Self::DeleteVaultStore { .. } => {
-                "delete the relay copy of this vault and its snapshots at Apassy Connect".to_owned()
+                "delete the synced copy of this vault and all the backups kept with it".to_owned()
             }
             Self::TakeDepartedCopy { replace: false, .. } => {
                 "merge the relay copy that a device that left your Apassy Connect account saved last".to_owned()
