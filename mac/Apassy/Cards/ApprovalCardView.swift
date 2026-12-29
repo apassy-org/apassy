@@ -15,6 +15,8 @@ struct ApprovalCardView: View {
     @State private var targetsSeen = false
 
     @State private var credentialValues: [String] = []
+    @State private var chosen: RequestDurations.Entry?
+    @State private var unseen: RequestSummaryView.Target?
 
     private var credentialReady: Bool {
         card.credentialFields.isEmpty || (
@@ -25,33 +27,52 @@ struct ApprovalCardView: View {
         )
     }
 
-    private var needsChoice: Bool { card.choices.count > 1 }
+    /// A list of accounts, where the owner must choose one. An access request has a default answer.
+    private var needsChoice: Bool { card.choices.count > 1 && card.defaultChoice == nil }
     private var maxFactsHeight: CGFloat { needsChoice ? 88 : 236 }
 
     var body: some View {
         VStack(spacing: 0) {
-            R9RequestPanelHeader(
-                device: card.device, queue: ended ? nil : question.queueLabel,
-                deadline: ended ? nil : model.deadline(for: question.id),
-                later: model.tray.state == .answers ? { Task { await model.later(for: question) } } : nil
-            )
-            R9RequestSubject(icon: card.source.icon, title: card.title)
-                .padding(.horizontal, R9.inset)
-                .padding(.vertical, DS.s4)
-
-            if !ended {
-                R9RequestDivider(inset: R9.inset).padding(.bottom, DS.s3)
-                factsPane
-                if needsChoice && card.source == .access { durationPicker }
-                else if needsChoice { accountList }
-                if !card.credentialFields.isEmpty { credentialForm }
-                warnings
+            if let request = card.request {
+                RequestSummaryView(
+                    summary: RequestSummary(request, rows: card.rows, facts: card.facts), device: card.device,
+                    queue: ended ? nil : question.queueLabel,
+                    deadline: ended ? nil : model.deadline(for: question.id), later: later,
+                    warnings: ended ? [] : card.warnings,
+                    unseen: { target in
+                        unseen = target
+                        if !card.readOnly { model.setTargetsSeen(target == nil, for: question.id) }
+                    }
+                )
+            } else {
+                service
             }
-
             R9RequestActionBar { tray }
         }
         .onAppear { credentialValues = Array(repeating: "", count: card.credentialFields.count) }
         .onDisappear { credentialValues.removeAll() }
+    }
+
+    private var later: (() -> Void)? {
+        model.tray.state == .answers ? { Task { await model.later(for: question) } } : nil
+    }
+
+    /// The card of a service: a browser, AutoFill, a mail task, or a connection.
+    @ViewBuilder private var service: some View {
+        R9RequestPanelHeader(
+            device: card.device, queue: ended ? nil : question.queueLabel,
+            deadline: ended ? nil : model.deadline(for: question.id), later: later
+        )
+        R9RequestSubject(icon: card.source.icon, title: card.title)
+            .padding(.horizontal, R9.inset)
+            .padding(.vertical, DS.s4)
+        if !ended {
+            R9RequestDivider(inset: R9.inset).padding(.bottom, DS.s3)
+            factsPane
+            if needsChoice { accountList }
+            if !card.credentialFields.isEmpty { credentialForm }
+            warnings
+        }
     }
 
     private var factsPane: some View {
@@ -142,6 +163,11 @@ struct ApprovalCardView: View {
     }
 
     private var scrollHint: String {
+        switch unseen {
+        case .hosts?: return "Show every host before you allow."
+        case .command?: return "Scroll to the end of the command before you allow."
+        case nil: break
+        }
         var best: (count: Int, noun: String)?
         for group in targetGroups(card.rows.filter { $0.kind != .detail }) where group.count > 1 {
             if group.count > best?.count ?? 1 { best = (group.count, group.noun) }
@@ -158,17 +184,7 @@ struct ApprovalCardView: View {
             ForEach(Array(values.enumerated()), id: \.offset) { index, row in
                 HStack(alignment: .firstTextBaseline, spacing: DS.s2) {
                     rowLabel(counts[index].map { "\(row.label) (\($0))" } ?? row.label)
-                    switch row.kind {
-                    case .production:
-                        Text(verbatim: row.value).fontWeight(.medium).foregroundStyle(R9.warn)
-                    case .delete:
-                        Label { Text(verbatim: row.value).fontWeight(.semibold) } icon: {
-                            Icon(name: "circle-alert")
-                        }
-                        .foregroundStyle(R9.bad)
-                    default:
-                        CardRowValue(row: row, showFullValue: card.source == .mail)
-                    }
+                    CardRowValue(row: row, showFullValue: card.source == .mail)
                 }
                 .font(.system(size: 14))
                 .foregroundStyle(R9.fg)
@@ -201,19 +217,6 @@ struct ApprovalCardView: View {
                 .padding(.horizontal, R9.inset)
                 .padding(.bottom, DS.s4)
         }
-    }
-
-    private var durationPicker: some View {
-        Picker("Access duration", selection: $selectedChoice) {
-            Text("Select duration").tag(nil as Int?)
-            ForEach(card.choices.indices, id: \.self) { index in
-                Text(verbatim: card.choices[index].label).tag(Optional(index))
-            }
-        }
-        .padding(.horizontal, R9.inset)
-        .padding(.bottom, DS.s4)
-        .help("Today ends at midnight on the requesting Mac.")
-        .disabled(model.tray.state != .answers || model.tray.answer != nil || model.isSending)
     }
 
     private var credentialForm: some View {
@@ -276,16 +279,13 @@ struct ApprovalCardView: View {
         }
     }
 
-    /// The automatic Touch ID check that waits for a finger. A touch allows, so the tray hides
-    /// Allow while it waits. Allow comes back when the owner cancels the check or it fails.
-    private var waitingTouch: OwnerCheck? {
-        guard !card.readOnly, card.credentialFields.isEmpty else { return nil }
-        return model.tray.automaticTouch
-    }
+    /// The only answer of the card is for one time. With durations, their menu says "Once".
+    private var allowsOnce: Bool { card.request != nil && durations == nil }
+
+    private var durations: RequestDurations? { RequestDurations(card: card) }
 
     private var allowButton: some View {
-        Button(!card.credentialFields.isEmpty ? "Send Credential"
-               : (card.source == .access && !needsChoice ? "Allow Once" : "Allow")) {
+        Button(!card.credentialFields.isEmpty ? "Send Credential" : (allowsOnce ? "Allow Once" : "Allow")) {
             let choice = selectedChoice
             if card.credentialFields.isEmpty {
                 Task { await model.answer(.once, choice: choice, for: question) }
@@ -308,21 +308,20 @@ struct ApprovalCardView: View {
 
     @ViewBuilder private var tray: some View {
         switch model.tray.state {
-        case .answers:
+        case .answers, .touch:
             VStack(alignment: .leading, spacing: DS.s2) {
-                if let message = model.message {
+                if case .touch = model.tray.state {
+                    // The check has the place of the answers.
+                } else if let message = model.message {
                     Text(message).font(.system(size: 13)).foregroundStyle(R9.warn)
                         .fixedSize(horizontal: false, vertical: true)
-                } else if !card.readOnly, model.unseenTargets.contains(question.id) {
+                } else if !card.readOnly, model.tray.automaticTouch == nil, model.unseenTargets.contains(question.id) {
+                    // A check that started by itself does not wait for the end, so there is no hint.
                     Text(scrollHint).font(.system(size: 13)).foregroundStyle(R9.mut)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: DS.s3) {
-                    // The glyph stays first in this stack: a new Touch ID view would end the check.
-                    if let check = model.tray.check, check.method == .touchID {
-                        TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulatedTouchID)
-                    }
-                    if card.readOnly {
+                if card.readOnly {
+                    HStack(spacing: DS.s3) {
                         if let device = card.device, card.source != .access {
                             Text(verbatim: "Answer on \(device).")
                                 .font(.system(size: 14)).foregroundStyle(R9.mut).lineLimit(2)
@@ -331,24 +330,16 @@ struct ApprovalCardView: View {
                         Button("Close") { Task { await model.later(for: question) } }
                             .buttonStyle(R9SecondaryButtonStyle())
                             .fixedSize()
-                    } else if let touch = waitingTouch {
-                        TouchToAllow(
-                            check: touch, model: model,
-                            title: card.source == .access && !needsChoice ? "Touch ID to allow once" : "Touch ID to allow"
-                        )
-                        Spacer(minLength: DS.s2)
-                        denyButton
-                    } else {
-                        denyButton
-                        Spacer(minLength: DS.s2)
-                        allowButton
                     }
+                } else {
+                    RequestAnswerRow(
+                        model: model, question: question, durations: durations,
+                        automaticTitle: allowsOnce ? "Touch ID to allow once" : "Touch ID to allow",
+                        checkTitle: card.request == nil
+                            ? model.tray.check?.title ?? "Touch ID to allow" : "Touch ID to allow once",
+                        simulatedTouchID: simulatedTouchID, chosen: $chosen
+                    ) { allowButton }
                 }
-            }
-        case .touch(let check):
-            HStack(spacing: DS.s3) {
-                TouchIDGlyph(check: check, model: model, label: check.title, simulated: simulatedTouchID)
-                OwnerCheckStrip(check: check, model: model, title: check.title)
             }
         case .passphrase(let check):
             PassphraseRow(action: "Allow", check: check, model: model, stacked: true) {
@@ -379,14 +370,6 @@ struct ApprovalCardView: View {
         }
     }
 
-    private var denyButton: some View {
-        Button("Deny") { Task { await model.answer(.deny, for: question) } }
-            .buttonStyle(R9SecondaryButtonStyle())
-            .fixedSize()
-            .help("Deny (⌘⌫)")
-            .disabled(model.isSending)
-    }
-
     private func status(_ text: String, icon: String, tint: Color? = nil) -> some View {
         R9RequestResult(icon: icon, title: text, tint: tint)
     }
@@ -401,10 +384,10 @@ private struct CardRowValue: View {
 
     private var lineLimit: Int? {
         switch row.kind {
-        case .target, .recipient, .destinations: nil
+        case .target, .recipient: nil
         case .origin: 1
         default:
-            if row.label == "Project identity" { 2 } else { showFullValue ? nil : 2 }
+            showFullValue ? nil : 2
         }
     }
 

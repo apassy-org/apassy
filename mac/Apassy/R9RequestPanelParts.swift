@@ -12,24 +12,27 @@ struct R9RequestDivider: View {
     }
 }
 
-/// The time until a request expires. VoiceOver reads the clock time, not each second.
+/// The time until a request expires, in its last minute only: before that, it asks for nothing.
+/// VoiceOver reads the clock time, not each second.
 struct R9RequestTimer: View {
     let deadline: Date
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let seconds = max(0, Int(ceil(deadline.timeIntervalSince(context.date))))
-            HStack(spacing: DS.s1) {
-                Image(systemName: "clock").font(.system(size: 13))
-                Text(verbatim: "\(seconds / 60):\(String(format: "%02d", seconds % 60))")
-                    .font(.system(size: 13))
-                    .monospacedDigit()
+            if seconds <= 60 {
+                HStack(spacing: DS.s1) {
+                    Image(systemName: "clock").font(.system(size: 13))
+                    Text(verbatim: "\(seconds / 60):\(String(format: "%02d", seconds % 60))")
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                }
+                .foregroundStyle(R9.warn)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Expires at \(deadline.formatted(date: .omitted, time: .shortened))")
             }
-            .foregroundStyle(seconds <= 30 ? R9.warn : R9.mut)
         }
         .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Expires at \(deadline.formatted(date: .omitted, time: .shortened))")
     }
 }
 
@@ -41,20 +44,27 @@ struct R9RequestPanelHeader: View {
     let deadline: Date?
     /// Nil when the owner cannot put the request off.
     let later: (() -> Void)?
+    /// A small bar without a line, on the surface of the headline below it.
+    var isPlain = false
 
     var body: some View {
+        let size: CGFloat = isPlain ? 13 : 15
         HStack(spacing: DS.s2) {
-            HStack(spacing: DS.s2) {
-                MenuBarMark()
-                    .foregroundStyle(R9.link)
-                    .frame(width: DS.s6, height: DS.s6)
-                    .background(R9.selection, in: RoundedRectangle(cornerRadius: DS.rMd, style: .continuous))
+            HStack(spacing: isPlain ? DS.s1_5 : DS.s2) {
+                if isPlain {
+                    MenuBarMark().foregroundStyle(R9.fg)
+                } else {
+                    MenuBarMark()
+                        .foregroundStyle(R9.link)
+                        .frame(width: DS.s6, height: DS.s6)
+                        .background(R9.selection, in: RoundedRectangle(cornerRadius: DS.rMd, style: .continuous))
+                }
                 Text("Apassy")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: size, weight: .semibold))
                     .foregroundStyle(R9.fg)
                     .fixedSize()
-                Text(verbatim: "· \(device ?? "This Mac")")
-                    .font(.system(size: 15))
+                Text(verbatim: "\(isPlain ? "" : "· ")\(device ?? "This Mac")")
+                    .font(.system(size: size))
                     .foregroundStyle(R9.mut)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -76,8 +86,8 @@ struct R9RequestPanelHeader: View {
         }
         .padding(.leading, R9.inset)
         .padding(.trailing, later == nil ? R9.inset : DS.s3)
-        .frame(minHeight: R9.headerHeight)
-        .overlay(alignment: .bottom) { R9RequestDivider() }
+        .frame(minHeight: isPlain ? 44 : R9.headerHeight)
+        .overlay(alignment: .bottom) { if !isPlain { R9RequestDivider() } }
     }
 }
 
@@ -172,34 +182,19 @@ struct R9RequestAlarm: View {
 /// The complete command. A long command scrolls; no part of it is cut without a hint.
 struct R9RequestCommand: View {
     let command: String
-
-    private static let maxHeight: CGFloat = 132
-    @State private var height: CGFloat = 0
+    var endWasSeen: () -> Void = {}
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DS.s1) {
-            HStack(alignment: .top, spacing: DS.s2) {
-                Icon(name: "square-terminal").foregroundStyle(R9.mut)
-                ScrollView {
-                    Text(verbatim: command)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(R9.mut)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
-                }
-                .defaultScrollAnchor(.top)
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(max(height, DS.s4), Self.maxHeight))
-                .accessibilityLabel("Command")
-            }
-            if height > Self.maxHeight {
-                Text("Scroll to see the whole command.")
-                    .font(.system(size: 12))
+        HStack(alignment: .top, spacing: DS.s2) {
+            Icon(name: "square-terminal").foregroundStyle(R9.mut)
+            RequestScrollBox(maxHeight: 132, hint: "Scroll to see the whole command.", endWasSeen: endWasSeen) {
+                Text(verbatim: command)
+                    .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(R9.mut)
-                    .padding(.leading, DS.icon + DS.s2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .accessibilityLabel("Command")
         }
     }
 }

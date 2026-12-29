@@ -479,18 +479,17 @@ import Synchronization
 
     @Test func targetRowsFormCountedGroups() {
         let rows = [
-            CardRow(label: "Action", value: "Delete", kind: .delete),
-            CardRow(label: "Destinations", value: "a.test", kind: .destinations),
-            CardRow(label: "", value: "b.test", kind: .destinations),
-            CardRow(label: "", value: "c.test", kind: .destinations),
-            CardRow(label: "Credential", value: "Key", kind: .target),
             CardRow(label: "Folder", value: "/tmp", kind: .value),
             CardRow(label: "To", value: "a@example.test", kind: .recipient),
+            CardRow(label: "", value: "b@example.test", kind: .recipient),
+            CardRow(label: "", value: "c@example.test", kind: .recipient),
+            CardRow(label: "Credential", value: "Key", kind: .target),
+            CardRow(label: "Origin", value: "https://example.test", kind: .origin),
         ]
         #expect(CardRow.targetGroups(rows) == [
-            .init(start: 1, count: 3, noun: "destinations"),
+            .init(start: 1, count: 3, noun: "recipients"),
             .init(start: 4, count: 1, noun: "credentials"),
-            .init(start: 6, count: 1, noun: "recipients"),
+            .init(start: 5, count: 1, noun: "origins"),
         ])
     }
 

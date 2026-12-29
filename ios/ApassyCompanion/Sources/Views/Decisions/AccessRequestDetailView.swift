@@ -1,16 +1,15 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// An access request, on the layout of the question page (`QuestionDetailView`): who asks for which
-/// credential, what the agent says, the facts that the answer needs, and the answers at the fixed
-/// place at the bottom. The rules of "Allow once", the full folder, and the exact identities are
-/// behind a closed "Details".
+/// An access request, on the layout of the question page (`QuestionDetailView`): what it does, who
+/// gets which key for which hosts, what the agent says, and the answers at the fixed place at the
+/// bottom. The rules of "Allow once", the full folder, and the exact identities are behind a
+/// closed "Details".
 struct AccessRequestDetailView: View {
   let model: AccessRequestsModel
   let identity: String
   var history = false
   @Environment(\.scenePhase) private var scenePhase
-  @State private var showsDetails = false
   private var request: RelayAccessRequest? {
     (history ? model.history : model.requests).first { $0.id == identity }
   }
@@ -40,55 +39,22 @@ struct AccessRequestDetailView: View {
     let c = r.card
     let open = !history && r.receipt == nil
     let expired = r.receipt == nil && date.timeIntervalSince1970 >= Double(c.expires_at)
-    let agent = escaped(c.agent.name)
-    let item = escaped(c.item.name)
-    let name = DecisionName(item)
-    let action = c.action.map { escaped($0).capitalized } ?? "Action not reported"
+    let deadline = Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+    let summary = RequestSummary(c, receipt: r.receipt)
     return DecisionPage(
       title: title, device: escaped(c.asker.name),
-      deadline: open && !expired ? Date(timeIntervalSince1970: TimeInterval(c.expires_at)) : nil,
+      deadline: open && !expired ? Decisions.lastMinute(deadline, now: date) : nil,
       showsActions: open
     ) {
-      DecisionHeader(
-        agent: agent, tile: .credential(item),
-        sentence: open && !expired ? "Allow \(agent) to use \(name.short)?" : "\(agent) asked to use \(name.short)",
-        detail: [name.rest, action].compactMap { $0 }.joined(separator: " · "),
-        environment: escaped(c.item.environment).capitalized)
-      status(r, at: date, expired: expired)
-      if c.item.delivery == "real_value" {
-        DecisionNotice(
-          tone: .warning, title: "The real value reaches the process",
-          text: "The hosts below do not limit it.")
-      }
-      DecisionText("The agent says", escaped(c.reason))
-      VStack(alignment: .leading, spacing: 8) {
-        R9SectionHeader("Hosts")
-        ForEach(c.hosts, id: \.self) { host in
-          Text(verbatim: host).font(.callout.monospaced()).foregroundStyle(R9.fg).textSelection(.enabled)
-        }
-        if c.item.delivery != "real_value" {
-          DecisionNote(text: "A placeholder that works only on these hosts, until it expires.")
-        }
-      }
-      VStack(spacing: 0) {
-        DecisionDivider()
-        DecisionFact("Project", c.project.map { escaped($0.label) } ?? "Incomplete")
-        DecisionFact("Variables", escaped(c.item.binding_name), monospaced: true)
-        DecisionFact("Vault", escaped(c.vault_name))
-        DecisionFact("Asked on", escaped(c.asker.name))
-      }
-      DisclosureGroup(isExpanded: $showsDetails) {
-        details(r)
-      } label: {
-        Text("Details").foregroundStyle(R9.fg).frame(minHeight: 44)
-      }
-      .disclosureGroupStyle(R9DisclosureStyle())
+      RequestHero(headline: summary.headline, why: summary.why, tone: summary.tone)
+    } content: {
+      RequestSummaryContent(summary: summary) { status(r, at: date, expired: expired) }
     } actions: {
       actions(r, at: date)
     }
   }
 
-  /// What happened, or why an answer cannot be given here: right under the header.
+  /// What happened, or why an answer cannot be given here: right under the headline.
   @ViewBuilder
   private func status(_ r: RelayAccessRequest, at date: Date, expired: Bool) -> some View {
     let c = r.card
@@ -162,19 +128,13 @@ struct AccessRequestDetailView: View {
     let c = r.card
     let canAllowOnce = c.valid_answers.contains(.allow_once) && model.canAllow(r)
     let ready = model.actionable(r, at: date) && model.busy == nil
-    if canAllowOnce {
-      DecisionNote(
-        text: r.duration_choices?.isEmpty == false
-          ? "Today ends at midnight on \(escaped(c.asker.name)). Apassy checks each command."
-          : "Allow once covers one attempt. Apassy checks each command.")
-      if model.busy != r.id {
-        Button { Task { await model.answer(r, choice: .allow_once) } } label: {
-          Label("Allow once", systemImage: OwnerCheckName.current.symbol)
-        }
-        .buttonStyle(R9PrimaryButtonStyle())
-        .disabled(!ready)
-        .accessibilityIdentifier("access.allow-once")
+    if canAllowOnce, model.busy != r.id {
+      Button { Task { await model.answer(r, choice: .allow_once) } } label: {
+        Label("Allow once with \(OwnerCheckName.current.name)", systemImage: OwnerCheckName.current.symbol)
       }
+      .buttonStyle(R9PrimaryButtonStyle())
+      .disabled(!ready)
+      .accessibilityIdentifier("access.allow-once")
     }
     if model.busy == r.id {
       // It takes the place of the main answer while the check waits.
@@ -183,8 +143,10 @@ struct AccessRequestDetailView: View {
     }
     if let durations = r.duration_choices, !durations.isEmpty, model.canAllow(r) {
       Menu {
-        ForEach(durations, id: \.rawValue) { duration in
-          Button(duration.title) { Task { await model.answer(r, choice: duration) } }
+        if durations.contains(.today) {
+          Section("Today ends at midnight on \(escaped(c.asker.name))") { choices(durations, of: r) }
+        } else {
+          choices(durations, of: r)
         }
       } label: {
         Label("More durations", systemImage: "clock")
@@ -202,46 +164,12 @@ struct AccessRequestDetailView: View {
       .accessibilityIdentifier("access.deny")
   }
 
-  /// Behind "Details": the rules of the answer, the agent host, the folder, and the exact identities.
-  private func details(_ r: RelayAccessRequest) -> some View {
-    let c = r.card
-    return VStack(alignment: .leading, spacing: 12) {
-      if r.receipt == nil || r.receipt?.outcome == "allowed_once" {
-        DecisionNote(
-          text:
-            "Allow once permits one scoped use attempt, which can make several network calls. It saves no durable grant, remembered answer, production allowance or evaluation permission."
-        )
-      }
-      if let host = c.agent.host {
-        fact(
-          c.agent.host_source == "agent_claimed"
-            ? "Agent-reported host (not verified)" : "Connection label (not executable attestation)", host)
-      } else {
-        fact("Agent host", "unknown")
-      }
-      fact(
-        "Request deadline",
-        Date(timeIntervalSince1970: TimeInterval(c.expires_at)).formatted(date: .omitted, time: .standard))
-      fact("Project identity", c.project?.key ?? "Incomplete")
-      fact("Full folder", c.cwd)
-      fact("Agent id", c.agent.id)
-      fact("Mac id", c.asker.device)
-      fact("Vault id", c.vault_id)
-      fact("Credential id", "\(c.item.local_id) / \(c.item.uuid)")
-      fact("Revision", c.item.revision)
-      fact("Request id", c.request_id)
+  private func choices(_ durations: [AccessChoice], of r: RelayAccessRequest) -> some View {
+    ForEach(durations, id: \.rawValue) { duration in
+      Button(duration.title) { Task { await model.answer(r, choice: duration) } }
     }
-    .padding(.top, 8)
-    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private func fact(_ name: String, _ value: String) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(name).font(.footnote).foregroundStyle(R9.mut)
-      Text(verbatim: escaped(value)).font(.callout).foregroundStyle(R9.fg).textSelection(.enabled)
-    }
-    .accessibilityElement(children: .combine)
-  }
   /// `AccessText.escaped`: the same rules as the watch, with U+2028 and U+2029.
   private func escaped(_ text: String) -> String { AccessText.escaped(text) }
 }

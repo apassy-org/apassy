@@ -16,6 +16,7 @@ struct MainWindow: View {
     @Environment(SharingModel.self) private var sharing: SharingModel?
     @Environment(UpdatesModel.self) private var updates: UpdatesModel?
     @Environment(NoticesModel.self) private var notices: NoticesModel?
+    @Environment(SetupCodeInbox.self) private var setupCodes: SetupCodeInbox?
     @Environment(\.appearsActive) private var appearsActive
     @State private var navigation = R9WindowNavigation()
     @State private var showCreateVault = false
@@ -54,6 +55,7 @@ struct MainWindow: View {
             }
             .modifier(OpenVaultPresentation(session: model))
             .modifier(SharingSheets(session: model))
+            .modifier(SetupCodePresentation(session: model, navigation: navigation))
             .modifier(AgentSetupPresentation(vault: model.session?.vault?.path))
             .alert("Apassy", isPresented: showError) {
                 Button("Dismiss", role: .cancel) { model.clearError() }
@@ -92,6 +94,9 @@ struct MainWindow: View {
             }
             .onChange(of: model.isLocking) { _, locking in
                 if locking { automaticUnlock.ownerLocked() }
+            }
+            .onChange(of: setupCodes?.sequence, initial: true) {
+                if setupCodes?.isWaiting == true { automaticUnlock.linkArrived() }
             }
             .onChange(of: appearsActive, initial: true) { _, active in
                 let requested = active && router?.takeMainRequest() == true
