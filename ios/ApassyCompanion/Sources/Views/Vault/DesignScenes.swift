@@ -30,34 +30,36 @@
 
         static func service() -> PreviewVaultService { PreviewVaultService(designScenesAt: Date()) }
 
-        /// Two requests of Codex on the Mac mini: one as expected, and one from another project.
+        /// Two requests of Codex on the Mac mini: one that changes live data, and one that deletes
+        /// it with a key of another project.
         static func questions(now: Date = Date()) -> [RemoteQuestion] {
             [
                 question(
-                    qid: "ZGVzaWduLWF0bGFzLXF1ZXN0aW9u", project: "Atlas", folder: "~/Dev/atlas", risk: "", now: now,
-                    waited: 1),
+                    qid: "ZGVzaWduLWF0bGFzLXF1ZXN0aW9u", project: "Atlas", folder: "~/Dev/atlas", action: .change,
+                    why: "First time in this project.", now: now, waited: 1),
                 question(
-                    qid: "ZGVzaWduLW1lcmN1cnktcXVlc3Q", project: "Mercury", folder: "~/Dev/mercury",
-                    risk: "Mercury is asking for a key from Atlas.", now: now, waited: 0),
+                    qid: "ZGVzaWduLW1lcmN1cnktcXVlc3Q", project: "Mercury", folder: "~/Dev/mercury", action: .delete,
+                    why: "This key belongs to another project.", now: now, waited: 0),
             ]
         }
 
         private static func question(
-            qid: String, project: String, folder: String, risk: String, now: Date, waited: Int64
+            qid: String, project: String, folder: String, action: QuestionAction, why: String, now: Date,
+            waited: Int64
         ) -> RemoteQuestion {
             let at = Int64(now.timeIntervalSince1970) - waited
             let card = QuestionCard(
                 askerDevice: "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d", createdAt: at,
                 run: QuestionRun(
                     id: "design-\(project)", agent: "codex", command: ["pnpm", "run", "verify-integration"], cwd: folder,
-                    envNames: ["STRIPE_SECRET_KEY"], purpose: "Verify that payments work in \(project).", risk: risk,
-                    userRequest: "", requestSource: "", agentRequest: ""),
+                    envNames: ["STRIPE_SECRET_KEY"], purpose: "Verify that payments work in \(project).", risk: action == .delete ? why : "",
+                    userRequest: "", requestSource: "", agentRequest: "", hosts: ["api.stripe.com"]),
                 question: QuestionInfo(
                     items: [
                         .init(
                             itemID: qid, name: "Stripe · Payments API key", production: true, unconfirmed: false,
                             alwaysAsk: false)
-                    ], project: .init(key: "\(folder)/.git", label: project), action: .read, production: true, why: "",
+                    ], project: .init(key: "\(folder)/.git", label: project), action: action, production: true, why: why,
                     validAnswers: ["once"]),
                 digest: String(repeating: "0", count: 64))
             return RemoteQuestion(

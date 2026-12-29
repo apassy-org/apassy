@@ -19,9 +19,9 @@ struct QuestionDetailView: View {
                     ConnectRequestDetail(model: model, question: question, connect: connect, now: context.date)
                 }
             } else if let question, let card = question.card {
-                // Each second: the bar that gives way to "Expired".
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    content(question, card, outcome: model.outcome(for: question))
+                // Each second: the clock of the last minute, and the bar that gives way to "Expired".
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    content(question, card, outcome: model.outcome(for: question), now: context.date)
                 }
             } else if let question {
                 ContentUnavailableView(
@@ -45,33 +45,22 @@ struct QuestionDetailView: View {
         .toolbarVisibility(.hidden, for: .tabBar)
     }
 
-    private func content(_ question: RemoteQuestion, _ card: QuestionCard, outcome: QuestionOutcome?) -> some View {
-        let agent = AgentName.display(card.run.agent)
-        let items = card.question.items
-        // "+2" stays in the question: the owner allows all of them.
-        let name = DecisionName(items.first?.name ?? question.credentialTitle)
-        let asked = items.count > 1 ? "\(name.short) +\(items.count - 1)" : name.short
+    private func content(
+        _ question: RemoteQuestion, _ card: QuestionCard, outcome: QuestionOutcome?, now: Date
+    ) -> some View {
+        let summary = RequestSummary(card, vault: question.vaultName)
+        let deadline = Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
         return DecisionPage(
             title: "Request", device: question.askerName,
-            deadline: outcome == nil ? Date(timeIntervalSince1970: TimeInterval(question.expiresAt)) : nil
+            deadline: outcome == nil ? Decisions.lastMinute(deadline, now: now) : nil
         ) {
-            DecisionHeader(
-                agent: agent, tile: .credential(items.first?.name ?? ""),
-                sentence: outcome == nil ? "Allow \(agent) to use \(asked)?" : "\(agent) asked to use \(asked)",
-                detail: [name.rest, card.question.action.label].compactMap { $0 }.joined(separator: " · "),
-                environment: Decisions.environment(items))
-            if card.run.risk.isEmpty { DecisionDivider() }
-            warnings(card)
-            // What the request is for comes before the command (owner, 2026-11-07: a raw
-            // command alone does not say whether to allow it).
-            if !card.run.purpose.isEmpty {
-                DecisionPurpose(text: card.run.purpose, project: card.question.project?.label)
+            RequestHero(headline: summary.headline, why: summary.why, tone: summary.tone)
+        } content: {
+            RequestSummaryContent(summary: summary) {
+                if let text = DecisionWords.unconfirmedNotice(card) {
+                    DecisionNotice(tone: .warning, title: "Environment not confirmed", text: text)
+                }
             }
-            if !card.run.userRequest.isEmpty { DecisionText("You asked", card.run.userRequest) }
-            if showsAgentRequest(card) { DecisionText("The agent says", card.run.agentRequest) }
-            DecisionCommand(line: CommandDisplay.line(card.run.command), folder: card.run.cwd)
-            if !card.question.why.isEmpty { DecisionText("Why you are asked", card.question.why) }
-            facts(question, card)
         } actions: {
             if let outcome {
                 DecisionOutcomeBar(outcome: outcome)
@@ -83,41 +72,6 @@ struct QuestionDetailView: View {
         // A tap meant for the list or a notification must not answer this question.
         .onAppear { tapGuard.arm(now: Date()) }
         .onChange(of: question.card) { _, _ in tapGuard.arm(now: Date()) }
-    }
-
-    /// The risk that the Mac reported, and an environment that nobody confirmed. Without a
-    /// report there is no claim that the request is safe.
-    @ViewBuilder
-    private func warnings(_ card: QuestionCard) -> some View {
-        if !card.run.risk.isEmpty {
-            DecisionNotice(tone: .warning, title: "Check before you allow", text: card.run.risk)
-        }
-        if let text = DecisionWords.unconfirmedNotice(card) {
-            DecisionNotice(tone: .warning, title: "Environment not confirmed", text: text)
-        }
-    }
-
-    /// What the Mac knows, always on the screen: the texts above are those of the agent, and they can
-    /// name another project. The header has the name and the environment of a single credential.
-    private func facts(_ question: RemoteQuestion, _ card: QuestionCard) -> some View {
-        VStack(spacing: 0) {
-            DecisionDivider()
-            if card.question.items.count > 1 {
-                ForEach(card.question.items) { item in
-                    DecisionFact(item.name, Decisions.environment([item]))
-                }
-            }
-            if let project = card.question.project { DecisionFact("Project", project.label) }
-            if !card.run.envNames.isEmpty {
-                DecisionFact("Variables", card.run.envNames.joined(separator: ", "), monospaced: true)
-            }
-            if let vault = question.vaultName, !vault.isEmpty { DecisionFact("Vault", vault) }
-        }
-    }
-
-    /// Some Macs copy the purpose into the agent request; the same text is shown once.
-    private func showsAgentRequest(_ card: QuestionCard) -> Bool {
-        !card.run.agentRequest.isEmpty && card.run.agentRequest != card.run.purpose
     }
 
     /// The answers of `AnswerBar`: the approvals, then the denials.

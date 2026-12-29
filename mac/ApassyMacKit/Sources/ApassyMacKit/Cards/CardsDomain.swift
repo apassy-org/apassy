@@ -29,7 +29,7 @@ public struct CardChoice: Codable, Equatable, Sendable {
 
 public struct CardRow: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Equatable, Sendable {
-        case value, delete, production, destinations, origin, recipient, target, detail
+        case value, origin, recipient, target, detail
     }
 
     public let label: String
@@ -87,9 +87,15 @@ public struct CardRequest: Codable, Equatable, Sendable {
     public var warnings: [String] = []
     public var mailBody: String?
     public var priority = false
+    /// The fields of an access request, or of a run of another Mac.
+    public var request: RequestAsk?
+    /// The choice that Allow and the automatic Touch ID mean: the one-time answer of an access
+    /// request. Nil for a list of accounts, where the owner must choose.
+    public var defaultChoice: Int?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, source, facts, device, choices, rows, warnings, priority
+        case id, title, source, facts, device, choices, rows, warnings, priority, request
+        case defaultChoice = "default_choice"
         case mailBody = "mail_body"
         case credentialFields = "credential_fields"
         case autoStart = "auto_start"
@@ -119,6 +125,8 @@ extension CardRequest {
         warnings = try fields.decodeIfPresent([String].self, forKey: .warnings) ?? []
         mailBody = try fields.decodeIfPresent(String.self, forKey: .mailBody)
         priority = try fields.decodeIfPresent(Bool.self, forKey: .priority) ?? false
+        request = try fields.decodeIfPresent(RequestAsk.self, forKey: .request)
+        defaultChoice = try fields.decodeIfPresent(Int.self, forKey: .defaultChoice)
     }
 }
 
@@ -126,7 +134,7 @@ extension CardRow.Kind {
     /// Values that name where a secret or proof goes: the owner must be able to see each one.
     public var isTarget: Bool {
         switch self {
-        case .destinations, .origin, .recipient, .target: true
+        case .origin, .recipient, .target: true
         default: false
         }
     }
@@ -157,7 +165,6 @@ extension CardRow {
 
     private var pluralNoun: String {
         switch kind {
-        case .destinations: "destinations"
         case .recipient: "recipients"
         case .origin: "origins"
         default: label.isEmpty ? "values" : label.lowercased() + "s"

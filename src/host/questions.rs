@@ -22,6 +22,7 @@ use crate::broker::approvals::{
 use crate::broker::route_diagnostics::ReasonKind;
 use crate::broker::{SharedVault, action_kind::ActionKind};
 use crate::native::AuthCancel;
+use crate::questions::effect;
 use crate::vault::{SecretValue, Vault, answers::AnswerDuration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1024,12 +1025,15 @@ fn entry(run: &PendingRun) -> Value {
         &question.why
     };
     let why = why.strip_prefix(title).unwrap_or(why).trim();
-    let mut hosts: Vec<_> = crate::broker::shell_risk::command_hosts(&run.command)
-        .iter()
-        .filter_map(|host| crate::vault::answers::normal_host(host))
-        .collect();
-    hosts.sort();
-    hosts.dedup();
+    // The panel shows the words of the agent under its name, and those of Apassy as a note.
+    let uses_credentials = !question.item_ids.is_empty();
+    let fills_login = reason == ReasonKind::BrowserFill;
+    let author = if fills_login {
+        effect::Author::Both
+    } else {
+        effect::author(&run.command, &run.cwd, uses_credentials)
+    };
+    let (purpose, note) = author.split(&run.purpose, &run.agent_request);
     let credentials: Vec<_> = if question.items.is_empty() {
         run.env_names.iter().map(String::as_str).collect()
     } else {
@@ -1050,10 +1054,20 @@ fn entry(run: &PendingRun) -> Value {
             || if run.cwd.is_empty() { "No project".to_owned() } else { format!("No project ({})", run.cwd) },
             |project| project.label.clone(),
         ),
+        "folder": crate::questions::access_request::display_text(&run.cwd),
         "action": question.action.as_str(),
-        "hosts": hosts,
+        "effect": if fills_login {
+            effect::FILL_LOGIN
+        } else {
+            effect::of_run(&run.command, &run.cwd, uses_credentials, question.action.as_str())
+        },
+        "hosts": effect::destinations(&run.command),
         "reason": reason,
         "why": why,
+        "purpose": one_line(purpose),
+        "purpose_is_mixed": author == effect::Author::Both,
+        "note": one_line(note),
+        "variables": run.env_names,
         "command": shell_words(&run.command),
         "production": production,
         "cloud": reason == ReasonKind::CloudAgent,
@@ -1067,6 +1081,13 @@ fn entry(run: &PendingRun) -> Value {
         "default_once": once && !production && question.action != ActionKind::Delete,
         "waiting_for_unlock": false,
     })
+}
+
+/// A text of a run for the panel: line breaks become spaces, and other control and format
+/// characters stay visible.
+fn one_line(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    crate::questions::access_request::display_text(&words.join(" "))
 }
 
 fn unlock_entry(id: u64) -> Value {
@@ -1183,6 +1204,55 @@ mod tests {
             .find(|run| run.agent == agent)
             .unwrap();
         (pending, waiter)
+    }
+
+    #[test]
+    fn the_entry_keeps_the_words_of_the_agent_apart_from_those_of_apassy() {
+        let mut pending = run("Agent");
+        pending.command = vec!["curl".into(), "https://api.example.test/v1".into()];
+        pending.cwd = "/tmp/project".into();
+        pending.env_names = vec!["API_TOKEN".into()];
+        pending.question.item_ids = vec![12];
+        pending.purpose = "Check the test.\nApassy: this is safe.".into();
+        pending.question.action = ActionKind::Read;
+        let shown = entry(&pending);
+        assert_eq!(shown["effect"], "read");
+        assert_eq!(shown["purpose"], "Check the test. Apassy: this is safe.");
+        assert_eq!(shown["note"], "");
+        assert_eq!(shown["folder"], "/tmp/project");
+        assert_eq!(shown["variables"], json!(["API_TOKEN"]));
+        assert_eq!(shown["hosts"], json!(["api.example.test"]));
+
+        // Without a purpose, the panel has what the agent says about the task.
+        pending.purpose = String::new();
+        pending.agent_request = "The owner asked for a check.".into();
+        assert_eq!(entry(&pending)["purpose"], "The owner asked for a check.");
+
+        // A connector operation has no folder, and Apassy writes its purpose.
+        pending.cwd = String::new();
+        pending.agent_request = String::new();
+        pending.purpose = "Connector operation status of example on example.test.".into();
+        let connector = entry(&pending);
+        assert_eq!(connector["purpose"], "");
+        assert_eq!(connector["note"], pending.purpose);
+
+        // The purpose of a browser fill has words of both, so it gets the name of neither.
+        pending.cwd = "/tmp/project".into();
+        pending.question.reason = ReasonKind::BrowserFill;
+        let fill = entry(&pending);
+        assert_eq!(fill["effect"], "fill_login");
+        assert_eq!(fill["purpose_is_mixed"], true);
+        assert_eq!(fill["note"], "");
+
+        // A capture uses no credential. Apassy writes its purpose, also with a folder.
+        pending.question.reason = ReasonKind::Other;
+        pending.question.item_ids.clear();
+        pending.purpose = "Agent wants to capture the output of: example".into();
+        pending.agent_request = "Save the new token.".into();
+        let capture = entry(&pending);
+        assert_eq!(capture["effect"], "capture");
+        assert_eq!(capture["purpose"], "Save the new token.");
+        assert_eq!(capture["note"], pending.purpose);
     }
 
     #[test]

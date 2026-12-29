@@ -278,10 +278,11 @@ final class RequestPanelController: NSObject, NSWindowDelegate {
         }
         if event.keyCode == 36 || event.keyCode == 76 { // Return or keypad Enter
             if focusedForTouchOnly, modifiers.isEmpty || modifiers == .command { return true }
-            if question.kind == .card { return false }
-            if modifiers == .command {
-                return question.kind == .run && host.openProjectMenu()
+            // A card without durations has no menu, and its Return belongs to the focused control.
+            if modifiers == .command, question.kind == .run || question.kind == .card {
+                return host.openDurationMenu()
             }
+            if question.kind == .card { return false }
             if modifiers.isEmpty {
                 // Return belongs to Allow Once, which the tray hides while the automatic Touch ID
                 // waits. A Return then would only start Touch ID again.
