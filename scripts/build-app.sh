@@ -526,6 +526,14 @@ fill_plist packaging/Info.plist "$APP/Contents/Info.plist"
 if [ "$MAC_UI" = "swiftui" ]; then
   /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 26.0" \
     -c "Add :ApassyMacUI string swiftui" "$APP/Contents/Info.plist" >/dev/null
+  # Only the SwiftUI app opens otpauth links. macOS offers an app in
+  # "Set Up Codes In" (AutoFill & Passwords) when it declares this scheme.
+  /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.wydrox.apassy.otpauth" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" \
+    -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string otpauth" "$APP/Contents/Info.plist" >/dev/null
+  [ "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw -o - "$APP/Contents/Info.plist")" = "otpauth" ] \
+    || fail "the app Info.plist does not declare the otpauth scheme"
 fi
 # The build identity in the signed Info.plist. An update of the same version
 # must be a later build (docs/operations/updates.md).

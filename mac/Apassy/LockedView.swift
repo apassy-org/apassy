@@ -4,6 +4,7 @@ import SwiftUI
 struct LockedView: View {
     let model: SessionModel
     var automaticUnlock: Binding<AutomaticUnlock>?
+    @Environment(SetupCodeInbox.self) private var setupCodes: SetupCodeInbox?
 
     var body: some View {
         GeometryReader { window in
@@ -46,7 +47,9 @@ struct LockedView: View {
     }
 
     private var subtitle: String {
-        model.isLocking ? "Sending the last changes." : "Agents’ requests wait until you unlock."
+        if model.isLocking { return "Sending the last changes." }
+        if setupCodes?.isWaiting == true { return "Unlock to save the one-time code." }
+        return "Agents’ requests wait until you unlock."
     }
 }
 

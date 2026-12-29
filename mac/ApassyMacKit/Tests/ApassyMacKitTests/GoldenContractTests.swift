@@ -279,4 +279,17 @@ func loadS2Fixtures() throws -> [String: [String: Any]] {
     let card = try #require(snapshot.questions.first)
     #expect(card.priority && card.autoStart)
     #expect(CardRow.targetGroups(card.rows).map(\.noun) == ["origins", "accounts"])
+    #expect(card.request == nil && card.defaultChoice == nil)
+
+    let accessReply = try #require(cases["access"]?["reply"] as? [String: Any])
+    let access = try JSONSerialization.data(withJSONObject: try #require(accessReply["result"]))
+    let request = try #require(JSONDecoder().decode(CardSnapshot.self, from: access).questions.first)
+    let ask = try #require(request.request)
+    #expect(request.defaultChoice == 0)
+    #expect(ask.limitedToHosts == true)
+    #expect(ask.command == nil)
+    let summary = RequestSummary(ask, rows: request.rows, facts: request.facts)
+    #expect(summary.headline == "Read data")
+    #expect(summary.hosts == ["api.example.test"])
+    #expect(RequestDurations(card: request)?.entries.map(\.title) == ["Once", "Today"])
 }

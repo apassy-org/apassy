@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
+use apassy::questions::effect;
 use apassy::sync::{
     Cancel, DEFAULT_RELAY_URL, PendingJoin, RelayCallError, RelayMember, SyncError, decode_b64u,
     encode_b64u, verify_signature,
@@ -662,6 +663,10 @@ struct RunOut {
     request_source: String,
     agent_request: String,
     remember: Option<RememberOut>,
+    /// The hosts that the command names. Nothing limits the run to them.
+    hosts: Vec<String>,
+    /// Who wrote `purpose`: `agent`, `apassy`, or `both`.
+    purpose_author: &'static str,
 }
 
 #[derive(Serialize)]
@@ -676,6 +681,8 @@ struct QuestionInfoOut {
     items: Vec<ItemOut>,
     project: Option<ProjectOut>,
     action: String,
+    /// `action`, `send_mail` for one mail of an approved mail task, or `capture`.
+    effect: String,
     production: bool,
     why: String,
     valid_answers: Vec<String>,
@@ -1112,6 +1119,16 @@ fn card_out(card: &envelope::Card) -> CardOut {
                 approvals: offer.approvals,
                 needed: offer.needed,
             }),
+            hosts: effect::destinations(&card.run.command)
+                .iter()
+                .map(|host| text(host))
+                .collect(),
+            purpose_author: effect::author(
+                &card.run.command,
+                &card.run.cwd,
+                !card.question.item_ids.is_empty(),
+            )
+            .as_str(),
         },
         question: QuestionInfoOut {
             items: card
@@ -1131,6 +1148,13 @@ fn card_out(card: &envelope::Card) -> CardOut {
                 label: envelope::shown(&project.label, SHOWN_NAME),
             }),
             action: card.question.action.clone(),
+            effect: effect::of_run(
+                &card.run.command,
+                &card.run.cwd,
+                !card.question.item_ids.is_empty(),
+                &card.question.action,
+            )
+            .to_owned(),
             production: card.question.production,
             why: text(&card.question.why),
             valid_answers: card.question.valid_answers.clone(),
@@ -3845,5 +3869,8 @@ mod tests {
         assert_eq!(out["connect"], serde_json::Value::Null);
         assert_eq!(out["problem"], serde_json::Value::Null);
         assert_eq!(out["card"]["run"]["agent"], "claude-code");
+        assert_eq!(out["card"]["run"]["hosts"], serde_json::json!([]));
+        assert_eq!(out["card"]["run"]["purpose_author"], "agent");
+        assert_eq!(out["card"]["question"]["effect"], "deploy");
     }
 }

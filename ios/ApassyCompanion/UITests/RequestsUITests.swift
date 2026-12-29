@@ -231,18 +231,24 @@ final class RequestsUITests: XCTestCase {
         accessDetail(app)
         XCTAssertTrue(app.buttons["access.deny"].isHittable, "the answer shows without a scroll")
         attach(app,"iphone-access-card")
-        for _ in 0..<5 where !app.canTap(app.staticTexts["api.example.test:8443"]) {app.swipeUp()}
-        XCTAssertTrue(app.staticTexts["api.example.test:8443"].exists)
-        XCTAssertTrue(app.staticTexts["xn--bcher-kva.example"].exists)
-        // What the agent says is above the hosts.
-        let says=app.staticTexts["The agent says"]
-        XCTAssertTrue(says.exists)
+        XCTAssertTrue(app.staticTexts["Read data"].exists)
+        // One row has every host with its port, and says that the key works only there.
+        let hosts=app.anything(containing:"api.example.test:8443","xn--bcher-kva.example","only these 3 hosts")
+        XCTAssertTrue(hosts.exists)
+        XCTAssertTrue(app.staticTexts["Synthetic Codex agent says"].exists)
+        // The folder and the variable are one tap away.
+        XCTAssertFalse(app.anything(containing:"API_TOKEN").exists)
+        let details=app.buttons["Details"]
+        for _ in 0..<5 where !app.canTap(details) {app.swipeUp()}
+        details.tap()
+        XCTAssertTrue(app.anything(containing:"Variable","API_TOKEN").waitForExistence(timeout:5))
+        attach(app,"iphone-access-details")
         accessActions(app)
         XCTAssertGreaterThanOrEqual(app.buttons["access.deny"].frame.height,44)
         XCTAssertTrue(app.buttons["access.allow-once"].exists)
         XCTAssertFalse(app.buttons["Always allow"].exists)
         app.buttons["access.deny"].tap()
-        // The receipt shows under the header, above the hosts that the page is scrolled to.
+        // The receipt shows under the headline, above the details that the page is scrolled to.
         let answered=app.staticTexts["Answered on Synthetic iPhone"]
         for _ in 0..<4 where !answered.waitForExistence(timeout:3) {app.swipeDown()}
         XCTAssertTrue(answered.exists)
