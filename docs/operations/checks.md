@@ -139,6 +139,20 @@ A draft pull request skips `macos`, `extension` and the macOS test groups ([CI d
 
 Each command runs after `cargo fetch --locked`, with `--offline --locked`. `scripts/ci-install-nextest.sh` installs the pinned cargo-nextest. The nextest settings, the `ci` profile, and the `serial` test group are in `.config/nextest.toml`.
 
+The `audit` job runs `python3 scripts/check_zbus.py` (Python 3.11 or later)
+and `cargo audit` (0.22.2) from the repository root. The latter reads
+`.cargo/audit.toml`, where the temporary RUSTSEC-2026-0724 exception applies
+globally. The script checks every dependency on affected zbus versions in
+`Cargo.lock`. Only one affected copy is allowed, zbus 5.19.0 from crates.io.
+The script follows the crates that reach this copy up to `accesskit_winit`,
+including crates that re-export zbus, and rejects any other user. The check also
+fails when the last affected copy disappears, so remove the exception and
+guard together. See the [dependency review](../reviews/linux-session-bus.md).
+
+The Linux vault job sets `APASSY_REQUIRE_DBUS=1` for the private-daemon tests.
+Two direct socket tests also check the exact received header bytes, since
+a bus daemon can discard unknown fields before delivery.
+
 A configured workflow is not a remotely executed check.
 
 ## Test vault KDF
