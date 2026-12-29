@@ -389,8 +389,22 @@ class MacosJobTests(unittest.TestCase):
                 with self.subTest(skip=skip, draft=draft):
                     self.assertEqual({name for name in FULL_MACOS if runs(name, values)},
                                      {'macos'} if needed and not draft else set())
-        self.assertIn('    runs-on: macos-15\n', self.macos)
         self.assertNotIn('matrix', code(self.macos))
+
+    def test_only_pull_requests_of_this_repository_use_blacksmith(self):
+        def runner(name, event, head):
+            text = re.search(r'^    runs-on: >-\n((?:      .*\n)+)', job(CI, name), re.M).group(1)
+            return evaluate(text.strip().removeprefix('${{').removesuffix('}}'), {
+                'github.event_name': event, 'github.repository': 'own/app',
+                'github.event.pull_request.head.repo.full_name': head})
+        for name, system in (('macos', 15), ('mac-app', 26), ('ios-build', 26)):
+            with self.subTest(name=name):
+                self.assertEqual(runner(name, 'pull_request', 'own/app'), f'blacksmith-6vcpu-macos-{system}')
+                for event, head in (('pull_request', 'other/app'), ('pull_request', None),
+                                    ('push', None), ('workflow_dispatch', None)):
+                    self.assertEqual(runner(name, event, head), f'macos-{system}')
+        self.assertEqual(code(CI).count('blacksmith'), 3)
+        self.assertNotIn('blacksmith', (ROOT / '.github/workflows/release.yml').read_text())
 
     def test_each_affected_app_is_checked_in_drafts_too(self):
         for draft in (True, False):
@@ -770,8 +784,7 @@ class CacheTrustTests(unittest.TestCase):
         save = step(job(CI, 'test-build-macos'), 'Cache Rust dependencies')
         self.assertEqual(field(restore, 'shared-key'), field(save, 'shared-key'))
         self.assertEqual((field(restore, 'save-if'), field(save, 'save-if')), ('false', MAIN_ONLY_SAVE))
-        for name in ('macos', 'test-build-macos'):
-            self.assertIn('    runs-on: macos-15\n', job(CI, name))
+        self.assertIn('    runs-on: macos-15\n', job(CI, 'test-build-macos'))
 
     def test_the_workflow_has_no_secrets_and_only_reads(self):
         self.assertIn('\npermissions:\n  contents: read\n', CI)
