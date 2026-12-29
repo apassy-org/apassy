@@ -25,6 +25,11 @@ Where a crate has a choice of licenses ("OR"), Apassy uses the MIT license. The 
 The native Mac app includes icons from Lucide (`lucide-static` 0.460.0).
 The Swift package includes the [ISC license and copyright notice](../mac/ApassyMacKit/LICENSE-lucide).
 
+It also includes the marks of services and agents from Simple Icons (npm package `simple-icons`
+16.41.0, CC0-1.0, `simple-icons/LICENSE.md`), the same files as the iPhone app. `mark-codex` comes
+from the design prototype of Apassy. The marks are trademarks of their owners. They only name the
+service or the agent of a request; CC0 gives no right to a trademark.
+
 ## Storage stack
 
 | Component | Version | License used | Text | In the binary |

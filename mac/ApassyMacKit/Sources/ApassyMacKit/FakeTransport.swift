@@ -651,7 +651,7 @@ public actor FakeTransport: CoreTransport {
         let production = script == .production
         return (1...count).map { position in
             let credentials = [production ? "Stripe live" : "Stripe test"]
-            return Question(
+            var question = Question(
                 id: UInt64(position), view: String(repeating: String(position), count: 64),
                 position: position, count: count, agent: "Codex", credentials: credentials,
                 title: "First time in this project.", project: .init(label: "apassy"),
@@ -664,6 +664,13 @@ public actor FakeTransport: CoreTransport {
                 defaultOnce: !production, fresh: true, secondsLeft: 290,
                 waitingForUnlock: script.startsLocked
             )
+            question.effect = question.action
+            question.purpose = production
+                ? "Publish the new prices for January."
+                : "Check that the payment webhook test uses the right account before I change the code."
+            question.folder = "/Users/test/apassy"
+            question.variables = ["STRIPE_SECRET_KEY"]
+            return question
         }
     }
 

@@ -16,6 +16,7 @@
 //! - [`answer`]: the answering device (section 13).
 //! - [`device_link`]: the answer key of an iPhone in its device link, for the row that
 //!   the confirming Mac writes.
+//! - [`effect`]: what a run does and who wrote its purpose, for the headline of a card.
 //! - [`feed`]: the feed of the agents of this Mac for the other devices of the vault, and
 //!   the actions that come back from an iPhone (contract relay-feed-v1).
 //! - [`feed_reader`]: the reader of the feeds of the other Macs of the vault (relay-feed-v1
@@ -39,6 +40,7 @@ pub mod connect;
 pub mod credential_request;
 mod credential_worker;
 pub mod device_link;
+pub mod effect;
 pub mod envelope;
 pub mod feed;
 pub mod feed_reader;

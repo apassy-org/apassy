@@ -2,15 +2,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{Card, CardChoice, CardContent, CardRow, Host, OwnerAction, OwnerProof, RowKind};
+use super::{
+    Card, CardChoice, CardContent, CardRow, Host, OwnerAction, OwnerProof, RequestView, RowKind,
+    escaped_command,
+};
 use crate::broker::approvals::ApprovalQueue;
 use crate::broker::decide::record_mail_task_review;
 use crate::broker::mail_tasks::{MailTaskSnapshot, MailTaskState};
 use crate::broker::{SharedVault, access_once};
 use crate::node::{Node, backend::PendingConnect, connect_name};
-use crate::questions::access_request::{Choice, Delivery, HostSource};
+use crate::questions::access_request::{Action, Choice, Delivery, Environment, HostSource};
 use crate::questions::{
-    Choice as RunChoice, CredentialAnswering, RemoteCredential, RemoteQuestion, remote_owner_action,
+    Choice as RunChoice, CredentialAnswering, RemoteCredential, RemoteQuestion, effect,
+    remote_owner_action,
 };
 use crate::questions::{
     envelope::connect_returns_to,
@@ -265,16 +269,23 @@ impl Target {
         }
     }
 
-    /// Whether the owner check of Allow once starts by itself when the panel shows the card.
+    /// Whether the owner check of Allow once starts by itself when the panel shows the card:
+    /// a run of another computer that is not a cloud run, or an access request that offers
+    /// it. A cloud agent cannot post an access request: it needs a folder of the asker.
     pub(super) fn starts_automatically(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Access { choices, .. } => choices.contains(&Choice::AllowOnce),
+            Self::Remote {
+                kind: RemoteKind::Access(choices, RemoteAccessAnswerState::Open),
+                ..
+            } => choices.contains(&Choice::AllowOnce),
             Self::Remote {
                 kind: RemoteKind::Run(Some(_)),
-                automatic: true,
+                automatic,
                 ..
-            }
-        )
+            } => *automatic,
+            _ => false,
+        }
     }
 
     pub(super) fn read_only(&self) -> bool {
@@ -491,6 +502,16 @@ fn access_card_choices(
         .collect()
 }
 
+/// Whether an answer to an access request allows one use only.
+pub(super) fn allows_once(action: &OwnerAction) -> bool {
+    matches!(
+        action,
+        OwnerAction::AllowAccessOnce { .. }
+            | OwnerAction::GrantScopedAccess { .. }
+            | OwnerAction::AnswerRemoteAccess { .. }
+    ) && access_choice(action, true) == Ok(Choice::AllowOnce)
+}
+
 fn access_choice(action: &OwnerAction, allowed: bool) -> Result<Choice, &'static str> {
     if !allowed {
         return Ok(Choice::Deny);
@@ -511,7 +532,7 @@ fn access_choices(card: &crate::questions::access_request::Card) -> Vec<Choice> 
 }
 
 fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCard {
-    use RowKind::{Delete, Detail, Production, Value};
+    use RowKind::{Detail, Target as TargetRow};
 
     let c = record.card.card;
     let choices = access_choices(&c);
@@ -521,85 +542,62 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         HostSource::MacConnectionLabel => "Connection label",
         HostSource::Unknown => "Host",
     };
-    let action_name = c
-        .action
-        .map_or("Incomplete".to_owned(), |action| format!("{action:?}"));
-    let environment = format!("{:?}", c.item.environment);
-    let project = c.project.as_ref();
+    let limited_to_hosts = c.item.delivery == Delivery::Placeholder;
+    let request = RequestView {
+        agent: c.agent.name.clone(),
+        credentials: vec![c.item.name],
+        project: c.project.as_ref().map(|project| project.label.clone()),
+        folder: c.cwd.clone(),
+        effect: c.action.map_or_else(String::new, |action| {
+            match action {
+                Action::Read => "read",
+                Action::Change => "change",
+                Action::Deploy => "deploy",
+                Action::Delete => "delete",
+            }
+            .into()
+        }),
+        production: c.item.environment == Environment::Production,
+        environment: match c.item.environment {
+            Environment::Development => "Development",
+            Environment::Staging => "Staging",
+            Environment::Production => "Production",
+            Environment::Unconfirmed => "Unconfirmed",
+        },
+        hosts: c.hosts,
+        limited_to_hosts: Some(limited_to_hosts),
+        purpose: c.reason,
+        ..RequestView::default()
+    };
+    // The core keeps a request only while its folder gives its project, so the project on the
+    // card stands for the folder. The folder and the variable are one click away.
     let mut rows = vec![
-        CardRow::new(
-            "Action",
-            &action_name,
-            if action_name == "Delete" {
-                Delete
-            } else {
-                Value
-            },
-        ),
-        CardRow::new(
-            "Environment",
-            &environment,
-            if environment == "Production" {
-                Production
-            } else {
-                Value
-            },
-        ),
-    ];
-    if c.hosts.is_empty() {
-        rows.push(CardRow::new(
-            "Destinations",
-            "None listed",
-            RowKind::Destinations,
-        ));
-    } else {
-        rows.extend(c.hosts.iter().enumerate().map(|(index, host)| {
-            CardRow::new(
-                if index == 0 { "Destinations" } else { "" },
-                host,
-                RowKind::Destinations,
-            )
-        }));
-    }
-    rows.extend([
-        CardRow::new("Credential", c.item.name, RowKind::Target),
-        CardRow::new(
-            "Project",
-            project.map_or("Incomplete", |p| p.label.as_str()),
-            RowKind::Target,
-        ),
-        CardRow::new("Folder", c.cwd, RowKind::Target),
-        CardRow::new("Reason from the agent", c.reason, Value),
-        CardRow::new("Variable", c.item.binding_name, RowKind::Target),
+        CardRow::new("Folder", c.cwd, TargetRow),
+        CardRow::new("Variable", c.item.binding_name, TargetRow),
         CardRow::new("Vault", c.vault_name, Detail),
         CardRow::new("Mac", c.asker.name, Detail),
         CardRow::new("Agent number", c.agent.id, Detail),
         CardRow::new("Item ID", c.item.local_id, Detail),
         CardRow::new("UUID", c.item.uuid, Detail),
-        CardRow::new("Revision", c.item.revision.to_string(), Detail),
+        CardRow::new("Revision", c.item.revision, Detail),
         CardRow::new(
             agent_host,
             c.agent.host.as_deref().unwrap_or("Unknown"),
             Detail,
         ),
-    ]);
-    if let Some(project) = project {
-        rows.push(CardRow::new(
-            "Project identity",
-            &project.key,
-            RowKind::Target,
-        ));
+    ];
+    if let Some(project) = c.project {
+        rows.push(CardRow::new("Project identity", project.key, TargetRow));
     }
-    let mut facts = vec![
-        if c.item.delivery == Delivery::RealValue {
-            "The process gets the real value. The listed destinations do not limit its network access.".into()
-        } else {
+    let facts = vec![
+        if limited_to_hosts {
             "Apassy supplies the credential only to the listed hosts and ports while access is active."
-                .into()
-        },
+        } else {
+            "The process gets the real value. The listed destinations do not limit its network access."
+        }
+        .into(),
         "Apassy checks each command and can ask you again.".into(),
     ];
-    facts.extend(c.local_review_reason);
     let digest = record.card.digest;
     let action = OwnerAction::AllowAccessOnce {
         request_id: record.id,
@@ -615,7 +613,10 @@ fn access_card(vault: &SharedVault, record: AccessRecord, left: u64) -> LocalCar
         card("access", title, facts, action, left),
         target,
         CardContent {
+            request: Some(request),
             rows,
+            // Why the owner cannot allow it here.
+            warnings: c.local_review_reason.into_iter().collect(),
             ..CardContent::default()
         },
     )
@@ -791,8 +792,8 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         kind: RemoteKind::Run(choice),
         automatic,
     };
-    let mut rows = Vec::new();
-    remote_run_rows(&card, &mut rows);
+    let request = remote_run_request(&card, &remote.question.run.question);
+    let rows = remote_run_rows(&card);
     (
         self::card(
             "remote",
@@ -803,6 +804,7 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         ),
         target,
         CardContent {
+            request: Some(request),
             rows,
             ..CardContent::default()
         },
@@ -839,30 +841,72 @@ fn is_cloud_run(
         || card.run.cwd == "/"
 }
 
-fn remote_run_rows(card: &crate::questions::envelope::Card, rows: &mut Vec<CardRow>) {
-    use RowKind::{Detail, Production, Target, Value};
-    rows.push(CardRow::new("Action", &card.question.action, Value));
-    if card.question.production {
-        rows.push(CardRow::new("Environment", "Production", Production));
-    }
-    rows.extend(card.question.items.iter().enumerate().map(|(index, item)| {
-        CardRow::new(
-            if index == 0 { "Credential" } else { "" },
-            &item.name,
-            Target,
+fn remote_run_request(
+    card: &crate::questions::envelope::Card,
+    run: &crate::broker::approvals::QuestionInfo,
+) -> RequestView {
+    let uses_credentials = !card.question.item_ids.is_empty();
+    let author = effect::author(&card.run.command, &card.run.cwd, uses_credentials);
+    let (purpose, note) = author.split(&card.run.purpose, &card.run.agent_request);
+    RequestView {
+        agent: card.run.agent.clone(),
+        cloud: is_cloud_run(card, run),
+        credentials: card
+            .question
+            .items
+            .iter()
+            .map(|item| item.name.clone())
+            .collect(),
+        project: card
+            .question
+            .project
+            .as_ref()
+            .map(|project| project.label.clone()),
+        folder: card.run.cwd.clone(),
+        effect: effect::of_run(
+            &card.run.command,
+            &card.run.cwd,
+            uses_credentials,
+            &card.question.action,
         )
-    }));
-    if let Some(project) = &card.question.project {
-        rows.push(CardRow::new("Project", &project.label, Value));
-        rows.push(CardRow::new("Project identity", &project.key, Detail));
+        .into(),
+        production: card.question.production
+            || card.question.items.iter().any(|item| item.production),
+        hosts: effect::destinations(&card.run.command),
+        why: card.question.why.clone(),
+        purpose: purpose.into(),
+        purpose_is_mixed: author == effect::Author::Both,
+        note: note.into(),
+        command: Some(escaped_command(&card.run.command)),
+        ..RequestView::default()
     }
-    rows.extend([
-        CardRow::new("Folder", &card.run.cwd, Value),
-        CardRow::new("Reason", &card.question.why, Value),
-        CardRow::new("Purpose from the agent", &card.run.purpose, Value),
-        CardRow::new("Reason from the agent", &card.run.agent_request, Value),
-        CardRow::command(&card.run.command),
-    ]);
+}
+
+/// The rows of a run of another computer that its request does not show.
+fn remote_run_rows(card: &crate::questions::envelope::Card) -> Vec<CardRow> {
+    let mut rows = vec![CardRow::new("Folder", &card.run.cwd, RowKind::Value)];
+    if !card.run.env_names.is_empty() {
+        rows.push(CardRow::new(
+            "Variables",
+            card.run.env_names.join(", "),
+            RowKind::Value,
+        ));
+    }
+    if !card.run.agent_request.is_empty() && !card.run.purpose.trim().is_empty() {
+        rows.push(CardRow::new(
+            "Reason from the agent",
+            &card.run.agent_request,
+            RowKind::Value,
+        ));
+    }
+    if let Some(project) = &card.question.project {
+        rows.push(CardRow::new(
+            "Project identity",
+            &project.key,
+            RowKind::Detail,
+        ));
+    }
+    rows
 }
 
 fn remote_credential_card(source: AnswerSource, remote: RemoteCredential, left: u64) -> LocalCard {
@@ -946,7 +990,12 @@ fn remote_access_card(
     );
     card.action = action;
     card.fresh = true;
-    content.warnings.push(status.into());
+    // Only a state that needs the owner stands out. The rule of an open request is a detail.
+    if state == RemoteAccessAnswerState::Open {
+        card.facts.push(status.into());
+    } else {
+        content.warnings.push(status.into());
+    }
     (card, target, content)
 }
 
@@ -1088,10 +1137,16 @@ mod tests {
         let vault = Arc::new(Mutex::new(Some(vault)));
         let (card, target, content) = access_card(&vault, record, 60);
         assert!(card.fresh);
-        assert_eq!(content.rows[0].label, "Action");
-        assert_eq!(content.rows[0].value, "Delete");
-        assert_eq!(content.rows[1].label, "Environment");
-        assert_eq!(content.rows[2].label, "Destinations");
+        assert!(target.starts_automatically());
+        let request = content.request.as_ref().unwrap();
+        assert_eq!(request.effect, "delete");
+        assert_eq!(request.environment, "Unconfirmed");
+        assert!(!request.production);
+        assert!(!request.hosts.is_empty());
+        // The folder and the variable are details; the panel still shows them in full.
+        assert_eq!(content.rows[0].label, "Folder");
+        assert_eq!(content.rows[1].label, "Variable");
+        assert!(content.warnings.is_empty());
         let proof = OwnerProof::issue_for_test(card.action.clone(), epoch, Instant::now());
         vault
             .lock()
@@ -1163,15 +1218,24 @@ mod tests {
             snapshot["questions"][0].clone()
         };
         let access = local_json(access_card(&vault, record, 60));
-        let rows = access["rows"].as_array().unwrap();
-        let shown: Vec<_> = rows
-            .iter()
-            .filter(|row| row["kind"] == "destinations")
-            .map(|row| row["value"].as_str().unwrap())
-            .collect();
-        assert_eq!(shown, hosts.iter().map(String::as_str).collect::<Vec<_>>());
+        let request = &access["request"];
+        assert_eq!(request["hosts"], serde_json::json!(hosts));
+        assert_eq!(request["effect"], "delete");
+        assert_eq!(request["agent"], "Inventory agent");
+        assert_eq!(request["credentials"][0], "Warehouse credential");
+        assert_eq!(request["limited_to_hosts"], false);
+        // The agent cannot put a line of its own on the card.
+        let purpose = request["purpose"].as_str().unwrap();
+        assert!(purpose.starts_with("Remove the previous import.") && !purpose.contains('\n'));
+        assert!(
+            access["rows"][0]["value"]
+                .as_str()
+                .unwrap()
+                .contains(r"\u{a}Action: Read")
+        );
         assert_eq!(access["can_allow"], true);
-        assert_eq!(rows[0]["value"], "Delete");
+        // The panel folds ten destinations, so the owner opens them before Allow.
+        assert_eq!(access["auto_start"], false);
 
         let batch = card(
             "cli",
@@ -1209,27 +1273,27 @@ mod tests {
             }
         }))
         .unwrap();
-        let mut rows = Vec::new();
-        remote_run_rows(&remote_envelope, &mut rows);
-        let remote_rows: Vec<_> = rows
-            .into_iter()
-            .map(|mut row| {
-                row.render();
-                row
-            })
-            .collect();
-        let remote = serde_json::json!({"rows": remote_rows});
-        let rows = remote["rows"].as_array().unwrap();
+        let run = remote_envelope.to_run();
+        let question = run.map(|run| run.question).unwrap_or_default();
+        let mut request = remote_run_request(&remote_envelope, &question);
+        request.render();
+        let mut rows = remote_run_rows(&remote_envelope);
+        rows.iter_mut().for_each(CardRow::render);
+        let remote = serde_json::json!({"request": request, "rows": rows});
+        assert_eq!(
+            remote["request"]["command"],
+            r#"example "publish now" "" "a\tb\nc" "slash\\n" "\"quoted\"" "a\u{202e}b""#
+        );
+        assert_eq!(remote["request"]["production"], true);
+        assert_eq!(remote["request"]["cloud"], false);
+        assert_eq!(
+            remote["request"]["purpose"],
+            "Publish the inventory update."
+        );
+        assert_eq!(remote["request"]["note"], "");
+        assert!(remote["request"]["limited_to_hosts"].is_null());
         assert!(rows.iter().any(|row| {
-            row["label"] == "Command"
-                && row["value"] == r#"["example", "publish now", "", "a\tb\nc", "slash\\n", "\"quoted\"", "a\u{202e}b"]"#
-        }));
-        assert!(rows.iter().any(|row| {
-            row["label"] == "Reason from the agent"
-                && row["value"]
-                    .as_str()
-                    .unwrap()
-                    .contains(r"\u{a}Action: Read")
+            row.label == "Reason from the agent" && row.value.contains(r"\u{a}Action: Read")
         }));
 
         if let Some(path) = std::env::var_os("APASSY_CARD_REVIEW_FIXTURES") {
@@ -1245,11 +1309,52 @@ mod tests {
     }
 
     #[test]
+    fn a_send_of_apassy_is_not_shown_as_the_words_of_the_agent() {
+        let card = |cwd: &str| -> crate::questions::envelope::Card {
+            serde_json::from_value(serde_json::json!({
+                "v": 1, "qid": "q", "created_at": 1, "digest": "x",
+                "asker": {"device": "d", "name": "n"},
+                "run": {
+                    "id": "1", "agent": "Mail agent",
+                    "command": ["apassy_send_task_mail", "task=1", "https://example.test/"],
+                    "cwd": cwd, "env_names": [], "purpose": "Send one message.", "risk": "",
+                    "user_request": "", "request_source": "", "agent_request": "Say hello.",
+                    "remember": null
+                },
+                "question": {
+                    "id": "1", "item_ids": ["12"], "items": [], "project": null, "action": "change",
+                    "production": false, "why": "", "valid_answers": ["once"]
+                }
+            }))
+            .unwrap()
+        };
+        let question = crate::broker::approvals::QuestionInfo::default();
+        let sent = remote_run_request(&card(""), &question);
+        assert_eq!(sent.effect, "send_mail");
+        assert_eq!(sent.note, "Send one message.");
+        assert_eq!(sent.purpose, "Say hello.");
+        // The same command from an agent has a folder, and reads as what it is.
+        let own = remote_run_request(&card("/tmp/project"), &question);
+        assert_eq!(own.effect, "change");
+        assert_eq!(own.note, "");
+        assert_eq!(own.purpose, "Send one message.");
+        assert_eq!(own.hosts, ["example.test"]);
+    }
+
+    #[test]
     fn renders_the_entire_remote_command_for_review() {
         let arg = "x".repeat(4_000);
-        let mut row = CardRow::command(&[arg.clone(), "last".into()]);
-        row.render();
-        assert_eq!(row.value, format!(r#"["{arg}", "last"]"#));
+        let words = [
+            arg.clone(),
+            "two words".into(),
+            "a\u{202e}b\n".into(),
+            "say \"hi\"".into(),
+            String::new(),
+        ];
+        assert_eq!(
+            escaped_command(&words),
+            format!(r#"{arg} "two words" "a\u{{202e}}b\n" "say \"hi\"" """#)
+        );
     }
 
     fn propose_mail(

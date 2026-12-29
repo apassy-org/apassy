@@ -85,6 +85,11 @@ enum Decisions {
         Int(max(0, deadline.timeIntervalSince(now)).rounded(.up))
     }
 
+    /// `deadline` in its last minute: before that, the page of a request shows no clock.
+    static func lastMinute(_ deadline: Date, now: Date) -> Date? {
+        secondsLeft(until: deadline, now: now) <= 60 ? deadline : nil
+    }
+
     /// "4:52".
     static func clock(_ seconds: Int) -> String { WaitClock.text(seconds) }
 

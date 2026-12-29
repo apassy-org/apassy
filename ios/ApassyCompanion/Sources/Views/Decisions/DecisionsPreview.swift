@@ -11,7 +11,7 @@ import SwiftUI
                 question(
                     qid: "c3RyaXBlLWxpdmUtcXVlc3Rpb24", agent: "claude-code", item: "Stripe live", production: true,
                     project: "acme-billing", command: ["stripe", "payouts", "list", "--limit", "10"],
-                    env: ["STRIPE_SECRET_KEY"],
+                    env: ["STRIPE_SECRET_KEY"], purpose: "List the last payouts.", hosts: ["api.stripe.com"],
                     why: "This is a production key, and there is no rule for reading in acme-billing yet.",
                     answers: ["once", "production:read", "never_for_agent", "always_ask_for_agent", "disconnect"],
                     waited: 8, now: now),
@@ -103,15 +103,16 @@ import SwiftUI
 
         private static func question(
             qid: String, agent: String, item: String, production: Bool, project: String, command: [String],
-            env: [String], why: String, answers: [String], waited: Int64, asker: String = "Mac mini", now: Date
+            env: [String], purpose: String = "", hosts: [String] = [], why: String, answers: [String], waited: Int64,
+            asker: String = "Mac mini", now: Date
         ) -> RemoteQuestion {
             let at = Int64(now.timeIntervalSince1970) - waited
             let card = QuestionCard(
                 askerDevice: "0b7e5c3a-9d1f-4a2b-8c6d-4e0f1a2b3c4d", createdAt: at,
                 run: QuestionRun(
                     id: "90000\(waited)", agent: agent, command: command, cwd: "/Users/me/Dev/\(project)",
-                    envNames: env, purpose: "", risk: "", userRequest: "", requestSource: "",
-                    agentRequest: ""),
+                    envNames: env, purpose: purpose, risk: "", userRequest: "", requestSource: "",
+                    agentRequest: "", hosts: hosts),
                 question: QuestionInfo(
                     items: [.init(itemID: qid, name: item, production: production, unconfirmed: false, alwaysAsk: false)],
                     project: .init(key: "/Users/me/Dev/\(project)/.git", label: project), action: .read,

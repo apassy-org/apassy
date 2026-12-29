@@ -355,10 +355,15 @@ public struct QuestionRun: Codable, Sendable, Equatable {
     public var requestSource: String
     public var agentRequest: String
     public var remember: Remember?
+    /// The hosts that the command names. Nothing limits the run to them. Nil from an older core.
+    public var hosts: [String]?
+    /// Who wrote `purpose`: `agent`, `apassy`, or `both`. Nil from an older core.
+    public var purposeAuthor: String?
 
     public init(
         id: String, agent: String, command: [String], cwd: String, envNames: [String], purpose: String,
-        risk: String, userRequest: String, requestSource: String, agentRequest: String, remember: Remember? = nil
+        risk: String, userRequest: String, requestSource: String, agentRequest: String, remember: Remember? = nil,
+        hosts: [String]? = nil, purposeAuthor: String? = nil
     ) {
         self.id = id
         self.agent = agent
@@ -371,14 +376,17 @@ public struct QuestionRun: Codable, Sendable, Equatable {
         self.requestSource = requestSource
         self.agentRequest = agentRequest
         self.remember = remember
+        self.hosts = hosts
+        self.purposeAuthor = purposeAuthor
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, command, cwd, purpose, risk, remember
+        case id, agent, command, cwd, purpose, risk, remember, hosts
         case envNames = "env_names"
         case userRequest = "user_request"
         case requestSource = "request_source"
         case agentRequest = "agent_request"
+        case purposeAuthor = "purpose_author"
     }
 }
 
@@ -437,6 +445,8 @@ public struct QuestionInfo: Codable, Sendable, Equatable {
     public var items: [Item]
     public var project: Project?
     public var action: QuestionAction
+    /// What the run does: the name of `action`, `send_mail`, or `capture`. Nil from an older core.
+    public var effect: String?
     public var production: Bool
     public var why: String
     /// The answers that the question offers, as the card has them: `once`, `in_project:deploy`,
@@ -446,18 +456,19 @@ public struct QuestionInfo: Codable, Sendable, Equatable {
 
     public init(
         items: [Item], project: Project?, action: QuestionAction, production: Bool, why: String,
-        validAnswers: [String]
+        validAnswers: [String], effect: String? = nil
     ) {
         self.items = items
         self.project = project
         self.action = action
+        self.effect = effect
         self.production = production
         self.why = why
         self.validAnswers = validAnswers
     }
 
     enum CodingKeys: String, CodingKey {
-        case items, project, action, production, why
+        case items, project, action, effect, production, why
         case validAnswers = "valid_answers"
     }
 }
