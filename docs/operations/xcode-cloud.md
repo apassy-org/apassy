@@ -5,28 +5,74 @@ quality pilot (after it). GitHub CI checks the iPhone app too, without the watch
 
 ## Coverage
 
-| What | GitHub CI, job `ios-app` | Xcode Cloud, `Apassy iOS tests` |
+| What | GitHub CI, iPhone checks | Xcode Cloud, `Apassy iOS tests` |
 | --- | --- | --- |
-| Status | In `ci.yml`. Its first run is the first pull request that contains it. | Prepared, never run |
-| Starts on | Pull requests that change the iPhone app, drafts included. Never a push. | Pull requests that change `ios/`, or by hand |
-| Tools | Xcode 26.6, one iPhone Simulator with iOS 26 | Xcode 27, one iPhone 17 Simulator with the latest iOS |
-| iPhone app, AutoFill and notification extensions, UI tests | Yes, from a throwaway project | Yes, from the committed project |
+| Starts on | Relevant pull requests including drafts, CI pushes to `main` and manual CI runs | Manual branch builds only |
+| Tools | Xcode 26.6, iOS 26 Simulator SDK | Xcode 27, one iPhone 17 Simulator with the latest iOS |
+| iPhone app, AutoFill and notification extensions | Compiled from a temporary project | Compiled from the committed project |
+| UI tests | Manual runs only, on two separate Macs | Manual runs only |
 | Vault core | Simulator and macOS slices, dev profile | Simulator and watch Simulator slices, release profile |
 | App models, multi-vault preview and real multi-vault and sharing bridge tests | Yes, on macOS | No |
 | Apple Watch app and its extension | **No** | Compiled only |
 
-The GitHub runner has no watchOS 27 SDK. `scripts/ci-ios-app.sh` therefore copies
-`project.yml` without the two watch targets and generates the project `ApassyCompanionCI`
-on the runner. All other settings stay, such as the deployment target and warnings as
-errors. A green `ios-app` job proves nothing about the watch app, about how the iPhone app
-embeds it, or about the file list of the committed `ApassyCompanion.xcodeproj`. Changes
-only under `Watch/` do not start it, and neither do Rust changes outside `ios/`. No
-Simulator test proves Face ID, the Secure Enclave, push delivery, or signing.
+## GitHub Actions
+
+`scripts/ci-ios-app.sh` generates `ApassyCompanionCI` from the XcodeGen spec. It omits
+the two watch targets because the runner lacks the watchOS 27 SDK. By default,
+`ios-build` prepares the vault core, runs the model and bridge tests,
+and compiles the app and its extensions for a generic arm64 Simulator destination.
+It does not boot a Simulator, compile UI tests or upload a test build.
+
+The PR bridge checks select `PreviewMultiVaultTests`, `CoreMultiVaultTests` and
+`CoreSharingTests`. They do not use the `questions_macs` fixture, so the PR
+build skips that example. The full core build on `main` and manual runs still
+prepares it for `CoreMultiVaultQuestionsTests`.
+
+For a release candidate or an on-demand UI check, open **Actions → CI → Run workflow**
+and select the branch. Choose `ios_ui` for all UI tests or `ios_scenes` to include
+the review pictures too. Either option runs the other CI jobs as well.
+In these runs, `ios-build` builds the app and UI tests once and packages the Simulator products and
+`.xctestrun` file together. Both `ios-ui` jobs download that build from the same
+workflow run. Each uses `test-without-building` on its own Mac. The jobs can run
+in parallel, but each waits for GitHub to assign it a runner.
+
+The `flows` group runs `ConnectUITests`, `RequestsUITests` and `LibraryUITests`.
+The `rest` group runs every other class, including new ones. The groups reflect the
+measured test durations. When a group regularly takes longer than the other,
+check the times in the job log before moving a class.
+
+Both modes run all UI tests against synthetic vaults. Each group exports its
+results as JSON. The final `ios-app` job on Linux checks that every test in the
+Swift sources passed exactly once in its assigned group. To diagnose a test
+failure, download `ios-ui-tests-<shard>-<attempt>` and open the group's
+`.xcresult` bundle in Xcode.
+
+Check the result of the entire CI run. If the build or either group fails,
+GitHub skips the final `ios-app` check. The intermediate `ios-test-build`,
+`ios-evidence-flows` and `ios-evidence-rest` artifacts stay available for two
+days. A retry of one group within the same workflow run can reuse the build
+and the other group's results. Once either artifact expires, start a new
+full run to regenerate the inputs for both groups.
+
+- Functional runs (`APASSY_IOS_SCENES=0`) skip the review images and the appearance
+  switches used to capture them. XCTest still
+  collects failure diagnostics.
+- A manual run with `ios_scenes`
+  produces `ios-design-scenes-<attempt>` (`APASSY_IOS_SCENES=1`). A successful
+  capture must include all 47 expected images. If verification fails, the
+  combined artifact keeps the available images. If a group fails before
+  verification, look in its `ios-evidence-<shard>` artifact instead.
+
+The committed Xcode scheme and Xcode Cloud keep their original capture behavior.
+
+Changes confined to the Watch app, UI tests or Xcode Cloud hooks skip the iPhone PR checks.
+Rust source edits confined to `src/` also skip them. A change to the shared
+`Cargo.lock` starts them because it can change dependencies linked into the app.
+Use Xcode Cloud to verify the committed project, including its embedded Watch app.
+Simulator checks cannot verify Face ID, the Secure Enclave, push delivery or signing
+on a physical device.
 
 ## iPhone and Apple Watch Simulator tests
-
-Status: prepared, never run. The workflow does not exist yet. The owner creates it in
-Xcode as described below. GitHub CI does not build the watch Swift code (see "Coverage").
 
 **What runs.** One Test action of the shared scheme `ApassyCompanion` on one iPhone
 Simulator: the UI tests of `ApassyCompanionUITests` (synthetic preview vault
@@ -76,9 +122,8 @@ about 50 to 75 runs. Each extra Simulator destination adds another test phase.
 | --- | --- |
 | Name | `Apassy iOS tests`, exactly. The hook checks this name. |
 | Environment | The latest Xcode 27 release and the macOS version it recommends. Clean: off. No environment variables. |
-| Start condition | Pull Request Changes. Files and Folders: Custom Conditions, Start a Build: Any File in folder `ios`, and file name `build-ios-core.sh` in folder `scripts`. Keep Auto-cancel Builds on. |
-| Start condition | Manual Start. |
-| Remove | The default Branch Changes condition. |
+| Start condition | Manual Start for any branch. |
+| Remove | Branch Changes and Pull Request Changes. |
 | Action | Test, platform iOS, scheme `ApassyCompanion`, Use Scheme Settings, Required to Pass. Destination: one iPhone 17 Simulator with the latest iOS release. |
 | Do not add | Build, Analyze or Archive actions (remove the Archive action that Xcode suggests), a watch Test action, TestFlight or App Store distribution, or post-actions. |
 
@@ -86,9 +131,8 @@ about 50 to 75 runs. Each extra Simulator destination adds another test phase.
    build log, check the `apassy-ios-tests:` lines and the test result.
 
 Xcode may add `ApassyCompanion.xcodeproj/xcshareddata/xcodecloud/manifest.json`. It holds
-identifiers, not credentials: commit it, as for the pilot. Changes outside `ios/` and
-`scripts/build-ios-core.sh`, such as Rust-only changes, do not start a build. Start one by
-hand when they matter to the app.
+identifiers, not credentials: commit it, as for the pilot. Start a build by hand to
+check the committed project and embedded Watch app.
 
 ## Manual macOS quality pilot
 
@@ -146,8 +190,9 @@ dependencies. No Linux skip is credited as Apple coverage. Local execution of
 brain/model tests is outside this package's verification.
 
 `tests/isolation/test_fixture_boundary.py` retains both existing invocations,
-including **macOS sandbox-exec** through the shared helper. Helium Playwright and extension Node fixtures
-stay in the existing macOS `extension` job. The unrelated Mach-O test file
+including **macOS sandbox-exec** through the shared helper. Helium Playwright now runs
+in `extension-browser` on macOS, and `extension` runs the Node fixtures on Linux.
+The unrelated Mach-O test file
 `test_build_ios_core.py` is not in the migrated discovery patterns.
 
 Both GitHub `macos` and Cloud invoke `scripts/ci-macos-quality.sh`. The shared

@@ -8,6 +8,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 - **Setup links for one-time codes on the Mac:** Apassy opens `otpauth://` links. Choose Apassy under **Set Up Codes In** in System Settings › General › AutoFill & Passwords, then pick the login that gets the code, or make a new one.
 
+### Security
+
+- **Linux:** Apassy keeps detecting screen locks and sleep after D-Bus messages with unfamiliar header fields or flags.
+
 ## [0.5.30] - 2026-12-24
 
 ### Added

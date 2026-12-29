@@ -26,7 +26,7 @@ test-clipboard = []
 desktop = ["host", "dep:eframe", "dep:rfd", "dep:qrcode", "dep:arboard", "dep:toml_edit", "dep:muda", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:x11rb", "dep:wayland-client", "dep:wayland-protocols", "dep:wayland-protocols-wlr"]
 # Linux: screen lock, sleep and session observation over D-Bus (src/native/linux/session_bus.rs).
 # The host turns it on; a headless owner service may name it. No effect on macOS.
-session-bus = ["dep:zbus"]
+session-bus = ["dep:zbus", "dep:zruntime", "dep:futures-lite"]
 storage-probe = ["dep:rusqlite", "dep:tempfile"]
 vault = ["dep:rusqlite", "dep:tempfile", "dep:getrandom", "dep:rustls", "dep:rustls-platform-verifier", "dep:rcgen", "dep:time", "dep:ring", "dep:p256", "dep:flate2", "dep:ciborium", "dep:base64"]
 # Tests only (docs/operations/checks.md, "Test vault KDF"): in a debug build, a vault
@@ -85,7 +85,7 @@ flate2 = { version = "=1.1.10", optional = true, default-features = false, featu
 # when it reads a secret (ADR 0017). `fs`: the open flags of each target (`O_NOFOLLOW`
 # differs by architecture), not written numbers. `event`: `poll` in the Linux clipboard
 # thread (src/desktop/clipboard/wayland.rs).
-rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs", "process", "termios", "time", "net", "event"] }
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs", "process", "termios", "time", "net", "event"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Main-process native menus through a safe API; no application framework or GTK.
@@ -117,16 +117,19 @@ x11rb = { version = "=0.13.2", optional = true, default-features = false }
 wayland-client = { version = "=0.31.15", optional = true, default-features = false }
 wayland-protocols = { version = "=0.32.13", optional = true, default-features = false, features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "=0.3.12", optional = true, default-features = false, features = ["client"] }
-# systemd-logind and screen saver signals. The D-Bus client that the Linux desktop already
-# builds (AccessKit's AT-SPI bridge: zbus 5.19 with async-io); `blocking-api` adds no crate.
-zbus = { version = "=5.19.0", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
+# Session observation needs the fixed D-Bus reader (RUSTSEC-2026-0724). AccessKit
+# still links zbus 5 separately. Use zbus's own runtime for deadlines and shutdown,
+# and futures-lite for polling streams and waiting on the caller's thread.
+zbus = { version = "=6.9.0", optional = true, default-features = false, features = ["default-rt"] }
+zruntime = { version = "=0.2.5", optional = true, default-features = false, features = ["helper", "event"] }
+futures-lite = { version = "=2.6.1", optional = true, default-features = false, features = ["std"] }
 # The seccomp filter of a bubblewrap sandbox (src/isolation/linux/seccomp.rs): no
 # AF_VSOCK socket, no io_uring. seccompiler (rust-vmm, Firecracker) compiles it to
 # classic BPF and installs it with TSYNC, so this crate needs no `unsafe`; no default
 # features (no JSON front end). libc is its only dependency, already in Cargo.lock;
 # named here for the system call numbers and the AF_VSOCK and EPERM constants.
 seccompiler = { version = "=0.5.0", default-features = false }
-libc = { version = "=0.2.189", default-features = false }
+libc = { version = "=0.2.191", default-features = false }
 
 # The owner command line and the window without the Mac's own node. The app bundle
 # ships `apassy-app` (crates/apassy-app) under this name; this target stays for the
@@ -215,3 +218,7 @@ debug = false
 [dev-dependencies]
 # Source-bound TCP tests use native sockets, not platform-specific netcat processes.
 socket2 = { version = "=0.6.3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The private-bus tests serve fake logind and screen saver interfaces.
+zbus = { version = "=6.9.0", default-features = false, features = ["default-rt", "service", "p2p"] }

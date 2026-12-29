@@ -69,12 +69,19 @@ class CiReleaseArtifactTests(unittest.TestCase):
         self.assertIn('name: apassy-release-${{ github.sha }}-${{ github.run_attempt }}', upload)
         self.assertIn('path: ${{ runner.temp }}/apassy-release/', upload)
 
-    def test_mac_app_checks_the_release_build_only_on_ready_pull_requests(self):
+    def test_only_release_binaries_builds_the_release_app(self):
         mac_app = job(CI, 'mac-app')
-        release_check = step(mac_app, 'Build once and check SwiftUI Release commands, assembly, and artifact')
-        self.assertIn(
-            "if: github.event_name == 'pull_request' && github.event.pull_request.draft == false",
-            release_check)
+        for name in ('Build the Mac app static library', 'Test ApassyMacKit', 'Build Apassy Next (Debug)',
+                     'Test the Swift to Rust connection'):
+            self.assertNotIn('        if:', step(mac_app, name))
+        # Main always checks the relink. A pull request skips it only with the Rust and Xcode wiring of main.
+        relink = step(mac_app, 'Check that a Rust change links Apassy Next again')
+        self.assertIn("if: github.event_name != 'pull_request' || "
+                      "steps.wiring.outputs.changed != 'false'\n", relink)
+        self.assertNotIn('-configuration Release', mac_app)
+        jobs = re.findall(r'^  ([a-z0-9-]+):\n', CI.split('\njobs:\n')[1], re.M)
+        for text in ('scripts/build-app.sh', 'ci-release-artifact.py'):
+            self.assertEqual([name for name in jobs if text in job(CI, name)], ['release-binaries'])
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
