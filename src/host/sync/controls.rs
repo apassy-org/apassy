@@ -1508,9 +1508,12 @@ pub fn turn_off(
         if !only_this_device(link, &devices) {
             return Err(changed());
         }
+        // The owner allowed the deletion at exactly this place.
+        if action != delete_action(target)? {
+            return Err(changed());
+        }
         target.require(host, cancel)?;
-        // `connect` is only a label, and a rebuilt vault list loses it: the key decides too.
-        if link.connect || relay.uses_account_key() {
+        if at_connect(link, relay) {
             delete_connect_store(target, cancel, link, &action, proof)?;
         } else {
             target
@@ -1559,10 +1562,21 @@ fn delete_connect_store(
         .map_err(connect_error)?
 }
 
+/// Whether the copy is a vault store of Apassy Connect. `connect` is only a label, and a rebuilt
+/// vault list loses it: the key decides too.
+fn at_connect(link: &RelayLink, relay: &RelaySync) -> bool {
+    link.connect || relay.uses_account_key()
+}
+
+/// What the owner allows with "Also delete the copy".
 pub fn delete_action(target: &Target) -> Result<OwnerAction> {
     let link = target.entry.sync_relay().ok_or_else(changed)?;
-    Ok(OwnerAction::DeleteVaultStore {
-        team_id: link.team_id.clone(),
+    let relay = target.require_sync()?.as_relay().ok_or_else(changed)?;
+    let team_id = link.team_id.clone();
+    Ok(if at_connect(link, relay) {
+        OwnerAction::DeleteVaultStore { team_id }
+    } else {
+        OwnerAction::DeleteRelayCopy { team_id }
     })
 }
 

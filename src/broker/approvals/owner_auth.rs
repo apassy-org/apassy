@@ -585,6 +585,11 @@ pub enum OwnerAction {
     DeleteVaultStore {
         team_id: String,
     },
+    /// Delete the synced copy of a vault on a relay that is not Apassy Connect (relay-sync-v1
+    /// section 9, `DELETE /v1/sync`). The proof names the copy by its relay team.
+    DeleteRelayCopy {
+        team_id: String,
+    },
     /// End the wait of a vault store of the Apassy Connect account on the head `head`
     /// (version `version`) that a device that left the account pushed last
     /// (connect-account-v1 section 7.5): take exactly that copy once (`replace` false), or
@@ -1044,6 +1049,7 @@ impl OwnerAction {
             Self::RecoverConnectAccount { .. } => "Recover the Apassy Connect account",
             Self::ForgetOldConnectAccount => "Forget the Apassy Connect account here",
             Self::DeleteVaultStore { .. } => "Delete a relay copy at Apassy Connect",
+            Self::DeleteRelayCopy { .. } => "Delete the synced copy of a vault",
             Self::TakeDepartedCopy { replace: false, .. } => "Use the copy of a device that left",
             Self::TakeDepartedCopy { replace: true, .. } => {
                 "Replace the copy of a device that left"
@@ -1421,7 +1427,10 @@ impl OwnerAction {
                 "forget the Apassy Connect account on this device".to_owned()
             }
             Self::DeleteVaultStore { .. } => {
-                "delete the synced copy of this vault and all the backups kept with it".to_owned()
+                "delete the copy of this vault and all its backups at Apassy Connect".to_owned()
+            }
+            Self::DeleteRelayCopy { .. } => {
+                "delete the synced copy of this vault on your server".to_owned()
             }
             Self::TakeDepartedCopy { replace: false, .. } => {
                 "merge the relay copy that a device that left your Apassy Connect account saved last".to_owned()
@@ -1669,6 +1678,7 @@ impl OwnerAction {
                 | Self::RecoverConnectAccount { .. }
                 | Self::ForgetOldConnectAccount
                 | Self::DeleteVaultStore { .. }
+                | Self::DeleteRelayCopy { .. }
                 | Self::TakeDepartedCopy { .. }
                 | Self::UseRelayCopy { .. }
                 | Self::AddStoreDevice { .. }
@@ -3754,6 +3764,17 @@ mod evaluation_tests {
             assert!(reason.contains("Apassy Connect"), "{reason}");
             assert_ne!(action.touch_id_title(), "Confirm with Touch ID");
         }
+        // The copy on the owner's own server: the same check, and no word of Apassy Connect.
+        let own = OwnerAction::DeleteRelayCopy {
+            team_id: "t".repeat(32),
+        };
+        assert!(own.needs_fresh_local_check());
+        assert!(matches!(
+            remote_choice(&own, None),
+            Err(OwnerAuthError::RemoteUnsupported)
+        ));
+        let text = format!("{} {}", own.touch_id_title(), own.reason());
+        assert!(!text.contains("Connect"), "{text}");
         let connect =
             |join_id: u64, public_key: Vec<u8>, words: &str| OwnerAction::ConfirmConnectDevice {
                 account_id: "acc_k7m2q4x3ca".into(),

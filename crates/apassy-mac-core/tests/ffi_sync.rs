@@ -1029,6 +1029,37 @@ fn the_store_is_deleted_also_without_the_label_of_the_link() {
     assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
 }
 
+/// The copy on the owner's own server goes with `DELETE /v1/sync`, and Connect is not asked.
+#[test]
+fn the_copy_on_an_own_server_is_deleted_there() {
+    let root = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let cloud = cloud(root.path(), true);
+    let (mut home, path) = vault_at(root.path(), "local");
+    let sync = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        &relay.url,
+        "plain",
+    ));
+    let report = sync
+        .create_team(&mut home, "Work", &relay.team_code(), "Test Mac")
+        .unwrap();
+    drop(home);
+    let id = list_vault(
+        root.path(),
+        &path,
+        Some(SyncLink::relay("plain", report.link)),
+    );
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert!(link(root.path(), &id).is_none());
+    assert_eq!(relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
+}
+
 /// Turn sync off with the copy, with a passed owner check. Returns the end of the flow.
 fn delete_copy(client: &Client, id: &str) -> Value {
     let check = client.off_check(id);
