@@ -46,6 +46,7 @@ class BuildAppTests(unittest.TestCase):
             'cp "$MAIN_EXE_SOURCE" "$APP/Contents/MacOS/apassy"',
             'Set :LSMinimumSystemVersion 26.0',
             'Add :ApassyMacUI string swiftui',
+            'Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string otpauth',
         ):
             self.assertIn(line, script)
         with (SCRIPT.parents[1] / "packaging/Info.plist").open("rb") as stream:
@@ -54,6 +55,8 @@ class BuildAppTests(unittest.TestCase):
         self.assertEqual(info["CFBundleExecutable"], "apassy")
         self.assertEqual(info["CFBundleName"], "Apassy")
         self.assertEqual(info["CFBundleDisplayName"], "Apassy")
+        # The egui app cannot open a link, so only the swiftui branch adds the scheme.
+        self.assertNotIn("CFBundleURLTypes", info)
 
     def test_rejects_other_values_before_checking_the_host(self):
         for ui in ("", "SwiftUI", "unknown"):

@@ -12,6 +12,7 @@ import Foundation
 ///   owner who comes to the window later, after that lock, starts it;
 /// - for a window that the core brings up for a CLI command or the browser extension, because an
 ///   agent can run those;
+/// - for a setup link, because any website can open one;
 /// - again after a cancel, until the owner leaves the window and comes back. Leaving while a Touch
 ///   ID unlock runs does not count, because the Touch ID prompt can take the focus of the window.
 public struct AutomaticUnlock: Equatable, Sendable {
@@ -52,6 +53,10 @@ public struct AutomaticUnlock: Equatable, Sendable {
         armed = false
         lockedAt = now
     }
+
+    /// A link from a website or another app arrived. At a cold start the window can become active
+    /// before the link comes, so `requested` cannot tell that the owner did not come by themselves.
+    public mutating func linkArrived() { armed = false }
 
     /// The window became active or inactive. `busy` is true while an unlock or a lock runs.
     /// `requested` is true when the core brought the window up for a CLI command or the extension.
