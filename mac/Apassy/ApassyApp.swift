@@ -12,6 +12,7 @@ struct ApassyApp: App {
         Window("Apassy", id: "main") {
             MainWindow(model: model, usesTemporaryData: delegate.usesTemporaryData)
                 .environment(delegate.questions)
+                .environment(delegate.setupCodes)
                 .modifier(DomainEnvironment(context: delegate.domainContext))
         }
         .defaultSize(width: 1080, height: 690)
@@ -65,6 +66,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let questionEvents = CoreEventReload()
     private let termination = CoreTermination()
     let questions: QuestionsModel
+    let setupCodes = SetupCodeInbox()
     let usesTemporaryData: Bool
     private let panel: RequestPanelController
     private let windowVisibility: OwnerWindowVisibility
@@ -114,6 +116,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// An `otpauth` link from a website or another app. After a cold start it comes before
+    /// `applicationDidFinishLaunching`. The main window shows it when the vault is unlocked.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        var received = false
+        for url in urls where setupCodes.receive(url) { received = true }
+        // A website can open a link, so the window that it brings up must not start Touch ID.
+        if received { router.showMainOnRequest() }
+    }
+
     func summon(_ id: UInt64?) {
         Task { await panel.summon(id: id) }
     }
@@ -126,6 +137,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func stopModels() {
+        setupCodes.discard()
         model.stopEventReader()
         questionEvents.cancel()
         for events in domainEvents { events.cancel() }

@@ -20,6 +20,20 @@ struct AutomaticUnlockTests {
         #expect(!started)
     }
 
+    @Test func aSetupLinkAtAColdStartStartsNoTouchIDUntilTheOwnerComesBack() {
+        var unlock = AutomaticUnlock()
+        // The window is active before the link comes, and the vault state comes last.
+        unlock.windowActive(true, busy: false)
+        unlock.linkArrived()
+        unlock.observe(.locked)
+        var started = unlock.take()
+        #expect(!started)
+        unlock.windowActive(false, busy: false)
+        unlock.windowActive(true, busy: false)
+        started = unlock.take()
+        #expect(started)
+    }
+
     @Test func aLockInTheActiveWindowStartsTouchIDOnlyAfterTheOwnerComesBack() {
         var unlock = AutomaticUnlock()
         unlock.observe(.unlocked)

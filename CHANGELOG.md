@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- **Setup links for one-time codes on the Mac:** Apassy opens `otpauth://` links. Choose Apassy under **Set Up Codes In** in System Settings › General › AutoFill & Passwords, then pick the login that gets the code, or make a new one.
+
 ### Changed
 
 - **Requests on Mac and iPhone:** a request now starts with what it does, for example **Read data** or **Change live data**. Below it you see the agent, the key and the host, then the agent's own words and the command. Color marks only a risk: production, deleting, a key of another project, or a command that gets the real key. The folder, the variable and the rest are in **Details**.

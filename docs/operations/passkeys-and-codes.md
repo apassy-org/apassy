@@ -95,6 +95,7 @@ The website keeps its copy of the public key. Remove the passkey in the account 
 ## 4. One-time codes
 
 - Add a code in the login form with a hidden detail. The default label is "One-time password". A label of "OTP", "TOTP", or "One-time code" also works.
+- On the Mac, Apassy opens `otpauth://totp` links. In System Settings > General > AutoFill & Passwords, choose Apassy under "Set Up Codes In". The link opens "Save One-Time Code": choose the login, or make a new one. Nothing is saved before you click the button. If the login has a code, the button is "Replace Code". The code goes to the active vault. While the vault is locked, the link waits in memory for at most 10 minutes. Apassy refuses `otpauth://hotp` links.
 - Apassy shows a code, not the seed. A code is masked until you pass the owner check, and "Copy code" asks again.
 - An imported code can keep a custom title. When its value is an `otpauth://totp` link, Apassy still treats it as a code. A plain Base32 value under a custom title is only a secret.
 - The Mac editor hides a visible detail that has an OTP label or looks like a setup key, also when you save without a change.
