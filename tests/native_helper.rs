@@ -41,6 +41,9 @@ use apassy::native::{
 };
 use serde_json::Value;
 
+#[cfg(target_os = "macos")]
+use crate::support::swift_build;
+
 const FAKE_SCRIPT: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 IFS= read -r line
@@ -703,7 +706,6 @@ fn build_notifier(name: &str, dev: bool) -> PathBuf {
 #[cfg(target_os = "macos")]
 /// Compile `sources` into `out_dir` without a signature.
 fn build_swift(out_dir: &Path, program: &str, dev: bool, sources: &[PathBuf]) -> PathBuf {
-    fs::create_dir_all(out_dir).expect("create out dir");
     let out = out_dir.join(program);
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
@@ -718,13 +720,15 @@ fn build_swift(out_dir: &Path, program: &str, dev: bool, sources: &[PathBuf]) ->
     if dev {
         command.args(["-D", "APASSY_HELPER_DEV"]);
     }
-    let status = command
-        .arg("-o")
-        .arg(&out)
-        .args(sources)
-        .status()
-        .expect("run xcrun: this test needs Xcode and the Swift compiler");
-    assert!(status.success(), "swiftc failed to build {program}");
+    swift_build::once_per_run(&out, |building| {
+        let status = command
+            .arg("-o")
+            .arg(building)
+            .args(sources)
+            .status()
+            .expect("run xcrun: this test needs Xcode and the Swift compiler");
+        assert!(status.success(), "swiftc failed to build {program}");
+    });
     out
 }
 

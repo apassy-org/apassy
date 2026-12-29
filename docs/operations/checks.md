@@ -124,20 +124,43 @@ It is not a full review of bundled SQLCipher or OpenSSL licenses.
 ## Configured CI
 
 The workflow `.github/workflows/ci.yml` runs these jobs. A job name in backticks is its check name.
-Triggers are `push` to `main` and `pull_request`.
+CI runs on pushes to `main`, pull requests and manual dispatch.
 A change only in `site/` or `design/` does not start the workflow.
 The workflow does not use secrets.
 The workflow does not publish, deploy, or comment on a pull request.
-A draft pull request skips `macos`, `extension` and the macOS test groups ([CI duration](release.md#ci-duration-and-binary-artifacts)).
+A draft skips the native `macos` job. All PRs leave the full macOS test matrix
+to `main` and manual CI runs ([CI duration](release.md#ci-duration-and-binary-artifacts)).
+All pull requests skip the iPhone and browser UI tests and review screenshots.
 
-- `macos` (`macos-15`): the extension version, `cargo fmt --all -- --check`, the Swift typecheck of the native helper, Clippy with all features, `cargo check --features desktop --bin apassy`, `cargo test --features vault --doc`, the Node model tests, the Python fixture, CI helper, bouncer brain, and release-version tests, and `git diff --check`.
+For pull requests, `scripts/ci_apple_changes.py` compares the merge commit with its
+first parent. It considers both paths of a move, deleted files and changes in
+earlier commits. Run `python3 scripts/ci_apple_changes.py BASE HEAD` to see which
+groups a diff selects. Drafts can still run both app checks.
+
+The selector combines the groups needed by each changed file. Most Swift edits
+need only the corresponding app check, but Swift files read by Rust tests also
+select the Rust groups. The same applies to contract documents and shared fixtures.
+Changes to shared Cargo inputs select all groups. Unknown paths select the full
+set of non-app groups. An unavailable base or an ambiguous workflow diff selects
+all checks. Only a ready PR that selected every non-app group can supply results
+for reuse on `main`. Reuse applies only to Linux jobs. Every CI run on `main`
+checks both Apple apps and runs the full macOS suite.
+
+- `portable` and `audit` run on every PR covered by this workflow. The portable job checks formatting, Node models, CI helpers, release versions and the bouncer brain fixtures on Linux.
+- `mac-app` checks the SwiftUI Debug build, ApassyMacKit and the Rust bridge. CI also verifies relinking on `main`, in manual runs, and on a PR that changes how Rust and Xcode connect. On `main` and manual runs it builds the Release app in `release-binaries`.
+- `ios-build` runs the model and bridge tests and compiles the iPhone app and its extensions. Only manual runs with `ios_ui` or `ios_scenes` build and run the UI tests. See [Simulator coverage](xcode-cloud.md#github-actions).
+- On a ready PR, `macos` runs the selected native checks in `scripts/ci-macos-pr.sh`. They build without the feature `desktop`, the egui window that the Mac app no longer ships, so every test that needs that feature runs on macOS on `main` only. Linux runs the portable ones on each PR. On `main` and manual runs it checks the native Swift helper, Clippy, Rust configurations, vault doc tests, the Apple Watch core, the Mac C interface and the macOS sandbox fixture.
 - `linux` (`ubuntu-24.04`): Clippy with all features, Clippy for the relay and the iPhone vault core, `cargo test --features vault --doc`, the Python fixture tests, and the rule packs and provider files two times: with the JSON Schemas in `packs/schema/`, and with `apassy-packs validate`.
-- `relay (1)` and `relay (2)` (`ubuntu-24.04`): one half each of `cargo nextest run --profile ci -p apassy-relay -p apassy-core --partition slice:K/2`; `relay (1)` also runs the doc tests of both crates and `crates/apassy-relay/scripts/e2e.sh`.
-- `tests (OS, K)`, four groups on `ubuntu-24.04` and two on `macos-15`: `cargo nextest run --profile ci --offline --locked --all-features --all-targets --partition slice:K+1/N`.
-- `extension` (`macos-15`): the extension Node models and the Playwright tests in Helium.
-- `relay-worker`, `audit` (`cargo audit`), `reuse-pr`, and, on a push to `main` only, `release-binaries`.
+- `relay-build` compiles the relay and iPhone core tests once for `relay (1)` and `relay (2)`. It also runs their doc tests, the app crate tests and `crates/apassy-relay/scripts/e2e.sh`.
+- `test-build-linux` compiles the root package's tests once with all features and targets. Four Linux groups run the archive. On `main` and manual runs, `test-build-macos` builds the corresponding macOS archive for two groups. Add new native cases to the PR selection when they need pre-merge coverage.
+- `extension` checks the extension's Node models on Ubuntu when selected, including on drafts.
+- `extension-browser` runs the Playwright tests in Helium on macOS on pushes to `main` and manual runs. To capture the popup and field panel, select `extension_screenshots` in a manual run.
+- `relay-worker`, `audit` (`cargo audit`), `reuse-pr`, and, on pushes to `main` or manual runs, `release-binaries`.
 
-Each command runs after `cargo fetch --locked`, with `--offline --locked`. `scripts/ci-install-nextest.sh` installs the pinned cargo-nextest. The nextest settings, the `ci` profile, and the `serial` test group are in `.config/nextest.toml`.
+Archive builds use `cargo fetch --locked` followed by `cargo nextest archive --offline --locked`.
+Each test runner checks the commit, platform, checkout path, suite and nextest version before
+running its slice. The Linux isolation and vault checks keep their separate environment setup.
+`scripts/ci-install-nextest.sh` installs the pinned cargo-nextest. The nextest settings, the `ci` profile, and the `serial` test group are in `.config/nextest.toml`.
 
 The `audit` job runs `python3 scripts/check_zbus.py` (Python 3.11 or later)
 and `cargo audit` (0.22.2) from the repository root. The latter reads
