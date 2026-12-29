@@ -147,11 +147,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('permissions: {}\n', text)
         self.assertNotIn('secrets.', text)
 
-    def test_a_draft_uses_no_macos_test_jobs(self):
+    def test_a_draft_uses_no_macos_rust_jobs(self):
         text = (ROOT / '.github/workflows/ci.yml').read_text()
-        for name in ['extension', 'macos']:
-            body = text.split(f'\n  {name}:\n')[1].split('    steps:\n')[0]
-            self.assertIn('&& !github.event.pull_request.draft\n', body)
+        def header(name):
+            return text.split(f'\n  {name}:\n')[1].split('    steps:\n')[0]
+
+        self.assertIn('&& !github.event.pull_request.draft &&\n', header('macos'))
+        # No pull request builds the macOS test archive, draft or ready.
+        self.assertIn("    if: always() && !cancelled() && github.event_name != 'pull_request'\n",
+                      header('test-build-macos'))
+        # Without its build, tests-macos does not run.
+        self.assertIn("&& needs.test-build-macos.result == 'success'\n", header('tests-macos'))
+        self.assertIn("github.event_name != 'pull_request'", header('extension-browser'))
+        self.assertIn('runs-on: ubuntu-24.04', header('extension'))
+        for name in ('test-build-linux', 'tests'):
+            self.assertIn('runs-on: ubuntu-24.04', header(name))
+            self.assertNotIn('pull_request.draft', header(name))
 
 
 if __name__ == '__main__':

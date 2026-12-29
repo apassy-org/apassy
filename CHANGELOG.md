@@ -13,6 +13,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 - **Agents › Remote:** while Apassy Connect gets a certificate for this Mac, the page now says so.
 
+### Security
+
+- **Linux:** Apassy keeps detecting screen locks and sleep after D-Bus messages with unfamiliar header fields or flags.
+
 ## [0.5.30] - 2026-12-24
 
 ### Added

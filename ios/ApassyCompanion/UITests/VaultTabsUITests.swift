@@ -1,10 +1,9 @@
 import XCTest
 
-/// The tabs of the vault, in the Simulator with the synthetic preview vault (the launch arguments
-/// of ios/README.md; no real vault, Mac, or relay).
+/// What the two suites of this file share.
 @MainActor
-final class VaultTabsUITests: XCTestCase {
-    private func launch(_ arguments: [String]) -> XCUIApplication {
+extension XCTestCase {
+    fileprivate func launch(_ arguments: [String]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments =
@@ -13,6 +12,19 @@ final class VaultTabsUITests: XCTestCase {
         return app
     }
 
+    /// The row of a Mac with a current report. Of the two Macs named "MacBook Pro" only one has one.
+    fileprivate func currentMac(_ app: XCUIApplication, _ mac: String) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(
+                format: "label CONTAINS %@ AND label CONTAINS %@ AND NOT (label CONTAINS %@)", mac, "automatic", "Outdated")
+        ).firstMatch
+    }
+}
+
+/// The tabs of the vault, in the Simulator with the synthetic preview vault (the launch arguments
+/// of ios/README.md; no real vault, Mac, or relay).
+@MainActor
+final class VaultTabsUITests: XCTestCase {
     func testNewLoginKeepsDraftUntilExplicitDiscard() throws {
         let app = launch(["-ApassyOpen", "vault"])
         let add = app.buttons["New Credential"]
@@ -141,16 +153,6 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(field.isHittable)
         field.tap()
         field.typeText(text)
-    }
-
-    /// An iPhone with an iCloud vault and nothing connected: Agents says where the agents are and
-    /// offers to connect, never "when the Mac is connected".
-    func testAgentAccessSaysWhereTheAgentsAre() {
-        let app = launch(["-ApassyOpen", "agents"])
-        XCTAssertTrue(app.staticTexts["Agents run on your Mac"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.staticTexts["Available when the Mac is connected"].exists)
-        // The feed and connection state load independently; wait for the actionable state.
-        XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 10))
     }
 
     /// Four tabs. Search is a tab, and a field that a pull shows above the library; Requests and Agents
@@ -301,10 +303,7 @@ final class VaultTabsUITests: XCTestCase {
         let app = launch(["-ApassyOpen", "decisions"])
         XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 15))
         let off = app.staticTexts["Requests are off for Personal"].waitForExistence(timeout: 5)
-        let shot = XCTAttachment(screenshot: app.screenshot())
-        shot.name = "history-off"
-        shot.lifetime = .keepAlways
-        add(shot)
+        keepScreenshot(app, "history-off")
         XCTAssertTrue(off)
         XCTAssertFalse(app.staticTexts["Personal is locked"].exists)
     }
@@ -459,25 +458,6 @@ final class VaultTabsUITests: XCTestCase {
 
     private func captureHeader(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }
 
-    func testSettingsReachesAgentAccessAndRevocation() {
-        let app = launch(["-ApassyOpen", "vault", "-ApassyPreviewAgents", "list"])
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.tabBars.buttons["Agents"].exists)
-        app.buttons["Settings"].tap()
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Agent Access")).firstMatch
-            .tap()
-        XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
-        openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
-        let remove = app.buttons["Remove Only: Deploy key"]
-        XCTAssertTrue(remove.waitForExistence(timeout: 5))
-        for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
-        remove.tap()
-        let confirm = app.alerts.firstMatch.buttons["Remove"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
-        confirm.tap()
-        XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
-    }
-
     /// A vault whose questions are not open shows one row with Unlock; its passphrase opens its
     /// questions, and the vault on screen stays.
     func testLockedVaultOpensItsQuestions() {
@@ -501,13 +481,39 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(family.firstMatch.exists)
         XCTAssertFalse(app.buttons["Unlock Family"].exists)
     }
+}
 
-    /// The row of a Mac with a current report. Of the two Macs named "MacBook Pro" only one has one.
-    private func currentMac(_ app: XCUIApplication, _ mac: String) -> XCUIElement {
-        app.buttons.matching(
-            NSPredicate(
-                format: "label CONTAINS %@ AND label CONTAINS %@ AND NOT (label CONTAINS %@)", mac, "automatic", "Outdated")
-        ).firstMatch
+/// The agents and their Macs, with the synthetic feeds of `-ApassyPreviewAgents`. A suite of its own:
+/// parallel testing gives a whole class to one Simulator, so a long class at the end leaves the other idle.
+@MainActor
+final class AgentsUITests: XCTestCase {
+    /// An iPhone with an iCloud vault and nothing connected: Agents says where the agents are and
+    /// offers to connect, never "when the Mac is connected".
+    func testAgentAccessSaysWhereTheAgentsAre() {
+        let app = launch(["-ApassyOpen", "agents"])
+        XCTAssertTrue(app.staticTexts["Agents run on your Mac"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.staticTexts["Available when the Mac is connected"].exists)
+        // The feed and connection state load independently; wait for the actionable state.
+        XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 10))
+    }
+
+    func testSettingsReachesAgentAccessAndRevocation() {
+        let app = launch(["-ApassyOpen", "vault", "-ApassyPreviewAgents", "list"])
+        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.tabBars.buttons["Agents"].exists)
+        app.buttons["Settings"].tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Agent Access")).firstMatch
+            .tap()
+        XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
+        openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
+        let remove = app.buttons["Remove Only: Deploy key"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
+        remove.tap()
+        let confirm = app.alerts.firstMatch.buttons["Remove"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
     }
 
     /// From the list of Macs to the page of one Mac, and to one of its agents, by name.
@@ -538,7 +544,7 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertFalse(outdated.label.contains("automatic"), "An old report shows no current counts")
         XCTAssertFalse(app.row("Claude Code").exists, "The agents are on the page of their Mac")
         XCTAssertFalse(app.staticTexts["Agents run on your Mac"].exists)
-        captureHeader(app, "agents-macs")
+        keepScreenshot(app, "agents-macs")
 
         openAgent(app, mac: "Mac mini", agent: "Claude Code")
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 5))

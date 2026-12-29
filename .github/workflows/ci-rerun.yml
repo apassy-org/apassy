@@ -10,7 +10,7 @@ on:
   # The end of an automatic rerun may not start a workflow_run event, because the
   # token of a workflow started that rerun. The schedule finds these runs.
   schedule:
-    - cron: "7,27,47 * * * *"
+    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -21,7 +21,12 @@ concurrency:
 
 jobs:
   rerun:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    # A run whose only problem is a job without a runner can end as failure or cancelled.
+    # The script tells it from a run that a person or a newer commit cancelled.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
