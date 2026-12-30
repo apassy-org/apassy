@@ -243,17 +243,18 @@ impl Core {
         state.watch_contacts.insert(vault, now());
     }
 
-    /// Take the watch that was turned off out of each team that this iPhone can reach, now. Best
+    /// Take each watch that was turned off out of each team that this iPhone can reach, now. Best
     /// effort, and no confirmation: each Mac does it too, and only its signed word counts.
     fn watch_leave(&self) {
         let Some(account) = self.account_known() else {
             return;
         };
         let Ok(numbers) = self.with_vault(|vault| {
-            Ok(match pending_removal(vault)? {
-                Some(key) => revoked_numbers(vault, &account, &key)?,
-                None => BTreeMap::new(),
-            })
+            let mut numbers = Vec::new();
+            for key in pending_removal(vault)? {
+                numbers.extend(revoked_numbers(vault, &account, &key)?);
+            }
+            Ok(numbers)
         }) else {
             return;
         };
@@ -269,9 +270,11 @@ impl Core {
             .filter(|(slot, context)| {
                 mac_queues::vault_of(slot) == id && !context.keys.is_removed()
             })
-            .filter_map(|(_, context)| {
-                let number = numbers.get(&context.keys.team_id)?;
-                Some((Arc::clone(&context.member), *number))
+            .flat_map(|(_, context)| {
+                numbers
+                    .iter()
+                    .filter(|(team, _)| *team == context.keys.team_id)
+                    .map(|(_, number)| (Arc::clone(&context.member), *number))
             })
             .collect();
         // At the same time: a Mac that is away holds back no other.

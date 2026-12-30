@@ -2,6 +2,7 @@
 //! the records go between them with a real merge.
 
 use super::*;
+use crate::relay::requests::watch::{REMOVED_PREFIX, SWITCH_PREFIX};
 use crate::vault::SyncScope;
 
 const BOOK_TEAM: &str = "t_bookqueue2";
@@ -222,10 +223,7 @@ impl Owner {
         }
         assert_eq!(self.mac_allows(NOW), 0, "{what}");
         for key in [&watch.sign, &watch.answer] {
-            assert!(
-                self.mac.trusted_key_removed(key.public_key()).unwrap(),
-                "{what}"
-            );
+            assert!(self.mac.key_revoked(key.public_key()).unwrap(), "{what}");
         }
         let fresh = key();
         for (sign, answer) in [(&watch.sign, &fresh), (&fresh, &watch.answer)] {
@@ -454,9 +452,130 @@ fn the_iphone_checks_the_signature_before_it_writes() {
     assert!(prepare_grant(&o.phone, &o.known, &watch.offer, NOW).is_err());
 }
 
-/// A Mac that does not know grants, or gets one too late, has the ordinary ask for the click.
+/// The records of an ask as the version before the switch reads them (1d9268e18): every field, and
+/// no other one.
+mod earlier {
+    use super::TrustedDeviceKind;
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Signed {
+        pub v: u8,
+        pub body: String,
+        pub account_key: String,
+        pub signature: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct AskBody {
+        pub v: u8,
+        pub vault_id: String,
+        pub account_id: String,
+        pub origin: String,
+        pub offer: SignedOffer,
+        pub at: u64,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SignedOffer {
+        pub offer: String,
+        pub key_signature: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OfferBody {
+        pub v: u8,
+        pub kind: TrustedDeviceKind,
+        pub name: String,
+        pub sign_key: String,
+        pub answer_key: Option<String>,
+        pub at: u64,
+    }
+
+    /// The prefixes of the records that it lists or reads by name.
+    pub const PREFIXES: [&str; 4] = [
+        "requests-ask-v1:",
+        "requests-device-v1:",
+        "requests-mac-v1:",
+        "requests-off-v1:",
+    ];
+}
+
+/// An earlier version of the Mac gets exactly the ask that it knows: its strict decoders read it,
+/// both signatures hold, and the grant and the switch are under names that it never reads.
 #[test]
 fn watch_grant_ignored_without_support() {
+    let mut o = owner();
+    let watch = Watch::new();
+    let names = |vault: &Vault| -> BTreeSet<String> {
+        let all = vault.requests_records("requests-r").unwrap();
+        let mut out: BTreeSet<String> = all
+            .into_iter()
+            .map(|(id, _)| format!("requests-r{id}"))
+            .collect();
+        for prefix in [
+            ASK_PREFIX,
+            GRANT_PREFIX,
+            SWITCH_PREFIX,
+            REMOVED_PREFIX,
+            MAC_PREFIX,
+        ] {
+            let all = vault.requests_records(prefix).unwrap();
+            out.extend(all.into_iter().map(|(id, _)| format!("{prefix}{id}")));
+        }
+        out
+    };
+    let before = names(&o.mac);
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    let after = names(&o.mac);
+    let new: Vec<&String> = after.difference(&before).collect();
+    let known: Vec<&&String> = new
+        .iter()
+        .filter(|name| {
+            earlier::PREFIXES
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    let ask = format!("{ASK_PREFIX}{}", watch.id());
+    assert_eq!(new.len(), 3, "the ask, the grant, and the switch: {new:?}");
+    assert_eq!(known, [&&ask], "only the ask has a name that it reads");
+
+    let value = o.mac.read_vault_secret(&ask).unwrap().unwrap();
+    let signed: earlier::Signed = serde_json::from_slice(&value).unwrap();
+    let body: earlier::AskBody = serde_json::from_str(&signed.body).unwrap();
+    let offer: earlier::OfferBody = serde_json::from_str(&body.offer.offer).unwrap();
+    let bytes = |text: &str| decode_b64u(text).unwrap();
+    assert!(verify_signature(
+        &bytes(&signed.account_key),
+        format!("{REQUESTS_TAG}\0ask\0{}", signed.body).as_bytes(),
+        &bytes(&signed.signature),
+    ));
+    assert!(verify_signature(
+        watch.sign.public_key(),
+        format!("{KEY_TAG}\0offer\0{}", body.offer.offer).as_bytes(),
+        &bytes(&body.offer.key_signature),
+    ));
+    assert_eq!((signed.v, body.v, offer.v), (1, 1, 1));
+    assert_eq!((body.at, offer.at), (NOW, NOW));
+    assert_eq!(body.vault_id, o.mac.sync_identity().unwrap().vault_id);
+    assert_eq!(
+        (body.account_id, body.origin),
+        (ACCOUNT.into(), ORIGIN.into())
+    );
+    assert_eq!(offer.kind, TrustedDeviceKind::Watch);
+    assert_eq!(offer.name, "Synthetic Watch");
+    assert_eq!(bytes(&offer.sign_key), watch.sign.public_key());
+    assert_eq!(bytes(&offer.answer_key.unwrap()), watch.answer.public_key());
+}
+
+/// A grant that is damaged, ended, or too late leaves the ordinary ask for the click.
+#[test]
+fn a_damaged_or_late_grant_leaves_the_click() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
@@ -694,18 +813,67 @@ fn watch_stale_attempt_never_counts() {
     assert_eq!(o.state(None), SwitchState::Removing);
     o.to_phone();
     assert_eq!(o.state(None), SwitchState::Removing, "an old confirmation");
+}
 
-    // A refused ask takes its grant along: the same ask again needs the click.
+/// A refused or cancelled ask spends its grant for good: the old ask and the old grant together, as
+/// new writes in the ten minutes, allow nothing, also not with a click.
+#[test]
+fn a_refused_or_cancelled_watch_spends_its_grant() {
+    for cancelled in [false, true] {
+        for clicked_twice in [false, true] {
+            let what = format!("cancelled {cancelled}, twice {clicked_twice}");
+            let mut o = owner();
+            let watch = Watch::new();
+            o.turn_on(&watch, NOW).unwrap();
+            let names = [
+                format!("{ASK_PREFIX}{}", watch.id()),
+                format!("{GRANT_PREFIX}{}", watch.id()),
+            ];
+            let old: Vec<(String, Vec<u8>)> = names
+                .iter()
+                .map(|name| {
+                    let value = o.phone.read_vault_secret(name).unwrap().unwrap();
+                    (name.clone(), value.to_vec())
+                })
+                .collect();
+            o.to_mac();
+            assert_eq!(open_asks(&o.mac, &o.known, NOW).unwrap().len(), 1);
+            if cancelled {
+                let own = o.phone_signer.public_key().to_vec();
+                let offer = watch.offer.open(NOW).unwrap();
+                assert!(cancel_watch_ask(&mut o.phone, &o.known, &own, &offer, NOW).unwrap());
+                o.to_mac();
+            } else {
+                close_ask(&mut o.mac, &watch.id()).unwrap();
+            }
+            if clicked_twice {
+                close_ask(&mut o.mac, &watch.id()).unwrap();
+            }
+            o.mac.write_requests_records(&old).unwrap();
+            assert_eq!(o.mac_allows(NOW + 60), 0, "{what}");
+            assert!(
+                open_asks(&o.mac, &o.known, NOW).unwrap().is_empty(),
+                "{what}"
+            );
+            o.assert_ended_on_the_mac(&watch, &what);
+            // The iPhone waits for the word of the Mac, and then it says what happened.
+            o.to_phone();
+            assert_eq!(o.state(None), SwitchState::Refused, "{what}");
+            assert!(o.turn_on(&Watch::new(), NOW).is_ok(), "{what}");
+        }
+    }
+
+    // A refused ask of a watch that is allowed already ends nothing of it.
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
-    close_ask(&mut o.mac, &watch.id()).unwrap();
     let ask = format!("{ASK_PREFIX}{}", watch.id());
     let value = o.phone.read_vault_secret(&ask).unwrap().unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
     o.mac.write_requests_record(&ask, &value).unwrap();
-    assert_eq!(open_asks(&o.mac, &o.known, NOW).unwrap().len(), 1);
-    assert_eq!(o.mac_allows(NOW), 0);
+    close_ask(&mut o.mac, &watch.id()).unwrap();
+    assert!(!o.mac.key_revoked(watch.sign.public_key()).unwrap());
 }
 
 /// "Off" waits for the Mac with the requests and for each other Mac with its own queue.
@@ -808,6 +976,280 @@ fn watch_off_needs_every_confirmation() {
     assert_eq!(view(&mut o).state, SwitchState::Off);
 }
 
+/// A Mac that asks through the questions team and has no queue of its own: the relay still gives it
+/// an old Allow once of the watch. The iPhone never says "off" before that Mac has the revoke.
+#[test]
+fn off_waits_for_a_mac_without_a_queue() {
+    use crate::broker::access_once::{RemoteAccessAnswer, tests as access};
+    use crate::questions::access_request::Choice;
+
+    let mut o = owner();
+    let watch = Watch::new();
+    let book = second_mac(&mut o.mac, 3);
+    o.known.known.push(book.signer.public_key().to_vec());
+    o.to_phone();
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+    o.to_phone();
+    let copy = o.copy_of_mac();
+    let (mut laptop, _) =
+        Vault::adopt_sync_copy(&copy, &o.dir.path().join("book.db"), PASS).unwrap();
+    laptop.unlock(PASS).unwrap();
+    open_as(&mut laptop, &book.key, 3);
+    assert_eq!(own_queue(&laptop).unwrap().map(|_| ()), None);
+
+    // It has an open request, and the watch allowed it. The relay keeps the answer.
+    let (item, agent) = access::new_item(&mut laptop);
+    let id = access::new_request(&mut laptop, o.dir.path(), item, agent);
+    let uuid = Owner::row(&laptop, &watch).unwrap().uuid;
+    let allow = access::signed(&laptop, id, &uuid, Choice::AllowOnce, &watch.answer);
+
+    o.turn_off(&watch);
+    o.to_mac();
+    o.mac_cleans();
+    o.to_phone();
+    let view = |o: &mut Owner| watch_switch(&mut o.phone, &o.known, None, NOW).unwrap();
+    // The race: this Mac did not sync, so the answer still counts there, and "off" would be wrong.
+    assert!(RemoteAccessAnswer::verify(&laptop, id, allow.clone(), 7).is_ok());
+    let now = view(&mut o);
+    assert_eq!(now.state, SwitchState::Removing);
+    assert_eq!(now.waits_for, ["Synthetic MacBook"]);
+
+    let copy = o.copy_of_phone();
+    laptop.merge_from(&copy, &SyncScope::vault()).unwrap();
+    assert!(RemoteAccessAnswer::verify(&laptop, id, allow.clone(), 7).is_err());
+    // The merge brought the removed row too; with the row still live it would say nothing.
+    let said = |laptop: &mut Vault, signer: &AccountSigner| {
+        confirm_without_queue(laptop, &o.known, signer, NOW).unwrap()
+    };
+    assert!(!said(&mut laptop, &signer()), "no device of the account");
+    assert!(said(&mut laptop, &book.signer));
+    assert!(!said(&mut laptop, &book.signer), "once is enough");
+    assert!(RemoteAccessAnswer::verify(&laptop, id, allow, 7).is_err());
+    assert_eq!(view(&mut o).state, SwitchState::Removing);
+    let copy = o.copy_of(&mut laptop);
+    o.phone.merge_from(&copy, &SyncScope::vault()).unwrap();
+    assert_eq!(view(&mut o).state, SwitchState::Off);
+}
+
+/// The word without a node counts neither for the Mac that holds the requests nor for a queue, and a
+/// Mac that cannot say it holds "off" back until the owner removes it.
+#[test]
+fn a_word_without_a_node_is_not_enough_for_a_mac_with_a_team() {
+    let mut o = owner();
+    let watch = Watch::new();
+    let book = second_mac(&mut o.mac, 3);
+    o.to_phone();
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+    o.turn_off(&watch);
+    o.to_mac();
+    assert!(
+        !confirm_without_queue(&mut o.mac, &o.known, &o.mini, NOW).unwrap(),
+        "the Mac of the route reads its node"
+    );
+    o.mac.remove_revoked_watches().unwrap();
+    let revoked = [sha256_hex(watch.sign.public_key())];
+    crate::relay::requests::watch::write_removals(
+        &mut o.mac,
+        &o.known,
+        &o.mini,
+        (&o.mac_member, false),
+        &revoked,
+        NOW,
+    )
+    .unwrap();
+    o.to_phone();
+    let waits = |o: &mut Owner| {
+        let view = watch_switch(&mut o.phone, &o.known, None, NOW).unwrap();
+        (view.state, view.waits_for.len())
+    };
+    assert_eq!(waits(&mut o), (SwitchState::Removing, 2));
+    // With the list of its node it counts, and the other Mac, which has no account here, does not.
+    o.mac_cleans();
+    o.to_phone();
+    assert_eq!(waits(&mut o), (SwitchState::Removing, 1));
+    o.mac.remove_trusted_device(&book.uuid).unwrap();
+    o.to_phone();
+    assert_eq!(waits(&mut o), (SwitchState::Off, 0));
+}
+
+/// A removal goes on when the iPhone that started it is not trusted any more, or is trusted again as
+/// a new device.
+#[test]
+fn an_unfinished_removal_outlives_the_row_of_the_iphone() {
+    let mut o = owner();
+    let watch = Watch::new();
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+    o.to_phone();
+    let switch = format!("{SWITCH_PREFIX}{}", o.phone_uuid);
+    let on = o.phone.read_vault_secret(&switch).unwrap().unwrap();
+    o.turn_off(&watch);
+    // An older copy of the switch as a newer write: the revoke wins.
+    o.phone.write_requests_record(&switch, &on).unwrap();
+    let removing = |o: &mut Owner, what: &str| {
+        for report in [None, Some(watch.report(true)), Some(no_keys())] {
+            assert_eq!(o.state(report.as_ref()), SwitchState::Removing, "{what}");
+        }
+        assert_eq!(
+            pending_removal(&o.phone).unwrap(),
+            [watch.sign.public_key().to_vec()],
+            "{what}"
+        );
+        let numbers = revoked_numbers(&o.phone, &o.known, watch.sign.public_key()).unwrap();
+        assert_eq!(numbers.get(TEAM), Some(&7), "{what}");
+    };
+    removing(&mut o, "on came back");
+
+    let old = o.phone_uuid.clone();
+    o.phone.remove_trusted_device(&old).unwrap();
+    removing(&mut o, "no row of this iPhone");
+
+    // The Mac allows the iPhone again, with new keys and a new row.
+    let (phone_key, phone_answer) = (key(), key());
+    let offer = iphone(&phone_key, &phone_answer).open(NOW).unwrap();
+    let uuid = allow(&mut o.phone, &offer, TEAM, 9);
+    let account_key = o.phone_signer.public_key().to_vec();
+    link_device(&mut o.phone, &o.known, &o.mini, &uuid, &account_key, NOW).unwrap();
+    open_as(&mut o.phone, &phone_key, 9);
+    o.phone_answer = phone_answer;
+    removing(&mut o, "a new row of this iPhone");
+    let next = Watch::new();
+    assert_eq!(
+        o.turn_on(&next, NOW).unwrap_err().kind(),
+        VaultErrorKind::AlreadyExists
+    );
+
+    o.to_mac();
+    o.mac_cleans();
+    o.to_phone();
+    assert_eq!(o.state(None), SwitchState::Off);
+    assert!(pending_removal(&o.phone).unwrap().is_empty());
+    o.turn_on(&next, NOW).unwrap();
+    assert_eq!(o.state(None), SwitchState::Asking);
+}
+
+/// A revoke says something about a watch only: with the key of an iPhone or a Mac in it, that device
+/// goes on, and nobody takes its number out of the relay.
+#[test]
+fn a_revoke_never_counts_for_an_iphone_or_a_mac() {
+    let mut o = owner();
+    let book = second_mac(&mut o.mac, 3);
+    o.to_phone();
+    let phone = o.mac.trusted_device(&o.phone_uuid).unwrap().unwrap();
+    let mac = o.mac.trusted_device(&book.uuid).unwrap().unwrap();
+    let phone_answer = o.phone_answer.public_key().to_vec();
+    for key in [&phone.sign_key, &phone_answer, &mac.sign_key] {
+        assert_eq!(
+            revoke_watch(&mut o.mac, key, NOW).unwrap_err().kind(),
+            VaultErrorKind::InvalidInput
+        );
+        assert!(o.mac.revoke_watch_keys(key, None, &[]).is_err());
+        assert!(!o.mac.key_revoked(key).unwrap());
+    }
+    // The records are there all the same, as another program with the open vault could write them.
+    for (at, key) in [&phone.sign_key, &phone_answer, &mac.sign_key]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("requests-revoke-v1:{}", sha256_hex(key));
+        o.mac.write_requests_record(&name, b"{}").unwrap();
+        let switch = serde_json::json!({
+            "v": 1, "on": false, "done": false, "seen": true, "sign_key": encode_b64u(key),
+            "answer_key": encode_b64u(&phone_answer), "name": "Other", "attempt": "", "at": NOW,
+        });
+        let name = format!("{SWITCH_PREFIX}other-{at}");
+        o.mac
+            .write_requests_record(&name, switch.to_string().as_bytes())
+            .unwrap();
+    }
+    assert!(o.mac.remove_revoked_watches().unwrap().is_empty());
+    for device in [&phone, &mac] {
+        let live = o.mac.answering_device(&device.uuid).unwrap();
+        assert_eq!(live.as_ref(), Some(device), "{}", device.name);
+        let numbers = revoked_numbers(&o.mac, &o.known, &device.sign_key).unwrap();
+        assert!(numbers.is_empty(), "{}", device.name);
+    }
+    assert_eq!(queue_recipients(&o.mac).unwrap().len(), 2);
+    assert!(pending_removal(&o.mac).unwrap().is_empty());
+    assert!(
+        removals_due(&o.mac, &o.known, &o.mac_member)
+            .unwrap()
+            .is_empty()
+    );
+    // The iPhone keeps its keys when its name changes, and it still turns a watch on and off.
+    let (name, kind) = ("Renamed", TrustedDeviceKind::Iphone);
+    let answer = Some(phone_answer.as_slice());
+    o.mac
+        .register_trusted_device(&phone.uuid, name, kind, &phone.sign_key, answer)
+        .unwrap();
+    o.to_phone();
+    let watch = Watch::new();
+    assert_eq!(o.state(None), SwitchState::Off);
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+
+    // A watch whose row names the answer key of the iPhone: only its own relay key ends.
+    let odd = key();
+    o.mac
+        .revoke_watch_keys(
+            odd.public_key(),
+            Some(o.mac_member.public_key.as_slice()),
+            &[],
+        )
+        .unwrap();
+    assert!(o.mac.key_revoked(odd.public_key()).unwrap());
+    assert!(!o.mac.key_revoked(&o.mac_member.public_key).unwrap());
+}
+
+/// Two Macs end the same watch before they sync, so each one makes a new question key. The next sync
+/// gives both the same one, and never the one that the watch had.
+#[test]
+fn two_macs_that_end_a_watch_agree_on_the_question_key() {
+    let mut o = owner();
+    let watch = Watch::new();
+    let book = second_mac(&mut o.mac, 3);
+    o.to_phone();
+    o.turn_on(&watch, NOW).unwrap();
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+    let copy = o.copy_of_mac();
+    let (mut laptop, _) =
+        Vault::adopt_sync_copy(&copy, &o.dir.path().join("book.db"), PASS).unwrap();
+    laptop.unlock(PASS).unwrap();
+    open_as(&mut laptop, &book.key, 3);
+    let key_of = |vault: &Vault| vault.question_key().unwrap().unwrap().key_id();
+    let old = key_of(&laptop);
+    assert_eq!(key_of(&o.mac), old);
+
+    o.turn_off(&watch);
+    let revoke = o.copy_of_phone();
+    for vault in [&mut o.mac, &mut laptop] {
+        vault.merge_from(&revoke, &SyncScope::vault()).unwrap();
+        assert_eq!(vault.remove_revoked_watches().unwrap().len(), 1);
+    }
+    assert_ne!(key_of(&o.mac), key_of(&laptop), "each one made its own");
+    let from_mac = o.copy_of_mac();
+    let from_laptop = o.copy_of(&mut laptop);
+    laptop.merge_from(&from_mac, &SyncScope::vault()).unwrap();
+    o.mac.merge_from(&from_laptop, &SyncScope::vault()).unwrap();
+    o.to_phone();
+    let now = key_of(&o.mac);
+    assert_eq!(key_of(&laptop), now);
+    assert_eq!(key_of(&o.phone), now);
+    assert_ne!(now, old);
+    // Nothing is left to do, so nobody makes another key.
+    for vault in [&mut o.mac, &mut laptop] {
+        assert!(vault.remove_revoked_watches().unwrap().is_empty());
+        assert_eq!(key_of(vault), now);
+    }
+}
+
 /// A confirmation counts only from its own Mac, for its own team and this key.
 #[test]
 fn a_removal_of_another_mac_team_or_key_confirms_nothing() {
@@ -889,9 +1331,38 @@ fn watch_identity_lifecycle() {
     let legacy = Watch::new();
     allow(&mut o.mac, &legacy.offer.open(NOW).unwrap(), TEAM, 7);
     o.to_phone();
-    assert_eq!(o.state(None), SwitchState::Off);
-    assert_eq!(o.state(Some(&legacy.report(false))), SwitchState::Off);
+    // It may answer requests, so without its word the switch says that, and never "off".
+    assert_eq!(o.state(None), SwitchState::Registered);
+    let without_vault = Some(legacy.report(false));
+    assert_eq!(o.state(without_vault.as_ref()), SwitchState::Registered);
     assert_eq!(o.state(Some(&legacy.report(true))), SwitchState::On);
+    let legacy_key = encode_b64u(legacy.sign.public_key());
+    let view = |o: &mut Owner, report: Option<&WatchReport>| {
+        watch_switch(&mut o.phone, &o.known, report, NOW).unwrap()
+    };
+    let shown = view(&mut o, None);
+    assert_eq!(shown.name.as_deref(), Some("Synthetic Watch"));
+    assert_eq!(shown.key.as_deref(), Some(legacy_key.as_str()));
+    assert!(shown.others.is_empty());
+    // The connected watch is surely another one: its switch is off, and the other one is named.
+    for other in [Watch::new().report(true), no_keys()] {
+        let shown = view(&mut o, Some(&other));
+        assert_eq!((shown.state, shown.key), (SwitchState::Off, None));
+        assert_eq!(
+            shown.others,
+            [OtherWatch {
+                name: "Synthetic Watch".to_owned(),
+                state: SwitchState::Registered,
+                key: Some(legacy_key.clone()),
+            }]
+        );
+    }
+    let legacy_uuid = Owner::row(&o.phone, &legacy).unwrap().uuid;
+    o.phone.set_requests_on(&legacy_uuid, false).unwrap();
+    assert_eq!(o.state(None), SwitchState::Paused);
+    let shown = view(&mut o, Some(&no_keys()));
+    assert_eq!(shown.others[0].state, SwitchState::Paused);
+    o.phone.set_requests_on(&legacy_uuid, true).unwrap();
     assert!(!look(&mut o, false, None, NOW));
     assert!(!look(&mut o, true, Some(&no_keys()), NOW + 9999));
     assert!(Owner::row(&o.phone, &legacy).is_some());
@@ -923,12 +1394,52 @@ fn the_switch_shows_what_a_mac_did() {
     assert!(o.turn_on(&watch, NOW).is_err());
     assert!(o.turn_on(&Watch::new(), NOW).is_ok());
 
+    // A refusal ends the keys, so it shows only after the word of the Mac.
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
     o.to_mac();
     close_ask(&mut o.mac, &watch.id()).unwrap();
     o.to_phone();
+    assert_eq!(o.state(None), SwitchState::Removing);
+    assert!(o.turn_on(&Watch::new(), NOW).is_err());
+    o.mac_cleans();
+    o.to_phone();
     assert_eq!(o.state(None), SwitchState::Refused);
     assert!(o.turn_on(&Watch::new(), NOW).is_ok());
+}
+
+/// The switch of this iPhone and an older watch at the same time: each has its own Off, and one that
+/// is not removed yet still shows.
+#[test]
+fn another_watch_is_never_hidden() {
+    let mut o = owner();
+    let legacy = Watch::new();
+    allow(&mut o.mac, &legacy.offer.open(NOW).unwrap(), TEAM, 8);
+    let watch = Watch::new();
+    o.to_phone();
+    o.turn_on(&watch, NOW).unwrap();
+    let view = |o: &mut Owner| {
+        let shown = watch_switch(&mut o.phone, &o.known, Some(&watch.report(true)), NOW).unwrap();
+        let others: Vec<SwitchState> = shown.others.iter().map(|other| other.state).collect();
+        (shown.state, others)
+    };
+    assert_eq!(
+        view(&mut o),
+        (SwitchState::Asking, vec![SwitchState::Registered])
+    );
+    o.to_mac();
+    assert_eq!(o.mac_allows(NOW), 1);
+    o.to_phone();
+    assert_eq!(
+        view(&mut o),
+        (SwitchState::On, vec![SwitchState::Registered])
+    );
+    // Off for the older one leaves this one on, and its own switch record stays as it is.
+    o.turn_off(&legacy);
+    assert_eq!(view(&mut o), (SwitchState::On, vec![SwitchState::Removing]));
+    o.to_mac();
+    o.mac_cleans();
+    o.to_phone();
+    assert_eq!(view(&mut o), (SwitchState::On, vec![]));
 }

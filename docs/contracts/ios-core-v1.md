@@ -1051,10 +1051,10 @@ Added 2026-12-27. Role `app` only. Contract: [connect-requests-v1](connect-reque
 | `requests_forward` | `request`: the request text of section 2.1 | `{"answer": "…"}`: the answer text of section 2.1 |
 | `requests_watch_grant` | the `offer` of a watch with new keys | `{"body", "message", "expires_at", "watch", "mac"}`: `message` (b64u) is the exact text for the answer key of this iPhone, `watch` and `mac` are the names for the prompt. Nothing is written |
 | `requests_watch_on` | `offer`, `body` as it came, `signature` (b64u, DER) | `{}`: the ask, its grant, and the switch are in the vault. Sync next |
-| `requests_watch_off` | `key`: the one of `requests_watch_state` | `{}`: the keys of the watch are ended for good. Sync next |
-| `requests_watch_leave` | none | `{}`: this iPhone tried to take the watch that is off out of each Mac that answers |
+| `requests_watch_off` | `key`: the one of `requests_watch_state`, or of one of its `others` | `{}`: the keys of the watch are ended for good. Sync next. `invalid_input`: the key is of an iPhone or a Mac |
+| `requests_watch_leave` | none | `{}`: this iPhone tried to take each watch that is off and not removed yet out of each Mac that answers |
 | `requests_watch_seen` | `paired`, and `report`: `{"identity", "connected"}` or none | `{"ended": true\|false}`: `true` when this call ended the watch of this switch. Sync next |
-| `requests_watch_state` | `report` as above, or none | `{"state", "waits_for", "name", "key", "unavailable", "last_contact"}` (below) |
+| `requests_watch_state` | `report` as above, or none | `{"state", "waits_for", "others", "name", "key", "unavailable", "last_contact"}` (below) |
 
 ```json
 {"state": "waiting", "waiting_for": "approval", "paired": false, "movable": false, "asked": true}
@@ -1084,14 +1084,18 @@ watch to ask for `requests_watch_handoff` again. It makes no relay call, and say
 
 - The app asks for a fresh Face ID for the signature of `message`, outside the Face ID window. The core checks the
   signature with the answer key of its own row before it writes. Errors: `invalid_input` (another text or
-  signature), `expired`, `already_exists` (the keys are not new, or an earlier watch is not off yet), and
+  signature), `expired`, `already_exists` (the keys are not new, or a watch is not off yet), and
   `not_enabled` (the requests of this iPhone do not come from a Mac of the account).
 - `identity` is the hex SHA-256 of the relay key of the paired watch, and `""` for a watch without keys. **No
   field** means that the watch does not say it (an earlier version): that ends nothing, and is never `on`. Give
   `paired` only from an activated session.
 - `state` is `off`, `asking`, `allowed`, `on`, `paused` (turned off on a Mac), `away` (another watch or none is
-  connected), `removing`, `refused`, or `removed` (by a Mac). `waits_for` has the names of the Macs that did not
+  connected), `registered` (a watch may answer, and the connected watch did not confirm that it is that one),
+  `removing`, `refused`, or `removed` (by a Mac). `waits_for` has the names of the Macs that did not
   confirm the removal. `key` is null when there is nothing to turn off.
+- `others` has `{"name", "state", "key"}` for each other watch that is allowed (`registered` or `paused`) or not
+  removed yet (`removing`, with a null `key`). Show it also with `off`: `off` is only about the connected watch.
+  A removal shows also when this iPhone has no row or a new one.
 - `unavailable` is null, `local_vault`, `no_account`, `not_on`, `hosted`, or `self_hosted`.
 - `last_contact` is the time (seconds since 1970) of the last successful answer of a Mac that `requests_forward`
   gave for the watch, in this process. Null: not checked. `on` says nothing about it.

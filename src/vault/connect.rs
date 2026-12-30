@@ -155,6 +155,12 @@ impl Vault {
                     .answer_key
                     .as_ref()
                     .is_some_and(|k| super::trusted_device::key_removed(&tx, k).unwrap_or(true))
+                || super::requests::watch_keys_revoked(
+                    &tx,
+                    device.kind,
+                    &device.sign_key,
+                    device.answer_key.as_deref(),
+                )?
             {
                 return Err(invalid());
             }

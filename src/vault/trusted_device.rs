@@ -591,7 +591,10 @@ pub(super) fn write_device(
     {
         return Err(err(VaultErrorKind::InvalidInput));
     }
-    if key_removed(conn, sign_key)? || answer_key.map_or(Ok(false), |key| key_removed(conn, key))? {
+    if key_removed(conn, sign_key)?
+        || answer_key.map_or(Ok(false), |key| key_removed(conn, key))?
+        || super::requests::watch_keys_revoked(conn, kind, sign_key, answer_key)?
+    {
         return Err(err(VaultErrorKind::AlreadyExists));
     }
     let existing: Option<(i64, Option<i64>)> = conn
@@ -687,8 +690,9 @@ fn change_relay_devices(
     Ok(true)
 }
 
-/// Whether `key` is the `sign_key` or the `answer_key` of a removed device, or a key that the
-/// owner revoked (connect-requests-v1 section 8.2), also before a Mac removed its row.
+/// Whether `key` is the `sign_key` or the `answer_key` of a removed device. A revoke
+/// (connect-requests-v1 section 8.2) is another thing, and it counts for a watch only
+/// ([`super::requests::watch_keys_revoked`]).
 pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
     let found: Option<i64> = conn
         .query_row(
@@ -699,7 +703,7 @@ pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
         )
         .optional()
         .map_err(storage)?;
-    Ok(found.is_some() || super::requests::key_revoked(conn, key)?)
+    Ok(found.is_some())
 }
 
 /// Mark the live device `uuid` removed, inside the caller's transaction: its row stays

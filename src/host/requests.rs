@@ -41,9 +41,9 @@ use crate::relay::membership::{
 use crate::relay::pairing::pairing_route;
 use crate::relay::requests::{
     Account, Ask, HereState, Offer, SignedOffer, WaitsFor, allow_ask, ask_key, asks_now,
-    cancel_ask, check_grant, close_ask, device_links, existing_device, here, link_device,
-    open_asks, own_queue, publish_queue, publish_removals, publish_route, queue_recipients,
-    read_route, removals_due, serves_own_queue, take_route, waits_for, write_ask,
+    cancel_ask, check_grant, close_ask, confirm_without_queue, device_links, existing_device, here,
+    link_device, open_asks, own_queue, publish_queue, publish_removals, publish_route,
+    queue_recipients, read_route, removals_due, serves_own_queue, take_route, waits_for, write_ask,
 };
 use crate::sync::{RelayCallError, RelayMember, RelayUrl, device_name, sha256_hex};
 use crate::vault::{
@@ -624,7 +624,8 @@ pub(super) struct Granted(Vec<Allow>);
 
 impl Granted {
     /// The asks with a valid grant for this Mac, which must hold the questions team on its node
-    /// already. Every other ask stays in the list for the owner's click.
+    /// already; the run looks again (`Start::node_target_for`). Every other ask stays
+    /// in the list for the owner's click.
     pub(super) fn find(host: &Host) -> Self {
         let asks = || -> Result<Vec<Ask>> {
             let node = host
@@ -1181,6 +1182,10 @@ pub(super) fn settle(
             }
             _ => false,
         };
+        // Without a queue of its own, this Mac still says that it refuses the revoked watches.
+        if let Some(signer) = account.signer() {
+            let _ = session.with(|vault| Ok(confirm_without_queue(vault, &known, &signer, now)?));
+        }
         return took || served;
     };
     if let Some(node) = &node {

@@ -292,6 +292,16 @@ struct NodePlan {
     check: bool,
 }
 
+impl NodePlan {
+    /// Whether this plan changes nothing about the questions team: `own`, the one on this Mac's
+    /// node now, is `team`, as it was when the plan was made.
+    fn keeps(&self, team: &str, own: Option<&RelayMembership>) -> bool {
+        !self.swap
+            && self.team.as_deref() == Some(team)
+            && own.is_some_and(|own| own.team_id == team)
+    }
+}
+
 fn hosted_url(url: &str) -> bool {
     on_hosted_relay(url)
         // The FFI integration tests use only an in-process relay on loopback.
@@ -594,6 +604,9 @@ impl Start {
 
     /// The team on this Mac's node for the owner action `action`, which covers the route
     /// too (`OwnerAction::AllowRequests`): a pairing without a code.
+    ///
+    /// The grant of an iPhone covers one watch in the team that is on this node now. It never makes
+    /// a team, and it never moves the requests: with another team, or none, nothing goes on.
     pub(super) fn node_target_for(
         &self,
         action: &OwnerAction,
@@ -605,11 +618,29 @@ impl Start {
         };
         let control = self.control.as_ref().ok_or_else(unavailable)?;
         let node = control.node().ok_or_else(unavailable)?;
+        let granted = match action {
+            OwnerAction::AllowWatchByGrant { team_id, .. } => Some(team_id.as_str()),
+            _ => None,
+        };
+        let same_team = |vault: &Vault| match granted {
+            Some(team) if !plan.keeps(team, node.own_questions_team(vault).as_ref()) => {
+                Err(Error::changed())
+            }
+            _ => Ok(()),
+        };
+        self.session.with(|vault| same_team(vault))?;
         node_way(&node, &self.session, cancel)?;
         let proof = check(&self.gate)?;
-        self.session
-            .with(|vault| checked(proof, action, cancel, vault).map(|_| ()))?;
-        self.team_on_node(plan, control, &node, cancel)
+        self.session.with(|vault| {
+            same_team(vault)?;
+            checked(proof, action, cancel, vault).map(|_| ())
+        })?;
+        if granted.is_none() {
+            return self.team_on_node(plan, control, &node, cancel);
+        }
+        let (hold, ready) = hold_ready(&self.session, control, &node, cancel)?;
+        self.session.with(|vault| same_team(vault))?;
+        ready.target(&self.session, control, &node, hold)
     }
 
     /// The questions team that the vault has before this step.
@@ -1554,5 +1585,38 @@ impl Worker {
             seed.apply();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grant of an iPhone stays in the team that is on the node: another team, none, a team that
+    /// went meanwhile, and a team that would move are all refused.
+    #[test]
+    fn a_grant_never_makes_or_moves_a_team() {
+        let plan = |team: Option<&str>, swap| NodePlan {
+            team: team.map(str::to_owned),
+            swap,
+            check: false,
+        };
+        let own = |team: &str| RelayMembership {
+            team_id: team.to_owned(),
+            relay_url: "https://100.64.0.7:8444".to_owned(),
+            device_id: 1,
+            public_key: vec![4],
+            key_pkcs8: Zeroizing::new(vec![1]),
+            purposes: BTreeSet::new(),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        };
+        assert!(plan(Some("t_a"), false).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(Some("t_a"), true).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(None, false).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(Some("t_a"), false).keeps("t_a", None));
+        assert!(!plan(Some("t_a"), false).keeps("t_a", Some(&own("t_b"))));
+        assert!(!plan(Some("t_b"), false).keeps("t_a", Some(&own("t_a"))));
     }
 }

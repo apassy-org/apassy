@@ -710,14 +710,22 @@ fn watch_registered_is_not_reachable() {
     let shown = state(&report);
     assert_eq!(shown["state"], "on", "{shown}");
     assert!(shown["last_contact"].is_null(), "{shown}");
-    // Another watch, one without a key, one that says nothing, and none.
+    let key = shown["key"].clone();
+    // Another watch, and one without a key: that watch is off, and this one is named.
     for other in [
         json!({"identity": "0".repeat(64), "connected": true}),
         json!({"identity": "", "connected": true}),
-        json!({"connected": true}),
-        Value::Null,
     ] {
-        assert_eq!(state(&other)["state"], "off", "{other}");
+        let shown = state(&other);
+        assert_eq!(shown["state"], "off", "{shown}");
+        let named = json!([{"name": "Test Watch", "state": "registered", "key": key}]);
+        assert_eq!(shown["others"], named, "{shown}");
+    }
+    // One that says nothing, and none: this one may still answer, so it is not off.
+    for silent in [json!({"connected": true}), Value::Null] {
+        let shown = state(&silent);
+        assert_eq!(shown["state"], "registered", "{shown}");
+        assert_eq!((&shown["key"], &shown["others"]), (&key, &json!([])));
     }
     // The owner did not turn it on here, so nothing ends it here.
     for paired in [true, false] {

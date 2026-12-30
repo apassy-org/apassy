@@ -38,8 +38,8 @@ write of a row wins. A row is never deleted; a closed one has the value `{"v":1,
 | `requests-off-v1:<device uuid>` | any device with the open vault | `{"v":1,"off":true\|false}` (section 9) |
 | `requests-grant-v1:<id>` | the iPhone that asks for its watch | the owner's Face ID for that ask (section 8.1) |
 | `requests-revoke-v1:<hex SHA-256 of a key>` | any device with the open vault | the end of a watch key (section 8.2) |
-| `requests-removed-v1:<hex SHA-256>` | each Mac that serves requests | the key is in its team no more (section 8.3) |
-| `requests-switch-v1:<device uuid>` | the iPhone | the watch that this iPhone turned on (section 8.4) |
+| `requests-removed-v1:<hex SHA-256>` | each Mac that asks | it has the revoke, and the key is in its team no more (section 8.3) |
+| `requests-switch-v1:<device uuid>` | the iPhone | the watch that this iPhone turned on, or a watch that it turned off (section 8.4) |
 
 A name has only lowercase letters, digits, `-`, and `:`, and at most 96 bytes. A value has at most 8 KiB,
 and one read selects the 256 newest records for a prefix and returns them in name order. A value that did not change is not
@@ -119,7 +119,8 @@ If step 6 fails, the transaction rolls back. A new device gains no trust, a pair
 previous settings and the ask stays open. Team enrollment in step 5 is separate. For a new device
 the Mac tries to undo that enrollment unless the vault now trusts the device with that number.
 
-`requests_refuse` closes the ask. It adds and removes nothing.
+`requests_refuse` closes the ask. It adds and removes no device. The refused ask of a watch with a grant also ends
+the keys of that watch (section 8.1).
 
 ### 5.1 The link to the account device
 
@@ -340,16 +341,22 @@ the record. All of these must be true:
 - the keys of the watch have no row, and were never removed or revoked. So a grant counts once.
 
 In any other case the grant does nothing: the ordinary ask waits for the owner's click, also on a Mac of an
-earlier version, which ignores the record. The end of an ask ends its grant.
+earlier version, which ignores the record.
+
+**A refused or cancelled ask spends its grant for good.** When no row has the keys of the watch, the step that
+closes the ask also ends both keys as in section 8.2. The old ask and the old grant together then allow
+nothing, also in the 10 minutes and with a click. The iPhone shows Removing until the Macs confirmed it, and
+then that the watch was not allowed. An ask without a grant (section 8) can be sent again with the same keys.
 
 The owner gate has an action of its own for this (`AllowWatchByGrant`). No prompt opens, an open owner window
 is not used, and none starts. The answer key gets no other right: an answer of the feed cannot allow a
 device. A grant does not turn on a setting of the Mac. It needs a questions team that is on the node of this
-Mac already. The Mac writes the Activity line `requests-watch-allow`.
+Mac already: the Mac checks that before the node step and after it, and a grant never makes a team or moves
+one. The Mac writes the Activity line `requests-watch-allow`.
 
 Every attempt has new keys. The core refuses an offer with keys that the vault saw before
-(`already_exists`), and refuses a new attempt while an earlier watch of this iPhone is allowed or not
-removed yet. The keys of an earlier attempt that nobody allowed are revoked with the new one.
+(`already_exists`), and refuses a new attempt while an earlier watch of this iPhone is allowed, or while any
+watch of the vault is not removed yet. The keys of an earlier attempt that nobody allowed are revoked with the new one.
 
 ### 8.2 The end of a watch
 
@@ -360,6 +367,10 @@ ends the key, and no write takes the end back.
 
 **Who may revoke:** each device with the open vault. The record has no signature. Such a device can already
 remove a row of the vault, and the worst that a wrong revoke does is that the owner turns the watch on again.
+
+**A revoke is about a watch only.** With the key of an iPhone or a Mac in it, the record says nothing about that
+device: its answers count, it stays in the relay, and no switch shows it. The core refuses to write one for the
+key of a live iPhone or Mac (`invalid_input`).
 
 From the moment that a Mac has the record:
 
@@ -377,31 +388,54 @@ The setting `requests-off-v1` of section 9 is a preference that can be turned on
 
 ### 8.3 When the watch is off
 
-A Mac that took a revoked key out reads the device list of its node again. When the key is not in it, the Mac
-writes `requests-removed-v1:<id>`; the `<id>` is the SHA-256 of its relay key and the hex SHA-256 of the
-revoked key. The body has `v`, `vault_id`, `account_id`, `origin`, `mac`, `mac_key`, `team_id`, `revoked`, and
-`at`. It has both signatures of a queue record (section 7.1), with the tag `removed`.
+A relay keeps the stored answers of a device that was removed. A Mac that did not sync the revoke yet can
+therefore still take an old Allow once, also after the watch left the relay. So **each Mac that asks** must say
+that it has the revoke.
+
+A Mac says it with `requests-removed-v1:<id>`; the `<id>` is the SHA-256 of its relay key and the hex SHA-256
+of the revoked key. The body has `v`, `vault_id`, `account_id`, `origin`, `mac`, `mac_key`, `team_id`, `listed`,
+`revoked`, and `at`. It has both signatures of a queue record (section 7.1), with the tag `removed`. A Mac
+writes it only when no row of the key is live in its own copy of the vault:
+
+- **with a team on its node** (the questions team, or its own queue), after it took the key out and read the
+  device list again without it: `listed` is `true`, and `team_id` is that team;
+- **without a queue of its own** (section 7.1), with the next tick after the sync: `listed` is `false`, and
+  `team_id` is the questions team. It reads no relay.
 
 The iPhone shows **Off** only when all of these are true. Until then it shows **Removing…**, also after a
 restart, offline, or while one Mac is away:
 
 - the revoke is there, and no row of the key is live;
-- the Mac of the route confirmed that the questions team has no number of the key any more;
-- each other live Mac with a valid queue record confirmed it for the team of that queue, and its queue record
-  does not name the key.
+- the Mac of the route confirmed it for the questions team, with `listed`;
+- each other live Mac with a valid queue record confirmed it for the team of that queue, with `listed`, and its
+  queue record does not name the key;
+- each other live Mac with a number in the questions team confirmed it, with or without `listed`.
 
-The confirmation names the key and the team, so it cannot be older than the revoke, and no clock is compared.
-A Mac that the owner removed from Requests holds nothing back. A Mac of an earlier version never confirms:
-update it, or remove it.
+While one of them is missing, the iPhone names it. The confirmation names the key, so it cannot be older than
+the revoke, and no clock is compared. A Mac that the owner removed from Requests holds nothing back. A Mac that
+cannot sign (an earlier version, or no Apassy Connect account) never confirms: update it, or remove it. A Mac
+without a number in the questions team is not asked, and its queue record does not count (section 7.1).
+
+A removal belongs to the vault and not to one iPhone. When the iPhone that started it is removed from
+Requests, or comes back as a new device, each iPhone with the vault still shows it and can take the watch out
+of the teams that it reaches.
 
 ### 8.4 The switch and the watch that it is about
 
 The switch record keeps the watch of the last attempt: its keys, its name, the attempt, whether it is on, and
-whether the removal finished. A second device that reads it gets no right from it.
+whether the removal finished. A second device that reads it gets no right from it. For the Off of a watch that
+no switch turned on, the record has the UUID of the row of that watch. A revoke of the key wins over a record
+that says on.
 
 The watch sends the hex SHA-256 of its relay key with its connection report. The switch is **On** only while
 the connected watch reports the key of a live row with a number in the questions team, and reports that it has
 the keys of the vault.
+
+**A watch that may answer never reads as Off.** When the connected watch says nothing of its key (an earlier
+version, or not started since), or has the key and no open vault, the state is **registered**: a watch is
+allowed, and this one did not confirm that it is the one. When the connected watch surely is another one, its
+own switch can be off, and the app names each other watch that is allowed or not removed yet, with an Off of
+its own. This needs no live row of the iPhone. Nothing ends or registers such a watch without the owner.
 
 A watch that was turned on here ends without the owner, as in section 8.2, when:
 
@@ -466,3 +500,7 @@ For a lost device, use both removal actions where applicable.
 - Each written record ends the open scoped access of the vault.
 - A Mac that has yet to sync a revoke may still accept an answer of the watch. The switch stays at Removing until
   that Mac confirmed it.
+- Two Macs that end the same watch before they sync each make a new question key. The next sync gives both the
+  newer one. Until then a device can fail to read a request of the other Mac, as after each removal of a device.
+  A request that is open at that time does not come again under the new key: answer it on its Mac, or
+  ask again.

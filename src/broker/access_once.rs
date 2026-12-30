@@ -653,7 +653,7 @@ pub fn dispatch_legacy(vault: &mut Vault, id: u64) -> WireResponse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::contracts::CredentialKind;
     use crate::relay::membership::{enable_questions, new_device_uuid};
@@ -678,6 +678,27 @@ mod tests {
     ) -> (Vault, u64, T) {
         let mut vault = Vault::create(&dir.path().join("a.db"), PASS).unwrap();
         vault.unlock(PASS).unwrap();
+        let (item, agent) = new_item(&mut vault);
+        let mac = DeviceKey::generate().unwrap();
+        vault
+            .set_relay_device(&RelayDevice {
+                relay_url: "https://relay.example.test".to_owned(),
+                team_id: TEAM.to_owned(),
+                device_id: 2,
+                public_key: mac.public_key().to_vec(),
+                key_pkcs8: mac.pkcs8().unwrap().clone(),
+                created_at: 0,
+                account_key: false,
+            })
+            .unwrap();
+        enable_questions(&mut vault, "Synthetic Mac").unwrap();
+        let made = devices(&mut vault);
+        let id = new_request(&mut vault, dir.path(), item, agent);
+        (vault, id, made)
+    }
+
+    /// A credential that a new agent may ask for: the item and the agent.
+    pub(crate) fn new_item(vault: &mut Vault) -> (u64, u64) {
         let item = vault
             .add(ItemDraft {
                 title: "API token".to_owned(),
@@ -702,29 +723,20 @@ mod tests {
             )
             .unwrap();
         vault.set_agent_sees_all(agent, true).unwrap();
-        let mac = DeviceKey::generate().unwrap();
-        vault
-            .set_relay_device(&RelayDevice {
-                relay_url: "https://relay.example.test".to_owned(),
-                team_id: TEAM.to_owned(),
-                device_id: 2,
-                public_key: mac.public_key().to_vec(),
-                key_pkcs8: mac.pkcs8().unwrap().clone(),
-                created_at: 0,
-                account_key: false,
-            })
-            .unwrap();
-        enable_questions(&mut vault, "Synthetic Mac").unwrap();
-        let made = devices(&mut vault);
+        (item, agent)
+    }
+
+    /// An open request of `agent` for `item` that offers Allow once, from the folder `cwd`.
+    pub(crate) fn new_request(vault: &mut Vault, cwd: &Path, item: u64, agent: u64) -> u64 {
         let summary = vault
             .list_agents()
             .unwrap()
             .into_iter()
             .find(|a| a.id == agent)
             .unwrap();
-        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let cwd = std::fs::canonicalize(cwd).unwrap();
         let response = create(
-            &mut vault,
+            vault,
             &summary,
             item,
             "Synthetic watch request",
@@ -739,7 +751,7 @@ mod tests {
         let record = vault.scoped_access_request(id).unwrap();
         assert!(record.card.card.valid_answers.contains(&Choice::AllowOnce));
         assert!(vault.access_record_live(&record), "the request is open");
-        (vault, id, made)
+        id
     }
 
     /// A device of `kind` with the relay key `sign` and the answer key `answer`, number 7
@@ -772,7 +784,13 @@ mod tests {
         )
     }
 
-    fn signed(vault: &Vault, id: u64, by: &str, choice: Choice, key: &DeviceKey) -> wire::Answer {
+    pub(crate) fn signed(
+        vault: &Vault,
+        id: u64,
+        by: &str,
+        choice: Choice,
+        key: &DeviceKey,
+    ) -> wire::Answer {
         let card = vault.scoped_access_request(id).unwrap().card;
         let mut answer =
             wire::Answer::prepare(&card, by, choice, crate::vault::access_once::now()).unwrap();

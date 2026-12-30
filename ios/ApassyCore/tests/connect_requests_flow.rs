@@ -600,7 +600,7 @@ fn the_switch_turns_a_watch_on_and_off() {
     assert_eq!(shown["state"], "removing", "{shown}");
     assert_eq!(shown["waits_for"], json!(["Synthetic MacBook"]));
     w.sync_to_mac();
-    assert!(w.vault.trusted_key_removed(sign).expect("revoked"));
+    assert!(w.vault.key_revoked(sign).expect("revoked"));
     w.vault.remove_trusted_device(&uuid).expect("remove");
     w.sync_to_phone();
     assert_eq!(

@@ -697,7 +697,7 @@ impl Vault {
             ).is_ok_and(|d| d == c.policy_digest)
     }
 
-    /// Whether the device that answered `record` has a revoked key now. Its allowance ends with the
+    /// Whether the watch that answered `record` has a revoked key now. Its allowance ends with the
     /// revoke, also before this Mac removed the row. A read error is a yes.
     fn answerer_revoked(&self, record: &AccessRecord) -> bool {
         let Some(uuid) = record
@@ -708,10 +708,7 @@ impl Vault {
             return false;
         };
         match self.trusted_device(uuid) {
-            Ok(Some(device)) => [Some(&device.sign_key), device.answer_key.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|key| self.key_revoked(key).unwrap_or(true)),
+            Ok(Some(device)) => self.watch_revoked(&device).unwrap_or(true),
             // A removed row is in the policy digest already.
             Ok(None) => false,
             Err(_) => true,

@@ -16,7 +16,9 @@
 //! Watch. The record counts by its name alone: whatever its value says, and however old the copy
 //! is that a sync brings, the key is revoked. No code writes anything else under that name, so no
 //! order of the syncs takes a revoke back. A revoked key answers nothing from then on, also while
-//! its trusted row is still live, and it never registers again (`trusted_device::key_removed`).
+//! its trusted row is still live, and it never registers again. It counts for an Apple Watch only:
+//! a revoke with the key of an iPhone or a Mac says nothing about that device
+//! (`watch_keys_revoked`), and the owner removes such a device where it is trusted.
 
 use std::collections::BTreeSet;
 
@@ -115,6 +117,9 @@ impl Vault {
                 return Err(err(VaultErrorKind::AlreadyExists));
             }
         }
+        if watch_keys_revoked(&tx, device.kind, device.sign_key, device.answer_key)? {
+            return Err(err(VaultErrorKind::AlreadyExists));
+        }
         match trusted_device::live_device(&tx, device.uuid)? {
             Some(row) => {
                 if row.kind != device.kind
@@ -169,22 +174,42 @@ impl Vault {
 
     /// Revoke exactly the keys of one Apple Watch, with `records` in the same transaction. It
     /// needs no owner check and no signature: it only takes authority away, and a device with the
-    /// open vault can remove a trusted device already.
+    /// open vault can remove a trusted device already. `InvalidInput`: `sign_key` is a key of a
+    /// live iPhone or Mac. An `answer_key` of one is left out.
     pub(crate) fn revoke_watch_keys(
         &mut self,
         sign_key: &[u8],
         answer_key: Option<&[u8]>,
         records: &[(String, Vec<u8>)],
     ) -> VaultResult<()> {
+        if self.key_of_another_kind(sign_key)? {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
         let mut all = vec![(revoke_name(sign_key), REVOKED_RELAY_KEY.to_vec())];
-        if let Some(key) = answer_key {
+        if let Some(key) = answer_key
+            && !self.key_of_another_kind(key)?
+        {
             all.push((revoke_name(key), REVOKED_ANSWER_KEY.to_vec()));
         }
         all.extend_from_slice(records);
         self.write_requests_records(&all)
     }
 
-    /// Whether the owner revoked `key` ([`Vault::revoke_watch_keys`]).
+    /// Whether `key` is a key of a live trusted device that is no Apple Watch.
+    pub(crate) fn key_of_another_kind(&self, key: &[u8]) -> VaultResult<bool> {
+        Ok(self.trusted_devices()?.iter().any(|device| {
+            device.kind != TrustedDeviceKind::Watch
+                && (device.sign_key == key || device.answer_key.as_deref() == Some(key))
+        }))
+    }
+
+    /// Whether `device` is an Apple Watch with a revoked key.
+    pub(crate) fn watch_revoked(&self, device: &TrustedDevice) -> VaultResult<bool> {
+        device_revoked(self.conn_ref()?, device)
+    }
+
+    /// Whether a revoke of `key` is in the vault ([`Vault::revoke_watch_keys`]). It says something
+    /// about a watch only.
     pub fn key_revoked(&self, key: &[u8]) -> VaultResult<bool> {
         key_revoked(self.conn_ref()?, key)
     }
@@ -206,8 +231,7 @@ impl Vault {
     pub(crate) fn remove_revoked_watches(&mut self) -> VaultResult<Vec<TrustedDevice>> {
         let mut out = Vec::new();
         for device in self.trusted_devices()? {
-            if device.kind == TrustedDeviceKind::Watch
-                && device_revoked(self.conn_ref()?, &device)?
+            if device_revoked(self.conn_ref()?, &device)?
                 && self.remove_trusted_device_and_rotate(&device.uuid)?
             {
                 out.push(device);
@@ -265,7 +289,7 @@ impl Vault {
     }
 
     /// Whether the requests of the device `uuid` are on: it has no switch record, or its
-    /// record says so. A device with a revoked key is off, whatever the switch says and also
+    /// record says so. A watch with a revoked key is off, whatever the switch says and also
     /// before a Mac removed its row.
     pub fn requests_on(&self, uuid: &str) -> VaultResult<bool> {
         let conn = self.conn_ref()?;
@@ -385,16 +409,32 @@ fn revoke_name(key: &[u8]) -> String {
 }
 
 /// Whether a revoke of `key` is in the vault. The name alone counts.
-pub(super) fn key_revoked(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
+fn key_revoked(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
     Ok(read_record(conn, &revoke_name(key))?.is_some())
 }
 
+/// Whether these are the keys of an Apple Watch and one of them is revoked.
+pub(super) fn watch_keys_revoked(
+    conn: &Connection,
+    kind: TrustedDeviceKind,
+    sign_key: &[u8],
+    answer_key: Option<&[u8]>,
+) -> VaultResult<bool> {
+    Ok(kind == TrustedDeviceKind::Watch
+        && (key_revoked(conn, sign_key)?
+            || match answer_key {
+                Some(key) => key_revoked(conn, key)?,
+                None => false,
+            }))
+}
+
 fn device_revoked(conn: &Connection, device: &TrustedDevice) -> VaultResult<bool> {
-    Ok(key_revoked(conn, &device.sign_key)?
-        || match &device.answer_key {
-            Some(key) => key_revoked(conn, key)?,
-            None => false,
-        })
+    watch_keys_revoked(
+        conn,
+        device.kind,
+        &device.sign_key,
+        device.answer_key.as_deref(),
+    )
 }
 
 /// The value and the version of the record `name`.

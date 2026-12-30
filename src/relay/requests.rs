@@ -43,9 +43,10 @@ use crate::vault::{
 mod watch;
 
 pub use watch::{
-    GRANT_PREFIX, GRANT_SECONDS, GrantText, Removal, SwitchState, SwitchView, WatchGrant,
-    WatchReport, check_grant, pending_removal, prepare_grant, publish_removals, removals_due,
-    revoke_watch, revoked_numbers, watch_identity, watch_removal, watch_switch, write_grant,
+    GRANT_PREFIX, GRANT_SECONDS, GrantText, OtherWatch, Removal, SwitchState, SwitchView,
+    WatchGrant, WatchReport, check_grant, confirm_without_queue, pending_removal, prepare_grant,
+    publish_removals, removals_due, revoke_watch, revoked_numbers, watch_identity, watch_removal,
+    watch_switch, write_grant,
 };
 
 /// The record of an ask: this prefix and [`ask_id`].
@@ -393,7 +394,7 @@ pub fn write_ask(
     now: u64,
 ) -> VaultResult<String> {
     let opened = offer.open(now).ok_or_else(invalid)?;
-    if vault.trusted_key_removed(&opened.sign_key)? {
+    if watch::ended_keys(vault, &opened)? {
         return Err(VaultError::new(VaultErrorKind::AlreadyExists));
     }
     let id = ask_id(&opened.sign_key);
@@ -421,16 +422,23 @@ fn ask_record(
     seal(signer, "ask", &body)
 }
 
-/// End the ask `id`: it was allowed, refused, or taken back. The grant of a watch ends with it. An
-/// unknown id changes nothing.
+/// End the ask `id`: it was refused or taken back. The grant of a watch ends with it, and for good:
+/// without a row that trusts them already, the keys of an ask with a grant are revoked in the same
+/// transaction, so the old ask and the old grant together allow nothing either. An unknown id
+/// changes nothing.
 pub fn close_ask(vault: &mut Vault, id: &str) -> VaultResult<()> {
     let name = format!("{ASK_PREFIX}{id}");
-    if vault.read_vault_secret(&name)?.is_some() {
-        let mut records = vec![(name, CLOSED.to_vec())];
-        records.extend(watch::closed_grant(vault, id)?);
-        vault.write_requests_records(&records)?;
+    let Some(ask) = vault.read_vault_secret(&name)? else {
+        return Ok(());
+    };
+    let mut records = vec![(name, CLOSED.to_vec())];
+    if let Some(grant) = watch::closed_grant(vault, id)? {
+        records.push(grant);
+        if let Some((sign_key, answer_key)) = watch::refused_keys(vault, id, &ask)? {
+            return vault.revoke_watch_keys(&sign_key, Some(&answer_key), &records);
+        }
     }
-    Ok(())
+    vault.write_requests_records(&records)
 }
 
 /// The open asks of the vault that verify: signed by a device of the account, for this vault
@@ -452,11 +460,7 @@ pub fn open_asks(vault: &Vault, account: &Account, now: u64) -> VaultResult<Vec<
             || body.origin != account.origin
             || !fresh(body.at, now, ASK_SECONDS)
             || ask_id(&offer.sign_key) != id
-            || vault.trusted_key_removed(&offer.sign_key)?
-            || match &offer.answer_key {
-                Some(key) => vault.trusted_key_removed(key)?,
-                None => false,
-            }
+            || watch::ended_keys(vault, &offer)?
         {
             continue;
         }
@@ -937,7 +941,7 @@ pub fn queue_recipients(vault: &Vault) -> VaultResult<Vec<TrustedDevice>> {
     });
     let mut kept = Vec::new();
     for device in out {
-        if !vault.key_revoked(&device.sign_key)? {
+        if !vault.watch_revoked(&device)? {
             kept.push(device);
         }
     }
