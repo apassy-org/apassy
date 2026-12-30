@@ -22,6 +22,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 ### Security
 
 - **Linux:** Apassy keeps detecting screen locks and sleep after D-Bus messages with unfamiliar header fields or flags.
+- **Linux:** a malformed D-Bus message from another program can no longer end this detection or use up the memory of Apassy.
 
 ## [0.5.30] - 2026-12-24
 

@@ -162,15 +162,9 @@ Each test runner checks the commit, platform, checkout path, suite and nextest v
 running its slice. The Linux isolation and vault checks keep their separate environment setup.
 `scripts/ci-install-nextest.sh` installs the pinned cargo-nextest. The nextest settings, the `ci` profile, and the `serial` test group are in `.config/nextest.toml`.
 
-The `audit` job runs `python3 scripts/check_zbus.py` (Python 3.11 or later)
-and `cargo audit` (0.22.2) from the repository root. The latter reads
-`.cargo/audit.toml`, where the temporary RUSTSEC-2026-0724 exception applies
-globally. The script checks every dependency on affected zbus versions in
-`Cargo.lock`. Only one affected copy is allowed, zbus 5.19.0 from crates.io.
-The script follows the crates that reach this copy up to `accesskit_winit`,
-including crates that re-export zbus, and rejects any other user. The check also
-fails when the last affected copy disappears, so remove the exception and
-guard together. See the [dependency review](../reviews/linux-session-bus.md).
+The `audit` job runs `cargo audit` (0.22.2) from the repository root. No advisory
+is exempt. The `RUSTSEC-2026-0724` exception for AccessKit's zbus 5 ended with zbus
+5.19.2. See the [dependency review](../reviews/linux-session-bus.md).
 
 The Linux vault job sets `APASSY_REQUIRE_DBUS=1` for the private-daemon tests.
 Two direct socket tests also check the exact received header bytes, since

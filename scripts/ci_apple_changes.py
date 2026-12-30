@@ -108,8 +108,8 @@ GROUP_RULES = (
     (('.github/workflows/',), {RUST}),
     (('scripts/build-ios-core.sh', 'scripts/ci-ios-app.sh', 'scripts/ios-testflight.sh'), {RUST}),
     # The jobs portable and audit run these.
-    (('scripts/tests/', 'scripts/check_zbus.py', 'scripts/check-site-plans.py',
-      'scripts/check-release-versions.py', '.cargo/audit.toml'), ()),
+    (('scripts/tests/', 'scripts/check-site-plans.py', 'scripts/check-release-versions.py',
+      '.cargo/audit.toml'), ()),
 
     # Documents that Rust tests read, then all others.
     (('docs/contracts/mac-core-v1/fixtures/',), {RUST, MACOS}),
