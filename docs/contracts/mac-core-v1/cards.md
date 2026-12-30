@@ -151,9 +151,14 @@ fresh owner check:
 - **As Development** and **As Production** label the first credential without a confirmed
   environment. The `detail` names that credential.
 - **Always** is the project answer or the production allowance for the kind of
-  action of the run (ADR 0025, ADR 0048). The `detail` names the project, the credential,
-  and that it covers every agent. The signed answer has no duration, so it stays
-  until the owner removes it. It is not there for a delete.
+  action of the run (ADR 0025, ADR 0048). The `detail` names the project, the kind of action,
+  each credential that the answer covers, and that it covers every agent. A project answer
+  covers no production credential. A production allowance is also a project answer for the
+  other credentials of the run. The signed answer has no duration, so it stays until the owner
+  removes it. It is not there for a delete, for a run with a credential without a confirmed
+  environment, or when its `detail` is longer than the display limit.
+
+The panel shows the `detail` of the selected answer again, in full, while its owner check waits.
 
 A run of a cloud agent has only Allow Once. A run with one answer has no `choices`. The
 asking computer checks each signed answer against its own question. The card

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
     Card, CardChoice, CardContent, CardRow, Host, OwnerAction, OwnerProof, RequestView, RowKind,
-    escaped_command,
+    escaped_command, fits_display,
 };
 use crate::broker::approvals::ApprovalQueue;
 use crate::broker::decide::record_mail_task_review;
@@ -838,7 +838,8 @@ fn signed_choice(answers: &[RunAnswer], action: &OwnerAction) -> Result<RunChoic
 /// answer first, then the label of the credential without a confirmed environment, or the
 /// remembered answer for the project (ADR 0025, ADR 0048). The asking computer checks each
 /// signed answer against its own question again. A cloud run has only the one-time answer, and
-/// a delete is never remembered.
+/// a delete is never remembered. A credential without a confirmed environment asks again
+/// whatever the project answer is, so its run has the labels only.
 fn run_answers(question: &OpenedQuestion) -> Vec<RunAnswer> {
     use crate::broker::action_kind::ActionKind;
 
@@ -887,44 +888,75 @@ fn run_answers(question: &OpenedQuestion) -> Vec<RunAnswer> {
     if let Some(project) = info
         .project
         .as_ref()
-        .filter(|_| info.action != ActionKind::Delete)
+        .filter(|_| info.action != ActionKind::Delete && info.classifiable_item().is_none())
     {
         let place = &project.label;
-        let what = match info.action {
-            ActionKind::Read => "reading",
-            ActionKind::Change => "changes",
-            ActionKind::Deploy => "deploys",
-            ActionKind::Delete => "deletes",
+        // The words of the headline of the card.
+        let (what, live) = match info.action {
+            ActionKind::Read => ("read data", "read live data"),
+            ActionKind::Change => ("change data", "change live data"),
+            ActionKind::Deploy => ("deploy", "deploy to production"),
+            ActionKind::Delete => ("delete data", "delete live data"),
         };
-        let credentials = match info.items.as_slice() {
-            [item] => format!("“{}”", item.name),
-            _ => "these credentials".into(),
+        // `save_answer` of the asking computer: a project answer skips each production
+        // credential, and a production allowance is a project answer for every other one.
+        let names = |production: bool| {
+            quoted_names(
+                info.items
+                    .iter()
+                    .filter(|item| item.production == production)
+                    .map(|item| item.name.as_str()),
+            )
         };
         let project_key = project.key.clone();
-        // The answer also covers later commands without a visible host, so the text promises
-        // no more than the asking computer checks.
-        answers.extend(answer(
-            RunChoice::ApproveInProject {
-                action: info.action,
-                project_key: project_key.clone(),
-            },
-            "Always".into(),
-            format!(
-                "In {place}: {what} by every agent with {credentials}, without asking. A new host in the command still asks."
+        // The panel shows the text again beside the owner check, so it names the whole reach:
+        // the agents, the project, the kind of action and each credential. The answer also
+        // covers later commands without a visible host, so the text promises no more than the
+        // asking computer checks.
+        let unasked = names(false).map(|names| {
+            format!("{what} with {names} without asking. A new host in the command still asks.")
+        });
+        let checked = names(true).map(|names| {
+            let also = unasked
+                .as_ref()
+                .map(|unasked| format!(" They can also {unasked}"))
+                .unwrap_or_default();
+            format!("Every agent in {place} can {live} with {names}. Apassy still checks each run.{also}")
+        });
+        let project_answer = RunChoice::ApproveInProject {
+            action: info.action,
+            project_key: project_key.clone(),
+        };
+        let allowance = RunChoice::AllowProduction {
+            action: info.action,
+            project_key,
+        };
+        for (choice, reach) in [
+            (
+                project_answer,
+                unasked.map(|unasked| format!("Every agent in {place} can {unasked}")),
             ),
-        ));
-        answers.extend(answer(
-            RunChoice::AllowProduction {
-                action: info.action,
-                project_key,
-            },
-            "Always".into(),
-            format!(
-                "Production in {place}: {what} by every agent with {credentials}. Apassy still checks each run."
-            ),
-        ));
+            (allowance, checked),
+        ] {
+            // The owner must be able to read all of it. A text over the limit would also take
+            // Allow Once from the card.
+            if let Some(reach) = reach.filter(|reach| fits_display(reach)) {
+                answers.extend(answer(choice, "Always".into(), reach));
+            }
+        }
     }
     answers
+}
+
+/// `“A”`, `“A” and “B”`, or `“A”, “B” and “C”`. `None` without a name.
+fn quoted_names<'a>(names: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut names: Vec<_> = names.map(|name| format!("“{name}”")).collect();
+    let last = names.pop()?;
+    Some(if names.is_empty() {
+        last
+    } else {
+        format!("{} and {last}", names.join(", "))
+    })
 }
 
 /// Whether the card of a run from another computer starts its owner check by itself: when
@@ -1305,7 +1337,7 @@ mod tests {
         let cloud = "(the cloud agent, not on this Mac)";
         let known = ("Token", false, false);
         let live = ("Live key", true, false);
-        let unknown = ("New token", true, true);
+        let unknown = ("New token", false, true);
         type Case<'a> = (
             &'a str,
             &'a [(&'a str, bool, bool)],
@@ -1345,6 +1377,18 @@ mod tests {
                 Change,
                 shop,
                 &[Once],
+                &[
+                    "approve_once",
+                    "approve_as_development",
+                    "approve_as_production",
+                ],
+            ),
+            (
+                "a project answer that would ask again for the unlabeled credential",
+                &[known, unknown],
+                Change,
+                shop,
+                &[Once, InProject(Change)],
                 &[
                     "approve_once",
                     "approve_as_development",
@@ -1417,7 +1461,7 @@ mod tests {
         ));
         assert_eq!(
             production[1].card.detail,
-            "Production in shop: deploys by every agent with “Live key”. Apassy still checks each run."
+            "Every agent in shop can deploy to production with “Live key”. Apassy still checks each run."
         );
         let project = run_answers(&remote_question(
             &[known],
@@ -1428,8 +1472,51 @@ mod tests {
         assert_eq!(project[1].card.label, "Always");
         assert_eq!(
             project[1].card.detail,
-            "In shop: changes by every agent with “Token”, without asking. A new host in the command still asks."
+            "Every agent in shop can change data with “Token” without asking. A new host in the command still asks."
         );
+        // A lasting answer names every credential that it covers.
+        let several = run_answers(&remote_question(
+            &[known, ("Second", false, false), ("Third", false, false)],
+            Read,
+            shop,
+            &[Once, InProject(Read)],
+        ));
+        assert_eq!(
+            several[1].card.detail,
+            "Every agent in shop can read data with “Token”, “Second” and “Third” without asking. A new host in the command still asks."
+        );
+        // A project answer saves nothing for a production credential, and an allowance is a
+        // project answer for each other credential.
+        let skipped = run_answers(&remote_question(
+            &[known, live],
+            Change,
+            shop,
+            &[Once, InProject(Change)],
+        ));
+        assert_eq!(
+            skipped[1].card.detail,
+            "Every agent in shop can change data with “Token” without asking. A new host in the command still asks."
+        );
+        let mixed = run_answers(&remote_question(
+            &[known, live],
+            Change,
+            shop,
+            &[Once, Production(Change)],
+        ));
+        assert_eq!(
+            mixed[1].card.detail,
+            "Every agent in shop can change live data with “Live key”. Apassy still checks each run. They can also change data with “Token” without asking. A new host in the command still asks."
+        );
+        // A reach that the panel cannot show in full is not offered, and once stays.
+        let name = "n".repeat(128);
+        let many = run_answers(&remote_question(
+            &[(name.as_str(), false, false); 16],
+            Change,
+            shop,
+            &[Once, InProject(Change)],
+        ));
+        assert_eq!(many.len(), 1);
+        assert!(allows_once(&many[0].card.action));
     }
 
     /// Allow and the automatic check mean once. A label or a lasting answer needs a click, and
