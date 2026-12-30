@@ -41,6 +41,13 @@ public struct RequestDurations: Equatable, Sendable {
         header = nil
     }
 
+    /// What `entry` changes beyond this run, for the owner check that confirms it: the exact words
+    /// of the menu. Only a run of another Mac has such an answer on its card.
+    public static func reach(_ entry: Entry?, of card: CardRequest) -> String? {
+        guard card.source == .remote, let entry, !entry.detail.isEmpty else { return nil }
+        return entry.detail
+    }
+
     /// "Touch ID to allow for 24 hours", for the check of one entry. An answer that every agent of
     /// a project gets names the project.
     public static func touchTitle(_ entry: Entry, project: String? = nil) -> String {

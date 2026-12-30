@@ -4,6 +4,14 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
+
+### Fixed
+
+- **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
+
 ## [0.5.31] - 2026-12-30
 
 ### Added

@@ -56,6 +56,15 @@ pub struct FakeBouncer {
 }
 
 pub fn fake_bouncer(overrides: &'static [(&'static str, f64)]) -> FakeBouncer {
+    fake_bouncer_up_to(overrides, usize::MAX)
+}
+
+/// A [`fake_bouncer`] that refuses a state text over `max_state` bytes as the bundled server
+/// does (`tools/basemodel/serve.py`): HTTP 422 `input_too_long`, and no answer.
+pub fn fake_bouncer_up_to(
+    overrides: &'static [(&'static str, f64)],
+    max_state: usize,
+) -> FakeBouncer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake bouncer");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -81,6 +90,16 @@ pub fn fake_bouncer(overrides: &'static [(&'static str, f64)]) -> FakeBouncer {
             seen.lock()
                 .expect("bodies")
                 .push(String::from_utf8_lossy(&body).into_owned());
+            let mut stream = stream;
+            if request["state"].as_str().map_or(0, str::len) > max_state {
+                let out = r#"{"detail":{"code":"input_too_long","message":"synthetic"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 422 Unprocessable Entity\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{out}",
+                    out.len()
+                );
+                continue;
+            }
             let mut answers = serde_json::Map::new();
             if let Some(questions) = request["questions"].as_object() {
                 for name in questions.keys() {
@@ -93,7 +112,6 @@ pub fn fake_bouncer(overrides: &'static [(&'static str, f64)]) -> FakeBouncer {
                 }
             }
             let out = serde_json::json!({"answers": answers, "usage": {"input_tokens": 1, "output_tokens": 0}}).to_string();
-            let mut stream = stream;
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{out}",

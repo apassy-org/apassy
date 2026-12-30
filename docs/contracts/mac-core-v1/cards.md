@@ -16,9 +16,9 @@ credential questions. See [the service interfaces](README.md) for `CardDesk`,
   shows in full. Each recipient gets its own row. The panel keeps `detail` rows in Details. It places
   `warnings` outside the scroll area and shows `mail_body` in a separate box.
   `choices` lists the plain-text `label` and `detail` of each account or
-  access duration. Its index identifies the selected choice. `default_choice` is
-  the index of Allow Once when the card has several durations; it is absent
-  otherwise. `auto_start` gives the panel permission to start one
+  access duration, or of each answer to a run of another computer. Its index
+  identifies the selected choice. `default_choice` is the index of Allow Once when
+  the card has several durations or answers; it is absent otherwise. `auto_start` gives the panel permission to start one
   automatic check when the card is visible.
 - `request` (added 2026-12-27) is present for an access request and for a run of
   another computer. It has `agent`, `cloud`, `credentials`, `project` (or null),
@@ -94,7 +94,8 @@ fact can contain a target, so the same limit applies to every service fact.
 
 The panel sends `auto: true` only for an eligible card at the front of the
 queue: a service card, or the execution card of a run from another computer
-that is not a cloud run (ADR 0030, amendment of 2026-12-18), once for each
+that is not a cloud run (ADR 0030, amendment of 2026-12-18) and has no credential
+without a confirmed environment (amendment of 2026-12-30), once for each
 asking computer and run digest in a vault session. An access request also starts
 by itself, for Allow Once only (ADR 0030, amendment of 2026-12-27). It does not
 when it has more than four hosts: the panel folds a longer list, and Allow waits
@@ -142,7 +143,25 @@ for new clicks when the app becomes active.
 
 ## Requests from another Mac
 
-A native Mac can send Allow Once or Deny for an execution question. The card
+A native Mac can send Deny for an execution question, and each approving answer that
+the question offers. Allow Once is first and is the `default_choice`, so Allow and the
+automatic check still mean one time. The other `choices` need a selection and their own
+fresh owner check:
+
+- **As Development** and **As Production** label the first credential without a confirmed
+  environment. The `detail` names that credential.
+- **Always** is the project answer or the production allowance for the kind of
+  action of the run (ADR 0025, ADR 0048). The `detail` names the project, the kind of action,
+  each credential that the answer covers, and that it covers every agent. A project answer
+  covers no production credential. A production allowance is also a project answer for the
+  other credentials of the run. The signed answer has no duration, so it stays until the owner
+  removes it. It is not there for a delete, for a run with a credential without a confirmed
+  environment, or when its `detail` is longer than the display limit.
+
+The panel shows the `detail` of the selected answer again, in full, while its owner check waits.
+
+A run of a cloud agent has only Allow Once. A run with one answer has no `choices`. The
+asking computer checks each signed answer against its own question. The card
 shows the command as one line. An argument that is not a plain word is quoted, and
 a hidden character in it is escaped. The line has every argument, so the display limit of 2,000 characters does not
 apply to the command and a longer command can receive Allow. The card limit

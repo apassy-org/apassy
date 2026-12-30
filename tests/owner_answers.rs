@@ -837,6 +837,82 @@ fn an_answer_covers_only_the_hosts_of_its_run() {
     assert_eq!(model_calls(&fx), 1);
 }
 
+/// A host that the credential does not know asks before the brain, each time. "Allow once"
+/// teaches nothing. The project answer covers exactly that host: another host and another
+/// project still ask.
+#[test]
+fn an_unknown_host_runs_only_after_its_project_answer_and_only_there() {
+    let fx = fixture_with_model(
+        Some(declaration(Environment::Development, RiskLevel::Low)),
+        true,
+        Duration::from_secs(10),
+        None,
+        common::fake_bouncer(&[]),
+    );
+    // The host of one account of an object store. The `true ||` never opens a connection.
+    let script = "true || curl -s https://account-1.objects.example.net/bucket";
+    let first = asks(&fx, &fx.project, script);
+    assert!(
+        first.question.why.contains("account-1.objects.example.net"),
+        "{}",
+        first.question.why
+    );
+    assert!(answer_with(&fx, &fx.project, script, OwnerAction::ApproveRun).ok);
+    asks(&fx, &fx.project, script);
+
+    assert!(answer_with(&fx, &fx.project, script, in_project).ok);
+    assert_eq!(
+        decided_by(&run_in(&fx, &fx.project, script)),
+        "Remembered answer"
+    );
+    // Another account of the same store is another host.
+    let account_2 = script.replace("account-1", "account-2");
+    asks(&fx, &fx.project, &account_2);
+    asks(&fx, &other_project(&fx), script);
+    assert_eq!(
+        model_calls(&fx),
+        0,
+        "an unknown host never reaches the brain"
+    );
+}
+
+/// A request over the context of the brain asks, and the reason does not say that the brain
+/// is off. The same step in a short request is decided without a question. A project answer
+/// also covers the long one, but not a long command that could print the secret.
+#[test]
+fn a_request_that_is_too_long_asks_and_its_reason_is_true() {
+    use apassy::broker::route_diagnostics::ReasonKind;
+    let fx = fixture_with_model(
+        Some(declaration(Environment::Development, RiskLevel::Low)),
+        true,
+        Duration::from_secs(10),
+        None,
+        common::fake_bouncer_up_to(&[], 1_000),
+    );
+    assert_eq!(
+        decided_by(&run_in(&fx, &fx.project, &sentry_call())),
+        "Bouncer allowed"
+    );
+    let long = format!("{} ; true {}", sentry_call(), "part ".repeat(300));
+    let run = asks(&fx, &fx.project, &long);
+    assert_eq!(run.question.reason, ReasonKind::RequestTooLong);
+    assert_eq!(
+        run.question.why,
+        "The task, the command and the purpose are too long together for the automatic check."
+    );
+    assert_eq!(model_calls(&fx), 2, "a refused request is not sent again");
+
+    assert!(answer_with(&fx, &fx.project, &long, in_project).ok);
+    assert_eq!(
+        decided_by(&run_in(&fx, &fx.project, &long)),
+        "Remembered answer"
+    );
+    let prints = format!("echo ${ENV_NAME} ; true {}", "part ".repeat(300));
+    let run = asks(&fx, &fx.project, &prints);
+    assert_eq!(run.question.reason, ReasonKind::HookFlags);
+    assert_eq!(model_calls(&fx), 3);
+}
+
 /// A-2: a command that prints the secret never runs by a remembered answer, and the
 /// question offers no remembered answer for it.
 #[test]

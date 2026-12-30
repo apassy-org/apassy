@@ -310,6 +310,7 @@ struct ApprovalCardView: View {
         switch model.tray.state {
         case .answers, .touch:
             VStack(alignment: .leading, spacing: DS.s2) {
+                if case .touch = model.tray.state { reach }
                 if case .touch = model.tray.state {
                     // The check has the place of the answers.
                 } else if let message = model.message {
@@ -342,10 +343,13 @@ struct ApprovalCardView: View {
                 }
             }
         case .passphrase(let check):
-            PassphraseRow(action: "Allow", check: check, model: model, stacked: true) {
-                model.engagePassphrase(checkID: check.checkID)
+            VStack(alignment: .leading, spacing: DS.s3) {
+                reach
+                PassphraseRow(action: "Allow", check: check, model: model, stacked: true) {
+                    model.engagePassphrase(checkID: check.checkID)
+                }
+                .id(check.checkID)
             }
-            .id(check.checkID)
         case .waitingCore:
             HStack(spacing: DS.s3) {
                 ProgressView().controlSize(.small)
@@ -367,6 +371,19 @@ struct ApprovalCardView: View {
             }
         case .locked, .unlockPassphrase:
             status("Vault locked", icon: "lock")
+        }
+    }
+
+    /// The lasting answer that the owner confirms now, in full.
+    @ViewBuilder private var reach: some View {
+        if let text = RequestDurations.reach(chosen, of: card) {
+            RequestScrollBox(maxHeight: 132, hint: "Scroll to see everything that you allow.") {
+                Text(verbatim: text)
+                    .font(.system(size: 14))
+                    .foregroundStyle(R9.fg)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
         }
     }
 

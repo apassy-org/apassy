@@ -382,6 +382,9 @@ pub fn advice(reason: &str) -> &'static str {
         "ModelUnavailable" | "ModelTimeout" => {
             "Settings > Bouncer: start the bouncer brain with Apassy, and check ~/Library/Logs/Apassy/bouncer.log."
         }
+        "RequestTooLong" => {
+            "The brain runs, but it reads only a whole request. Ask the agent to quote only the words of your task that led to the command, and to run separate steps separately. A remembered answer for the project also covers long commands of that kind."
+        }
         "HookUnverified" => {
             "The prompt hook task does not match the host transcript. Run apassy setup claude (or codex) again, and restart the agent."
         }

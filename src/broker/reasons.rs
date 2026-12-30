@@ -212,6 +212,7 @@ fn short_of(reason: ReasonKind) -> &'static str {
         ReasonKind::ModelUnsure => "May not be safe",
         ReasonKind::ModelUnavailable => "Bouncer brain off",
         ReasonKind::ModelTimeout => "Bouncer brain too slow",
+        ReasonKind::RequestTooLong => "Request too long",
         ReasonKind::HookUnverified => "Prompt not confirmed",
         ReasonKind::HookAmbiguous => "Unclear agent session",
         ReasonKind::HookFlags => OTHER_FLAG.short,

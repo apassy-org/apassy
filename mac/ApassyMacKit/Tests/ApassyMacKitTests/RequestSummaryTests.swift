@@ -122,6 +122,22 @@ import Testing
         #expect(RequestDurations.touchTitle(access.entries[1]) == "Touch ID to allow until Apassy locks")
     }
 
+    /// The owner check of a lasting answer says all that the menu said. One time has nothing to add.
+    @Test func aLastingAnswerOfAnotherMacKeepsItsReachForTheCheck() throws {
+        let reach = "Every agent in shop can change data with “\(String(repeating: "Long name ", count: 30))” without asking."
+        var card = CardRequest.fixture(.remote)
+        card.choices = [.init(label: "Allow Once", detail: ""), .init(label: "Always", detail: reach)]
+        card.defaultChoice = 0
+        let durations = try #require(RequestDurations(card: card))
+        #expect(RequestDurations.reach(durations.entries[1], of: card) == reach)
+        #expect(RequestDurations.reach(durations.entries[0], of: card) == nil)
+        #expect(RequestDurations.reach(nil, of: card) == nil)
+
+        let access = CardRequest.fixture(.access)
+        let today = try #require(RequestDurations(card: access)?.entries.first { !$0.detail.isEmpty })
+        #expect(RequestDurations.reach(today, of: access) == nil)
+    }
+
     @Test func onlyAnExactNameHasAMark() {
         #expect(AgentBrand(name: "Claude Code") == .claude)
         #expect(AgentBrand(name: "codex-helper") == nil)

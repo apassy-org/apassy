@@ -1975,6 +1975,98 @@ fn current_remote_kinds_settle_with_signed_comments_and_guarded_classification()
     }
 }
 
+/// Another Mac can label a credential and remember an answer, not only allow once: the asking
+/// Mac takes each signed answer after its own checks, and refuses one that it did not offer.
+#[test]
+fn another_mac_labels_and_remembers_with_a_signed_answer() {
+    let key = "/tmp/synthetic-shop/.git".to_owned();
+    let action = ActionKind::Change;
+    for (choice, offered, label) in [
+        (
+            Choice::ApproveAsDevelopment,
+            vec![AnswerKind::Once],
+            Some(Environment::Development),
+        ),
+        (
+            Choice::ApproveAsProduction,
+            vec![AnswerKind::Once],
+            Some(Environment::Production),
+        ),
+        (
+            Choice::ApproveInProject {
+                action,
+                project_key: key.clone(),
+            },
+            vec![AnswerKind::Once, AnswerKind::InProject(action)],
+            None,
+        ),
+        (
+            Choice::AllowProduction {
+                action,
+                project_key: key.clone(),
+            },
+            vec![AnswerKind::Once, AnswerKind::Production(action)],
+            None,
+        ),
+    ] {
+        let world = world(true);
+        let mut run = world.run(offered);
+        run.question.action = action;
+        let production = matches!(choice, Choice::AllowProduction { .. });
+        run.question.production = production;
+        for (index, item) in run.question.items.iter_mut().enumerate() {
+            item.production = production;
+            item.unconfirmed = label.is_some() && index == 1;
+        }
+        let unknown = run.question.classifiable_item().map(|item| item.item_id);
+        let waiting = world.ask(run, Duration::from_secs(60));
+        let b = world.mac_b();
+        let opened = b.next(&[]);
+        // An answer for another project is not offered: nothing is sent.
+        let elsewhere = Choice::ApproveInProject {
+            action,
+            project_key: "/tmp/other/.git".to_owned(),
+        };
+        let epoch = world.with_b(|vault| vault.epoch());
+        assert_eq!(
+            answer_from_mac(
+                &b.client,
+                &opened,
+                &b.uuid,
+                elsewhere,
+                now(),
+                &b.keys,
+                None,
+                &epoch
+            )
+            .unwrap_err(),
+            AnswerError::NotOffered
+        );
+        let (proof, epoch) = world.proof_b(&opened, &choice);
+        answer_from_mac(
+            &b.client,
+            &opened,
+            &b.uuid,
+            choice.clone(),
+            now(),
+            &b.keys,
+            Some(proof),
+            &epoch,
+        )
+        .expect("sent");
+        let ended = settled(waiting);
+        assert_ne!(ended.outcome, ApprovalOutcome::Denied, "{choice:?}");
+        assert_eq!(ended.classification, label, "{choice:?}");
+        assert_eq!(ended.classified_item, unknown, "{choice:?}");
+        assert_eq!(
+            ended.answer.is_some(),
+            label.is_none(),
+            "{choice:?}: only the project answers are remembered"
+        );
+        assert_eq!(ended.answered_on.as_deref(), Some("Synthetic Mac mini"));
+    }
+}
+
 /// Schema 27: an answer through the relay names its device for the decision log and the
 /// uses (`Settled::answered_on`): an iPhone is "iPhone", another Mac its name. An answer
 /// on this Mac names none (the broker then names "this Mac").

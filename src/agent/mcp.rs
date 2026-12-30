@@ -440,7 +440,7 @@ pub fn tool_list() -> Value {
                     "purpose": { "type": "string", "description": "Why you need to run this command. The owner sees it." },
                     "codes": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "maxItems": 16, "description": "Item IDs whose current one-time codes enter code_env_name from the catalog. Owner approval required unless an explicit project answer covers codes. Never delivers a seed. items may be [] for codes only. Not compatible with access_request_id." },
                     "access_request_id": { "type": "integer", "minimum": 1, "description": "Use the exact scoped access request in a matching one-item run. Only a live scoped grant can cover subsequent operations." },
-                    "user_request": { "type": "string", "description": "The user's own words from the conversation that led to this command. Quote them. Do not summarize or add words. The bouncer compares the command with this request, and the owner sees it." }
+                    "user_request": { "type": "string", "description": "The user's own words from the conversation that led to this command. Quote only the words that matter for it, with every limit the user set. Do not summarize or add words. The bouncer compares the command with this request, and the owner sees it. When user_request, command and purpose together are too long for the automatic check, the run waits for the owner." }
                 },
                 "required": ["items", "command", "cwd", "purpose", "user_request"],
                 "additionalProperties": false

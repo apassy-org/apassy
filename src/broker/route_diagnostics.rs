@@ -54,10 +54,13 @@ pub enum ReasonKind {
     ProductionUnsure,
     /// ADR 0048: the bouncer allowed a production run with write or admin scope.
     ProductionAllowed,
+    /// The brain runs, but the user request, the command, and the purpose together do not fit
+    /// its context, so it did not decide. It never reads a part of a request.
+    RequestTooLong,
 }
 impl ReasonKind {
     /// Every kind, in declaration order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Other,
         Self::MissingTask,
         Self::LowTaskMatch,
@@ -87,6 +90,7 @@ impl ReasonKind {
         Self::ProductionTaskMatch,
         Self::ProductionUnsure,
         Self::ProductionAllowed,
+        Self::RequestTooLong,
     ];
 
     /// The kind of its `{:?}` name, for example `ForeignProject` (ADR 0046).
@@ -102,6 +106,7 @@ impl ReasonKind {
             Self::LowTaskMatch => "The bouncer brain wasn't sure this fits your task.",
             Self::ModelUnavailable => "The bouncer brain is not running.",
             Self::ModelTimeout => "The bouncer brain didn't answer in time.",
+            Self::RequestTooLong => "This request is too long for the bouncer brain.",
             Self::HookUnverified => "Apassy could not confirm your prompt.",
             Self::HookAmbiguous => "Apassy could not tell which agent session asked.",
             Self::HookFlags => "A safety rule flagged this run.",
