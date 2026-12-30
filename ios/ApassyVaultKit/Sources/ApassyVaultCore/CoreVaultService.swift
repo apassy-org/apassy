@@ -278,8 +278,11 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
     private struct VaultAnswer: Decodable, Sendable { var vault: VaultEntry }
 
     public func createLocalVault(name: String, passphrase: String) async throws -> VaultEntry {
+        // A creation that fails changes nothing, so a transfer that runs goes on.
+        let vault = try await call(
+            "create_local_vault", ["name": name, "passphrase": passphrase], as: VaultAnswer.self).vault
         cloudSession.invalidate()
-        return try await call("create_local_vault", ["name": name, "passphrase": passphrase], as: VaultAnswer.self).vault
+        return vault
     }
 
     private struct Removed: Decodable, Sendable {
@@ -292,6 +295,12 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
         let left = try await call("remove_vault", ["vault_id": id, "force": force], as: Removed.self).leftRelay
         await cloud.remove(id)
         return left
+    }
+
+    public func deleteOnlyCopy(id: String) async throws {
+        cloudSession.invalidate()
+        _ = try await call("remove_vault", ["vault_id": id, "delete_only_copy": true], as: Removed.self)
+        await cloud.remove(id)
     }
 
     private func requireApp() throws {
@@ -331,6 +340,36 @@ public final class CoreVaultService: VaultService, @unchecked Sendable {
         guard current.unlocked else { throw VaultError(.locked, "Unlock the vault before you connect its iCloud file.") }
         try cloudSession.check(epoch)
         try await cloud.reconnect(url: url, id: vaultID, epoch: epoch, prepare: prepareICloud)
+    }
+
+    public func hasUnfinishedICloudSave(vaultID: String) async -> Bool {
+        role == .app ? await cloud.hasDestination(vaultID) : false
+    }
+
+    private struct Published: Decodable, Sendable { var status: SyncStatus }
+
+    public func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus {
+        try requireApp()
+        let epoch = cloudSession.capture()
+        let current = try await info()
+        guard let vault = current.selectedVault, vault.id == vaultID, vault.isOnlyCopy else {
+            throw VaultError(.invalidInput, "Select a vault that is only on this iPhone.")
+        }
+        guard current.unlocked else { throw VaultError(.locked, "Unlock the vault before you save it to iCloud Drive.") }
+        return try await cloud.publishNew(
+            id: vaultID, name: vault.name, folder: folder, epoch: epoch,
+            prepare: { [self] output in
+                try await call("icloud_publish_prepare",
+                               ["vault_id": vaultID, "output_path": output.path, "passphrase": passphrase])
+            },
+            attach: { [self] input, output in
+                try await call("icloud_publish_attach",
+                               ["vault_id": vaultID, "input_path": input.path, "output_path": output.path])
+            },
+            complete: { [self] token in
+                try await call("icloud_publish_complete", ["vault_id": vaultID, "token": token],
+                               as: Published.self).status
+            })
     }
 
     private func prepareICloud(id: String, input: URL, output: URL, passphrase: String?) async throws -> ICloudPrepared {

@@ -374,7 +374,31 @@ public actor PreviewVaultService: VaultService {
         }
     }
 
+    public func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus {
+        guard store.unlocked else { throw VaultError(.locked, "The vault is locked.") }
+        guard store.active == vaultID, let index = vaults.firstIndex(where: { $0.id == vaultID && $0.isOnlyCopy })
+        else { throw VaultError(.invalidInput, "Select a vault that is only on this iPhone.") }
+        guard passphrase == unlockPassphrase else {
+            throw VaultError(.wrongPassphrase, "The passphrase does not open this vault.")
+        }
+        vaults[index].syncSource = "icloud"
+        let status = SyncStatus(
+            enabled: true, state: .ok, message: "Saved to the iCloud file.",
+            version: 1, lastSyncAt: Int64(Date().timeIntervalSince1970), pushed: true, merged: nil)
+        store.contents[vaultID, default: PreviewVaultContents()].status = status
+        return status
+    }
+
+    public func deleteOnlyCopy(id: String) async throws { _ = remove(id: id) }
+
     public func removeVault(id: String, force: Bool) async throws -> Bool {
+        guard vaults.first(where: { $0.id == id })?.isOnlyCopy != true else {
+            throw VaultError(.onlyCopy, "This iPhone has the only copy of this vault.")
+        }
+        return remove(id: id)
+    }
+
+    private func remove(id: String) -> Bool {
         let leftRelay = vaults.first(where: { $0.id == id })?.isRelay == true
         // The removal closes the other vaults, and the home vault is active again.
         closeBeside()

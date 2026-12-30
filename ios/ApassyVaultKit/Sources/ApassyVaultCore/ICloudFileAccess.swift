@@ -3,7 +3,9 @@
 #if !os(watchOS)
 import ApassyVaultKit
 import CryptoKit
+import Darwin
 import Foundation
+import Synchronization
 
 /// Closed encrypted copies, captured together under provider coordination.
 public struct ICloudConflictSnapshot: Sendable {
@@ -25,6 +27,14 @@ public protocol ICloudFileAccess: Sendable {
     func publishForSync(from source: URL, to url: URL, expectedInputHash: String,
                         expectedConflictHashes: [String], outputHash: String,
                         authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool
+    /// The bookmark of a folder that the owner picked for a first iCloud file.
+    func makeFolderBookmark(for folder: URL) throws -> Data
+    /// The bookmark of the file `name` in a picked folder. Nil when no file has the name.
+    func makeBookmark(named name: String, in folder: URL) throws -> Data?
+    /// Write a NEW file `name` in a picked folder. False when a file has the name already: this
+    /// never replaces and never removes a file that it did not make.
+    func publishNew(from source: URL, named name: String, in folder: URL, outputHash: String,
+                    authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool
 }
 
 public extension ICloudFileAccess {
@@ -60,6 +70,8 @@ protocol ICloudItems: Sendable {
     func stopAccessing(_ url: URL)
     /// Whether the URL is a regular file in iCloud Drive, not a folder or a link.
     func isICloudFile(_ url: URL) throws -> Bool
+    /// Whether the URL is a folder in iCloud Drive, not a link.
+    func isICloudFolder(_ url: URL) throws -> Bool
     /// Ask iCloud for the latest version of the file. When the file is on this device already,
     /// iOS syncs the local copy with the version in iCloud.
     func requestLatest(_ url: URL) throws
@@ -76,6 +88,11 @@ struct SystemICloudItems: ICloudItems {
     func isICloudFile(_ url: URL) throws -> Bool {
         let values = try url.resourceValues(forKeys: [.isUbiquitousItemKey, .isDirectoryKey, .isSymbolicLinkKey])
         return values.isUbiquitousItem == true && values.isDirectory != true && values.isSymbolicLink != true
+    }
+
+    func isICloudFolder(_ url: URL) throws -> Bool {
+        let values = try url.resourceValues(forKeys: [.isUbiquitousItemKey, .isDirectoryKey, .isSymbolicLinkKey])
+        return values.isUbiquitousItem == true && values.isDirectory == true && values.isSymbolicLink != true
     }
 
     func requestLatest(_ url: URL) throws {
@@ -116,14 +133,108 @@ public struct CoordinatedICloudFileAccess: ICloudFileAccess {
     public func makeBookmark(for url: URL) throws -> Data {
         try access(url) {
             try validate(url)
-            #if os(macOS)
-            return try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
-            #else
-            // iOS obtains the scope from the document picker. withSecurityScope is
-            // a macOS-only bookmark option.
-            return try url.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
-            #endif
+            return try Self.bookmark(url)
         }
+    }
+
+    private static func bookmark(_ url: URL) throws -> Data {
+        #if os(macOS)
+        return try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #else
+        // iOS obtains the scope from the document picker. withSecurityScope is
+        // a macOS-only bookmark option.
+        return try url.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #endif
+    }
+
+    private func inFolder<T>(_ folder: URL, _ body: () throws -> T) throws -> T {
+        try access(folder) {
+            guard try items.isICloudFolder(folder) else {
+                throw VaultError(.notAllowed, "Select a folder in iCloud Drive.")
+            }
+            return try body()
+        }
+    }
+
+    public func makeFolderBookmark(for folder: URL) throws -> Data {
+        try inFolder(folder) { try Self.bookmark(folder) }
+    }
+
+    /// The bookmark is made while the folder is open, so it gives access to the file alone later.
+    public func makeBookmark(named name: String, in folder: URL) throws -> Data? {
+        try inFolder(folder) {
+            let url = folder.appendingPathComponent(name, isDirectory: false)
+            guard try Self.isTaken(url) else { return nil }
+            try validate(url)
+            return try Self.bookmark(url)
+        }
+    }
+
+    public func publishNew(from source: URL, named name: String, in folder: URL, outputHash: String,
+                           authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool {
+        guard try Self.hash(source) == outputHash else {
+            throw VaultError(.damaged, "The encrypted output file did not pass its check.")
+        }
+        return try inFolder(folder) {
+            let url = folder.appendingPathComponent(name, isDirectory: false)
+            var coordinationError: NSError?
+            var result: Result<Bool, any Error> = .failure(VaultError(.io, "iCloud did not give access to the folder."))
+            // No .forReplacing: a file that is there stays.
+            NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinationError) { actual in
+                result = Result {
+                    guard try !Self.isTaken(actual) else { return false }
+                    let created = Mutex(false)
+                    try authorize {
+                        let made = try Self.writeExclusively(from: source, to: actual, hash: outputHash)
+                        created.withLock { $0 = made }
+                    }
+                    return created.withLock { $0 }
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            return try result.get()
+        }
+    }
+
+    /// Whether anything has this name: a file, a folder, or a link, also a broken one.
+    private static func isTaken(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw VaultError(.io, "The iCloud folder cannot be read.") }
+        return false
+    }
+
+    /// Create `destination` and fill it. False when the name is taken, also when another program
+    /// took it a moment ago. After a failure only the file that this call made goes again.
+    static func writeExclusively(from source: URL, to destination: URL, hash expected: String) throws -> Bool {
+        let descriptor = Darwin.open(destination.path, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+            if errno == EEXIST { return false }
+            throw VaultError(.io, "The iCloud file could not be written.")
+        }
+        defer { Darwin.close(descriptor) }
+        do {
+            let input = try FileHandle(forReadingFrom: source)
+            defer { try? input.close() }
+            let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+            while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
+                try output.write(contentsOf: data)
+            }
+            try output.synchronize()
+            guard try hash(destination) == expected else {
+                throw VaultError(.damaged, "The iCloud file did not pass its check.")
+            }
+        } catch {
+            var mine = stat()
+            var there = stat()
+            if fstat(descriptor, &mine) == 0, lstat(destination.path, &there) == 0,
+                mine.st_dev == there.st_dev, mine.st_ino == there.st_ino
+            {
+                unlink(destination.path)
+            }
+            throw error
+        }
+        return true
     }
 
     public func resolveBookmark(_ data: Data) throws -> URL {

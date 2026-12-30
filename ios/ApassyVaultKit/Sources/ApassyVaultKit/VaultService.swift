@@ -33,6 +33,10 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case busy
         case tooLarge = "too_large"
         case io
+        /// This iPhone has the only copy of the vault: only `deleteOnlyCopy` removes it.
+        case onlyCopy = "only_copy"
+        /// Another file has the name of a first iCloud copy. The transfer takes the next name.
+        case occupied
         case `internal`
         /// The owner cancelled Face ID or the passphrase sheet (app side, not the core).
         case cancelled
@@ -134,12 +138,22 @@ public protocol VaultService: Sendable {
     func checkPassphrase(_ passphrase: String) async throws -> Bool
     func createLocalVault(name: String, passphrase: String) async throws -> VaultEntry
     /// Returns whether this iPhone left the relay team.
+    /// `onlyCopy` for a vault that is only on this iPhone, also with `force`.
     func removeVault(id: String, force: Bool) async throws -> Bool
+    /// Delete a vault that is only on this iPhone, for good. The app asks the owner first.
+    func deleteOnlyCopy(id: String) async throws
 
     /// Open an encrypted vault from iCloud Drive. Keep the selected file in iCloud Drive.
     func openICloudVault(url: URL, name: String, passphrase: String) async throws -> VaultEntry
     /// Connect an unlocked vault to its iCloud file after an identity check.
     func reconnectICloudVault(url: URL, vaultID: String) async throws
+    /// Make the first iCloud file of the selected, unlocked vault that is only on this iPhone.
+    /// It is a new file in `folder`; no file there is ever replaced by another vault. Nil: the
+    /// folder of an earlier try that did not finish. A failure leaves the vault as it was.
+    func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus
+    /// Whether an earlier `saveToICloudDrive` of the vault did not finish, so it can go on
+    /// without another choice of the folder.
+    func hasUnfinishedICloudSave(vaultID: String) async -> Bool
 
     // Several open vaults (`MultiVault.swift`). The app only. An item ID is a number of its vault,
     // so with more than one open vault every item call goes through `bound(to:)`.
@@ -388,6 +402,16 @@ public extension VaultService {
     func reconnectICloudVault(url: URL, vaultID: String) async throws {
         throw VaultError(.notAllowed, "This service cannot connect an iCloud vault.")
     }
+
+    func deleteOnlyCopy(id: String) async throws {
+        throw VaultError(.notAllowed, "This service cannot delete this vault.")
+    }
+
+    func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus {
+        throw VaultError(.notAllowed, "This service cannot save to iCloud Drive.")
+    }
+
+    func hasUnfinishedICloudSave(vaultID: String) async -> Bool { false }
 
     func identitySet() async throws -> IdentitySet {
         IdentitySet(passwords: try await credentialIdentities(), passkeys: [], codes: [])
