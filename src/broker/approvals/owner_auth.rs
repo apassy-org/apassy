@@ -750,6 +750,21 @@ pub enum OwnerAction {
         answer_key: Option<Vec<u8>>,
         account_key: Vec<u8>,
     },
+    /// Allow the requests of one Apple Watch that asked through its iPhone, by the signed grant of
+    /// that iPhone (connect-requests-v1 section 8.1): the owner's fresh Face ID there. Only
+    /// [`OwnerGate::authorize_watch_grant`] makes a proof for it; no Touch ID, passphrase, window,
+    /// answer, or feed action does. The proof names the exact keys of the watch, the iPhone, the
+    /// attempt, and the signed text.
+    AllowWatchByGrant {
+        team_id: String,
+        iphone_uuid: String,
+        attempt: String,
+        digest: String,
+        device_name: String,
+        sign_key: Vec<u8>,
+        answer_key: Vec<u8>,
+        account_key: Vec<u8>,
+    },
     /// Ask another Mac for the requests of the open vault through the Apassy Connect account
     /// (connect-requests-v1 section 7). The proof names the Connect origin, the account whose
     /// key signs the ask, and the questions team that the vault names now. The ask gives no
@@ -1066,7 +1081,9 @@ impl OwnerAction {
             Self::PairWithThisMac { .. } => {
                 concat!("Add an iPhone to this ", crate::computer!())
             }
-            Self::AllowRequests { .. } => "Allow requests on a device",
+            Self::AllowRequests { .. } | Self::AllowWatchByGrant { .. } => {
+                "Allow requests on a device"
+            }
             Self::AskRequests { .. } => {
                 concat!("Get requests on this ", crate::computer!())
             }
@@ -1565,6 +1582,10 @@ impl OwnerAction {
                 short_device_name(device_name),
                 crate::connect::key_fingerprint(account_key)
             ),
+            Self::AllowWatchByGrant { device_name, .. } => format!(
+                "let \"{}\" see and answer requests, allowed on your iPhone",
+                short_device_name(device_name)
+            ),
             Self::AskRequests { .. } => concat!(
                 "ask your other ",
                 crate::computer!(),
@@ -1661,6 +1682,7 @@ impl OwnerAction {
                 | Self::ConfirmConnectDevice { .. }
                 | Self::RevokeConnectDevice { .. }
                 | Self::AllowRequests { .. }
+                | Self::AllowWatchByGrant { .. }
                 | Self::TurnOnRequests { .. }
                 | Self::MoveRequests { .. }
                 | Self::CreatePublicLink { .. }
@@ -2680,6 +2702,10 @@ impl OwnerGate {
         }
         let (path, epoch) = self.session()?;
         let method = check.method();
+        // Only the grant of the iPhone proves it (`authorize_watch_grant`).
+        if matches!(action, OwnerAction::AllowWatchByGrant { .. }) {
+            return Err(OwnerAuthError::RemoteUnsupported);
+        }
         if matches!(action, OwnerAction::ActivateMailTask { .. })
             && !matches!(
                 method,
@@ -2833,6 +2859,48 @@ impl OwnerGate {
         {
             let _ = vault.record_interaction(InteractionKind::OwnerCheck, &action.reason(), &[]);
         }
+    }
+
+    /// The proof that the owner allowed the watch of `ask` with Face ID on the iPhone
+    /// (connect-requests-v1 section 8.1). The grant is read from the vault in this session and
+    /// checked there against the live rows (`check_grant`); nothing of it comes from the caller.
+    /// It never opens or extends the owner window, and it shows no prompt. `None`: no valid grant,
+    /// so the ask waits for the owner on this computer.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn authorize_watch_grant(
+        &self,
+        account: &crate::relay::requests::Account,
+        ask: &crate::relay::requests::Ask,
+        now: u64,
+    ) -> Result<Option<OwnerProof>, OwnerAuthError> {
+        let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
+        let vault = guard
+            .as_ref()
+            .filter(|vault| !vault.is_locked())
+            .ok_or(OwnerAuthError::VaultLocked)?;
+        let grant = crate::relay::requests::check_grant(vault, account, ask, now)
+            .map_err(|error| OwnerAuthError::Other(error.to_string()))?;
+        Ok(grant
+            .and_then(|grant| Self::watch_grant_action(&grant, ask))
+            .map(|action| OwnerProof::issue(action, CheckMethod::Remote, vault.epoch())))
+    }
+
+    /// The one action that `grant` allows for `ask`.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn watch_grant_action(
+        grant: &crate::relay::requests::WatchGrant,
+        ask: &crate::relay::requests::Ask,
+    ) -> Option<OwnerAction> {
+        Some(OwnerAction::AllowWatchByGrant {
+            team_id: grant.team_id.clone(),
+            iphone_uuid: grant.iphone.uuid.clone(),
+            attempt: grant.attempt.clone(),
+            digest: grant.digest.clone(),
+            device_name: ask.offer.name.clone(),
+            sign_key: ask.offer.sign_key.clone(),
+            answer_key: ask.offer.answer_key.clone()?,
+            account_key: ask.account_key.clone(),
+        })
     }
 
     /// Verify the approval signature of a paired iPhone (ADR 0020, contract section 7).
@@ -4803,6 +4871,79 @@ mod watch_answer_tests {
                 Ok(()),
                 "{choice:?}"
             );
+        }
+    }
+
+    /// The grant of an iPhone gives a watch its place, and nothing else changes: no check of this
+    /// Mac and no signature of a device proves that action, a watch still has no lasting choice,
+    /// and no window covers it.
+    #[test]
+    fn watch_authority_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let pass = "Synthetic grant gate pass";
+        let mut vault = Vault::create(&dir.path().join("gate.db"), pass).unwrap();
+        vault.unlock(pass).unwrap();
+        let slot: SharedVault = std::sync::Arc::new(std::sync::Mutex::new(Some(vault)));
+        let gate = OwnerGate::new(slot, None);
+        let action = OwnerAction::AllowWatchByGrant {
+            team_id: TEAM.to_owned(),
+            iphone_uuid: "phone-1".to_owned(),
+            attempt: "0".repeat(32),
+            digest: DIGEST.to_owned(),
+            device_name: "Synthetic Watch".to_owned(),
+            sign_key: vec![4; 65],
+            answer_key: vec![5; 65],
+            account_key: vec![6; 65],
+        };
+        assert!(action.needs_fresh_local_check(), "no window covers it");
+        for check in [
+            OwnerCheck::TouchId,
+            OwnerCheck::passphrase(pass),
+            OwnerCheck::Remote {
+                device_uuid: "phone-1".to_owned(),
+                team_id: TEAM.to_owned(),
+                qid: QID.to_owned(),
+                time: NOW,
+                signature: vec![1],
+                correction_of: None,
+            },
+        ] {
+            assert_eq!(
+                gate.authorize(action.clone(), check).unwrap_err(),
+                OwnerAuthError::RemoteUnsupported
+            );
+        }
+        // A grant that is not in the vault proves nothing, and the click has its own action.
+        let watch = row(
+            TrustedDeviceKind::Watch,
+            &DeviceKey::generate().unwrap(),
+            &DeviceKey::generate().unwrap(),
+        );
+        let ask = crate::relay::requests::Ask {
+            id: "0123456789abcdef".to_owned(),
+            offer: crate::relay::requests::Offer {
+                kind: TrustedDeviceKind::Watch,
+                name: "Synthetic Watch".to_owned(),
+                sign_key: watch.sign_key.clone(),
+                answer_key: watch.answer_key.clone(),
+            },
+            account_key: vec![6; 65],
+            at: NOW,
+            offer_sha256: String::new(),
+        };
+        let account = crate::relay::requests::Account {
+            origin: "https://connect.example.test".to_owned(),
+            account_id: "acc_k7m2q4x3ca".to_owned(),
+            known: vec![vec![6; 65]],
+        };
+        assert!(
+            gate.authorize_watch_grant(&account, &ask, NOW)
+                .unwrap()
+                .is_none()
+        );
+        // Every answer to a run stays refused for a watch, with either key.
+        for choice in every_choice() {
+            assert!(remote_key(&watch, &choice).is_none(), "{choice:?}");
         }
     }
 

@@ -597,9 +597,8 @@ impl Start {
     pub(super) fn node_target_for(
         &self,
         action: &OwnerAction,
-        attempt: u64,
-        prompt: &Arc<OwnerPrompt>,
         cancel: &AuthCancel,
+        check: impl FnOnce(&OwnerGate) -> Result<OwnerProof>,
     ) -> Result<Target> {
         let Plan::Node(plan) = &self.plan else {
             return Err(unavailable());
@@ -607,7 +606,7 @@ impl Start {
         let control = self.control.as_ref().ok_or_else(unavailable)?;
         let node = control.node().ok_or_else(unavailable)?;
         node_way(&node, &self.session, cancel)?;
-        let proof = self.owner_check(prompt, attempt, action, cancel)?;
+        let proof = check(&self.gate)?;
         self.session
             .with(|vault| checked(proof, action, cancel, vault).map(|_| ()))?;
         self.team_on_node(plan, control, &node, cancel)
@@ -691,7 +690,7 @@ impl Start {
         Ok(())
     }
 
-    fn owner_check(
+    pub(super) fn owner_check(
         &self,
         prompt: &Arc<OwnerPrompt>,
         attempt: u64,

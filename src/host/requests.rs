@@ -7,6 +7,10 @@
 //! team on its node, writes the trusted device row, and names the route, with the Connect
 //! route in it. A hosted relay never gets a team for this.
 //!
+//! For an Apple Watch the click on this Mac can come from the iPhone: a grant that its answer key
+//! signed after Face ID (section 8.1). [`Granted`] then runs the same [`Allow`] with every other
+//! check. [`end_revoked`] and the settle step end a watch that the owner turned off.
+//!
 //! The same module turns the requests of one device off and on, moves the paired devices of a
 //! hosted team to the node with the keys that they have, and lets this Mac ask when another Mac
 //! holds the requests.
@@ -37,12 +41,14 @@ use crate::relay::membership::{
 use crate::relay::pairing::pairing_route;
 use crate::relay::requests::{
     Account, Ask, HereState, Offer, SignedOffer, WaitsFor, allow_ask, ask_key, asks_now,
-    cancel_ask, close_ask, device_links, existing_device, here, link_device, open_asks, own_queue,
-    publish_queue, publish_route, queue_recipients, read_route, serves_own_queue, take_route,
-    waits_for, write_ask,
+    cancel_ask, check_grant, close_ask, device_links, existing_device, here, link_device,
+    open_asks, own_queue, publish_queue, publish_removals, publish_route, queue_recipients,
+    read_route, removals_due, serves_own_queue, take_route, waits_for, write_ask,
 };
-use crate::sync::{RelayCallError, RelayMember, RelayUrl, device_name};
-use crate::vault::{RelayMembership, TrustedDevice, TrustedDeviceKind, Vault};
+use crate::sync::{RelayCallError, RelayMember, RelayUrl, device_name, sha256_hex};
+use crate::vault::{
+    ActivityDecision, NewActivity, RelayMembership, TrustedDevice, TrustedDeviceKind, Vault,
+};
 
 /// One device of the account that asks for the requests.
 #[derive(Serialize)]
@@ -475,25 +481,39 @@ impl Allow {
     /// It blocks for Connect, the owner check, and the start of this Mac's node; `cancel`
     /// ends each of them.
     pub fn run(self, attempt: u64, prompt: &Arc<OwnerPrompt>, cancel: &AuthCancel) -> Result<()> {
-        self.allow(attempt, prompt, cancel)
+        self.allow(Some((attempt, prompt)), cancel)
             .map_err(Error::without_relay)
     }
 
-    fn allow(self, attempt: u64, prompt: &Arc<OwnerPrompt>, cancel: &AuthCancel) -> Result<()> {
+    /// `click`: the owner check on this Mac. `None`: only the grant of the iPhone counts, with no
+    /// prompt and no owner window.
+    fn allow(self, click: Option<(u64, &Arc<OwnerPrompt>)>, cancel: &AuthCancel) -> Result<()> {
         let known = fresh_account(&self.account)?;
         self.still_asked(&known)?;
         let offer = &self.ask.offer;
-        let action = OwnerAction::AllowRequests {
-            team_id: self.start.node_team(),
-            device_name: offer.name.clone(),
-            kind: offer.kind,
-            sign_key: offer.sign_key.clone(),
-            answer_key: offer.answer_key.clone(),
-            account_key: self.ask.account_key.clone(),
+        let action = match click {
+            Some(_) => OwnerAction::AllowRequests {
+                team_id: self.start.node_team(),
+                device_name: offer.name.clone(),
+                kind: offer.kind,
+                sign_key: offer.sign_key.clone(),
+                answer_key: offer.answer_key.clone(),
+                account_key: self.ask.account_key.clone(),
+            },
+            None => self
+                .session
+                .with(|vault| self.granted_action(vault, &known))?,
         };
         let target = self
             .start
-            .node_target_for(&action, attempt, prompt, cancel)?;
+            .node_target_for(&action, cancel, |gate| match click {
+                Some((attempt, prompt)) => self.start.owner_check(prompt, attempt, &action, cancel),
+                None => gate
+                    .authorize_watch_grant(&known, &self.ask, crate::vaults::now())
+                    .ok()
+                    .flatten()
+                    .ok_or_else(Error::changed),
+            })?;
         let (url, _) = target.address.as_ref().ok_or_else(pairing::unavailable)?;
         if cancel.is_cancelled() {
             return Err(Error::cancelled());
@@ -512,14 +532,20 @@ impl Allow {
         let kept = self.session.with(|vault| {
             // The last look at the ask is under the lock of the writes that it allows.
             self.same_ask(vault, &known)?;
+            if click.is_none() && self.granted_action(vault, &known)? != action {
+                return Err(Error::changed());
+            }
             let member = primary_membership(vault)?
                 .filter(|member| {
                     member.team_id == target.client.team_id()
                         && member.public_key == target.client.public_key()
                 })
                 .ok_or_else(Error::changed)?;
-            // A setting of the node, not of the device: it is on before anything is trusted.
-            vault.set_cloud_tailnet_on(true)?;
+            // A setting of the node, not of the device: it is on before anything is trusted. A
+            // grant of the iPhone covers the watch only, so it changes no setting of this Mac.
+            if click.is_some() {
+                vault.set_cloud_tailnet_on(true)?;
+            }
             allow_ask(
                 vault,
                 &known,
@@ -529,6 +555,16 @@ impl Allow {
                 number,
                 crate::vaults::now(),
             )?;
+            if click.is_none() {
+                record(
+                    vault,
+                    "requests-watch-allow",
+                    format!(
+                        "Allowed \"{}\" to see and answer requests, with Face ID on your iPhone.",
+                        offer.name
+                    ),
+                );
+            }
             Ok(())
         });
         if kept.is_err() && existing.is_none() {
@@ -549,6 +585,13 @@ impl Allow {
         kept
     }
 
+    /// What the grant of the iPhone allows now, from the vault. Without one nothing goes on.
+    fn granted_action(&self, vault: &Vault, known: &Account) -> Result<OwnerAction> {
+        check_grant(vault, known, &self.ask, crate::vaults::now())?
+            .and_then(|grant| OwnerGate::watch_grant_action(&grant, &self.ask))
+            .ok_or_else(Error::changed)
+    }
+
     fn still_asked(&self, known: &Account) -> Result<Option<TrustedDevice>> {
         self.session.with(|vault| self.same_ask(vault, known))
     }
@@ -562,6 +605,88 @@ impl Allow {
         }
         existing_device(vault, &ask.offer).map_err(|_| other_keys())
     }
+}
+
+/// A line of Activity for a step without a click on this Mac. A failure changes nothing.
+fn record(vault: &mut Vault, operation: &str, reason: String) {
+    let _ = vault.record_activity(&NewActivity {
+        agent_id: None,
+        agent_name: String::new(),
+        item_id: None,
+        operation: operation.to_owned(),
+        decision: ActivityDecision::Allow,
+        reason,
+    });
+}
+
+/// The watches that iPhones of the owner allowed with Face ID, ready to run off the event thread.
+pub(super) struct Granted(Vec<Allow>);
+
+impl Granted {
+    /// The asks with a valid grant for this Mac, which must hold the questions team on its node
+    /// already. Every other ask stays in the list for the owner's click.
+    pub(super) fn find(host: &Host) -> Self {
+        let asks = || -> Result<Vec<Ask>> {
+            let node = host
+                .pairing_control()
+                .and_then(|control| control.node())
+                .ok_or_else(pairing::unavailable)?;
+            let known = account_of(&host.connect_session()).ok_or_else(no_account)?;
+            VaultSession::open(host)?.with(|vault| {
+                if node.own_questions_team(vault).is_none() {
+                    return Ok(Vec::new());
+                }
+                let now = crate::vaults::now();
+                let mut out = Vec::new();
+                for ask in open_asks(vault, &known, now)? {
+                    if check_grant(vault, &known, &ask, now)?.is_some() {
+                        out.push(ask);
+                    }
+                }
+                Ok(out)
+            })
+        };
+        Self(
+            asks()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|ask| {
+                    let fingerprint = crate::connect::key_fingerprint(&ask.account_key);
+                    Allow::prepare(host, &ask.id, &fingerprint, &ask.revision()).ok()
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Allow each one. A step that fails trusts nothing; the next tick tries again while the grant
+    /// holds, and after that the ask waits for the click.
+    pub(super) fn run(self) {
+        for allow in self.0 {
+            let _ = allow.allow(None, &AuthCancel::new());
+        }
+    }
+}
+
+/// End each watch that the owner turned off on an iPhone: its row, and the question key. The relay
+/// number then goes as for each removed device. It needs no account and no relay. Returns whether
+/// a watch went.
+pub(super) fn end_revoked(vault: &mut Vault) -> Result<bool> {
+    let gone = vault.remove_revoked_watches()?;
+    for device in &gone {
+        record(
+            vault,
+            "requests-watch-off",
+            format!(
+                "Removed \"{}\". It was turned off on an iPhone.",
+                device.name
+            ),
+        );
+    }
+    Ok(!gone.is_empty())
 }
 
 fn other_keys() -> Error {
@@ -1058,9 +1183,10 @@ pub(super) fn settle(
         };
         return took || served;
     };
-    let _ = node
-        .as_ref()
-        .map(|node| name_route(session, account, &known, node, &own));
+    if let Some(node) = &node {
+        let _ = name_route(session, account, &known, node, &own);
+        let _ = confirm_primary(session, account, &known, node, &own);
+    }
     // This Mac holds the questions team: it has no second queue.
     stop_queue(session, node.as_deref())
 }
@@ -1074,6 +1200,69 @@ fn stop_queue(session: &VaultSession, node: Option<&Node>) -> bool {
     session
         .with(|vault| Ok(vault.forget_own_queue()?))
         .unwrap_or(false)
+}
+
+/// Say for each revoked watch that it is in no list of the questions team on this Mac's node.
+fn confirm_primary(
+    session: &VaultSession,
+    account: &AccountSession,
+    known: &Account,
+    node: &Node,
+    own: &RelayMembership,
+) -> Result<()> {
+    if node.serves() != Some(session.epoch())
+        || session
+            .with(|vault| Ok(removals_due(vault, known, own)?))?
+            .is_empty()
+    {
+        return Ok(());
+    }
+    let signer = account.signer().ok_or_else(signed_out)?;
+    let (client, ..) = node
+        .pairing_client(session.slot(), None)
+        .map_err(pairing::node_error)?;
+    let confirmed = confirm_removals(session, known, &signer, &client, own);
+    client.close();
+    confirmed
+}
+
+/// Take the revoked keys out of the team of `client`, read its list again, and then confirm the
+/// keys that are not in it. An enrollment that broke off before its row goes this way too.
+fn confirm_removals(
+    session: &VaultSession,
+    known: &Account,
+    signer: &AccountSigner,
+    client: &QuestionsClient,
+    member: &RelayMembership,
+) -> Result<()> {
+    let due = session.with(|vault| Ok(removals_due(vault, known, member)?))?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let hashed = |list: Vec<(u64, Vec<u8>)>| -> BTreeMap<String, u64> {
+        list.into_iter()
+            .map(|(number, key)| (sha256_hex(&key), number))
+            .collect()
+    };
+    let before = hashed(client.device_keys()?);
+    for number in due.iter().filter_map(|id| before.get(id)) {
+        let _ = client.remove_device(*number);
+    }
+    let after = hashed(client.device_keys()?);
+    let gone: Vec<String> = due
+        .into_iter()
+        .filter(|id| !after.contains_key(id))
+        .collect();
+    session.with(|vault| {
+        Ok(publish_removals(
+            vault,
+            known,
+            signer,
+            member,
+            &gone,
+            crate::vaults::now(),
+        )?)
+    })
 }
 
 /// Serve the requests of this Mac from its own node (connect-requests-v1), so they do not need
@@ -1121,6 +1310,12 @@ fn serve_queue(
         .own_queue_team(session.slot(), &device_name(), tunnel)
         .map_err(pairing::node_error)?;
     let changed = fill_queue(session, known, signer, &client, &url, member);
+    // Only after the record of the queue names the live devices.
+    if changed.is_ok()
+        && let Ok(Some(own)) = session.with(|vault| Ok(own_queue(vault)?))
+    {
+        let _ = confirm_removals(session, known, signer, &client, &own.membership);
+    }
     client.close();
     changed
 }
@@ -1325,6 +1520,7 @@ mod tests {
             },
             account_key: key(),
             at: 0,
+            offer_sha256: String::new(),
         }
     }
 

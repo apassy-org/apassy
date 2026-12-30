@@ -687,7 +687,8 @@ fn change_relay_devices(
     Ok(true)
 }
 
-/// Whether `key` is the `sign_key` or the `answer_key` of a removed device.
+/// Whether `key` is the `sign_key` or the `answer_key` of a removed device, or a key that the
+/// owner revoked (connect-requests-v1 section 8.2), also before a Mac removed its row.
 pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
     let found: Option<i64> = conn
         .query_row(
@@ -698,7 +699,7 @@ pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
         )
         .optional()
         .map_err(storage)?;
-    Ok(found.is_some())
+    Ok(found.is_some() || super::requests::key_revoked(conn, key)?)
 }
 
 /// Mark the live device `uuid` removed, inside the caller's transaction: its row stays

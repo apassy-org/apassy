@@ -40,6 +40,14 @@ use crate::vault::{
     TrustedDevice, TrustedDeviceKind, Vault, VaultError, VaultErrorKind, VaultResult,
 };
 
+mod watch;
+
+pub use watch::{
+    GRANT_PREFIX, GRANT_SECONDS, GrantText, Removal, SwitchState, SwitchView, WatchGrant,
+    WatchReport, check_grant, pending_removal, prepare_grant, publish_removals, removals_due,
+    revoke_watch, revoked_numbers, watch_identity, watch_removal, watch_switch, write_grant,
+};
+
 /// The record of an ask: this prefix and [`ask_id`].
 pub const ASK_PREFIX: &str = "requests-ask-v1:";
 /// The record that links a trusted device to its account device: this prefix and the UUID of
@@ -210,6 +218,8 @@ pub struct Ask {
     /// The account device key that signed it.
     pub account_key: Vec<u8>,
     pub at: u64,
+    /// The SHA-256 of the whole signed offer ([`SignedOffer::sha256`]).
+    pub offer_sha256: String,
 }
 
 impl Ask {
@@ -308,6 +318,12 @@ impl SignedOffer {
         Ok(signed)
     }
 
+    /// The hex SHA-256 of the offer with its signature, as it travels.
+    pub fn sha256(&self) -> VaultResult<String> {
+        let text = serde_json::to_vec(self).map_err(|_| invalid())?;
+        Ok(sha256_hex(&text))
+    }
+
     /// The offer, when its relay key signed it and every field has its form. An iPhone and a
     /// watch need an answer key that is not their relay key; a Mac has none.
     pub fn open(&self, now: u64) -> Option<Offer> {
@@ -380,24 +396,39 @@ pub fn write_ask(
     if vault.trusted_key_removed(&opened.sign_key)? {
         return Err(VaultError::new(VaultErrorKind::AlreadyExists));
     }
+    let id = ask_id(&opened.sign_key);
+    let value = ask_record(vault, account, signer, offer, now)?;
+    vault.write_requests_record(&format!("{ASK_PREFIX}{id}"), &value)?;
+    Ok(id)
+}
+
+/// The signed ask of `offer` for the open vault.
+fn ask_record(
+    vault: &Vault,
+    account: &Account,
+    signer: &AccountSigner,
+    offer: &SignedOffer,
+    at: u64,
+) -> VaultResult<Vec<u8>> {
     let body = AskBody {
         v: 1,
         vault_id: vault.sync_identity()?.vault_id,
         account_id: account.account_id.clone(),
         origin: account.origin.clone(),
         offer: offer.clone(),
-        at: now,
+        at,
     };
-    let id = ask_id(&opened.sign_key);
-    vault.write_requests_record(&format!("{ASK_PREFIX}{id}"), &seal(signer, "ask", &body)?)?;
-    Ok(id)
+    seal(signer, "ask", &body)
 }
 
-/// End the ask `id`: it was allowed, refused, or taken back. An unknown id changes nothing.
+/// End the ask `id`: it was allowed, refused, or taken back. The grant of a watch ends with it. An
+/// unknown id changes nothing.
 pub fn close_ask(vault: &mut Vault, id: &str) -> VaultResult<()> {
     let name = format!("{ASK_PREFIX}{id}");
     if vault.read_vault_secret(&name)?.is_some() {
-        vault.write_requests_record(&name, CLOSED)?;
+        let mut records = vec![(name, CLOSED.to_vec())];
+        records.extend(watch::closed_grant(vault, id)?);
+        vault.write_requests_records(&records)?;
     }
     Ok(())
 }
@@ -434,6 +465,7 @@ pub fn open_asks(vault: &Vault, account: &Account, now: u64) -> VaultResult<Vec<
             offer,
             account_key,
             at: body.at,
+            offer_sha256: body.offer.sha256()?,
         });
     }
     Ok(out)
@@ -585,6 +617,7 @@ pub fn allow_ask(
         records.push((link_name(&uuid), value));
     }
     records.push((format!("{ASK_PREFIX}{}", ask.id), CLOSED.to_vec()));
+    records.extend(watch::closed_grant(vault, &ask.id)?);
     vault.allow_requests(
         &AllowedDevice {
             uuid: &uuid,
@@ -893,19 +926,22 @@ pub fn serves_own_queue(
 
 /// The devices that this Mac adds to its own queue: every other live device that a Mac
 /// allowed in the questions team. A device that is off keeps its place; its answers are
-/// refused.
+/// refused. A revoked one is not there, also before its row went.
 pub fn queue_recipients(vault: &Vault) -> VaultResult<Vec<TrustedDevice>> {
     let Some(primary) = primary_membership(vault)? else {
         return Ok(Vec::new());
     };
-    Ok(vault
-        .trusted_devices()?
-        .into_iter()
-        .filter(|device| {
-            device.sign_key != primary.public_key
-                && device.relay_devices.contains_key(&primary.team_id)
-        })
-        .collect())
+    let mut out = vault.trusted_devices()?;
+    out.retain(|device| {
+        device.sign_key != primary.public_key && device.relay_devices.contains_key(&primary.team_id)
+    });
+    let mut kept = Vec::new();
+    for device in out {
+        if !vault.key_revoked(&device.sign_key)? {
+            kept.push(device);
+        }
+    }
+    Ok(kept)
 }
 
 /// Name this Mac's own queue for the devices of the account. `member` is its membership there
@@ -1030,6 +1066,47 @@ pub fn mac_queues(vault: &Vault, account: &Account, now: u64) -> VaultResult<Vec
     queues_of(vault, account, &member.public_key, &member.key_pkcs8, now)
 }
 
+/// A queue record of a live trusted Mac of the questions team, whoever is in it.
+struct SignedQueue {
+    body: MacBody,
+    mac: TrustedDevice,
+    numbers: BTreeMap<Vec<u8>, u64>,
+}
+
+/// The queue records for the questions team `team` that a verified device of the account and the
+/// relay key of a live trusted Mac of that team signed for this vault and this account. Its address
+/// and its time are not checked here.
+fn signed_queues(vault: &Vault, account: &Account, team: &str) -> VaultResult<Vec<SignedQueue>> {
+    let vault_id = vault.sync_identity()?.vault_id;
+    let trusted = vault.trusted_devices()?;
+    let mut out = Vec::new();
+    for (id, value) in vault.requests_records(MAC_PREFIX)? {
+        let Some(((body, _), mac_key, numbers)) = read_mac(&value, account) else {
+            continue;
+        };
+        let holds = body.vault_id == vault_id
+            && body.account_id == account.account_id
+            && body.origin == account.origin
+            && body.primary_team == team
+            && body.team_id != team
+            && body.mac.to_ascii_lowercase() == id;
+        let mac = trusted.iter().find(|device| {
+            device.uuid == body.mac
+                && device.kind == TrustedDeviceKind::Mac
+                && device.sign_key == mac_key
+                && device.relay_devices.contains_key(team)
+        });
+        if let Some(mac) = mac.filter(|_| holds) {
+            out.push(SignedQueue {
+                mac: mac.clone(),
+                body,
+                numbers,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// [`mac_queues`] for the trusted device with the relay key `public_key`.
 fn queues_of(
     vault: &Vault,
@@ -1052,27 +1129,12 @@ fn queues_of(
     if !vault.requests_on(&me.uuid)? {
         return Ok(Vec::new());
     }
-    let vault_id = vault.sync_identity()?.vault_id;
     let mut out = Vec::new();
-    for (id, value) in vault.requests_records(MAC_PREFIX)? {
-        let Some(((body, _), mac_key, numbers)) = read_mac(&value, account) else {
-            continue;
-        };
-        let holds = body.vault_id == vault_id
-            && body.account_id == account.account_id
-            && body.origin == account.origin
-            && body.primary_team == team
-            && body.team_id != team
-            && body.mac.to_ascii_lowercase() == id
-            && body.at <= now.saturating_add(AHEAD_SECONDS);
-        let mac = trusted.iter().find(|device| {
-            device.uuid == body.mac
-                && device.uuid != me.uuid
-                && device.kind == TrustedDeviceKind::Mac
-                && device.sign_key == mac_key
-        });
-        let (Some(mac), Some(number), Some(mac_number)) =
-            (mac, numbers.get(public_key), numbers.get(&mac_key))
+    for queue in signed_queues(vault, account, &team)? {
+        let SignedQueue { body, mac, numbers } = queue;
+        let holds = mac.uuid != me.uuid && body.at <= now.saturating_add(AHEAD_SECONDS);
+        let (Some(number), Some(mac_number)) =
+            (numbers.get(public_key), numbers.get(&mac.sign_key))
         else {
             continue;
         };
@@ -1081,12 +1143,12 @@ fn queues_of(
             relay_url: body.relay_url,
             pin: body.pin,
             alt: body.alt,
-            mac_key,
+            mac_key: mac.sign_key.clone(),
         };
         if holds && route.dials_through(&account.origin) {
             out.push(MacQueue::new(
                 &route,
-                (mac, *mac_number),
+                (&mac, *mac_number),
                 (me, *number),
                 key_pkcs8,
             ));

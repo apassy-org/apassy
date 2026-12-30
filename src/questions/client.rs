@@ -751,6 +751,24 @@ impl QuestionsClient {
         self.device_call("GET", "/v1/devices", None)
     }
 
+    /// The live devices of the team with their relay keys: number and key. A device without a
+    /// readable key makes the whole list unreadable, so nothing is concluded from a part of it.
+    pub fn device_keys(&self) -> Result<Vec<(u64, Vec<u8>)>, SyncError> {
+        #[derive(Deserialize)]
+        struct Live {
+            id: u64,
+            public_key: String,
+        }
+        let live: Vec<Live> = self.device_call("GET", "/v1/devices", None)?;
+        live.into_iter()
+            .map(|device| {
+                decode_b64u(&device.public_key)
+                    .map(|key| (device.id, key))
+                    .ok_or(SyncError::RelayUnreachable)
+            })
+            .collect()
+    }
+
     /// `DELETE /v1/devices/{id}`: revoke a device of the team (relay-sync-v1 section 9),
     /// after Settings > Devices removed its trusted device. The relay then routes it no
     /// question and sends it no push: a revoked device is out of every routing set. The

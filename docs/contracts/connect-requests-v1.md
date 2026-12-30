@@ -2,10 +2,11 @@
 
 A device of an Apassy Connect account gets the requests of a vault without a code: it asks
 through the synced vault, and the owner allows its exact keys once on the Mac that holds the
-requests. The requests then go through the account tunnel ([connect-tunnel-v1](connect-tunnel-v1.md)).
+requests. An iPhone that is allowed can allow its Apple Watch itself with Face ID (section 8.1). The
+requests then go through the account tunnel ([connect-tunnel-v1](connect-tunnel-v1.md)).
 Each further Mac that the owner allowed then serves its own requests (section 7.1).
 
-Source: `src/relay/requests.rs`, `src/vault/requests.rs`, `src/host/requests.rs`,
+Source: `src/relay/requests.rs`, `src/relay/requests/watch.rs`, `src/vault/requests.rs`, `src/host/requests.rs`,
 `src/connect/dial.rs`, `ios/ApassyCore/src/core/requests.rs`,
 `ios/ApassyCore/src/core/mac_queues.rs`. Operations:
 [mac-core-v1 devices](mac-core-v1/devices.md) and [ios-core-v1](ios-core-v1.md) section 5.17.
@@ -35,6 +36,10 @@ write of a row wins. A row is never deleted; a closed one has the value `{"v":1,
 | `requests-device-v1:<device uuid>` | the Mac that allowed the device | the link to its account device (section 5.1) |
 | `requests-mac-v1:<mac uuid>` | the Mac that serves its own requests | its own queue (section 7.1) |
 | `requests-off-v1:<device uuid>` | any device with the open vault | `{"v":1,"off":true\|false}` (section 9) |
+| `requests-grant-v1:<id>` | the iPhone that asks for its watch | the owner's Face ID for that ask (section 8.1) |
+| `requests-revoke-v1:<hex SHA-256 of a key>` | any device with the open vault | the end of a watch key (section 8.2) |
+| `requests-removed-v1:<hex SHA-256>` | each Mac that serves requests | the key is in its team no more (section 8.3) |
+| `requests-switch-v1:<device uuid>` | the iPhone | the watch that this iPhone turned on (section 8.4) |
 
 A name has only lowercase letters, digits, `-`, and `:`, and at most 96 bytes. A value has at most 8 KiB,
 and one read selects the 256 newest records for a prefix and returns them in name order. A value that did not change is not
@@ -50,7 +55,8 @@ An ask, a route, and a link are signed: `{"v":1,"body":"<JSON text>","account_ke
 - Any other record is left out without an error. A device name never decides anything.
 
 The record of a queue has the same form with the tag `mac` and one more field, `key_signature`
-(section 7.1).
+(section 7.1). A removal has that form too, with the tag `removed`. A grant has the signature of the
+answer key of the iPhone instead.
 
 ## 3. The key that waits
 
@@ -262,7 +268,7 @@ A watch has no account key and opens no dial.
 
 1. The watch makes an offer. The paired iPhone puts it into an ask, signed by the account key of the
    iPhone.
-2. The owner allows the exact keys of the watch on the Mac.
+2. The owner allows the exact keys of the watch: with Face ID on the iPhone (section 8.1), or on the Mac.
 3. The iPhone seals the question handoff and the route to the relay key of the watch (P-256 ECDH
    with a new key, HKDF-SHA256 and ChaCha20-Poly1305, info and AAD `apassy-connect-watch-handoff-v1`). Only that
    watch opens it. `not_ready` until the Mac allowed the watch and the vault synced. `not_allowed` after the
@@ -286,7 +292,7 @@ a later read, and asks by itself when it opens. Until the new handoff the watch 
 The iPhone can take the ask of the watch back (`requests_watch_cancel`) while no Mac answered it. It
 needs the offer that the watch signed. The open ask must have the same relay key and answer key, and
 the account key of this iPhone. An ask of another iPhone stays. After an allowance there is nothing to
-take back: the owner removes the watch on the Mac.
+take back: the owner turns the watch off on the iPhone (section 8.2), or removes it on the Mac.
 
 The watch sends `cancel` with its offer to the iPhone. The answer is `cancelled` (the ask is closed in the
 vault of the iPhone), `not_pending` (no ask is open, so a Mac can have allowed the watch), `not_allowed` (the
@@ -304,6 +310,119 @@ the iPhone cannot answer for it. The iPhone sees the short-lived relay token of 
 
 Without the iPhone the watch reaches a Mac only through the direct route of
 [ios-core-v1](ios-core-v1.md) section 2.1.
+
+### 8.1 The owner allows the watch on the iPhone
+
+The switch of the iPhone app needs no code and no click on the Mac. The iPhone writes the ask of the watch
+and, in the same transaction, a **grant**: `{"v":1,"body":"<JSON text>","signature":"<b64u>"}`.
+
+- The signature is of the **answer key** of the iPhone (Secure Enclave, P-256, DER), over
+  `apassy-connect watch-grant v1`, `watch`, and the body, joined with one `0x00` byte. The app asks for a
+  **fresh Face ID** for this one signature. No answer and no other record has this tag.
+- The body has `v`, `vault_id`, `account_id`, `origin`, `team_id`, `mac` and `mac_key` (the Mac that holds
+  the requests), `iphone` and `iphone_number`, `ask`, `sign_key` and `answer_key` (of the watch), `name`,
+  `offer` (the SHA-256 of the whole signed offer), `attempt` (16 random bytes, hex), `at`, and `expires_at`.
+- The core gives the app the exact bytes to sign. Before it writes, it builds the text again from its own
+  rows, and checks the signature with the answer key of its own live row.
+- A grant counts for **10 minutes**. It goes with two syncs: the iPhone sends the vault at once, and the Mac
+  reads it with its next round. iCloud Drive can need some minutes for that. A shorter time would show the
+  ask on the Mac without a need. A Mac that sleeps longer shows the ask.
+
+The Mac that the grant names uses it **in place of the owner's click** of section 5, and only there. Steps 1
+and 3 to 6 stay as they are, and the Mac checks the grant again in the step that writes. It builds the
+text from its own vault and compares the whole text. It takes only the iPhone, the attempt, and the time from
+the record. All of these must be true:
+
+- the ask is of a watch, holds now, and has the same time as the grant;
+- the iPhone has a live row of kind iPhone, its requests are on, it has a number in the questions team, and
+  its answer key is not its relay key;
+- the account key of the ask is the one that the link of section 5.1 names for that iPhone;
+- the keys of the watch have no row, and were never removed or revoked. So a grant counts once.
+
+In any other case the grant does nothing: the ordinary ask waits for the owner's click, also on a Mac of an
+earlier version, which ignores the record. The end of an ask ends its grant.
+
+The owner gate has an action of its own for this (`AllowWatchByGrant`). No prompt opens, an open owner window
+is not used, and none starts. The answer key gets no other right: an answer of the feed cannot allow a
+device. A grant does not turn on a setting of the Mac. It needs a questions team that is on the node of this
+Mac already. The Mac writes the Activity line `requests-watch-allow`.
+
+Every attempt has new keys. The core refuses an offer with keys that the vault saw before
+(`already_exists`), and refuses a new attempt while an earlier watch of this iPhone is allowed or not
+removed yet. The keys of an earlier attempt that nobody allowed are revoked with the new one.
+
+### 8.2 The end of a watch
+
+**Off** on the iPhone asks for a confirmation, and for no Face ID, because it only takes authority away. It
+writes one record for the relay key of the watch and one for its answer key, and closes the ask and the
+grant, in one transaction. The record counts by its **name alone**: a damaged or changed value still
+ends the key, and no write takes the end back.
+
+**Who may revoke:** each device with the open vault. The record has no signature. Such a device can already
+remove a row of the vault, and the worst that a wrong revoke does is that the owner turns the watch on again.
+
+From the moment that a Mac has the record:
+
+- it refuses each answer of the key when it checks the answer and again when it applies it, also before it
+  removed the row. A Deny is refused too;
+- an access that this watch allowed and that no run used yet ends;
+- no grant, ask, or code brings the key back. The end wins in each order of the syncs, a restart, and a cancel.
+
+The next tick of each Mac then removes the row, rotates the question key (as a removal on a Mac does),
+revokes the device in the teams of its node, and writes the Activity line `requests-watch-off`. The
+iPhone tries at once to take the watch out of each team that it can reach (`DELETE /v1/devices/{number}`),
+and tries again after a sync. The answer to that call is no confirmation.
+
+The setting `requests-off-v1` of section 9 is a preference that can be turned on again. It is not this Off.
+
+### 8.3 When the watch is off
+
+A Mac that took a revoked key out reads the device list of its node again. When the key is not in it, the Mac
+writes `requests-removed-v1:<id>`; the `<id>` is the SHA-256 of its relay key and the hex SHA-256 of the
+revoked key. The body has `v`, `vault_id`, `account_id`, `origin`, `mac`, `mac_key`, `team_id`, `revoked`, and
+`at`. It has both signatures of a queue record (section 7.1), with the tag `removed`.
+
+The iPhone shows **Off** only when all of these are true. Until then it shows **Removing…**, also after a
+restart, offline, or while one Mac is away:
+
+- the revoke is there, and no row of the key is live;
+- the Mac of the route confirmed that the questions team has no number of the key any more;
+- each other live Mac with a valid queue record confirmed it for the team of that queue, and its queue record
+  does not name the key.
+
+The confirmation names the key and the team, so it cannot be older than the revoke, and no clock is compared.
+A Mac that the owner removed from Requests holds nothing back. A Mac of an earlier version never confirms:
+update it, or remove it.
+
+### 8.4 The switch and the watch that it is about
+
+The switch record keeps the watch of the last attempt: its keys, its name, the attempt, whether it is on, and
+whether the removal finished. A second device that reads it gets no right from it.
+
+The watch sends the hex SHA-256 of its relay key with its connection report. The switch is **On** only while
+the connected watch reports the key of a live row with a number in the questions team, and reports that it has
+the keys of the vault.
+
+A watch that was turned on here ends without the owner, as in section 8.2, when:
+
+- no watch is paired with the iPhone any more. Only an activated session counts;
+- the paired watch reports another key or none. A watch that never confirmed its keys gets two minutes from
+  the attempt, because an earlier report can arrive late.
+
+A watch without this field in its report, or without Apassy, ends nothing. **A watch that was added with a
+code or a click on a Mac keeps working**, shows On when its key matches, and is never registered again or
+removed without the owner. A new, reset, or other watch is off, and never turns on by itself.
+
+**One watch at a time.** An iPhone talks only to the watch that is active. An owner with two watches uses the
+one that was turned on last: with the other one on the wrist, the first one is ended.
+
+The identity ends a watch only while the vault is open on the iPhone. In another vault it ends when the owner
+opens that vault.
+
+**Registered is not reachable.** The switch says nothing about the way of the requests. Through Connect they
+reach the watch only while Apassy is open and unlocked on the iPhone. The app shows the last contact with a Mac
+only from an answer of a Mac that this iPhone passed on to the watch. The reach of the watch
+itself (`WCSession.isReachable`) is no such contact.
 
 ## 9. The switch of one device
 
@@ -345,3 +464,5 @@ For a lost device, use both removal actions where applicable.
 - The relay of the node does not know the switch. The Mac refuses the answer instead.
 - The replica on an Apple Watch does not learn that the watch is off. Its answers are refused.
 - Each written record ends the open scoped access of the vault.
+- A Mac that has yet to sync a revoke may still accept an answer of the watch. The switch stays at Removing until
+  that Mac confirmed it.

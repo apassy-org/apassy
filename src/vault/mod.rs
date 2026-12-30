@@ -838,6 +838,12 @@ impl Vault {
         }
     }
 
+    /// The open connection, for a test that makes a write fail.
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&mut self) -> &mut Connection {
+        self.conn_mut().expect("an open vault")
+    }
+
     fn conn_ref(&self) -> VaultResult<&Connection> {
         self.conn
             .as_ref()

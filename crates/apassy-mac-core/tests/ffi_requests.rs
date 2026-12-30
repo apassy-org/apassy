@@ -37,8 +37,9 @@ use apassy::relay::membership::{
     questions_membership,
 };
 use apassy::relay::requests::{
-    Account, SignedOffer, ask_id, ask_key, close_ask, open_for_watch, publish_route,
-    seal_for_watch, take_route, write_ask,
+    Account, SignedOffer, SwitchState, WatchReport, ask_id, ask_key, close_ask, open_for_watch,
+    prepare_grant, publish_route, revoke_watch, seal_for_watch, take_route, watch_switch,
+    write_ask, write_grant,
 };
 use apassy::sync::{self as relay_api, DeviceKey, FolderSync, Pin, SyncConfig};
 use apassy::vault::{
@@ -665,6 +666,96 @@ fn a_watch_is_allowed_with_its_own_keys_and_stays_apart_from_its_iphone() {
         .find(|device| device.sign_key == sign.public_key())
         .expect("the row of the watch");
     assert_eq!(own.answer_key.as_deref(), Some(answer.public_key()));
+}
+
+/// The iPhone's own view of the synced vault: the key that it asked with, on the route of now.
+fn as_phone(vault: &mut Vault, phone: &Phone) {
+    vault
+        .set_requests_ask_key(
+            &phone.account.origin,
+            phone.sign.public_key(),
+            phone.sign.pkcs8().unwrap(),
+        )
+        .unwrap();
+    assert!(take_route(vault, &phone.account, now()).unwrap());
+}
+
+/// Face ID on the iPhone allows the watch: the Mac asks its owner nothing. Off on the iPhone then
+/// removes the watch from the vault and from the relay of the Mac, and the Mac confirms both.
+#[test]
+fn the_grant_of_the_iphone_allows_its_watch_and_off_removes_it() {
+    let w = World::new(|vault, phone| phone.ask(vault, &phone.offer(&phone.answer)));
+    w.pair();
+    while w.core.checks.try_recv().is_ok() {}
+    let (sign, answer) = (key(), key());
+    let offer = SignedOffer::new(
+        TrustedDeviceKind::Watch,
+        WATCH,
+        &sign,
+        Some(answer.public_key()),
+        now(),
+    )
+    .unwrap();
+    let report = WatchReport {
+        identity: Some(relay_api::sha256_hex(sign.public_key())),
+        connected: true,
+    };
+    let known = &w.phone.account;
+
+    // A signature of another key first: the ask shows, and nothing is allowed.
+    w.sync_from_other_device(|vault| {
+        as_phone(vault, &w.phone);
+        let text = prepare_grant(vault, known, &offer, now()).unwrap();
+        let wrong = key().sign(&text.message).unwrap();
+        let bad = (text.body.as_str(), wrong.as_slice());
+        assert!(write_grant(vault, known, &w.phone.signer, &offer, bad, now()).is_err());
+        let signature = w.phone.answer.sign(&text.message).unwrap();
+        let good = (text.body.as_str(), signature.as_slice());
+        write_grant(vault, known, &w.phone.signer, &offer, good, now()).unwrap();
+    });
+    let is_watch = |row: &Value| row["kind"] == "watch";
+    let snapshot = w.devices_when(|snapshot| rows(snapshot, "q:").iter().any(|row| is_watch(row)));
+    assert!(snapshot["asks"].as_array().unwrap().is_empty());
+    while let Ok(event) = w.core.checks.try_recv() {
+        assert_ne!(event["type"], "check", "the grant replaces the click");
+    }
+    let mut copy = w.other_copy();
+    let (row, team, number) = synced_device(&copy, TrustedDeviceKind::Watch);
+    assert_eq!(row.sign_key, sign.public_key());
+    assert_eq!(row.answer_key.as_deref(), Some(answer.public_key()));
+    assert_eq!(row.name, WATCH);
+    assert!(number > 1 && !team.is_empty());
+    as_phone(&mut copy, &w.phone);
+    let state = |vault: &mut Vault| watch_switch(vault, known, Some(&report), now()).unwrap();
+    assert_eq!(state(&mut copy).state, SwitchState::On);
+
+    w.sync_from_other_device(|vault| {
+        as_phone(vault, &w.phone);
+        revoke_watch(vault, sign.public_key(), now()).unwrap();
+        assert_eq!(state(vault).state, SwitchState::Removing);
+    });
+    w.devices_when(|snapshot| !rows(snapshot, "q:").iter().any(|row| is_watch(row)));
+    let copy = wait_for(|| {
+        w.devices();
+        let mut copy = w.other_copy();
+        as_phone(&mut copy, &w.phone);
+        (state(&mut copy).state == SwitchState::Off).then_some(copy)
+    });
+    assert!(copy.trusted_key_removed(sign.public_key()).unwrap());
+    let (vault, ..) = w.close();
+    let lines: Vec<String> = vault
+        .recent_activity(50)
+        .unwrap()
+        .into_iter()
+        .map(|line| line.operation)
+        .collect();
+    for operation in ["requests-watch-allow", "requests-watch-off"] {
+        assert_eq!(
+            lines.iter().filter(|line| *line == operation).count(),
+            1,
+            "{lines:?}"
+        );
+    }
 }
 
 /// A vault whose iPhone was paired through a hosted relay, as 0.5.30 did it. `asked`: the iPhone

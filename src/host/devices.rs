@@ -730,6 +730,18 @@ impl Devices {
         if state.due.is_some_and(|due| now < due) {
             return;
         }
+        // A watch that the owner turned off on an iPhone goes first: its number is then a pending
+        // revocation of this same round.
+        if vault
+            .with(super::requests::end_revoked)
+            .is_ok_and(|ended| ended)
+        {
+            if let Some(questions) = &host.questions {
+                questions.wake();
+            }
+            (host.waker)(Topic::Devices);
+            (host.waker)(Topic::Questions);
+        }
         // Sync may hold the vault while it waits on network I/O. The task takes a copy
         // of the membership and does the relay work without the host or vault mutex.
         let Ok(inventory) = vault.with(inventory) else {
@@ -761,12 +773,19 @@ impl Devices {
         let scan = state.opened;
         // Without an account this Mac also stops its own queue.
         let settles = account.is_open() || inventory.own_queue && !account.has_account();
+        let granted = settles
+            .then(|| super::requests::Granted::find(host))
+            .filter(|granted| !granted.is_empty());
         if !work.is_empty() || settles || scan && !inventory.members.is_empty() {
             let control = host.pairing_control();
             state.task = Some(Task::spawn_waking(&host.waker, Topic::Devices, move || {
                 let route = settles && super::requests::settle(&vault, &account, control.as_ref());
                 let mut read = discover(vault, inventory.members, work, scan.then_some(account));
                 read.route = route;
+                // Last: it can wait for the node, and no revocation waits for it.
+                if let Some(granted) = granted {
+                    granted.run();
+                }
                 read
             }));
         }

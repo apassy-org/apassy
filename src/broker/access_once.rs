@@ -910,6 +910,109 @@ mod tests {
         }
     }
 
+    /// A late answer of a watch whose keys the owner revoked: before the check, between the check and
+    /// the decision, after Allow once but before a run used it, and the same answer again. Whether
+    /// the watch sends it or its iPhone passes it on, the Mac reads the same signed bytes with the
+    /// same number, so there is one check for both.
+    #[test]
+    fn watch_late_answer_after_revoke() {
+        let revoke = |vault: &mut Vault, sign: &DeviceKey, answer: &DeviceKey| {
+            vault
+                .revoke_watch_keys(sign.public_key(), Some(answer.public_key()), &[])
+                .unwrap();
+        };
+        for choice in [Choice::Deny, Choice::AllowOnce] {
+            for cleaned in [false, true] {
+                let what = format!("{choice:?}, the row is gone: {cleaned}");
+                let dir = tempfile::TempDir::new().unwrap();
+                let (sign, answer) = keys();
+                // The revoke comes before the request, so the request itself is open.
+                let (vault, id, watch) = open_request(&dir, |v| {
+                    let watch = device(v, TrustedDeviceKind::Watch, &sign, &answer, TEAM);
+                    revoke(v, &sign, &answer);
+                    if cleaned {
+                        assert_eq!(v.remove_revoked_watches().unwrap().len(), 1);
+                    }
+                    watch
+                });
+                assert!(vault.access_record_live(&vault.scoped_access_request(id).unwrap()));
+                let key = if choice == Choice::Deny {
+                    &sign
+                } else {
+                    &answer
+                };
+                let late = signed(&vault, id, &watch, choice, key);
+                assert_eq!(
+                    RemoteAccessAnswer::verify(&vault, id, late, 7).unwrap_err(),
+                    wire::Error::Identity,
+                    "{what}"
+                );
+
+                // Between the check and the decision.
+                let dir = tempfile::TempDir::new().unwrap();
+                let (sign, answer) = keys();
+                let (mut vault, id, watch) = open_request(&dir, |v| {
+                    device(v, TrustedDeviceKind::Watch, &sign, &answer, TEAM)
+                });
+                let key = if choice == Choice::Deny {
+                    &sign
+                } else {
+                    &answer
+                };
+                let checked = signed(&vault, id, &watch, choice, key);
+                let checked = RemoteAccessAnswer::verify(&vault, id, checked, 7).unwrap();
+                revoke(&mut vault, &sign, &answer);
+                if cleaned {
+                    vault.remove_revoked_watches().unwrap();
+                }
+                assert_eq!(
+                    checked.commit(&mut vault).unwrap_err(),
+                    wire::Error::Identity,
+                    "{what}"
+                );
+                assert!(vault.scoped_access_request(id).unwrap().receipt.is_none());
+                // The same answer once more.
+                let again = signed(&vault, id, &watch, choice, key);
+                assert!(
+                    RemoteAccessAnswer::verify(&vault, id, again, 7).is_err(),
+                    "{what}"
+                );
+            }
+        }
+
+        // After Allow once: the allowance ends before a run used it.
+        for cleaned in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (sign, answer) = keys();
+            let (mut vault, id, watch) = open_request(&dir, |v| {
+                device(v, TrustedDeviceKind::Watch, &sign, &answer, TEAM)
+            });
+            let reply = signed(&vault, id, &watch, Choice::AllowOnce, &answer);
+            RemoteAccessAnswer::verify(&vault, id, reply, 7)
+                .unwrap()
+                .commit(&mut vault)
+                .unwrap();
+            let record = vault.scoped_access_request(id).unwrap();
+            assert!(vault.access_record_live(&record), "allowed");
+            assert!(vault.access_request_blocks(&record), "not used yet");
+            revoke(&mut vault, &sign, &answer);
+            if cleaned {
+                vault.remove_revoked_watches().unwrap();
+            }
+            let card = record.card.card.clone();
+            let scope = crate::vault::access_once::CheckedScope {
+                agent: card.agent.id.parse().unwrap(),
+                item: card.item.local_id.parse().unwrap(),
+                cwd: &card.cwd,
+                project: card.project.as_ref().map_or("", |p| p.key.as_str()),
+                hosts: &card.hosts,
+                action: card.action.unwrap(),
+            };
+            assert!(!vault.access_record_live(&record), "the allowance ended");
+            assert!(vault.consume_access_once(id, &scope).is_err(), "{cleaned}");
+        }
+    }
+
     #[test]
     fn a_watch_whose_answer_key_is_its_relay_key_cannot_allow() {
         let dir = tempfile::TempDir::new().unwrap();

@@ -11,6 +11,12 @@
 //! its keys, and its relay device number. Its answers are refused
 //! ([`Vault::answering_device`]) until the owner turns them on again. A record that cannot
 //! be read counts as off.
+//!
+//! **A revoke is final.** [`Vault::revoke_watch_keys`] writes one record for each key of an Apple
+//! Watch. The record counts by its name alone: whatever its value says, and however old the copy
+//! is that a sync brings, the key is revoked. No code writes anything else under that name, so no
+//! order of the syncs takes a revoke back. A revoked key answers nothing from then on, also while
+//! its trusted row is still live, and it never registers again (`trusted_device::key_removed`).
 
 use std::collections::BTreeSet;
 
@@ -25,6 +31,11 @@ use super::{MembershipPurpose, RelayMembership, TrustedDevice, TrustedDeviceKind
 const PREFIX: &str = "requests-";
 /// The switch of one device: this prefix and the UUID of its trusted device row.
 const OFF_PREFIX: &str = "requests-off-v1:";
+/// The revoke of one key: this prefix and the hex SHA-256 of the key.
+const REVOKE_PREFIX: &str = "requests-revoke-v1:";
+/// The value of the revoke of a relay key and of an answer key. It only sorts the two.
+const REVOKED_RELAY_KEY: &[u8] = br#"{"v":1,"revoked":"relay"}"#;
+const REVOKED_ANSWER_KEY: &[u8] = br#"{"v":1,"revoked":"answer"}"#;
 /// The longest name of a record.
 const MAX_NAME_BYTES: usize = 96;
 /// The longest value of a record.
@@ -141,6 +152,70 @@ impl Vault {
         tx.commit().map_err(storage)
     }
 
+    /// Write `records` (name and value) in one transaction. After an error nothing changed.
+    pub(crate) fn write_requests_records(
+        &mut self,
+        records: &[(String, Vec<u8>)],
+    ) -> VaultResult<()> {
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for (name, value) in records {
+            write_record(&tx, name, value)?;
+        }
+        tx.commit().map_err(storage)
+    }
+
+    /// Revoke exactly the keys of one Apple Watch, with `records` in the same transaction. It
+    /// needs no owner check and no signature: it only takes authority away, and a device with the
+    /// open vault can remove a trusted device already.
+    pub(crate) fn revoke_watch_keys(
+        &mut self,
+        sign_key: &[u8],
+        answer_key: Option<&[u8]>,
+        records: &[(String, Vec<u8>)],
+    ) -> VaultResult<()> {
+        let mut all = vec![(revoke_name(sign_key), REVOKED_RELAY_KEY.to_vec())];
+        if let Some(key) = answer_key {
+            all.push((revoke_name(key), REVOKED_ANSWER_KEY.to_vec()));
+        }
+        all.extend_from_slice(records);
+        self.write_requests_records(&all)
+    }
+
+    /// Whether the owner revoked `key` ([`Vault::revoke_watch_keys`]).
+    pub fn key_revoked(&self, key: &[u8]) -> VaultResult<bool> {
+        key_revoked(self.conn_ref()?, key)
+    }
+
+    /// The hex SHA-256 of each revoked relay key, by name. An unknown value counts too.
+    pub(crate) fn revoked_relay_keys(&self) -> VaultResult<Vec<String>> {
+        Ok(self
+            .requests_records(REVOKE_PREFIX)?
+            .into_iter()
+            .filter(|(_, value)| value.as_slice() != REVOKED_ANSWER_KEY)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// Remove each live Apple Watch with a revoked key and make a new question key
+    /// ([`Vault::remove_trusted_device_and_rotate`]). Its numbers stay as relay revocations to
+    /// confirm. Returns the removed devices.
+    #[cfg(any(feature = "host", test))]
+    pub(crate) fn remove_revoked_watches(&mut self) -> VaultResult<Vec<TrustedDevice>> {
+        let mut out = Vec::new();
+        for device in self.trusted_devices()? {
+            if device.kind == TrustedDeviceKind::Watch
+                && device_revoked(self.conn_ref()?, &device)?
+                && self.remove_trusted_device_and_rotate(&device.uuid)?
+            {
+                out.push(device);
+            }
+        }
+        Ok(out)
+    }
+
     /// The records whose name begins with `prefix`, by name: the part after the prefix and
     /// the value. A value that is too long is left out. `InvalidInput`: a prefix that is no
     /// record name.
@@ -190,8 +265,15 @@ impl Vault {
     }
 
     /// Whether the requests of the device `uuid` are on: it has no switch record, or its
-    /// record says so.
+    /// record says so. A device with a revoked key is off, whatever the switch says and also
+    /// before a Mac removed its row.
     pub fn requests_on(&self, uuid: &str) -> VaultResult<bool> {
+        let conn = self.conn_ref()?;
+        if let Some(device) = trusted_device::live_device(conn, uuid)?
+            && device_revoked(conn, &device)?
+        {
+            return Ok(false);
+        }
         Ok(self
             .read_vault_secret(&off_name(uuid))?
             .is_none_or(|value| says_on(&value)))
@@ -296,6 +378,23 @@ impl Vault {
             _ => Ok(false),
         }
     }
+}
+
+fn revoke_name(key: &[u8]) -> String {
+    format!("{REVOKE_PREFIX}{}", crate::sync::sha256_hex(key))
+}
+
+/// Whether a revoke of `key` is in the vault. The name alone counts.
+pub(super) fn key_revoked(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
+    Ok(read_record(conn, &revoke_name(key))?.is_some())
+}
+
+fn device_revoked(conn: &Connection, device: &TrustedDevice) -> VaultResult<bool> {
+    Ok(key_revoked(conn, &device.sign_key)?
+        || match &device.answer_key {
+            Some(key) => key_revoked(conn, key)?,
+            None => false,
+        })
 }
 
 /// The value and the version of the record `name`.

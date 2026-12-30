@@ -4,6 +4,8 @@ use super::*;
 use crate::relay::membership::{adopt_node_team, new_device_uuid, questions_membership};
 use crate::vault::REQUESTS_ASK_TEAM;
 
+mod watch;
+
 const PASS: &str = "synthetic-requests-pass";
 const ORIGIN: &str = "https://connect.example.test";
 const ACCOUNT: &str = "acc_k7m2q4x3ca";
