@@ -10,6 +10,8 @@ public final class AgentsModel: OwnerCheckHandling {
     public private(set) var message: String?
     public private(set) var loaded = false
     public private(set) var isAdding = false
+    /// Where the new agent runs. A setup of this Mac must end before the place can change.
+    public private(set) var addPlace = AgentPlace.local
     public private(set) var add = AddAgentMachine()
     public private(set) var ownerCheck: OwnerCheck?
     public private(set) var isSending = false
@@ -217,11 +219,22 @@ public final class AgentsModel: OwnerCheckHandling {
         }
     }
 
-    public func showAdd() {
+    public func showAdd(_ place: AgentPlace = .local) {
         guard !isAdding else { return }
+        addPlace = place
         add = AddAgentMachine(host: hosts.first(where: { $0.available })?.host ?? .claudeCode)
         ownerCheck = nil
         isAdding = true
+    }
+
+    public var canChangeAddPlace: Bool {
+        if case .choosing = add.phase { return true }
+        return false
+    }
+
+    public func setAddPlace(_ place: AgentPlace) {
+        guard isAdding, canChangeAddPlace else { return }
+        addPlace = place
     }
 
     public func choose(_ host: AgentHost) {
@@ -230,7 +243,7 @@ public final class AgentsModel: OwnerCheckHandling {
     }
 
     public func startSetup() async {
-        guard isAdding, case .choosing(let host) = add.phase,
+        guard isAdding, addPlace == .local, case .choosing(let host) = add.phase,
               hosts.contains(where: { $0.host == host && $0.available }) else { return }
         let run = UUID()
         addRun = run

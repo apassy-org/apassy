@@ -79,6 +79,10 @@ Set `APASSY_FAKE_DEVICES` to select what Settings › Devices can pair: `both`, 
 `connectOnly`, `relayTeam`, `macTeam`, `otherMac`, `removing`, `noRoute`, `connectSetup`,
 `slowStart` or `startFailed`.
 
+Set `APASSY_FAKE_REMOTE` to a state of remote access for Agents › Remote and the Add Agent sheet, for
+example `off`, `on`, `policy`, `notInstalled`, `connectNoAddress` or `connectOffline`. With
+`onThenAgent`, a synthetic agent connects after 20 seconds. The names are in `FakeRemote.State`.
+
 The development app does not declare the `otpauth` scheme, so macOS never sends it the links of the owner.
 To test a setup link, name the app. Use a synthetic seed:
 

@@ -15,6 +15,10 @@ public enum FakeRemote {
         case notInstalled, notConnected, policy, portTaken, httpsPublic, failed, offWithAgent
         case connectOff, connectStarting, connectCertificate, connectOn, connectReconnecting, connectNoPlan, connectNoAccount
         case connectSignedOut, connectOffline, connectTooManyMacs, connectOtherVault, connectRemoved, connectFailed
+        /// Remote access is on, and an agent connects some seconds later.
+        case onThenAgent
+        /// Connect is on, but its public name does not work.
+        case connectNoAddress
 
         public var id: String { rawValue }
     }
@@ -25,13 +29,15 @@ public enum FakeRemote {
         let on = [.starting, .on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .policy, .portTaken, .httpsPublic, .failed,
                   .connectStarting, .connectCertificate, .connectOn, .connectReconnecting, .connectNoPlan, .connectNoAccount,
                   .connectSignedOut, .connectOffline, .connectTooManyMacs, .connectOtherVault, .connectRemoved,
-                  .connectFailed].contains(state)
-        let onConnect = [.connectCertificate, .connectOn, .connectReconnecting].contains(state)
-        let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents].contains(state)
+                  .connectFailed, .onThenAgent, .connectNoAddress].contains(state)
+        let onConnect = [.connectCertificate, .connectNoAddress, .connectOn, .connectReconnecting].contains(state)
+        let running = onConnect || [.on, .onWithAgent, .onWithThreeAgents, .onWithTenAgents, .onThenAgent].contains(state)
         let connect: RemoteSnapshot.Connect? = switch state {
         case .connectOff: .init(available: true, state: .off)
         case .connectStarting: .init(available: true, state: .connecting)
-        case .connectCertificate: .init(available: true, state: .on, certificate: "the certificate is on its way")
+        case .connectCertificate: .init(available: true, state: .on, certificate: RemoteSnapshot.Connect.certificateOnItsWay)
+        case .connectNoAddress:
+            .init(available: true, state: .on, certificate: "the certificate authority could not reach this Mac")
         case .connectOn: .init(available: true, state: .on)
         case .connectReconnecting: .init(available: true, state: .reconnecting, why: "the connection to Apassy Connect ended")
         case .connectNoPlan: .init(available: true, state: .notOnConnect, reason: .noPlan)
@@ -69,7 +75,7 @@ public enum FakeRemote {
         // Connect has an address only with its tunnel and its certificate.
         let address: String? = switch state {
         case .connectOn: "https://k7m2q4x3ca.node.example.test/mcp"
-        case .connectCertificate, .connectReconnecting: nil
+        case .connectCertificate, .connectNoAddress, .connectReconnecting: nil
         default: running ? "https://mac.example.ts.net:8443/mcp" : nil
         }
         return RemoteSnapshot(
@@ -87,6 +93,18 @@ public enum FakeRemote {
         return fake
     }
 
+    /// Give a fake core that already runs this state of remote access.
+    public static func install(_ state: State, on fake: FakeTransport, agentAfter: Duration = .seconds(20)) async {
+        let session = Session(state)
+        await session.install(fake)
+        await fake.emit(topics: ["remote"])
+        guard state == .onThenAgent else { return }
+        Task {
+            try? await Task.sleep(for: agentAfter)
+            await session.connect(.init(id: 7, name: "Synthetic online agent"), on: fake)
+        }
+    }
+
     // Only the fake transport actor reads or writes the fixture.
     private final class Session: @unchecked Sendable {
         var state: State
@@ -97,6 +115,11 @@ public enum FakeRemote {
         init(_ state: State) {
             self.state = state
             agents = FakeRemote.snapshot(state).agents
+        }
+
+        func connect(_ agent: RemoteSnapshot.Agent, on fake: isolated FakeTransport) {
+            agents.append(agent)
+            fake.emit(topics: ["remote"])
         }
 
         func install(_ fake: FakeTransport) async {

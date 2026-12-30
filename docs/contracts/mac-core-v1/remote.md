@@ -30,7 +30,7 @@ The result of `remote` has these fields.
 - `connect` has `available` (this Mac has an account), `state` (`off`, `connecting`, `on`,
   `reconnecting`, or `not_on_connect` without an account or a plan), `reason`, `why`, a longer
   text for `reconnecting` (for a tooltip), and `certificate`, the reason that agents cannot use
-  the address yet, or null. `state` is `off` when Connect is not the route of agents, also while
+  the address yet, or null. It is `the certificate is on its way` while an order runs. `state` is `off` when Connect is not the route of agents, also while
   the tunnel serves paired devices.
 - `connect.reason` is null while Connect works or the account still opens, else one of these:
 

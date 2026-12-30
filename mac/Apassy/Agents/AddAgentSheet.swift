@@ -3,26 +3,54 @@ import SwiftUI
 
 struct AddAgentSheet: View {
     let model: AgentsModel
+    var vault: String?
+    /// It stays here, so a look at the other place does not lose the steps.
+    @State private var online = OnlineAgentSetup()
 
     var body: some View {
+        VStack(spacing: 0) {
+            header
+            switch model.addPlace {
+            case .local: local
+            case .remote: OnlineAgentView(setup: $online, vault: vault) { Task { await model.dismissAdd() } }
+            }
+        }
+        .frame(width: DS.sheet, height: 500)
+        .onExitCommand { Task { await model.dismissAdd() } }
+    }
+
+    private var header: some View {
+        HStack(spacing: DS.s3) {
+            Tile(icon: model.addPlace == .local ? "square-terminal" : "link", size: DS.lead)
+            VStack(alignment: .leading, spacing: DS.s0_5) {
+                Text("Add an agent")
+                    .font(.system(size: 15, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(model.addPlace == .local ? "It runs on this Mac." : "It runs online and connects to this Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: DS.s2)
+            Picker("Where the agent runs", selection: Binding(
+                get: { model.addPlace }, set: { model.setAddPlace($0) }
+            )) {
+                ForEach(AgentPlace.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(!model.canChangeAddPlace)
+        }
+        .padding(.horizontal, DS.s5)
+        .padding(.top, DS.s5)
+        .padding(.bottom, DS.s2)
+    }
+
+    private var local: some View {
         VStack(spacing: 0) {
             Form {
                 Section {
                     content
-                } header: {
-                    HStack(spacing: DS.s3) {
-                        Tile(icon: "square-terminal", size: DS.lead)
-                        VStack(alignment: .leading, spacing: DS.s0_5) {
-                            Text("Add an agent")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            Text("Apassy sets it up on this Mac.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .textCase(nil)
-                    .padding(.bottom, DS.s2)
                 } footer: {
                     switch model.add.phase {
                     case .choosing, .checking, .writing:
@@ -45,8 +73,6 @@ struct AddAgentSheet: View {
                 }
                 .background(.background)
         }
-        .frame(width: DS.sheet, height: 430)
-        .onExitCommand { Task { await model.dismissAdd() } }
     }
 
     @ViewBuilder private var content: some View {
@@ -164,7 +190,7 @@ struct AddAgentSheet: View {
         case .claudeCode: "Apassy adds its MCP server and prompt hook to Claude Code."
         case .codex: "Apassy adds its MCP server and prompt hook to Codex. Use /hooks to trust the hook."
         case .t3Code: "Apassy adds its MCP server and prompt hook through Claude Code."
-        case .other, .unknown: "Add the token and MCP server to your client."
+        case .other, .unknown: "Add the token and MCP server to a client on this Mac. The token does not work online."
         }
     }
 
@@ -172,7 +198,7 @@ struct AddAgentSheet: View {
         switch host {
         case .claudeCode, .codex: "MCP server and prompt hook"
         case .t3Code: "MCP server and prompt hook, through Claude Code"
-        case .other, .unknown: "Token for manual MCP setup"
+        case .other, .unknown: "Token for another MCP client on this Mac"
         }
     }
 }
