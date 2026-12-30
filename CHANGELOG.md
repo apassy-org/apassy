@@ -13,6 +13,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 - **Two Macs answer each other:** each Mac that you allowed keeps its own requests, so your other Mac and your iPhone can answer them also when the first Mac is away.
 - **Requests switch for each device:** turn the requests of one device off in Settings › Devices and keep it paired. Update all your Macs: version 0.5.31 and earlier do not know this switch.
 - **Connect vaults on the iPhone:** open a vault of your Connect account on your iPhone with its passphrase.
+- **Apple Watch switch on the iPhone:** with Apassy Connect, turn your watch on or off in Settings › Devices. Turning it on needs Face ID, with no code and no click on the Mac. Turning it off ends the keys of that watch, and Apassy says Removing… until each of your Macs confirmed it. Your watch gets requests while Apassy is open and unlocked on the iPhone. Update all your Macs: an earlier version asks you to allow the watch there, and does not confirm that it is off.
 
 ### Changed
 
