@@ -391,15 +391,16 @@ class MacosJobTests(unittest.TestCase):
                                      {'macos'} if needed and not draft else set())
         self.assertNotIn('matrix', code(self.macos))
 
-    def test_only_pull_requests_of_this_repository_use_blacksmith(self):
-        def runner(name, event, head):
+    def test_only_the_first_attempt_of_our_pull_requests_uses_blacksmith(self):
+        def runner(name, event, head, attempt='1'):
             text = re.search(r'^    runs-on: >-\n((?:      .*\n)+)', job(CI, name), re.M).group(1)
             return evaluate(text.strip().removeprefix('${{').removesuffix('}}'), {
-                'github.event_name': event, 'github.repository': 'own/app',
+                'github.event_name': event, 'github.repository': 'own/app', 'github.run_attempt': attempt,
                 'github.event.pull_request.head.repo.full_name': head})
         for name, system in (('macos', 15), ('mac-app', 26), ('ios-build', 26)):
             with self.subTest(name=name):
                 self.assertEqual(runner(name, 'pull_request', 'own/app'), f'blacksmith-6vcpu-macos-{system}')
+                self.assertEqual(runner(name, 'pull_request', 'own/app', '2'), f'macos-{system}')
                 for event, head in (('pull_request', 'other/app'), ('pull_request', None),
                                     ('push', None), ('workflow_dispatch', None)):
                     self.assertEqual(runner(name, event, head), f'macos-{system}')
