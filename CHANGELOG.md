@@ -4,6 +4,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.31] - 2026-12-30
+
 ### Added
 
 - **Setup links for one-time codes on the Mac:** Apassy opens `otpauth://` links. Choose Apassy under **Set Up Codes In** in System Settings › General › AutoFill & Passwords, then pick the login that gets the code, or make a new one.
