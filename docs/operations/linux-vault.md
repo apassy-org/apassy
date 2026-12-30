@@ -296,7 +296,7 @@ these, so against such a program the check is best effort, not a guarantee.
 
 ## Screen lock, sleep and inactivity
 
-The desktop observes the session over D-Bus with zbus 6.9.0. AccessKit's
+The desktop observes the session over D-Bus with zbus 6.10.0. AccessKit's
 accessibility bridge uses a separate copy of zbus 5. A screen lock, sleep,
 a user switch or the end of the session ends the "How often to ask" window.
 These events lock the vault only when "Lock after inactivity" is set to

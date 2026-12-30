@@ -141,13 +141,13 @@ The OFL and the Ubuntu Font Licence permit embedding in an application. They do 
 
 ## Linux session observer
 
-[Dependency review](../docs/reviews/linux-session-bus.md), 2026-12-27.
+[Dependency review](../docs/reviews/linux-session-bus.md), 2026-12-30.
 
 | Component | Version | License used | Text |
 | --- | --- | --- | --- |
-| zbus, zbus_macros | 6.9.0 | MIT | `zbus/LICENSE` |
-| zbus_utils | 6.2.0 | MIT | `zbus/LICENSE` |
-| zruntime | 0.2.5 | MIT | `zruntime/LICENSE` |
+| zbus, zbus_macros | 6.10.0 | MIT | `zbus/LICENSE` |
+| zbus_utils | 6.2.1 | MIT | `zbus/LICENSE` |
+| zruntime | 0.3.0 | MIT | `zruntime/LICENSE` |
 | zocket | 0.2.2 | MIT | `zocket/LICENSE` |
 | zcheapstr | 1.3.0 | MIT | `zcheapstr/LICENSE` |
 | futures-lite | 2.6.1 | MIT | `futures-lite/LICENSE-MIT`, `futures-lite/LICENSE-THIRD-PARTY` |

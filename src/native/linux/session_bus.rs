@@ -1,5 +1,5 @@
-//! Screen lock, sleep and session observation over D-Bus. This uses zbus 6.9
-//! independently of the older reader in AccessKit's Linux accessibility bridge.
+//! Screen lock, sleep and session observation over D-Bus. This uses zbus 6.10
+//! independently of the zbus 5 reader in AccessKit's Linux accessibility bridge.
 //!
 //! Sources, in order of trust:
 //! - systemd-logind on the system bus. The session (found by `XDG_SESSION_ID`, else
@@ -29,7 +29,7 @@ use zbus::{
     AsyncDrop, Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath,
     OwnedVariant, Structure, Variant,
 };
-use zruntime::{Event, SharedRuntime};
+use zruntime::{SharedRuntime, sync::Event};
 
 const LOGIN1: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
