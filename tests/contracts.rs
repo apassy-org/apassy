@@ -4408,6 +4408,49 @@ mod connect_v1 {
             team_id: String,
         }
 
+        /// The backup versions of a vault (section 17).
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupVault {
+            vault_id: String,
+            name: String,
+            store: Option<String>,
+            versions: u64,
+            bytes: u64,
+            newest_at: u64,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupSigner {
+            public_key: String,
+            device_id: Option<String>,
+            account_id: Option<String>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupVersion {
+            backup_id: String,
+            vault_id: String,
+            name: String,
+            team_id: String,
+            version: u64,
+            size: u64,
+            snapshot_sha256: String,
+            pushed_at: u64,
+            head: String,
+            signature: String,
+            signer: BackupSigner,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BackupsDeleted {
+            vault_id: String,
+            deleted: u64,
+        }
+
         #[derive(Debug, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Recover {
@@ -4920,6 +4963,44 @@ mod connect_v1 {
                 }
                 "account_delete" | "refuse" => {
                     let _: Empty = strict(example);
+                }
+                "backup_vaults" => {
+                    let body: Vec<BackupVault> = strict(example);
+                    assert!(body.iter().all(|vault| {
+                        vault.vault_id.len() == 36
+                            && is_name(&vault.name)
+                            && vault.store.is_none()
+                            && vault.versions > 0
+                            && vault.bytes > 0
+                            && vault.newest_at > 0
+                    }));
+                }
+                "backup_versions" => {
+                    let body: Vec<BackupVersion> = strict(example);
+                    for version in &body {
+                        assert!(is_id(&version.backup_id, "bak_"));
+                        assert!(is_name(&version.name) && version.pushed_at > 0);
+                        assert!(is_public_key(&version.signer.public_key));
+                        assert!(is_signature(&version.signature));
+                        let signer = &version.signer;
+                        assert!(is_id(signer.device_id.as_deref().unwrap(), "dev_"));
+                        assert!(is_id(signer.account_id.as_deref().unwrap(), "acc_"));
+                        // The fields next to the head are those of the head.
+                        let head = String::from_utf8(b64u_decode(&version.head).unwrap()).unwrap();
+                        let line = format!(
+                            "\n{} {} {} {}\n",
+                            version.vault_id,
+                            version.version,
+                            version.snapshot_sha256,
+                            version.size
+                        );
+                        assert!(head.contains(&line), "{head}");
+                        assert!(head.contains(&format!(" {}/", version.team_id)), "{head}");
+                    }
+                }
+                "backups_deleted" => {
+                    let body: BackupsDeleted = strict(example);
+                    assert!(body.vault_id.len() == 36 && body.deleted > 0);
                 }
                 "account_deleted" => {
                     let body: AccountDeleted = strict(example);

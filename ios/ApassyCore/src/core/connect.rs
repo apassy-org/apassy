@@ -63,8 +63,9 @@ use serde::{Deserialize, Serialize};
 
 use apassy::connect::{
     AccountState, ConnectAccount, ConnectClient, ConnectError, DeviceKeyStore, JoinPoll,
-    JoinRequest, LinkCode, PlanView, forget_this_device,
+    JoinRequest, LinkCode, PlanView, forget_this_device, key_fingerprint,
 };
+use apassy::sync::decode_b64u;
 
 use super::errors::{CoreError, CoreResult};
 use super::wire::{Secret, ok, params};
@@ -174,6 +175,11 @@ pub struct StatusOut {
     pub account_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
+    /// The fingerprint of the account key of this iPhone (`1a2b 3c4d 5e6f`), which a Mac shows
+    /// before it allows the requests. Absent without a working account: with `removed` and
+    /// with `join_again` there is no key to compare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
     /// The plan, or `None` when Connect did not answer and no earlier answer is known.
     pub plan: Option<StatusPlan>,
     /// True when Connect did not answer: `plan` is the last answer of this process.
@@ -237,7 +243,7 @@ struct Start {
 }
 
 /// The core error of a Connect step. No message names a token, a code, or a key.
-fn core_error(error: ConnectError) -> CoreError {
+pub(super) fn core_error(error: ConnectError) -> CoreError {
     match error {
         ConnectError::Offline | ConnectError::Broken => CoreError::new(
             "relay_unreachable",
@@ -324,6 +330,11 @@ impl StatusPlan {
             people: None,
         }
     }
+}
+
+/// The fingerprint of the account key of this iPhone, as the owner check of a Mac shows it.
+fn own_fingerprint(state: &AccountState) -> Option<String> {
+    decode_b64u(&state.public_key).map(|key| key_fingerprint(&key))
 }
 
 /// The view of a join.
@@ -465,6 +476,11 @@ impl Core {
 
     fn account_path(&self) -> PathBuf {
         self.connect.path.clone()
+    }
+
+    /// The account file, for the requests of the account (`requests.rs`).
+    pub(super) fn account_file(&self) -> PathBuf {
+        self.account_path()
     }
 
     fn connect_client(&self) -> CoreResult<ConnectClient> {
@@ -622,6 +638,7 @@ impl Core {
             join_again: false,
             account_id: None,
             device_name: None,
+            key_fingerprint: None,
             plan: None,
             stale: false,
             dial_route: false,
@@ -679,7 +696,7 @@ impl Core {
                 state.device_name.clone(),
                 status_plan(&view.plan, group, people),
                 devices,
-                (view.list_verified, recovery_changed),
+                (view.list_verified, recovery_changed, own_fingerprint(state)),
             ))
         });
         let answer = match answer {
@@ -694,7 +711,7 @@ impl Core {
             }
             other => other.map_err(core_error),
         };
-        let (account_id, device_name, plan, devices, (list_verified, recovery_changed)) =
+        let (account_id, device_name, plan, devices, (list_verified, recovery_changed, key)) =
             match answer {
                 Ok(Some(found)) => found,
                 Ok(None) => return Ok(none(join)),
@@ -709,6 +726,7 @@ impl Core {
                         join_again: false,
                         account_id: Some(state.account_id),
                         device_name: Some(state.device_name),
+                        key_fingerprint: None,
                         plan: None,
                         stale: false,
                         dial_route: false,
@@ -735,6 +753,7 @@ impl Core {
                         state: "account",
                         removed: false,
                         join_again: false,
+                        key_fingerprint: own_fingerprint(&state),
                         account_id: Some(state.account_id),
                         device_name: Some(state.device_name),
                         plan: last,
@@ -756,6 +775,7 @@ impl Core {
             join_again: false,
             account_id: Some(account_id),
             device_name: Some(device_name),
+            key_fingerprint: key,
             plan: Some(plan),
             stale: false,
             dial_route: self.transport.dial_route(),

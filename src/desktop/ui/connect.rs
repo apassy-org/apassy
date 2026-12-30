@@ -175,9 +175,9 @@ pub(crate) const START_NO_DEVICE: &str = concat!(
 );
 pub(crate) const RECOVER_LEAD: &str =
     "Use this only if no device of the account is left. The plan stays.";
-/// What a recovery deletes, under the lead of its sheet.
+/// What a recovery ends and what it keeps, under the lead of its sheet.
 pub(crate) const RECOVER_WHAT: &str =
-    "The vault copies at Connect are deleted; the vaults on your devices stay.";
+    "Syncing through Connect stops. The backups at Connect and the vaults on your devices stay.";
 pub(crate) const RECOVER_CODE: &str = "Recovery Code";
 pub(crate) const RECOVER_CODE_HINT: &str = "The 16 words";
 pub(crate) const RECOVER_ID_WRONG: &str = "An account ID is acc_ and 10 letters and digits.";
@@ -213,16 +213,18 @@ pub(crate) fn recover_wait(seconds: u64) -> String {
     }
 }
 
-/// The line of Settings › Connect after a recovery: what it deleted at Connect, and that
-/// each vault can sync through Connect again. `deleted` is `None` when the recovery was
-/// settled without Connect's count.
+/// The line of Settings › Connect after a recovery: the live copies that it deleted at
+/// Connect, that the backup versions stay, and that each vault can sync again. `deleted`
+/// is `None` when the recovery was settled without Connect's count.
 pub(crate) fn recovered_line(deleted: Option<u64>) -> String {
     let again = "Sync again in Vault › Sync.";
     match deleted {
         Some(0) => "The account is recovered.".to_owned(),
-        Some(1) => format!("Recovered. Connect deleted 1 vault copy. {again}"),
-        Some(count) => format!("Recovered. Connect deleted {count} vault copies. {again}"),
-        None => format!("Recovered. Connect deleted the vault copies. {again}"),
+        Some(1) => format!("Recovered. 1 vault stopped syncing; its backups stay. {again}"),
+        Some(count) => {
+            format!("Recovered. {count} vaults stopped syncing; their backups stay. {again}")
+        }
+        None => format!("Recovered. The vaults stopped syncing; their backups stay. {again}"),
     }
 }
 

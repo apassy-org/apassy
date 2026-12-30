@@ -51,6 +51,7 @@ pub mod relay {
     pub mod connect;
     pub mod membership;
     pub mod pairing;
+    pub mod requests;
 }
 
 #[cfg(feature = "desktop")]

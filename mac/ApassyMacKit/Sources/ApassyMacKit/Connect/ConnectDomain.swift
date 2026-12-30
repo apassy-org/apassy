@@ -3,6 +3,7 @@ import Foundation
 public enum ConnectDomain {
     public static let readOperations: Set<String> = [
         "account", "account_secret", "account_cancel",
+        "backups", "backup_cancel",
         "sync_options", "sync_flow", "sync_choice", "sync_conflicts", "sync_cancel",
         "open_status", "open_cancel"
     ]

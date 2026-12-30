@@ -272,6 +272,8 @@ struct Relay {
     /// as the relay's default: a push to a Connect team is 403 `plan_required`.
     connect_sync_bytes: u64,
     connect_recovery: bool,
+    /// The role that `GET /v1/me` tells; `None`: this relay does not have the call.
+    me_role: Option<String>,
     connect_challenge_patch: Option<Value>,
     link_expiry_override: Option<u64>,
     connect_nonces: BTreeMap<String, Vec<u8>>,
@@ -529,6 +531,10 @@ impl FakeRelay {
             .values()
             .cloned()
             .collect()
+    }
+    /// Answer `GET /v1/me` for the device that asks, as a member with `role`.
+    pub fn tell_me(&self, role: &str) {
+        lock(&self.shared.0).me_role = Some(role.to_owned());
     }
     pub fn support_connect_recovery(&self) {
         lock(&self.shared.0).connect_recovery = true;
@@ -1568,6 +1574,11 @@ fn route(shared: &Arc<(Mutex<Relay>, Condvar)>, request: &Incoming) -> Outgoing 
                 return fail(401, "unauthenticated");
             };
             match (method, &segments[1..]) {
+                ("GET", ["me"]) if relay.me_role.is_some() => ok(json!({
+                    "team": relay.teams[&team_id].name, "team_id": team_id, "kind": "member",
+                    "member_id": 1, "member_name": "owner", "role": relay.me_role,
+                    "device_id": device_id,
+                })),
                 ("GET", ["devices"]) => {
                     let team = &relay.teams[&team_id];
                     let devices: Vec<Value> = team

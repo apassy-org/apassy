@@ -111,4 +111,126 @@ only HTTPS URLs, once for each attempt.
 The `id` of an account device is the part of its Devices row ID after
 `account:`. Read `removable` from the account snapshot.
 
+## Backups
+
+The backup versions that Apassy Connect keeps for the account
+([connect-account-v1](../connect-account-v1.md) section 17), and the restore of one version
+as a new local vault. These operations use no owner check. The passphrase of the version
+opens the copy on this Mac.
+
+| Op | Input | Result |
+|---|---|---|
+| `backups` (read) | none | `Backups` below |
+| `backup_vaults` | none | `{attempt}`; the list is in `load.vaults` |
+| `backup_versions` | `vault_id` | `{attempt}`; the list is in `load.history` |
+| `backup_restore` | `vault_id, backup_id` | `{attempt}`; downloads and checks the version, then waits for the passphrase |
+| `backup_open` | `attempt`, secret `passphrase` | `{}`; the result is in `restore` |
+| `backup_cancel` (read) | `attempt` | `{restored: { id, name }\|null}` |
+
+```text
+Backups {
+  state: ready|locked|signed_out,
+  load: null | { attempt, step: working|done|failed,
+    vaults: [{ vault_id, name, versions: n, bytes: n, newest_at }]|null,
+    history: { vault_id, versions: [{ backup_id, name, size, pushed_at }], refused: n }|null,
+    error: { code, text }|null },
+  restore: null | { attempt, vault_id, backup_id,
+    step: downloading|passphrase|opening|done|failed,
+    restored: { id, name }|null, error: { code, text }|null } }
+```
+
+The core sends every field; a field that does not apply is `null`. An input with an unknown
+field is `invalid_input`. The attempts of these operations have their own numbers: do not
+compare them with an attempt of `account`, and do not send them to `account_cancel`.
+
+- `state` is `signed_out` when the vault is unlocked and the account key is not open. This
+  includes a Mac without an account and a Mac that was removed. Read `account` for the reason.
+- `load` is the last list only. A new `backup_vaults` or `backup_versions` replaces it, also
+  while it works. `vaults` is set after `backup_vaults`, and `history` after `backup_versions`.
+- `vaults` includes a vault that is not on this Mac. An empty list is `done`, not an error.
+- `history.versions` has the newest version first. `refused` counts the versions that failed a
+  check of this Mac and are left out.
+- `newest_at` and `pushed_at` are times as Connect gives them. The snapshot names no signer and
+  no device: a claim of Connect must not look like a verified device.
+- There is one restore at a time. `done` and `failed` end it. The result stays in the snapshot
+  until the next `backup_restore`, a `backup_cancel`, or the end of the session.
+
+### Restore
+
+1. `backup_restore` starts in `downloading`. The size and the SHA-256 of the copy must agree
+   with its signed head. Then the step is `passphrase`.
+2. `backup_open` takes the passphrase that the vault had at the time of the version. The recovery
+   code of the account does not open it. The step is `opening`.
+3. `done` has the new vault in `restored`: its `id` in the vault list and its name, the name of the
+   version with " (restored)", made shorter or numbered if necessary. The vault is locked and has a new vault ID and no sync. The core
+   does not open it or replace another vault.
+
+An `error` in the step `passphrase` keeps the downloaded copy: call `backup_open` again with the
+same attempt. A `failed` restore keeps no copy: start again with `backup_restore`.
+
+`backup_cancel` ends a list or a restore and removes the downloaded copy. It also works while the
+vault is locked, and it accepts an attempt that is gone. `restored` is `null` unless the restore was
+done before the cancel. Then the new vault stays: show it as restored.
+
+A lock, a switch of the vault, a sign-out, and a new unlock end the session of these operations.
+`load` and `restore` are then `null`, the downloaded copy is removed, and a late result changes
+nothing.
+
+### Events
+
+Read `backups` after a `connect` event. An event has only topics and no attempt, so compare the
+`attempt` of the snapshot. One event can have several topics.
+
+| Change | Topics |
+|---|---|
+| A list is `done` or `failed` | `connect` |
+| A download ends (`passphrase` or `failed`) | `connect` |
+| `backup_open` starts (`opening`) | `connect` |
+| `backup_open` ends without a new vault | `connect` |
+| The new vault is in the vault list (`done`) | `settings` and `connect`; read `vaults` again |
+| `backup_cancel` ended a restore | `connect` |
+| The session ended while there was a list or a restore | `connect` |
+
+The start of a list or of a download and the cancel of a list send no event. Read `backups` once
+after the reply of the start.
+
+### Errors of the backups
+
+Errors of the call itself:
+
+| Code | Meaning |
+|---|---|
+| `locked` | No unlocked vault. |
+| `signed_out` | The account key is not open. |
+| `busy` | `backup_restore`: another restore did not end. `backup_open`: the step is not `passphrase`. Any start: too many earlier steps still run. |
+| `not_found` | `backup_open`: the attempt is no longer available. |
+| `changed` | The account or the vault changed during the call. |
+| `invalid_input` | A missing, unknown, or wrong field. |
+| `unavailable` | The step could not start. |
+| `cancelled` | The core is shutting down. |
+
+`backups` and `backup_cancel` return none of these except `invalid_input`.
+
+Errors in `load.error` and `restore.error`:
+
+| Code | Meaning |
+|---|---|
+| `not_supported` | `backup_vaults`: this server keeps no backup versions. |
+| `plan_required` | The plan does not allow downloads. The account flows call this `plan_needed`. |
+| `gone` | Connect does not keep the vault or the version any more. |
+| `busy` | Connect has too many downloads. Try again later. |
+| `unreadable` | Connect cannot read its file of this version. |
+| `damaged` | The version failed a check of this Mac. |
+| `newer_app` | A newer version of Apassy made the version. |
+| `wrong_passphrase` | The passphrase does not open the version. The step stays `passphrase`. |
+| `local` | This Mac could not write or open the copy. After the download the step stays `passphrase`. |
+| `already_exists` | A file is at the path of the new vault. The step stays `passphrase`. |
+| `io` | The vault list could not be saved. No vault was added. The step stays `passphrase`. |
+| `vaults_full` | The vault list is full. The step stays `passphrase`. |
+| `invalid_input` | `vault_id` is not a vault ID. The call itself returns an attempt. |
+
+`network`, `limit`, `removed`, `signed_out`, `changed`, `not_found`, `cancelled` and `unavailable`
+have the meaning of the flow errors above. When a call to Connect ends the account session, the next
+snapshot can have `state: signed_out` and no attempt instead of the error.
+
 [Fixtures](fixtures/connect.json)

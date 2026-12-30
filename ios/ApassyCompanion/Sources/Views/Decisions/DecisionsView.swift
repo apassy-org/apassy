@@ -519,7 +519,7 @@ struct DecisionsView: View {
                 let ended = request.receipt != nil || request.state != "open" || deadline <= now
                 return RequestsEntry(
                     id: "access:\(request.id)", source: .access(request),
-                    key: RequestKey(vaultID: request.vault_id, qid: c.qid), vaultID: request.vault_id,
+                    key: RequestKey(vaultID: request.vault_id, qid: c.qid, teamID: request.queueTeam), vaultID: request.vault_id,
                     deadline: deadline, state: ended ? .ended : questions.access.isSent(request) ? .held : .waiting,
                     words: [c.item.name, c.agent.name, c.project?.label, c.asker.name, c.action, c.vault_name]
                         .compactMap { $0 })
@@ -531,7 +531,7 @@ struct DecisionsView: View {
                 let ended = request.receipt != nil || request.state != "open" || deadline <= now
                 return RequestsEntry(
                     id: "credential:\(request.id)", source: .credential(request),
-                    key: RequestKey(vaultID: request.vault_id, qid: c.qid), vaultID: request.vault_id,
+                    key: RequestKey(vaultID: request.vault_id, qid: c.qid, teamID: request.queueTeam), vaultID: request.vault_id,
                     deadline: deadline, state: ended ? .ended : waiting.contains(request.id) ? .waiting : .held,
                     words: [c.name, c.agent.name, c.project, c.asker.name, c.vault_name])
             }
@@ -553,7 +553,7 @@ struct DecisionsView: View {
         let names = question.card?.question.items.map(\.name) ?? []
         return RequestsEntry(
             id: "decision:\(question.requestIdentity)", source: source,
-            key: vaultID.map { RequestKey(vaultID: $0, qid: question.qid) }, vaultID: vaultID,
+            key: vaultID.map { RequestKey(vaultID: $0, qid: question.qid, teamID: question.queueTeam) }, vaultID: vaultID,
             deadline: Date(timeIntervalSince1970: TimeInterval(question.expiresAt)), state: state,
             words: names + [
                 question.credentialTitle, question.card?.run.agent,
@@ -818,7 +818,7 @@ struct DecisionsView: View {
             // A vault whose history row says that its requests are off has the line there.
             let off = Set(questions.historyVaults.filter { questions.historyAvailability($0) == .off }.map(\.vaultName))
             ForEach(questions.wifiOnlyVaultNames.filter { !showsOffRows || !off.contains($0) }, id: \.self) { name in
-                DecisionNote(text: Decisions.wifiOnlyLine(vault: name))
+                DecisionNote(text: questions.wifiOnlyLine(vault: name))
                     .accessibilityIdentifier("requests.wifiOnly")
             }
             ForEach(unavailableVaults) { vault in

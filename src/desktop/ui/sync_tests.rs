@@ -5179,6 +5179,276 @@ fn a_store_deleted_at_a_recovery_is_named_once_and_a_new_store_syncs() {
     );
 }
 
+/// A window whose vault syncs through a folder, with an account on Apassy Connect.
+struct FolderMac {
+    dir: TempDir,
+    relay: Arc<fake_relay::FakeRelay>,
+    connect: super::connect_tests::fake_connect::FakeConnect,
+    app: DesktopApp,
+    account: String,
+    id: String,
+    vault_id: String,
+    link: crate::vaults::SyncLink,
+}
+
+fn folder_mac() -> FolderMac {
+    use super::connect::{Action, live};
+    use super::connect_tests::{create_account, fake_connect::FakeConnect, until};
+    let dir = TempDir::new().expect("temp dir");
+    let relay = Arc::new(fake_relay::FakeRelay::start());
+    let connect = FakeConnect::with_relay(Arc::clone(&relay) as _);
+    let mut app = DesktopApp::new();
+    app.load_vault_list(dir.path().join("mac"), true);
+    app.sync.offered = true;
+    create(&mut app, "Personal", PASS, None);
+    add_item(&mut app, "Local entry", CANARY);
+    let id = current_id(&app);
+    let folder = dir.path().join("folder");
+    app.sync_enable(&id, &folder).expect("folder sync");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).expect("data dir");
+    app.connect_configure(
+        Some(Arc::new(crate::connect::MemoryKeyStore::new())),
+        Some(data),
+    );
+    app.ui.connect.live.origin = Some(connect.url.clone());
+    super::open_settings(&mut app, super::SettingsSection::Connect);
+    let ctx = egui::Context::default();
+    let account = create_account(&ctx, &mut app, "Rafal");
+    connect.entitle(&account);
+    let output = ctx.run_ui(RawInput::default(), |ui| {
+        live::act(&mut app, ui.ctx(), Action::SignIn);
+    });
+    output.drop_without_applying_deltas();
+    until(&ctx, &mut app, "the plan", |app| {
+        app.connect_sync_available()
+    });
+    let vault_id = app
+        .host
+        .session
+        .with_vault(|vault| vault.sync_identity())
+        .expect("open")
+        .expect("identity")
+        .vault_id;
+    let link = folder_link(&app, &id);
+    FolderMac {
+        dir,
+        relay,
+        connect,
+        app,
+        account,
+        id,
+        vault_id,
+        link,
+    }
+}
+
+fn folder_link(app: &DesktopApp, id: &str) -> crate::vaults::SyncLink {
+    let entry = app.host.vault_list.registry.get(id).expect("entry");
+    entry.sync.clone().expect("sync is on")
+}
+
+impl FolderMac {
+    /// Turn on Apassy Connect and wait until the push is over and its backup is asked for.
+    fn start(&mut self) {
+        self.app.relay_enable_connect(&self.id).expect("turn on");
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.connect.count("GET /v1/account/backups/") == 0 {
+            assert!(Instant::now() < until, "no backup was asked for");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Connect keeps the pushed state as a backup version.
+    fn keep_pushed(&self) {
+        use crate::sync::{SignedHead, encode_b64u};
+        let team = self
+            .connect
+            .store_of(&self.account, &self.vault_id)
+            .expect("a store");
+        let stored = self.relay.heads_of(&team).pop().expect("a head");
+        let (_, signer) = self
+            .relay
+            .team_devices(&team)
+            .into_iter()
+            .find(|(device, _)| *device == stored.device_id)
+            .expect("the signer");
+        let head = SignedHead::from_wire(
+            &encode_b64u(stored.text.as_bytes()),
+            &encode_b64u(&stored.signature),
+        )
+        .expect("a signed head");
+        let fields = head.fields.clone();
+        self.connect.add_backup(
+            &self.account,
+            super::connect_tests::fake_connect::backups::FakeBackup {
+                backup_id: "bak_aaaaaaaaaa".to_owned(),
+                vault_id: fields.vault_id,
+                name: "Personal".to_owned(),
+                team_id: fields.team_id,
+                version: fields.version,
+                size: fields.size,
+                snapshot_sha256: fields.snapshot_sha256,
+                pushed_at: fields.time,
+                head: head.head_b64u(),
+                signature: head.signature_b64u(),
+                signer_key: encode_b64u(&signer),
+                signer_device: None,
+                signer_account: None,
+                bytes: Vec::new(),
+                served_head: None,
+            },
+        );
+    }
+
+    fn sync_files(&self) -> Vec<String> {
+        fs::read_dir(self.app.host.vault_list.data_dir.join("sync"))
+            .expect("sync folder")
+            .flatten()
+            .map(|file| file.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The folder is the place of the vault as before, here and in the saved list.
+    fn assert_folder_stays(&self) {
+        assert_eq!(folder_link(&self.app, &self.id), self.link);
+        let saved = crate::vaults::Registry::read(&self.app.host.vault_list.data_dir)
+            .expect("read")
+            .expect("list");
+        assert_eq!(
+            saved.get(&self.id).and_then(|entry| entry.sync.clone()),
+            Some(self.link.clone())
+        );
+        let files = self.sync_files();
+        assert!(
+            files.contains(&format!("{}.json", self.link.state)),
+            "{files:?}"
+        );
+        assert!(
+            !files.iter().any(|name| name.starts_with("mac-")),
+            "{files:?}"
+        );
+        assert!(self.link.folder.join(&self.link.file).is_file());
+    }
+}
+
+/// The window takes a change that waits in the folder, and changes the place only after
+/// Connect confirmed the backup of the push.
+#[test]
+fn a_folder_changes_to_connect_in_the_window_after_its_backup_is_confirmed() {
+    let mut mac = folder_mac();
+    let data = mac.dir.path().join("other-mac");
+    fs::create_dir(&data).expect("other data");
+    let sync = crate::sync::FolderSync::new(crate::sync::SyncConfig::in_data_dir(
+        &data,
+        &data.join("other.db"),
+        &mac.link.folder,
+        "other",
+    ));
+    let (mut other, _) = sync.adopt(&mac.link.file, PASS).expect("adopt");
+    other.unlock(PASS).expect("unlock");
+    other
+        .add(crate::vault::ItemDraft {
+            title: "Other Mac entry".to_owned(),
+            kind: crate::contracts::CredentialKind::ApiKey,
+            notes: String::new(),
+            tags: Vec::new(),
+            fields: vec![crate::vault::Field {
+                name: "token".to_owned(),
+                value: crate::vault::SecretValue::new("synthetic-other".to_owned()),
+                secret: true,
+            }],
+        })
+        .expect("add");
+    sync.sync(&mut other).expect("push to the folder");
+
+    mac.start();
+    mac.app.relay_poll(None);
+    assert_eq!(folder_link(&mac.app, &mac.id), mac.link, "not confirmed");
+    mac.keep_pushed();
+    mac.app.relay_settle_for_test();
+    let link = folder_link(&mac.app, &mac.id);
+    assert!(
+        link.relay.as_ref().is_some_and(|relay| relay.connect),
+        "{}",
+        mac.app.status_text
+    );
+    assert_eq!(names(&mac.app), ["Local entry", "Other Mac entry"]);
+    assert!(
+        !mac.sync_files()
+            .contains(&format!("{}.json", mac.link.state)),
+        "the state of the folder sync goes"
+    );
+    assert!(mac.link.folder.join(&mac.link.file).is_file());
+    // The new place works.
+    mac.app.sync_now();
+    mac.app.relay_settle_for_test();
+    assert!(
+        matches!(
+            mac.app.sync.statuses.get(&mac.id),
+            Some(UiStatus::UpToDate(_))
+        ),
+        "{}",
+        mac.app.status_text
+    );
+}
+
+/// Before the push: a synced file that is gone, or only in iCloud, stops the change. The
+/// change does not write the file again, and Connect gets nothing.
+#[test]
+fn a_folder_without_its_file_does_not_change_to_connect_in_the_window() {
+    for (in_cloud, words) in [
+        (false, "is gone from its folder"),
+        (true, "Wait for the download"),
+    ] {
+        let mut mac = folder_mac();
+        let file = mac.link.folder.join(&mac.link.file);
+        let away = if in_cloud {
+            file.with_file_name(format!(".{}.icloud", mac.link.file))
+        } else {
+            mac.dir.path().join("away.apassy")
+        };
+        fs::rename(&file, &away).expect("move away");
+        mac.app.relay_enable_connect(&mac.id).expect("starts");
+        mac.app.relay_settle_for_test();
+        let text = &mac.app.status_text;
+        assert!(text.contains(words), "{text}");
+        assert!(!file.exists(), "the change wrote no file");
+        assert_eq!(mac.relay.count("PUT /v1/sync"), 0);
+        fs::rename(&away, &file).expect("move back");
+        mac.assert_folder_stays();
+    }
+}
+
+#[test]
+fn a_push_from_the_window_without_its_backup_keeps_the_folder() {
+    let mut mac = folder_mac();
+    mac.start();
+    mac.app.relay_settle_for_test();
+    assert!(
+        mac.app.status_text.contains("did not confirm a backup"),
+        "{}",
+        mac.app.status_text
+    );
+    mac.assert_folder_stays();
+    let row = mac
+        .app
+        .host
+        .session
+        .with_vault(|vault| vault.relay_device());
+    assert!(row.expect("open").expect("read").is_none(), "no store row");
+}
+
+#[test]
+fn a_lock_of_the_window_before_the_confirmation_keeps_the_folder() {
+    let mut mac = folder_mac();
+    mac.start();
+    lock(&mut mac.app);
+    mac.keep_pushed();
+    mac.app.relay_settle_for_test();
+    mac.assert_folder_stays();
+}
+
 /// The line of a Sync row does not repeat the tag beside it; any other line stays whole.
 #[test]
 fn the_sync_line_does_not_repeat_its_tag() {

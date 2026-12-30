@@ -18,6 +18,7 @@ import Testing
         #expect(snapshot.vaults[0].entries[0].sentAt != nil)
         #expect(snapshot.vaults[0].entries[0].outcome == nil)
         #expect(snapshot.vaults[0].entries[0].confirmedAt == nil)
+        #expect(snapshot.vaults[0].entries[0].teamID == nil)
         #expect(snapshot.retentionDays == 30)
     }
 

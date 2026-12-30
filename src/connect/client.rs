@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::ConnectError;
 use super::trust::ListEntry;
 use crate::sync::relay::{
-    ApiError, call, call_in_scope, call_marked, call_without_busy_retries, json_request,
+    ApiError, TRANSFER_LIMIT, call, call_in_scope, call_marked, call_without_busy_retries,
+    json_request, rate_limited,
 };
-use crate::sync::relay_http::Request;
-use crate::sync::{RelayUrl, SyncError};
+use crate::sync::relay_http::{Downloaded, Request, download};
+use crate::sync::{Cancel, HttpError, MAX_SNAPSHOT_BYTES, RelayUrl, SyncError};
 
 /// The deadline of one call.
 const CALL_DEADLINE: Duration = Duration::from_secs(30);
@@ -720,7 +721,8 @@ pub struct SeatsAnswer {
     pub pending: bool,
 }
 
-/// The `result` of an envelope that [`ConnectClient::get_document`] read, or its error.
+/// The `result` of an envelope that [`ConnectClient::get_document`] or a refused download
+/// read, or its error.
 fn call_answer<T: DeserializeOwned>(
     value: serde_json::Value,
     status: u16,
@@ -1015,6 +1017,75 @@ impl ConnectClient {
             format!("/v1/account/vaults/{team_id}"),
             Some(token),
         ))
+    }
+
+    // ---- Backup versions (section 17, `super::backups`). ----
+
+    pub(super) fn backup_vaults(
+        &self,
+        token: &str,
+    ) -> Result<Vec<super::backups::BackupVault>, ConnectError> {
+        self.get("/v1/account/backups", Some(token))
+    }
+
+    pub(super) fn backup_versions(
+        &self,
+        token: &str,
+        vault_id: &str,
+    ) -> Result<Vec<super::backups::VersionBody>, ConnectError> {
+        if !crate::sync::relay_crypto::valid_vault_id(vault_id) {
+            return Err(ConnectError::Invalid);
+        }
+        self.get(&format!("/v1/account/backups/{vault_id}"), Some(token))
+    }
+
+    /// `GET /v1/account/backups/{vault_id}/{backup_id}`, streamed to `dest` while it is
+    /// hashed: what arrived, and the head that the answer names. The caller compares both
+    /// with the head that it verified. It ends after the limit of a sync transfer, and at
+    /// once when `cancel` closes.
+    pub(super) fn download_backup(
+        &self,
+        token: &str,
+        (vault_id, backup_id): (&str, &str),
+        dest: &mut std::fs::File,
+        cancel: &Cancel,
+    ) -> Result<(Downloaded, Option<String>), ConnectError> {
+        if !crate::sync::relay_crypto::valid_vault_id(vault_id)
+            || !super::words::valid_backup_id(backup_id)
+        {
+            return Err(ConnectError::Invalid);
+        }
+        if let Some(left) = rate_limited(&self.url) {
+            return Err(ConnectError::RateLimited(left.as_secs().max(1)));
+        }
+        let path = format!("/v1/account/backups/{vault_id}/{backup_id}");
+        let mut request = Request::new("GET", path, Some(token));
+        request.cancel = Some(cancel);
+        request.deadline = Some(Instant::now() + TRANSFER_LIMIT);
+        // The largest snapshot of the contract bounds the file. A body of another size than
+        // the head's is the caller's to refuse.
+        let (answer, got) = download(&self.url, &request, dest, MAX_SNAPSHOT_BYTES).map_err(
+            |error| match error {
+                HttpError::Broken => ConnectError::Broken,
+                _ => ConnectError::Offline,
+            },
+        )?;
+        if let Some(got) = got {
+            let head = answer.header("x-apassy-sync-head").map(str::to_owned);
+            return Ok((got, head));
+        }
+        if answer.status == 429 {
+            let wait = answer
+                .header("retry-after")
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(60);
+            return Err(ConnectError::RateLimited(u64::max(wait, 1)));
+        }
+        let value = serde_json::from_slice(&answer.body).map_err(|_| ConnectError::Offline)?;
+        match call_answer::<serde::de::IgnoredAny>(value, answer.status) {
+            Err(error) => Err(error),
+            Ok(_) => Err(ConnectError::BadAnswer),
+        }
     }
 
     // ---- Public links (connect-share-v1 sections 4.1 to 4.3, `super::link`). ----

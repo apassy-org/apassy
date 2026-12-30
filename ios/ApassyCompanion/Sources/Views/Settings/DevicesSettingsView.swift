@@ -15,25 +15,17 @@ struct DevicesSettingsView: View {
     @Environment(RootModel.self) private var root
     @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var connect: ConnectStatus?
-    @State private var showsConnect = false
 
     var body: some View {
         R9Form {
+            if !root.isDemo { DeviceListSection(connect: connect) }
             if let vault = root.vault, vault.hasVault, vault.isUnlocked {
                 SyncSettingsSections(vault: vault)
             }
             Section {
-                MacReachRow(connect: connect)
+                if !root.isManaged { MacReachRow(connect: connect) }
                 QuestionsStateRow()
                 MacPairingRow()
-                // The Mac makes no new Wi-Fi pairing codes (ADR 0028): the one way to connect
-                // takes the code of "Add Device…" on the Mac.
-                if !root.companionIsPaired, root.questions?.canConnect == true {
-                    Button("Connect this iPhone", systemImage: "qrcode.viewfinder") {
-                        if root.isDemo { root.showNotAvailableInDemo() } else { showsConnect = true }
-                    }
-                    .accessibilityIdentifier("devices.connect")
-                }
                 if let ui {
                     Button("Open Requests", systemImage: "checkmark.circle") {
                         ui.tab = .decisions
@@ -46,19 +38,13 @@ struct DevicesSettingsView: View {
                 Text(
                     root.isDemo
                         ? "In the demo, the questions come from “\(DemoVault.macName)”, a Mac of sample data. Pairing, the relay, and the Apple Watch are not available in the demo."
-                        : DevicesFooter.text(wifiPaired: root.companionIsPaired)
+                        : DevicesFooter.text(wifiPaired: root.companionIsPaired, managed: root.isManaged)
                 )
             }
             if root.isDemo {
                 Section {
                     // The demo pairs nothing: no watch, no relay.
                     Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
-                } header: {
-                    R9SectionHeader("Apple Watch")
-                }
-            } else if AppleWatchLink.shared.isSupported {
-                Section {
-                    AppleWatchRow()
                 } header: {
                     R9SectionHeader("Apple Watch")
                 }
@@ -70,17 +56,6 @@ struct DevicesSettingsView: View {
         }
         .navigationTitle("Devices")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(
-            isPresented: $showsConnect,
-            onDismiss: {
-                if root.connectSheetDismissed() {
-                    ui?.tab = .decisions
-                    close()
-                }
-            }
-        ) {
-            if let questions = root.questions { ConnectQuestionsView(model: questions) }
-        }
         .task { if !root.isDemo { AppleWatchLink.shared.activate() } }
         .task {
             // The Connect route shows only when the core reports its dial (plan s7 unit I2).
@@ -153,7 +128,10 @@ struct ConnectAccountSection: View {
         Task {
             defer { working = false }
             do {
+                // An ask or a switch that runs belongs to the account that ends now.
+                root.endRequestsWork()
                 _ = try await service.connectForget()
+                root.endRequestsWork()
                 failure = nil
             } catch {
                 failure = ConnectDevicesText.forgetFailed
@@ -202,7 +180,7 @@ struct QuestionsStateRow: View {
         let ended = root.questions?.relayEnded == true
         if routes.isEmpty, ended {
             LabeledContent("Questions", value: RelayEndedNotice.value)
-        } else if routes.isEmpty {
+        } else if routes.isEmpty || root.isManaged {
             LabeledContent("Questions", value: state)
         } else if routes.count == 1, let only = routes.first {
             route(title: "Questions", only.route, words: only.nodeWordsLine)
@@ -219,7 +197,7 @@ struct QuestionsStateRow: View {
         }
         // ADR 0037 D14: the free approvals through the hosted relay end. Text only (3.1). A team
         // on a node is not on the hosted relay.
-        if routes.contains(where: { $0.route == .viaServer(hosted: true) }) {
+        if !root.isManaged, routes.contains(where: { $0.route == .viaServer(hosted: true) }) {
             Text(FreeRelayNotice.questions)
                 .font(.footnote)
                 .foregroundStyle(R9.mut)
@@ -264,28 +242,23 @@ struct QuestionsStateRow: View {
 }
 
 /// The paired Apple Watch (ADR 0039): whether Apassy is on it and connected, what it needs when
-/// it is not, and Add Apple Watch while it is not connected.
+/// it is not. Add Device adds it.
 struct AppleWatchRow: View {
     private var watch: AppleWatchLink { .shared }
 
     var body: some View {
         if watch.isSupported {
-            LabeledContent("Status", value: state)
+            LabeledContent {
+                Text(verbatim: state)
+            } label: {
+                Label("Apple Watch", systemImage: "applewatch")
+            }
             if watch.isPaired, !watch.isWatchAppInstalled {
                 Text(verbatim: AppleWatchLink.installHint)
                     .font(.footnote)
                     .foregroundStyle(R9.mut)
             }
-            if watch.canAddWatch, !isConnected {
-                NavigationLink(value: SettingsView.Page.addAppleWatch) {
-                    Label("Add Apple Watch", systemImage: "applewatch")
-                }
-            }
         }
-    }
-
-    private var isConnected: Bool {
-        if case .connected = watch.report { true } else { false }
     }
 
     private var state: String {
@@ -466,26 +439,23 @@ private struct SyncSettingsSections: View {
                 R9SectionHeader("The passphrase changed on a Mac")
             }
         case (.staleCopy?, true), (.forkedCopy?, true):
+            let texts = SyncCopyText(managed: vault.vault?.isConnect == true)
             Section {
-                Text(
-                    vault.syncStatus?.state == .staleCopy
-                        ? "The relay serves an older copy of the vault than this iPhone saw. A Mac may have restored a backup."
-                        : "The copy on the relay does not have the last change of this iPhone. Another device may have replaced it."
-                )
-                Button("Use the relay copy") { confirmingRelayCopy = true }
+                Text(vault.syncStatus?.state == .staleCopy ? texts.stale : texts.forked)
+                Button(texts.use) { confirmingRelayCopy = true }
                     .disabled(working)
                 if let passphraseError {
                     Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
                 }
             } header: {
-                R9SectionHeader("The relay copy differs")
+                R9SectionHeader(texts.title)
             } footer: {
-                Text("Changes on this iPhone that are not in the relay copy are lost.")
+                Text("Changes on this iPhone that are not in that copy are lost.")
             }
-            .confirmationDialog("Use the relay copy?", isPresented: $confirmingRelayCopy, titleVisibility: .visible) {
-                Button("Use the relay copy", role: .destructive) { useRelayCopy() }
+            .confirmationDialog("\(texts.use)?", isPresented: $confirmingRelayCopy, titleVisibility: .visible) {
+                Button(texts.use, role: .destructive) { useRelayCopy() }
             } message: {
-                Text("This iPhone takes the copy on the relay. Its own changes that are not in that copy are lost.")
+                Text("This iPhone takes the copy \(texts.place). Its own changes that are not in that copy are lost.")
             }
         case (.removed?, true):
             Section {

@@ -102,6 +102,11 @@ pub fn valid_device_id(text: &str) -> bool {
     valid_id(text, "dev_")
 }
 
+/// The id of a backup version (section 17): `bak_` and 10 characters of `a-z2-7`.
+pub fn valid_backup_id(text: &str) -> bool {
+    valid_id(text, "bak_")
+}
+
 /// A group id: `grp_` and 10 characters of `a-z2-7`.
 pub fn valid_group_id(text: &str) -> bool {
     valid_id(text, "grp_")

@@ -8,22 +8,23 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use crate::broker::SharedVault;
 use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerProof};
-use crate::connect::{AccountSession, ConnectError};
+use crate::connect::{AccountSession, BackupError, ConnectAccount, ConnectError};
 use crate::host::devices::{self, Error, Result, lock};
 use crate::host::owner_prompt::{OwnerPrompt, PromptContext, authorize_prompted};
 use crate::host::sync_worker::{BEFORE_LOCK_LIMIT, UiStatus};
 use crate::host::{Host, Topic, Waker};
 use crate::native::AuthCancel;
 use crate::sync::{
-    FolderSync, KeySource, RelayConfig, RelayRefusal, RelaySync, StoreError, StorePlan, SyncConfig,
-    SyncError, SyncFolder, SyncOutcome, VaultSync, try_detect_folders,
+    FileStatus, FolderSync, KeySource, RelayConfig, RelayEnableReport, RelayRefusal, RelaySync,
+    StoreError, StorePlan, SyncConfig, SyncError, SyncFolder, SyncOutcome, VaultSync,
+    try_detect_folders,
 };
 use crate::vault::{Vault, VaultErrorKind};
 use crate::vaults::{RelayLink, SyncLink, VaultEntry};
 
 use super::{SyncConflict, SyncConflictOriginal, SyncConflicts, SyncOptions, SyncPlace};
 
-pub(super) fn changed() -> Error {
+pub(crate) fn changed() -> Error {
     Error::new(
         "changed",
         "The vault or its synced copy changed. Try again.",
@@ -70,6 +71,81 @@ pub(super) fn store_error(error: StoreError) -> Error {
     }
 }
 
+fn unconfirmed() -> Error {
+    Error::new(
+        "backup_unconfirmed",
+        "Apassy Connect did not confirm a backup of this vault yet. The vault syncs as before. Try again later.",
+    )
+}
+
+fn backup_error(error: BackupError) -> Error {
+    match error {
+        BackupError::NotSupported => Error::new(
+            "backup_unsupported",
+            "This Apassy Connect server keeps no backups yet. The vault syncs as before.",
+        ),
+        BackupError::PlanRequired => connect_error(ConnectError::PlanRequired),
+        BackupError::Connect(error) => connect_error(error),
+        _ => unconfirmed(),
+    }
+}
+
+/// Why Apassy cannot say that this vault has every change of the synced folder. The vault
+/// keeps the folder.
+fn folder_error(error: SyncError) -> Error {
+    let text = match error {
+        SyncError::Vault(VaultErrorKind::Locked) => return changed(),
+        SyncError::Running => return error.into(),
+        SyncError::NotDownloaded => concat!(
+            "The newest copy in the synced folder is not on this ",
+            crate::computer!(),
+            " yet. Wait for the download, then try again."
+        )
+        .to_owned(),
+        SyncError::FolderUnavailable | SyncError::TimedOut => concat!(
+            "The synced folder is not available, so Apassy cannot check it for changes of your other ",
+            crate::computers!(),
+            ". Try again when it is back. To go on without it, turn sync off first."
+        )
+        .to_owned(),
+        SyncError::NeedsPassphrase => concat!(
+            "The passphrase of the synced file changed on another ",
+            crate::computer!(),
+            ". Type the new passphrase in the sync settings of this vault, then try again."
+        )
+        .to_owned(),
+        other => format!(
+            "Apassy could not read the changes in the synced folder: {other}. To go on without them, turn sync off first."
+        ),
+    };
+    Error::new(
+        "not_ready",
+        format!("{text} The vault still syncs through the folder."),
+    )
+}
+
+/// The synced file was there after the last sync and is gone now.
+fn file_gone() -> Error {
+    Error::new(
+        "not_ready",
+        concat!(
+            "The synced file is gone from its folder, so Apassy cannot check it for changes of your other ",
+            crate::computers!(),
+            ". Put it back, or select Sync Now to write it again from this ",
+            crate::computer!(),
+            ", then try again. To go on without it, turn sync off first. The vault still syncs through the folder."
+        ),
+    )
+}
+
+/// The synced file is not the one that the vault took before its copy to Connect.
+fn file_changed() -> Error {
+    Error::new(
+        "changed",
+        "The synced file changed in the meantime. The vault still syncs through the folder. Try again.",
+    )
+}
+
 pub(super) fn lock_host(host: &Mutex<Host>) -> Result<MutexGuard<'_, Host>> {
     host.lock()
         .map_err(|_| Error::new("internal", "The Mac core failed."))
@@ -103,6 +179,12 @@ const DEVICES_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a step waits for a running sync round of the worker.
 const OP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How often a change from a folder to Apassy Connect asks for the backup of its push, and
+/// how long it waits between two tries. Connect stores the version before it answers the
+/// push, so the first try normally finds it.
+const BACKUP_TRIES: usize = 4;
+const BACKUP_PAUSE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 const RELAY_CHANGE_TEXT: &str =
     "This vault syncs through your own server. Turn sync off first, then turn on Apassy Connect.";
@@ -431,6 +513,9 @@ pub struct Target {
     pub(super) op: Arc<Mutex<()>>,
     pub(super) status: Option<UiStatus>,
     pub(super) shared: bool,
+    /// The account key that made the new link. While it is set, the target matches only
+    /// with this account open, so another account or a sign-out stops the commit.
+    account_key: Option<String>,
 }
 
 impl Target {
@@ -454,6 +539,7 @@ impl Target {
             wake: host.waker.clone(),
             op: host.sync.worker.op_lock(),
             status: host.sync.worker.statuses().remove(id),
+            account_key: None,
         })
     }
 
@@ -461,6 +547,35 @@ impl Target {
         host.vault_list.current.as_deref() == Some(&self.entry.id)
             && host.session.epoch() == Some(self.epoch)
             && self.same_entry(host)
+            && self.same_account()
+    }
+
+    /// This target, only while the account of `key` ([`ConnectCopy::account_key`]) is open.
+    pub(crate) fn with_account_key(self, key: String) -> Self {
+        Self {
+            account_key: Some(key),
+            ..self
+        }
+    }
+
+    /// The folder that the vault syncs through now. An error when its setting names a
+    /// folder that Apassy cannot read: its changes would stay behind.
+    pub(crate) fn old_folder(&self) -> Result<Option<&FolderSync>> {
+        match (&self.entry.sync, &self.sync) {
+            (Some(link), Some(VaultSync::Folder(folder))) if !link.is_relay() => Ok(Some(folder)),
+            (Some(link), _) if !link.is_relay() => Err(folder_error(SyncError::State)),
+            _ => Ok(None),
+        }
+    }
+
+    fn same_account(&self) -> bool {
+        self.account_key.as_ref().is_none_or(|key| {
+            self.account.epoch() == Some(self.epoch)
+                && self
+                    .account
+                    .signer()
+                    .is_some_and(|signer| signer.public_key_b64u() == *key)
+        })
     }
 
     /// The list entry still has the path and sync setting that the caller saw.
@@ -476,6 +591,11 @@ impl Target {
 
     pub fn epoch(&self) -> [u8; 32] {
         self.epoch
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn slot(&self) -> &SharedVault {
+        &self.slot
     }
 
     pub fn same_session(&self, other: &Self) -> bool {
@@ -500,7 +620,7 @@ impl Target {
         )
     }
 
-    pub(super) fn accept(&self, vault: &Vault) -> bool {
+    pub(crate) fn accept(&self, vault: &Vault) -> bool {
         !vault.is_locked() && vault.epoch() == self.epoch
     }
 
@@ -654,14 +774,14 @@ impl Target {
 }
 
 /// A state file that does not take the name of the active sync state.
-pub(super) struct Stage {
+pub(crate) struct Stage {
     pub(super) name: String,
     path: PathBuf,
     keep: bool,
 }
 
 impl Stage {
-    pub(super) fn new(target: &Target) -> Result<Self> {
+    pub(crate) fn new(target: &Target) -> Result<Self> {
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|_| Error::new("internal", "Apassy could not prepare sync."))?;
@@ -680,7 +800,7 @@ impl Stage {
         FolderSync::new(config)
     }
 
-    pub(super) fn relay(&self, target: &Target, origin: &str) -> RelaySync {
+    pub(crate) fn relay(&self, target: &Target, origin: &str) -> RelaySync {
         let mut config =
             RelayConfig::in_data_dir(&target.data, &target.entry.path, origin, &self.name);
         config.state_path.clone_from(&self.path);
@@ -874,17 +994,75 @@ fn write_registry(
         if let Some(stage) = stage {
             stage.keep = true;
         }
-        host.vault_list.registry = registry;
-        lock(&host.sync.relay_cache).remove(&target.entry.id);
-        host.sync.worker.remove_status(&target.entry.id);
-        host.sync_track_open_vault();
-        // The feed reads the new link at its next poll; refresh the account now.
-        if let Some(feed) = host.account_feed() {
-            feed.wake();
-        }
+        take_registry(&mut host, registry, &target.entry.id);
         return Ok(());
     }
     Err(changed())
+}
+
+/// The saved `registry` is the list of the host now: the entry `id` has a new link.
+fn take_registry(host: &mut Host, registry: crate::vaults::Registry, id: &str) {
+    host.vault_list.registry = registry;
+    lock(&host.sync.relay_cache).remove(id);
+    host.sync.worker.remove_status(id);
+    host.sync_track_open_vault();
+    // The feed reads the new link at its next poll; refresh the account now.
+    if let Some(feed) = host.account_feed() {
+        feed.wake();
+    }
+}
+
+/// [`commit`] for the window, which owns its [`Host`]: a vault that syncs through a folder
+/// gets the Connect link of `stage`. The last look at the folder
+/// ([`require_folder_taken`]) and the save run under one hold of the sync op lock, so no
+/// folder sync of this app comes between them. The caller must not hold that lock; the
+/// call waits for it once, at most [`OP_WAIT`]. After an error the folder link and its
+/// state file are as before, and the text of the error is complete.
+#[cfg(feature = "desktop")]
+pub(crate) fn commit_from_folder(
+    host: &mut Host,
+    target: &Target,
+    taken: &FolderTaken,
+    mut link: RelayLink,
+    mut stage: Stage,
+) -> Result<()> {
+    // Another session, vault, setting or account: leave its folder alone.
+    if !target.matches(host) {
+        return Err(changed());
+    }
+    let folder = target.old_folder()?.ok_or_else(changed)?;
+    let _op = target.op_lock(&ActionCancel::default()).map_err(|_| {
+        Error::new(
+            "busy",
+            "Another sync of this vault runs now. The vault still syncs through the folder. Try again.",
+        )
+    })?;
+    require_folder_taken(folder, taken)?;
+    // The wait and the look take time: a lock or a sign-out can come on another thread.
+    if !target.matches(host) {
+        return Err(changed());
+    }
+    let not_saved = || {
+        Error::new(
+            "io",
+            "Apassy could not save the sync setting. The vault still syncs through the folder.",
+        )
+    };
+    stage.publish().map_err(|_| not_saved())?;
+    link.connect = true;
+    let next = SyncLink::relay(&stage.name, link);
+    let mut registry = host.registry().clone();
+    registry
+        .entry_mut(&target.entry.id)
+        .ok_or_else(changed)?
+        .sync = Some(next.clone());
+    if host.vault_list.persist {
+        registry.save(&target.data).map_err(|_| not_saved())?;
+    }
+    stage.keep = true;
+    take_registry(host, registry, &target.entry.id);
+    finish_commit(target, None, Some(&next));
+    Ok(())
 }
 
 /// After the registry commit: the old relay stays paused, its vault row and the old
@@ -978,26 +1156,235 @@ pub fn turn_on(
     }
 }
 
+/// Why a change to Apassy Connect stopped before the new place was saved.
+pub(crate) enum CopyError {
+    /// A step of the copy at Connect.
+    Store(StoreError),
+    /// The old folder has changes that this vault does not have, or Connect did not confirm
+    /// the backup.
+    Unsafe(Error),
+}
+
+impl From<StoreError> for CopyError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<ConnectError> for CopyError {
+    fn from(error: ConnectError) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+/// The copy of a vault at Connect, before the new place is saved.
+pub(crate) struct ConnectCopy {
+    pub(crate) enable: RelayEnableReport,
+    /// The account key that signed it ([`Target::with_account_key`]).
+    pub(crate) account_key: String,
+}
+
+/// The synced file as the vault took it before its copy to Connect: its SHA-256.
+#[derive(Debug)]
+pub(crate) struct FolderTaken(String);
+
+/// Before a change from `folder` to Connect: one normal sync with the folder. The vault
+/// gets the changes that this computer did not read yet, and the computers that stay on
+/// the folder get the changes of this one. The caller holds the sync op lock.
+///
+/// A normal sync writes a missing file again. Here a file that an earlier sync confirmed
+/// and that is gone stops the change instead: it can have had changes that this computer
+/// never read. Only a folder whose state never confirmed a file gets its first one.
+pub(crate) fn take_folder_changes(
+    folder: &FolderSync,
+    slot: &SharedVault,
+    accept: impl Fn(&Vault) -> bool,
+    done: &mut Vec<SyncOutcome>,
+) -> Result<FolderTaken> {
+    let before = folder.status().map_err(folder_error)?;
+    if before.status == FileStatus::Missing && before.last_file_sha256.is_some() {
+        return Err(file_gone());
+    }
+    let outcome = folder.sync_shared(slot, accept).map_err(folder_error)?;
+    let merged = outcome.merge.is_some();
+    done.push(outcome);
+    // The changed file went away before the sync could read it.
+    if before.status == FileStatus::Changed && !merged {
+        return Err(file_changed());
+    }
+    folder
+        .state()
+        .map_err(folder_error)?
+        .and_then(|state| state.last_file_sha256)
+        .map(FolderTaken)
+        .ok_or_else(|| folder_error(SyncError::State))
+}
+
+/// Just before the new place is saved: the file in `folder` is still the one of
+/// [`take_folder_changes`]. "Up to date" alone is not enough: a folder sync of this app in
+/// the meantime can have merged a newer file, or written a missing one again, and the
+/// confirmed copy at Connect has none of that. The caller holds the sync op lock from here
+/// until the new place is saved.
+pub(crate) fn require_folder_taken(folder: &FolderSync, taken: &FolderTaken) -> Result<()> {
+    let report = folder.status().map_err(folder_error)?;
+    match report.status {
+        FileStatus::UpToDate if report.file_sha256.as_ref() == Some(&taken.0) => Ok(()),
+        FileStatus::UpToDate | FileStatus::Changed => Err(file_changed()),
+        FileStatus::Missing => Err(file_gone()),
+        FileStatus::NotDownloaded => {
+            let _ = folder.request_download();
+            Err(folder_error(SyncError::NotDownloaded))
+        }
+        FileStatus::FolderUnavailable => Err(folder_error(SyncError::FolderUnavailable)),
+    }
+}
+
+/// Push the vault to its store at Connect, or merge the copy there. Both apps use it. With
+/// `confirm` (the vault leaves a folder) a server without backups gets no copy, and the
+/// result comes only after Connect confirmed the backup of this push. `done` gets the
+/// outcome of the push, also when the confirmation fails after it.
 pub(crate) fn enable_connect_copy(
     relay: &RelaySync,
     slot: &SharedVault,
     accept: impl Fn(&Vault) -> bool,
-    account: Option<&mut crate::connect::ConnectAccount>,
+    account: Option<&mut ConnectAccount>,
     name: &str,
-) -> Result<crate::sync::ConnectEnableReport, StoreError> {
+    confirm: bool,
+    done: &mut Vec<SyncOutcome>,
+) -> Result<ConnectCopy, CopyError> {
     let account = account.ok_or(ConnectError::SignedOut)?;
-    relay.enable_on_connect_shared(slot, accept, account, name)
+    if confirm {
+        account
+            .backup_vaults()
+            .map_err(|error| CopyError::Unsafe(backup_error(error)))?;
+    }
+    let enable = relay
+        .enable_on_connect_shared(slot, &accept, account, name)?
+        .enable;
+    done.push(enable.outcome.clone());
+    let account_key = account.signer()?.public_key_b64u();
+    if confirm {
+        // A cancel, a lock or another vault ends the wait.
+        let stopped = || {
+            !lock(slot)
+                .as_ref()
+                .is_some_and(|vault| !vault.is_locked() && accept(vault))
+        };
+        confirm_backup(account, relay, &stopped).map_err(CopyError::Unsafe)?;
+    }
+    Ok(ConnectCopy {
+        enable,
+        account_key,
+    })
 }
 
+/// Wait until Connect lists a backup version of exactly the state that `relay` pushed or
+/// merged last: the head hash names the store, the vault, the version and the bytes. A
+/// version of another push is no confirmation.
+fn confirm_backup(
+    account: &mut ConnectAccount,
+    relay: &RelaySync,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let state = relay.state()?.ok_or_else(unconfirmed)?;
+    let head = state.last_head_sha256.ok_or_else(unconfirmed)?;
+    for attempt in 0..BACKUP_TRIES {
+        if attempt > 0 {
+            let until = std::time::Instant::now() + BACKUP_PAUSE;
+            while !stopped() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if stopped() {
+            return Err(changed());
+        }
+        match account.backup_versions(&state.vault_id) {
+            Ok(history)
+                if history
+                    .versions
+                    .iter()
+                    .any(|version| version.head_sha256() == head) =>
+            {
+                return Ok(());
+            }
+            // The version is not there yet.
+            Ok(_) | Err(BackupError::Gone | BackupError::Busy) => {}
+            Err(error) => return Err(backup_error(error)),
+        }
+    }
+    Err(unconfirmed())
+}
+
+/// A try that did not end keeps no store row in a vault that syncs another way. The store
+/// at Connect stays: the next try takes it and merges its copy.
+fn drop_unused_store_row(host: &Mutex<Host>, target: &Target) {
+    if lock_host(host).is_ok_and(|host| store_row_unused(&host, target)) {
+        drop_store_row(target);
+    }
+}
+
+/// [`drop_unused_store_row`] for the window, which owns its [`Host`].
+#[cfg(feature = "desktop")]
+pub(crate) fn drop_unused_store_row_in(host: &Host, target: &Target) {
+    if store_row_unused(host, target) {
+        drop_store_row(target);
+    }
+}
+
+fn store_row_unused(host: &Host, target: &Target) -> bool {
+    target.entry.sync_relay().is_none() && target.same_entry(host)
+}
+
+fn drop_store_row(target: &Target) {
+    let _ = target.with_vault(|vault| {
+        if vault
+            .relay_device()?
+            .is_some_and(|row| row.uses_account_key())
+        {
+            vault.remove_relay_device()?;
+        }
+        Ok(())
+    });
+}
+
+/// Turn on the sync through Apassy Connect. A vault that syncs through a folder changes
+/// its place only after it took the changes in the folder ([`take_folder_changes`]) and
+/// Connect confirmed a backup version of the state that this call pushed
+/// ([`confirm_backup`]). After any error the old place and its state stay, the folder syncs
+/// as before, and the call can run again. The caller holds the sync op lock.
 pub(super) fn enable_connect(
     host: &Mutex<Host>,
     target: &Target,
     cancel: &ActionCancel,
     expected_store: Option<(&str, &str)>,
 ) -> Result<()> {
+    let mut done = Vec::new();
+    let result = enable_connect_steps(host, target, cancel, expected_store, &mut done);
+    if result.is_err() {
+        drop_unused_store_row(host, target);
+    }
+    // A merge changed the vault, also when a later step failed. A folder sync that failed
+    // can have merged before its push.
+    let from_folder = !matches!(target.old_folder(), Ok(None));
+    if (from_folder && result.is_err()) || done.iter().any(|outcome| outcome.merge.is_some()) {
+        (target.wake)(Topic::Items);
+    }
+    result
+}
+
+fn enable_connect_steps(
+    host: &Mutex<Host>,
+    target: &Target,
+    cancel: &ActionCancel,
+    expected_store: Option<(&str, &str)>,
+    done: &mut Vec<SyncOutcome>,
+) -> Result<()> {
     target.require(host, cancel)?;
+    let folder = target.old_folder()?;
+    let accept = |vault: &Vault| target.accept(vault) && !cancel.is_cancelled();
     let mut stage = Stage::new(target)?;
-    let (mut link, outcome) = target
+    let mut taken = None;
+    let copy = target
         .account
         .with_account(|account| {
             // StoreError also includes relay errors. Return them through the inner result.
@@ -1026,42 +1413,49 @@ pub(super) fn enable_connect(
                 {
                     return Err(changed());
                 }
+                if let Some(folder) = folder {
+                    taken = Some(take_folder_changes(folder, &target.slot, accept, done)?);
+                }
                 let relay = stage.relay(target, &origin);
                 // A cancel, a lock or a quit ends the upload at once.
-                let report = cancel.watching(&relay, || {
+                let copy = cancel.watching(&relay, || {
                     enable_connect_copy(
                         &relay,
                         &target.slot,
-                        |vault| target.accept(vault) && !cancel.is_cancelled(),
+                        accept,
                         Some(account),
                         &target.entry.name,
+                        folder.is_some(),
+                        done,
                     )
                     .map_err(|error| {
                         if cancel.cancelled() {
-                            Error::new("cancelled", "Sync setup was cancelled.")
-                        } else if matches!(
-                            error,
-                            StoreError::Sync(SyncError::Vault(VaultErrorKind::Locked))
-                        ) || cancel.is_cancelled()
-                        {
-                            changed()
-                        } else {
-                            store_error(error)
+                            return Error::new("cancelled", "Sync setup was cancelled.");
+                        }
+                        match error {
+                            CopyError::Unsafe(error) => error,
+                            CopyError::Store(StoreError::Sync(SyncError::Vault(
+                                VaultErrorKind::Locked,
+                            ))) => changed(),
+                            CopyError::Store(_) if cancel.is_cancelled() => changed(),
+                            CopyError::Store(error) => store_error(error),
                         }
                     })
                 })?;
                 relay.forget();
-                Ok((report.enable.link, report.enable.outcome))
+                Ok(copy)
             })())
         })
         .map_err(connect_error)??;
+    // The caller holds the sync op lock from the first look at the folder to the commit.
+    if let Some(folder) = folder {
+        require_folder_taken(folder, taken.as_ref().ok_or_else(changed)?)?;
+    }
+    let mut link = copy.enable.link;
     link.connect = true;
     let next = SyncLink::relay(&stage.name, link);
-    commit(host, target, cancel, Some(next), Some(&mut stage))?;
-    if outcome.merge.is_some() {
-        (target.wake)(Topic::Items);
-    }
-    Ok(())
+    let target = target.clone().with_account_key(copy.account_key);
+    commit(host, &target, cancel, Some(next), Some(&mut stage))
 }
 
 #[derive(Clone, Copy)]
@@ -1100,7 +1494,7 @@ pub fn turn_off(
     host: &Mutex<Host>,
     target: &Target,
     cancel: &ActionCancel,
-    proof: Option<(&OwnerAction, &OwnerProof)>,
+    proof: Option<(OwnerAction, OwnerProof)>,
 ) -> Result<()> {
     target.require(host, cancel)?;
     let _op = target.op_lock(cancel)?;
@@ -1114,10 +1508,19 @@ pub fn turn_off(
         if !only_this_device(link, &devices) {
             return Err(changed());
         }
+        // The owner allowed the deletion at exactly this place.
+        if action != delete_action(target)? {
+            return Err(changed());
+        }
         target.require(host, cancel)?;
-        target.with_vault(|vault| proof.check(action, &vault.epoch()).map_err(|_| changed()))?;
-        cancel.enter_final_step()?;
-        relay.delete_relay_copy(KeySource::Memory)?;
+        if at_connect(link, relay) {
+            delete_connect_store(target, cancel, link, &action, proof)?;
+        } else {
+            target
+                .with_vault(|vault| proof.check(&action, &vault.epoch()).map_err(|_| changed()))?;
+            cancel.enter_final_step()?;
+            relay.delete_relay_copy(KeySource::Memory)?;
+        }
         // The copy is gone: the link goes too, even after a lock in the meantime.
         return commit_with(host, target, cancel, None, None, Commit::AfterFinal);
     }
@@ -1126,10 +1529,54 @@ pub fn turn_off(
     commit(host, target, cancel, None, None)
 }
 
+/// Delete the vault store of `link` at Apassy Connect: the live copy and every backup version
+/// of the vault. `DELETE /v1/sync` would keep the versions (connect-account-v1 section 17.4).
+fn delete_connect_store(
+    target: &Target,
+    cancel: &ActionCancel,
+    link: &RelayLink,
+    action: &OwnerAction,
+    proof: OwnerProof,
+) -> Result<()> {
+    target
+        .account
+        .with_account(|account| {
+            Ok((|| {
+                if cancel.is_cancelled()
+                    || target.account.epoch() != Some(target.epoch)
+                    || account.client().origin() != link.url.trim_end_matches('/')
+                {
+                    return Err(changed());
+                }
+                target.with_vault(|vault| {
+                    proof.check(action, &vault.epoch()).map_err(|_| changed())
+                })?;
+                cancel.enter_final_step()?;
+                match account.delete_vault_store(&link.team_id, proof, &target.epoch) {
+                    // The store went after the last look at its devices.
+                    Ok(()) | Err(ConnectError::NotFound) => Ok(()),
+                    Err(error) => Err(connect_error(error)),
+                }
+            })())
+        })
+        .map_err(connect_error)?
+}
+
+/// Whether the copy is a vault store of Apassy Connect. `connect` is only a label, and a rebuilt
+/// vault list loses it: the key decides too.
+fn at_connect(link: &RelayLink, relay: &RelaySync) -> bool {
+    link.connect || relay.uses_account_key()
+}
+
+/// What the owner allows with "Also delete the copy".
 pub fn delete_action(target: &Target) -> Result<OwnerAction> {
     let link = target.entry.sync_relay().ok_or_else(changed)?;
-    Ok(OwnerAction::DeleteVaultStore {
-        team_id: link.team_id.clone(),
+    let relay = target.require_sync()?.as_relay().ok_or_else(changed)?;
+    let team_id = link.team_id.clone();
+    Ok(if at_connect(link, relay) {
+        OwnerAction::DeleteVaultStore { team_id }
+    } else {
+        OwnerAction::DeleteRelayCopy { team_id }
     })
 }
 
@@ -1497,6 +1944,116 @@ mod tests {
         }
         host.sync.notices.set_share(&id, Some(ShareNotice::Ended));
         assert!(!shared_link(&host, &entry));
+    }
+
+    /// An unlocked vault that syncs through `<root>/volume/folder`, and its synced file.
+    fn folder_vault(root: &Path) -> (FolderSync, SharedVault, PathBuf) {
+        let phrase = "synthetic folder change phrase";
+        let path = root.join("vault.db");
+        let mut vault = Vault::create(&path, phrase).unwrap();
+        vault.unlock(phrase).unwrap();
+        let slot: SharedVault = Arc::new(Mutex::new(Some(vault)));
+        let folder = root.join("volume").join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let sync = FolderSync::new(SyncConfig::in_data_dir(root, &path, &folder, "test"));
+        let report = sync.enable_shared(&slot, |_| true, "Example").unwrap();
+        (sync, slot, folder.join(report.file_name))
+    }
+
+    fn take(sync: &FolderSync, slot: &SharedVault) -> Result<FolderTaken> {
+        take_folder_changes(sync, slot, |_| true, &mut Vec::new())
+    }
+
+    #[test]
+    fn a_synced_file_that_is_gone_stops_the_change_and_is_not_written_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (sync, slot, file) = folder_vault(root.path());
+        let taken = take(&sync, &slot).unwrap();
+        require_folder_taken(&sync, &taken).unwrap();
+        fs::remove_file(&file).unwrap();
+        assert_eq!(take(&sync, &slot).unwrap_err().code, "not_ready");
+        assert!(!file.exists());
+        let error = require_folder_taken(&sync, &taken).unwrap_err();
+        assert_eq!(error.code, "not_ready");
+        // The whole folder is gone, but its parent is there.
+        fs::remove_dir(file.parent().unwrap()).unwrap();
+        assert_eq!(take(&sync, &slot).unwrap_err().code, "not_ready");
+        let error = require_folder_taken(&sync, &taken).unwrap_err();
+        assert_eq!(error.code, "not_ready");
+        // The drive is away.
+        fs::remove_dir(root.path().join("volume")).unwrap();
+        let error = require_folder_taken(&sync, &taken).unwrap_err();
+        assert_eq!(error.code, "not_ready");
+    }
+
+    #[test]
+    fn an_empty_folder_that_never_had_a_confirmed_file_gets_one() {
+        let root = tempfile::tempdir().unwrap();
+        let (sync, slot, file) = folder_vault(root.path());
+        fs::remove_file(&file).unwrap();
+        let mut state = sync.state().unwrap().unwrap();
+        state.last_file_sha256 = None;
+        state.last_content = None;
+        let bytes = serde_json::to_vec(&state).unwrap();
+        fs::write(&sync.config().state_path, bytes).unwrap();
+        let taken = take(&sync, &slot).unwrap();
+        assert!(file.is_file());
+        require_folder_taken(&sync, &taken).unwrap();
+    }
+
+    /// Regression: a folder sync of this app between the two looks makes the file "up to
+    /// date" again, but the copy at Connect is older than it.
+    #[test]
+    fn a_folder_sync_after_the_changes_were_taken_stops_the_change() {
+        let root = tempfile::tempdir().unwrap();
+        let (sync, slot, file) = folder_vault(root.path());
+        let taken = take(&sync, &slot).unwrap();
+        sync.replace_synced_file_shared(&slot, |_| true).unwrap();
+        // Whatever bytes that push wrote, another hash is another file.
+        let other = FolderTaken("0".repeat(64));
+        assert_eq!(sync.status().unwrap().status, FileStatus::UpToDate);
+        let error = require_folder_taken(&sync, &other).unwrap_err();
+        assert_eq!(error.code, "changed");
+        fs::write(&file, b"synthetic other file").unwrap();
+        let error = require_folder_taken(&sync, &taken).unwrap_err();
+        assert_eq!(error.code, "changed");
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_newest_here_stops_the_change() {
+        use crate::sync::{CloudDownload, CloudFileStatus, CloudProbe};
+
+        /// iCloud has a newer version than the file on this computer.
+        #[derive(Debug)]
+        struct NewerInCloud;
+        impl CloudProbe for NewerInCloud {
+            fn status(&self, _path: &Path) -> Option<CloudFileStatus> {
+                Some(CloudFileStatus {
+                    download: CloudDownload::Downloaded,
+                    downloading: false,
+                    download_error: false,
+                })
+            }
+            fn request_download(&self, _path: &Path) -> bool {
+                true
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let (sync, slot, file) = folder_vault(root.path());
+        let taken = take(&sync, &slot).unwrap();
+        let old = sync.clone().with_cloud(Arc::new(NewerInCloud));
+        assert_eq!(take(&old, &slot).unwrap_err().code, "not_ready");
+        let error = require_folder_taken(&old, &taken).unwrap_err();
+        assert_eq!(error.code, "not_ready");
+        // The placeholder of a file that is only in iCloud.
+        let name = file.file_name().unwrap().to_str().unwrap();
+        let placeholder = file.with_file_name(format!(".{name}.icloud"));
+        fs::rename(&file, placeholder).unwrap();
+        assert_eq!(take(&sync, &slot).unwrap_err().code, "not_ready");
+        let error = require_folder_taken(&sync, &taken).unwrap_err();
+        assert_eq!(error.code, "not_ready");
+        assert!(!file.exists());
     }
 
     #[test]

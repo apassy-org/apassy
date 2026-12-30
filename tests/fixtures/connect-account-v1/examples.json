@@ -435,6 +435,54 @@
       }
     },
     {
+      "name": "backup_vaults",
+      "route": "GET /v1/account/backups",
+      "part": "result",
+      "body": [
+        {
+          "vault_id": "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77",
+          "name": "Personal",
+          "store": null,
+          "versions": 1,
+          "bytes": 18,
+          "newest_at": 1790000000
+        }
+      ]
+    },
+    {
+      "name": "backup_versions",
+      "route": "GET /v1/account/backups/{vault_id}",
+      "part": "result",
+      "body": [
+        {
+          "backup_id": "bak_k7m2q4x3ca",
+          "vault_id": "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77",
+          "name": "Personal",
+          "team_id": "t_7k2m5q4x3c",
+          "version": 1,
+          "size": 18,
+          "snapshot_sha256": "5b77343bd881a4f425bde1ec9979946ec1add11de02010d4c63159977bac4de8",
+          "pushed_at": 1790000000,
+          "head": "YXBhc3N5LXJlbGF5LXN5bmMtaGVhZC12MQowZjNjMmExMC01YjdlLTRkOWEtOGMyMS02ZjBlNGIxZDlhNzcgMSA1Yjc3MzQzYmQ4ODFhNGY0MjViZGUxZWM5OTc5OTQ2ZWMxYWRkMTFkZTAyMDEwZDRjNjMxNTk5NzdiYWM0ZGU4IDE4CjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAgdF83azJtNXE0eDNjLzIgMTc5MDAwMDAwMA",
+          "signature": "MEUCIHD6Ih2lhM6u-hBJFTF2urGCw1UeM8vL3oM2mIDm0MvgAiEAxXcwrQRcPb0WAAgj4tylCij4Qxlbu7jISfCuxGIJDHA",
+          "signer": {
+            "public_key": "BOpHkB5VvTHXawpUXZxgu44Q97I2bzq9G_uI6tFM9mj8De047e1fNWI8MIERDsaxhBC0ih1DPfXaM4mdBbExjrA",
+            "device_id": "dev_m2k7q3x4ab",
+            "account_id": "acc_k7m2q4x3ca"
+          }
+        }
+      ]
+    },
+    {
+      "name": "backups_deleted",
+      "route": "DELETE /v1/account/backups/{vault_id}",
+      "part": "result",
+      "body": {
+        "vault_id": "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77",
+        "deleted": 1
+      }
+    },
+    {
       "name": "recover",
       "route": "POST /v1/account/recover",
       "part": "request",

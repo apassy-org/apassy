@@ -386,6 +386,8 @@ impl Host {
     pub(crate) fn start_sync_worker(&mut self) {
         // No relay call runs yet: the work files of a crash can go.
         crate::sync::clear_relay_work(&self.vault_list.data_dir);
+        // The same for a restore of a backup: its folder has a copy of a vault.
+        crate::connect::clear_backup_work(&self.vault_list.data_dir);
         self.sync
             .worker
             .set_log(Some(super::sync_health::sync_log_path(

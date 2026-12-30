@@ -19,6 +19,7 @@ mod add;
 pub mod agent_items;
 mod agents;
 pub mod answers;
+mod backup_restore;
 mod bouncer_host;
 pub mod bouncer_scopes;
 mod candidate;
@@ -43,6 +44,7 @@ mod public_link;
 pub mod questions;
 mod relay_device;
 pub mod request_fields;
+mod requests;
 mod run_bindings;
 mod schema18;
 mod schema19;
@@ -156,6 +158,8 @@ pub use public_link::{LinkRoot, MAX_LINK_ADDRESSES, MAX_LINK_NAME_BYTES, PublicL
 pub(crate) use public_link::{NewPublicLink, valid_link_origin};
 pub use questions::{QUESTION_KEY_NAME, QuestionKey, question_key_id};
 pub use relay_device::RelayDevice;
+pub(crate) use requests::AllowedDevice;
+pub use requests::MAX_REQUESTS_RECORD_BYTES;
 pub use run_bindings::{
     AWS_KEY_ID_VARIABLE, AWS_SECRET_VARIABLE, GOOGLE_KEY_VARIABLE, LEASES_IN_RUNS, RunBindingError,
     static_variable, static_variable_names,
@@ -179,8 +183,8 @@ pub use suggestions::{DeclarationField, SuggestedDeclaration, SuggestionOutcome,
 pub use sync::{AdoptedCopy, CopyPassphraseError, MAX_DEVICE_NAME_BYTES, SyncCopy, SyncIdentity};
 pub(crate) use sync::{copy_hashing, hash_open_file, sync_dir, to_hex};
 pub use trusted_device::{
-    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, RelayMembership, TrustedDevice,
-    TrustedDeviceKind,
+    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, REQUESTS_ASK_TEAM, RelayMembership,
+    TrustedDevice, TrustedDeviceKind,
 };
 pub(crate) use types::is_passkey_field;
 pub use types::{

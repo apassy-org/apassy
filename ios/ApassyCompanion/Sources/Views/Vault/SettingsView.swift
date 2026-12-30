@@ -13,7 +13,11 @@ struct SettingsView: View {
         case devices
         case security
         case advanced
-        /// Devices > Add Apple Watch (ADR 0039).
+        /// Devices > Add Device: Apassy Connect or Self-hosted.
+        case addDevice
+        /// Add Device > Apassy Connect > Apple Watch.
+        case addConnectWatch
+        /// Add Device > Self-hosted > Apple Watch (ADR 0039).
         case addAppleWatch
     }
 
@@ -34,7 +38,7 @@ struct SettingsView: View {
                 Section {
                     NavigationLink(value: Page.connect) {
                         SettingsGroupRow(
-                            title: "Apassy Connect", detail: "Account, plan, and devices",
+                            title: "Apassy Connect", detail: "Account and plan",
                             symbol: "person.crop.circle", ink: R9.link, fill: R9.selection)
                     }
                     .accessibilityIdentifier("settings.connect")
@@ -115,6 +119,8 @@ struct SettingsView: View {
                 case .devices: DevicesSettingsView(close: dismiss)
                 case .security: SecuritySettingsView(close: dismiss)
                 case .advanced: AdvancedSettingsView()
+                case .addDevice: AddDeviceView(close: dismiss)
+                case .addConnectWatch: AddConnectWatchView()
                 case .addAppleWatch: AddAppleWatchView()
                 }
             }
@@ -174,20 +180,10 @@ struct ConnectSettingsView: View {
                 ConnectPlanSection(status: status, failed: failed)
             }
             Section {
-                ForEach(verifiedDevices, id: \.deviceID) { device in
-                    LabeledContent {
-                        if device.isThisDevice { Text("This iPhone") }
-                    } label: {
-                        Label(device.name, systemImage: Self.symbol(device.platform))
-                    }
-                }
                 NavigationLink(value: SettingsView.Page.devices) {
-                    Label("Sync and Approvals", systemImage: "arrow.triangle.2.circlepath")
+                    Label("Devices", systemImage: "laptopcomputer.and.iphone")
                 }
-            } header: {
-                R9SectionHeader("Devices")
-            } footer: {
-                if isMember { Text("To remove another device, use Apassy on your Mac.") }
+                .accessibilityIdentifier("connect.devices")
             }
             if ConnectDevicesText.shows(status) {
                 ConnectAccountSection(status: status, header: "Leave the account") { await load() }
@@ -207,11 +203,6 @@ struct ConnectSettingsView: View {
     /// A join works only without an account file; after a removal the owner forgets the account first.
     private var canJoin: Bool { status?.state == ConnectStatus.State.none }
 
-    /// Only the devices of the signed list. `ConnectAccountSection` counts the others and names none.
-    private var verifiedDevices: [ConnectDevice] {
-        isMember ? (status?.devices ?? []).filter(\.verified) : []
-    }
-
     private var title: String {
         if isMember { return "Connected on this iPhone" }
         if canJoin { return "Not connected" }
@@ -221,17 +212,9 @@ struct ConnectSettingsView: View {
 
     private var subtitle: String {
         if isMember { return status?.deviceName.map { "Listed as “\($0)”" } ?? "" }
-        if canJoin { return "Needed to reach your Mac without Tailscale." }
+        if canJoin { return "Your vaults and requests on all your devices." }
         if status != nil { return "Forget this iPhone below, then use a new code from your Mac." }
         return failed ? "Apassy could not read the account of this iPhone." : ""
-    }
-
-    private static func symbol(_ platform: String) -> String {
-        switch platform {
-        case "iphone": "iphone"
-        case "mac": "laptopcomputer"
-        default: "desktopcomputer"
-        }
     }
 
     /// The one join flow of the app: it reads the code, and the six words confirm the account.
@@ -322,7 +305,9 @@ struct DevicesView: View {
                 .environment(\.defaultMinListRowHeight, R9.rowHeight)
             } else if let error {
                 ContentUnavailableView {
-                    Label("The relay did not answer", systemImage: "wifi.exclamationmark")
+                    Label(
+                        vault.vault?.isConnect == true ? "Apassy Connect did not answer" : "The relay did not answer",
+                        systemImage: "wifi.exclamationmark")
                 } description: {
                     Text(error)
                 } actions: {

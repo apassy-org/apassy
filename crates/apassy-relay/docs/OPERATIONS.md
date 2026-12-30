@@ -716,7 +716,7 @@ The audit records team changes, runs, decisions, sessions, and proxy requests. I
 
 ## 13. Backup
 
-`apassy-relay admin backup` copies `relay.db`, every team file, and the vault sync snapshots of each team (`teams/<id>.sync/`, the current and the previous version) while the relay runs. Each file is copied while its connection is locked, so the copy is whole. A snapshot is copied while no push of its team can commit. The copy goes to a new folder `<APASSY_RELAY_BACKUP_DIR>/<UTC time>` (default `/backups`; mode 0700, files 0600), with `MANIFEST.json`: the name, size, and SHA-256 of each file, and the number of teams.
+`apassy-relay admin backup` copies `relay.db`, every team file, and the vault sync snapshots of each team (`teams/<id>.sync/`, the current and the previous version), and in `connect` mode the backup versions of the vaults (`vault-backups/`), while the relay runs. Each file is copied while its connection is locked, so the copy is whole. A snapshot is copied while no push of its team can commit. The copy goes to a new folder `<APASSY_RELAY_BACKUP_DIR>/<UTC time>` (default `/backups`; mode 0700, files 0600), with `MANIFEST.json`: the name, size, and SHA-256 of each file, and the number of teams.
 
 ```sh
 docker compose exec -T relay apassy-relay admin backup
@@ -725,7 +725,7 @@ docker compose exec -T relay apassy-relay admin backup
 - The files stay encrypted. `relay.db` opens with the master key; each team file opens with its own key, which is in `relay.db`. Keep the master key apart from the backups: a backup with the master key opens every team's metadata (never an item value).
 - A suspended team is copied too.
 - On the VPS the folder is `/opt/apassy/backups/relay`. `deploy/vps/backup/` has a daily timer (03:30 UTC, 14 days kept, at least the 3 newest), a weekly restore test, and a pull to the owner's Mac (see its README).
-- To restore: stop the relay; put `relay.db` and `teams/` of one backup into an empty data volume (owner 10001, mode 0700, files 0600); start with the same master key. A team deleted after the backup comes back with it.
+- To restore: stop the relay; put `relay.db`, `teams/`, and `vault-backups/` (when the backup has it) of one backup into an empty data volume (owner 10001, mode 0700, files 0600); start with the same master key. Without `vault-backups/` the earlier versions of the vaults cannot be downloaded, and the next `admin backup` fails. A team deleted after the backup comes back with it.
 - A restored relay can hold an older vault snapshot than the Macs saw. The Macs then refuse it ("The relay has an older copy than this Mac saw") and keep their vaults; the owner turns relay sync off and on again on one Mac, and that Mac pushes again.
 - Snapshots are each vault's SQLCipher file: encrypted with the vault's passphrase, which is not on the relay. They add up to about 128 MiB per team to a backup.
 
@@ -2093,7 +2093,7 @@ advice to keep its file and restore it from a backup, never to delete it.
   byte-for-byte copy of `relay.db`, every file of `teams/` (with the snapshots, `.pre-v*`
   copies, and files of team ids without a row) but the cutover's `.plain` copies of the
   files of a vault store, `team.db`, `team.db.pre-teams`, `relay.db.migrating` and its
-  journal, and `audit-archive/`,
+  journal, `audit-archive/`, and `vault-backups/`,
   with `MANIFEST.json` (`"stopped": true`, sizes and SHA-256). It refuses while the relay runs,
   while a write journal remains (start and stop the relay once), and on a committed cutover
   (`relay.db` plain beside `relay.db.keyed`). A `relay.db.keyed` beside a keyed `relay.db` (a
@@ -2104,9 +2104,9 @@ docker compose stop relay
 docker compose run --rm --no-deps -T relay backup
 ```
 
-A restore of either kind: stop the relay, put the backup's `relay.db` and `teams/` (and, from
-a stopped backup, its other files) into an empty data volume (owner 10001, mode 0700, files
-0600), and start the relay in the mode of the backup (`MANIFEST.json`: no `mode` or
+A restore of either kind: stop the relay, put the backup's `relay.db`, `teams/`, and
+`vault-backups/` (the backup versions of the vaults, when the backup has it; and, from a stopped
+backup, its other files) into an empty data volume (owner 10001, mode 0700, files 0600), and start the relay in the mode of the backup (`MANIFEST.json`: no `mode` or
 `"relay"` needs the master key of that time; `"connect"` needs none). Check it first with
 `docker compose run --rm --no-deps -T relay snapshot-check` on the restored volume.
 

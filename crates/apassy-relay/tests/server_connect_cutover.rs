@@ -475,6 +475,75 @@ impl Fixture {
             .file_key
     }
 
+    /// Every column of every row of `vault_backup`, from `relay.db` as it is: keyed before
+    /// the commit point, plain after it.
+    fn version_rows(&self) -> Vec<Vec<rusqlite::types::Value>> {
+        type Rows = Vec<Vec<rusqlite::types::Value>>;
+        let read = |conn: &rusqlite::Connection| -> rusqlite::Result<Rows> {
+            let mut statement = conn.prepare("SELECT * FROM vault_backup ORDER BY seq")?;
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| (0..columns).map(|at| row.get(at)).collect())?
+                .collect()
+        };
+        let path = self.config.directory_path();
+        if is_plain(&path) {
+            return read(&rusqlite::Connection::open(&path).unwrap()).unwrap();
+        }
+        Store::open_read_only(&path, &self.config.master_key)
+            .unwrap()
+            .with(|conn| read(conn).map_err(apassy_relay::server::store::db))
+            .unwrap()
+    }
+
+    /// The backup versions of the account (docs/SPEC.md section 39), from the keyed
+    /// `relay.db`: exactly one of each push of the store, oldest first, and none of another
+    /// team. Answers the ids, and each file with the SHA-256 of the pushed bytes.
+    fn expected_versions(&self) -> (Vec<String>, BTreeMap<String, String>) {
+        type Row = (String, String, String, String, u64, u64, Vec<u8>);
+        let rows: Vec<Row> =
+            Store::open_read_only(&self.config.directory_path(), &self.config.master_key)
+                .unwrap()
+                .with(|conn| {
+                    let db = apassy_relay::server::store::db;
+                    conn.prepare(
+                        "SELECT id, account_id, vault_id, team_id, version, size, \
+                         snapshot_sha256 FROM vault_backup ORDER BY push_order",
+                    )
+                    .map_err(db)?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get::<_, i64>(4)? as u64,
+                            row.get::<_, i64>(5)? as u64,
+                            row.get(6)?,
+                        ))
+                    })
+                    .map_err(db)?
+                    .collect::<Result<_, _>>()
+                    .map_err(db)
+                })
+                .unwrap();
+        assert_eq!(rows.len(), self.snapshots.len());
+        let mut ids = Vec::new();
+        let mut files = BTreeMap::new();
+        for (index, (row, body)) in rows.into_iter().zip(&self.snapshots).enumerate() {
+            let (id, account, vault, team, version, size, sha256) = row;
+            assert_eq!(
+                (account.as_str(), vault.as_str(), team.as_str()),
+                (self.account.account.as_str(), VAULT, self.store.as_str())
+            );
+            assert_eq!((version, size), (index as u64 + 1, body.len() as u64));
+            assert_eq!(sha256, Sha256::digest(body).to_vec());
+            files.insert(format!("vault-backups/{id}.bin"), sha256_hex(body));
+            ids.push(id);
+        }
+        (ids, files)
+    }
+
     /// The folder of the fixture's stopped backup.
     fn backup(&self) -> PathBuf {
         std::fs::read_dir(&self.config.backup_dir)
@@ -499,6 +568,35 @@ impl Fixture {
             self.pusher,
             self.snapshots,
         )
+    }
+}
+
+/// The backup versions among the files of an inventory or a folder, each with its SHA-256.
+fn version_files<'a>(
+    files: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> BTreeMap<String, String> {
+    files
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("vault-backups/"))
+        .map(|(name, sha)| (name.clone(), sha.clone()))
+        .collect()
+}
+
+/// After `check_store_works` the account lists the versions of before the cutover (`ids`,
+/// oldest first) under the new push, and downloads the bytes that it pushed.
+fn check_versions_work(c: &Connect, account: &Dev, ids: &[String], snapshots: &[Vec<u8>]) {
+    let list = format!("/v1/account/backups/{VAULT}");
+    let views = c.ok("GET", &list, Some(&account.token), None);
+    let views = views.as_array().unwrap();
+    assert_eq!(views.len(), ids.len() + 1, "{views:?}");
+    assert_eq!(views[0]["version"], ids.len() + 1);
+    for (view, (id, body)) in views[1..].iter().rev().zip(ids.iter().zip(snapshots)) {
+        assert_eq!(view["backup_id"], id.as_str());
+        assert_eq!(view["snapshot_sha256"], sha256_hex(body));
+        let path = format!("{list}/{id}");
+        let answer = send(&c.relay.url, "GET", &path, &account.token, &[], Vec::new());
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(&answer.bytes, body);
     }
 }
 
@@ -1380,9 +1478,13 @@ fn the_cutover_keeps_the_account_stores_as_plain_files_that_connect_mode_opens()
     let f = fixture();
     let snapshot_names: Vec<String> = names(f.data())
         .into_iter()
-        .filter(|name| name.starts_with(&format!("teams/{}.sync/", f.store)))
+        .filter(|name| {
+            name.starts_with(&format!("teams/{}.sync/", f.store))
+                || name.starts_with("vault-backups/")
+        })
         .collect();
-    assert_eq!(snapshot_names.len(), 2);
+    // Two snapshots, and a backup version of each push (docs/SPEC.md section 39).
+    assert_eq!(snapshot_names.len(), 4);
     let snapshots_before: BTreeMap<_, _> = fingerprint(f.data())
         .into_iter()
         .filter(|(name, _)| snapshot_names.contains(name))
@@ -1552,11 +1654,17 @@ fn a_cutover_stopped_after_its_commit_point_is_finished_by_a_second_run() {
 }
 
 /// A cutover stopped at `at` as a kill stops it: no team key on the disk in plain, no start
-/// in either mode, and a second run that finishes it to the same result.
+/// in either mode, and a second run that finishes it to the same result. The backup versions
+/// of the account are the same files and the same rows at the stop and at the end.
 fn stopped_and_finished(at: Interrupt) {
     {
         let f = fixture();
         let keys = f.file_keys();
+        let (version_ids, versions) = f.expected_versions();
+        let version_rows = f.version_rows();
+        assert_eq!(version_files(&contents(f.data())), versions, "{at:?}");
+        // The stopped backup holds them too.
+        assert_eq!(version_files(&contents(&f.backup())), versions, "{at:?}");
         let error = f.run_until(at).unwrap_err();
         assert!(
             error.message.contains("stopped for a test"),
@@ -1574,6 +1682,8 @@ fn stopped_and_finished(at: Interrupt) {
                 | Interrupt::KeptKeyed
         );
         assert_eq!(is_plain(&f.data().join("relay.db")), committed, "{at:?}");
+        assert_eq!(version_files(&contents(f.data())), versions, "{at:?}");
+        assert_eq!(f.version_rows(), version_rows, "{at:?}");
         // Neither mode starts on a cutover that is not finished, and the refused start
         // changes nothing (no sweep, no migration, no write).
         let before = contents(f.data());
@@ -1691,14 +1801,25 @@ fn stopped_and_finished(at: Interrupt) {
             format!("teams/{}.sync/1.bin", f.store),
             format!("teams/{}.sync/2.bin", f.store),
         ];
+        // A backup version of each push stays beside the snapshots.
+        expected.extend(versions.keys().cloned());
         expected.sort();
         let left: Vec<String> = names(f.data())
             .into_iter()
             .filter(|name| name != "relay.lock")
             .collect();
         assert_eq!(left, expected, "{at:?}");
+        // The versions are the bytes that were pushed, with their rows as they were, and the
+        // record names them before and after.
+        assert_eq!(version_files(&contents(f.data())), versions, "{at:?}");
+        assert_eq!(f.version_rows(), version_rows, "{at:?}");
+        for listed in [&report.files_before, report.files_after.as_ref().unwrap()] {
+            let listed = listed.iter().map(|entry| (&entry.name, &entry.sha256));
+            assert_eq!(version_files(listed), versions, "{at:?}");
+        }
         let (c, mut account, store, device, mut pusher, snapshots) = f.start_connect();
         check_store_works(&c, &mut account, &store, device, &mut pusher, &snapshots);
+        check_versions_work(&c, &account, &version_ids, &snapshots);
     }
 }
 
@@ -1801,6 +1922,53 @@ fn a_resumed_cutover_checks_the_backup_again_before_it_deletes() {
     std::fs::write(&damaged, kept).unwrap();
     // The backup as it was: the run finishes.
     assert_eq!(resume().unwrap().state, "done");
+}
+
+/// A backup version or a snapshot that is not the bytes of the inventory stops a resumed run
+/// before it deletes the other teams, and the dry run says the same.
+#[test]
+fn a_resumed_cutover_checks_the_files_that_stay_before_it_deletes() {
+    let f = fixture();
+    let plan = f.plan();
+    let (_, versions) = f.expected_versions();
+    f.run_until(Interrupt::Committed).unwrap_err();
+    let confirm = || {
+        f.run_with(Options {
+            confirm: Some(plan.clone()),
+            ..Options::default()
+        })
+    };
+    let refused = |name: &str| {
+        let before = contents(f.data());
+        for error in [f.dry().unwrap_err(), confirm().unwrap_err()] {
+            assert!(
+                error.message.contains(name) && error.message.contains("deleted nothing"),
+                "{name}: {}",
+                error.message
+            );
+        }
+        assert_eq!(contents(f.data()), before, "{name}");
+    };
+    let mut stay: Vec<String> = versions.into_keys().collect();
+    stay.push(format!("teams/{}.sync/2.bin", f.store));
+    for name in &stay {
+        let path = f.data().join(name);
+        let good = std::fs::read(&path).unwrap();
+        // Gone, then changed at the same size. The file is made again, not written in place:
+        // a version is a hard link to its snapshot.
+        std::fs::remove_file(&path).unwrap();
+        refused(name);
+        std::fs::write(&path, vec![0u8; good.len()]).unwrap();
+        refused(name);
+        std::fs::write(&path, &good).unwrap();
+    }
+    // A version that the backup does not hold.
+    let new = "vault-backups/bak_newfile234.bin";
+    std::fs::write(f.data().join(new), b"new since the backup").unwrap();
+    refused(new);
+    std::fs::remove_file(f.data().join(new)).unwrap();
+    // The files as they were: the run finishes.
+    assert_eq!(confirm().unwrap().state, "done");
 }
 
 #[test]

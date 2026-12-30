@@ -311,7 +311,7 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(app.anything(containing: "Not connected").waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["connect.join"].exists)
         keepScreenshot(app, "settings-connect")
-        let devices = app.buttons["Sync and Approvals"]
+        let devices = app.buttons["connect.devices"]
         app.scroll(to: devices, swipes: 2)
         devices.tap()
         XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))

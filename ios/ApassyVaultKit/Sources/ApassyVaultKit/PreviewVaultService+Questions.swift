@@ -15,6 +15,8 @@ public struct PreviewQuestions: Sendable {
         public var signature: Data?
         /// The `vaultID` of the call.
         public var vaultID: String? = nil
+        /// The `teamID` of the call.
+        public var teamID: String? = nil
     }
 
     /// Another unlocked vault with a questions team.
@@ -57,6 +59,8 @@ public struct PreviewQuestions: Sendable {
     var relayEnded = false
     var reportVaultScope = false
     var questions: [RemoteQuestion] = []
+    /// The other Macs of the selected vault that serve their own requests.
+    var macs: [QuestionsMac] = []
     var answerKey: Data?
     var sent: [Sent] = []
     var pushToken: Data?
@@ -142,6 +146,13 @@ extension PreviewVaultService {
     /// Default false retains the older-core fixture behavior used by existing tests.
     public func setQuestionsReportVaultScope(_ enabled: Bool) {
         questionsState.reportVaultScope = enabled
+    }
+
+    /// The Macs of the selected vault with a queue of their own. Their questions are in `setQuestions`,
+    /// with `ownQueue`; the list leaves out those of a Mac that has an error or is not here.
+    public func setQuestionsMacs(_ macs: [QuestionsMac]) {
+        questionsState.reportVaultScope = true
+        questionsState.macs = macs
     }
 
     /// Turn the questions team on or off, with these questions.
@@ -272,13 +283,13 @@ extension PreviewVaultService {
         let now = Int64(Date.now.timeIntervalSince1970)
         for question in questions {
             guard let card = question.card else { continue }
-            let id = "relay:\(vaultID):\(question.qid)"
+            let id = Self.historyID(question, vaultID: vaultID)
             var entry = saved.entries.first { $0.id == id } ?? RequestHistoryEntry(
                 id: id, vaultID: vaultID, qid: question.qid,
                 title: card.question.items.prefix(4).map(\.name).joined(separator: ", "),
                 agent: card.run.agent, project: card.question.project?.label, action: card.question.action.rawValue,
                 production: card.question.production, deviceName: question.askerName,
-                firstSeenAt: now, lastSeenAt: now, expiresAt: question.expiresAt)
+                firstSeenAt: now, lastSeenAt: now, expiresAt: question.expiresAt, teamID: question.queueTeam)
             entry.lastSeenAt = now
             if let settle = question.settle {
                 entry.outcome = settle.outcome
@@ -351,7 +362,16 @@ extension PreviewVaultService {
         return questionsState.others.firstIndex { $0.questions.contains { $0.qid == qid } }
     }
 
-    private func openQuestion(_ qid: String, other: Int? = nil) throws -> RemoteQuestion {
+    private static func matches(_ question: RemoteQuestion, _ qid: String, _ teamID: String?) -> Bool {
+        question.qid == qid && (teamID == nil || question.teamID == nil || question.teamID == teamID)
+    }
+
+    /// As the core: the queue of a Mac is a part of the place of a request.
+    private static func historyID(_ question: RemoteQuestion, vaultID: String) -> String {
+        (["relay", vaultID] + [question.queueTeam].compactMap(\.self) + [question.qid]).joined(separator: ":")
+    }
+
+    private func openQuestion(_ qid: String, other: Int? = nil, teamID: String? = nil) throws -> RemoteQuestion {
         let questions: [RemoteQuestion]
         if let other {
             guard questionsState.others[other].open else {
@@ -362,7 +382,7 @@ extension PreviewVaultService {
             try requireQuestions()
             questions = questionsState.questions
         }
-        guard let question = questions.first(where: { $0.qid == qid }) else {
+        guard let question = questions.first(where: { Self.matches($0, qid, teamID) }) else {
             throw VaultError(.expired, "This question expired.")
         }
         switch question.state {
@@ -400,7 +420,11 @@ extension PreviewVaultService {
             throw VaultError(.removed, "A Mac removed this iPhone from the vault.")
         }
         let own = ownContext && questionsState.enabled && !questionsState.removed && !ownUnreachable && !ownRemoved
-            ? questionsState.questions : []
+            ? questionsState.questions.filter { question in
+                question.queueTeam.map { team in
+                    questionsState.macs.contains { $0.teamID == team && $0.error == nil }
+                } ?? true
+            } : []
         if let selected { observeHistory(own, vaultID: selected) }
         for other in openOthers where !other.removed { observeHistory(other.questions, vaultID: other.id) }
         if !questionsState.reportVaultScope && questionsState.others.isEmpty {
@@ -415,7 +439,8 @@ extension PreviewVaultService {
                     vaultID: id, vaultName: name, status: questionsStatus,
                     error: ownRemoved
                         ? VaultError.Code.removed.rawValue
-                        : ownUnreachable ? VaultError.Code.relayUnreachable.rawValue : nil))
+                        : ownUnreachable ? VaultError.Code.relayUnreachable.rawValue : nil,
+                    macs: questionsState.macs.isEmpty ? nil : questionsState.macs))
         }
         var questions = Self.tagged(own, id, name)
         for other in openOthers {
@@ -463,8 +488,14 @@ extension PreviewVaultService {
     public func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?) async throws
         -> PreparedAnswer
     {
+        try await questionAnswerString(qid: qid, answer: answer, vaultID: vaultID, teamID: nil)
+    }
+
+    public func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?, teamID: String?) async throws
+        -> PreparedAnswer
+    {
         let other = other(qid: qid, vaultID: vaultID)
-        let question = try openQuestion(qid, other: other)
+        let question = try openQuestion(qid, other: other, teamID: teamID)
         let status = other.map { questionsState.others[$0].status } ?? questionsStatus
         let time = Int64(Date().timeIntervalSince1970)
         let line =
@@ -476,7 +507,7 @@ extension PreviewVaultService {
             default: answer.signedChoice
             }
         let text = [
-            "apassy-question-answer-v1", status.deviceUUID ?? "", status.teamID ?? "", qid, line,
+            "apassy-question-answer-v1", status.deviceUUID ?? "", question.teamID ?? status.teamID ?? "", qid, line,
             question.card?.digest ?? question.connect?.digest ?? "", String(time),
         ].joined(separator: "\n")
         return PreparedAnswer(time: time, answerString: text, needsFaceID: answer.needsFaceID)
@@ -491,8 +522,15 @@ extension PreviewVaultService {
     public func questionAnswer(
         qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?
     ) async throws -> SentAnswer {
+        try await questionAnswer(
+            qid: qid, answer: answer, time: time, signature: signature, vaultID: vaultID, teamID: nil)
+    }
+
+    public func questionAnswer(
+        qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?, teamID: String?
+    ) async throws -> SentAnswer {
         let other = other(qid: qid, vaultID: vaultID)
-        _ = try openQuestion(qid, other: other)
+        let question = try openQuestion(qid, other: other, teamID: teamID)
         let status = other.map { questionsState.others[$0].status } ?? questionsStatus
         if status.removed { throw VaultError(.removed, "This device was removed from questions.") }
         if let error = questionsState.nextAnswerError {
@@ -506,19 +544,21 @@ extension PreviewVaultService {
             throw VaultError(.invalidInput, "This answer needs Face ID.")
         }
         questionsState.sent.append(
-            .init(qid: qid, answer: answer, time: time, signature: signature, vaultID: vaultID))
+            .init(qid: qid, answer: answer, time: time, signature: signature, vaultID: vaultID, teamID: teamID))
         if let other {
-            if let at = questionsState.others[other].questions.firstIndex(where: { $0.qid == qid }) {
+            if let at = questionsState.others[other].questions.firstIndex(where: { Self.matches($0, qid, teamID) }) {
                 questionsState.others[other].questions[at].answered = answer.kind
             }
-        } else if let at = questionsState.questions.firstIndex(where: { $0.qid == qid }) {
+        } else if let at = questionsState.questions.firstIndex(where: { Self.matches($0, qid, teamID) }) {
             questionsState.questions[at].answered = answer.kind
         }
         if let id = other.map({ questionsState.others[$0].id }) ?? selected {
             let requests = other.map { questionsState.others[$0].questions } ?? questionsState.questions
             observeHistory(requests, vaultID: id)
             if let vaultIndex = questionsState.history.firstIndex(where: { $0.vaultID == id }),
-               let entryIndex = questionsState.history[vaultIndex].entries.firstIndex(where: { $0.qid == qid }) {
+               let entryIndex = questionsState.history[vaultIndex].entries.firstIndex(where: {
+                   $0.id == Self.historyID(question, vaultID: id)
+               }) {
                 questionsState.history[vaultIndex].entries[entryIndex].selectedKind = answer.kind.rawValue
                 questionsState.history[vaultIndex].entries[entryIndex].selectedEnvironment = answer.environment?.rawValue
                 questionsState.history[vaultIndex].entries[entryIndex].selectedItemID = answer.itemID

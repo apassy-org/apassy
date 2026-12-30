@@ -19,6 +19,7 @@ use super::*;
 use apassy::questions::QuestionsClient;
 use apassy::questions::device_link::watch_link_device_name;
 use apassy::relay::pairing::{Handoff, PairingChannel};
+use apassy::relay::requests::{MacQueue, SignedOffer, open_queues_for_watch};
 use apassy::sync::{DeviceKey, JoinedDevice};
 
 use super::super::config::{VaultEntry, valid_id};
@@ -26,6 +27,9 @@ use super::super::{Closing, sidecar, truncate};
 
 /// The name of the replica vault when the handoff names no Mac.
 const DEFAULT_VAULT_NAME: &str = "Vault";
+/// The vault file that keeps the relay key of a watch that waits for a Mac to allow it
+/// (connect-requests-v1 section 8). It is in no list, and holds that key only.
+const ASK_VAULT: &str = "watch-ask";
 
 /// A connection of the watch that waits for the Mac. The passphrase of the new vault
 /// stays only until the poll that makes it, and is erased on drop.
@@ -218,6 +222,54 @@ impl Core {
                 Ok(ok(&self.watch_status(answer_key.as_deref())?))
             }
             "watch_forget" => self.watch_forget(),
+            "watch_requests_offer" => {
+                #[derive(Deserialize)]
+                struct Offer {
+                    #[serde(default)]
+                    name: Option<String>,
+                    answer_key: String,
+                    passphrase: Secret,
+                }
+                #[derive(Serialize)]
+                struct Offered {
+                    offer: String,
+                }
+                let Offer {
+                    name,
+                    answer_key,
+                    passphrase,
+                } = params(request)?;
+                let offer =
+                    self.watch_requests_offer(name.as_deref(), &answer_key, passphrase.expose())?;
+                let offer = serde_json::to_string(&offer)
+                    .map_err(|_| CoreError::internal("The offer cannot be written."))?;
+                Ok(ok(&Offered { offer }))
+            }
+            "watch_requests_apply" => {
+                #[derive(Deserialize)]
+                struct Apply {
+                    handoff: Secret,
+                    answer_key: String,
+                    passphrase: Secret,
+                }
+                let Apply {
+                    handoff,
+                    answer_key,
+                    passphrase,
+                } = params(request)?;
+                let entry = self.watch_requests_apply(
+                    handoff.expose(),
+                    &answer_key_of(&answer_key)?,
+                    passphrase.expose(),
+                )?;
+                Ok(ok(&Attached {
+                    state: "attached",
+                    vault: VaultView {
+                        id: entry.id,
+                        name: entry.name,
+                    },
+                }))
+            }
             _ => Err(CoreError::invalid("This call is not known.")),
         }
     }
@@ -364,8 +416,7 @@ impl Core {
         }
     }
 
-    /// Make the replica vault from `handoff`, register it, and open it with its context.
-    /// On a failure no file and no list entry of it stays.
+    /// The replica of a watch that joined with a code ([`Self::adopt_replica`]).
     fn watch_adopt(
         &self,
         connecting: &Connecting,
@@ -373,16 +424,6 @@ impl Core {
         handoff: &Handoff,
     ) -> CoreResult<VaultEntry> {
         let member = joined.member();
-        check_own_row(handoff, member.public_key(), &connecting.answer_key)?;
-        let id = handoff.vault_id.clone();
-        if !valid_id(&id) {
-            return Err(CoreError::invalid(
-                "The Mac sent a vault ID that is not valid.",
-            ));
-        }
-        if !guard(&self.list).vaults.is_empty() {
-            return Err(connected_already());
-        }
         let membership = RelayMembership {
             team_id: member.team_id().to_owned(),
             relay_url: member.relay_url().to_owned(),
@@ -398,7 +439,164 @@ impl Core {
             pin: member.url().pin().map(|pin| pin.text()),
             alt: member.url().alternative_list(),
         };
-        let passphrase = connecting.passphrase.as_str();
+        self.adopt_replica(
+            membership,
+            member,
+            handoff,
+            None,
+            &connecting.answer_key,
+            connecting.passphrase.as_str(),
+        )
+    }
+
+    /// `watch_requests_offer`: what this watch wants to answer with, for the ask that its iPhone
+    /// writes. A connected watch offers the keys that it has. A new one makes its relay key once
+    /// and keeps it in a small vault file under `passphrase`, so a closed app does not lose it.
+    fn watch_requests_offer(
+        &self,
+        name: Option<&str>,
+        answer_key: &str,
+        passphrase: &str,
+    ) -> CoreResult<SignedOffer> {
+        let answer_key = answer_key_of(answer_key)?;
+        let name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.device_name);
+        let name = truncate(name, SHOWN_NAME);
+        let key = if guard(&self.list).vaults.is_empty() {
+            self.watch_ask_key(passphrase, true)?
+        } else {
+            self.with_vault(|vault| {
+                let member = questions_membership(vault)?.ok_or_else(CoreError::no_vault)?;
+                Ok(DeviceKey::from_pkcs8(member.key_pkcs8)?)
+            })?
+        };
+        Ok(SignedOffer::new(
+            TrustedDeviceKind::Watch,
+            &name,
+            &key,
+            Some(&answer_key),
+            now(),
+        )?)
+    }
+
+    /// The relay key of [`ASK_VAULT`]. `make`: a new file when there is none, or when
+    /// `passphrase` does not open it.
+    fn watch_ask_key(&self, passphrase: &str, make: bool) -> CoreResult<DeviceKey> {
+        let file = self.paths.vault_file(ASK_VAULT);
+        let _opening = guard(&self.opening);
+        let read = || -> CoreResult<Option<DeviceKey>> {
+            let mut vault = Vault::open(&file)?;
+            vault.unlock(passphrase)?;
+            let key = vault.requests_ask_key()?;
+            let _ = vault.lock();
+            Ok(match key {
+                Some(key) => Some(DeviceKey::from_pkcs8(key.key_pkcs8)?),
+                None => None,
+            })
+        };
+        if file.exists() {
+            match read() {
+                Ok(Some(key)) => return Ok(key),
+                Err(error) if !make => return Err(error),
+                // A half-made file, or one of an earlier passphrase, holds nothing to keep.
+                _ => {}
+            }
+        }
+        if !make {
+            return Err(CoreError::new("not_ready", "Ask from this watch again."));
+        }
+        self.watch_ask_drop();
+        let key = DeviceKey::generate()?;
+        let pkcs8 = key
+            .pkcs8()
+            .ok_or_else(|| CoreError::internal("The device key is missing."))?;
+        let mut vault = Vault::create(&file, passphrase)?;
+        vault.unlock(passphrase)?;
+        // The address only fills the row: the watch learns the relay from the handoff.
+        vault.set_requests_ask_key(DEFAULT_RELAY_URL, key.public_key(), pkcs8)?;
+        let _ = vault.lock();
+        Ok(key)
+    }
+
+    fn watch_ask_drop(&self) {
+        let file = self.paths.vault_file(ASK_VAULT);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(sidecar(&file));
+    }
+
+    /// `watch_requests_apply`: the sealed handoff that the iPhone gave after a Mac allowed this
+    /// watch. A new watch makes its replica; a connected one takes the question key, the
+    /// devices, and the route of now with the key that it has. The queues of the other Macs and
+    /// the devices are those of this handoff only: one that is not in it ends here.
+    fn watch_requests_apply(
+        &self,
+        handoff: &str,
+        answer_key: &[u8],
+        passphrase: &str,
+    ) -> CoreResult<VaultEntry> {
+        let damaged = || CoreError::invalid("This message is not for this watch.");
+        let connected = guard(&self.list).selected_entry().cloned();
+        let Some(entry) = connected else {
+            let key = self.watch_ask_key(passphrase, false)?;
+            let (handoff, membership, queues) =
+                open_queues_for_watch(handoff, &key).ok_or_else(damaged)?;
+            let member = self.transport.member(&membership)?;
+            let entry = self.adopt_replica(
+                membership,
+                member,
+                &handoff,
+                Some(&queues),
+                answer_key,
+                passphrase,
+            )?;
+            let _opening = guard(&self.opening);
+            self.watch_ask_drop();
+            return Ok(entry);
+        };
+        self.with_vault_mut(|vault| {
+            let old = questions_membership(vault)?.ok_or_else(CoreError::no_vault)?;
+            let key = DeviceKey::from_pkcs8(old.key_pkcs8.clone())?;
+            let (handoff, membership, queues) =
+                open_queues_for_watch(handoff, &key).ok_or_else(damaged)?;
+            check_own_row(&handoff, key.public_key(), answer_key)?;
+            // The same key takes its own place: nothing is removed.
+            vault.adopt_question_handoff(
+                &handoff,
+                &membership,
+                answer_key,
+                Some(key.public_key()),
+            )?;
+            mac_queues::keep_handoff(vault, &handoff, &queues)
+        })?;
+        // Another team, address, or pin gets a new context; a route that stayed keeps its calls.
+        self.questions_refresh()?;
+        Ok(entry)
+    }
+
+    /// Make the replica vault from `handoff` with this watch's `membership`, register it, and
+    /// open it with its context. On a failure no file and no list entry of it stays. `queues`:
+    /// the other Macs of a handoff of the iPhone; a code of a Mac names none.
+    fn adopt_replica(
+        &self,
+        membership: RelayMembership,
+        member: RelayMember,
+        handoff: &Handoff,
+        queues: Option<&[MacQueue]>,
+        answer_key: &[u8],
+        passphrase: &str,
+    ) -> CoreResult<VaultEntry> {
+        check_own_row(handoff, member.public_key(), answer_key)?;
+        let id = handoff.vault_id.clone();
+        if !valid_id(&id) {
+            return Err(CoreError::invalid(
+                "The Mac sent a vault ID that is not valid.",
+            ));
+        }
+        if !guard(&self.list).vaults.is_empty() {
+            return Err(connected_already());
+        }
         let file = self.paths.vault_file(&id);
         let temp = self.paths.new_vault_file(&format!("watch-{}", now()));
         let made = (|| -> CoreResult<Keys> {
@@ -408,8 +606,11 @@ impl Core {
             let mut vault = Vault::create(&temp, passphrase)?;
             vault.unlock(passphrase)?;
             vault.adopt_replica_identity(&id)?;
-            vault.adopt_question_handoff(handoff, &membership, &connecting.answer_key, None)?;
-            let keys = read_keys(&vault)?
+            vault.adopt_question_handoff(handoff, &membership, answer_key, None)?;
+            if let Some(queues) = queues {
+                mac_queues::keep_handoff(&mut vault, handoff, queues)?;
+            }
+            let keys = read_keys(&vault, self.role)?
                 .map(|(_, keys)| keys)
                 .ok_or_else(|| CoreError::internal("The replica has no questions team."))?;
             let _ = vault.lock();
@@ -511,7 +712,7 @@ impl Core {
         })
     }
 
-    /// `watch_forget`: leave the team (best effort, with the relay key of an open
+    /// `watch_forget`: leave the team and the queues of the other Macs (best effort, with the relay key of an open
     /// replica), then delete the replica, its list entry, its access guards, and its
     /// history. The watch is `unpaired` after it.
     fn watch_forget(&self) -> CoreResult<String> {
@@ -528,15 +729,23 @@ impl Core {
         let leaving: Vec<(Arc<RelayMember>, u64)> = guard(&self.questions)
             .contexts
             .iter()
-            .filter(|(id, context)| ids.contains(id) && !context.keys.is_removed())
+            .filter(|(slot, context)| {
+                ids.iter().any(|id| id == vault_of(slot)) && !context.keys.is_removed()
+            })
             .map(|(_, context)| (Arc::clone(&context.member), context.keys.device_id))
             .collect();
-        for (member, device_id) in leaving {
-            let path = format!("/v1/devices/{device_id}");
-            let _ = member.call("DELETE", &path, None, Duration::ZERO);
-        }
+        // At the same time: a Mac that is away holds back no other.
+        std::thread::scope(|scope| {
+            for (member, device_id) in &leaving {
+                scope.spawn(move || {
+                    let path = format!("/v1/devices/{device_id}");
+                    let _ = member.call("DELETE", &path, None, Duration::ZERO);
+                });
+            }
+        });
         self.close(Closing::Lock);
         let opening = guard(&self.opening);
+        self.watch_ask_drop();
         let guards_dir = self.paths.data_dir.join("request-history");
         for id in &ids {
             super::super::request_history::remove(&self.paths.data_dir, id)?;

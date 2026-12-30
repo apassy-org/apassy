@@ -120,6 +120,8 @@ pub struct Host {
     pub(crate) bouncer_host: BouncerHostFlows,
     pub(crate) node: NodeFlows,
     connect: Arc<AccountSession>,
+    /// The dials to the nodes of the other Macs of the account.
+    dials: super::requests::Dials,
     pub(super) connect_origin: Option<String>,
     #[cfg(target_os = "linux")]
     _instance: Option<crate::owner::serve::instance::OwnerInstance>,
@@ -241,6 +243,13 @@ impl Host {
             );
             let wake = self.waker.clone();
             worker.set_on_change(move || wake(Topic::Questions));
+            let account = self.connect_session();
+            worker.set_account(move || {
+                account
+                    .account_state()
+                    .as_ref()
+                    .map(crate::relay::requests::Account::from)
+            });
             if let Some(center) = &self.notifications {
                 center.set_question_hook(worker.waker());
                 // ALERT-01: the questions of the other computers notify here too.
@@ -330,6 +339,7 @@ impl Host {
             bouncer_host: BouncerHostFlows::default(),
             node: NodeFlows::default(),
             connect: Arc::new(AccountSession::new()),
+            dials: super::requests::Dials::default(),
             connect_origin: None,
             #[cfg(target_os = "linux")]
             _instance: None,
@@ -529,6 +539,9 @@ impl Host {
                 connect.open_now(ticket)
             });
         }
+        if self.connect.is_open() {
+            self.dials.open(self.connect_session());
+        }
         if self.sync.services {
             self.read_sync_events();
             if let Some(mut feed) = self.sync.feed.take() {
@@ -590,6 +603,7 @@ impl Host {
         if let Some(questions) = &self.questions {
             questions.forget();
         }
+        self.dials.close();
         self.connect.close();
         if reason != ENDED_BY_SWITCH {
             self.connect.drop_carried_key();

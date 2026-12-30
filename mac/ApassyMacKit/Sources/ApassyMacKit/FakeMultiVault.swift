@@ -44,6 +44,8 @@ struct SyntheticMultiVault: Sendable {
         "history_entry", "history_act", "item_answer_remove", "item_exception_remove",
         "devices", "device_remove", "pair_start", "pair_status", "pair_confirm", "pair_refuse",
         "pair_new_code", "pair_code",
+        "requests_here", "requests_allow", "requests_refuse", "requests_set", "requests_move",
+        "requests_ask", "requests_ask_cancel",
         "remote_on", "remote_off", "remote_route", "remote_retry", "remote_agent_remove",
     ]
 

@@ -6,8 +6,9 @@
 //! directory, byte for byte: `relay.db`, every file under `teams/` (the team files, their
 //! `.pre-v*` copies, the snapshot folders, and files of team ids without a row), the old
 //! `team.db`, `team.db.pre-teams`, the files of a migration that stopped
-//! (`relay.db.migrating` and its journal), and `audit-archive/`: every file that the
-//! cutover changes or deletes. Only the cutover's own side files are left out
+//! (`relay.db.migrating` and its journal), `audit-archive/`, and `vault-backups/` (the
+//! backup versions of the vaults of accounts, which the cutover leaves as they are): every
+//! file that the cutover changes or deletes. Only the cutover's own side files are left out
 //! (`is_side_file`, `root_side_files`). Each copy is
 //! hashed again against its source. `MANIFEST.json` names each file with its size and
 //! SHA-256 and says `"stopped": true`. The relay is stopped, so nothing changes between the
@@ -35,18 +36,19 @@
 //! 4. writes `cutover.json` (`"state": "committing"`, the plan and the hashes before),
 //!    keeps the keyed `relay.db` as `relay.db.keyed` (the bytes of the inventory), and
 //!    renames `relay.db.plain` over `relay.db`: the commit point;
-//! 5. checks the record against its own plan hash, the backup again, and the keyed copy
-//!    against the inventory (`check_committed`), renames each plain copy over its file,
+//! 5. checks the record against its own plan hash, the backup again, the keyed copy
+//!    against the inventory, and that every snapshot and backup version that stays is the
+//!    bytes it was (`check_committed`), renames each plain copy over its file,
 //!    deletes every other team file (its database, its `.pre-v*` copies, its snapshot
 //!    folder; also of team ids without a row), the old team files, the files of a stopped
 //!    migration, and the audit archives, each a file of the inventory, and checks that only
-//!    `relay.db` and the files of the account stores are left;
+//!    `relay.db`, the files of the account stores, and their backup versions are left;
 //! 6. writes `cutover.json` again (`"state": "done"`, the counts and hashes after, the
 //!    files deleted) and deletes `relay.db.keyed`, the last file with the team keys.
 //!
 //! It never deletes a file whose team id is a vault store of an account: it replaces the
 //! store's database and its keyed copies by their checked plain copies, and leaves its
-//! snapshots and any file that does not open with its key as they are.
+//! snapshots, the backup versions, and any file that does not open with its key as they are.
 //!
 //! **Safe to interrupt.** Before the commit point the keyed `relay.db` is whole and the
 //! plain copies are side files: an error removes them at once, and after a kill the next
@@ -76,6 +78,7 @@ use sha2::{Digest, Sha256};
 use crate::api::TeamKind;
 use crate::config::{
     ADMIN_SOCKET, DIRECTORY_FILE, LEGACY_BACKUP_FILE, LEGACY_VAULT_FILE, RelayConfig, TEAMS_DIR,
+    VAULT_BACKUPS_DIR,
 };
 use crate::error::{RelayError, RelayResult, codes};
 use crate::ids::TeamId;
@@ -470,8 +473,8 @@ fn owner_of(name: &str) -> Option<TeamId> {
 /// Every file of the relay in its data directory, by name, sorted, without the cutover's
 /// own side files (`is_side_file`, with the vault stores `stores`): `relay.db`, the old
 /// files (`OLD_FILES`), each file under `teams/` (one folder deep, for the snapshots), and
-/// each file of `audit-archive/`. A symbolic link or a deeper folder is refused: a data
-/// directory of the relay has none.
+/// each file of `audit-archive/` and `vault-backups/`. A symbolic link or a deeper folder is
+/// refused: a data directory of the relay has none.
 fn data_files(config: &RelayConfig, stores: &BTreeSet<TeamId>) -> RelayResult<Vec<String>> {
     let unexpected = |name: &str| {
         RelayError::internal(format!(
@@ -486,7 +489,7 @@ fn data_files(config: &RelayConfig, stores: &BTreeSet<TeamId>) -> RelayResult<Ve
             Err(_) => {}
         }
     }
-    for folder in [TEAMS_DIR, AUDIT_ARCHIVE_DIR] {
+    for folder in [TEAMS_DIR, AUDIT_ARCHIVE_DIR, VAULT_BACKUPS_DIR] {
         let path = config.data_dir.join(folder);
         let entries = match fs::read_dir(&path) {
             Ok(entries) => entries,
@@ -1455,6 +1458,7 @@ fn left_entries(config: &RelayConfig) -> RelayResult<Vec<String>> {
         crate::config::LINKS_FILE,
         TEAMS_DIR,
         AUDIT_ARCHIVE_DIR,
+        VAULT_BACKUPS_DIR,
         ADMIN_SOCKET,
         crate::config::LOCK_FILE,
     ];
@@ -1918,12 +1922,44 @@ fn deleted_files(before: &[FileEntry], now: &[FileEntry]) -> Vec<String> {
         .collect()
 }
 
+/// True for a backup version of an account (relative to the data directory). The cutover
+/// leaves them as they are: they are ciphertext without a key of the relay.
+fn is_version(name: &str) -> bool {
+    name.starts_with(&format!("{VAULT_BACKUPS_DIR}/"))
+}
+
 /// True for a file (relative to the data directory) that step 5 deletes.
 fn goes(name: &str, kept: &BTreeSet<TeamId>) -> bool {
     match owner_of(name) {
         Some(id) => !kept.contains(&id),
         None => OLD_FILES.contains(&name) || name.starts_with(&format!("{AUDIT_ARCHIVE_DIR}/")),
     }
+}
+
+/// The first file that the cutover leaves as it is (a snapshot or a plain copy of a kept
+/// store, a backup version, a file of `teams/` with no team id) and that is not in `now` as
+/// `files_before` has it: new, changed, or gone. A file with no team id may be gone.
+fn changed_file<'a>(
+    report: &'a Report,
+    kept: &BTreeSet<TeamId>,
+    now: &'a [FileEntry],
+) -> Option<&'a str> {
+    let stays = |name: &str| {
+        name != DIRECTORY_FILE
+            && !goes(name, kept)
+            && !report.converted.iter().any(|converted| converted == name)
+    };
+    let before = &report.files_before;
+    now.iter()
+        .find(|entry| stays(&entry.name) && !before.contains(entry))
+        .or_else(|| {
+            before.iter().find(|entry| {
+                stays(&entry.name)
+                    && (owner_of(&entry.name).is_some() || is_version(&entry.name))
+                    && !now.contains(entry)
+            })
+        })
+        .map(|entry| entry.name.as_str())
 }
 
 /// What a confirmed run of a committed cutover does, from the checks that it makes before
@@ -1947,8 +1983,9 @@ struct Pending {
 /// the plain `relay.db` is of this version and names exactly the stores of the record; the
 /// backup is still the one that the plan checked; `relay.db.keyed` is the `relay.db` of the
 /// inventory and holds the key of each store; every file that goes is a file of the
-/// inventory, byte for byte; and each converted file is plain and whole, or keyed, opens
-/// with its key, and has no write journal.
+/// inventory, byte for byte; each converted file is plain and whole, or keyed, opens
+/// with its key, and has no write journal; and every file that stays as it is (a snapshot,
+/// a backup version) is the bytes of the inventory (`changed_file`).
 fn check_committed(config: &RelayConfig, report: &Report) -> RelayResult<Pending> {
     if plan_hash(report) != report.plan_sha256 {
         return Err(RelayError::internal(
@@ -2042,6 +2079,12 @@ fn check_committed(config: &RelayConfig, report: &Report) -> RelayResult<Pending
         return Err(RelayError::internal(
             "links.db is not in the plan of cutover.json (it was made after the dry run): this run deleted nothing. Restore the backup named in cutover.json.",
         ));
+    }
+    // `check_after` would refuse it too, but only when the other teams are gone.
+    if let Some(name) = changed_file(report, &kept_set, &present) {
+        return Err(RelayError::internal(format!(
+            "{name} is not as it was in the backup that the cutover checked (it is new, changed, or gone): this run deleted nothing. Restore the backup named in cutover.json (docs/operations/connect.md, section 10)."
+        )));
     }
     Ok(Pending {
         kept,
@@ -2276,9 +2319,9 @@ fn remove_other_teams(
     sync_dir_if_there(&config.teams_dir())
 }
 
-/// After the cutover the data directory holds `relay.db`, plain, and for each kept store
-/// its converted files, plain, and every other file of it (its snapshots) as the bytes
-/// they were.
+/// After the cutover the data directory holds `relay.db`, plain, for each kept store its
+/// converted files, plain, and every other file of it (its snapshots) and every backup
+/// version as the bytes they were.
 fn check_after(
     config: &RelayConfig,
     kept: &BTreeSet<TeamId>,
@@ -2293,24 +2336,17 @@ fn check_after(
     if !store::is_plain_file(&config.directory_path()) {
         return Err(failed("relay.db is not plain".to_string()));
     }
-    let converted: BTreeSet<&str> = report.converted.iter().map(String::as_str).collect();
     for entry in after {
         let owner = owner_of(&entry.name);
-        // `relay.db`, a file of a kept store, or a file of `teams/` with no team id (left).
+        // `relay.db`, a file of a kept store, a file of `teams/` with no team id (left), or a
+        // backup version of an account.
         let allowed = entry.name == DIRECTORY_FILE
             || match &owner {
                 Some(id) => kept.contains(id),
-                None => entry.name.starts_with(&format!("{TEAMS_DIR}/")),
+                None => entry.name.starts_with(&format!("{TEAMS_DIR}/")) || is_version(&entry.name),
             };
         if !allowed {
             return Err(failed(format!("{} is left", entry.name)));
-        }
-        // A file that is not converted (a snapshot, or a file of no key) is unchanged.
-        if entry.name != DIRECTORY_FILE
-            && !converted.contains(entry.name.as_str())
-            && !report.files_before.contains(entry)
-        {
-            return Err(failed(format!("{} changed", entry.name)));
         }
     }
     for name in &report.converted {
@@ -2325,16 +2361,12 @@ fn check_after(
             return Err(failed(format!("the vault store {id} has no file")));
         }
     }
-    // Every other file of a kept store (its snapshots) is still there, the same bytes.
-    for old in &report.files_before {
-        if owner_of(&old.name).is_some_and(|id| kept.contains(&id))
-            && !converted.contains(old.name.as_str())
-            && !after.contains(old)
-        {
-            return Err(failed(format!("{} is gone or changed", old.name)));
-        }
+    // Every other file of a kept store (its snapshots) and every backup version is still
+    // there, the same bytes, and there is no new one.
+    match changed_file(report, kept, after) {
+        Some(name) => Err(failed(format!("{name} is new, changed, or gone"))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The row of `id` in the keyed `relay.db.keyed`, for the tests of a crash.

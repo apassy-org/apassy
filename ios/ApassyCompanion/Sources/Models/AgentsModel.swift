@@ -155,6 +155,8 @@ final class AgentsModel {
     /// The answer key that the row of this iPhone holds in `team` for the vault (from the
     /// questions), so that the signer of that row signs; nil when it is not known.
     @ObservationIgnored private let registeredKey: @MainActor (_ vaultID: String, _ team: String) -> Data?
+    /// Whether a vault belongs to the Apassy Connect account: its texts name no relay.
+    @ObservationIgnored var isManaged: @MainActor (_ vaultID: String) -> Bool = { _ in false }
     /// Reads the keys of a vault that is not selected again before a removal on its Macs.
     @ObservationIgnored private let keys: AgentKeys
     @ObservationIgnored private let now: @MainActor () -> Date
@@ -236,7 +238,8 @@ final class AgentsModel {
         let all = sections
         return vaults.map { vault in
             AgentVaultReports(
-                vaultID: vault.vaultID, vaultName: vault.vaultName, problem: AgentsText.vaultProblem(vault),
+                vaultID: vault.vaultID, vaultName: vault.vaultName,
+                problem: AgentsText.vaultProblem(vault, managed: isManaged(vault.vaultID)),
                 macs: all.filter { $0.vaultID == vault.vaultID })
         }
     }
@@ -819,14 +822,16 @@ enum AgentsText {
 
     /// Why this iPhone could not look for newer reports of `vault` (the codes of contract section
     /// 5.12), or nil after a read that worked.
-    static func vaultProblem(_ vault: FeedVault) -> String? {
+    static func vaultProblem(_ vault: FeedVault, managed: Bool = false) -> String? {
         if vault.relayEnded { return relayEnded }
         guard let error = vault.error else { return nil }
         switch VaultError.Code(rawValue: error) {
         case .relayUnreachable:
-            return "This iPhone cannot reach the relay, so newer reports may be missing."
-        case .feedUnavailable: return "The relay of this vault does not carry reports."
-        case .feedRate, .rateLimited: return "The relay asks this iPhone to wait a minute before it looks for new reports."
+            return "This iPhone cannot reach \(managed ? "your Mac" : "the relay"), so newer reports may be missing."
+        case .feedUnavailable:
+            return managed ? "Update Apassy on your Mac to get its reports." : "The relay of this vault does not carry reports."
+        case .feedRate, .rateLimited:
+            return "\(managed ? "Your Mac" : "The relay") asks this iPhone to wait a minute before it looks for new reports."
         case .removed: return "This iPhone was removed from this vault on a Mac."
         case .relayEnded: return relayEnded
         default: return "This iPhone could not look for new reports."

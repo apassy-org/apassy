@@ -147,7 +147,9 @@ private struct GeneralVaultSections: View {
                 Text(
                     vault.vault?.isICloud == true
                         ? "This removes the local vault and stored passphrase. The file in iCloud Drive stays."
-                        : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
+                        : vault.vault?.isConnect == true
+                            ? "This removes the vault from this iPhone. You can open it from your account again."
+                            : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
             }
         }
         .confirmationDialog(
@@ -163,7 +165,7 @@ private struct GeneralVaultSections: View {
             )
         }
         .alert(
-            "The relay did not answer",
+            vault.vault?.isConnect == true ? "The vault was not removed" : "The relay did not answer",
             isPresented: Binding(get: { removeError != nil }, set: { if !$0 { removeError = nil } }),
             presenting: removeError
         ) { _ in
@@ -171,7 +173,9 @@ private struct GeneralVaultSections: View {
             Button("Cancel", role: .cancel) {}
         } message: { error in
             Text(
-                "\(error.message) Remove anyway deletes the vault on this iPhone, and the relay keeps listing this iPhone until a Mac removes it (Devices… > Remove)."
+                vault.vault?.isConnect == true
+                    ? "\(error.message) Remove anyway deletes the vault on this iPhone."
+                    : "\(error.message) Remove anyway deletes the vault on this iPhone, and the relay keeps listing this iPhone until a Mac removes it (Devices… > Remove)."
             )
         }
     }

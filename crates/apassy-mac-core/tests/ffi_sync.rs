@@ -14,8 +14,8 @@ use apassy::connect::{
 use apassy::contracts::CredentialKind;
 use apassy::host::owner_prompt::OwnerPromptEvent;
 use apassy::sync::{
-    self as relay_api, FolderSync, HeadFields, PendingJoin, RelayConfig, RelaySync, SyncConfig,
-    sha256_hex,
+    self as relay_api, DeviceKey, FolderSync, HeadFields, PendingJoin, RelayConfig, RelaySync,
+    SignedHead, SyncConfig, encode_b64u, sha256_hex,
 };
 use apassy::vault::{Field, ItemDraft, SecretValue, Vault};
 use apassy::vaults::{Registry, SyncLink, now};
@@ -30,6 +30,7 @@ mod fake_connect;
 mod fake_relay;
 
 use fake_connect::FakeConnect;
+use fake_connect::backups::FakeBackup;
 use fake_relay::{FakeRelay, StoredHead};
 
 impl fake_connect::StoreRelay for fake_relay::FakeRelay {
@@ -64,6 +65,8 @@ impl fake_connect::StoreRelay for fake_relay::FakeRelay {
 
 const PASS: &str = "Synthetic sync controls passphrase";
 const WAIT: Duration = Duration::from_secs(12);
+/// Turning off with the copy deletes the vault store at Connect, which takes the backup versions.
+const DELETE_STORE: &str = "DELETE /v1/account/vaults/";
 
 struct Client {
     core: *mut ApassyMac,
@@ -487,6 +490,409 @@ fn cancel_during_connect_upload_keeps_the_folder_and_session_answers() {
     );
 }
 
+/// A vault that syncs through a folder, with an account that can change it to Connect.
+struct FolderVault {
+    cloud: Cloud,
+    client: Client,
+    id: String,
+    path: PathBuf,
+    vault_id: String,
+    saved: SyncLink,
+    file: PathBuf,
+    bytes: Vec<u8>,
+}
+
+const VERSIONS: &str = "GET /v1/account/backups/";
+
+fn folder_vault(root: &Path) -> FolderVault {
+    let (mut home, path) = vault_at(root, "local");
+    home.add(draft("Local entry")).unwrap();
+    let vault_id = home.sync_identity().unwrap().vault_id;
+    drop(home);
+    let id = list_vault(root, &path, None);
+    let cloud = cloud(root, true);
+    let client = Client::connect(root, &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    // On a volume, so that a test can take the folder away.
+    let volume = root.join("volume");
+    std::fs::create_dir(&volume).unwrap();
+    let folder = volume.join("folder");
+    assert_eq!(client.folder(&id, &folder)["step"], "done");
+    client.wait_account(&id, None);
+    let saved = link(root, &id).unwrap();
+    let file = folder.join(&saved.file);
+    let bytes = std::fs::read(&file).unwrap();
+    FolderVault {
+        cloud,
+        client,
+        id,
+        path,
+        vault_id,
+        saved,
+        file,
+        bytes,
+    }
+}
+
+impl FolderVault {
+    fn start(&self) -> u64 {
+        self.client
+            .start(json!({"op":"sync_on", "vault":self.id, "place":"connect"}))
+    }
+
+    /// The head that the core pushed to the store of the vault.
+    fn pushed(&self) -> (String, StoredHead) {
+        wait_for(|| {
+            let team = self
+                .cloud
+                .connect
+                .store_of(&self.cloud.account_id, &self.vault_id)?;
+            let head = self.cloud.relay.heads_of(&team).pop()?;
+            Some((team, head))
+        })
+    }
+
+    /// Connect keeps `head` as a backup version.
+    fn keep(&self, backup_id: &str, head: &SignedHead, signer: &[u8]) {
+        let fields = head.fields.clone();
+        self.cloud.connect.add_backup(
+            &self.cloud.account_id,
+            FakeBackup {
+                backup_id: backup_id.to_owned(),
+                vault_id: fields.vault_id,
+                name: "Work".to_owned(),
+                team_id: fields.team_id,
+                version: fields.version,
+                size: fields.size,
+                snapshot_sha256: fields.snapshot_sha256,
+                pushed_at: now(),
+                head: head.head_b64u(),
+                signature: head.signature_b64u(),
+                signer_key: encode_b64u(signer),
+                signer_device: None,
+                signer_account: None,
+                bytes: Vec::new(),
+                served_head: None,
+            },
+        );
+    }
+
+    /// Connect keeps the pushed state as a backup version.
+    fn keep_pushed(&self) {
+        let (team, head) = self.pushed();
+        let signer = self
+            .cloud
+            .relay
+            .team_devices(&team)
+            .into_iter()
+            .find(|(device, _)| *device == head.device_id)
+            .unwrap()
+            .1;
+        let head = SignedHead::from_wire(
+            &encode_b64u(head.text.as_bytes()),
+            &encode_b64u(&head.signature),
+        )
+        .unwrap();
+        self.keep("bak_aaaaaaaaaa", &head, &signer);
+    }
+
+    /// The core asked for the versions at least once: the push is over.
+    fn wait_asked(&self) {
+        wait_for(|| (self.cloud.connect.count(VERSIONS) > 0).then_some(()));
+    }
+
+    /// Another Mac that syncs through the same folder, with a change that it did not push.
+    fn other_mac(&self, root: &Path) -> (FolderSync, Vault) {
+        let data = root.join("other-mac");
+        std::fs::create_dir(&data).unwrap();
+        let sync = FolderSync::new(SyncConfig::in_data_dir(
+            &data,
+            &data.join("other.db"),
+            &self.saved.folder,
+            "other",
+        ));
+        let (mut vault, _) = sync.adopt(&self.saved.file, PASS).unwrap();
+        vault.unlock(PASS).unwrap();
+        vault.add(draft("Other Mac entry")).unwrap();
+        (sync, vault)
+    }
+
+    /// The entries of the vault, after the core closed it.
+    fn titles(self) -> Vec<String> {
+        let Self { client, path, .. } = self;
+        drop(client);
+        let mut home = Vault::open(&path).unwrap();
+        home.unlock(PASS).unwrap();
+        let refs = home.item_refs().unwrap();
+        refs.values().map(|item| item.title.clone()).collect()
+    }
+
+    /// The folder sync is as it was before the try, and it works.
+    fn assert_folder_stays(&self, root: &Path) {
+        assert_eq!(link(root, &self.id).as_ref(), Some(&self.saved));
+        assert_eq!(std::fs::read(&self.file).unwrap(), self.bytes);
+        let state = format!("{}.json", self.saved.state);
+        assert!(root.join("sync").join(state).is_file());
+        assert!(
+            std::fs::read_dir(root.join("sync"))
+                .unwrap()
+                .flatten()
+                .all(|entry| !entry.file_name().to_string_lossy().contains(".relay-new"))
+        );
+    }
+}
+
+#[test]
+fn a_folder_changes_to_connect_only_after_its_backup_is_confirmed() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    // The copy is at Connect, but no backup of it is confirmed.
+    assert_eq!(link(root.path(), &vault.id).as_ref(), Some(&vault.saved));
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(vault.client.row(&vault.id)["kind"], "connect");
+    assert!(link(root.path(), &vault.id).unwrap().relay.is_some());
+    // The file in the folder stays.
+    assert_eq!(std::fs::read(&vault.file).unwrap(), vault.bytes);
+}
+
+#[test]
+fn a_push_without_its_backup_keeps_the_folder_and_the_next_try_ends_the_change() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    // A valid version of the same vault, but of another push.
+    let (_, head) = vault.pushed();
+    let mut fields = SignedHead::from_wire(
+        &encode_b64u(head.text.as_bytes()),
+        &encode_b64u(&head.signature),
+    )
+    .unwrap()
+    .fields;
+    fields.time += 1;
+    let key = DeviceKey::generate().unwrap();
+    let other = SignedHead::sign(fields, &key).unwrap();
+    vault.keep("bak_bbbbbbbbbb", &other, key.public_key());
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "failed", "{flow}");
+    assert_eq!(flow["error"]["code"], "backup_unconfirmed");
+    vault.assert_folder_stays(root.path());
+    assert_eq!(vault.client.row(&vault.id)["kind"], "folder");
+    // The folder still syncs. A round of the worker can hold it for a moment.
+    wait_for(|| {
+        let reply = vault
+            .client
+            .call(json!({"op":"sync_now", "vault":vault.id}));
+        (reply["ok"] == true).then_some(())
+    });
+
+    // Connect takes the version later. The next try uses the same store.
+    vault.keep_pushed();
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(vault.client.row(&vault.id)["kind"], "connect");
+    assert_eq!(vault.cloud.connect.stores(&vault.cloud.account_id).len(), 1);
+    assert!(vault.file.is_file());
+}
+
+#[test]
+fn a_change_to_connect_takes_the_changes_of_the_folder_first() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let (sync, mut other) = vault.other_mac(root.path());
+    sync.sync(&mut other).unwrap();
+    let attempt = vault.start();
+    vault.wait_asked();
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(vault.client.row(&vault.id)["kind"], "connect");
+    let titles = vault.titles();
+    for title in ["Local entry", "Other Mac entry"] {
+        assert!(titles.iter().any(|held| held == title), "{titles:?}");
+    }
+}
+
+#[test]
+fn a_folder_file_that_is_not_downloaded_stops_the_change_before_the_push() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    // iCloud Drive shows a file that is only in iCloud like this.
+    let placeholder = vault
+        .file
+        .with_file_name(format!(".{}.icloud", vault.saved.file));
+    std::fs::rename(&vault.file, &placeholder).unwrap();
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["error"]["code"], "not_ready", "{flow}");
+    assert!(!vault.file.exists(), "the change wrote no file");
+    std::fs::rename(&placeholder, &vault.file).unwrap();
+    vault.assert_folder_stays(root.path());
+    assert_eq!(vault.cloud.relay.count("PUT /v1/sync"), 0);
+}
+
+#[test]
+fn a_folder_that_is_away_stops_the_change_until_sync_is_off() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let (volume, away) = (root.path().join("volume"), root.path().join("away"));
+    std::fs::rename(&volume, &away).unwrap();
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["error"]["code"], "not_ready", "{flow}");
+    assert_eq!(vault.cloud.relay.count("PUT /v1/sync"), 0);
+    assert_eq!(link(root.path(), &vault.id).as_ref(), Some(&vault.saved));
+    // The way on without the folder: off, then Apassy Connect.
+    let check = vault.client.off_check(&vault.id);
+    let off = vault.client.start(json!({"op":"sync_off", "vault":vault.id,
+        "delete_copy":false, "attempt":check["attempt"]}));
+    assert_eq!(vault.client.finish(off)["step"], "done");
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(vault.client.row(&vault.id)["kind"], "connect");
+    assert!(away.join("folder").join(&vault.saved.file).is_file());
+}
+
+#[test]
+fn a_folder_change_during_the_confirmation_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let (sync, mut other) = vault.other_mac(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    sync.sync(&mut other).unwrap();
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "failed", "{flow}");
+    assert_eq!(flow["error"]["code"], "changed", "{flow}");
+    assert_eq!(link(root.path(), &vault.id).as_ref(), Some(&vault.saved));
+    // The folder sync still works and takes the change.
+    wait_for(|| {
+        let reply = vault
+            .client
+            .call(json!({"op":"sync_now", "vault":vault.id}));
+        (reply["ok"] == true).then_some(())
+    });
+    let titles = vault.titles();
+    assert!(
+        titles.iter().any(|title| title == "Other Mac entry"),
+        "{titles:?}"
+    );
+}
+
+/// Regression: a synced file that went away during the confirmation was "no change to
+/// lose", and the vault left its folder.
+#[test]
+fn a_folder_file_that_goes_away_during_the_confirmation_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    // The core holds the sync lock during the change: its worker cannot write the file.
+    std::fs::remove_file(&vault.file).unwrap();
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "failed", "{flow}");
+    assert_eq!(flow["error"]["code"], "not_ready", "{flow}");
+    assert_eq!(link(root.path(), &vault.id).as_ref(), Some(&vault.saved));
+    assert_eq!(vault.client.row(&vault.id)["kind"], "folder");
+    let state = format!("{}.json", vault.saved.state);
+    assert!(root.path().join("sync").join(state).is_file());
+}
+
+#[test]
+fn turning_on_connect_from_off_asks_for_no_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let (home, path) = vault_at(root.path(), "local");
+    drop(home);
+    let id = list_vault(root.path(), &path, None);
+    let cloud = cloud(root.path(), true);
+    cloud.connect.without_backups();
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    client.wait_account(&id, None);
+    let flow = client.finish(client.start(json!({"op":"sync_on", "vault":id, "place":"connect"})));
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(client.row(&id)["kind"], "connect");
+    assert_eq!(cloud.connect.count("GET /v1/account/backups"), 0);
+}
+
+#[test]
+fn a_failed_change_leaves_no_store_row_in_the_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["error"]["code"], "backup_unconfirmed", "{flow}");
+    let FolderVault { client, path, .. } = vault;
+    drop(client);
+    let mut home = Vault::open(&path).unwrap();
+    home.unlock(PASS).unwrap();
+    assert!(home.relay_device().unwrap().is_none());
+}
+
+#[test]
+fn a_connect_without_backups_gets_no_copy_and_the_folder_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    vault.cloud.connect.without_backups();
+    let flow = vault.client.finish(vault.start());
+    assert_eq!(flow["error"]["code"], "backup_unsupported", "{flow}");
+    vault.assert_folder_stays(root.path());
+    assert_eq!(vault.cloud.relay.count("PUT /v1/sync"), 0);
+    assert!(
+        vault
+            .cloud
+            .connect
+            .stores(&vault.cloud.account_id)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cancel_while_the_backup_is_not_confirmed_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    vault
+        .client
+        .ok(json!({"op":"sync_cancel", "attempt":attempt}));
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["error"]["code"], "cancelled", "{flow}");
+    vault.assert_folder_stays(root.path());
+}
+
+#[test]
+fn a_lock_while_the_backup_is_not_confirmed_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    vault.client.ok(json!({"op":"lock"}));
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "failed", "{flow}");
+    assert_eq!(link(root.path(), &vault.id).as_ref(), Some(&vault.saved));
+    assert!(vault.file.is_file());
+}
+
+#[test]
+fn a_mac_that_leaves_the_account_before_the_confirmation_keeps_the_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    for device in vault.cloud.connect.live_devices(&vault.cloud.account_id) {
+        vault.cloud.connect.revoke(&device);
+    }
+    vault.keep_pushed();
+    let flow = vault.client.finish(attempt);
+    assert_eq!(flow["step"], "failed", "{flow}");
+    vault.assert_folder_stays(root.path());
+}
+
 #[test]
 fn deletion_needs_a_fresh_owner_check_and_keeps_the_local_vault() {
     let root = tempfile::tempdir().unwrap();
@@ -508,7 +914,7 @@ fn deletion_needs_a_fresh_owner_check_and_keeps_the_local_vault() {
     client.owner_check(off, false);
     assert_eq!(client.finish(off)["error"]["code"], "cancelled");
     assert_eq!(client.row(&id)["kind"], "connect");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
 
     let check = client.off_check(&id);
     let off = client.start(
@@ -516,9 +922,153 @@ fn deletion_needs_a_fresh_owner_check_and_keeps_the_local_vault() {
     );
     client.owner_check(off, true);
     assert_eq!(client.finish(off)["step"], "done");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
     assert!(path.is_file());
     assert!(link(root.path(), &id).is_none());
+}
+
+/// "Also delete the copy and its backups": the versions of this vault go with its store, and those
+/// of another vault stay. Without the deletion both stay.
+#[test]
+fn deleting_the_copy_deletes_the_backups_of_this_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = folder_vault(root.path());
+    let attempt = vault.start();
+    vault.wait_asked();
+    vault.keep_pushed();
+    assert_eq!(vault.client.finish(attempt)["step"], "done");
+    let (account, connect) = (&vault.cloud.account_id, &vault.cloud.connect);
+    connect.copy_backups(account, &vault.vault_id, "v_syntheticother");
+    let versions = |id: &str| connect.backup_count(account, id);
+    assert_eq!(
+        (versions(&vault.vault_id), versions("v_syntheticother")),
+        (1, 1)
+    );
+
+    let turn_off = |delete: bool| {
+        let check = vault.client.off_check(&vault.id);
+        assert_eq!(check["can_delete"], true, "{check}");
+        let off = vault.client.start(json!({
+            "op":"sync_off", "vault":vault.id, "delete_copy":delete, "attempt":check["attempt"],
+        }));
+        if delete {
+            vault.client.owner_check(off, true);
+        }
+        let flow = vault.client.finish(off);
+        assert_eq!(flow["step"], "done", "{flow}");
+        assert!(link(root.path(), &vault.id).is_none());
+    };
+    turn_off(false);
+    assert!(connect.store_of(account, &vault.vault_id).is_some());
+    assert_eq!(versions(&vault.vault_id), 1);
+
+    let on = vault.start();
+    assert_eq!(vault.client.finish(on)["step"], "done");
+    turn_off(true);
+    assert!(connect.store_of(account, &vault.vault_id).is_none());
+    assert_eq!(
+        (versions(&vault.vault_id), versions("v_syntheticother")),
+        (0, 1)
+    );
+}
+
+/// Connect does not delete the store: sync stays on. After `409` the core asks once more, because
+/// the store is out of service then and no later try could look at its devices.
+#[test]
+fn a_failed_deletion_keeps_the_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    for (status, code, requests) in [(500, "relay_error", 1), (409, "conflict", 2)] {
+        let before = cloud.connect.count(DELETE_STORE);
+        cloud.connect.answer_route_error(DELETE_STORE, status, code);
+        assert_eq!(delete_copy(&client, &id)["step"], "failed");
+        cloud.connect.clear_route_errors();
+        assert_eq!(cloud.connect.count(DELETE_STORE) - before, requests);
+        assert_eq!(client.row(&id)["kind"], "connect");
+        assert!(link(root.path(), &id).is_some());
+    }
+}
+
+/// Connect deleted the store, and its answer was lost: the core looks, and sync ends here.
+#[test]
+fn a_lost_answer_of_the_deletion_still_ends_the_sync() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, path) = connected(root.path(), &cloud);
+    cloud.connect.lose_next_answers(DELETE_STORE, 1);
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert!(link(root.path(), &id).is_none());
+    assert!(path.is_file());
+}
+
+/// A rebuilt vault list has no `connect` label. The vault still syncs with its account key, so the
+/// deletion takes the store with the backups, not only the live copy.
+#[test]
+fn the_store_is_deleted_also_without_the_label_of_the_link() {
+    let root = tempfile::tempdir().unwrap();
+    let cloud = cloud(root.path(), true);
+    let (client, id, _path) = connected(root.path(), &cloud);
+    drop(client);
+    let mut registry = Registry::read(root.path()).unwrap().unwrap();
+    let sync = &mut registry.entry_mut(&id).unwrap().sync;
+    let mut label = serde_json::to_value(sync.take().unwrap()).unwrap();
+    assert_eq!(label["relay"]["connect"].take(), true);
+    label["relay"].as_object_mut().unwrap().remove("connect");
+    *sync = Some(serde_json::from_value(label).unwrap());
+    registry.save(root.path()).unwrap();
+    assert!(!link(root.path(), &id).unwrap().relay.unwrap().connect);
+
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    wait_for(|| (client.off_check(&id)["can_delete"] == true).then_some(()));
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
+    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+}
+
+/// The copy on the owner's own server goes with `DELETE /v1/sync`, and Connect is not asked.
+#[test]
+fn the_copy_on_an_own_server_is_deleted_there() {
+    let root = tempfile::tempdir().unwrap();
+    let relay = FakeRelay::start();
+    let cloud = cloud(root.path(), true);
+    let (mut home, path) = vault_at(root.path(), "local");
+    let sync = RelaySync::new(RelayConfig::in_data_dir(
+        root.path(),
+        &path,
+        &relay.url,
+        "plain",
+    ));
+    let report = sync
+        .create_team(&mut home, "Work", &relay.team_code(), "Test Mac")
+        .unwrap();
+    drop(home);
+    let id = list_vault(
+        root.path(),
+        &path,
+        Some(SyncLink::relay("plain", report.link)),
+    );
+    let client = Client::connect(root.path(), &cloud.connect.url, cloud.keys.clone());
+    client.unlock();
+    let flow = delete_copy(&client, &id);
+    assert_eq!(flow["step"], "done", "{flow}");
+    assert!(link(root.path(), &id).is_none());
+    assert_eq!(relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
+}
+
+/// Turn sync off with the copy, with a passed owner check. Returns the end of the flow.
+fn delete_copy(client: &Client, id: &str) -> Value {
+    let check = client.off_check(id);
+    assert_eq!(check["can_delete"], true, "{check}");
+    let off = client.start(
+        json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
+    );
+    client.owner_check(off, true);
+    client.finish(off)
 }
 
 #[test]
@@ -802,7 +1352,7 @@ fn the_copy_is_deleted_only_while_this_mac_is_the_last_device() {
             .add_store_device(&team, "Synthetic Mac mini", &[4; 65]);
     });
     assert_eq!(client.finish(off)["error"]["code"], "changed");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert_eq!(client.row(&id)["kind"], "connect");
 
     // With two devices the check offers no deletion, and the op refuses it.
@@ -812,7 +1362,7 @@ fn the_copy_is_deleted_only_while_this_mac_is_the_last_device() {
     let refused = client
         .call(json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}));
     assert_eq!(refused["error"]["code"], "changed");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert!(path.is_file());
     assert!(link(root.path(), &id).is_some());
 }
@@ -824,17 +1374,18 @@ fn a_cancel_after_the_delete_request_is_too_late_and_the_result_is_done() {
     let (client, id, path) = connected(root.path(), &cloud);
     let check = client.off_check(&id);
     assert_eq!(check["can_delete"], true);
-    let hold = cloud.relay.hold("DELETE /v1/sync", Duration::from_secs(8));
+    cloud
+        .connect
+        .slow_next_answers(DELETE_STORE, 1, Duration::from_secs(1));
     let off = client.start(
         json!({"op":"sync_off", "vault":id, "delete_copy":true, "attempt":check["attempt"]}),
     );
     client.owner_check(off, true);
-    hold.wait_entered();
+    wait_for(|| (cloud.connect.count(DELETE_STORE) == 1).then_some(()));
     client.ok(json!({"op":"sync_cancel", "attempt":off}));
-    hold.release();
     let flow = client.finish(off);
     assert_eq!(flow["step"], "done", "{flow}");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 1);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 1);
     assert!(link(root.path(), &id).is_none());
     assert!(path.is_file());
 }
@@ -1283,7 +1834,7 @@ fn sync_cancel_during_the_owner_check_ends_the_check_and_deletes_nothing() {
     let flow = client.finish(off);
     assert_eq!(flow["step"], "failed");
     assert_eq!(flow["error"]["code"], "cancelled");
-    assert_eq!(cloud.relay.count("DELETE /v1/sync"), 0);
+    assert_eq!(cloud.connect.count(DELETE_STORE), 0);
     assert_eq!(client.row(&id)["kind"], "connect");
     assert!(link(root.path(), &id).is_some());
     assert!(path.is_file());

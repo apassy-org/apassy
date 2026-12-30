@@ -570,8 +570,8 @@ pub enum OwnerAction {
     },
     /// Recover the Apassy Connect account `account_id` with its recovery code
     /// (connect-account-v1 section 9): this device becomes its first device, every vault
-    /// store of the account is deleted at Connect, and a new recovery code replaces the old
-    /// one.
+    /// store of the account (the live copy) is deleted at Connect, the backup versions of
+    /// the vaults stay there (section 17), and a new recovery code replaces the old one.
     RecoverConnectAccount {
         account_id: String,
     },
@@ -580,9 +580,14 @@ pub enum OwnerAction {
     /// account again after it. Connect is not asked.
     ForgetOldConnectAccount,
     /// Delete a vault store of the Apassy Connect account (connect-account-v1 section 8):
-    /// the relay copy of one vault and its snapshots go at Connect. The proof names the
-    /// store by its relay team.
+    /// the relay copy of one vault, its snapshots, and its backup versions (section 17.4) go
+    /// at Connect. The proof names the store by its relay team.
     DeleteVaultStore {
+        team_id: String,
+    },
+    /// Delete the synced copy of a vault on a relay that is not Apassy Connect (relay-sync-v1
+    /// section 9, `DELETE /v1/sync`). The proof names the copy by its relay team.
+    DeleteRelayCopy {
         team_id: String,
     },
     /// End the wait of a vault store of the Apassy Connect account on the head `head`
@@ -737,6 +742,39 @@ pub enum OwnerAction {
     /// same policy. The iPhone itself still needs [`Self::ConfirmSyncDevice`].
     PairWithThisMac {
         team_id: Option<String>,
+    },
+    /// Allow the requests of a device of the Apassy Connect account that asked for them
+    /// (connect-requests-v1 section 5). The proof names exactly the keys that the owner
+    /// allows: the relay key, the answer key, and the account key that sent the ask; the name
+    /// only shows. It covers [`Self::PairWithThisMac`] for the team `team_id`.
+    AllowRequests {
+        team_id: Option<String>,
+        device_name: String,
+        kind: crate::vault::TrustedDeviceKind,
+        sign_key: Vec<u8>,
+        answer_key: Option<Vec<u8>>,
+        account_key: Vec<u8>,
+    },
+    /// Ask another Mac for the requests of the open vault through the Apassy Connect account
+    /// (connect-requests-v1 section 7). The proof names the Connect origin, the account whose
+    /// key signs the ask, and the questions team that the vault names now. The ask gives no
+    /// right: the owner allows this Mac on the other one ([`Self::AllowRequests`]). It has the
+    /// policy of [`Self::EnableRelayQuestions`], and a proof of one never passes for the other.
+    AskRequests {
+        origin: String,
+        account_id: String,
+        team_id: Option<String>,
+    },
+    /// Turn the requests of a trusted device on again. Off needs no check: it is stricter.
+    TurnOnRequests {
+        device_uuid: String,
+        device_name: String,
+    },
+    /// Move the questions of the vault from the team `hosted_team` of a relay to this Mac's
+    /// node, with every paired device and the key that it has now (UUID and relay key).
+    MoveRequests {
+        hosted_team: String,
+        devices: Vec<(String, Vec<u8>)>,
     },
     /// Revoke devices in Settings > Devices (plan S2–S3, unit N7): devices of the team
     /// `team_id` (on this Mac's node or another relay) by their relay numbers, or this Mac
@@ -1011,6 +1049,7 @@ impl OwnerAction {
             Self::RecoverConnectAccount { .. } => "Recover the Apassy Connect account",
             Self::ForgetOldConnectAccount => "Forget the Apassy Connect account here",
             Self::DeleteVaultStore { .. } => "Delete a relay copy at Apassy Connect",
+            Self::DeleteRelayCopy { .. } => "Delete the synced copy of a vault",
             Self::TakeDepartedCopy { replace: false, .. } => "Use the copy of a device that left",
             Self::TakeDepartedCopy { replace: true, .. } => {
                 "Replace the copy of a device that left"
@@ -1032,6 +1071,14 @@ impl OwnerAction {
             Self::SetTailnetRoute { on: false } => "Turn off the direct connection",
             Self::PairWithThisMac { .. } => {
                 concat!("Add an iPhone to this ", crate::computer!())
+            }
+            Self::AllowRequests { .. } => "Allow requests on a device",
+            Self::AskRequests { .. } => {
+                concat!("Get requests on this ", crate::computer!())
+            }
+            Self::TurnOnRequests { .. } => "Turn on requests on a device",
+            Self::MoveRequests { .. } => {
+                concat!("Move requests to this ", crate::computer!())
             }
             Self::RevokeNodeDevice { .. } => "Remove a device",
             Self::RememberAnswer { .. } => "Allow without asking",
@@ -1369,7 +1416,7 @@ impl OwnerAction {
                 "make a new recovery code for your Apassy Connect account; the old code stops working".to_owned()
             }
             Self::RecoverConnectAccount { account_id } => format!(
-                "recover the Apassy Connect account {}; the account's vault copies at Connect are deleted",
+                "recover the Apassy Connect account {}; its vaults stop syncing through Connect, and their backups there stay",
                 account_id
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1380,7 +1427,10 @@ impl OwnerAction {
                 "forget the Apassy Connect account on this device".to_owned()
             }
             Self::DeleteVaultStore { .. } => {
-                "delete the relay copy of this vault and its snapshots at Apassy Connect".to_owned()
+                "delete the copy of this vault and all its backups at Apassy Connect".to_owned()
+            }
+            Self::DeleteRelayCopy { .. } => {
+                "delete the synced copy of this vault on your server".to_owned()
             }
             Self::TakeDepartedCopy { replace: false, .. } => {
                 "merge the relay copy that a device that left your Apassy Connect account saved last".to_owned()
@@ -1513,6 +1563,36 @@ impl OwnerAction {
                 ", over Tailscale or Apassy Connect"
             )
             .to_owned(),
+            // The fingerprint is of the account key, which the owner can compare in Settings ›
+            // Connect of that device: a name alone proves nothing.
+            Self::AllowRequests {
+                device_name,
+                account_key,
+                ..
+            } => format!(
+                "let \"{}\" ({}) see and answer requests",
+                short_device_name(device_name),
+                crate::connect::key_fingerprint(account_key)
+            ),
+            Self::AskRequests { .. } => concat!(
+                "ask your other ",
+                crate::computer!(),
+                " for the requests of this vault"
+            )
+            .to_owned(),
+            Self::TurnOnRequests { device_name, .. } => format!(
+                "let \"{}\" see and answer requests again",
+                short_device_name(device_name)
+            ),
+            Self::MoveRequests { devices, .. } => format!(
+                concat!(
+                    "move requests to this ",
+                    crate::computer!(),
+                    " with {} paired device{}"
+                ),
+                devices.len(),
+                if devices.len() == 1 { "" } else { "s" }
+            ),
             Self::RevokeNodeDevice { device_name, .. } => format!(
                 "remove the device \"{}\"; it can no longer see or answer requests",
                 short_device_name(device_name)
@@ -1589,12 +1669,16 @@ impl OwnerAction {
                 | Self::ChangeDelivery { on: false, .. }
                 | Self::ConfirmConnectDevice { .. }
                 | Self::RevokeConnectDevice { .. }
+                | Self::AllowRequests { .. }
+                | Self::TurnOnRequests { .. }
+                | Self::MoveRequests { .. }
                 | Self::CreatePublicLink { .. }
                 | Self::DeleteConnectAccount { .. }
                 | Self::NewRecoveryCode { .. }
                 | Self::RecoverConnectAccount { .. }
                 | Self::ForgetOldConnectAccount
                 | Self::DeleteVaultStore { .. }
+                | Self::DeleteRelayCopy { .. }
                 | Self::TakeDepartedCopy { .. }
                 | Self::UseRelayCopy { .. }
                 | Self::AddStoreDevice { .. }
@@ -2640,7 +2724,7 @@ impl OwnerGate {
                     let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
                     match guard.as_ref() {
                         Some(vault) if !vault.is_locked() && vault.epoch() == epoch => vault
-                            .trusted_device(&device_uuid)
+                            .answering_device(&device_uuid)
                             .map_err(|e| OwnerAuthError::Other(e.to_string()))?,
                         _ => return Err(OwnerAuthError::SessionChanged),
                     }
@@ -2829,7 +2913,7 @@ impl OwnerGate {
             let guard = self.vault.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.as_ref() {
                 Some(vault) if !vault.is_locked() && vault.epoch() == epoch => vault
-                    .trusted_device(answer.device_uuid)
+                    .answering_device(answer.device_uuid)
                     .map_err(|error| OwnerAuthError::Other(error.to_string()))?,
                 _ => return Err(OwnerAuthError::SessionChanged),
             }
@@ -2909,7 +2993,7 @@ impl OwnerGate {
                         None => None,
                     };
                     (
-                        vault.trusted_device(&signed.by).map_err(other)?,
+                        vault.answering_device(&signed.by).map_err(other)?,
                         vault.item_uuid(*item_id).map_err(other)?,
                         membership.map(|membership| membership.team_id),
                         me.map(|me| me.uuid),
@@ -3333,6 +3417,84 @@ mod evaluation_tests {
         }
     }
 
+    /// The owner allows exact keys (connect-requests-v1 section 5): a proof for one key never
+    /// allows another device with the same name, and the owner window never covers it.
+    #[test]
+    fn allowed_requests_are_proved_for_their_exact_keys() {
+        let allow = |sign: u8, answer: u8, account: u8| OwnerAction::AllowRequests {
+            team_id: None,
+            device_name: "Synthetic iPhone".into(),
+            kind: crate::vault::TrustedDeviceKind::Iphone,
+            sign_key: vec![sign; 65],
+            answer_key: Some(vec![answer; 65]),
+            account_key: vec![account; 65],
+        };
+        let action = allow(1, 2, 3);
+        let epoch = [7; 32];
+        let proof = OwnerProof::issue_for_test(action.clone(), epoch, Instant::now());
+        assert_eq!(proof.check(&action, &epoch), Ok(()));
+        for other in [allow(9, 2, 3), allow(1, 9, 3), allow(1, 2, 9)] {
+            assert_eq!(proof.check(&other, &epoch), Err(ProofRefusal::WrongAction));
+        }
+        for action in [
+            action,
+            OwnerAction::TurnOnRequests {
+                device_uuid: "synthetic".into(),
+                device_name: "Synthetic".into(),
+            },
+            OwnerAction::MoveRequests {
+                hosted_team: "t_7k2m5q4x3c".into(),
+                devices: vec![("synthetic".into(), vec![1; 65])],
+            },
+        ] {
+            assert!(action.needs_fresh_local_check());
+            assert!(!LocalWindowSource::LocalOwner.permits(&action));
+            assert!(!action.reason().is_empty());
+        }
+    }
+
+    /// An ask through Apassy Connect names no relay, and its proof is for this account and this
+    /// team only. The words of a self-hosted relay stay.
+    #[test]
+    fn an_ask_for_requests_is_proved_for_its_account_and_names_no_relay() {
+        let ask = |origin: &str, account: &str, team: Option<&str>| OwnerAction::AskRequests {
+            origin: origin.into(),
+            account_id: account.into(),
+            team_id: team.map(Into::into),
+        };
+        let (origin, team) = ("https://connect.example.invalid", Some("t_7k2m5q4x3c"));
+        let action = ask(origin, "acc_synthetic", team);
+        for text in [action.reason(), action.touch_id_title().to_owned()] {
+            let text = text.to_ascii_lowercase();
+            for word in ["relay", "tailscale", "://"] {
+                assert!(!text.contains(word), "{text}");
+            }
+        }
+        let relay = OwnerAction::EnableRelayQuestions {
+            relay_url: origin.into(),
+            team_id: team.map(Into::into),
+        };
+        assert_eq!(
+            relay.reason(),
+            "send the questions of this vault through the relay"
+        );
+        assert_eq!(
+            LocalWindowSource::LocalOwner.permits(&action),
+            LocalWindowSource::LocalOwner.permits(&relay)
+        );
+        let epoch = [7; 32];
+        let proof = OwnerProof::issue_for_test(action.clone(), epoch, Instant::now());
+        assert_eq!(proof.check(&action, &epoch), Ok(()));
+        for other in [
+            relay,
+            ask("https://other.example.invalid", "acc_synthetic", team),
+            ask(origin, "acc_other", team),
+            ask(origin, "acc_synthetic", None),
+        ] {
+            assert_eq!(proof.check(&other, &epoch), Err(ProofRefusal::WrongAction));
+        }
+    }
+
     /// The proof of a pairing with this Mac names the team that it replaces, and never
     /// confirms a device.
     #[test]
@@ -3602,6 +3764,17 @@ mod evaluation_tests {
             assert!(reason.contains("Apassy Connect"), "{reason}");
             assert_ne!(action.touch_id_title(), "Confirm with Touch ID");
         }
+        // The copy on the owner's own server: the same check, and no word of Apassy Connect.
+        let own = OwnerAction::DeleteRelayCopy {
+            team_id: "t".repeat(32),
+        };
+        assert!(own.needs_fresh_local_check());
+        assert!(matches!(
+            remote_choice(&own, None),
+            Err(OwnerAuthError::RemoteUnsupported)
+        ));
+        let text = format!("{} {}", own.touch_id_title(), own.reason());
+        assert!(!text.contains("Connect"), "{text}");
         let connect =
             |join_id: u64, public_key: Vec<u8>, words: &str| OwnerAction::ConfirmConnectDevice {
                 account_id: "acc_k7m2q4x3ca".into(),
@@ -4699,5 +4872,233 @@ mod watch_answer_tests {
                 "{kind:?}"
             );
         }
+    }
+}
+
+/// The switch of one device at the owner gate (connect-requests-v1 section 9): a signature of a
+/// device that is off makes no proof, and the same signature makes one when it is on.
+#[cfg(test)]
+mod requests_off_tests {
+    use super::*;
+    use crate::contracts::CredentialKind;
+    use crate::questions::feed::{RemovalAction, names_in_vault};
+    use crate::relay::membership::{enable_questions, new_device_uuid};
+    use crate::sync::DeviceKey;
+    use crate::vault::{Field, ItemDraft, RelayDevice, SecretValue};
+
+    const PASS: &str = "Synthetic owner gate pass";
+    const TEAM: &str = "t_7k2m5q4x3c";
+    const QID: &str = "oKGio6SlpqeoqaqrrK2urw";
+
+    struct World {
+        _dir: tempfile::TempDir,
+        vault: SharedVault,
+        gate: OwnerGate,
+        mac: String,
+        uuid: String,
+        sign: DeviceKey,
+        answer: DeviceKey,
+    }
+
+    impl World {
+        fn new(kind: TrustedDeviceKind) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut vault = Vault::create(&dir.path().join("gate.apassy"), PASS).unwrap();
+            vault.unlock(PASS).unwrap();
+            let mac = DeviceKey::generate().unwrap();
+            vault
+                .set_relay_device(&RelayDevice {
+                    relay_url: "https://relay.example.test".to_owned(),
+                    team_id: TEAM.to_owned(),
+                    device_id: 2,
+                    public_key: mac.public_key().to_vec(),
+                    key_pkcs8: mac.pkcs8().unwrap().clone(),
+                    created_at: 0,
+                    account_key: false,
+                })
+                .unwrap();
+            let mac = enable_questions(&mut vault, "Synthetic Mac").unwrap().uuid;
+            let (sign, answer) = (
+                DeviceKey::generate().unwrap(),
+                DeviceKey::generate().unwrap(),
+            );
+            let uuid = new_device_uuid().unwrap();
+            vault
+                .register_trusted_device(
+                    &uuid,
+                    "Synthetic device",
+                    kind,
+                    sign.public_key(),
+                    Some(answer.public_key()),
+                )
+                .unwrap();
+            vault.set_trusted_device_relay_id(&uuid, TEAM, 7).unwrap();
+            let vault: SharedVault = std::sync::Arc::new(std::sync::Mutex::new(Some(vault)));
+            Self {
+                _dir: dir,
+                gate: OwnerGate::new(std::sync::Arc::clone(&vault), None),
+                vault,
+                mac,
+                uuid,
+                sign,
+                answer,
+            }
+        }
+
+        fn vault<T>(&self, run: impl FnOnce(&mut Vault) -> T) -> T {
+            run(self.vault.lock().unwrap().as_mut().unwrap())
+        }
+
+        fn turn(&self, on: bool) {
+            self.vault(|vault| vault.set_requests_on(&self.uuid, on).unwrap());
+        }
+
+        /// The check passes when the device is on, and never while it is off.
+        fn assert_follows_the_switch(
+            &self,
+            action: &OwnerAction,
+            check: impl Fn() -> OwnerCheck,
+            what: &str,
+        ) {
+            for (on, expected) in [
+                (true, Ok(())),
+                (false, Err(OwnerAuthError::RemoteRejected)),
+                (true, Ok(())),
+            ] {
+                self.turn(on);
+                assert_eq!(
+                    self.gate.authorize(action.clone(), check()).map(drop),
+                    expected,
+                    "{what} {on}"
+                );
+            }
+        }
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn run() -> PendingRun {
+        PendingRun {
+            id: 123,
+            agent: "Synthetic agent".to_owned(),
+            command: vec!["true".to_owned()],
+            cwd: "/tmp".to_owned(),
+            env_names: vec!["SYNTHETIC_KEY".to_owned()],
+            purpose: "Synthetic test".to_owned(),
+            risk: String::new(),
+            user_request: String::new(),
+            request_source: String::new(),
+            agent_request: String::new(),
+            remember: None,
+            question: super::super::QuestionInfo::default(),
+        }
+    }
+
+    #[test]
+    fn a_run_answer_of_a_device_that_is_off_makes_no_proof() {
+        for kind in [TrustedDeviceKind::Iphone, TrustedDeviceKind::Mac] {
+            let world = World::new(kind);
+            let key = if kind == TrustedDeviceKind::Iphone {
+                &world.answer
+            } else {
+                &world.sign
+            };
+            let (run, time) = (run(), now());
+            let sign = |choice: &Choice| {
+                let digest = question_digest_v2_hex(&run);
+                let text = answer_string(&world.uuid, TEAM, QID, choice, &digest, time).unwrap();
+                key.sign(text.as_bytes()).unwrap()
+            };
+            let action = OwnerAction::ApproveRun(run.clone());
+            let once = sign(&Choice::ApproveOnce);
+            world.assert_follows_the_switch(
+                &action,
+                || OwnerCheck::Remote {
+                    device_uuid: world.uuid.clone(),
+                    team_id: TEAM.to_owned(),
+                    qid: QID.to_owned(),
+                    time,
+                    signature: once.clone(),
+                    correction_of: None,
+                },
+                &format!("{kind:?} once"),
+            );
+            let approve = sign(&Choice::Approve);
+            world.assert_follows_the_switch(
+                &action,
+                || OwnerCheck::RemoteChoice {
+                    device_uuid: world.uuid.clone(),
+                    team_id: TEAM.to_owned(),
+                    qid: QID.to_owned(),
+                    time,
+                    signature: approve.clone(),
+                    run: Box::new(run.clone()),
+                    choice: Choice::Approve,
+                },
+                &format!("{kind:?} choice"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_feed_action_of_an_iphone_that_is_off_makes_no_proof() {
+        let world = World::new(TrustedDeviceKind::Iphone);
+        let signed = world.vault(|vault| {
+            let agent = vault.register_agent("Synthetic agent").unwrap().0.id;
+            let item = vault
+                .add(ItemDraft {
+                    title: "Synthetic token".to_owned(),
+                    kind: CredentialKind::ApiKey,
+                    notes: String::new(),
+                    tags: Vec::new(),
+                    fields: vec![Field {
+                        name: "token".to_owned(),
+                        value: SecretValue::new("SYNTH-owner-gate".to_owned()),
+                        secret: true,
+                    }],
+                })
+                .unwrap()
+                .id;
+            vault
+                .add_agent_exception(agent, item, ExceptionKind::Never)
+                .unwrap();
+            RemovalAction {
+                by: world.uuid.clone(),
+                to: world.mac.clone(),
+                team_id: TEAM.to_owned(),
+                action_id: "sLGys7S1tre4ubq7vL2-vw".to_owned(),
+                agent_id: agent,
+                item_uuid: vault.item_uuid(item).unwrap().unwrap(),
+                kind: ExceptionKind::Never,
+                created_at: vault.agent_exceptions(agent).unwrap()[0].created_at,
+                feed_seq: 1,
+                time: now(),
+                names: names_in_vault(vault, agent, item, &world.mac)
+                    .unwrap()
+                    .map(|mut names| names.remove(0)),
+            }
+        });
+        let item_id = world.vault(|vault| vault.item_by_uuid(&signed.item_uuid).unwrap().unwrap());
+        let signature = world
+            .answer
+            .sign(signed.string().unwrap().as_bytes())
+            .unwrap();
+        world.assert_follows_the_switch(
+            &OwnerAction::RemoveAgentException {
+                agent_id: signed.agent_id,
+                item_id,
+                kind: signed.kind,
+            },
+            || OwnerCheck::RemoteAction {
+                signed: Box::new(signed.clone()),
+                signature: signature.clone(),
+            },
+            "feed action",
+        );
     }
 }

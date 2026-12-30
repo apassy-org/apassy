@@ -192,8 +192,11 @@ enum Decisions {
 
 extension Decisions {
     /// The one quiet line in Requests for a vault whose requests do not come through the relay.
-    static func wifiOnlyLine(vault name: String) -> String {
-        "Requests from \(name) reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac."
+    /// `managed`: a vault of the Apassy Connect account, which this iPhone turns on itself.
+    static func wifiOnlyLine(vault name: String, managed: Bool = false) -> String {
+        managed
+            ? "Requests of \(name) are not on for this iPhone. Turn them on in Settings › Devices."
+            : "Requests from \(name) reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac."
     }
 
     /// The vaults of `entries` (in their order, each once) whose requests do not come through the

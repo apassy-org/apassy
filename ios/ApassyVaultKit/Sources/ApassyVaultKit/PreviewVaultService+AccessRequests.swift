@@ -65,7 +65,7 @@ extension PreviewVaultService {
       kind: choice.rawValue, at: UInt64(Date.now.timeIntervalSince1970), expires_at: c.expires_at)
     accessPreviewRows[index] = RelayAccessRequest(
       vault_id: request.vault_id, card: c, digest: request.digest, state: "settled",
-      receipt: receipt, answer_key: request.answer_key)
+      receipt: receipt, answer_key: request.answer_key, own_queue: request.own_queue)
     return SentAccessAnswer(sent: true)
   }
   public func accessRequestCancelPrepared() async {}

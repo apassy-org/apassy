@@ -299,15 +299,57 @@ const SHARE_MARKS: [(&str, &str); 4] = [
     ),
 ];
 
+/// The backup versions of the vault stores (docs/SPEC.md section 39), part of the accounts
+/// step: one row for each file of `vault-backups/`. `seq` is the order in which the rows
+/// were written; the order of the pushes is `push_order` (`BACKUP_ORDER`). The signer is
+/// kept in the row, because the device list and the store do not outlive a
+/// recovery. A file of 1006 without the table gets it at open (additive,
+/// `add_vault_backups`); an image before it never reads it.
+const VAULT_BACKUPS: &str = "
+CREATE TABLE vault_backup (
+  seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
+  account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  vault_id TEXT NOT NULL, name TEXT NOT NULL, team_id TEXT NOT NULL,
+  version INTEGER NOT NULL, size INTEGER NOT NULL, snapshot_sha256 BLOB NOT NULL,
+  head_sha256 BLOB NOT NULL UNIQUE, head TEXT NOT NULL, signature BLOB NOT NULL,
+  signer_key BLOB NOT NULL, signer_device TEXT, signer_account TEXT,
+  pushed_at INTEGER NOT NULL);
+CREATE INDEX vault_backup_vault ON vault_backup(account_id, vault_id);
+";
+
+/// The place of a version among the pushes of its store: the id of the `sync_pushed` row in
+/// the audit of the team file (`backups::current`), above 0. The rows from before the column
+/// get one below 0 (`RANK_EARLIER_BACKUPS`), so every push since is newer.
+const BACKUP_ORDER: &str = "
+ALTER TABLE vault_backup ADD COLUMN push_order INTEGER;
+";
+
+/// `push_order` of the rows from before it, -1 for the newest: the order in which they were
+/// written, but a version goes before the one whose signed head names it as `previous` (a
+/// slow writer added it last). `pushed_at` has no say: the clock can step back, and
+/// `DELETE /v1/sync` starts the versions again within one second.
+const RANK_EARLIER_BACKUPS: &str = "
+UPDATE vault_backup SET push_order = o.place FROM (
+  SELECT k.seq, row_number() OVER (ORDER BY k.written, k.version, k.seq) - count(*) OVER () - 1
+    AS place
+  FROM (SELECT r.seq, r.version, coalesce(min(r.seq,
+      (SELECT min(n.seq) FROM vault_backup n
+       WHERE n.account_id = r.account_id AND n.vault_id = r.vault_id
+         AND n.team_id = r.team_id AND n.version = r.version + 1
+         AND instr(n.head, lower(hex(r.head_sha256))) > 0)), r.seq) AS written
+    FROM vault_backup r) k) o
+WHERE o.seq = vault_backup.seq;
+";
+
 /// The SQL of a new directory: `SCHEMA_1005`, then `MIGRATE_ACCOUNTS`, `ACCOUNT_LIST`,
-/// and `SHARE_MARKS`, then the version.
+/// `SHARE_MARKS`, `VAULT_BACKUPS`, and `BACKUP_ORDER`, then the version.
 fn schema() -> String {
     let marks: String = SHARE_MARKS
         .iter()
         .map(|(_, sql)| format!("{sql}\n"))
         .collect();
     format!(
-        "{SCHEMA_1005}{MIGRATE_ACCOUNTS}{ACCOUNT_LIST}{marks}PRAGMA user_version = {DIRECTORY_VERSION};"
+        "{SCHEMA_1005}{MIGRATE_ACCOUNTS}{ACCOUNT_LIST}{marks}{VAULT_BACKUPS}{BACKUP_ORDER}PRAGMA user_version = {DIRECTORY_VERSION};"
     )
 }
 
@@ -441,6 +483,7 @@ fn migrate_accounts(conn: &Connection) -> RelayResult<()> {
         conn.execute_batch(MIGRATE_ACCOUNTS).map_err(db)?;
         conn.execute_batch(ACCOUNT_LIST).map_err(db)?;
         add_share_marks(conn)?;
+        add_vault_backups(conn)?;
     }
     conn.pragma_update(None, "user_version", DIRECTORY_VERSION)
         .map_err(db)
@@ -449,12 +492,28 @@ fn migrate_accounts(conn: &Connection) -> RelayResult<()> {
 /// The accounts step of a file that has its tables, on a transaction: the refusal of an
 /// earlier build of it (`refuse_earlier_accounts_step`), then the additive steps of the
 /// builds since: the `store` op of `account_list` (`add_store_op`), the share marks
-/// (`add_share_marks`), and the device of the last recovery key (`add_rotation_device`).
+/// (`add_share_marks`), the device of the last recovery key (`add_rotation_device`), and
+/// the backup versions (`add_vault_backups`).
 fn finish_accounts_step(conn: &Connection) -> RelayResult<()> {
     refuse_earlier_accounts_step(conn)?;
     add_store_op(conn)?;
     add_share_marks(conn)?;
-    add_rotation_device(conn)
+    add_rotation_device(conn)?;
+    add_vault_backups(conn)
+}
+
+/// The table of the backup versions, when the file does not have it yet (a file of 1006
+/// from a build before it), and its `push_order`, when the table is from a build before the
+/// column: additive.
+fn add_vault_backups(conn: &Connection) -> RelayResult<()> {
+    if schema_sql(conn, "vault_backup")?.is_none() {
+        conn.execute_batch(VAULT_BACKUPS).map_err(db)?;
+    }
+    if !crate::server::store::has_column(conn, "vault_backup", "push_order")? {
+        conn.execute_batch(BACKUP_ORDER).map_err(db)?;
+        conn.execute_batch(RANK_EARLIER_BACKUPS).map_err(db)?;
+    }
+    Ok(())
 }
 
 /// The SQL that `sqlite_master` holds for the table or index `name`, or `None`.
@@ -2511,6 +2570,8 @@ PRAGMA user_version = 1002;
             "tunnel_grant",
             "tunnel_usage",
             "entitlement_key",
+            "vault_backup",
+            "vault_backup_vault",
             "team_vault",
             "team_legacy",
         ] {
@@ -2617,7 +2678,13 @@ PRAGMA user_version = 1002;
         // Up again at the next open, with the schema of a new file.
         let directory = Directory::open(&config).unwrap();
         assert_eq!(directory.store.user_version().unwrap(), DIRECTORY_VERSION);
+        // A file of 1006 from a build before the backup versions gets their table.
+        directory
+            .store
+            .with(|conn| conn.execute_batch("DROP TABLE vault_backup;").map_err(db))
+            .unwrap();
         drop(directory);
+        drop(Directory::open(&config).unwrap());
         assert_eq!(schema_of(&config), fresh);
         // Another version is refused by the step to 1005, and stays.
         Store::open_at(&config.directory_path(), &config.master_key)

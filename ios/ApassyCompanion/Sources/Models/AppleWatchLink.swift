@@ -34,9 +34,17 @@ final class AppleWatchLink {
     /// watch, the page says how to install it and keeps the scan off.
     var canAddWatch: Bool { WCSession.isSupported() && isPaired }
 
-    @ObservationIgnored private let delegate = WatchSessionDelegate { state in
-        Task { @MainActor in AppleWatchLink.shared.apply(state) }
-    }
+    /// The requests of the watch through Apassy Connect; nil before the vault core started.
+    @ObservationIgnored weak var requests: WatchRequestsSetup?
+
+    @ObservationIgnored private let delegate = WatchSessionDelegate(
+        onChange: { state in Task { @MainActor in AppleWatchLink.shared.apply(state) } },
+        onMessage: { message in
+            guard let requests = await AppleWatchLink.shared.requests else {
+                return WatchRequestsMessage.errorReply(WatchRequestsSetup.openText)
+            }
+            return await requests.reply(to: message)
+        })
 
     private init() {}
 
@@ -60,6 +68,23 @@ final class AppleWatchLink {
         isPaired = state.paired
         isWatchAppInstalled = state.installed
         isReachable = state.reachable
+    }
+
+    /// Ask Apassy on the watch, which must be open, for its offer for the vault `vaultID`.
+    func beginRequests(vaultID: String) async throws -> String {
+        guard isReachable, let reply = try? await WatchSessionMessages.send(WatchRequestsMessage.beginMessage(vaultID: vaultID))
+        else { throw VaultError(.notReady, "Open Apassy on your Apple Watch, then try again.") }
+        guard let offer = WatchRequestsMessage.offerText(in: reply) else {
+            throw VaultError(.notReady, WatchRequestsMessage.errorText(in: reply) ?? "Update Apassy on your Apple Watch.")
+        }
+        return offer
+    }
+
+    /// Tell Apassy on the watch, when it is open, that the keys of `vaultID` changed. The message holds no
+    /// key. True: the watch answered, also an earlier version, which asks when it opens.
+    func refreshRequests(vaultID: String) async -> Bool {
+        guard isReachable else { return false }
+        return (try? await WatchSessionMessages.send(WatchRequestsMessage.refreshMessage(vaultID: vaultID))) != nil
     }
 
     /// Send the Connect code to Apassy on the watch, which must be open.

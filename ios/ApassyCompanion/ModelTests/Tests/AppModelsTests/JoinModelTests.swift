@@ -487,7 +487,7 @@ struct JoinModelTests {
                 #expect(fixture.model.step == (scan ? .scan : .instructions))
                 #expect(
                     fixture.model.scanNote
-                        == "This code is for requests, not for your account. On your Mac, choose Add Device… › iPhone for Connect.")
+                        == "This code is for requests, not for your account. On your Mac, choose Add Device… › Apassy Connect › iPhone.")
                 // `start` has no code to send.
                 await fixture.model.start()
                 #expect(try await fixture.service.info().join == nil)
@@ -495,7 +495,7 @@ struct JoinModelTests {
                 #expect(await fixture.service.connectLinks().isEmpty)
             }
         }
-        #expect(JoinModel.accountInstructions.contains("Settings › Devices › Add Device… › iPhone for Connect."))
+        #expect(JoinModel.accountInstructions.contains("Settings › Devices › Add Device… › Apassy Connect › iPhone."))
     }
 
     @Test("the scan of the account takes the code of the account")

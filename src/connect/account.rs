@@ -609,6 +609,11 @@ impl AccountState {
         texts.iter().filter_map(|text| point(text)).collect()
     }
 
+    /// The keys (X9.63) of the devices of the list that this device verified last.
+    pub fn known_keys(&self) -> Vec<Vec<u8>> {
+        Self::keys(&self.known)
+    }
+
     /// The pin of the device list.
     fn pin(&self) -> Pin<'_> {
         Pin {
@@ -2823,9 +2828,15 @@ impl ConnectAccount {
         }
     }
 
-    /// `DELETE /v1/account/vaults/{team_id}`: the store and its snapshots go, after a
+    /// `DELETE /v1/account/vaults/{team_id}`: the store, its snapshots, and the backup
+    /// versions of its vault go, after a
     /// fresh owner check for [`Self::delete_vault_store_action`] in the vault session
     /// `epoch`. The proof is used up, also when the call fails.
+    ///
+    /// The first request takes the store out of service, so the caller cannot look at its devices
+    /// and try again. This call therefore finishes what it started: after `409` (the last requests
+    /// of the store did not end in time) it asks once more, and after a lost answer it looks
+    /// whether the store is still there.
     pub fn delete_vault_store(
         &mut self,
         team_id: &str,
@@ -2836,7 +2847,19 @@ impl ConnectAccount {
             .check(&Self::delete_vault_store_action(team_id), epoch)
             .map_err(ConnectError::OwnerCheck)?;
         drop(proof);
-        let answer = self.with_token(|client, token| client.delete_vault_store(token, team_id))?;
+        let mut answer = self.with_token(|client, token| client.delete_vault_store(token, team_id));
+        if matches!(answer, Err(ConnectError::Conflict)) {
+            answer = self.with_token(|client, token| client.delete_vault_store(token, team_id));
+        }
+        let answer = match answer {
+            Err(error @ (ConnectError::Offline | ConnectError::Broken)) => {
+                let gone = self
+                    .vault_stores()
+                    .is_ok_and(|stores| stores.iter().all(|store| store.team_id != team_id));
+                return if gone { Ok(()) } else { Err(error) };
+            }
+            other => other?,
+        };
         if answer.team_id != team_id {
             return Err(ConnectError::BadAnswer);
         }

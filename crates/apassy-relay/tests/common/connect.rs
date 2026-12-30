@@ -649,6 +649,21 @@ impl Connect {
         let (status, answer) = self.revoke(dev, &dev.id, &dev.key.public_key_b64());
         assert_eq!(status, 200, "{answer}");
         let key = DeviceKey::generate().unwrap();
+        let body = self.recover_body(dev, &key);
+        let recovered = self.ok("POST", "/v1/account/recover", None, Some(&body));
+        let mut new = Dev {
+            key,
+            account: dev.account.clone(),
+            id: recovered["device_id"].as_str().unwrap().to_string(),
+            token: String::new(),
+        };
+        new.token = self.sign_in(&new);
+        new
+    }
+
+    /// The body of `POST /v1/account/recover` for the account of `dev` with the new device
+    /// key `key`, signed with the recovery code of `account`.
+    pub fn recover_body(&self, dev: &Dev, key: &DeviceKey) -> Value {
         let public_key = key.public_key_b64();
         let next = device::RecoveryKey::from_code(&[10u8; 16])
             .unwrap()
@@ -669,27 +684,12 @@ impl Connect {
                 &public_key,
             ))
             .unwrap();
-        let recovered = self.ok(
-            "POST",
-            "/v1/account/recover",
-            None,
-            Some(
-                &json!({"account_id": dev.account, "device_name": name, "platform": "mac",
-                         "public_key": public_key, "recovery_key": next,
-                         "signature": encode_b64(&key.sign(&message).unwrap()),
-                         "recovery_signature": encode_b64(
-                             &device::RecoveryKey::from_code(&[9u8; 16]).unwrap().sign(&message)),
-                         "statement": encode_b64(&statement)}),
-            ),
-        );
-        let mut new = Dev {
-            key,
-            account: dev.account.clone(),
-            id: recovered["device_id"].as_str().unwrap().to_string(),
-            token: String::new(),
-        };
-        new.token = self.sign_in(&new);
-        new
+        json!({"account_id": dev.account, "device_name": name, "platform": "mac",
+               "public_key": public_key, "recovery_key": next,
+               "signature": encode_b64(&key.sign(&message).unwrap()),
+               "recovery_signature": encode_b64(
+                   &device::RecoveryKey::from_code(&[9u8; 16]).unwrap().sign(&message)),
+               "statement": encode_b64(&statement)})
     }
 
     /// A raw request with extra headers.
@@ -736,6 +736,7 @@ pub struct Answer {
     pub status: u16,
     pub body: Value,
     pub bytes: Vec<u8>,
+    pub headers: ureq::http::HeaderMap,
 }
 
 /// One relay-sync request with a team token.
@@ -762,8 +763,10 @@ pub fn send(
     }
     let mut response = agent.run(builder.body(body).unwrap()).unwrap();
     let status = response.status().as_u16();
+    let headers = response.headers().clone();
     let bytes = response.body_mut().read_to_vec().unwrap_or_default();
     Answer {
+        headers,
         status,
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         bytes,

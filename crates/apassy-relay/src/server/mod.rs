@@ -14,6 +14,7 @@ pub mod admin;
 pub mod approvals;
 pub mod audit;
 pub mod auth;
+pub mod backups;
 pub mod billing;
 pub mod billing_store;
 pub mod connect;
@@ -127,6 +128,8 @@ pub struct Core {
     pub sync_polls: LongPolls,
     /// One commit, delete, or snapshot lookup of this team at a time.
     pub sync_commit: Mutex<()>,
+    /// The files of the backup versions, shared by every `Core` (`Hub::backup_files`).
+    pub(crate) backup_files: Arc<RwLock<()>>,
     /// The open question list long polls of each device: at most one.
     pub question_polls: LongPolls,
     /// The open answer long polls of each asking device: at most one.

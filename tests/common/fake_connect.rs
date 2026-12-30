@@ -400,6 +400,8 @@ struct State {
     share: share::ShareState,
     /// The public links of connect-share-v1 (`fake_connect_links.rs`).
     public_links: links::LinkState,
+    /// The backup versions of section 17 (`fake_connect_backups.rs`).
+    backups: backups::BackupState,
 }
 
 #[path = "fake_connect_share.rs"]
@@ -407,6 +409,9 @@ mod share;
 
 #[path = "fake_connect_links.rs"]
 mod links;
+
+#[path = "fake_connect_backups.rs"]
+pub mod backups;
 
 /// A running fake Connect.
 pub struct FakeConnect {
@@ -1238,6 +1243,15 @@ fn handle(shared: &Arc<Mutex<State>>, mut stream: TcpStream) {
         .iter()
         .find(|(prefix, _, _)| line.starts_with(prefix.as_str()))
         .map(|(_, status, code)| fail(*status, code));
+    // The bytes of a backup version come with the headers of a snapshot.
+    if forced.is_none()
+        && !lost
+        && let Some(answer) = backups::download(&lock(shared), &request)
+    {
+        let _ = stream.write_all(&answer);
+        let _ = stream.flush();
+        return;
+    }
     let answer = forced.unwrap_or_else(|| route(shared, &request));
     if lost {
         return;
@@ -2041,6 +2055,9 @@ fn authenticated(
     if let Some(answer) = links::route(state, method, rest, body, account) {
         return answer;
     }
+    if let Some(answer) = backups::route(state, method, rest, account) {
+        return answer;
+    }
     match (method, rest) {
         ("GET", []) => {
             let entry = state.accounts.get(account).expect("account").clone();
@@ -2449,6 +2466,14 @@ fn authenticated(
         }
         ("DELETE", ["vaults", team]) => {
             let before = state.stores.len();
+            let vault = state
+                .stores
+                .iter()
+                .find(|store| store.account == account && store.team_id == *team)
+                .map(|store| store.vault_id.clone());
+            if let Some(vault) = vault {
+                backups::delete_vault(state, account, &vault);
+            }
             state
                 .stores
                 .retain(|store| !(store.account == account && store.team_id == *team));

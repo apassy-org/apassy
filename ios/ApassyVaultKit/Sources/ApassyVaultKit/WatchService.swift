@@ -18,6 +18,14 @@ public protocol WatchService: Sendable {
     /// Leave the team and delete the replica vault. The watch is `unpaired` after it.
     func forget() async throws
 
+    /// What this watch wants to answer with, signed by its relay key, for the ask of its iPhone. The
+    /// relay key waits under `passphrase`; `requestsApply` takes the same `answerKey` and
+    /// `passphrase`. A connected watch offers the keys that it has.
+    func requestsOffer(name: String, answerKey: Data, passphrase: String) async throws -> String
+    /// Open the sealed keys that the iPhone gave: a new replica, or new keys and a new route for the
+    /// open one.
+    func requestsApply(handoff: String, answerKey: Data, passphrase: String) async throws -> WatchVault
+
     func select(vaultID: String) async throws
     func unlock(passphrase: String) async throws
     func lock() async throws
@@ -51,6 +59,14 @@ public protocol WatchService: Sendable {
 extension WatchService {
     public func pushTokenSet(token: Data, environment: PushEnvironment) async throws {
         throw VaultError(.notAllowed, "Notifications on this watch are not available in this build.")
+    }
+
+    public func requestsOffer(name: String, answerKey: Data, passphrase: String) async throws -> String {
+        throw VaultError(.unsupported, "Update Apassy on this watch.")
+    }
+
+    public func requestsApply(handoff: String, answerKey: Data, passphrase: String) async throws -> WatchVault {
+        throw VaultError(.unsupported, "Update Apassy on this watch.")
     }
 
     public func pushTokenClear() async throws {}

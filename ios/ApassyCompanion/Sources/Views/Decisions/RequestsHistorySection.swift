@@ -76,7 +76,7 @@ struct RequestsHistorySection: View, Equatable {
             RequestsStatusCard(
                 symbol: "bell.slash", title: "Requests are off for \(vault.vaultName)",
                 text: model.wifiOnlyVaultNames.contains(vault.vaultName)
-                    ? Decisions.wifiOnlyLine(vault: vault.vaultName) : nil)
+                    ? model.wifiOnlyLine(vault: vault.vaultName) : nil)
         case .locked:
             RequestsStatusCard(symbol: "lock", title: "\(vault.vaultName) is locked", text: problem)
         default:

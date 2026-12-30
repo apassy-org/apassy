@@ -40,10 +40,40 @@ protocol AnswerSigners: Sendable {
     func signer(team: String?, registered: Data?) -> (any AnswerSigner)?
     /// A new key for `team` only. The keys of the other teams stay.
     func renew(team: String?) throws -> Data
+    /// The key that an ask for the requests of `vaultID` sends (connect-requests-v1 section 4). The
+    /// ask names no team, and the team can change after it. A row that holds `registered` in `team`
+    /// asks with that same key. `fresh`: a Mac removed this iPhone, so its earlier key never counts
+    /// again.
+    func askKey(vaultID: String, team: String?, registered: Data?, fresh: Bool) throws -> Data
 }
 
 extension AnswerSigners {
     var faceIDWindow: FaceIDWindow? { nil }
+
+    func askKey(vaultID: String, team: String?, registered: Data?, fresh: Bool) throws -> Data {
+        try fresh ? renew(team: team) : joinKey(team: team)
+    }
+}
+
+/// The keychain services whose key an ask sent. Names only, never a key: a signer finds the key of a
+/// row in a team that did not exist when this iPhone asked.
+protocol AskedServices: Sendable {
+    func all() -> [String]
+    func add(_ service: String)
+}
+
+struct DefaultsAskedServices: AskedServices {
+    static let key = "requests.askedKeyServices"
+
+    // UserDefaults is thread-safe.
+    nonisolated(unsafe) var defaults: UserDefaults = .standard
+
+    func all() -> [String] { defaults.stringArray(forKey: Self.key) ?? [] }
+
+    func add(_ service: String) {
+        let known = all()
+        if !known.contains(service) { defaults.set(known + [service], forKey: Self.key) }
+    }
 }
 
 /// One signer for every team: the tests that have one vault.
@@ -85,7 +115,26 @@ struct TeamAnswerSigners: AnswerSigners {
 
     static func service(team: String) -> String { "\(sharedService).\(team)" }
 
+    static func askService(vaultID: String) -> String { "\(sharedService).ask.\(vaultID)" }
+
     var store: any AnswerKeyStore = KeychainAnswerKeyStore()
+    var asked: any AskedServices = DefaultsAskedServices()
+
+    func askKey(vaultID: String, team: String?, registered: Data?, fresh: Bool) throws -> Data {
+        if !fresh, let registered {
+            // The Mac moves a paired iPhone only with the key that its row holds.
+            guard let service = resolvedService(team: team, registered: registered) else {
+                throw CompanionKeyError.biometryChanged
+            }
+            asked.add(service)
+            return registered
+        }
+        let service = Self.askService(vaultID: vaultID)
+        let kept = fresh ? nil : try store.load(service: service)
+        let key = try (kept ?? store.create(service: service)).approvalPublicKey
+        asked.add(service)
+        return key
+    }
 
     func joinKey(team: String?) throws -> Data {
         let service = team.map { Self.service(team: $0) } ?? Self.sharedService
@@ -112,7 +161,10 @@ struct TeamAnswerSigners: AnswerSigners {
         if let registered {
             if own?.approvalPublicKey == registered { return ownService }
             if shared?.approvalPublicKey == registered { return Self.sharedService }
-            return nil
+            // An ask sent this key before its team was known. Only the exact key of the row counts.
+            return asked.all().first { service in
+                ((try? store.load(service: service)) ?? nil)?.approvalPublicKey == registered
+            }
         }
         if own != nil { return ownService }
         return shared == nil ? nil : Self.sharedService

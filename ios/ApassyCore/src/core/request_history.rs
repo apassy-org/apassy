@@ -38,6 +38,10 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) struct Entry {
     pub id: String,
     pub vault_id: String,
+    /// The team of the queue of another Mac. Absent for the primary route of the vault, and in
+    /// each journal of an earlier version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
     pub qid: String,
     pub source: String,
     pub title: String,
@@ -64,7 +68,56 @@ pub(super) struct Entry {
     digest: String,
 }
 
+/// The question that a guard is for: the team of the queue of another Mac (`None` for the
+/// primary route) and its `qid`. Two Macs can use one `qid`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Place<'a> {
+    team: Option<&'a str>,
+    qid: &'a str,
+}
+
+impl<'a> From<(Option<&'a str>, &'a str)> for Place<'a> {
+    fn from((team, qid): (Option<&'a str>, &'a str)) -> Self {
+        Self { team, qid }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<&'a str> for Place<'a> {
+    fn from(qid: &'a str) -> Self {
+        Self { team: None, qid }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<&'a String> for Place<'a> {
+    fn from(qid: &'a String) -> Self {
+        Self::from(qid.as_str())
+    }
+}
+
+fn entry_id(vault_id: &str, team: Option<&str>, qid: &str) -> String {
+    match team {
+        Some(team) => format!("relay:{vault_id}:{team}:{qid}"),
+        None => format!("relay:{vault_id}:{qid}"),
+    }
+}
+
 impl Entry {
+    fn place(&self) -> Place<'_> {
+        Place {
+            team: self.team_id.as_deref(),
+            qid: &self.qid,
+        }
+    }
+
+    /// The entry of a question in the queue `team` of another Mac.
+    pub fn of_queue(mut self, team: Option<&str>) -> Self {
+        self.id = entry_id(&self.vault_id, team, &self.qid);
+        self.team_id = team.map(str::to_owned);
+        self
+    }
+
     fn live_attempt(&self, at: u64) -> bool {
         self.attempted_at.is_some() && self.outcome.is_none() && self.expires_at > at
     }
@@ -79,8 +132,9 @@ impl Entry {
             .collect::<Vec<_>>()
             .join(", ");
         Self {
-            id: format!("relay:{vault_id}:{}", card.qid),
+            id: entry_id(vault_id, None, &card.qid),
             vault_id: vault_id.into(),
+            team_id: None,
             qid: card.qid.clone(),
             source: "relay".into(),
             title: if title.is_empty() {
@@ -123,7 +177,11 @@ pub(super) struct Journal {
 
 impl Journal {
     pub fn observe(&mut self, entry: Entry, settle: Option<envelope::Settle>) {
-        let entry = if let Some(old) = self.entries.iter_mut().find(|old| old.qid == entry.qid) {
+        let entry = if let Some(old) = self
+            .entries
+            .iter_mut()
+            .find(|old| old.place() == entry.place())
+        {
             if old.digest != entry.digest {
                 return;
             }
@@ -145,19 +203,19 @@ impl Journal {
         }
     }
 
-    pub fn attempt(
+    pub fn attempt<'a>(
         &mut self,
-        qid: &str,
+        place: impl Into<Place<'a>>,
         digest: &str,
         choice: &envelope::Choice,
         at: u64,
         answer_time: u64,
     ) -> bool {
+        let place = place.into();
         // Never replace another live authority guard to make room for a new POST.
-        let already_pending = self
-            .entries
-            .iter()
-            .any(|entry| entry.qid == qid && entry.digest == digest && entry.live_attempt(at));
+        let already_pending = self.entries.iter().any(|entry| {
+            entry.place() == place && entry.digest == digest && entry.live_attempt(at)
+        });
         if !already_pending
             && self
                 .entries
@@ -171,7 +229,7 @@ impl Journal {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.qid == qid && entry.digest == digest)
+            .find(|entry| entry.place() == place && entry.digest == digest)
         {
             entry.selected_kind = Some(choice.kind().into());
             if let envelope::Choice::CorrectEnvironment {
@@ -192,18 +250,19 @@ impl Journal {
         false
     }
 
-    pub fn reject_fresh_attempt(
+    pub fn reject_fresh_attempt<'a>(
         &mut self,
-        qid: &str,
+        place: impl Into<Place<'a>>,
         digest: &str,
         choice: &envelope::Choice,
         time: u64,
     ) -> bool {
-        if !self.permits_answer(qid, digest, choice, time) {
+        let place = place.into();
+        if !self.permits_answer(place, digest, choice, time) {
             return false;
         }
         let Some(entry) = self.entries.iter_mut().find(|entry| {
-            entry.qid == qid
+            entry.place() == place
                 && entry.digest == digest
                 && entry.sent_at.is_none()
                 && entry.outcome.is_none()
@@ -218,26 +277,28 @@ impl Journal {
         true
     }
 
-    pub fn sent(&mut self, qid: &str, digest: &str, at: u64) {
+    pub fn sent<'a>(&mut self, place: impl Into<Place<'a>>, digest: &str, at: u64) {
+        let place = place.into();
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.qid == qid && entry.digest == digest)
+            .find(|entry| entry.place() == place && entry.digest == digest)
         {
             entry.sent_at = Some(at);
         }
     }
 
     /// Only the exact prior signed payload can be retried after delivery.
-    pub fn permits_answer(
+    pub fn permits_answer<'a>(
         &self,
-        qid: &str,
+        place: impl Into<Place<'a>>,
         digest: &str,
         choice: &envelope::Choice,
         time: u64,
     ) -> bool {
+        let place = place.into();
         let Some(entry) = self.entries.iter().find(|entry| {
-            entry.qid == qid
+            entry.place() == place
                 && entry.digest == digest
                 && (entry.sent_at.is_some() || entry.attempted_at.is_some())
         }) else {
@@ -258,9 +319,10 @@ impl Journal {
             && correction_matches
     }
 
-    pub fn answered(&self, qid: &str, digest: &str) -> Option<&'static str> {
+    pub fn answered<'a>(&self, place: impl Into<Place<'a>>, digest: &str) -> Option<&'static str> {
+        let place = place.into();
         let entry = self.entries.iter().find(|entry| {
-            entry.qid == qid
+            entry.place() == place
                 && entry.digest == digest
                 && (entry.sent_at.is_some() || entry.attempted_at.is_some())
         })?;
@@ -385,7 +447,7 @@ fn open_sealed(
         || journal.entries.iter().any(|e| {
             e.vault_id != vault_id
                 || !envelope::valid_qid(&e.qid)
-                || e.id != format!("relay:{vault_id}:{}", e.qid)
+                || e.id != entry_id(vault_id, e.team_id.as_deref(), &e.qid)
                 || e.source != "relay"
         })
     {
@@ -763,6 +825,7 @@ mod tests {
         Entry {
             id: format!("relay:{VAULT}:{QID}"),
             vault_id: VAULT.into(),
+            team_id: None,
             qid: QID.into(),
             source: "relay".into(),
             title: "SYNTHETIC_PRIVATE_METADATA".into(),
@@ -813,6 +876,40 @@ mod tests {
             fs::read(path(dir.path(), VAULT).unwrap()).unwrap(),
             b"corrupt"
         );
+    }
+    /// The same request ID on another Mac has its own guard, and an earlier journal reads as it
+    /// did.
+    #[test]
+    fn one_qid_on_two_macs_has_two_guards() {
+        const TEAM: &str = "t_5n4p6r7t2v";
+        let dir = directory_for_test();
+        let (first, second) = ("a".repeat(64), "b".repeat(64));
+        let mut other = entry().of_queue(Some(TEAM));
+        other.digest = second.clone();
+        assert_eq!(other.id, format!("relay:{VAULT}:{TEAM}:{QID}"));
+        assert_eq!(entry().of_queue(None), entry());
+        let mut journal = Journal::default();
+        journal.observe(entry(), None);
+        journal.observe(other, None);
+        assert_eq!(journal.entries.len(), 2);
+        assert!(journal.attempt(QID, &first, &envelope::Choice::Deny, AT, AT));
+        let place = (Some(TEAM), QID);
+        assert_eq!(journal.answered(QID, &first), Some("deny"));
+        assert_eq!(journal.answered(place, &second), None);
+        assert!(journal.permits_answer(place, &second, &envelope::Choice::ApproveOnce, AT + 1));
+        assert!(!journal.permits_answer(QID, &first, &envelope::Choice::ApproveOnce, AT + 1));
+
+        let provider = Provider::new(Ok([41; 32]));
+        save_local(dir.path(), VAULT, &provider, &journal).unwrap();
+        let read = load_local(dir.path(), VAULT, None, &provider, AT).unwrap();
+        assert_eq!(read.entries.len(), 2);
+        assert_eq!(read.answered(QID, &first), Some("deny"));
+        let plain = serde_json::to_string(&entry()).unwrap();
+        assert!(!plain.contains("team_id"), "{plain}");
+        // An entry that names another place than its ID is not taken.
+        journal.entries[0].team_id = Some("t_3c5x7z6b2d".into());
+        save_local(dir.path(), VAULT, &provider, &journal).unwrap();
+        assert!(load_local(dir.path(), VAULT, None, &provider, AT).is_err());
     }
     #[test]
     fn sent_is_not_confirmed_and_reobserving_is_idempotent() {

@@ -24,6 +24,7 @@ use crate::ids::{DeviceId, MemberId, TeamId};
 use crate::secret::{SecretString, TokenKind, new_file_key, new_token, parse_token, token_hash};
 use crate::server::approvals::{LongPolls, Notifier};
 use crate::server::audit::{Audit, RELAY_ACTOR};
+use crate::server::backups::History;
 use crate::server::directory::{
     self, Directory, OPERATOR_ACTOR, TeamLimits, TeamLimitsUpdate, TeamRow, TeamState,
 };
@@ -460,8 +461,11 @@ pub struct Hub {
     draining: Mutex<HashMap<TeamId, Weak<Core>>>,
     /// The lock of the data directory, held until the relay stops.
     lock: Mutex<Option<File>>,
-    /// Snapshot transfers of every team in flight.
-    sync_transfers: Arc<AtomicUsize>,
+    /// Snapshot transfers of every team, and downloads of backup versions, in flight.
+    pub(crate) sync_transfers: Arc<AtomicUsize>,
+    /// The files of the backup versions (`server::backups`): a removal takes the read side,
+    /// `Self::backup` the write side while it copies them.
+    pub(crate) backup_files: Arc<RwLock<()>>,
     /// The push trigger, shared by every team.
     pub(crate) push: Arc<crate::server::push::Push>,
     /// The Connect teams of each client prefix today, in memory only (section 26).
@@ -555,6 +559,7 @@ impl Hub {
             draining: Mutex::new(HashMap::new()),
             lock: Mutex::new(Some(lock)),
             sync_transfers: Arc::new(AtomicUsize::new(0)),
+            backup_files: Arc::new(RwLock::new(())),
             push,
             connect_prefixes: connect::PrefixLimiter::default(),
             connect_recovery: Mutex::new(HashMap::new()),
@@ -714,6 +719,7 @@ impl Hub {
             relay_sync_transfers: self.sync_transfers.clone(),
             sync_polls: LongPolls::new(1),
             sync_commit: Mutex::new(()),
+            backup_files: self.backup_files.clone(),
             question_polls: LongPolls::new(1),
             answer_polls: LongPolls::new(1),
             question_lane: AtomicUsize::new(0),
@@ -1249,9 +1255,17 @@ impl Hub {
     /// Deletes the vault store `team` (connect-account-v1 sections 6, 8, 9): it leaves
     /// service at once, its requests drain (at most 10 seconds, else 409 and the store
     /// stays out of service until a retry or a restart), then its row, its device map, and
-    /// its file with the snapshots go. `actor` names the account in the relay audit.
-    pub fn delete_vault_store(&self, team: &TeamId, actor: &str, now: u64) -> RelayResult<()> {
-        self.directory
+    /// its file with the snapshots go. `history` says whether the backup versions of the
+    /// vault go in the same transaction. `actor` names the account in the relay audit.
+    pub fn delete_vault_store(
+        &self,
+        team: &TeamId,
+        actor: &str,
+        history: History,
+        now: u64,
+    ) -> RelayResult<()> {
+        let row = self
+            .directory
             .team(team)?
             .filter(|row| row.kind == TeamKind::Account)
             .ok_or_else(|| RelayError::not_found("vault store"))?;
@@ -1268,7 +1282,7 @@ impl Hub {
                 .insert(team.clone(), Arc::downgrade(&core));
         }
         self.wait_for_drained(team)?;
-        self.directory.store.tx(|tx| {
+        let versions = self.directory.store.tx(|tx| {
             tx.execute("DELETE FROM team WHERE id = ?1", params![team.as_str()])
                 .map_err(db)?;
             tx.execute(
@@ -1294,8 +1308,15 @@ impl Hub {
                 "vault_store_deleted",
                 None,
                 &json!({"team_id": team}),
-            )
+            )?;
+            match (history, &row.account_id, &row.vault_id) {
+                (History::Delete, Some(account), Some(vault)) => {
+                    crate::server::backups::delete_rows(tx, account, Some(vault))
+                }
+                _ => Ok(Vec::new()),
+            }
         })?;
+        crate::server::backups::forget_files(self, &versions);
         self.draining
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2266,9 +2287,14 @@ impl Hub {
             .create(&teams_dir)
             .map_err(|_| RelayError::internal("The backup folder cannot be created."))?;
         let mut copied: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+        // No file of a backup version goes until all are copied; the pushes go on.
+        let _versions = self
+            .backup_files
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         // Freeze directory membership and keys until every referenced team is copied.
         // Lock order: directory -> sync_commit -> team store (the sync commit order).
-        let rows = self.directory.store.with(|conn| {
+        let (rows, versions) = self.directory.store.with(|conn| {
             let target = dir.join(crate::config::DIRECTORY_FILE);
             // `connect` mode copies plain files to plain files (docs/SPEC.md section 37).
             let bytes = Store::snapshot_for(&self.config, conn, &target, &self.config.master_key)?;
@@ -2313,8 +2339,29 @@ impl Hub {
                     )
                 })?;
             }
-            Ok(rows)
+            Ok((rows, crate::server::backups::files(conn)?))
         })?;
+        // The backup versions that the copied `relay.db` names (docs/SPEC.md section 39),
+        // after the directory is free: they can be many.
+        let versions_dir = dir.join(crate::config::VAULT_BACKUPS_DIR);
+        if !versions.is_empty() {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&versions_dir)
+                .map_err(|_| RelayError::internal("The backup folder cannot be created."))?;
+            for version in &versions {
+                let target = dir.join(&version.name);
+                let bytes = crate::server::store::copy_private(
+                    &self.config.data_dir.join(&version.name),
+                    &target,
+                )?;
+                copied.push((version.name.clone(), target, bytes));
+            }
+            crate::server::backups::verify_files(&versions, &dir)?;
+            File::open(&versions_dir)
+                .and_then(|file| file.sync_all())
+                .map_err(|_| RelayError::internal("The backup directory cannot be synced."))?;
+        }
         let mut files = Vec::new();
         for (file, path, bytes) in &copied {
             // Read back in pieces: a snapshot can be large.

@@ -32,10 +32,15 @@ use crate::broker::{
     CLOUD_REQUEST_SOURCE, CloudContext, CloudDecision, CloudRequest, SharedVault, evaluate_cloud,
 };
 use crate::contracts::CredentialKind;
-use crate::questions::ConnectEnd;
+use crate::questions::{
+    ConnectAnswer, ConnectApplied, ConnectAuthority, ConnectDecision as AnswerDecision, ConnectEnd,
+};
+use crate::relay::membership::{enable_questions, new_device_uuid};
+use crate::sync::DeviceKey;
 use crate::vault::exceptions::ExceptionKind;
 use crate::vault::{
-    ActivityDecision, ConnectedWith, EnvDelivery, Field, ItemDraft, SecretValue, Vault,
+    ActivityDecision, ConnectedWith, EnvDelivery, Field, ItemDraft, RelayDevice, SecretValue,
+    TrustedDeviceKind, Vault,
 };
 
 pub(crate) const PASS: &str = "synthetic-node-pass";
@@ -134,6 +139,9 @@ pub(crate) struct FakeState {
     pub(crate) lock_on_create: Option<SharedVault>,
     /// Simulate a change between remote creation and the vault save.
     cli_after_create: Option<Box<dyn FnOnce() + Send>>,
+    /// `decide_connect` notes in `vault_held` whether this vault is locked by its caller.
+    watch_vault: Option<SharedVault>,
+    vault_held: Vec<bool>,
     pub(crate) pending: Vec<PendingRun>,
     pub(crate) runs: BTreeMap<u64, RunState>,
     /// The values of each release, in the order given. Synthetic only.
@@ -410,6 +418,11 @@ impl RunningNode for FakeNode {
 
     fn decide_connect(&self, id: &str, decision: ConnectDecision) -> Result<(), NodeError> {
         let mut state = self.state.lock().unwrap();
+        if let Some(vault) = state.watch_vault.clone() {
+            // Never wait for the vault here: the host locks the vault, then the node.
+            let held = matches!(vault.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            state.vault_held.push(held);
+        }
         let now = fake_now();
         let Some(connect) = state
             .connects
@@ -1748,6 +1761,300 @@ fn a_failed_vault_save_revokes_the_relay_agent_and_denies_the_connect() {
         "revoked"
     );
     assert_eq!(state.decided, [("cr_1".to_owned(), ConnectDecision::Deny)]);
+}
+
+// ---- The answer of an iPhone to a connect request. ----
+
+const QUESTIONS_TEAM: &str = "t_7k2m5q4x3c";
+
+/// A change of the vault, by name.
+type Change = (&'static str, Box<dyn FnOnce(&mut Vault) + Send>);
+
+fn change(what: &'static str, make: impl FnOnce(&mut Vault) + Send + 'static) -> Change {
+    (what, Box::new(make))
+}
+
+/// An iPhone of the vault that may answer, and the authority of an answer of it that the
+/// questions lane verified now.
+struct AnsweringPhone {
+    uuid: String,
+    sign: Vec<u8>,
+    answer: Vec<u8>,
+    authority: ConnectAuthority,
+}
+
+impl AnsweringPhone {
+    fn new(fx: &Fixture) -> Self {
+        let public = || DeviceKey::generate().unwrap().public_key().to_vec();
+        let (sign, answer) = (public(), public());
+        let uuid = new_device_uuid().unwrap();
+        let mac = DeviceKey::generate().unwrap();
+        let authority = fx.with_vault(|vault| {
+            vault
+                .set_relay_device(&RelayDevice {
+                    relay_url: "https://relay.example.test".to_owned(),
+                    team_id: QUESTIONS_TEAM.to_owned(),
+                    device_id: 2,
+                    public_key: mac.public_key().to_vec(),
+                    key_pkcs8: mac.pkcs8().unwrap().clone(),
+                    created_at: 0,
+                    account_key: false,
+                })
+                .unwrap();
+            enable_questions(vault, "Synthetic Mac").unwrap();
+            vault
+                .register_trusted_device(
+                    &uuid,
+                    "Synthetic iPhone",
+                    TrustedDeviceKind::Iphone,
+                    &sign,
+                    Some(&answer),
+                )
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(&uuid, QUESTIONS_TEAM, 7)
+                .unwrap();
+            let authority = ConnectAuthority::for_test(vault, QUESTIONS_TEAM, &uuid);
+            assert!(authority.holds(vault));
+            authority
+        });
+        Self {
+            uuid,
+            sign,
+            answer,
+            authority,
+        }
+    }
+
+    fn answer(&self, fx: &Fixture, id: &str, decision: AnswerDecision) -> ConnectApplied {
+        let answer = ConnectAnswer {
+            id: id.to_owned(),
+            decision,
+            device_uuid: self.uuid.clone(),
+            device_name: self.authority.device_name().to_owned(),
+            time: fake_now(),
+        };
+        fx.node.answer_connect(&fx.vault, &answer, &self.authority)
+    }
+
+    /// Each change that ends the authority, by name.
+    fn changes(&self) -> Vec<Change> {
+        let new_key = || DeviceKey::generate().unwrap().public_key().to_vec();
+        let keys = |sign: Vec<u8>, answer: Vec<u8>| {
+            let uuid = self.uuid.clone();
+            move |vault: &mut Vault| {
+                vault
+                    .register_trusted_device(
+                        &uuid,
+                        "Synthetic iPhone",
+                        TrustedDeviceKind::Iphone,
+                        &sign,
+                        Some(&answer),
+                    )
+                    .unwrap();
+            }
+        };
+        let (off, removed, number) = (self.uuid.clone(), self.uuid.clone(), self.uuid.clone());
+        vec![
+            change("requests off", move |vault| {
+                vault.set_requests_on(&off, false).unwrap();
+            }),
+            change("removed", move |vault| {
+                assert!(vault.remove_trusted_device(&removed).unwrap());
+            }),
+            change("another relay key", keys(new_key(), self.answer.clone())),
+            change("another answer key", keys(self.sign.clone(), new_key())),
+            change("another number", move |vault| {
+                vault
+                    .set_trusted_device_relay_id(&number, QUESTIONS_TEAM, 8)
+                    .unwrap();
+            }),
+            change("the questions team left", |vault| {
+                assert!(vault.remove_relay_membership(QUESTIONS_TEAM).unwrap());
+            }),
+            change("locked", |vault| vault.lock().unwrap()),
+            change("a new session", |vault| {
+                vault.lock().unwrap();
+                vault.unlock(PASS).unwrap();
+            }),
+        ]
+    }
+}
+
+/// How many changes [`AnsweringPhone::changes`] has: each one gets its own fixture.
+const AUTHORITY_CHANGES: usize = 8;
+
+impl Fixture {
+    /// The refused answer decided nothing: no agent is left, and the owner can still answer
+    /// `id` on this Mac.
+    fn assert_connect_still_waits(&self, id: &str, what: &str) {
+        self.with_vault(|vault| {
+            if vault.is_locked() {
+                vault.unlock(PASS).unwrap();
+            }
+            assert!(self.node.adopt(vault), "{what}");
+            assert!(vault.cloud_agents().unwrap().is_empty(), "{what}");
+            assert!(
+                vault.pending_cloud_revocations().unwrap().is_empty(),
+                "{what}"
+            );
+        });
+        {
+            let state = self.state();
+            assert!(state.decided.is_empty(), "{what}: {:?}", state.decided);
+            assert!(state.connects.iter().any(|connect| connect.id == id));
+            assert!(
+                state.agents.values().all(|(_, _, revoked)| *revoked),
+                "{what}"
+            );
+        }
+        assert!(self.node.take_connect_ends().is_empty(), "{what}");
+        assert!(
+            !self.activity().iter().any(|(operation, _, _)| {
+                operation == ACTIVITY_CONNECTED || operation == ACTIVITY_CONNECT_DENIED
+            }),
+            "{what}"
+        );
+        self.node.allow_connect(&self.vault, id).expect(what);
+    }
+}
+
+#[test]
+fn an_iphone_answer_decides_with_the_vault_held_since_its_check() {
+    let fx = fixture();
+    fx.running();
+    let phone = AnsweringPhone::new(&fx);
+    fx.state().watch_vault = Some(Arc::clone(&fx.vault));
+    // Off and on again: the same keys and number answer again.
+    fx.with_vault(|vault| {
+        vault.set_requests_on(&phone.uuid, false).unwrap();
+        vault.set_requests_on(&phone.uuid, true).unwrap();
+    });
+    fx.offer_connect("cr_1", "client_grok", Some("Grok Bot"));
+    assert_eq!(
+        phone.answer(&fx, "cr_1", AnswerDecision::Allow),
+        ConnectApplied::Applied
+    );
+    assert_eq!(
+        fx.with_vault(|vault| vault.cloud_agents().unwrap()).len(),
+        1
+    );
+    assert!(fx.activity().iter().any(|(operation, _, reason)| {
+        operation == ACTIVITY_CONNECTED
+            && reason.starts_with("Allowed with Face ID on Synthetic iPhone.")
+    }));
+    fx.offer_connect("cr_2", "client_other", Some("Other Bot"));
+    assert_eq!(
+        phone.answer(&fx, "cr_2", AnswerDecision::Deny),
+        ConnectApplied::Applied
+    );
+    assert_eq!(
+        fx.node.take_connect_ends(),
+        [
+            ("cr_1".to_owned(), ConnectEnd::Allowed),
+            ("cr_2".to_owned(), ConnectEnd::Denied)
+        ]
+    );
+    assert_eq!(fx.state().vault_held, [true, true]);
+}
+
+#[test]
+fn an_iphone_allow_that_lost_its_authority_before_the_save_makes_nothing() {
+    for at in 0..AUTHORITY_CHANGES {
+        let fx = fixture();
+        fx.running();
+        let phone = AnsweringPhone::new(&fx);
+        fx.offer_connect("cr_1", "client_grok", Some("Grok Bot"));
+        let mut changes = phone.changes();
+        assert_eq!(changes.len(), AUTHORITY_CHANGES);
+        let (what, change) = changes.swap_remove(at);
+        let (vault, node) = (Arc::clone(&fx.vault), Arc::clone(&fx.node));
+        // After every earlier check, while the relay agent is made.
+        fx.state().cli_after_create = Some(Box::new(move || {
+            let mut guard = vault.lock().unwrap();
+            let vault = guard.as_mut().unwrap();
+            change(vault);
+            // The node follows a new session: only the authority still names the old one.
+            node.adopt(vault);
+        }));
+        assert_eq!(
+            phone.answer(&fx, "cr_1", AnswerDecision::Allow),
+            ConnectApplied::Refused,
+            "{what}"
+        );
+        assert_eq!(fx.state().agents.len(), 1, "{what}: the race happened");
+        fx.assert_connect_still_waits("cr_1", what);
+    }
+}
+
+#[test]
+fn an_iphone_answer_without_authority_decides_nothing() {
+    for decision in [AnswerDecision::Allow, AnswerDecision::Deny] {
+        for at in 0..AUTHORITY_CHANGES {
+            let fx = fixture();
+            fx.running();
+            let phone = AnsweringPhone::new(&fx);
+            fx.offer_connect("cr_1", "client_grok", Some("Grok Bot"));
+            let (what, change) = phone.changes().swap_remove(at);
+            fx.with_vault(|vault| {
+                change(vault);
+                fx.node.adopt(vault);
+            });
+            assert_eq!(
+                phone.answer(&fx, "cr_1", decision),
+                ConnectApplied::Refused,
+                "{decision:?} {what}"
+            );
+            assert!(fx.state().agents.is_empty(), "{decision:?} {what}");
+            fx.assert_connect_still_waits("cr_1", what);
+        }
+    }
+}
+
+#[test]
+fn an_allow_whose_request_ended_takes_both_agents_back() {
+    for remote in [true, false] {
+        let fx = fixture();
+        fx.running();
+        let phone = AnsweringPhone::new(&fx);
+        fx.offer_connect("cr_1", "client_grok", Some("Grok Bot"));
+        let state = Arc::clone(&fx.backend.state);
+        fx.state().cli_after_create = Some(Box::new(move || {
+            state.lock().unwrap().connects.clear();
+        }));
+        if remote {
+            assert_eq!(
+                phone.answer(&fx, "cr_1", AnswerDecision::Allow),
+                ConnectApplied::NotPending
+            );
+        } else {
+            assert_eq!(
+                fx.node.allow_connect(&fx.vault, "cr_1").unwrap_err().code,
+                "connect_not_pending"
+            );
+        }
+        fx.with_vault(|vault| {
+            assert!(vault.cloud_agents().unwrap().is_empty());
+            assert!(vault.pending_cloud_revocations().unwrap().is_empty());
+        });
+        let state = fx.state();
+        assert_eq!(state.agents.len(), 1);
+        assert!(state.agents.values().all(|(_, _, revoked)| *revoked));
+        assert!(state.decided.is_empty());
+    }
+}
+
+#[test]
+fn a_deny_on_this_mac_needs_no_open_vault() {
+    let fx = fixture();
+    fx.running();
+    fx.offer_connect("cr_1", "client_grok", Some("Grok Bot"));
+    fx.with_vault(|vault| vault.lock().unwrap());
+    fx.node.deny_connect("cr_1").unwrap();
+    assert_eq!(
+        fx.state().decided,
+        [("cr_1".to_owned(), ConnectDecision::Deny)]
+    );
 }
 
 #[test]

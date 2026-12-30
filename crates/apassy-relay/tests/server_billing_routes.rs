@@ -463,6 +463,18 @@ fn the_maintenance_pass_deletes_the_stores_at_the_configured_day_with_an_audit_r
     c.subscribe(&b, "connect_personal_month", 1);
     let (team, _) = c.store(&a, VAULT);
     c.store(&b, VAULT);
+    // A backup version of each account, of a vault without a store.
+    for (id, account) in [
+        ("bak_aaaaaaaaaa", &a.account),
+        ("bak_bbbbbbbbbb", &b.account),
+    ] {
+        c.edit_directory(&format!(
+            "INSERT INTO vault_backup (id, account_id, vault_id, name, team_id, version, size, \
+             snapshot_sha256, head_sha256, head, signature, signer_key, pushed_at) \
+             VALUES ('{id}', '{account}', 'v', 'Old', 't', 1, 1, x'00', CAST('{id}' AS BLOB), \
+             'h', x'00', x'00', 1);"
+        ));
+    }
     c.update(&a, "connect_personal_month", 1, "canceled");
     let hub = c.relay.hub();
     let billing = hub.billing().expect("billing").clone();
@@ -487,6 +499,8 @@ fn the_maintenance_pass_deletes_the_stores_at_the_configured_day_with_an_audit_r
     let left = c.rows("SELECT account_id FROM team WHERE kind = 'account'");
     assert_eq!(left, std::slice::from_ref(&b.account));
     assert!(!c.rows("SELECT id FROM team").contains(&team));
+    // Its backup versions go with it; those of the other account stay.
+    assert_eq!(c.rows("SELECT id FROM vault_backup"), ["bak_bbbbbbbbbb"]);
     let audit = c.rows("SELECT detail FROM audit WHERE action = 'plan_stores_deleted'");
     assert_eq!(audit.len(), 1);
     let detail: Value = serde_json::from_str(&audit[0]).unwrap();

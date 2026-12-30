@@ -66,6 +66,7 @@ use crate::secret::{
     TokenHash, is_connect_id, new_account_token, parse_account_token, same_bytes, token_hash,
 };
 use crate::server::auth::Need;
+use crate::server::backups::{self, History};
 use crate::server::connect::{PrefixLimiter, UNKNOWN_PREFIX, checked_prefix};
 use crate::server::entitlement::{
     Claims, Entitlement, EntitlementSigner, PUBLISH_LEAD_SECS, PublishedKey,
@@ -333,6 +334,12 @@ pub enum AccountEndpoint {
     VaultList,
     StoreDeviceAdd(TeamId),
     VaultDelete(TeamId),
+    /// `GET /v1/account/backups` and below (section 17, `server::backups`).
+    BackupVaults,
+    BackupVersions(String),
+    /// A version of a vault: its bytes. `http` streams them.
+    BackupDownload(String, String),
+    BackupsDelete(String),
     Entitlement,
     /// `POST /v1/account/list` and `/v1/account/peers/…` (section 16, `server::peers`).
     Peers(crate::server::peers::PeerEndpoint),
@@ -430,6 +437,20 @@ pub fn route(method: &str, path: &str) -> RelayResult<(Need, AccountEndpoint)> {
             let team = TeamId::parse(team).ok_or_else(not_found)?;
             pick(vec![("DELETE", Need::Account, VaultDelete(team))])
         }
+        ["v1", "account", "backups"] => pick(vec![("GET", Need::Account, BackupVaults)]),
+        ["v1", "account", "backups", vault] if valid_vault_id(vault) => pick(vec![
+            ("GET", Need::Account, BackupVersions((*vault).to_string())),
+            ("DELETE", Need::Account, BackupsDelete((*vault).to_string())),
+        ]),
+        ["v1", "account", "backups", vault, id]
+            if valid_vault_id(vault) && is_connect_id(id, "bak_") =>
+        {
+            pick(vec![(
+                "GET",
+                Need::Account,
+                BackupDownload((*vault).to_string(), (*id).to_string()),
+            )])
+        }
         _ => Err(not_found()),
     }
 }
@@ -482,7 +503,7 @@ pub(crate) fn busy(message: &str) -> RelayError {
 // ---- Values. ----
 
 /// A new id: `prefix` and 10 random characters of `a-z2-7`.
-fn new_id(prefix: &str) -> RelayResult<String> {
+pub(crate) fn new_id(prefix: &str) -> RelayResult<String> {
     const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut bytes = [0u8; 10];
     getrandom::fill(&mut bytes).map_err(|_| random_source())?;
@@ -837,6 +858,11 @@ pub struct Accounts {
     signer: Option<EntitlementSigner>,
     /// The time of the last pruning pass (`maintain`).
     pruned_at: AtomicU64,
+    /// One recovery at a time, from its last checks to its commit: a second one never
+    /// deletes a store that the device of the first one made.
+    recovering: Mutex<()>,
+    /// The open downloads of backup versions of each account (`backups::DownloadSlot`).
+    backup_downloads: Mutex<HashMap<String, usize>>,
 }
 
 fn random_key() -> RelayResult<hmac::Key> {
@@ -867,6 +893,8 @@ impl Accounts {
             groups: RwLock::new(Arc::new(NoGroups)),
             signer,
             pruned_at: AtomicU64::new(0),
+            recovering: Mutex::new(()),
+            backup_downloads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -884,6 +912,12 @@ impl Accounts {
     /// /v1/account/peers/{account_id}`, `POST /v1/account/peers/lists`).
     pub fn peer_reads(&self) -> &crate::server::peers::PeerCalls {
         &self.peer_reads
+    }
+
+    pub(crate) fn backup_downloads(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.backup_downloads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn recovery(&self) -> std::sync::MutexGuard<'_, RecoveryState> {
@@ -1123,6 +1157,12 @@ pub fn dispatch(
         AccountEndpoint::VaultDelete(team) => {
             no_body(body)?;
             vault_delete(hub, caller, team, now)
+        }
+        AccountEndpoint::BackupVaults => backups::vaults(hub, caller, now),
+        AccountEndpoint::BackupVersions(vault) => backups::versions(hub, caller, vault, now),
+        AccountEndpoint::BackupsDelete(vault) => {
+            no_body(body)?;
+            backups::delete(hub, caller, vault, now)
         }
         AccountEndpoint::Entitlement => entitlement(hub, caller, now),
         AccountEndpoint::Plan => to_value(&hub.accounts.plans().plan(
@@ -1989,7 +2029,7 @@ fn delete_account(hub: &Hub, caller: &AccountCaller, now: u64) -> RelayResult<Va
         hub.accounts
             .plans()
             .cancel_for_deletion(&hub.directory.store, &caller.account, now)?;
-    let deleted_stores = delete_stores_of(hub, &caller.account, now)?;
+    let deleted_stores = delete_stores_of(hub, &caller.account, History::Delete, now)?;
     let removals = hub.directory.store.tx(|tx| {
         // Its devices leave the stores of other accounts in this transaction.
         let removals = leave_other_stores(tx, &caller.account, now)?;
@@ -2903,7 +2943,7 @@ fn store_device_add(
 }
 
 /// `DELETE /v1/account/vaults/{team_id}`: a device in the store, of the account that made
-/// it, deletes it with its snapshots.
+/// it, deletes it with its snapshots and the backup versions of its vault.
 fn vault_delete(hub: &Hub, caller: &AccountCaller, team: &TeamId, now: u64) -> RelayResult<Value> {
     let (owner, member) = hub
         .directory
@@ -2914,21 +2954,30 @@ fn vault_delete(hub: &Hub, caller: &AccountCaller, team: &TeamId, now: u64) -> R
             "Only a device in the vault store, of the account that made it, deletes it.",
         ));
     }
-    hub.delete_vault_store(team, &actor(&caller.account), now)?;
+    hub.delete_vault_store(team, &actor(&caller.account), History::Delete, now)?;
     to_value(&VaultStoreDeleted {
         team_id: team.clone(),
     })
 }
 
 /// Deletes every vault store that `account` made (also the billing maintenance pass, at
-/// the deletion day of an ended plan). Returns how many.
-pub(crate) fn delete_stores_of(hub: &Hub, account: &str, now: u64) -> RelayResult<u64> {
+/// the deletion day of an ended plan). Returns how many. With `History::Delete` every
+/// backup version of the account goes too, also of vaults without a store.
+pub(crate) fn delete_stores_of(
+    hub: &Hub,
+    account: &str,
+    history: History,
+    now: u64,
+) -> RelayResult<u64> {
     let stores = hub
         .directory
         .store
         .with(|conn| owned_stores(conn, account))?;
     for team in &stores {
-        hub.delete_vault_store(team, &actor(account), now)?;
+        hub.delete_vault_store(team, &actor(account), history, now)?;
+    }
+    if history == History::Delete {
+        backups::delete_account(hub, account)?;
     }
     Ok(stores.len() as u64)
 }
@@ -2996,8 +3045,9 @@ fn earlier_recovery(
 /// tables of `MAX_RECOVERY_ENTRIES` each (503 when full); an unknown id verifies its
 /// signature with a stand-in key, so both do the same work. The new device is the account's new
 /// root and starts a new device list, every vault store of the account is deleted (a new
-/// device list cannot verify the old heads), the recovery key is replaced, the
-/// subscription stays. The same body again within `RECOVER_RETRY_SECS` answers the same
+/// device list cannot verify the old heads) and its backup versions stay
+/// (`server::backups`), the recovery key is replaced, the subscription stays. The same
+/// body again within `RECOVER_RETRY_SECS` answers the same
 /// result.
 fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> RelayResult<Value> {
     let wrong = || forbidden("The recovery key did not sign this for this account.");
@@ -3091,7 +3141,40 @@ fn recover(hub: &Hub, request: &AccountRecover, prefix: &str, now: u64) -> Relay
             "This key is or was a device of an account. Make a new key.",
         ));
     }
-    let deleted_stores = delete_stores_of(hub, &request.account_id, now)?;
+    // One recovery at a time from here. Another one may have won while this one waited: the
+    // same body gets its answer, and any other changes nothing, before a store is deleted.
+    let _recovering = hub
+        .accounts
+        .recovering
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(earlier) = hub
+        .directory
+        .store
+        .with(|conn| earlier_recovery(conn, &request.account_id, &hash, now))?
+    {
+        return to_value(&earlier);
+    }
+    let still = hub.directory.store.with(|conn| {
+        let key: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT recovery_key FROM account WHERE id = ?1",
+                params![request.account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db)?;
+        Ok(key.as_deref() == Some(recovery_key.as_slice())
+            && live_devices(conn, &request.account_id)? == 0)
+    })?;
+    if !still {
+        return Err(wrong());
+    }
+    // The vaults outlive their stores: the current version of each store is a checked backup
+    // version before the first store goes. A failure stops the recovery with nothing
+    // deleted, and the same code works again.
+    backups::preserve(hub, &request.account_id)?;
+    let deleted_stores = delete_stores_of(hub, &request.account_id, History::Keep, now)?;
     let device = hub.directory.store.tx(|tx| {
         // Again under the lock: another recovery may have won the race, with the same
         // recovery key or after it was replaced.
@@ -3362,7 +3445,8 @@ fn well_known(hub: &Hub) -> RelayResult<Value> {
 /// The account part of the relay's maintenance pass (`http::maintain`): the removals
 /// from vault stores that wait (`Hub::retry_store_removals`) at every pass; at most once
 /// in `MAINTENANCE_SECS`, links (and their joins) more than `LINK_KEEP_SECS` past their
-/// end and the relay audit rows of accounts older than `ACCOUNT_AUDIT_RETENTION_SECS`.
+/// end, the relay audit rows of accounts older than `ACCOUNT_AUDIT_RETENTION_SECS`, and the
+/// pass of the backup versions (`backups::maintain`).
 pub fn maintain(hub: &Hub, now: u64) {
     if let Err(error) = hub.retry_store_removals(now) {
         eprintln!(
@@ -3378,6 +3462,12 @@ pub fn maintain(hub: &Hub, now: u64) {
     if let Err(error) = prune(hub, now) {
         eprintln!(
             "apassy-relay: the account maintenance pass failed: {}",
+            error.message
+        );
+    }
+    if let Err(error) = backups::maintain(hub, now) {
+        eprintln!(
+            "apassy-relay: the pass of the backup versions failed: {}",
             error.message
         );
     }
@@ -3597,6 +3687,38 @@ mod tests {
             route("GET", "/v1/account/nope").unwrap_err().code,
             codes::NOT_FOUND
         );
+        let vault = "0f3c2a10-5b7e-4d9a-8c21-6f0e4b1d9a77";
+        assert_eq!(
+            route(
+                "GET",
+                &format!("/v1/account/backups/{vault}/bak_abcdefgh23")
+            )
+            .unwrap(),
+            (
+                Need::Account,
+                AccountEndpoint::BackupDownload(vault.into(), "bak_abcdefgh23".into())
+            )
+        );
+        for (method, path, code) in [
+            (
+                "POST",
+                "/v1/account/backups".to_string(),
+                codes::METHOD_NOT_ALLOWED,
+            ),
+            ("GET", "/v1/account/backups/x".to_string(), codes::NOT_FOUND),
+            (
+                "GET",
+                format!("/v1/account/backups/{vault}/1"),
+                codes::NOT_FOUND,
+            ),
+            (
+                "DELETE",
+                format!("/v1/account/backups/{vault}/bak_abcdefgh23"),
+                codes::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            assert_eq!(route(method, &path).unwrap_err().code, code, "{path}");
+        }
         assert_eq!(route("GET", WELL_KNOWN_PATH).unwrap().0, Need::Edge);
         assert!(is_account_path("/v1/account/vaults"));
         assert!(!is_account_path("/v1/accounts"));

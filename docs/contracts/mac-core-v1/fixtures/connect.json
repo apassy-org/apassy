@@ -227,6 +227,102 @@
     "request": {"op": "account_cancel", "attempt": 1},
     "response": {"ok": true, "result": {}}
   },
+  "backups_ready": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": null, "restore": null}}
+  },
+  "backups_locked": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "locked", "load": null, "restore": null}}
+  },
+  "backups_signed_out": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "signed_out", "load": null, "restore": null}}
+  },
+  "backups_vaults_working": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 1, "step": "working", "vaults": null, "history": null, "error": null}, "restore": null}}
+  },
+  "backups_vaults_done": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 1, "step": "done", "vaults": [{"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "name": "Personal", "versions": 2, "bytes": 3072, "newest_at": 1764875000}, {"vault_id": "8c61d0e4-2f95-4b7a-b3d8-51a7c9e0f642", "name": "Work", "versions": 1, "bytes": 1024, "newest_at": 1764702200}], "history": null, "error": null}, "restore": null}}
+  },
+  "backups": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 1, "step": "done", "vaults": [], "history": null, "error": null}, "restore": null}}
+  },
+  "backups_vaults_failed": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 1, "step": "failed", "vaults": null, "history": null, "error": {"code": "plan_required", "text": "Backups need an Apassy Connect plan."}}, "restore": null}}
+  },
+  "backups_versions_done": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": null}}
+  },
+  "backups_restore_downloading": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "downloading", "restored": null, "error": null}}}
+  },
+  "backups_restore_passphrase": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "passphrase", "restored": null, "error": null}}}
+  },
+  "backups_restore_opening": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "opening", "restored": null, "error": null}}}
+  },
+  "backups_restore_wrong_passphrase": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "passphrase", "restored": null, "error": {"code": "wrong_passphrase", "text": "The passphrase does not open this backup. Use the passphrase that the vault had then."}}}}
+  },
+  "backups_restore_done": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "done", "restored": {"id": "0123456789abcdef0123456789abcdef", "name": "Personal (restored)"}, "error": null}}}
+  },
+  "backups_restore_failed": {
+    "request": {"op": "backups"},
+    "response": {"ok": true, "result": {"state": "ready", "load": {"attempt": 2, "step": "done", "vaults": null, "history": {"vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "versions": [{"backup_id": "bak_bbbbbbbbbb", "name": "Personal", "size": 2048, "pushed_at": 1764875000}, {"backup_id": "bak_aaaaaaaaaa", "name": "Personal", "size": 1024, "pushed_at": 1764788600}], "refused": 1}, "error": null}, "restore": {"attempt": 3, "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa", "step": "failed", "restored": null, "error": {"code": "damaged", "text": "This backup is damaged. Nothing was restored. Choose another one."}}}}
+  },
+  "backup_vaults": {
+    "request": {"op": "backup_vaults"},
+    "response": {"ok": true, "result": {"attempt": 1}}
+  },
+  "backup_versions": {
+    "request": {"op": "backup_versions", "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23"},
+    "response": {"ok": true, "result": {"attempt": 2}}
+  },
+  "backup_restore": {
+    "request": {"op": "backup_restore", "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa"},
+    "response": {"ok": true, "result": {"attempt": 3}}
+  },
+  "backup_open": {
+    "request": {"op": "backup_open", "attempt": 3, "passphrase": "synthetic fixture only"},
+    "response": {"ok": true, "result": {}}
+  },
+  "backup_cancel": {
+    "request": {"op": "backup_cancel", "attempt": 3},
+    "response": {"ok": true, "result": {"restored": null}}
+  },
+  "backup_cancel_too_late": {
+    "request": {"op": "backup_cancel", "attempt": 3},
+    "response": {"ok": true, "result": {"restored": {"id": "0123456789abcdef0123456789abcdef", "name": "Personal (restored)"}}}
+  },
+  "backup_error_locked": {
+    "request": {"op": "backup_vaults"},
+    "response": {"ok": false, "error": {"code": "locked", "message": "Unlock a vault first."}}
+  },
+  "backup_error_signed_out": {
+    "request": {"op": "backup_versions", "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23"},
+    "response": {"ok": false, "error": {"code": "signed_out", "message": "This Mac could not open the account key."}}
+  },
+  "backup_error_busy": {
+    "request": {"op": "backup_restore", "vault_id": "3f2a9c10-7b4e-4d21-9a6c-0e5d8b7f1a23", "backup_id": "bak_aaaaaaaaaa"},
+    "response": {"ok": false, "error": {"code": "busy", "message": "A backup operation is in progress."}}
+  },
+  "backup_error_not_found": {
+    "request": {"op": "backup_open", "attempt": 3, "passphrase": "synthetic fixture only"},
+    "response": {"ok": false, "error": {"code": "not_found", "message": "This backup operation is no longer available."}}
+  },
   "error_busy": {
     "request": {"op": "account_create", "name": "Test Account", "device": "Test Mac"},
     "response": {"ok": false, "error": {"code": "busy", "message": "Example error."}}
