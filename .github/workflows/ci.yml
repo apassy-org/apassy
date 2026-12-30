@@ -59,6 +59,11 @@ concurrency:
 # test-build-macos ends before the test groups start, so it uses one of their places. In a
 # manual run with iPhone UI tests, two ios-ui jobs follow ios-build, so the two test groups
 # then share one place. Never put a third job in a group: GitHub cancels a second waiting job.
+#
+# The three macOS jobs of a pull request of this repository start on Blacksmith. Forks, main
+# and manual runs stay on GitHub. The free plan has about 150 Mac minutes a month, and after the
+# spend limit Blacksmith fails new jobs before their first step. So each rerun uses GitHub:
+# "Re-run failed jobs" is then enough. Never move release.yml: it has the signing secrets.
 jobs:
   reuse-pr:
     runs-on: ubuntu-24.04
@@ -226,7 +231,10 @@ jobs:
       always() && !cancelled() && !github.event.pull_request.draft &&
       (github.event_name != 'pull_request' || needs.reuse-pr.outputs.rust-changed != 'false' ||
       needs.reuse-pr.outputs.macos-changed != 'false')
-    runs-on: macos-15
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     timeout-minutes: 90
     # See extension-browser.
     concurrency:
@@ -326,7 +334,10 @@ jobs:
     if: >-
       always() && !cancelled() &&
       (github.event_name != 'pull_request' || needs.reuse-pr.outputs.mac-app-changed != 'false')
-    runs-on: macos-26
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 45
     # One after the other with release-binaries: see the limit above `jobs`.
     concurrency:
@@ -467,7 +478,10 @@ jobs:
     if: >-
       always() && !cancelled() &&
       (github.event_name != 'pull_request' || needs.reuse-pr.outputs.ios-app-changed != 'false')
-    runs-on: macos-26
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      'blacksmith-6vcpu-macos-26' || 'macos-26' }}
     timeout-minutes: 65
     outputs:
       # The UI tests are compiled for one mode, so ios-ui and ios-app must use the same.
