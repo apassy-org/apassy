@@ -37,3 +37,38 @@ page names a seller by itself. They do **not** prove that anything compiles, loo
   Review finds that not "easily accessible" (5.1.1(i)), add one quiet link to the welcome.
 - The policy names no end date for the event log of the relay and for the backup copy off the server.
 - `/pricing` still has the section "Until Connect starts", while Connect is on sale.
+
+# A vault made on the iPhone
+
+Date: 2026-12-30. For the change "Create a Vault", "Save to iCloud Drive", and the safe deletion of an only copy
+([the design](../../design/iphone-own-vault.md)). All of it ran on a Mac, with synthetic vaults in temporary folders.
+
+## What the tests prove
+
+| Tests | They prove |
+| --- | --- |
+| `cargo test -p apassy-core --test local_vault_flow` | After a stop at each named step of a creation or a removal, the next start has either the whole vault or none of it, and no file is left over. A file that is not Apassy's own stays. A lock during a creation wins before the commit. A creation, or a failed one, keeps the open session. A copy with another vault or another key is refused. A Mac vault opens the first copy, and an attach merges the changes of both sides and keeps a conflict copy. |
+| `ICloudFirstCopyTests` (`swift test` of `ios/ApassyVaultKit`) | In a **local folder**: the copy is a new file and never replaces one, also when another file takes the name at the last moment. A name that is taken goes to the next name. After a failure right behind the write, a new start of the service continues the same copy and makes no second file. A second device opens it, and changes then go both ways. Only the explicit call deletes an only copy. |
+| `CreateVaultTests` (`swift test` of `ios/ApassyCompanion/ModelTests`) | The models, without screens: the rules of the form, the steps from the creation to the first login, "Not now" for each choice, cancel and background, and that a deletion needs a new owner check, and ends the time in which an earlier Face ID counts. |
+
+Results of 2026-12-30: `apassy-core` 317 of 317, with each test of `connect_dial` in its own process, as in CI.
+`ModelTests` 780 of 780. `ApassyVaultKit` 312 of 314, without `CoreMultiVaultQuestionsTests`. The two failures are in
+tests and settings that this change does not touch: `CoreSmokeTests` expects schema 34 and the core has a newer one, and
+`AutoFillIsolationTests` refuses a `Sources` path that `project.yml` has. The app with its extensions and the watch app
+compiles for the Simulator without signing. Nobody has started it.
+
+A stop in the core tests is a process that ends itself at a step. It is not a loss of power: that the storage keeps what `fsync`
+confirmed is not tested.
+
+## Open until an iPhone runs it
+
+| # | Check | Where |
+| --- | --- | --- |
+| 1 | The new screens look right in light and dark, with the largest text, and with VoiceOver | Simulator, iPhone |
+| 2 | Face ID and AutoFill for a vault made here | iPhone |
+| 3 | The folder choice of iOS gives a bookmark that still works after a restart, also at the top level of iCloud Drive | iPhone |
+| 4 | The new file reaches iCloud and opens on a Mac. The app does not say that an upload finished, because it cannot know it | iPhone, Mac |
+| 5 | A folder outside iCloud Drive gets its own message | iPhone |
+| 6 | The UI tests, with the changed welcome | CI with `ios_ui` |
+
+The steps are in [ios/README.md](../../../ios/README.md), "Check a vault made on the iPhone".

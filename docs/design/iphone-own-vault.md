@@ -1,8 +1,9 @@
 # A vault made on the iPhone, without a Mac
 
-Date: 2026-12-30. Status: **PROPOSAL for the owner. Nothing of it is built.** It answers App Review
+Date: 2026-12-30. Status: **stages 1 and 2 are built locally, not released and not tried on an iPhone** (section 8
+says what is open). Sections 1 to 7 are the proposal as the owner approved it for a local build. It answers App Review
 Guideline 4.2.3(i) ("Your app should work on its own without requiring installation of another app to
-function"). Today a new owner without a Mac can only try the demo.
+function"). In the released app a new owner without a Mac can only try the demo.
 
 ## 1. What is there already
 
@@ -88,3 +89,20 @@ stage 2 would be stuck in the old app. So ship stage 1 to testers only with stag
 1. Stage 1 and 2 before the first submission (recommended), or stage 1 alone with a clear warning.
 2. The place on the welcome: "Create a Vault" as the first button (recommended for a store app), or below
    iCloud.
+
+## 8. What is built, and what is open
+
+Built on 2026-12-30 in the core, the Swift package, and the app:
+[ios-core-v1](../contracts/ios-core-v1.md) sections 5.1b, 5.2b, and 5.6 have the calls. "Create a Vault" is the first
+button of the welcome, as recommended in section 7. The tests use synthetic vaults and local folders; the
+[build checks](../store/app-store/build-checks.md) list them.
+
+Open:
+
+- **An iPhone has not run it.** The iCloud steps ran against local folders only: the folder choice of iOS, a bookmark
+  that stays valid, a file at the top level of iCloud Drive, and the upload need a device.
+- **A crash in the middle of the write** to iCloud Drive can leave a cut file. The next try takes the next name and
+  leaves the cut file there, because Apassy deletes no file that it cannot prove to be its own.
+- **Another key.** A file of the same vault under another passphrase is not attached; the app makes a second file.
+- **A forgotten passphrase** (row 6 of section 2): Settings › Security does not say yet what is lost without both.
+- **The order of section 5** still holds: the seller and the app record come before a tester gets this.
