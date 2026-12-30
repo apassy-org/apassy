@@ -21,7 +21,7 @@ use apassy::net::tls_front::{Front, FrontHandle, FrontOptions};
 use apassy::questions::access_request as access;
 use apassy::relay::membership::new_device_uuid;
 use apassy::relay::requests::{Account, publish_queue};
-use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, sign_in_message};
+use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, sha256_hex, sign_in_message};
 use apassy::vault::{MembershipPurpose, RelayMembership, TrustedDeviceKind, Vault};
 use questions_fixture::*;
 use questions_relay::{FakeGateway, QuestionsRelay, now};
@@ -100,6 +100,10 @@ fn write_account(setup: &Setup, known: &[&AccountSigner]) {
 /// The second Mac names its queue in the vault, as the vault file of that Mac does it: with its own
 /// membership in the questions team, and with no membership of the iPhone.
 fn publish(vault: &mut Vault, second: &Second, phone_key: &[u8]) {
+    publish_with(vault, second, &[(phone_key, second.phone_number)]);
+}
+
+fn publish_with(vault: &mut Vault, second: &Second, devices: &[(&[u8], u64)]) {
     let phone = vault.relay_membership(TEAM).unwrap().unwrap();
     let member = |team: &str, number, url: &str, pin: Option<&str>| RelayMembership {
         team_id: team.to_owned(),
@@ -117,7 +121,10 @@ fn publish(vault: &mut Vault, second: &Second, phone_key: &[u8]) {
         .add_relay_membership(&member(TEAM, 3, &phone.relay_url, None))
         .unwrap();
     let own = member(OWN, 1, &second.origin, Some(&second.pin));
-    let numbers = BTreeMap::from([(phone_key.to_vec(), second.phone_number)]);
+    let numbers: BTreeMap<Vec<u8>, u64> = devices
+        .iter()
+        .map(|(key, number)| (key.to_vec(), *number))
+        .collect();
     publish_queue(
         vault,
         &account(&[&second.signer]),
@@ -663,4 +670,98 @@ fn the_watch_revision_follows_the_queues() {
     assert_ne!(after, before);
     std::fs::remove_file(account_file(&setup.data)).unwrap();
     assert_eq!(revision(), Value::Null, "no account");
+}
+
+/// A watch that both Macs trust, which a code added before the switch existed. Being on says
+/// nothing about the way to a Mac: only an answer that this iPhone passed on is a contact. Off
+/// takes the watch out of both teams at once, and stays at `removing`, because no Mac said so.
+#[test]
+fn watch_registered_is_not_reachable() {
+    let (setup, second) = two_macs();
+    let phone_key = setup.relay.device_key(2);
+    let watch = DeviceKey::generate().unwrap();
+    let answer = DeviceKey::generate().unwrap();
+    // The second Mac has number 3 in the questions team.
+    setup.relay.add_device(second.key.public_key());
+    let here = setup.relay.add_device(watch.public_key());
+    let there = second.relay.add_device(watch.public_key());
+    as_the_mac(&setup, |vault| {
+        let uuid = new_device_uuid().unwrap();
+        let kind = TrustedDeviceKind::Watch;
+        let answer_key = Some(answer.public_key());
+        vault
+            .register_trusted_device(&uuid, "Test Watch", kind, watch.public_key(), answer_key)
+            .unwrap();
+        vault
+            .set_trusted_device_relay_id(&uuid, TEAM, here)
+            .unwrap();
+        let devices = [
+            (phone_key.as_slice(), second.phone_number),
+            (watch.public_key(), there),
+        ];
+        publish_with(vault, &second, &devices);
+    });
+    list(&setup);
+    let report = json!({"identity": sha256_hex(watch.public_key()), "connected": true});
+    let state = |report: &Value| {
+        let request = json!({"op": "requests_watch_state", "report": report});
+        call(&setup.core, request)
+    };
+    let shown = state(&report);
+    assert_eq!(shown["state"], "on", "{shown}");
+    assert!(shown["last_contact"].is_null(), "{shown}");
+    // Another watch, one without a key, one that says nothing, and none.
+    for other in [
+        json!({"identity": "0".repeat(64), "connected": true}),
+        json!({"identity": "", "connected": true}),
+        json!({"connected": true}),
+        Value::Null,
+    ] {
+        assert_eq!(state(&other)["state"], "off", "{other}");
+    }
+    // The owner did not turn it on here, so nothing ends it here.
+    for paired in [true, false] {
+        let seen = json!({"op": "requests_watch_seen", "paired": paired,
+                          "report": {"identity": "", "connected": false}});
+        assert_eq!(call(&setup.core, seen), json!({"ended": false}));
+    }
+
+    let forward = |path: &str, body: Option<Value>| {
+        let mut request = json!({"id": 1, "method": if body.is_some() { "POST" } else { "GET" },
+                                 "url": format!("{}{path}", second.origin), "headers": [],
+                                 "timeout_ms": 20_000, "pin": second.pin});
+        if let Some(body) = body {
+            request["body_b64u"] = json!(encode_b64u(body.to_string().as_bytes()));
+        }
+        json!({"op": "requests_forward", "request": request.to_string()})
+    };
+    call(&setup.core, forward("/v1/questions?since=0", None));
+    assert!(state(&report)["last_contact"].is_null(), "a refusal");
+    let body = json!({"team_id": OWN, "public_key": encode_b64u(watch.public_key())});
+    let before = now();
+    call(&setup.core, forward("/v1/auth/challenge", Some(body)));
+    let at = state(&report)["last_contact"].as_u64().expect("a contact");
+    assert!((before..=now()).contains(&at));
+
+    let key = state(&report)["key"].clone();
+    call(&setup.core, json!({"op": "requests_watch_off", "key": key}));
+    let gone = |relay: &QuestionsRelay, number: u64| {
+        let line = format!("DELETE /v1/devices/{number}");
+        relay.log().iter().filter(|entry| **entry == line).count()
+    };
+    assert_eq!(
+        (gone(&setup.relay, here), gone(&second.relay, there)),
+        (0, 0)
+    );
+    call(&setup.core, json!({"op": "requests_watch_leave"}));
+    assert_eq!(
+        (gone(&setup.relay, here), gone(&second.relay, there)),
+        (1, 1)
+    );
+    let shown = state(&report);
+    assert_eq!(shown["state"], "removing", "{shown}");
+    assert!(shown["last_contact"].is_null(), "{shown}");
+    call(&setup.core, json!({"op": "lock"}));
+    call(&setup.core, json!({"op": "unlock", "passphrase": PASS}));
+    assert_eq!(state(&report)["state"], "removing");
 }

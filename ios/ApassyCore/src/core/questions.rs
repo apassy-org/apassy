@@ -146,6 +146,9 @@ pub struct State {
     /// goes to them again in this process. No secret; not dropped with the contexts, so a
     /// lock and an unlock make no new call.
     ended: BTreeSet<(String, String)>,
+    /// By vault: when this iPhone passed the last answer of a Mac on to the Apple Watch
+    /// (`watch_switch.rs`). No secret, and not kept on disk.
+    watch_contacts: BTreeMap<String, u64>,
 }
 
 /// What a removed vault's team still holds of this iPhone, with the device that can take

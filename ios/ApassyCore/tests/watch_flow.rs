@@ -22,7 +22,7 @@ use apassy::relay::pairing::PairingChannel;
 use apassy::relay::requests::{
     Account, MAC_PREFIX, Offer, SignedOffer, publish_queue, publish_route, seal_for_watch,
 };
-use apassy::sync::{DeviceKey, decode_b64u, encode_b64u};
+use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, sha256_hex};
 use apassy::vault::{MembershipPurpose, RelayMembership, TrustedDevice, TrustedDeviceKind, Vault};
 use apassy_core::Core;
 use questions_fixture::*;
@@ -140,6 +140,12 @@ fn a_watch_core_refuses_every_call_but_its_own() {
         "requests_watch_cancel",
         "requests_watch_handoff",
         "requests_watch_revision",
+        "requests_watch_grant",
+        "requests_watch_on",
+        "requests_watch_off",
+        "requests_watch_leave",
+        "requests_watch_seen",
+        "requests_watch_state",
         "requests_forward",
         "no_such_call",
     ] {
@@ -503,7 +509,8 @@ fn a_watch_connects_answers_an_access_request_and_forgets_its_replica() {
     assert_eq!(
         status,
         json!({"state": "ready", "vault": {"id": vault_id, "name": "MacBook Pro"},
-               "macs": ["MacBook Pro"], "own": {"found": true, "answer_key_matches": true}})
+               "macs": ["MacBook Pro"], "own": {"found": true, "answer_key_matches": true},
+               "identity": sha256_hex(&row.sign_key)})
     );
     let other = encode_b64u(DeviceKey::generate().unwrap().public_key());
     assert_eq!(

@@ -27,6 +27,9 @@ use apassy::sync::{Forwarded, HttpError, sha256_hex};
 
 use super::*;
 
+#[path = "watch_switch.rs"]
+mod watch_switch;
+
 /// The longest offer, sealed handoff, or forwarded request text.
 const MAX_TEXT: usize = 96 * 1024;
 
@@ -228,7 +231,7 @@ impl Core {
                 let answer = self.requests_forward(request.expose())?;
                 Ok(ok(&Forwarded { answer: &answer }))
             }
-            _ => Err(CoreError::invalid("This call is not known.")),
+            _ => self.watch_switch_call(op, request),
         }
     }
 
@@ -522,6 +525,9 @@ impl Core {
             return Err(CoreError::locked());
         }
         state.context_mut(&slot, &member)?;
+        if matches!(&answer, Ok(answer) if (200..300).contains(&answer.status)) {
+            Self::note_contact(&mut state, &slot);
+        }
         drop(state);
         crate::transport::answer_json(&answer)
             .ok_or_else(|| CoreError::internal("The answer cannot be written."))

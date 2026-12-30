@@ -102,6 +102,12 @@ const ACTIVE_OPS: &[&str] = &[
     "requests_watch_ask",
     "requests_watch_cancel",
     "requests_watch_handoff",
+    "requests_watch_grant",
+    "requests_watch_on",
+    "requests_watch_off",
+    "requests_watch_leave",
+    "requests_watch_seen",
+    "requests_watch_state",
 ];
 
 /// The calls that use the relay sync, the status, or the kept passphrase of the active vault

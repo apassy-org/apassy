@@ -97,6 +97,10 @@ struct StatusView {
     macs: Vec<String>,
     /// Only while the replica is unlocked.
     own: Option<OwnView>,
+    /// The hex SHA-256 of the relay key of the replica, for the switch of the iPhone. Only while
+    /// the replica is unlocked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
 }
 
 impl StatusView {
@@ -106,6 +110,7 @@ impl StatusView {
             vault,
             macs: Vec::new(),
             own: None,
+            identity: None,
         }
     }
 }
@@ -709,6 +714,7 @@ impl Core {
                 found: own.is_some(),
                 answer_key_matches,
             }),
+            identity: own.map(|own| apassy::sync::sha256_hex(&own.sign_key)),
         })
     }
 

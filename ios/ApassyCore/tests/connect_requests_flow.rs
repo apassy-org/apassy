@@ -21,8 +21,10 @@ use apassy::connect::{
     signer_policy,
 };
 use apassy::relay::membership::{adopt_node_team, new_device_uuid};
-use apassy::relay::requests::{Account, Ask, SignedOffer, close_ask, open_asks, publish_route};
-use apassy::sync::{DeviceKey, Pin, RelayConfig, RelaySync, encode_b64u};
+use apassy::relay::requests::{
+    Account, Ask, SignedOffer, close_ask, open_asks, publish_removals, publish_route,
+};
+use apassy::sync::{DeviceKey, Pin, RelayConfig, RelaySync, decode_b64u, encode_b64u, sha256_hex};
 use apassy::vault::{MembershipPurpose, RelayMembership, TrustedDeviceKind, Vault};
 use apassy_core::Core;
 use fake_connect::{FakeConnect, StoreGuard, StoreRelay};
@@ -494,4 +496,131 @@ fn a_watch_connects_with_the_handoff_of_its_iphone() {
     let status = run(&watch, json!({"op": "watch_status", "answer_key": answer}));
     assert_eq!(status["result"]["state"], "ready", "{status}");
     assert_eq!(status["result"]["own"]["answer_key_matches"], true);
+}
+
+/// The switch of the iPhone app from off to on and back: new keys of the watch, the text for Face
+/// ID, the grant, the handoff, and the end that waits for the Mac. The Mac side of the grant is in
+/// `crates/apassy-mac-core/tests/ffi_requests.rs`.
+#[test]
+fn the_switch_turns_a_watch_on_and_off() {
+    let mut w = World::new();
+    let dir = w.dir.path().join("watch");
+    std::fs::create_dir(&dir).expect("the folder of the watch");
+    let config = json!({"data_dir": dir, "role": "watch", "device_name": WATCH,
+                        "connect_url": w._connect.url});
+    let watch = Core::new(&config.to_string()).expect("core");
+    let on_watch = |request: Value| -> Value {
+        serde_json::from_str(&watch.call(&request.to_string())).expect("json")
+    };
+    let state =
+        |w: &World, report: Value| w.call(json!({"op": "requests_watch_state", "report": report}));
+    let shown = state(&w, Value::Null);
+    assert_eq!(shown["state"], "off", "{shown}");
+    assert_eq!(shown["unavailable"], "not_on", "{shown}");
+
+    let phone_answer = key();
+    let answer_key = encode_b64u(phone_answer.public_key());
+    w.call(json!({"op": "requests_ask", "answer_key": answer_key}));
+    w.sync_to_mac();
+    let ask = w.asks().pop().expect("the ask of the iPhone");
+    w.allow(&ask);
+    w.sync_to_phone();
+    assert_eq!(w.state()["state"], "on");
+    assert!(state(&w, Value::Null)["unavailable"].is_null());
+
+    // New keys, and the exact text for Face ID.
+    let watch_answer = encode_b64u(key().public_key());
+    let fresh = || {
+        on_watch(json!({"op": "watch_forget"}));
+        let offered = on_watch(
+            json!({"op": "watch_requests_offer", "answer_key": watch_answer,
+                                      "passphrase": "synthetic-watch-replica-pass"}),
+        );
+        offered["result"]["offer"].clone()
+    };
+    let identity_of = |offer: &Value| {
+        let signed: SignedOffer = serde_json::from_str(offer.as_str().unwrap()).unwrap();
+        json!(sha256_hex(&signed.open(now()).expect("offer").sign_key))
+    };
+    let (first, offer) = (fresh(), fresh());
+    let identity = identity_of(&offer);
+    assert_ne!(identity_of(&first), identity, "every attempt is new");
+    let grant = w.call(json!({"op": "requests_watch_grant", "offer": offer}));
+    assert_eq!(grant["watch"], WATCH);
+    assert_eq!(grant["mac"], "Synthetic MacBook");
+    let message = decode_b64u(grant["message"].as_str().unwrap()).unwrap();
+    let on = |key: &DeviceKey, body: &Value| {
+        let signature = encode_b64u(&key.sign(&message).unwrap());
+        json!({"op": "requests_watch_on", "offer": offer, "body": body, "signature": signature})
+    };
+    // A refused Face ID gives no signature, and another key is not the one of this iPhone.
+    assert_eq!(w.fail(on(&key(), &grant["body"])), "invalid_input");
+    let other = grant["body"].as_str().unwrap().replace(WATCH, "Other");
+    assert_eq!(w.fail(on(&phone_answer, &json!(other))), "invalid_input");
+    assert_eq!(state(&w, Value::Null)["state"], "off");
+    w.call(on(&phone_answer, &grant["body"]));
+    let report = |connected: bool| json!({"identity": identity, "connected": connected});
+    assert_eq!(state(&w, report(false))["state"], "asking");
+    assert_eq!(
+        w.fail(json!({"op": "requests_watch_grant", "offer": offer})),
+        "already_exists"
+    );
+
+    // What a Mac writes after it took the grant.
+    w.sync_to_mac();
+    let ask = w.asks().pop().expect("the ask of the watch");
+    let uuid = new_device_uuid().expect("uuid");
+    let (sign, answer) = (&ask.offer.sign_key, ask.offer.answer_key.as_deref());
+    w.vault
+        .register_trusted_device(&uuid, WATCH, TrustedDeviceKind::Watch, sign, answer)
+        .expect("the row");
+    w.vault
+        .set_trusted_device_relay_id(&uuid, TEAM, 3)
+        .expect("the number");
+    close_ask(&mut w.vault, &ask.id).expect("close");
+    w.sync_to_phone();
+    assert_eq!(state(&w, report(false))["state"], "allowed");
+    let sealed = w.call(json!({"op": "requests_watch_handoff", "offer": offer}))["handoff"].clone();
+    let attached = on_watch(json!({"op": "watch_requests_apply", "handoff": sealed,
+                                   "answer_key": watch_answer,
+                                   "passphrase": "synthetic-watch-replica-pass"}));
+    assert_eq!(attached["ok"], true, "{attached}");
+    let status = on_watch(json!({"op": "watch_status"}))["result"].clone();
+    assert_eq!(status["identity"], identity, "{status}");
+    assert_eq!(state(&w, report(true))["state"], "on");
+    let seen = |paired: bool, report: Value| json!({"op": "requests_watch_seen", "paired": paired, "report": report});
+    assert_eq!(w.call(seen(true, report(true))), json!({"ended": false}));
+    // A version of the watch app without an identity ends nothing.
+    let older = json!({"connected": true});
+    assert_eq!(w.call(seen(true, older)), json!({"ended": false}));
+
+    // No watch is paired with the iPhone any more.
+    assert_eq!(w.call(seen(false, Value::Null)), json!({"ended": true}));
+    let shown = state(&w, report(true));
+    assert_eq!(shown["state"], "removing", "{shown}");
+    assert_eq!(shown["waits_for"], json!(["Synthetic MacBook"]));
+    w.sync_to_mac();
+    assert!(w.vault.trusted_key_removed(sign).expect("revoked"));
+    w.vault.remove_trusted_device(&uuid).expect("remove");
+    w.sync_to_phone();
+    assert_eq!(
+        state(&w, Value::Null)["state"],
+        "removing",
+        "no word of the Mac"
+    );
+    let account = Account::from(w.account.state());
+    let signer = w.account.signer().expect("signer");
+    let member = w.vault.relay_membership(TEAM).unwrap().expect("the team");
+    let gone = [sha256_hex(sign)];
+    publish_removals(&mut w.vault, &account, &signer, &member, &gone, now()).expect("the word");
+    w.sync_to_phone();
+    let shown = state(&w, report(true));
+    assert_eq!(shown["state"], "off", "{shown}");
+    assert!(shown["unavailable"].is_null(), "{shown}");
+    assert_eq!(
+        w.fail(json!({"op": "requests_watch_grant", "offer": offer})),
+        "already_exists",
+        "the keys never come back"
+    );
+    assert_ne!(identity_of(&fresh()), identity);
 }

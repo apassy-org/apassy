@@ -911,6 +911,7 @@ Added 2026-11-03. The watch answers ADR 0033 access requests with **Allow once**
 
 - `state`: `unpaired` (no replica), `connecting` (a connection waits), `locked`, `ready`, or `removed`. `removed`: the row of this watch is removed, its relay key is removed, the last relay call found the device removed (`removed`), or the open replica has no questions team. The app then offers to forget and connect again.
 - `vault` is null while `unpaired` or `connecting`. `macs` (the names of the live Mac rows) and `own` are filled only while the replica is open; else `[]` and null.
+- `identity` (added 2026-12-30; absent while the replica is locked or without the row of this watch): the hex SHA-256 of the relay key of this watch, which the app reports to the iPhone.
 - `own.found`: the replica holds the row of this watch. `own.answer_key_matches`: that row has the kind `watch` and an answer key other than its relay key, and it is `answer_key` when the call gives one.
 
 **`watch_forget`** leaves the team (best effort, with the relay key of an open replica: unlock first), then deletes the replica file, its list entry, its access guards (`request-history/access-guards-v1-<vault_id>.json`), and its history. Answers `{"state": "unpaired", "vault": null, "macs": [], "own": null}`. The app deletes its history key of that vault and the passphrase from the watch keychain.
@@ -1048,6 +1049,12 @@ Added 2026-12-27. Role `app` only. Contract: [connect-requests-v1](connect-reque
 | `requests_watch_handoff` | the same `offer` | `{"handoff": "…"}`, or `not_ready` until a Mac allowed the watch and the vault synced, or `not_allowed` when the ask ended without an allowance (a Mac refused it, or it was taken back) |
 | `requests_watch_revision` | none | `{"revision": "…"}`, or `{"revision": null}` without an account or without a watch in the vault |
 | `requests_forward` | `request`: the request text of section 2.1 | `{"answer": "…"}`: the answer text of section 2.1 |
+| `requests_watch_grant` | the `offer` of a watch with new keys | `{"body", "message", "expires_at", "watch", "mac"}`: `message` (b64u) is the exact text for the answer key of this iPhone, `watch` and `mac` are the names for the prompt. Nothing is written |
+| `requests_watch_on` | `offer`, `body` as it came, `signature` (b64u, DER) | `{}`: the ask, its grant, and the switch are in the vault. Sync next |
+| `requests_watch_off` | `key`: the one of `requests_watch_state` | `{}`: the keys of the watch are ended for good. Sync next |
+| `requests_watch_leave` | none | `{}`: this iPhone tried to take the watch that is off out of each Mac that answers |
+| `requests_watch_seen` | `paired`, and `report`: `{"identity", "connected"}` or none | `{"ended": true\|false}`: `true` when this call ended the watch of this switch. Sync next |
+| `requests_watch_state` | `report` as above, or none | `{"state", "waits_for", "name", "key", "unavailable", "last_contact"}` (below) |
 
 ```json
 {"state": "waiting", "waiting_for": "approval", "paired": false, "movable": false, "asked": true}
@@ -1072,6 +1079,23 @@ an allowance: when a Mac allowed the watch first, the owner removes the watch on
 `requests_watch_revision` is an opaque value. It changes when the account or its verified devices, the questions
 team, the question key, a device row, a switch, the route, or a queue of a Mac changes. The app then tells the
 watch to ask for `requests_watch_handoff` again. It makes no relay call, and says nothing about what changed.
+
+**The switch of the watch** ([connect-requests-v1](connect-requests-v1.md) sections 8.1 to 8.4; added 2026-12-30).
+
+- The app asks for a fresh Face ID for the signature of `message`, outside the Face ID window. The core checks the
+  signature with the answer key of its own row before it writes. Errors: `invalid_input` (another text or
+  signature), `expired`, `already_exists` (the keys are not new, or an earlier watch is not off yet), and
+  `not_enabled` (the requests of this iPhone do not come from a Mac of the account).
+- `identity` is the hex SHA-256 of the relay key of the paired watch, and `""` for a watch without keys. **No
+  field** means that the watch does not say it (an earlier version): that ends nothing, and is never `on`. Give
+  `paired` only from an activated session.
+- `state` is `off`, `asking`, `allowed`, `on`, `paused` (turned off on a Mac), `away` (another watch or none is
+  connected), `removing`, `refused`, or `removed` (by a Mac). `waits_for` has the names of the Macs that did not
+  confirm the removal. `key` is null when there is nothing to turn off.
+- `unavailable` is null, `local_vault`, `no_account`, `not_on`, `hosted`, or `self_hosted`.
+- `last_contact` is the time (seconds since 1970) of the last successful answer of a Mac that `requests_forward`
+  gave for the watch, in this process. Null: not checked. `on` says nothing about it.
+- `requests_watch_leave` makes a relay call to each Mac. Call it off the main thread.
 
 `requests_forward` blocks as long as the forwarded request. Call it off the main thread. It is for the paired Apple Watch only: the app passes the bytes between WatchConnectivity and the core. Its request holds a short-lived token of the watch: do not store or log it. A lock or a suspend while it runs ends the request at once and gives `locked`, whatever the relay answered. The answer can hold a token of the watch, so the core drops it. The relay can have applied the request already.
 
