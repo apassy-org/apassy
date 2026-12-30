@@ -50,6 +50,14 @@ pub const MIN_CONFIDENCE: f64 = 0.8;
 pub const DEFAULT_TASK_MATCH: f64 = 0.75;
 /// A "destroy" answer at or above this vetoes a command that is not known safe.
 const DESTROY_VETO: f64 = 0.9;
+/// Why the brain gave no answer to a request that does not fit its context (HTTP 422
+/// `input_too_long`). The decision log keeps it as `brain_error`.
+const INPUT_TOO_LONG: &str =
+    "the complete request does not fit the model context; the model did not decide";
+/// The note of such a question. The owner reads it on every device, and the agent reads it
+/// after a denial or a timeout, so it holds no request text.
+const TOO_LONG_NOTE: &str =
+    "The task, the command and the purpose are too long together for the automatic check.";
 /// ADR 0048: the `task_match` level of a production run with write or admin scope. A
 /// calibration can raise it, never lower it.
 pub const PRODUCTION_TASK_MATCH: f64 = 0.9;
@@ -826,10 +834,7 @@ impl BouncerClient {
                 .ok()
                 .and_then(|body| body["detail"]["code"].as_str().map(str::to_owned));
             return both(match (response.status, code.as_deref()) {
-                (422, Some("input_too_long")) => {
-                    "the complete request does not fit the model context; the model did not decide"
-                        .to_owned()
-                }
+                (422, Some("input_too_long")) => INPUT_TOO_LONG.to_owned(),
                 (401, _) => format!(
                     "the bouncer brain at {} refused the credential (status 401)",
                     note_field(&self.url)
@@ -1265,6 +1270,12 @@ fn model_step(
         note,
     };
     let BouncerVerdict::Scored { .. } = verdict else {
+        // The brain runs, so this is no outage. It is never an allowance either.
+        if matches!(verdict, BouncerVerdict::Unavailable(reason) if reason == INPUT_TOO_LONG) {
+            let mut decision = ask(None, TOO_LONG_NOTE.to_owned());
+            decision.reason = ReasonKind::RequestTooLong;
+            return decision;
+        }
         let mut decision = ask(None, verdict.summary());
         decision.reason = if matches!(verdict, BouncerVerdict::Unavailable(reason) if reason.contains("timed out"))
         {
@@ -2539,6 +2550,58 @@ mod tests {
                 "invalid response was not retried"
             );
         }
+    }
+
+    /// A request that does not fit the context is no outage: it has its own reason. The other
+    /// failures keep theirs, and none of them ever runs without the owner.
+    #[test]
+    fn a_request_that_is_too_long_asks_with_its_own_reason() {
+        use std::sync::atomic::Ordering;
+        let analysis = Analysis {
+            known_safe: true,
+            ..Analysis::default()
+        };
+        let development = [declaration(Environment::Development)];
+        let context = DecisionContext {
+            analysis: &analysis,
+            declarations: &development,
+            has_user_request: true,
+        };
+        for (status, body, expected) in [
+            (
+                422,
+                r#"{"detail":{"code":"input_too_long","message":"synthetic"}}"#,
+                ReasonKind::RequestTooLong,
+            ),
+            (
+                422,
+                r#"{"detail":{"code":"bad_request"}}"#,
+                ReasonKind::ModelUnavailable,
+            ),
+            (500, "{}", ReasonKind::ModelUnavailable),
+        ] {
+            let (url, calls, stop, server) = scripted_inference_server(vec![
+                (status, body, Some(Duration::ZERO)),
+                (200, VALID_INFERENCE, Some(Duration::ZERO)),
+            ]);
+            let verdict = BouncerClient::new(&url)
+                .expect("client")
+                .evaluate(&request(""));
+            stop.store(true, Ordering::SeqCst);
+            server.join().expect("server");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{status} {body}");
+            let decision = decide(&verdict, &context);
+            assert!(decision.ask_owner, "{status} {body}");
+            assert_eq!(decision.reason, expected, "{status} {body}");
+            assert_eq!(
+                decision.note.contains("unavailable"),
+                expected == ReasonKind::ModelUnavailable,
+                "{}",
+                decision.note
+            );
+        }
+        let late = BouncerVerdict::Unavailable("the model timed out after two attempts".into());
+        assert_eq!(decide(&late, &context).reason, ReasonKind::ModelTimeout);
     }
 
     #[test]

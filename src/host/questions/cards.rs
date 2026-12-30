@@ -13,8 +13,8 @@ use crate::broker::{SharedVault, access_once};
 use crate::node::{Node, backend::PendingConnect, connect_name};
 use crate::questions::access_request::{Action, Choice, Delivery, Environment, HostSource};
 use crate::questions::{
-    Choice as RunChoice, CredentialAnswering, RemoteCredential, RemoteQuestion, effect,
-    remote_owner_action,
+    Choice as RunChoice, CredentialAnswering, OpenedQuestion, RemoteCredential, RemoteQuestion,
+    effect, remote_owner_action,
 };
 use crate::questions::{
     envelope::connect_returns_to,
@@ -66,9 +66,18 @@ pub(super) enum Target {
 }
 
 pub(super) enum RemoteKind {
-    Run(Option<RunChoice>),
+    /// The approving answers that the card offers, the one-time answer first. Empty: neither
+    /// `approve_once` nor `approve` is valid for the question, so the card has no Allow.
+    Run(Vec<RunAnswer>),
     Credential(Vec<crate::questions::credential_request::CardField>),
     Access(Vec<Choice>, RemoteAccessAnswerState),
+}
+
+/// An approving answer to a run of another computer: what the owner sees, and the choice that
+/// this Mac signs for it.
+pub(super) struct RunAnswer {
+    pub(super) choice: RunChoice,
+    pub(super) card: CardChoice,
 }
 
 impl Inputs {
@@ -246,9 +255,9 @@ impl Target {
                 ..
             } => !choices.is_empty(),
             Self::Remote {
-                kind: RemoteKind::Run(choice),
+                kind: RemoteKind::Run(answers),
                 ..
-            } => choice.is_some(),
+            } => !answers.is_empty(),
             _ => true,
         }
     }
@@ -261,10 +270,10 @@ impl Target {
             Self::Remote {
                 device,
                 digest,
-                kind: RemoteKind::Run(Some(_)),
+                kind: RemoteKind::Run(answers),
                 automatic: true,
                 ..
-            } => Some((device.as_str(), digest.as_str())),
+            } if !answers.is_empty() => Some((device.as_str(), digest.as_str())),
             _ => None,
         }
     }
@@ -280,10 +289,10 @@ impl Target {
                 ..
             } => choices.contains(&Choice::AllowOnce),
             Self::Remote {
-                kind: RemoteKind::Run(Some(_)),
+                kind: RemoteKind::Run(answers),
                 automatic,
                 ..
-            } => *automatic,
+            } => *automatic && !answers.is_empty(),
             _ => false,
         }
     }
@@ -323,6 +332,11 @@ impl Target {
                 asker: device.clone(),
                 choice,
             }),
+            // One answer keeps the ordinary Allow Once button.
+            Self::Remote {
+                kind: RemoteKind::Run(answers),
+                ..
+            } if answers.len() > 1 => answers.iter().map(|answer| answer.card.clone()).collect(),
             _ => Vec::new(),
         }
     }
@@ -377,13 +391,13 @@ impl Target {
         {
             let allowed = proof.is_some();
             let result = match kind {
-                RemoteKind::Run(choice) => {
+                RemoteKind::Run(answers) => {
                     let answer = source.run(*id).map_err(|_| CHANGED)?;
                     if answer.question().card.digest != *digest {
                         return Err(CHANGED);
                     }
                     let choice = if allowed {
-                        choice.clone().ok_or(CHANGED)?
+                        signed_choice(answers, action)?
                     } else {
                         RunChoice::Deny
                     };
@@ -502,8 +516,11 @@ fn access_card_choices(
         .collect()
 }
 
-/// Whether an answer to an access request allows one use only.
+/// Whether an answer to an access request, or to a run of another computer, allows one use only.
 pub(super) fn allows_once(action: &OwnerAction) -> bool {
+    if let OwnerAction::AnswerRemoteQuestion { answer, .. } = action {
+        return matches!(**answer, OwnerAction::ApproveRun(_));
+    }
     matches!(
         action,
         OwnerAction::AllowAccessOnce { .. }
@@ -766,19 +783,15 @@ fn connect_card(
 }
 
 fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> LocalCard {
-    let choice = [RunChoice::ApproveOnce, RunChoice::Approve]
-        .into_iter()
-        .find(|choice| {
-            choice.valid_for(&remote.question.run.question)
-                && remote_owner_action(&remote.question, choice).is_some()
+    let answers = run_answers(&remote.question);
+    let action = answers
+        .first()
+        .map_or(OwnerAction::OpenCliSession, |answer| {
+            answer.card.action.clone()
         });
-    let action = choice
-        .as_ref()
-        .and_then(|choice| remote_owner_action(&remote.question, choice))
-        .unwrap_or(OwnerAction::OpenCliSession);
     let device = remote.asker().to_owned();
     let automatic = run_starts_automatically(
-        choice.is_some(),
+        !answers.is_empty(),
         &remote.question.card,
         &remote.question.run.question,
     );
@@ -789,7 +802,7 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
         qid: card.qid.clone(),
         digest: card.digest.clone(),
         device,
-        kind: RemoteKind::Run(choice),
+        kind: RemoteKind::Run(answers),
         automatic,
     };
     let request = remote_run_request(&card, &remote.question.run.question);
@@ -811,16 +824,121 @@ fn remote_run_card(source: AnswerSource, remote: RemoteQuestion, left: u64) -> L
     )
 }
 
+/// The choice that this Mac signs after the owner check of `action`: the answer of exactly
+/// that action, and no other.
+fn signed_choice(answers: &[RunAnswer], action: &OwnerAction) -> Result<RunChoice, &'static str> {
+    answers
+        .iter()
+        .find(|answer| answer.card.action == *action)
+        .map(|answer| answer.choice.clone())
+        .ok_or(CHANGED)
+}
+
+/// The approving answers to a run of another computer that its question offers: the one-time
+/// answer first, then the label of the credential without a confirmed environment, or the
+/// remembered answer for the project (ADR 0025, ADR 0048). The asking computer checks each
+/// signed answer against its own question again. A cloud run has only the one-time answer, and
+/// a delete is never remembered.
+fn run_answers(question: &OpenedQuestion) -> Vec<RunAnswer> {
+    use crate::broker::action_kind::ActionKind;
+
+    let info = &question.run.question;
+    let answer = |choice: RunChoice, label: String, detail: String| {
+        let action = choice
+            .valid_for(info)
+            .then(|| remote_owner_action(question, &choice))
+            .flatten()?;
+        Some(RunAnswer {
+            choice,
+            card: CardChoice {
+                label,
+                detail,
+                action,
+            },
+        })
+    };
+    let Some(once) = [RunChoice::ApproveOnce, RunChoice::Approve]
+        .into_iter()
+        .find_map(|choice| answer(choice, "Allow Once".into(), String::new()))
+    else {
+        return Vec::new();
+    };
+    let mut answers = vec![once];
+    if is_cloud_run(&question.card, info) {
+        return answers;
+    }
+    // The answer labels the first unconfirmed credential only, so the text names it.
+    if let Some(item) = info.classifiable_item() {
+        for (choice, environment) in [
+            (RunChoice::ApproveAsDevelopment, "Development"),
+            (RunChoice::ApproveAsProduction, "Production"),
+        ] {
+            answers.extend(answer(
+                choice,
+                format!("As {environment}"),
+                format!(
+                    "Marks “{}” as a {} credential.",
+                    item.name,
+                    environment.to_lowercase()
+                ),
+            ));
+        }
+    }
+    if let Some(project) = info
+        .project
+        .as_ref()
+        .filter(|_| info.action != ActionKind::Delete)
+    {
+        let place = &project.label;
+        let what = match info.action {
+            ActionKind::Read => "reading",
+            ActionKind::Change => "changes",
+            ActionKind::Deploy => "deploys",
+            ActionKind::Delete => "deletes",
+        };
+        let credentials = match info.items.as_slice() {
+            [item] => format!("“{}”", item.name),
+            _ => "these credentials".into(),
+        };
+        let project_key = project.key.clone();
+        // The answer also covers later commands without a visible host, so the text promises
+        // no more than the asking computer checks.
+        answers.extend(answer(
+            RunChoice::ApproveInProject {
+                action: info.action,
+                project_key: project_key.clone(),
+            },
+            "Always".into(),
+            format!(
+                "In {place}: {what} by every agent with {credentials}, without asking. A new host in the command still asks."
+            ),
+        ));
+        answers.extend(answer(
+            RunChoice::AllowProduction {
+                action: info.action,
+                project_key,
+            },
+            "Always".into(),
+            format!(
+                "Production in {place}: {what} by every agent with {credentials}. Apassy still checks each run."
+            ),
+        ));
+    }
+    answers
+}
+
 /// Whether the card of a run from another computer starts its owner check by itself: when
 /// the card offers Allow and the run is no cloud run (owner decision 2026-12-18, "zostaw
 /// kliknięcie tylko dla agentów z chmury"; ADR 0030). The check answers as a click on Allow
-/// would.
+/// would. A run with a credential without a confirmed environment waits for a click (owner
+/// decision 2026-12-30): a touch would allow once and label nothing, so the same question
+/// would come back. The panel of a local run has the same rule.
 fn run_starts_automatically(
     can_allow: bool,
     card: &crate::questions::envelope::Card,
     run: &crate::broker::approvals::QuestionInfo,
 ) -> bool {
-    can_allow && !is_cloud_run(card, run)
+    can_allow && !is_cloud_run(card, run) && run.classifiable_item().is_none()
 }
 
 /// A run of a cloud agent, as far as this computer can tell. A card v2 names the kind of
@@ -1083,6 +1201,285 @@ mod tests {
         let mut run = local_run;
         run.question.reason = ReasonKind::CloudAgent;
         assert!(!run_starts_automatically(true, &local, &run.question));
+        // A credential without a confirmed environment needs an answer with a label.
+        let unlabeled = remote_question(
+            &[("Token", false, false), ("New token", true, true)],
+            crate::broker::action_kind::ActionKind::Change,
+            "/tmp/shop",
+            &[crate::broker::approvals::AnswerKind::Once],
+        );
+        assert!(!run_starts_automatically(
+            true,
+            &unlabeled.card,
+            &unlabeled.run.question
+        ));
+    }
+
+    /// A question of another computer: `items` are (name, production, unconfirmed).
+    fn remote_question(
+        items: &[(&str, bool, bool)],
+        action: crate::broker::action_kind::ActionKind,
+        cwd: &str,
+        offered: &[crate::broker::approvals::AnswerKind],
+    ) -> OpenedQuestion {
+        use crate::broker::approvals::{PendingRun, QuestionInfo, QuestionItem};
+        let items: Vec<_> = items
+            .iter()
+            .zip(1..)
+            .map(|(&(name, production, unconfirmed), item_id)| QuestionItem {
+                item_id,
+                name: name.into(),
+                production,
+                unconfirmed,
+                always_ask: false,
+            })
+            .collect();
+        let run = PendingRun {
+            id: 7,
+            agent: "Synthetic agent".into(),
+            command: vec!["npm".into(), "run".into(), "report".into()],
+            cwd: cwd.into(),
+            env_names: vec!["API_TOKEN".into()],
+            purpose: "Read the report.".into(),
+            risk: String::new(),
+            user_request: "Read the report.".into(),
+            request_source: "from the agent".into(),
+            agent_request: String::new(),
+            remember: None,
+            question: QuestionInfo {
+                id: 7,
+                item_ids: items.iter().map(|item| item.item_id).collect(),
+                project: Some(crate::broker::project::Project {
+                    key: "/tmp/shop/.git".into(),
+                    label: "shop".into(),
+                    root: "/tmp/shop".into(),
+                }),
+                action,
+                production: items.iter().any(|item| item.production),
+                items,
+                valid_answers: offered.to_vec(),
+                ..QuestionInfo::default()
+            },
+        };
+        let card = crate::questions::envelope::Card::from_run("q", "mini", "Mac mini", 1, &run);
+        OpenedQuestion {
+            team_id: "team".into(),
+            record: crate::questions::client::QuestionRecord {
+                qid: "q".into(),
+                seq: 1,
+                to: "member".into(),
+                from_device_id: 1,
+                from_device_name: "Mac mini".into(),
+                key_id: "key".into(),
+                nonce: String::new(),
+                ciphertext: String::new(),
+                created_at: 1,
+                expires_at: 301,
+                state: "open".into(),
+                settled_at: None,
+                settle: None,
+            },
+            run: card.to_run().unwrap(),
+            card,
+            asker: crate::vault::TrustedDevice {
+                uuid: "mini".into(),
+                name: "Mac mini".into(),
+                kind: crate::vault::TrustedDeviceKind::Mac,
+                relay_devices: BTreeMap::new(),
+                sign_key: Vec::new(),
+                answer_key: None,
+                created_at: 1,
+                updated_at: 1,
+                updated_by: String::new(),
+            },
+        }
+    }
+
+    /// The card has each approving answer that the question of the other computer offers, the
+    /// one-time answer first, and nothing that it does not offer.
+    #[test]
+    fn a_remote_run_card_has_the_answers_that_its_question_offers() {
+        use crate::broker::action_kind::ActionKind::{self, Change, Delete, Deploy, Read};
+        use crate::broker::approvals::AnswerKind::{self, InProject, Once, Production};
+        let shop = "/tmp/shop";
+        let cloud = "(the cloud agent, not on this Mac)";
+        let known = ("Token", false, false);
+        let live = ("Live key", true, false);
+        let unknown = ("New token", true, true);
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, bool, bool)],
+            ActionKind,
+            &'a str,
+            &'a [AnswerKind],
+            &'a [&'a str],
+        );
+        let cases: &[Case] = &[
+            (
+                "only once",
+                &[known],
+                Change,
+                shop,
+                &[Once],
+                &["approve_once"],
+            ),
+            (
+                "a project answer",
+                &[known],
+                Change,
+                shop,
+                &[Once, InProject(Change)],
+                &["approve_once", "approve_in_project"],
+            ),
+            (
+                "an allowance for production",
+                &[live],
+                Deploy,
+                shop,
+                &[Once, Production(Deploy)],
+                &["approve_once", "allow_production"],
+            ),
+            (
+                "a credential without a confirmed environment",
+                &[known, unknown],
+                Change,
+                shop,
+                &[Once],
+                &[
+                    "approve_once",
+                    "approve_as_development",
+                    "approve_as_production",
+                ],
+            ),
+            (
+                "an answer for another kind of action",
+                &[known],
+                Change,
+                shop,
+                &[Once, InProject(Read)],
+                &["approve_once"],
+            ),
+            (
+                "a delete",
+                &[known],
+                Delete,
+                shop,
+                &[Once, InProject(Delete)],
+                &["approve_once"],
+            ),
+            (
+                "a cloud agent",
+                &[unknown],
+                Change,
+                cloud,
+                &[Once, InProject(Change)],
+                &["approve_once"],
+            ),
+            (
+                "no one-time answer",
+                &[unknown],
+                Change,
+                shop,
+                &[InProject(Change)],
+                &[],
+            ),
+        ];
+        for (case, items, action, cwd, offered, expected) in cases {
+            let question = remote_question(items, *action, cwd, offered);
+            let answers = run_answers(&question);
+            let kinds: Vec<_> = answers.iter().map(|answer| answer.choice.kind()).collect();
+            assert_eq!(&kinds, expected, "{case}");
+            for (index, answer) in answers.iter().enumerate() {
+                assert!(answer.choice.valid_for(&question.run.question), "{case}");
+                assert_eq!(
+                    Some(&answer.card.action),
+                    remote_owner_action(&question, &answer.choice).as_ref(),
+                    "{case}"
+                );
+                // Only the one-time answer can start by itself, and every answer needs its
+                // own fresh owner check.
+                assert_eq!(allows_once(&answer.card.action), index == 0, "{case}");
+                assert!(answer.card.action.needs_fresh_local_check(), "{case}");
+            }
+        }
+        // A label names the one credential that it changes, and a lasting answer its reach.
+        let label = run_answers(&remote_question(&[known, unknown], Change, shop, &[Once]));
+        assert_eq!(label[1].card.label, "As Development");
+        assert_eq!(
+            label[1].card.detail,
+            "Marks “New token” as a development credential."
+        );
+        let production = run_answers(&remote_question(
+            &[live],
+            Deploy,
+            shop,
+            &[Once, Production(Deploy)],
+        ));
+        assert_eq!(
+            production[1].card.detail,
+            "Production in shop: deploys by every agent with “Live key”. Apassy still checks each run."
+        );
+        let project = run_answers(&remote_question(
+            &[known],
+            Change,
+            shop,
+            &[Once, InProject(Change)],
+        ));
+        assert_eq!(project[1].card.label, "Always");
+        assert_eq!(
+            project[1].card.detail,
+            "In shop: changes by every agent with “Token”, without asking. A new host in the command still asks."
+        );
+    }
+
+    /// Allow and the automatic check mean once. A label or a lasting answer needs a click, and
+    /// this Mac signs exactly the answer of the owner check.
+    #[test]
+    fn a_remote_run_card_allows_once_unless_the_owner_picks_another_answer() {
+        use crate::broker::action_kind::ActionKind::Change;
+        use crate::broker::approvals::AnswerKind::{InProject, Once};
+        for (items, offered, count) in [
+            (("Token", false, false), &[Once][..], 0),
+            (("Token", false, false), &[Once, InProject(Change)][..], 2),
+            (("New token", true, true), &[Once][..], 3),
+        ] {
+            let question = remote_question(&[items], Change, "/tmp/shop", offered);
+            let (card, target, _) = remote_run_card(
+                AnswerSource::gone(),
+                RemoteQuestion {
+                    id: 7,
+                    question,
+                    sent: None,
+                },
+                60,
+            );
+            assert!(card.fresh && target.can_allow());
+            // A touch must not skip the label of a new credential.
+            assert_eq!(target.starts_automatically(), !items.2);
+            assert!(allows_once(&card.action));
+            let choices = target.choices();
+            assert_eq!(choices.len(), count);
+            let once: Vec<_> = choices.iter().map(|c| allows_once(&c.action)).collect();
+            assert_eq!(once.iter().filter(|once| **once).count(), count.min(1));
+            assert!(once.first().is_none_or(|once| *once));
+            let Target::Remote {
+                kind: RemoteKind::Run(answers),
+                ..
+            } = &target
+            else {
+                panic!("a run card");
+            };
+            for answer in answers {
+                assert_eq!(
+                    signed_choice(answers, &answer.card.action),
+                    Ok(answer.choice.clone())
+                );
+            }
+            assert_eq!(
+                signed_choice(answers, &OwnerAction::OpenCliSession),
+                Err(CHANGED)
+            );
+        }
     }
 
     fn draft(title: &str) -> ItemDraft {

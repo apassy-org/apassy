@@ -268,7 +268,8 @@ impl Pending {
             })
     }
 
-    /// The one-time answer among the durations of an access request.
+    /// The one-time answer among the answers of an access request or of a run of another
+    /// computer.
     fn default_choice(&self) -> Option<usize> {
         self.local.as_ref()?;
         self.choices
@@ -383,7 +384,7 @@ struct CardView {
     priority: bool,
     choices: Vec<ChoiceView>,
     /// The choice that Allow means without another selection: the one-time answer of an
-    /// access request. A list of accounts has none.
+    /// access request or of a run of another computer. A list of accounts has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     default_choice: Option<usize>,
     device: Option<String>,
@@ -1433,6 +1434,18 @@ mod tests {
         }
     }
 
+    /// The one-time answer to a run of another computer.
+    fn once() -> local::RunAnswer {
+        local::RunAnswer {
+            choice: crate::questions::Choice::ApproveOnce,
+            card: CardChoice {
+                label: "Allow Once".into(),
+                detail: String::new(),
+                action: card().action,
+            },
+        }
+    }
+
     fn proof(card: &Card) -> CardEnd {
         CardEnd::Passed(OwnerProof::issue_for_test(
             card.action.clone(),
@@ -1615,13 +1628,12 @@ mod tests {
 
     #[test]
     fn only_an_eligible_remote_run_card_starts_by_itself() {
-        use crate::questions::Choice as RunChoice;
         let (desk, _) = CardDesk::fake();
         desk.set_epoch(Some(EPOCH));
-        for (case, choice, automatic, expected) in [
-            ("eligible run", Some(RunChoice::ApproveOnce), true, true),
-            ("not eligible", Some(RunChoice::ApproveOnce), false, false),
-            ("no Allow", None, true, false),
+        for (case, answers, automatic, expected) in [
+            ("eligible run", vec![once()], true, true),
+            ("not eligible", vec![once()], false, false),
+            ("no Allow", Vec::new(), true, false),
         ] {
             let card = card();
             let pending = desk.state().insert(Pending {
@@ -1633,7 +1645,7 @@ mod tests {
                     qid: "qid".into(),
                     digest: "digest".into(),
                     device: "Mac mini".into(),
-                    kind: local::RemoteKind::Run(choice),
+                    kind: local::RemoteKind::Run(answers),
                     automatic,
                 }),
                 content: CardContent::default(),
@@ -1732,9 +1744,101 @@ mod tests {
         }
     }
 
+    /// A run of another computer with several answers: Allow and the automatic check mean once,
+    /// and a label or a lasting answer needs a click of its own.
+    #[test]
+    fn a_remote_run_with_several_answers_starts_only_with_allow_once() {
+        use crate::broker::approvals::PendingRun;
+        use crate::questions::Choice as RunChoice;
+        let run = PendingRun {
+            id: 7,
+            agent: "Synthetic agent".into(),
+            command: vec!["true".into()],
+            cwd: "/tmp/shop".into(),
+            env_names: Vec::new(),
+            purpose: String::new(),
+            risk: String::new(),
+            user_request: String::new(),
+            request_source: String::new(),
+            agent_request: String::new(),
+            remember: None,
+            question: Default::default(),
+        };
+        let answer = |choice, label: &str, action| local::RunAnswer {
+            choice,
+            card: CardChoice {
+                label: label.into(),
+                detail: String::new(),
+                action: OwnerAction::AnswerRemoteQuestion {
+                    qid: "qid".into(),
+                    asker: "Mac mini".into(),
+                    answer: Box::new(action),
+                },
+            },
+        };
+        let (desk, _) = CardDesk::fake();
+        let prompt = Arc::new(OwnerPrompt::new(Some(
+            |_: super::super::owner_prompt::OwnerPromptEvent<'_>| {},
+        )));
+        desk.attach_test_prompt(EPOCH, prompt, Arc::new(|_| {}));
+        let answers = vec![
+            answer(
+                RunChoice::ApproveOnce,
+                "Allow Once",
+                OwnerAction::ApproveRun(run.clone()),
+            ),
+            answer(
+                RunChoice::ApproveAsDevelopment,
+                "As Development",
+                OwnerAction::ClassifyRemoteRun {
+                    run,
+                    environment: crate::vault::Environment::Development,
+                },
+            ),
+        ];
+        let action = answers[0].card.action.clone();
+        let target = local::Target::Remote {
+            source: crate::questions::worker::AnswerSource::gone(),
+            id: 7,
+            qid: "qid".into(),
+            digest: "digest".into(),
+            device: "Mac mini".into(),
+            kind: local::RemoteKind::Run(answers),
+            automatic: true,
+        };
+        desk.state().insert(Pending {
+            card: Card {
+                source: "remote",
+                action,
+                fresh: true,
+                ..card()
+            },
+            choices: target.choices(),
+            local: Some(target),
+            content: CardContent::default(),
+            auto_started: AtomicBool::new(false),
+            epoch: EPOCH,
+            status: Mutex::new(Status::Waiting),
+        });
+        let snapshot = serde_json::to_value(desk.snapshot()).unwrap();
+        let shown = &snapshot["questions"][0];
+        assert_eq!(shown["choices"].as_array().unwrap().len(), 2);
+        assert_eq!(shown["default_choice"], 0);
+        assert_eq!(shown["auto_start"], true);
+        let id = shown["id"].as_u64().unwrap();
+        let allow = |choice, automatic| {
+            let gate = OwnerGate::new(Arc::new(Mutex::new(None)), None);
+            desk.answer_with_choice(gate, id, CardAnswer::Allow, choice, automatic)
+        };
+        use crate::host::questions::QuestionError;
+        assert_eq!(allow(Some(1), true), Err(QuestionError::NotOffered));
+        assert_eq!(allow(None, false), Err(QuestionError::InvalidInput));
+        assert_eq!(allow(Some(2), false), Err(QuestionError::InvalidInput));
+        assert!(allow(Some(0), true).is_ok());
+    }
+
     #[test]
     fn a_remote_run_starts_by_itself_once_also_under_a_new_qid() {
-        use crate::questions::Choice as RunChoice;
         let (desk, _) = CardDesk::fake();
         desk.set_epoch(Some(EPOCH));
         desk.state()
@@ -1750,7 +1854,7 @@ mod tests {
                     qid: qid.into(),
                     digest: digest.into(),
                     device: "Mac mini".into(),
-                    kind: local::RemoteKind::Run(Some(RunChoice::ApproveOnce)),
+                    kind: local::RemoteKind::Run(vec![once()]),
                     automatic: true,
                 }),
                 content: CardContent::default(),
@@ -1769,7 +1873,6 @@ mod tests {
 
     #[test]
     fn a_browser_card_ends_the_automatic_check_of_a_remote_card() {
-        use crate::questions::Choice as RunChoice;
         for automatic in [true, false] {
             let (desk, _) = CardDesk::fake();
             // A panel is attached, as in the app: a desk without one refuses a second card.
@@ -1786,7 +1889,7 @@ mod tests {
                     qid: "qid".into(),
                     digest: "digest".into(),
                     device: "Mac mini".into(),
-                    kind: local::RemoteKind::Run(Some(RunChoice::ApproveOnce)),
+                    kind: local::RemoteKind::Run(vec![once()]),
                     automatic: true,
                 }),
                 content: CardContent::default(),

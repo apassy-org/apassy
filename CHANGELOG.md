@@ -13,6 +13,11 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 - **Requests on Mac and iPhone:** a request now starts with what it does, for example **Read data** or **Change live data**. Below it you see the agent, the key and the host, then the agent's own words and the command. Color marks only a risk: production, deleting, a key of another project, or a command that gets the real key. The folder, the variable and the rest are in **Details**.
 - **Access requests on Mac:** Touch ID now starts by itself and allows one use. The **Once** menu has the longer durations. A request with more than four hosts still waits for you to open the list.
 - **Time left on a request:** the clock shows in the last minute only.
+- **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
+
+### Fixed
+
+- **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
 
 ### Security
 

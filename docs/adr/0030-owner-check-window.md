@@ -398,3 +398,15 @@ The request card of the native Mac app now shows the effect of a request first (
 - A cloud agent cannot post an access request: it needs a folder of the asking computer.
 - Unchanged: an account list has no first choice, mail, connect and credential cards keep their
   buttons, and a request that follows an earlier owner check waits about one second.
+
+## Amendment — 2026-12-30: a new credential waits for a click
+
+Owner decision (2026-12-30, "tak" to turning off the automatic Touch ID for a credential without
+a label), for the native Mac app:
+
+- The execution card of a run from another computer does not start its check by itself when a
+  credential of the run has no confirmed environment (`QuestionInfo::classifiable_item`). The card
+  now offers **As Development** and **As Production** beside **Once**. A touch would allow once and
+  label nothing, so the same question would come back.
+- This changes the amendment of 2026-12-18 for these runs only. Every other run that is not a
+  cloud run still starts by itself and allows once. The panel of a local run already had this rule.

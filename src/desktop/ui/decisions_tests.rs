@@ -3139,6 +3139,10 @@ fn unconfirmed_question_headlines_show_blocking_reason_before_classification() {
             "The bouncer brain didn't answer in time.",
         ),
         (
+            ReasonKind::RequestTooLong,
+            "This request is too long for the bouncer brain.",
+        ),
+        (
             ReasonKind::ModelUnsure,
             "The bouncer brain wasn't sure this run is safe.",
         ),
