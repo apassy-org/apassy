@@ -101,8 +101,8 @@ struct DevicesSettingsView: View {
 /// this iPhone could not verify (or, when the signed device list itself did not verify, the line that
 /// says so and that nothing was changed), and the one control of the account, "Forget This iPhone…"
 /// with a confirmation, which calls `connect_forget`. Leaving an account is no purchase action (plan
-/// section 6): no price, no plan choice, and no link here. After it, this iPhone can join an account
-/// again.
+/// section 6): no price, no plan choice, and no link here. The footer says that this does not delete
+/// the account, and where the owner deletes it. After it, this iPhone can join an account again.
 struct ConnectAccountSection: View {
     let status: ConnectStatus?
     var header = ConnectDevicesText.header
@@ -138,7 +138,12 @@ struct ConnectAccountSection: View {
         } header: {
             Text(verbatim: header)
         } footer: {
-            Text(verbatim: ConnectDevicesText.footer)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: ConnectDevicesText.footer)
+                if let line = ConnectDevicesText.deletionLine(status) {
+                    Text(verbatim: line).accessibilityIdentifier("devices.connectDeletion")
+                }
+            }
         }
         .confirmationDialog(ConnectDevicesText.confirmTitle, isPresented: $confirming, titleVisibility: .visible) {
             Button(ConnectDevicesText.confirmButton, role: .destructive) { forget() }

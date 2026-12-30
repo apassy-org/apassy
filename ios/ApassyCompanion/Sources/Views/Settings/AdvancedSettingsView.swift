@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Settings > Advanced: the version of the app and of the vault core, the licenses, and the demo.
+/// Settings > Advanced: the version of the app and of the vault core, the privacy policy, the support
+/// page, the licenses, and the demo.
 struct AdvancedSettingsView: View {
     @Environment(RootModel.self) private var root
 
@@ -11,6 +12,10 @@ struct AdvancedSettingsView: View {
                 if let info = root.vault?.info {
                     LabeledContent("Vault core", value: "\(info.version), schema \(info.schema)")
                 }
+                Link("Privacy Policy", destination: AppLinks.privacyPolicy)
+                    .accessibilityIdentifier("settings.privacyPolicy")
+                Link("Support", destination: AppLinks.support)
+                    .accessibilityIdentifier("settings.support")
                 NavigationLink("Licenses") { LicensesView() }
             } header: {
                 R9SectionHeader("About")

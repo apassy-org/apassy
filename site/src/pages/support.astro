@@ -1,0 +1,99 @@
+---
+// The support page: App Store Connect asks for a support URL that has an easy way to reach us (App
+// Review Guideline 1.5), and the iPhone app links it (AppLinks in ios/ApassyCompanion/Sources/Vault/
+// VaultText.swift). The address comes from lib/legal.ts, as in the imprint.
+//
+// DRAFT: the owner has not approved this page. While it is true, the page says so, stays out of search
+// results, and the footer does not link it (scripts/tests/test_app_store_links.py). To publish: set it
+// to false, set UPDATED, and add the link to the footer of layouts/Page.astro. The page must be live
+// before a build with the link goes to App Review.
+import Page from "../layouts/Page.astro";
+import OwnerFact from "../components/OwnerFact.astro";
+import { LEGAL } from "../lib/legal";
+import { REPO } from "../lib/site";
+const DRAFT = true;
+const UPDATED = "2026-12-30";
+---
+<Page
+  title="Support · apassy"
+  description="How to get help with Apassy on the Mac, iPhone, and Apple Watch."
+  noindex={DRAFT}
+>
+  <main class="container">
+    {DRAFT && <p class="draft" role="note"><strong>Draft.</strong> This page is not published yet.</p>}
+    <header class="head">
+      <p class="eyebrow">Support</p>
+      <h1>Get help with Apassy</h1>
+      <p class="lead">
+        Write to {LEGAL.email
+          ? <a href={`mailto:${LEGAL.email}`}>{LEGAL.email}</a>
+          : <OwnerFact name="email" what="contact e-mail" />}. Updated {UPDATED}.
+      </p>
+    </header>
+
+    <article class="prose">
+      <h2>What to send</h2>
+      <ul>
+        <li>What you did, what you expected, and what happened.</li>
+        <li>The version of Apassy. On the iPhone: Settings › Advanced.</li>
+        <li><strong>Never send</strong> a passphrase, a recovery code, a password, a key, or a vault file. We never ask for them.</li>
+      </ul>
+      <p>
+        You can also open an issue on <a href={`${REPO}/issues`}>GitHub</a>. Issues are public: leave out personal data.
+        Report a security problem privately, as <a href={`${REPO}/blob/main/SECURITY.md`}>SECURITY.md</a> says.
+      </p>
+
+      <h2>Common questions</h2>
+      <h3>I forgot my passphrase</h3>
+      <p>
+        We cannot reset it and we cannot open your vault. If Face ID or Touch ID still unlocks Apassy on one of your
+        devices, open the vault there and move your logins out before you remove Apassy from that device.
+      </p>
+      <h3>How do I add my iPhone?</h3>
+      <p>
+        On your Mac, open Settings › Devices and choose Add Device…. Scan the code with Apassy on the iPhone, compare the
+        safety words, and confirm on the Mac. For a vault in iCloud Drive, choose iCloud on the iPhone and pick the vault
+        file.
+      </p>
+      <h3>Requests do not reach my iPhone</h3>
+      <p>
+        Check that the Mac is awake with Apassy open. If the iPhone reaches the Mac over Tailscale, turn on Tailscale on
+        both. For notifications, check Settings › General in Apassy, and Notifications in iOS Settings.
+      </p>
+      <h3>How do I delete my Apassy Connect account?</h3>
+      <p>
+        On your Mac, open Settings › Apassy Connect and choose Delete Account…. If other people use a vault of the account,
+        remove them first. "Forget This iPhone…" on the iPhone does not delete the account. If you cannot use a Mac of the
+        account any more, write to us.
+      </p>
+      <h3>How do I remove Apassy from my iPhone?</h3>
+      <p>
+        In Apassy on the iPhone, open Settings › General and remove the vault, then delete the app. The vault stays on your
+        Macs or in iCloud Drive. If your Mac still lists the iPhone in Settings › Devices, remove it there.
+      </p>
+
+      <h2>Privacy</h2>
+      <p>The <a href="/privacy">privacy policy</a> says what Apassy does with your data and how to ask for its deletion.</p>
+    </article>
+  </main>
+</Page>
+
+<style>
+  main { max-width: 820px; padding-top: 72px; padding-bottom: 120px; }
+  .draft {
+    margin-bottom: 32px; padding: 14px 18px; border-radius: 12px; border: 1px solid color-mix(in srgb, var(--orange) 40%, transparent);
+    background: var(--orange-soft); color: var(--ink-2); font-size: 15px;
+  }
+  .draft strong { color: var(--orange); font-weight: 600; }
+  .head { padding-bottom: 36px; border-bottom: 1px solid var(--line); }
+  h1 { margin-top: 12px; font-size: clamp(40px, 6vw, 64px); font-weight: 500; letter-spacing: -0.05em; line-height: 1.02; }
+  .lead { margin-top: 16px; }
+  .lead a, .prose a { color: var(--blue); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--blue) 35%, transparent); text-underline-offset: 3px; }
+  .prose h2 { margin-top: 48px; font-size: 28px; font-weight: 500; letter-spacing: -0.03em; }
+  .prose h3 { margin-top: 28px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+  .prose p { margin-top: 14px; color: var(--muted); }
+  .prose ul { margin-top: 14px; padding-left: 0; list-style: none; display: grid; gap: 12px; }
+  .prose li { position: relative; padding-left: 22px; color: var(--muted); }
+  .prose li::before { content: ""; position: absolute; left: 4px; top: 0.7em; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
+  .prose li strong { color: var(--ink); font-weight: 600; }
+</style>

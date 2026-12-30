@@ -7,7 +7,7 @@ import { REPO } from "../lib/site";
 // docs/operations/browser.md, docs/adr/0015-automatic-updates.md,
 // docs/adr/0022-relay-sync.md, and docs/store/app-store/app-privacy.md (the App Privacy
 // answers must say the same as this page).
-const UPDATED = "2026-11-21";
+const UPDATED = "2026-12-30";
 ---
 <Page title="Privacy · apassy" description="What Apassy for the Mac, iPhone, and Apple Watch, its browser extension, its relay, and this site do with your data.">
   <main class="container">
@@ -15,7 +15,7 @@ const UPDATED = "2026-11-21";
       <p class="eyebrow">Privacy</p>
       <h1>Your secrets stay on your devices</h1>
       <p class="lead">
-        Apassy keeps your credentials on your Mac, your iPhone, and your Apple Watch. Apassy needs no account; only
+        Apassy keeps your credentials on your devices. Apassy needs no account; only
         Apassy Connect, the optional paid service, has accounts (<a href="/privacy-connect">Privacy and Apassy
         Connect</a>). There are no analytics and no ads. Your vault, your agents' requests, and your answers leave your devices only encrypted, and
         we cannot read them. Updated {UPDATED}.
@@ -28,8 +28,9 @@ const UPDATED = "2026-11-21";
         <li>Your vault is a file on your Mac, encrypted with your passphrase (SQLCipher). Apassy reads it only on this Mac.</li>
         <li>
           The vault leaves your Mac only when you choose it: a backup file that you save, or sync through a folder that you
-          pick (iCloud Drive, Dropbox, and others) or through the Apassy relay. What goes there is the encrypted vault
-          file. Nobody can read it without your passphrase.
+          pick (iCloud Drive, Dropbox, and others), through another Mac or a server of yours, through Apassy Connect, or
+          through the Apassy relay. What goes there is the encrypted vault file. Nobody can read it without your
+          passphrase.
         </li>
         <li>
           Apassy checks for updates: it reads <code>https://apassy.wyderka.cc/latest.json</code> after the start and then
@@ -52,8 +53,9 @@ const UPDATED = "2026-11-21";
       <h2>The iPhone and Apple Watch apps</h2>
       <p>
         The iPhone app opens the same encrypted vault as your Mac and fills passwords, one-time codes, and passkeys. The
-        Apple Watch app answers the requests of your agents. Neither app has accounts, ads, analytics, crash reporting, or
-        tracking.
+        Apple Watch app answers the requests of your agents. Neither app needs an account, and neither has ads, analytics,
+        crash reporting, or tracking. If you use Apassy Connect, your iPhone can join the account that you made on your
+        Mac: <a href="/privacy-connect">Privacy and Apassy Connect</a> says what Connect stores.
       </p>
       <ul>
         <li>
@@ -70,30 +72,52 @@ const UPDATED = "2026-11-21";
           the two apps on this iPhone. "Open" on a website opens it in Safari. None of this goes to us.
         </li>
         <li>
-          <strong>Where your vault goes.</strong> You choose iCloud Drive, the Apassy relay, or neither. In iCloud
-          Drive, Apple holds the encrypted vault file for you, under Apple's terms; we have no access to it. Through the
-          relay, Apassy sends the encrypted vault file and gets the copies of your other devices. Nobody can read a copy
-          without your passphrase, and the passphrase never leaves your devices.
+          <strong>Where your vault goes.</strong> You choose iCloud Drive, your own Mac or server, Apassy Connect, the
+          Apassy relay, or none of them. In iCloud Drive, Apple holds the encrypted vault file for you, under Apple's
+          terms; we have no access to it. The others get the encrypted vault file from Apassy and give it to your other
+          devices. Nobody can read a copy without your passphrase, and the passphrase never leaves your devices.
         </li>
         <li>
           <strong>Requests from your agents.</strong> When a coding agent on your Mac asks for a credential, your Mac
-          sends the request to your iPhone and your Apple Watch through the Apassy relay. The request, your answer, and
-          the list of agents of your Macs are sealed on your devices (ChaCha20-Poly1305) with a key that only your
-          devices have. The relay passes them on and cannot read them. The older Wi-Fi pairing with a Mac talks to your
+          sends the request to your iPhone and your Apple Watch: directly over your own network or Tailscale, through
+          Apassy Connect, or through the Apassy relay. The request, your answer, and the list of agents of your Macs are
+          sealed on your devices (ChaCha20-Poly1305) with a key that only your devices have. Connect and the relay pass
+          them on and cannot read them. The older Wi-Fi pairing with a Mac talks to your
           Mac on your local network only, over TLS with a pinned certificate.
         </li>
         <li>
-          <strong>Notifications.</strong> If you turn them on, iOS gives Apassy a push token. Apassy sends it to the
-          Apassy relay, so the relay can wake your iPhone when a request waits. The relay gives the token to our push
-          service (a Cloudflare Worker), which asks Apple Push Notification service to show "A question is waiting". The
-          notification has no other content: no agent, no credential, no vault. Turn notifications off in Apassy or in
-          iOS Settings; remove the iPhone on your Mac to delete the token at the relay.
+          <strong>Notifications.</strong> If you turn them on, iOS gives Apassy a push token, so your iPhone can wake
+          when a request waits. Which service gets it depends on the vault:
+          <ul>
+            <li>
+              Requests through your own Mac or server, also when they travel through Apassy Connect: Apassy gives the
+              token to our push gateway (a Cloudflare Worker). The gateway seals the token into a handle that only the
+              gateway can open, and keeps no copy of the token. Your iPhone keeps the handle and gives it to your Mac or
+              server, which sends it to the gateway when a request waits. A handle ends after 180 days at the latest. To limit misuse, the gateway
+              counts calls, by a hash of the token, the handle, and the IP address, and deletes each count after at most
+              one day.
+            </li>
+            <li>
+              Requests through the hosted Apassy relay: the relay keeps the token and gives it to our push service (a
+              Cloudflare Worker) when a request waits. An older relay on a server of yours that does not know handles gets
+              the token too.
+            </li>
+          </ul>
+          Both ask Apple Push Notification service to show "A question is waiting". The notification has no other content:
+          no agent, no credential, no vault. When you turn notifications off in Apassy, Apassy asks the relay to delete
+          the token, or your Mac or server to delete the handle. If it cannot reach them, or the vault is closed, it tries
+          again later. The gateway cannot take a handle back before it ends.
+          Turning them off only in iOS Settings stops the notifications but deletes neither. Removing the iPhone on your
+          Mac deletes them too.
         </li>
         <li>
           <strong>Apple Watch.</strong> The watch app holds no passwords. It keeps a small encrypted database with the
           keys it needs to read and answer requests, and its own keys in the watch's Secure Enclave and keychain. To
           connect it, your iPhone passes your Mac's code to the watch directly (WatchConnectivity) and does not keep it.
-          The watch then talks to the Apassy relay itself, over Wi-Fi or cellular. It registers no push token.
+          The watch then talks, over Wi-Fi or cellular, to the relay that your Mac uses for its requests: the one inside
+          Apassy on your Mac, one on your own server, or the hosted Apassy relay. The watch has a push token of its own
+          only if you turn on "Notifications on this watch". That token goes only to the push gateway, as described above.
+          With the hosted relay, the watch has no push of its own.
         </li>
       </ul>
 
@@ -123,8 +147,8 @@ const UPDATED = "2026-11-21";
           vault and to check their signatures: until you remove the device on a Mac.
         </li>
         <li>
-          <strong>Push tokens</strong> of iPhones with notifications on: until you remove the iPhone on a Mac. A token
-          that Apple refuses is no longer used.
+          <strong>Push tokens</strong> of iPhones with notifications on: until Apassy deletes the token after you turn
+          notifications off in Apassy, or you remove the iPhone on a Mac. A token that Apple refuses is no longer used.
         </li>
         <li>
           <strong>A log of events</strong> (device ids, versions, sizes, times; no item names and no content), for
@@ -204,6 +228,10 @@ const UPDATED = "2026-11-21";
         as <a href={`${REPO}/blob/main/SECURITY.md`}>SECURITY.md</a> says. The code of the apps, the extension, and the
         relay is public, so you can check each point above.
       </p>
+      <p>
+        For a question about your data, or to ask for access, correction, or deletion, write to the e-mail address in the
+        <a href="/imprint">imprint</a>. Do not put personal data in a public issue.
+      </p>
     </article>
   </main>
 </Page>
@@ -217,6 +245,7 @@ const UPDATED = "2026-11-21";
   .prose p { margin-top: 14px; color: var(--muted); }
   .prose ul { margin-top: 14px; padding-left: 0; list-style: none; display: grid; gap: 12px; }
   .prose li { position: relative; padding-left: 22px; color: var(--muted); }
+  .prose li > ul { margin-bottom: 14px; }
   .prose li::before { content: ""; position: absolute; left: 4px; top: 0.7em; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); }
   .prose li strong { color: var(--ink); font-weight: 600; }
   .prose a { color: var(--blue); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--blue) 35%, transparent); text-underline-offset: 3px; }

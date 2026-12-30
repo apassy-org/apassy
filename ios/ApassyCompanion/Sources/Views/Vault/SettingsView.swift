@@ -81,7 +81,7 @@ struct SettingsView: View {
                     }
                     NavigationLink(value: Page.advanced) {
                         SettingsGroupRow(
-                            title: "Advanced", detail: "Version, licenses, demo", symbol: "slider.horizontal.3")
+                            title: "Advanced", detail: "Version, privacy, support, demo", symbol: "slider.horizontal.3")
                     }
                 }
                 Section {
