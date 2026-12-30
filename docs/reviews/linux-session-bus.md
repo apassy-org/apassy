@@ -9,7 +9,7 @@ unknown flags.
 
 [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740) affects zbus
 before 5.19.2 and 6.10.0, and [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741)
-affects zvariant before 5.15.2, which only zbus 5 uses. One message from a peer can end
+affects zvariant before 5.15.2, which only AccessKit's zbus 5 chain uses. One message from a peer can end
 the connection, use up memory or cause a panic. The lockfile has zbus 6.10.0 for the
 observer, and zbus 5.19.2 with zvariant 5.15.2 for AccessKit. The crates.io index lists
 them as unyanked. The archive SHA-256 of zbus 6.10.0 matches the lockfile,
