@@ -4,20 +4,25 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
+
+### Fixed
+
+- **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
+
+## [0.5.31] - 2026-12-30
+
 ### Added
 
 - **Setup links for one-time codes on the Mac:** Apassy opens `otpauth://` links. Choose Apassy under **Set Up Codes In** in System Settings › General › AutoFill & Passwords, then pick the login that gets the code, or make a new one.
 
 ### Changed
 
-- **Requests on Mac and iPhone:** a request now starts with what it does, for example **Read data** or **Change live data**. Below it you see the agent, the key and the host, then the agent's own words and the command. Color marks only a risk: production, deleting, a key of another project, or a command that gets the real key. The folder, the variable and the rest are in **Details**.
+- **Requests on Mac and iPhone:** a request now starts with what it does, for example **Read data** or **Change live data**. Below it you see the agent, the key and the host, then the agent's own words and the command. Color marks only a risk: production, deleting, a key of another project, or a command that gets the real key. The folder, the variable and the rest are in **Details**. On the iPhone, this is the page that opens from the list.
 - **Access requests on Mac:** Touch ID now starts by itself and allows one use. The **Once** menu has the longer durations. A request with more than four hosts still waits for you to open the list.
-- **Time left on a request:** the clock shows in the last minute only.
-- **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
-
-### Fixed
-
-- **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
+- **Time left on a request:** the request shows a clock in its last minute only. The list on the iPhone still shows the time left for each request.
 
 ### Security
 
