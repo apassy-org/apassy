@@ -54,7 +54,7 @@ jobs:
   audit:
     needs: reuse-pr
     steps:
-      - run: python3 scripts/check_zbus.py
+      - run: python3 scripts/check-site-plans.py
       - run: cargo audit
 
   linux:
@@ -71,8 +71,8 @@ class PathTests(unittest.TestCase):
                 self.assertEqual(changes.path_changes(path), expected)
 
     def test_unrelated_files(self):
-        self.check(NONE, 'README.md', 'docs/operations/checks.md', 'scripts/check_zbus.py',
-                   '.cargo/audit.toml', 'scripts/tests/test_ci_zbus.py', 'site/src/a.astro',
+        self.check(NONE, 'README.md', 'docs/operations/checks.md', 'scripts/check-site-plans.py',
+                   '.cargo/audit.toml', 'scripts/tests/test_ci_release_workflow.py', 'site/src/a.astro',
                    'extension-tests/tests/a.mjs', f'{RELAY}/deploy/worker/src/index.ts',
                    f'{RELAY}/deploy/push-gateway/src/gateway.ts',
                    '.github/workflows/release.yml', 'mac/README.md', 'ios/README.md',
@@ -171,7 +171,7 @@ class GroupTests(unittest.TestCase):
                    'scripts/build-app.sh', '.github/actions/setup-xcodegen/action.yml',
                    '.github/actions/apple-build-cache/action.yml')
         self.check({'rust'}, '.github/workflows/release.yml', 'scripts/ci-ios-app.sh')
-        self.check(NONE, 'scripts/check_zbus.py', 'scripts/tests/test_ci_zbus.py', '.cargo/audit.toml')
+        self.check(NONE, 'scripts/check-site-plans.py', 'scripts/tests/test_ci_release_workflow.py', '.cargo/audit.toml')
 
     def test_documents(self):
         self.check(NONE, 'README.md', 'docs/adr/0001.md', 'docs/operations/checks.md', 'site/src/a.astro',
@@ -260,7 +260,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(changes.workflow_changes(text, text.replace(old, new)), expected)
 
     def test_unrelated_jobs(self):
-        self.check(NONE, 'check_zbus.py', 'check_zbus.py --strict')
+        self.check(NONE, 'check-site-plans.py', 'check-site-plans.py --strict')
         self.check(NONE, 'cargo clippy', 'cargo clippy --all-targets')
         # The first and the last line of a job, next to its neighbours.
         self.check(NONE, '  audit:\n    needs: reuse-pr\n', '  audit:\n    timeout-minutes: 5\n    needs: reuse-pr\n')
@@ -349,7 +349,7 @@ class GitTests(unittest.TestCase):
         self.write(changes.WORKFLOW, WORKFLOW)
         self.write('mac/Apassy/A.swift', 'let mac = 1\n')
         self.write(f'{APP}/Sources/Views/A.swift', 'let view = 1\n')
-        self.write('scripts/check_zbus.py', 'print(1)\n')
+        self.write('scripts/check-site-plans.py', 'print(1)\n')
         self.commit()
 
     def git(self, *args):
@@ -380,8 +380,8 @@ class GitTests(unittest.TestCase):
         """PR #295: the audit job, its script and its test start no Apple app. ci.yml starts each group."""
         self.write(changes.WORKFLOW, WORKFLOW.replace('cargo audit', 'cargo audit --deny warnings'))
         self.write('.cargo/audit.toml', '[advisories]\n')
-        self.write('scripts/check_zbus.py', 'print(2)\n')
-        self.write('scripts/tests/test_ci_zbus.py', 'print(3)\n')
+        self.write('scripts/check-site-plans.py', 'print(2)\n')
+        self.write('scripts/tests/test_ci_release_workflow.py', 'print(3)\n')
         self.commit()
         self.assertEqual(self.check(NONE, groups=GROUPS), '')
 
