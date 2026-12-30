@@ -1,6 +1,6 @@
 # iPhone vault core contract v1
 
-Date: 2026-10-07. Passkey algorithms ES384, EdDSA, and RS256, and the PRF and large blob extensions (sections 5.8, 5.9, 11; vault schema 25) added 2026-11-03. Passkeys, one-time password rules, and schema 17 (sections 5.8, 5.9, 7, 10, and 11) added 2026-10-09. Questions through the relay (section 5.10) added 2026-10-12. Gate 3 (questions: the row of an iPhone is written by the confirming Mac; removal; schema 19) 2026-10-12. Folders, adding by paste, and the options of a credential (section 5.11, and the new members of `Row` and `Detail`) added 2026-10-12 for the iPhone app v2. The questions of every vault on the iPhone (section 5.10, "Several vaults": `vault_id` and `vaults`, `questions_unlock`, the push token in every team) added 2026-10-14 (stream Q1). The agents of the Macs (section 5.12, contract relay-feed-v1) added 2026-10-14 (stream FD). The Apple Watch (the external HTTP transport in section 2.1, the role `watch` in section 3, and its calls in section 5.13; [ADR 0039](../adr/0039-apple-watch-access-requests.md)) added 2026-11-03. Apassy Connect (the account key store in section 2.2, `connect_url` in section 3, and the calls of section 5.14; plan s7 unit I1) added 2026-11-10. The transport of the relay calls and the Connect dial (section 5.15, `dial_route` and `dial_state` of `connect_status`; plan s7 unit I2) added 2026-11-10. The verified devices and the removed state of section 5.14 (connect-account-v1 sections 6 and 7.5) added 2026-11-11. `list_verified` of `connect_status` (section 5.14: whether the signed device list itself verified) added 2026-11-11. `join_again` of `connect_status` (section 5.14: an account file of an earlier version) and the sync state `waits_for_device` (section 5.5) added 2026-11-11. `recovery_changed` of `connect_status` and `connect_recovery_change_seen` (section 5.14: a new recovery code of another device, connect-account-v1 section 9.1) added 2026-11-11. `item_folder_move` (section 5.11: "Move to Folder…" leaves only the folder of the list; ADR 0047) added 2026-11-21. The error code `relay_empty` (section 4) added 2026-12-01. The ADR 0049 credential requests (`credential_requests_list`, `credential_request_prepare`, `credential_request_answer`, `credential_request_cancel_prepared`, and the error codes `credential_unavailable` and `credential_too_long`; after section 12) added 2026-12-01.
+Date: 2026-10-07. Passkey algorithms ES384, EdDSA, and RS256, and the PRF and large blob extensions (sections 5.8, 5.9, 11; vault schema 25) added 2026-11-03. Passkeys, one-time password rules, and schema 17 (sections 5.8, 5.9, 7, 10, and 11) added 2026-10-09. Questions through the relay (section 5.10) added 2026-10-12. Gate 3 (questions: the row of an iPhone is written by the confirming Mac; removal; schema 19) 2026-10-12. Folders, adding by paste, and the options of a credential (section 5.11, and the new members of `Row` and `Detail`) added 2026-10-12 for the iPhone app v2. The questions of every vault on the iPhone (section 5.10, "Several vaults": `vault_id` and `vaults`, `questions_unlock`, the push token in every team) added 2026-10-14 (stream Q1). The agents of the Macs (section 5.12, contract relay-feed-v1) added 2026-10-14 (stream FD). The Apple Watch (the external HTTP transport in section 2.1, the role `watch` in section 3, and its calls in section 5.13; [ADR 0039](../adr/0039-apple-watch-access-requests.md)) added 2026-11-03. Apassy Connect (the account key store in section 2.2, `connect_url` in section 3, and the calls of section 5.14; plan s7 unit I1) added 2026-11-10. The transport of the relay calls and the Connect dial (section 5.15, `dial_route` and `dial_state` of `connect_status`; plan s7 unit I2) added 2026-11-10. The verified devices and the removed state of section 5.14 (connect-account-v1 sections 6 and 7.5) added 2026-11-11. `list_verified` of `connect_status` (section 5.14: whether the signed device list itself verified) added 2026-11-11. `join_again` of `connect_status` (section 5.14: an account file of an earlier version) and the sync state `waits_for_device` (section 5.5) added 2026-11-11. `recovery_changed` of `connect_status` and `connect_recovery_change_seen` (section 5.14: a new recovery code of another device, connect-account-v1 section 9.1) added 2026-11-11. `item_folder_move` (section 5.11: "Move to Folder…" leaves only the folder of the list; ADR 0047) added 2026-11-21. The error code `relay_empty` (section 4) added 2026-12-01. The ADR 0049 credential requests (`credential_requests_list`, `credential_request_prepare`, `credential_request_answer`, `credential_request_cancel_prepared`, and the error codes `credential_unavailable` and `credential_too_long`; after section 12) added 2026-12-01. A vault made on the iPhone, the removal of an only copy, and the first iCloud file (sections 5.1, 5.1b, 5.2b, and 5.6; the error codes `only_copy` and `occupied`) added 2026-12-30.
 Status: experimental. This contract supports the iPhone app in [ADR 0023](../adr/0023-iphone-vault.md). The Rust side (`ios/ApassyCore`, crate `apassy-core`) and the Swift side (`ios/ApassyVaultKit`) implement it. A change to this document changes both sides in the same pull request.
 
 Status of the passkey and one-time password work (branch `feat/passkeys-totp`): the sources are in the branch. Integration, signed builds, and native device acceptance are pending. Section 12 lists what is not yet confirmed. Do not read this document as a statement that a release or a device accepted these calls.
@@ -180,6 +180,8 @@ Error codes:
 | `unsupported_algorithm` | `passkey_register`: the website lists algorithms, and ES256 (-7) is not one of them. |
 | `exists` | A passkey with this ID is in the vault already. `passkey_register` gives it when the login that gets the passkey has one. `passkey_import` counts it and does not raise it (section 5.8). `folder_create`, `folder_rename`, and `folder_move` give it when a folder in that place has the name, without regard to case (section 5.11). |
 | `bad_key` | The key of a passkey is not a P-256 PKCS #8 key. The core and the Swift wrapper define the code, but `passkey_import` counts a bad key as failed, so no call answers it now. |
+| `only_copy` | `remove_vault`: no relay and no iCloud file has the vault, and the request has no `delete_only_copy`. Nothing was changed (section 5.6; added 2026-12-30). |
+| `occupied` | `icloud_publish_attach`: the file is another vault, has another key, or cannot be read. Nothing was changed; the app takes the next free name (section 5.2b; added 2026-12-30). |
 | `internal` | A bug. The message says so. |
 
 ## 5. Calls
@@ -197,8 +199,8 @@ Error codes:
 | `suspend` | | `{}`. Closes the vault and ends the relay calls, but keeps a kept passphrase. Drops the questions of every vault, as `lock` does. The app calls it when it leaves the screen. |
 | `resume` | | `{"unlocked": bool}`. Opens the vault again with the kept passphrase. False when there is none (the app shows the lock screen). |
 | `check_passphrase` **R** | `passphrase` | `{"ok": bool}`. Checks against the vault file; changes nothing. For the owner check without Face ID. |
-| `create_local_vault` | `name`, `passphrase` | `{"vault": Vault}`. A new vault on this iPhone only, without the relay, selected and unlocked. The app offers it only in a Simulator build and in tests. |
-| `remove_vault` | `vault_id`, `force` (bool) | `{"left_relay": bool}`. Section 5.6. Drops the questions of every vault, as `lock` does (section 5.10). |
+| `create_local_vault` | `name`, `passphrase` | `{"vault": Vault}`. A new vault on this iPhone only, without the relay, selected and unlocked. The name has 1 to 40 characters and no control character (trimmed first), the passphrase at least 12 bytes. Section 5.1b. |
+| `remove_vault` | `vault_id`, `force` (bool), `delete_only_copy` (bool, default false) | `{"left_relay": bool, "files_left": true}`; `files_left` only when it is true. Section 5.6. Drops the questions of every vault, as `lock` does (section 5.10). |
 
 `Vault`: `{"id": "<vault_id>", "name": "Personal", "relay_url": "https://…" or null, "team_id": "t_…" or null, "device_id": 3 or null, "added_at": 1791200000}`.
 
@@ -226,6 +228,15 @@ A vault that is not on this iPhone is `no_vault`. `lock`, `suspend`, `select`, `
 - Other calls ignore it. `ITEM_OPS` and `ACTIVE_OPS` in the source are the lists.
 
 An app that can open more than one vault MUST send `in_vault` with each item call.
+
+### 5.1b A new vault file and the list (added 2026-12-30)
+
+The source is `ios/ApassyCore/src/core/local_vault.rs`. `create_local_vault` and `icloud_import` make the file under a private name, close it, and give it its final name with an exclusive link. They open it there and then write `phone.json`. That write is the commit.
+
+- **An error before the commit** changes nothing: the open vault stays open and selected, with its kept passphrase, the vaults beside it, the questions, the relay, and a waiting iCloud sync. No file stays.
+- **An error after the rename of `phone.json`** (the folder did not confirm it) is no failure. The core reads the list again. If it names the vault, the call succeeds. If the list cannot be read, the call fails with `io`, and the vault file and its marker stay for the next start.
+- **A `lock` or a `suspend`** that starts before the commit ends the call with `cancelled`.
+- **Markers.** `sync/icloud-import-<id>.json` (a new file) and `sync/remove-<id>.json` (a removal) name one file by vault ID, device, and inode. At start, the app removes a file that a marker names and the list does not. It never removes another file under the same name. A marker stays while its file cannot go.
 
 ### 5.2 Joining a vault (contract relay-sync-v1, section 7.2)
 
@@ -261,6 +272,20 @@ These calls require the `app` role. The core never receives an external provider
 Swift resolves a security-scoped bookmark, coordinates a read, and copies the encrypted file to private staging. It calls prepare off the main thread. Under coordinated write access, it compares the current provider hash with `input_sha256`. On a mismatch, it retries from a fresh snapshot. Otherwise, it checks `output_sha256`, publishes atomically when needed, and completes the transaction. Failed publication must not produce a successful sync status.
 
 Swift refuses unresolved provider conflict versions before publication. It keeps the local vault usable when the file is offline, missing, or inaccessible. A new file selection must pass the core's vault identity check before it replaces the bookmark. The AutoFill extension uses the local vault only.
+
+### 5.2b The first iCloud file of a vault (added 2026-12-30)
+
+For the selected, unlocked vault without a relay and without iCloud (`invalid_input` else). The rules for paths are those of section 5.2a. The vault stays a local one until `icloud_publish_complete`, and no call here changes its key, rolls it back, or deletes it.
+
+| Op | Parameters | Result |
+| --- | --- | --- |
+| `icloud_publish_prepare` | `vault_id`, `passphrase`, `output_path` | `{"token", "output_sha256"}`. Checks the passphrase, writes the stripped copy, opens the written file on its own, and compares the vault ID and the content (`damaged` else). |
+| `icloud_publish_attach` | `vault_id`, `input_path`, `output_path` | As `icloud_sync_prepare`, with `rekeyed` false. For a file that is there already: the same vault under the same key merges, and both sides of a conflict stay. Every other file is `occupied`. |
+| `icloud_publish_complete` | `vault_id`, `token` | `{"vault": Vault, "status": Status}`. Sets `sync_source` to `icloud` in `phone.json`. The state is `pending` when the vault changed after the preparation. |
+
+A token works once, for its operation, vault, session, and content. A new preparation, a lock, and a selection end it.
+
+Swift stores the bookmark of the folder first. Then it writes a **new** file under file coordination (`O_EXCL`), reads it back, checks the hash, stores the bookmark of the file, and completes. A taken name goes to `icloud_publish_attach`, and an `occupied` one to the next name ("Personal 2.apassy"). After a crash the owner selects "Save to iCloud Drive" again: the app finds its own file in the same folder and attaches it. "Saved to the iCloud file." is about the local file only; it does not say that iCloud uploaded it.
 
 ### 5.3 Items
 
@@ -417,6 +442,8 @@ Errors (nothing changes):
 - `merged`: the last merge that changed something, or null.
 
 ### 5.6 Removing a vault from this iPhone
+
+A vault without a relay and without an iCloud file is the only copy. Its removal needs `delete_only_copy: true`, else `only_copy`, also with `force`. The app asks for the fresh owner check first; the core does not check the owner. The removal of the entry in `phone.json` is the commit (section 5.1b): a crash before it keeps the vault, and a crash after it lets the next start delete the rest. `files_left` says that a file could not go yet.
 
 `remove_vault` with the vault unlocked removes this iPhone's device from the relay team (`DELETE /v1/devices/{id}`), then deletes the vault file, its sync state, and its entry. When this iPhone is the last device of the team, the relay keeps it (`409`): the core turns sync off and deletes the local files; the relay copy stays. Without the unlocked vault, or when the relay does not answer, it fails with `locked` or `relay_unreachable` and deletes nothing, unless `force` is true: then it deletes the local files and the device stays on the relay until a Mac removes it ("Devices…" > Remove). `left_relay` says whether the device left.
 

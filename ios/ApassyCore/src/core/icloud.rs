@@ -8,20 +8,31 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use apassy::vault::{SyncScope, Vault, VaultErrorKind};
+use apassy::vault::{MergeReport, SyncCopy, SyncScope, Vault, VaultErrorKind};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::config::{PhoneList, VaultEntry, valid_id};
-use super::sync::{Memory, Merged, StatusAnswer, VaultAnswer};
+use super::config::{PhoneList, VaultEntry, Written, valid_id};
+use super::local_vault::{Recovery, StagedVault, recover_unfinished};
+use super::sync::{Merged, Status, StatusAnswer, VaultAnswer};
 use super::wire::{Secret, ok, params};
 use super::{Core, CoreError, CoreResult, guard, now};
 
 /// Bound disk use and provider input before SQLCipher opens it.
 const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// What a token completes. One waits at a time, so a new prepare ends every earlier one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    /// A sync of a vault that has its iCloud file.
+    Sync,
+    /// The first iCloud file of a vault that is only on this iPhone.
+    Publish,
+}
+
 pub(super) struct Pending {
+    operation: Operation,
     token: String,
     vault_id: String,
     closes: u64,
@@ -62,6 +73,32 @@ struct Complete {
     token: String,
 }
 
+#[derive(Deserialize)]
+struct PublishPrepare {
+    vault_id: String,
+    output_path: PathBuf,
+    passphrase: Secret,
+}
+
+#[derive(Serialize)]
+struct PublishPrepared {
+    token: String,
+    output_sha256: String,
+}
+
+#[derive(Deserialize)]
+struct PublishAttach {
+    vault_id: String,
+    input_path: PathBuf,
+    output_path: PathBuf,
+}
+
+#[derive(Serialize)]
+struct Published<'a> {
+    vault: &'a VaultEntry,
+    status: Status,
+}
+
 /// Private temporary files disappear on every return, including an error.
 struct WorkDir(PathBuf);
 
@@ -81,77 +118,7 @@ impl Drop for WorkDir {
     }
 }
 
-/// Only a newly created vault may be removed after a failed registry commit.
-struct NewVaultFile(Option<PathBuf>);
-
-impl Drop for NewVaultFile {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.as_ref() {
-            let _ = fs::remove_file(path);
-            let _ = fs::remove_file(super::sidecar(path));
-        }
-    }
-}
-
-/// Durable proof that this import owns one exact file. Recovery never removes a
-/// registered vault or another file that later takes the same name.
-#[derive(Serialize, Deserialize)]
-struct ImportRecord {
-    id: String,
-    device: u64,
-    inode: u64,
-}
-
-struct ImportMarker {
-    path: PathBuf,
-    _lock: File,
-}
-
-impl ImportMarker {
-    fn new(data_dir: &Path, id: &str, staging: &Path) -> CoreResult<Self> {
-        let path = data_dir
-            .join("sync")
-            .join(format!("icloud-import-{id}.json"));
-        let temporary = staging.with_extension("import-marker");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|_| CoreError::io())?;
-        file.try_lock().map_err(|_| CoreError::io())?;
-        let meta = fs::metadata(staging).map_err(|_| CoreError::io())?;
-        let record = ImportRecord {
-            id: id.to_owned(),
-            device: meta.dev(),
-            inode: meta.ino(),
-        };
-        let bytes = serde_json::to_vec(&record).map_err(|_| CoreError::io())?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|_| CoreError::io())?;
-        // Publish a complete marker while its inode is already locked. Startup
-        // never sees an incomplete or temporarily unlocked active marker.
-        fs::hard_link(&temporary, &path).map_err(|_| {
-            CoreError::new("busy", "An import of this vault needs to finish first.")
-        })?;
-        let marker = Self { path, _lock: file };
-        fs::remove_file(&temporary).map_err(|_| CoreError::io())?;
-        File::open(data_dir.join("sync"))
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| CoreError::io())?;
-        Ok(marker)
-    }
-}
-
-impl Drop for ImportMarker {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn random_token() -> CoreResult<String> {
+pub(super) fn random_token() -> CoreResult<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| CoreError::io())?;
     Ok(hex(&bytes))
@@ -171,7 +138,11 @@ fn too_large() -> CoreError {
     CoreError::new("too_large", "The vault file is larger than 64 MiB.")
 }
 
-fn changed_selection() -> CoreError {
+fn occupied() -> CoreError {
+    CoreError::new("occupied", "Another file has this name.")
+}
+
+pub(super) fn changed_selection() -> CoreError {
     CoreError::new(
         "cancelled",
         "The vault selection or lock state changed. Try again.",
@@ -179,66 +150,6 @@ fn changed_selection() -> CoreError {
 }
 
 impl Core {
-    pub(super) fn clear_unfinished_icloud_imports(&self) {
-        let sync = self.paths.data_dir.join("sync");
-        let Ok(entries) = fs::read_dir(&sync) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(id) = name
-                .strip_prefix("icloud-import-")
-                .and_then(|name| name.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if !valid_id(id) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Ok(mut marker) = OpenOptions::new().read(true).write(true).open(entry.path())
-            else {
-                continue;
-            };
-            if marker.try_lock().is_err() {
-                continue;
-            }
-            let mut bytes = Vec::new();
-            if (&mut marker).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
-                let _ = fs::remove_file(entry.path());
-                continue;
-            }
-            let Ok(record) = serde_json::from_slice::<ImportRecord>(&bytes) else {
-                let _ = fs::remove_file(entry.path());
-                continue;
-            };
-            if record.id != id {
-                let _ = fs::remove_file(entry.path());
-                continue;
-            }
-            // Read after taking the marker lock. An import can commit its registry
-            // while this new Core waits for the marker.
-            let Ok(list) = PhoneList::load(&self.paths.data_dir) else {
-                continue;
-            };
-            if list.get(id).is_none() {
-                let path = self.paths.vault_file(id);
-                if fs::symlink_metadata(&path).is_ok_and(|meta| {
-                    meta.is_file()
-                        && !meta.file_type().is_symlink()
-                        && meta.dev() == record.device
-                        && meta.ino() == record.inode
-                }) {
-                    let _ = fs::remove_file(&path);
-                    let _ = fs::remove_file(super::sidecar(&path));
-                }
-            }
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-
     pub(super) fn icloud_call(&self, op: &str, request: &str) -> CoreResult<String> {
         match op {
             "icloud_import" => {
@@ -254,6 +165,22 @@ impl Core {
                 let input: Complete = params(request)?;
                 self.icloud_complete(input)?;
                 Ok(ok(&StatusAnswer {
+                    status: self.status(),
+                }))
+            }
+            "icloud_publish_prepare" => {
+                let input: PublishPrepare = params(request)?;
+                self.icloud_publish_prepare(input).map(|answer| ok(&answer))
+            }
+            "icloud_publish_attach" => {
+                let input: PublishAttach = params(request)?;
+                self.icloud_publish_attach(input).map(|answer| ok(&answer))
+            }
+            "icloud_publish_complete" => {
+                let input: Complete = params(request)?;
+                let entry = self.icloud_publish_complete(input)?;
+                Ok(ok(&Published {
+                    vault: &entry,
                     status: self.status(),
                 }))
             }
@@ -373,12 +300,9 @@ impl Core {
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
             return Err(CoreError::invalid("Type a name of 1 to 64 bytes."));
         }
-        // Capture the session under its lock, before expensive key derivations. The
-        // existing selected vault stays unchanged on every validation failure.
-        let closes = {
-            let _slot = guard(&self.vault);
-            self.closes.load(Ordering::SeqCst)
-        };
+        // The existing selected vault stays unchanged on every failure.
+        let session = self.new_vault_session();
+        recover_unfinished(&self.paths, Recovery::Running);
         let work = WorkDir::new(&self.transfer_root()?)?;
         let snapshot = work.0.join("input.apassy");
         self.take_snapshot(&input.input_path, &snapshot)?;
@@ -403,76 +327,16 @@ impl Core {
         raw.write_sync_copy(&stripped, &self.device_name)?;
         drop(raw);
 
-        // The marker records the staged file's inode before an exclusive link
-        // publishes the final name. No rename may replace an existing vault.
         let staged_file = work.0.join("phone.apassy");
-        let staged_cleanup = NewVaultFile(Some(staged_file.clone()));
+        let staged = StagedVault::new(staged_file.clone());
         let (staged_vault, _) =
             Vault::adopt_sync_copy(&stripped, &staged_file, input.passphrase.expose())?;
         drop(staged_vault);
-        let marker = ImportMarker::new(&self.paths.data_dir, &id, &staged_file)?;
-        let file = self.paths.vault_file(&id);
-        fs::hard_link(&staged_file, &file).map_err(|_| CoreError::io())?;
-        let mut cleanup = NewVaultFile(Some(file.clone()));
-        fs::remove_file(&staged_file).map_err(|_| CoreError::io())?;
-        drop(staged_cleanup);
-        // Drop the vault before removing its files if any later step fails.
-        File::open(self.paths.data_dir.join("vaults"))
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| CoreError::io())?;
-        let mut vault = Vault::open(&file)?;
-        let result = (|| {
-            vault.unlock(input.passphrase.expose())?;
-            let mut slot = guard(&self.vault);
-            if self.closes.load(Ordering::SeqCst) != closes {
-                return Err(changed_selection());
-            }
-            let entry = VaultEntry {
-                id,
-                name: name.to_owned(),
-                sync_source: Some("icloud".to_owned()),
-                relay_url: None,
-                team_id: None,
-                device_id: None,
-                added_at: now() as i64,
-                pin: None,
-                alt: Vec::new(),
-                node_name: None,
-            };
-            let mut list = guard(&self.list);
-            if list.get(&entry.id).is_some() {
-                return Err(CoreError::invalid("This vault is on this iPhone already."));
-            }
-            let mut next = list.clone();
-            next.put(entry.clone());
-            next.save(&self.paths.data_dir)?;
-            *list = next;
-            drop(list);
-            if let Some(mut previous) = slot.take() {
-                let _ = previous.lock();
-            }
-            self.closes.fetch_add(1, Ordering::SeqCst);
-            *guard(&self.kept) = None;
-            *guard(&self.icloud_pending) = None;
-            if let Some(relay) = guard(&self.relay).take() {
-                relay.forget();
-            }
-            *guard(&self.status) = Memory::default();
-            // Move the unlocked local vault into the core only after registry commit.
-            Ok((entry, slot))
-        })();
-        match result {
-            Ok((entry, mut slot)) => {
-                *slot = Some(vault);
-                cleanup.0 = None;
-                drop(marker);
-                Ok(entry)
-            }
-            Err(error) => {
-                drop(vault);
-                Err(error)
-            }
-        }
+        let entry = VaultEntry {
+            sync_source: Some("icloud".to_owned()),
+            ..VaultEntry::local(id, name)
+        };
+        self.publish_new_vault(staged, entry, input.passphrase.expose(), session)
     }
 
     fn icloud_prepare(&self, input: Prepare) -> CoreResult<Prepared> {
@@ -525,41 +389,18 @@ impl Core {
                 let mut memory = guard(&self.status);
                 memory.version = memory.version.saturating_add(1);
             }
-            let mut content = vault.sync_content(&scope)?;
-            // A snapshot of an earlier schema gets a copy of the current schema, also
-            // with the same content. The input snapshot itself never changes.
-            let write_required = content != merge.remote_content || merge.remote_outdated();
-            let output_sha256 = if write_required {
-                // Recheck the absent destination after the merge and key derivation.
-                self.transfer_path(&input.output_path, false)?;
-                let copy = vault.write_sync_copy(&output, &self.device_name)?;
-                if fs::metadata(&output).map_err(|_| CoreError::io())?.len() > MAX_SNAPSHOT_BYTES {
-                    let _ = fs::remove_file(&output);
-                    return Err(too_large());
-                }
-                content = copy.content;
-                Some(hex(&copy.sha256))
-            } else { None };
-            let token = random_token()?;
-            *guard(&self.icloud_pending) = Some(Pending {
-                token: token.clone(),
-                vault_id: input.vault_id,
-                closes: self.closes.load(Ordering::SeqCst),
-                epoch: vault.epoch(),
-                content,
-                pushed: write_required,
-                merged: Merged {
-                    inserted: merge.inserted,
-                    updated: merge.updated,
-                    deleted: merge.deleted,
-                    conflicts: merge.conflicts.len(),
-                },
-            });
+            let prepared = self.after_merge(
+                vault,
+                Operation::Sync,
+                merge,
+                input_sha256,
+                (&input.output_path, &output),
+            )?;
             let mut memory = guard(&self.status);
             memory.state = Some("pending");
             memory.message = Some("The iCloud Drive file still needs a check.".to_owned());
             memory.pushed = false;
-            Ok(Prepared { token, input_sha256, output_sha256, write_required, rekeyed })
+            Ok(Prepared { rekeyed, ..prepared })
         });
         result.map_err(|mut error| {
             error.rekeyed = rekeyed;
@@ -567,16 +408,267 @@ impl Core {
         })
     }
 
+    /// The vault holds everything of the snapshot now: write the output when the file needs
+    /// it, and keep the token of `operation`. `output` is the path of the call and its checked
+    /// form.
+    fn after_merge(
+        &self,
+        vault: &mut Vault,
+        operation: Operation,
+        merge: MergeReport,
+        input_sha256: String,
+        output: (&Path, &Path),
+    ) -> CoreResult<Prepared> {
+        let mut content = vault.sync_content(&SyncScope::vault())?;
+        // A snapshot of an earlier schema gets a copy of the current schema, also
+        // with the same content. The input snapshot itself never changes.
+        let write_required = content != merge.remote_content || merge.remote_outdated();
+        let output_sha256 = if write_required {
+            // Recheck the absent destination after the merge and key derivation.
+            self.transfer_path(output.0, false)?;
+            let copy = self.write_output(vault, output.1)?;
+            content = copy.content;
+            Some(hex(&copy.sha256))
+        } else {
+            None
+        };
+        let token = random_token()?;
+        *guard(&self.icloud_pending) = Some(Pending {
+            operation,
+            token: token.clone(),
+            vault_id: vault.sync_identity()?.vault_id,
+            closes: self.closes.load(Ordering::SeqCst),
+            epoch: vault.epoch(),
+            content,
+            pushed: write_required,
+            merged: Merged {
+                inserted: merge.inserted,
+                updated: merge.updated,
+                deleted: merge.deleted,
+                conflicts: merge.conflicts.len(),
+            },
+        });
+        Ok(Prepared {
+            token,
+            input_sha256,
+            output_sha256,
+            write_required,
+            rekeyed: false,
+        })
+    }
+
+    /// The stripped encrypted copy of `vault` at `output`, within the size limit.
+    fn write_output(&self, vault: &mut Vault, output: &Path) -> CoreResult<SyncCopy> {
+        let copy = vault.write_sync_copy(output, &self.device_name)?;
+        if fs::metadata(output).map_err(|_| CoreError::io())?.len() > MAX_SNAPSHOT_BYTES {
+            let _ = fs::remove_file(output);
+            return Err(too_large());
+        }
+        Ok(copy)
+    }
+
+    // ---- The first iCloud file of a vault that is only on this iPhone. ----
+
+    /// The selected vault is `id`, and it has no sync of any kind.
+    fn require_unpublished(&self, vault: &Vault, id: &str) -> CoreResult<()> {
+        let entry = self.selected()?;
+        if entry.id != id || !entry.is_only_copy() || vault.sync_identity()?.vault_id != id {
+            return Err(CoreError::invalid(
+                "Select a vault that is only on this iPhone.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Write the first copy, and prove that it opens alone with the passphrase and has the
+    /// vault and its content. The vault stays a local one until the completion.
+    fn icloud_publish_prepare(&self, input: PublishPrepare) -> CoreResult<PublishPrepared> {
+        let closes = self.with_vault(|vault| {
+            self.require_unpublished(vault, &input.vault_id)?;
+            *guard(&self.icloud_pending) = None;
+            Ok(self.closes.load(Ordering::SeqCst))
+        })?;
+        let passphrase = input.passphrase.expose();
+        Vault::verify_passphrase_at(&self.paths.vault_file(&input.vault_id), passphrase).map_err(
+            |error| match error.kind() {
+                VaultErrorKind::InvalidInput => VaultErrorKind::WrongKeyOrCorrupt.into(),
+                kind => CoreError::from(kind),
+            },
+        )?;
+        let work = WorkDir::new(&self.transfer_root()?)?;
+        let output = self.transfer_path(&input.output_path, false)?;
+        let (copy, epoch) = self.with_vault_mut(|vault| {
+            if self.closes.load(Ordering::SeqCst) != closes {
+                return Err(changed_selection());
+            }
+            self.require_unpublished(vault, &input.vault_id)?;
+            Ok((self.write_output(vault, &output)?, vault.epoch()))
+        })?;
+        let checked = {
+            // A lock and a suspend wait for this file too.
+            let _opening = guard(&self.opening);
+            Vault::adopt_sync_copy(&output, &work.0.join("check.apassy"), passphrase)
+                .map(|(_, adopted)| adopted)
+        };
+        let whole = checked.is_ok_and(|adopted| {
+            adopted.identity.vault_id == input.vault_id && adopted.content == copy.content
+        });
+        if !whole {
+            let _ = fs::remove_file(&output);
+            return Err(CoreError::new(
+                "damaged",
+                "The encrypted copy did not pass its check.",
+            ));
+        }
+        let token = random_token()?;
+        self.with_vault(|vault| {
+            if self.closes.load(Ordering::SeqCst) != closes || vault.epoch() != epoch {
+                return Err(changed_selection());
+            }
+            *guard(&self.icloud_pending) = Some(Pending {
+                operation: Operation::Publish,
+                token: token.clone(),
+                vault_id: input.vault_id,
+                closes,
+                epoch,
+                content: copy.content,
+                pushed: true,
+                merged: Merged::default(),
+            });
+            Ok(())
+        })?;
+        Ok(PublishPrepared {
+            token,
+            output_sha256: hex(&copy.sha256),
+        })
+    }
+
+    /// The destination has a file already, from an earlier try or from another device. The
+    /// same vault under the same key merges, both sides of a conflict stay, and the key never
+    /// changes here. Every other file is `occupied`: the app takes the next free name.
+    fn icloud_publish_attach(&self, input: PublishAttach) -> CoreResult<Prepared> {
+        let closes = self.with_vault(|vault| {
+            self.require_unpublished(vault, &input.vault_id)?;
+            *guard(&self.icloud_pending) = None;
+            Ok(self.closes.load(Ordering::SeqCst))
+        })?;
+        let work = WorkDir::new(&self.transfer_root()?)?;
+        let snapshot = work.0.join("input.apassy");
+        let input_sha256 = self
+            .take_snapshot(&input.input_path, &snapshot)
+            .map_err(|error| match error.code {
+                "too_large" => occupied(),
+                _ => error,
+            })?;
+        let output = self.transfer_path(&input.output_path, false)?;
+        self.with_vault_mut(|vault| {
+            if self.closes.load(Ordering::SeqCst) != closes {
+                return Err(changed_selection());
+            }
+            self.require_unpublished(vault, &input.vault_id)?;
+            let merge = vault
+                .merge_from(&snapshot, &SyncScope::vault())
+                .map_err(|error| match error.kind() {
+                    VaultErrorKind::WrongKeyOrCorrupt
+                    | VaultErrorKind::OtherVault
+                    | VaultErrorKind::Damaged
+                    | VaultErrorKind::UnsupportedSchema
+                    | VaultErrorKind::InvalidInput => occupied(),
+                    kind => kind.into(),
+                })?;
+            if merge.changed_local() {
+                let mut memory = guard(&self.status);
+                memory.version = memory.version.saturating_add(1);
+            }
+            self.after_merge(
+                vault,
+                Operation::Publish,
+                merge,
+                input_sha256,
+                (&input.output_path, &output),
+            )
+        })
+    }
+
+    /// Swift read the published file back: the vault is an iCloud vault from now on. The list
+    /// is the commit; without it the vault stays a local one, whole and open.
+    fn icloud_publish_complete(&self, input: Complete) -> CoreResult<VaultEntry> {
+        self.with_vault(|vault| {
+            let prepared = self.take_pending(Operation::Publish, &input)?;
+            self.require_unpublished(vault, &prepared.vault_id)?;
+            if self.closes.load(Ordering::SeqCst) != prepared.closes
+                || vault.epoch() != prepared.epoch
+            {
+                return Err(changed_selection());
+            }
+            let unchanged = vault.sync_content(&SyncScope::vault())? == prepared.content;
+            let is_icloud = |list: &PhoneList| {
+                list.get(&prepared.vault_id)
+                    .is_some_and(VaultEntry::is_icloud)
+            };
+            let connect = |list: &mut PhoneList| {
+                if let Some(entry) = list
+                    .vaults
+                    .iter_mut()
+                    .find(|entry| entry.id == prepared.vault_id)
+                {
+                    entry.sync_source = Some("icloud".to_owned());
+                }
+            };
+            let mut next = self.list_for_file();
+            connect(&mut next);
+            if self.commit_list(&next)? == Written::Unsure
+                && !PhoneList::load(&self.paths.data_dir).is_ok_and(|list| is_icloud(&list))
+            {
+                return Err(CoreError::io());
+            }
+            let entry = {
+                let mut list = guard(&self.list);
+                connect(&mut list);
+                list.get(&prepared.vault_id)
+                    .cloned()
+                    .ok_or_else(CoreError::no_vault)?
+            };
+            self.record_file(&prepared, unchanged);
+            Ok(entry)
+        })
+    }
+
+    /// Take the waiting preparation of `input`. Another token leaves it.
+    fn take_pending(&self, operation: Operation, input: &Complete) -> CoreResult<Pending> {
+        let mut pending = guard(&self.icloud_pending);
+        let Some(prepared) = pending.as_ref() else {
+            return Err(changed_selection());
+        };
+        if prepared.operation != operation
+            || prepared.token != input.token
+            || prepared.vault_id != input.vault_id
+        {
+            return Err(CoreError::invalid("This sync token is not valid."));
+        }
+        pending.take().ok_or_else(changed_selection)
+    }
+
+    /// The status after a checked publication. A later change is still a pending one.
+    fn record_file(&self, prepared: &Pending, unchanged: bool) {
+        let mut memory = guard(&self.status);
+        memory.state = Some(if unchanged { "ok" } else { "pending" });
+        memory.message = Some(
+            if unchanged {
+                "The iCloud Drive file is up to date."
+            } else {
+                "New changes on this iPhone still need sync."
+            }
+            .to_owned(),
+        );
+        memory.last_sync_at = Some(now());
+        memory.pushed = prepared.pushed;
+        memory.merged = Some(prepared.merged.clone());
+    }
+
     fn icloud_complete(&self, input: Complete) -> CoreResult<()> {
         self.with_vault(|vault| {
-            let mut pending = guard(&self.icloud_pending);
-            let Some(prepared) = pending.as_ref() else {
-                return Err(changed_selection());
-            };
-            if prepared.token != input.token || prepared.vault_id != input.vault_id {
-                return Err(CoreError::invalid("This sync token is not valid."));
-            }
-            let prepared = pending.take().expect("pending checked");
+            let prepared = self.take_pending(Operation::Sync, &input)?;
             let entry = self.selected()?;
             if entry.id != prepared.vault_id
                 || !entry.is_icloud()
@@ -586,20 +678,7 @@ impl Core {
                 return Err(changed_selection());
             }
             let current = vault.sync_content(&SyncScope::vault())?;
-            let unchanged = current == prepared.content;
-            let mut memory = guard(&self.status);
-            memory.state = Some(if unchanged { "ok" } else { "pending" });
-            memory.message = Some(
-                if unchanged {
-                    "The iCloud Drive file is up to date."
-                } else {
-                    "New changes on this iPhone still need sync."
-                }
-                .to_owned(),
-            );
-            memory.last_sync_at = Some(now());
-            memory.pushed = prepared.pushed;
-            memory.merged = Some(prepared.merged);
+            self.record_file(&prepared, current == prepared.content);
             Ok(())
         })
     }

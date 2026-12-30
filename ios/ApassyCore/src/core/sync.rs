@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use apassy::sync::{KeySource, RelayRefusal, RelaySync, SyncError, SyncOutcome};
 use apassy::vault::{Vault, VaultErrorKind};
 
-use super::config::VaultEntry;
+use super::config::{PhoneList, VaultEntry, Written};
 use super::errors::{CoreError, CoreResult};
+use super::local_vault::{Marker, MarkerKind, Recovery, recover_unfinished};
 use super::wire::{Secret, ok, params};
 use super::{Core, guard, now};
 
@@ -29,7 +30,7 @@ pub struct Memory {
     pub(super) merged: Option<Merged>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Merged {
     pub(super) inserted: usize,
     pub(super) updated: usize,
@@ -85,6 +86,9 @@ struct Waited {
 #[derive(Serialize)]
 struct Removed {
     left_relay: bool,
+    /// A file of the vault could not go yet: the next start of the app removes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    files_left: bool,
 }
 
 /// The state code of a sync error, for the status.
@@ -299,6 +303,20 @@ impl Core {
             .cloned()
             .ok_or_else(|| CoreError::new("no_vault", "This vault is not on this iPhone."))?;
         let selected = guard(&self.list).selected.as_deref() == Some(id);
+        // What an earlier try left behind must not stand in the way of this one.
+        recover_unfinished(&self.paths, Recovery::Running);
+        // First the durable note of the removal: without it nothing changes, also not on the
+        // relay. A restart finishes the removal, or drops the note while the vault is whole.
+        let removal = Marker::new(
+            &self.paths,
+            MarkerKind::Remove,
+            id,
+            &self.paths.vault_file(id),
+        )?;
+        if let Err(error) = self.step("removal-marked") {
+            removal.end();
+            return Err(error);
+        }
         let mut left_relay = entry.relay_url.is_none();
         if let (Some(device), true) = (entry.device_id, entry.relay_url.is_some()) {
             enum Leave {
@@ -328,7 +346,10 @@ impl Core {
                 Leave::Left => left_relay = true,
                 Leave::Last => {}
                 Leave::Failed(_) if force => {}
-                Leave::Failed(error) => return Err(error),
+                Leave::Failed(error) => {
+                    removal.end();
+                    return Err(error);
+                }
             }
         }
         // The questions team of the vault drops the push token of this iPhone (and a
@@ -355,30 +376,39 @@ impl Core {
         // No `questions_unlock` has the file open while it goes (lock order: the opening,
         // then the list, then the questions).
         let opening = guard(&self.opening);
-        super::request_history::remove(&self.paths.data_dir, id)?;
-        let file = self.paths.vault_file(id);
-        let _ = fs::remove_file(&file);
-        let _ = fs::remove_file(super::sidecar(&file));
-        let sync_dir = self.paths.data_dir.join("sync");
-        let _ = fs::remove_file(sync_dir.join(format!("{id}.json")));
-        // The work files of this vault only (`.<state name>.relay.<purpose>`): another
-        // vault may sync, or a join may hold its download.
-        if let Ok(entries) = fs::read_dir(&sync_dir) {
-            let prefix = format!(".{id}.relay.");
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(&prefix))
-                {
-                    let _ = fs::remove_file(entry.path());
+        let written = {
+            // Lock order: the vault, the open vaults beside it, then the list. The slot keeps a
+            // selection from writing the list in between.
+            let _slot = guard(&self.vault);
+            let mut next = self.list_for_file();
+            next.remove(id);
+            let written = match self.commit_list(&next) {
+                Ok(written) => written,
+                // The list still names the vault, and its files are all there.
+                Err(error) => {
+                    removal.end();
+                    return Err(error);
                 }
+            };
+            if written == Written::Unsure
+                && !PhoneList::load(&self.paths.data_dir).is_ok_and(|list| list.get(id).is_none())
+            {
+                // The note stays: the next start reads the list and finishes, or keeps all.
+                return Err(CoreError::io());
             }
-        }
-        {
-            let mut list = guard(&self.list);
-            list.remove(id);
-            list.save(&self.paths.data_dir)?;
+            guard(&self.list).remove(id);
+            written
+        };
+        // The vault is out of the list from here on: what cannot go now goes at the next start.
+        let files_left = self.step("unlisted").is_err()
+            || !removal.delete_vault(&self.paths)
+            || self.step("deleted").is_err();
+        // While a power loss can bring the earlier list back, the note stays: the next start
+        // takes the entry without a file out of it.
+        let is_durable =
+            written == Written::Durable || super::config::sync_dir(&self.paths.data_dir).is_ok();
+        if !files_left && is_durable {
+            removal.end();
         }
         // A `questions_unlock` that read the vault before the files went: its context goes
         // too (it checks the list after this).
@@ -387,7 +417,10 @@ impl Core {
         if selected {
             self.select_relay()?;
         }
-        Ok(ok(&Removed { left_relay }))
+        Ok(ok(&Removed {
+            left_relay,
+            files_left,
+        }))
     }
 }
 

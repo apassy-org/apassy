@@ -311,7 +311,7 @@ fn a_removal_of_another_open_vault_keeps_the_home_vault() {
     let phone = Phone::both();
     call(
         &phone.core,
-        json!({"op": "remove_vault", "vault_id": phone.work, "force": true}),
+        json!({"op": "remove_vault", "vault_id": phone.work, "delete_only_copy": true}),
     );
     let info = call(&phone.core, json!({"op": "info"}));
     assert_eq!(info["vaults"].as_array().expect("vaults").len(), 1);
