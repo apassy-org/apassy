@@ -8,6 +8,7 @@ extension CoreVaultService: ConnectRequestsCalling, WatchRequestsCalling {
     private struct Cancelled: Decodable, Sendable { var cancelled: Bool }
     private struct Forwarded: Decodable, Sendable { var answer: String }
     private struct Revision: Decodable, Sendable { var revision: String? }
+    private struct Ended: Decodable, Sendable { var ended: Bool }
 
     public func requestsState() async throws -> ConnectRequestsState { try await call("requests_state") }
 
@@ -41,6 +42,36 @@ extension CoreVaultService: ConnectRequestsCalling, WatchRequestsCalling {
 
     public func requestsWatchRevision() async throws -> String? {
         try await call("requests_watch_revision", as: Revision.self).revision
+    }
+
+    public func requestsWatchGrant(offer: String) async throws -> WatchSwitchGrant {
+        try await call("requests_watch_grant", ["offer": offer])
+    }
+
+    public func requestsWatchOn(offer: String, body: String, signature: Data) async throws {
+        try await call("requests_watch_on", ["offer": offer, "body": body, "signature": Base64URL.encode(signature)])
+    }
+
+    public func requestsWatchOff(key: String) async throws { try await call("requests_watch_off", ["key": key]) }
+
+    public func requestsWatchLeave() async throws { try await call("requests_watch_leave") }
+
+    public func requestsWatchSeen(paired: Bool, watch: WatchSwitchReport?) async throws -> Bool {
+        var params = Self.report(watch)
+        params["paired"] = paired
+        return try await call("requests_watch_seen", params, as: Ended.self).ended
+    }
+
+    public func requestsWatchState(watch: WatchSwitchReport?) async throws -> WatchSwitchState {
+        try await call("requests_watch_state", Self.report(watch))
+    }
+
+    /// A watch that does not say who it is has no `identity` field.
+    private static func report(_ watch: WatchSwitchReport?) -> [String: Any] {
+        guard let watch else { return [:] }
+        var report: [String: Any] = ["connected": watch.connected]
+        if let identity = watch.identity { report["identity"] = identity }
+        return ["report": report]
     }
 }
 #endif

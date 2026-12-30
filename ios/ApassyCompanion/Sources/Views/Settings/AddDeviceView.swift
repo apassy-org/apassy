@@ -26,7 +26,7 @@ struct DeviceListSection: View {
             ForEach(others, id: \.deviceID) { device in
                 Label(device.name, systemImage: Self.symbol(device.platform))
             }
-            AppleWatchRow()
+            if let model = root.watchSwitch { WatchSwitchRows(model: model) } else { AppleWatchRow() }
             NavigationLink(value: SettingsView.Page.addDevice) {
                 Label("Add Device", systemImage: "plus")
             }
@@ -39,6 +39,7 @@ struct DeviceListSection: View {
         // The allowance of a Mac comes with a sync: read again after each one, and in a new session.
         .task(id: Reading(session: root.vault?.requestsSession, syncedAt: root.vault?.syncStatus?.lastSyncAt, account: connect?.accountID)) {
             await root.connectRequests?.load()
+            await root.watchSwitch?.load()
         }
     }
 
@@ -133,6 +134,87 @@ private struct RequestsSwitchRows: View {
     }
 }
 
+/// The Apple Watch of this iPhone: the switch, or the step between off and on, and how the requests
+/// reach the watch. One line for each thing.
+struct WatchSwitchRows: View {
+    let model: WatchSwitchModel
+    @State private var confirming = false
+
+    var body: some View {
+        if model.isBetween {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Apple Watch", systemImage: "applewatch")
+                line(model.line)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("devices.watchState")
+            if model.state?.state != .removing {
+                Button("Turn Off", role: .destructive) { confirming = true }
+                    .disabled(!model.canTurnOff)
+                    .accessibilityIdentifier("devices.watchOff")
+                    .modifier(TurnOffWatch(model: model, confirming: $confirming))
+            }
+        } else {
+            Toggle(isOn: Binding(get: { model.isOn }, set: change)) {
+                Label("Apple Watch", systemImage: "applewatch")
+            }
+            .disabled(model.isOn ? !model.canTurnOff : !model.canTurnOn)
+            .accessibilityIdentifier("devices.watch")
+            .modifier(TurnOffWatch(model: model, confirming: $confirming))
+            line(model.reason ?? model.line)
+            if let route = model.route {
+                line(route.needs)
+                LabeledContent("Last contact") {
+                    if let date = route.lastContact {
+                        Text(date, format: .relative(presentation: .named))
+                    } else {
+                        Text(verbatim: WatchSwitchModel.notCheckedText)
+                    }
+                }
+                .accessibilityIdentifier("devices.watchContact")
+            }
+        }
+        if let problem = model.problem {
+            Text(verbatim: problem).font(.footnote).foregroundStyle(R9.bad)
+        }
+    }
+
+    private func change(_ on: Bool) {
+        if on { Task { await model.turnOn() } } else { confirming = true }
+    }
+
+    @ViewBuilder private func line(_ text: String?) -> some View {
+        if let text { Text(verbatim: text).font(.footnote).foregroundStyle(R9.mut) }
+    }
+}
+
+/// Off needs a confirmation, and no Face ID: it only takes authority away.
+private struct TurnOffWatch: ViewModifier {
+    let model: WatchSwitchModel
+    @Binding var confirming: Bool
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Turn off requests on your Apple Watch?", isPresented: $confirming, titleVisibility: .visible
+        ) {
+            Button("Turn Off", role: .destructive) { Task { await model.turnOff() } }
+        } message: {
+            Text("To use it again, turn it on with Face ID.")
+        }
+    }
+}
+
+/// The switch in the demo. It changes nothing but itself.
+struct DemoWatchSwitch: View {
+    @State private var isOn = false
+
+    var body: some View {
+        Toggle(isOn: $isOn) { Label("Apple Watch", systemImage: "applewatch") }
+            .accessibilityIdentifier("devices.demoWatch")
+        Text("Sample only. No watch is connected.").font(.footnote).foregroundStyle(R9.mut)
+    }
+}
+
 /// Settings › Devices › Add Device: Apassy Connect or Self-hosted, as on the Mac. Each side shows only
 /// its own devices and words.
 struct AddDeviceView: View {
@@ -184,10 +266,6 @@ struct AddDeviceView: View {
         }
     }
 
-    private var isMember: Bool {
-        connect.map { $0.state == .account && !$0.removed && !$0.joinAgain } ?? false
-    }
-
     @ViewBuilder private var connectRows: some View {
         Section {
             if connect?.state == ConnectStatus.State.none {
@@ -198,14 +276,8 @@ struct AddDeviceView: View {
                 }
                 .accessibilityIdentifier("addDevice.connect.iphone")
             }
-            if isMember, AppleWatchLink.shared.canAddWatch {
-                NavigationLink(value: SettingsView.Page.addConnectWatch) {
-                    Label("Apple Watch", systemImage: "applewatch")
-                }
-                .accessibilityIdentifier("addDevice.connect.watch")
-            }
         } footer: {
-            Text("To add another iPhone or a computer, open Apassy on your Mac › Settings › Devices › Add Device…")
+            Text("To add another iPhone or a computer, open Apassy on your Mac › Settings › Devices › Add Device… Your Apple Watch has a switch in Devices.")
         }
     }
 
@@ -223,75 +295,5 @@ struct AddDeviceView: View {
         } footer: {
             Text("Scan the code that your Mac shows for Self-hosted.")
         }
-    }
-}
-
-/// Add Device › Apassy Connect › Apple Watch: this iPhone asks a Mac for its watch. No code: the owner
-/// allows the watch on the Mac, by the account key of this iPhone.
-struct AddConnectWatchView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(RootModel.self) private var root
-    @State private var connect: ConnectStatus?
-
-    private var watch: AppleWatchLink { .shared }
-
-    var body: some View {
-        R9Form {
-            if let setup = root.watchRequests { content(setup) }
-        }
-        .navigationTitle("Apple Watch")
-        .navigationBarTitleDisplayMode(.inline)
-        .task { watch.activate() }
-        .task { connect = try? await root.vault?.service.connectStatus() }
-        .task { await root.connectRequests?.load() }
-    }
-
-    @ViewBuilder private func content(_ setup: WatchRequestsSetup) -> some View {
-        switch setup.step {
-        case .waiting(let sent):
-            Section {
-                Text(sent ? "Waiting for your Mac" : "The request waits for the next sync.")
-                if let fingerprint = connect?.keyFingerprint { AccountKeyRow(fingerprint: fingerprint) }
-            } footer: {
-                Text("On your Mac, open Settings › Devices and choose Allow… The account keys must match. Keep Apassy open here and on your watch.")
-            }
-            Section { Button("Done") { dismiss() } }
-        case .delivered:
-            Section {
-                Label("Allowed on your Mac. Check your watch.", systemImage: "checkmark.circle.fill")
-                Button("Done") { dismiss() }
-            }
-        case .ready, .asking, .cancelled, .notPending, .failed:
-            Section {
-                if case .cancelled = setup.step { Text("Request cancelled on your watch") }
-                Button("Turn On Requests on Your Watch", systemImage: "applewatch") { Task { await setup.ask() } }
-                    .disabled(setup.step == .asking || problem != nil)
-                    .accessibilityIdentifier("addWatch.ask")
-                if setup.step == .asking { ProgressView() }
-            } footer: {
-                if setup.step == .notPending {
-                    Text("Your watch stopped, but no request was open. If your Mac allowed the watch, remove it there.")
-                } else if let problem {
-                    Text(verbatim: problem)
-                } else if case .failed(let message) = setup.step {
-                    Text(verbatim: message).foregroundStyle(R9.bad)
-                } else if setup.step == .cancelled(sent: false) {
-                    Text("Your Mac learns it with the next sync.")
-                } else {
-                    Text("Your watch can only allow a request once or deny it. Keep Apassy open on this iPhone to get requests on your watch.")
-                }
-            }
-        }
-    }
-
-    /// Why this iPhone cannot ask now.
-    private var problem: String? {
-        if !watch.isPaired { return "Pair an Apple Watch with this iPhone first." }
-        if !watch.isWatchAppInstalled { return AppleWatchLink.installHint }
-        if root.vault?.requestsSession == nil { return "Unlock the vault first." }
-        // The watch goes through the requests of this iPhone.
-        if root.connectRequests?.state?.state != .on { return "Turn on requests on this iPhone first." }
-        if !watch.isReachable { return "Open Apassy on your Apple Watch, then try again." }
-        return nil
     }
 }

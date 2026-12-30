@@ -15,8 +15,6 @@ struct SettingsView: View {
         case advanced
         /// Devices > Add Device: Apassy Connect or Self-hosted.
         case addDevice
-        /// Add Device > Apassy Connect > Apple Watch.
-        case addConnectWatch
         /// Add Device > Self-hosted > Apple Watch (ADR 0039).
         case addAppleWatch
     }
@@ -120,7 +118,6 @@ struct SettingsView: View {
                 case .security: SecuritySettingsView(close: dismiss)
                 case .advanced: AdvancedSettingsView()
                 case .addDevice: AddDeviceView(close: dismiss)
-                case .addConnectWatch: AddConnectWatchView()
                 case .addAppleWatch: AddAppleWatchView()
                 }
             }

@@ -14,13 +14,17 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, Sendable {
         let reachable: Bool
         /// The connection that Apassy on the watch reported last (its application context).
         let report: WatchConnectionReport?
+        /// Which watch it is, from the same context.
+        let identity: WatchIdentity
 
         init(_ session: WCSession, context: [String: Any]? = nil) {
             activated = session.activationState == .activated
             paired = activated && session.isPaired
             installed = activated && session.isWatchAppInstalled
             reachable = activated && session.isReachable
-            report = installed ? WatchConnectionReport(context: context ?? session.receivedApplicationContext) : nil
+            let context = installed ? context ?? session.receivedApplicationContext : [:]
+            report = WatchConnectionReport(context: context)
+            identity = WatchIdentity(context: context)
         }
     }
 

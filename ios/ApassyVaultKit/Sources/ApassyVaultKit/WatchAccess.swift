@@ -75,15 +75,20 @@ public struct WatchStatus: Decodable, Equatable, Sendable {
     /// The names of the Macs that can ask (the live Mac rows of the replica).
     public let macs: [String]
     public let own: Own?
+    /// The fingerprint of the relay key of this watch (only while the replica is unlocked).
+    public let identity: String?
 
-    public init(state: State, vault: WatchVault? = nil, macs: [String] = [], own: Own? = nil) {
+    public init(
+        state: State, vault: WatchVault? = nil, macs: [String] = [], own: Own? = nil, identity: String? = nil
+    ) {
+        self.identity = identity
         self.state = state
         self.vault = vault
         self.macs = macs
         self.own = own
     }
 
-    enum CodingKeys: String, CodingKey { case state, vault, macs, own }
+    enum CodingKeys: String, CodingKey { case state, vault, macs, own, identity }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -91,6 +96,7 @@ public struct WatchStatus: Decodable, Equatable, Sendable {
         vault = try container.decodeIfPresent(WatchVault.self, forKey: .vault)
         macs = try container.decodeIfPresent([String].self, forKey: .macs) ?? []
         own = try container.decodeIfPresent(Own.self, forKey: .own)
+        identity = try container.decodeIfPresent(String.self, forKey: .identity)
     }
 }
 
@@ -134,6 +140,38 @@ public enum WatchConnectionReport: Equatable, Sendable {
         case "connected": self = .connected(vault: context[Self.vaultKey] as? String ?? "")
         default: return nil
         }
+    }
+}
+
+/// Which watch this is, in the same application context as `WatchConnectionReport`: the fingerprint of
+/// its relay key, never the key. The switch of the iPhone is on only for the watch with the key that a
+/// Mac allowed (connect-requests-v1 section 8.4).
+public struct WatchIdentity: Equatable, Sendable {
+    /// The hex SHA-256 of the relay key; empty for a watch without keys. Nil: the watch does not say it,
+    /// because it is still starting or has an earlier version of Apassy.
+    public var fingerprint: String?
+    /// A passcode is set on the watch; nil when it does not say it.
+    public var hasPasscode: Bool?
+
+    public static let fingerprintKey = "apassy.watch-identity"
+    public static let passcodeKey = "apassy.watch-passcode"
+
+    public init(fingerprint: String? = nil, hasPasscode: Bool? = nil) {
+        self.fingerprint = fingerprint
+        self.hasPasscode = hasPasscode
+    }
+
+    public init(context: [String: Any]) {
+        self.init(
+            fingerprint: context[Self.fingerprintKey] as? String, hasPasscode: context[Self.passcodeKey] as? Bool)
+    }
+
+    /// The part of the application context.
+    public var context: [String: Any] {
+        var context: [String: Any] = [:]
+        if let fingerprint { context[Self.fingerprintKey] = fingerprint }
+        if let hasPasscode { context[Self.passcodeKey] = hasPasscode }
+        return context
     }
 }
 

@@ -45,6 +45,8 @@ final class RootModel {
     private(set) var connectRequests: ConnectRequestsModel?
     /// The Apple Watch through Apassy Connect. Nil in the demo.
     private(set) var watchRequests: WatchRequestsSetup?
+    /// The Apple Watch switch in Settings › Devices.
+    private(set) var watchSwitch: WatchSwitchModel?
     /// The agents that the Macs publish for the vaults on this iPhone (contract relay-feed-v1).
     private(set) var agents: AgentsModel?
     /// The answer keys of this iPhone, one per questions team: the joins and the questions use them.
@@ -458,7 +460,10 @@ final class RootModel {
             onDeviceName: { [settings] name in settings.deviceName = name })
         model.follow(vault)
         model.onRead = { [weak self] in
-            Task { await self?.watchRequests?.refreshWatch() }
+            Task {
+                await self?.watchRequests?.refreshWatch()
+                await self?.watchSwitch?.load()
+            }
         }
         questions = model
         if let registrar = push as? PushRegistrar {
@@ -500,7 +505,7 @@ final class RootModel {
                 session: { [weak vault] in vault?.requestsSession },
                 service: { [weak vault] id in vault?.service.bound(to: id) as? any WatchRequestsCalling },
                 sync: { [weak vault] in await vault?.syncRequests() ?? false },
-                begin: { vaultID in try await AppleWatchLink.shared.beginRequests(vaultID: vaultID) },
+                begin: { vaultID in try await AppleWatchLink.shared.beginRequests(vaultID: vaultID, fresh: true) },
                 // The core finds the open vault by the pinned address of the request.
                 forward: { [weak self] request in
                     guard let service = await self?.vault?.service as? any WatchRequestsCalling else {
@@ -508,11 +513,31 @@ final class RootModel {
                     }
                     return try await service.requestsForward(request: request)
                 },
-                notify: { vaultID in await AppleWatchLink.shared.refreshRequests(vaultID: vaultID) }))
+                notify: { vaultID in await AppleWatchLink.shared.refreshRequests(vaultID: vaultID) },
+                // Face ID on this iPhone stands in for the click on the Mac.
+                write: { [weak self] service, offer in
+                    guard let watchSwitch = self?.watchSwitch else {
+                        throw VaultError(.locked, WatchRequestsSetup.openText)
+                    }
+                    try await watchSwitch.grant(service, offer: offer)
+                }))
         watchRequests = watch
+        let watchSwitch = WatchSwitchModel(
+            hooks: .init(
+                session: { [weak vault] in vault?.requestsSession },
+                service: { [weak vault] id in vault?.service.bound(to: id) as? any WatchRequestsCalling },
+                watch: { AppleWatchLink.shared.watch },
+                registration: { [weak self] id in
+                    let row = self?.questions?.contexts.first { $0.vaultID == id || $0.vaultID.isEmpty }?.status
+                    return .init(team: row?.teamID, answerKey: row?.answerKey)
+                },
+                sync: { [weak vault] in await vault?.syncRequests() ?? false }),
+            signers: answerSigners, setup: watch)
         vault.onRequestsEnd = { [weak self] in self?.endRequestsWork() }
         guard vault.service is any WatchRequestsCalling else { return }
+        self.watchSwitch = watchSwitch
         AppleWatchLink.shared.requests = watch
+        AppleWatchLink.shared.onChange = { [weak watchSwitch] in Task { await watchSwitch?.load() } }
         AppleWatchLink.shared.activate()
     }
 
@@ -520,6 +545,7 @@ final class RootModel {
     func endRequestsWork() {
         connectRequests?.reset()
         watchRequests?.reset()
+        watchSwitch?.reset()
     }
 
     /// The keys of a vault that is not selected, read again with Face ID before a removal on its

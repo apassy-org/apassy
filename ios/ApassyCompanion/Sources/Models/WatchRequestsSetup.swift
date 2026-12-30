@@ -34,6 +34,11 @@ final class WatchRequestsSetup {
         var forward: @Sendable (_ request: String) async throws -> String
         /// Tell the watch that its keys changed. False: the watch did not get it.
         var notify: @MainActor (_ vaultID: String) async -> Bool = { _ in false }
+        /// Write the ask for the offer. The switch of the watch confirms it with Face ID first
+        /// (`WatchSwitchModel.grant`).
+        var write: @MainActor (_ service: any WatchRequestsCalling, _ offer: String) async throws -> Void = {
+            try await $0.requestsWatchAsk(offer: $1)
+        }
     }
 
     private(set) var step = Step.ready
@@ -45,6 +50,8 @@ final class WatchRequestsSetup {
     @ObservationIgnored private var writing: Task<Void, any Error>?
     /// The last offer that the watch cancelled. An ask that is not written yet stops at it.
     @ObservationIgnored private var cancelledOffer: String?
+    /// The last offer that this iPhone gave up before it asked: the watch stops waiting for it.
+    @ObservationIgnored private var droppedOffer: String?
     /// The offer of the last ask, to see its end.
     @ObservationIgnored private var sentOffer: String?
     /// The sync after a cancel.
@@ -58,6 +65,7 @@ final class WatchRequestsSetup {
     nonisolated static let openText = "Open Apassy on your iPhone and unlock it."
     nonisolated static let otherVaultText = "Open the vault of this watch on your iPhone."
     nonisolated static let refusedText = "Your Mac did not allow this watch."
+    nonisolated static let droppedText = "This watch was not turned on. Start again on your iPhone."
 
     init(hooks: Hooks) {
         self.hooks = hooks
@@ -72,6 +80,12 @@ final class WatchRequestsSetup {
         sentOffer = nil
         toldRevisions = [:]
         Task { [server] in await server.reset() }
+    }
+
+    /// The owner turned the watch off: nothing waits for it any more.
+    func stop() {
+        droppedOffer = sentOffer ?? droppedOffer
+        reset()
     }
 
     /// The app left the screen: the core has no keys now, so no answer waits either.
@@ -120,16 +134,22 @@ final class WatchRequestsSetup {
         writing = nil
         cancelledOffer = nil
         sentOffer = nil
+        var unsent: String?
         do {
             let offer = try await hooks.begin(session.vaultID)
-            guard isCurrent(current, session) else { return }
+            unsent = offer
+            guard isCurrent(current, session) else {
+                droppedOffer = offer
+                return
+            }
             guard offer != cancelledOffer else {
                 step = .cancelled(sent: true)
                 return
             }
-            let write = Task { try await service.requestsWatchAsk(offer: offer) }
+            let write = Task { [hooks] in try await hooks.write(service, offer) }
             writing = write
             try await write.value
+            unsent = nil
             guard isCurrent(current, session) else { return }
             let sent = await hooks.sync()
             guard isCurrent(current, session) else { return }
@@ -139,6 +159,7 @@ final class WatchRequestsSetup {
                 sentOffer = offer
             }
         } catch {
+            if let unsent { droppedOffer = unsent }
             guard isCurrent(current, session) else { return }
             step = .failed(error.localizedDescription)
         }
@@ -204,6 +225,7 @@ final class WatchRequestsSetup {
     }
 
     private func handoff(vaultID: String, offer: String) async -> [String: String] {
+        if offer == droppedOffer { return WatchRequestsMessage.endedReply(Self.droppedText) }
         guard let session = hooks.session() else { return WatchRequestsMessage.errorReply(Self.openText) }
         guard session.vaultID == vaultID, let service = hooks.service(vaultID) else {
             return WatchRequestsMessage.errorReply(Self.otherVaultText)

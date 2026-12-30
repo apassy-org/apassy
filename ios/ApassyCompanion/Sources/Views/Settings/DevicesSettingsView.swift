@@ -43,8 +43,7 @@ struct DevicesSettingsView: View {
             }
             if root.isDemo {
                 Section {
-                    // The demo pairs nothing: no watch, no relay.
-                    Button("Add Apple Watch", systemImage: "applewatch") { root.showNotAvailableInDemo() }
+                    DemoWatchSwitch()
                 } header: {
                     R9SectionHeader("Apple Watch")
                 }

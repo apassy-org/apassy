@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // Requests through Apassy Connect without a code (contract ios-core-v1 section 5.17).
@@ -87,10 +88,115 @@ public protocol WatchRequestsCalling: Sendable {
     /// Changes when a handoff of now would tell the watch something else: a queue of a Mac came, moved, or
     /// left, or a device or the question key changed. Nil without a watch in the open vault.
     func requestsWatchRevision() async throws -> String?
+
+    // The switch of the Apple Watch (connect-requests-v1 sections 8.1 to 8.4).
+
+    /// The exact text for Face ID on this iPhone. Nothing is written.
+    func requestsWatchGrant(offer: String) async throws -> WatchSwitchGrant
+    /// Write the ask and its grant. `signature`: of the answer key of this iPhone, DER.
+    func requestsWatchOn(offer: String, body: String, signature: Data) async throws
+    /// End the keys of the watch for good. Every Mac refuses them from its next sync on.
+    func requestsWatchOff(key: String) async throws
+    /// Take a watch that is turned off out of each Mac that answers now. No confirmation.
+    func requestsWatchLeave() async throws
+    /// True: this iPhone ended the watch, because it is another one now or no watch is paired.
+    func requestsWatchSeen(paired: Bool, watch: WatchSwitchReport?) async throws -> Bool
+    func requestsWatchState(watch: WatchSwitchReport?) async throws -> WatchSwitchState
 }
 
 public extension WatchRequestsCalling {
+    private var noSwitch: VaultError { VaultError(.unsupported, "The watch switch is not available here.") }
     func requestsWatchRevision() async throws -> String? { nil }
+    func requestsWatchGrant(offer: String) async throws -> WatchSwitchGrant { throw noSwitch }
+    func requestsWatchOn(offer: String, body: String, signature: Data) async throws { throw noSwitch }
+    func requestsWatchOff(key: String) async throws { throw noSwitch }
+    func requestsWatchLeave() async throws {}
+    func requestsWatchSeen(paired: Bool, watch: WatchSwitchReport?) async throws -> Bool { false }
+    func requestsWatchState(watch: WatchSwitchReport?) async throws -> WatchSwitchState { throw noSwitch }
+}
+
+/// What the owner confirms with Face ID: `message` is signed as it is, and `body` goes back unchanged.
+public struct WatchSwitchGrant: Decodable, Equatable, Sendable {
+    public let body: String
+    /// The bytes to sign, b64u.
+    public let message: String
+    public let watch: String
+    public let mac: String
+
+    public init(body: String, message: String, watch: String, mac: String) {
+        self.body = body
+        self.message = message
+        self.watch = watch
+        self.mac = mac
+    }
+}
+
+/// What the paired watch says about itself, for the core.
+public struct WatchSwitchReport: Equatable, Sendable {
+    /// As `WatchIdentity.fingerprint`.
+    public var identity: String?
+    /// The watch has the keys of a vault.
+    public var connected: Bool
+
+    public init(identity: String?, connected: Bool) {
+        self.identity = identity
+        self.connected = connected
+    }
+}
+
+/// The answer of `requests_watch_state`.
+public struct WatchSwitchState: Decodable, Equatable, Sendable {
+    public enum State: String, Decodable, Sendable {
+        case off, asking, allowed, on, paused, away, removing, refused, removed
+        /// A state of a newer core: nothing is offered.
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            self = State(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    /// Why this vault cannot turn a watch on.
+    public enum Unavailable: String, Decodable, Sendable {
+        case localVault = "local_vault"
+        case hosted
+        case selfHosted = "self_hosted"
+        case noAccount = "no_account"
+        case notOn = "not_on"
+        case unknown
+
+        public init(from decoder: any Decoder) throws {
+            self = Unavailable(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    public var state: State
+    /// The Macs that did not confirm the removal yet.
+    public var waitsFor: [String]
+    public var name: String?
+    /// What `requestsWatchOff` ends; nil when there is nothing to turn off.
+    public var key: String?
+    public var unavailable: Unavailable?
+    /// When a Mac last answered the watch through this iPhone (seconds since 1970).
+    public var lastContact: Int64?
+
+    public init(
+        state: State, waitsFor: [String] = [], name: String? = nil, key: String? = nil,
+        unavailable: Unavailable? = nil, lastContact: Int64? = nil
+    ) {
+        self.state = state
+        self.waitsFor = waitsFor
+        self.name = name
+        self.key = key
+        self.unavailable = unavailable
+        self.lastContact = lastContact
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, name, key, unavailable
+        case waitsFor = "waits_for"
+        case lastContact = "last_contact"
+    }
 }
 
 /// The key label of a watch that asked through its iPhone. An ask names no questions team, so the
@@ -102,6 +208,17 @@ public enum WatchRequestsAsk {
 
     public static func vaultID(team: String) -> String? {
         team.hasPrefix(prefix) ? String(team.dropFirst(prefix.count)) : nil
+    }
+
+    /// The fingerprint of the relay key in the signed offer of a watch (`WatchIdentity`).
+    public static func identity(offer: String) -> String? {
+        struct Signed: Decodable { let offer: String }
+        struct Body: Decodable { let sign_key: String }
+        guard let signed = try? JSONDecoder().decode(Signed.self, from: Data(offer.utf8)),
+            let body = try? JSONDecoder().decode(Body.self, from: Data(signed.offer.utf8)),
+            let key = Base64URL.decode(body.sign_key)
+        else { return nil }
+        return SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
     }
 
     /// The form of a vault ID, before it becomes a part of a keychain name.

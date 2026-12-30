@@ -17,7 +17,7 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
     typealias Handler = @Sendable (String) async -> String?
 
     /// The offer of this watch for a vault, or an error (`WatchRequestsMessage`).
-    typealias Begin = @Sendable (String) async -> [String: String]
+    typealias Begin = @Sendable (_ vaultID: String, _ fresh: Bool) async -> [String: String]
 
     /// The iPhone has new keys for a vault (`WatchRequestsMessage.refresh`).
     typealias Refresh = @Sendable (String) async -> Void
@@ -25,8 +25,8 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
     private let handler: Handler
     private let begin: Begin
     private let refresh: Refresh
-    /// The last connection to tell the iPhone; sent again when the session activates.
-    private let report = Mutex<WatchConnectionReport?>(nil)
+    /// The last connection to tell the iPhone, and which watch this is; sent again when the session activates.
+    private let report = Mutex<(connection: WatchConnectionReport, identity: WatchIdentity)?>(nil)
 
     init(handler: @escaping Handler, begin: @escaping Begin, refresh: @escaping Refresh) {
         self.handler = handler
@@ -48,9 +48,9 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
     /// Tell the iPhone the connection of this watch: at once when the session is active, else
     /// when it activates. Only the last one counts.
     @MainActor
-    func publish(_ report: WatchConnectionReport?) {
+    func publish(_ report: WatchConnectionReport?, identity: WatchIdentity) {
         guard let report else { return }
-        self.report.withLock { $0 = report }
+        self.report.withLock { $0 = (report, identity) }
         sendReport()
     }
 
@@ -58,7 +58,7 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated, let report = report.withLock({ $0 }) else { return }
-        try? session.updateApplicationContext(report.context)
+        try? session.updateApplicationContext(report.connection.context.merging(report.identity.context) { $1 })
     }
 
     func session(
@@ -71,12 +71,14 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
         _ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void
     ) {
         let reply = Reply(send: replyHandler)
-        if let vaultID = WatchRequestsMessage.beginVault(WatchSessionMessages.strings(message)) {
+        let texts = WatchSessionMessages.strings(message)
+        if let vaultID = WatchRequestsMessage.beginVault(texts) {
             let begin = begin
-            Task { reply.send(await begin(vaultID)) }
+            let fresh = WatchRequestsMessage.beginIsFresh(texts)
+            Task { reply.send(await begin(vaultID, fresh)) }
             return
         }
-        if let vaultID = WatchRequestsMessage.refreshVault(WatchSessionMessages.strings(message)) {
+        if let vaultID = WatchRequestsMessage.refreshVault(texts) {
             let refresh = refresh
             Task {
                 await refresh(vaultID)

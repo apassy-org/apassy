@@ -32,6 +32,7 @@ public enum WatchRequestsMessage {
     static let text = "text"
     static let state = "state"
     static let error = "error"
+    static let fresh = "fresh"
 
     /// WatchConnectivity refuses a message above about 64 KiB. This leaves room for the keys.
     public static let maxText = 48 * 1024
@@ -39,7 +40,14 @@ public enum WatchRequestsMessage {
     static let maxAnswer = 3 * 1024 * 1024
     static let maxPieces = maxAnswer / (maxText - 3) + 1
 
-    public static func beginMessage(vaultID: String) -> [String: String] { [kind: begin, vault: vaultID] }
+    /// `fresh`: the switch of the iPhone starts over, so the watch makes new keys. An earlier version of
+    /// the watch app offers the keys that it has, and the core of the iPhone refuses them then.
+    public static func beginMessage(vaultID: String, fresh: Bool = false) -> [String: String] {
+        fresh ? [kind: begin, vault: vaultID, Self.fresh: "yes"] : [kind: begin, vault: vaultID]
+    }
+
+    /// Whether a `begin` message asks for new keys.
+    public static func beginIsFresh(_ message: [String: String]) -> Bool { message[fresh] == "yes" }
 
     /// The vault of a `begin` message, or nil for another message.
     public static func beginVault(_ message: [String: String]) -> String? {
@@ -90,6 +98,10 @@ public enum WatchRequestsMessage {
 
     public static func notReadyReply() -> [String: String] { [state: "not_ready"] }
 
+    /// Nothing was asked for this offer, and nothing will be: the watch stops waiting. An earlier version
+    /// shows the text.
+    public static func endedReply(_ text: String) -> [String: String] { [state: "ended", error: text] }
+
     /// `text` in pieces of at most `limit` UTF-8 bytes, each cut between two characters.
     static func pieces(of text: String, limit: Int = maxText) -> [String] {
         let bytes = Array(text.utf8)
@@ -119,7 +131,8 @@ public typealias WatchMessageSend = @Sendable ([String: String]) async throws(Wa
 
 /// Where the watch gets its sealed keys: its iPhone.
 public protocol WatchRequestsPhone: Sendable {
-    /// Throws `notReady` until a Mac allowed the watch. Every other error can end later too.
+    /// Throws `notReady` until a Mac allowed the watch, and `cancelled` when the iPhone gave up this offer.
+    /// Every other error can end later too.
     func handoff(vaultID: String, offer: String) async throws -> String
     /// Take back the ask for exactly `offer`. False: no ask was open. An error: the ask can still be open.
     func cancelAsk(vaultID: String, offer: String) async throws -> Bool
@@ -140,6 +153,9 @@ public struct WatchPhoneClient: WatchRequestsPhone {
         }
         if reply[M.state] == "ready", let handoff = reply[M.handoff] { return handoff }
         if reply[M.state] == "not_ready" { throw VaultError(.notReady, "Allow this watch on your Mac.") }
+        if reply[M.state] == "ended" {
+            throw VaultError(.cancelled, reply[M.error] ?? "Start again on your iPhone.")
+        }
         throw VaultError(.busy, reply[M.error] ?? "Open Apassy on your iPhone.")
     }
 

@@ -24,9 +24,9 @@ struct ApassyWatchApp: App {
         _notifications = State(initialValue: notifications)
         let receiver = WatchLinkReceiver(
             handler: { link in await model.receiveLink(link) },
-            begin: { vaultID in
+            begin: { vaultID, fresh in
                 do {
-                    return WatchRequestsMessage.offerReply(try await model.beginRequests(vaultID: vaultID))
+                    return WatchRequestsMessage.offerReply(try await model.beginRequests(vaultID: vaultID, fresh: fresh))
                 } catch {
                     return WatchRequestsMessage.errorReply(error.localizedDescription)
                 }
@@ -48,7 +48,10 @@ struct ApassyWatchApp: App {
                 // The demo takes no Connect code from the iPhone and reports nothing to it.
                 .onAppear { if !WatchLaunch.isDemo { receiver.activate() } }
                 .onChange(of: model.connectionReport, initial: true) { _, report in
-                    if !WatchLaunch.isDemo { receiver.publish(report) }
+                    if !WatchLaunch.isDemo { receiver.publish(report, identity: model.identity) }
+                }
+                .onChange(of: model.identity) { _, identity in
+                    if !WatchLaunch.isDemo { receiver.publish(model.connectionReport, identity: identity) }
                 }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in

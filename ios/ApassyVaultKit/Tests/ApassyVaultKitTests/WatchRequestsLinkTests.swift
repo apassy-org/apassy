@@ -514,3 +514,82 @@ import Testing
         #expect(model.screen == .connect(nil))
     }
 }
+
+/// The watch side of the switch of the iPhone: new keys for each attempt, and which watch this is.
+@MainActor
+struct WatchSwitchKeysTests {
+    private actor Phone: WatchRequestsPhone {
+        var result: Result<String, VaultError> = .failure(VaultError(.notReady, "synthetic"))
+        func set(_ value: Result<String, VaultError>) { result = value }
+        func handoff(vaultID: String, offer: String) throws -> String { try result.get() }
+        func cancelAsk(vaultID: String, offer: String) -> Bool { true }
+    }
+
+    private let vaultID = WatchPreview.vault.id
+
+    private func model(_ service: PreviewWatchService, _ phone: Phone) -> WatchAppModel {
+        WatchAppModel(
+            service: service, keys: MemoryWatchAnswerKeys(), replica: MemoryWatchReplicaStore(),
+            deviceName: "Synthetic Watch", phone: phone, askInterval: .milliseconds(5), refreshPause: .zero)
+    }
+
+    @Test func everyFreshStartHasNewKeys() async throws {
+        let service = PreviewWatchService(state: .unpaired)
+        let phone = Phone()
+        let model = model(service, phone)
+        #expect(model.identity.fingerprint == nil, "a watch that starts says nothing")
+        await model.scenePhaseChanged(.active)
+        #expect(model.identity.fingerprint == "")
+        _ = try await model.beginRequests(vaultID: vaultID, fresh: true)
+        _ = try await model.beginRequests(vaultID: vaultID, fresh: true)
+        var offers = await service.requestsOffers()
+        #expect(offers.count == 2)
+        #expect(offers[0].answerKey != offers[1].answerKey && offers[0].passphrase != offers[1].passphrase)
+        await phone.set(.success("sealed"))
+        await model.connectFinished()
+        model.finishConnecting()
+        #expect(model.screen == .requests)
+        // A connected watch starts over too, but never one of another vault.
+        await #expect(throws: VaultError.self) { try await model.beginRequests(vaultID: "abc", fresh: true) }
+        #expect(model.screen == .requests)
+        await phone.set(.failure(VaultError(.notReady, "synthetic")))
+        _ = try await model.beginRequests(vaultID: vaultID, fresh: true)
+        #expect(model.screen == .askingMac(note: nil))
+        offers = await service.requestsOffers()
+        #expect(offers.last?.answerKey != offers[1].answerKey)
+        model.cancelConnect()
+        await model.connectFinished()
+    }
+
+    @Test func theWatchStopsWhenTheIPhoneGaveUp() async throws {
+        let phone = Phone()
+        let model = model(PreviewWatchService(state: .unpaired), phone)
+        await model.scenePhaseChanged(.active)
+        await phone.set(.failure(VaultError(.cancelled, "Start again.")))
+        _ = try await model.beginRequests(vaultID: vaultID, fresh: true)
+        await model.connectFinished()
+        #expect(model.screen == .connect(.other("Start again.")))
+        #expect(model.identity.fingerprint == "")
+    }
+
+    @Test func theReportSaysWhichWatchItIs() throws {
+        for identity in [
+            WatchIdentity(), WatchIdentity(fingerprint: "", hasPasscode: false),
+            WatchIdentity(fingerprint: "ab12", hasPasscode: true),
+        ] {
+            let context = WatchConnectionReport.connected(vault: "Personal").context.merging(identity.context) { $1 }
+            #expect(WatchIdentity(context: context) == identity)
+            #expect(WatchConnectionReport(context: context) == .connected(vault: "Personal"))
+        }
+        #expect(WatchIdentity(context: WatchConnectionReport.notConnected.context) == WatchIdentity())
+        // SHA-256 of the three bytes 01 02 03.
+        let body = #"{"v":1,"sign_key":"AQID"}"#
+        let offer = String(decoding: try JSONSerialization.data(withJSONObject: ["offer": body, "key_signature": "x"]), as: UTF8.self)
+        #expect(
+            WatchRequestsAsk.identity(offer: offer) == "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81")
+        #expect(WatchRequestsAsk.identity(offer: "synthetic") == nil)
+        let begin = WatchRequestsMessage.beginMessage(vaultID: "a1", fresh: true)
+        #expect(WatchRequestsMessage.beginVault(begin) == "a1" && WatchRequestsMessage.beginIsFresh(begin))
+        #expect(!WatchRequestsMessage.beginIsFresh(WatchRequestsMessage.beginMessage(vaultID: "a1")))
+    }
+}
