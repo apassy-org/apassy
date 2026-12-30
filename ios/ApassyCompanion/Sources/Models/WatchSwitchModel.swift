@@ -75,16 +75,32 @@ final class WatchSwitchModel {
     /// The switch stands between off and on: a line and a button show instead of it.
     var isBetween: Bool {
         switch state?.state {
-        case .asking?, .allowed?, .paused?, .away?, .removing?: true
+        case .asking?, .allowed?, .paused?, .away?, .registered?, .removing?: true
         default: false
         }
     }
 
     /// Something can be turned off. On another route the owner removes the watch where it was added.
-    var canTurnOff: Bool {
-        guard !isWorking, let state, state.key != nil, hooks.session() != nil else { return false }
+    var canTurnOff: Bool { state?.key != nil && canEnd }
+
+    private var canEnd: Bool {
+        guard !isWorking, let state, hooks.session() != nil else { return false }
         return state.unavailable != .hosted && state.unavailable != .selfHosted
     }
+
+    /// Every other watch that may answer requests or is not removed yet: the switch says nothing about
+    /// one of them, so each has a line of its own.
+    var others: [WatchSwitchState.Other] { state?.others ?? [] }
+
+    func line(of other: WatchSwitchState.Other) -> String {
+        switch other.state {
+        case .removing: "Removing “\(other.name)”…"
+        case .paused: "“\(other.name)” is turned off on your Mac."
+        default: "“\(other.name)” can also answer requests."
+        }
+    }
+
+    func canTurnOff(_ other: WatchSwitchState.Other) -> Bool { other.key != nil && canEnd }
 
     var canTurnOn: Bool { !isWorking && reason == nil && state != nil && !isOn && !isBetween }
 
@@ -126,7 +142,8 @@ final class WatchSwitchModel {
             return "Waiting for your Mac. If it asks, choose Allow."
         case .allowed: return "Allowed. Open Apassy on your watch."
         case .paused: return "Turned off on your Mac."
-        case .away: return "This watch is not connected."
+        case .away: return "Allowed, but not connected now."
+        case .registered: return "Allowed. This watch did not confirm it."
         case .removing:
             guard !state.waitsFor.isEmpty else { return "Removing…" }
             return "Removing… Waiting for \(state.waitsFor.formatted(.list(type: .and)))."
@@ -193,7 +210,7 @@ final class WatchSwitchModel {
             problem = error.localizedDescription
             return
         }
-        if state?.state == .removing { await leave(service) }
+        if state?.state == .removing || others.contains(where: { $0.state == .removing }) { await leave(service) }
     }
 
     /// Best effort, once in a while: only the Macs confirm a removal.
@@ -245,8 +262,9 @@ final class WatchSwitchModel {
     }
 
     /// Off, after the confirmation of the owner. No Face ID: it only takes authority away.
-    func turnOff() async {
-        guard canTurnOff, let key = state?.key, let session = hooks.session(),
+    /// `other`: a watch of `others`; nil is the one of the switch.
+    func turnOff(_ other: WatchSwitchState.Other? = nil) async {
+        guard canEnd, let key = other.map(\.key) ?? state?.key, let session = hooks.session(),
             let service = hooks.service(session.vaultID)
         else { return }
         let current = generation
@@ -260,7 +278,7 @@ final class WatchSwitchModel {
             problem = error.localizedDescription
             return
         }
-        setup.stop()
+        if other == nil { setup.stop() }
         lastLeave = nil
         // The screen says it at once; the Macs that answer now are asked at the same time.
         async let sent = hooks.sync()

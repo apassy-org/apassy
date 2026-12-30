@@ -274,6 +274,49 @@ struct WatchSwitchModelTests {
         }
     }
 
+    @Test("a watch that may answer never reads as off, and it can be turned off")
+    func registeredWatch() async {
+        let fixture = Fixture()
+        fixture.watch.report = nil
+        fixture.watch.identity = WatchIdentity()
+        await fixture.show(.init(state: .registered, name: "Old Watch", key: "old"))
+        #expect(!fixture.model.isOn && fixture.model.isBetween && fixture.model.canTurnOff)
+        #expect(!fixture.model.canTurnOn)
+        #expect(fixture.model.line == "Allowed. This watch did not confirm it.")
+        await fixture.model.turnOff()
+        #expect(await fixture.core.offs == ["old"])
+        #expect(fixture.signer.prompts.isEmpty && fixture.begins == 0)
+    }
+
+    @Test("another allowed watch has a line and an Off of its own, whatever the switch says")
+    func otherWatches() async {
+        let fixture = Fixture()
+        let old = WatchSwitchState.Other(name: "Old Watch", state: .registered, key: "old")
+        let paused = WatchSwitchState.Other(name: "Spare", state: .paused, key: "spare")
+        let going = WatchSwitchState.Other(name: "Lost", state: .removing)
+        await fixture.show(.init(state: .off, others: [old, paused, going]))
+        let model = fixture.model!
+        #expect(!model.isOn && model.canTurnOn, "the switch is about the connected watch")
+        #expect(
+            model.others.map(model.line(of:)) == [
+                "“Old Watch” can also answer requests.", "“Spare” is turned off on your Mac.", "Removing “Lost”…",
+            ])
+        #expect(model.others.map(model.canTurnOff) == [true, true, false])
+        #expect(await fixture.core.leaves == 1, "the removal of another watch goes on too")
+        await model.turnOff(going)
+        #expect(await fixture.core.offs.isEmpty)
+        await model.turnOff(old)
+        #expect(await fixture.core.offs == ["old"])
+        // On another route the watch is removed where it was added.
+        for route in [WatchSwitchState.Unavailable.hosted, .selfHosted] {
+            await fixture.show(.init(state: .off, others: [old], unavailable: route))
+            #expect(!model.canTurnOff(old))
+        }
+        fixture.session = nil
+        await model.load()
+        #expect(model.others.isEmpty)
+    }
+
     @Test("on is not reachable: the contact comes from a Mac, never from the watch")
     func registeredIsNotReachable() async throws {
         let fixture = Fixture()

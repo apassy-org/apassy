@@ -147,7 +147,7 @@ public struct WatchSwitchReport: Equatable, Sendable {
 /// The answer of `requests_watch_state`.
 public struct WatchSwitchState: Decodable, Equatable, Sendable {
     public enum State: String, Decodable, Sendable {
-        case off, asking, allowed, on, paused, away, removing, refused, removed
+        case off, asking, allowed, on, paused, away, registered, removing, refused, removed
         /// A state of a newer core: nothing is offered.
         case unknown
 
@@ -170,7 +170,26 @@ public struct WatchSwitchState: Decodable, Equatable, Sendable {
         }
     }
 
+    /// Another watch that may answer requests, or that is not removed yet.
+    public struct Other: Decodable, Equatable, Sendable, Identifiable {
+        public var name: String
+        /// `registered`, `paused`, or `removing`.
+        public var state: State
+        /// What `requestsWatchOff` ends; nil while it is removed.
+        public var key: String?
+
+        public var id: String { key ?? "\(state.rawValue) \(name)" }
+
+        public init(name: String, state: State, key: String? = nil) {
+            self.name = name
+            self.state = state
+            self.key = key
+        }
+    }
+
     public var state: State
+    /// Every other watch: `state` never speaks for one of them.
+    public var others: [Other]
     /// The Macs that did not confirm the removal yet.
     public var waitsFor: [String]
     public var name: String?
@@ -182,9 +201,10 @@ public struct WatchSwitchState: Decodable, Equatable, Sendable {
 
     public init(
         state: State, waitsFor: [String] = [], name: String? = nil, key: String? = nil,
-        unavailable: Unavailable? = nil, lastContact: Int64? = nil
+        others: [Other] = [], unavailable: Unavailable? = nil, lastContact: Int64? = nil
     ) {
         self.state = state
+        self.others = others
         self.waitsFor = waitsFor
         self.name = name
         self.key = key
@@ -193,7 +213,7 @@ public struct WatchSwitchState: Decodable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case state, name, key, unavailable
+        case state, others, name, key, unavailable
         case waitsFor = "waits_for"
         case lastContact = "last_contact"
     }

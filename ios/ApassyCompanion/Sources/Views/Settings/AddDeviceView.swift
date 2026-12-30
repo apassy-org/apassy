@@ -139,8 +139,29 @@ private struct RequestsSwitchRows: View {
 struct WatchSwitchRows: View {
     let model: WatchSwitchModel
     @State private var confirming = false
+    @State private var other: WatchSwitchState.Other?
 
     var body: some View {
+        rows
+        ForEach(model.others) { watch in
+            line(model.line(of: watch))
+            if watch.key != nil {
+                Button("Turn Off", role: .destructive) { other = watch }
+                    .disabled(!model.canTurnOff(watch))
+                    .accessibilityLabel("Turn Off \(watch.name)")
+                    .accessibilityIdentifier("devices.otherWatchOff")
+                    .modifier(
+                        TurnOffWatch(
+                            model: model, other: watch,
+                            confirming: Binding(get: { other == watch }, set: { if !$0 { other = nil } })))
+            }
+        }
+        if let problem = model.problem {
+            Text(verbatim: problem).font(.footnote).foregroundStyle(R9.bad)
+        }
+    }
+
+    @ViewBuilder private var rows: some View {
         if model.isBetween {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Apple Watch", systemImage: "applewatch")
@@ -174,9 +195,6 @@ struct WatchSwitchRows: View {
                 .accessibilityIdentifier("devices.watchContact")
             }
         }
-        if let problem = model.problem {
-            Text(verbatim: problem).font(.footnote).foregroundStyle(R9.bad)
-        }
     }
 
     private func change(_ on: Bool) {
@@ -191,13 +209,16 @@ struct WatchSwitchRows: View {
 /// Off needs a confirmation, and no Face ID: it only takes authority away.
 private struct TurnOffWatch: ViewModifier {
     let model: WatchSwitchModel
+    /// Nil: the watch of the switch.
+    var other: WatchSwitchState.Other?
     @Binding var confirming: Bool
 
     func body(content: Content) -> some View {
         content.confirmationDialog(
-            "Turn off requests on your Apple Watch?", isPresented: $confirming, titleVisibility: .visible
+            other.map { "Turn off requests on “\($0.name)”?" } ?? "Turn off requests on your Apple Watch?",
+            isPresented: $confirming, titleVisibility: .visible
         ) {
-            Button("Turn Off", role: .destructive) { Task { await model.turnOff() } }
+            Button("Turn Off", role: .destructive) { Task { await model.turnOff(other) } }
         } message: {
             Text("To use it again, turn it on with Face ID.")
         }
