@@ -64,6 +64,7 @@
 		3C9D4C120707FEF65A02F1B3 /* OwnerGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E4146357404F8C913371D3F /* OwnerGate.swift */; };
 		3CB47873C5153E7861A72035 /* ConnectingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C080380E74EB7E527297F3FA /* ConnectingView.swift */; };
 		3EB151FA4F3F4C95FDA98FE8 /* ApassyCompanionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB347F790915A1B646346265 /* ApassyCompanionApp.swift */; };
+		41360EA56BB249B38EAB96A0 /* ICloudCopyModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35D984A9F9732D5299C2E567 /* ICloudCopyModel.swift */; };
 		413FFCF50643061BDB362BB2 /* PrivacyCover.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ADC1C45326B2A085857E93A /* PrivacyCover.swift */; };
 		42902BD42A7B6ADF55C9E34B /* SharingMoveModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67FCC251FAB3974A61C6F164 /* SharingMoveModel.swift */; };
 		449BFB60C6B2EF4ED1F1DD90 /* CredentialRequestDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51FD5D9051317D523592AAF /* CredentialRequestDetailView.swift */; };
@@ -89,6 +90,7 @@
 		5A9D84B255D330CF2824B668 /* R9TemplateFields.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83F5591A4C1AC9D0B94F057B /* R9TemplateFields.swift */; };
 		5AC0FF5852085D6825CA48ED /* DuplicatesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD6D6261D20134D334FA9C37 /* DuplicatesModel.swift */; };
 		5D52A01253C537576AD12686 /* AppleWatchLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 389141C749F989D200366ED9 /* AppleWatchLink.swift */; };
+		5D691E30871C6272539DE68D /* CreateVaultForm.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F6C509BA4A46959C79242A1 /* CreateVaultForm.swift */; };
 		5E1357E0B96A4D77FB70D8DA /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 905A84EC0DE2A36D48F13771 /* SearchView.swift */; };
 		5F11EE428F560015AA9E2BCE /* VaultModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A053A5569796E7D6C02E46D /* VaultModel.swift */; };
 		609072B00CF0B945807B0E6A /* CodeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7817EDC4D472A14E4FC7E630 /* CodeViews.swift */; };
@@ -227,6 +229,7 @@
 		FB16441DBD0FDE35BAF5F2A6 /* RequestDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E022DEB508C6C1A02879E55F /* RequestDetailView.swift */; };
 		FD7A167D298AFB536B1E9D93 /* RunRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AD81109F0D7E34046EDDB9F /* RunRow.swift */; };
 		FF5E66A5AFB0C3369370DBE8 /* ApassyVaultKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6F7F8409CCDACB3D2CE55EA5 /* ApassyVaultKit */; };
+		FF8D5CB0A15C5E91E65CC2AD /* ICloudCopyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73EA64BF09C9B68DBDA6F4BA /* ICloudCopyView.swift */; };
 		FFAA042915A2A7E63E6958AC /* WatchSampleView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB9768A15DB79989E3C94FB0 /* WatchSampleView.swift */; };
 		FFFD5F75F789CA0DDC41BE9E /* ApassyVaultKit in Frameworks */ = {isa = PBXBuildFile; productRef = 9696E24F68BB9359DB60466D /* ApassyVaultKit */; };
 /* End PBXBuildFile section */
@@ -319,6 +322,7 @@
 		0BC42EE11D63D65DD187A2A1 /* AutoFillViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoFillViews.swift; sourceTree = "<group>"; };
 		0DF7DFEA48D20D1D42CD9980 /* CredentialExchangeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialExchangeView.swift; sourceTree = "<group>"; };
 		0F30032960A94AB4CFB2E910 /* R9SharingLinkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9SharingLinkView.swift; sourceTree = "<group>"; };
+		0F6C509BA4A46959C79242A1 /* CreateVaultForm.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateVaultForm.swift; sourceTree = "<group>"; };
 		1125C493CFA1706266A7A951 /* VaultTransferService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultTransferService.swift; sourceTree = "<group>"; };
 		11C192610FB1F06A80566984 /* R9SharingSamples.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9SharingSamples.swift; sourceTree = "<group>"; };
 		11C8AB137A3B07A6A0CE37D9 /* AgentsPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentsPreview.swift; sourceTree = "<group>"; };
@@ -355,6 +359,7 @@
 		328E3085509CB1EF6B2A4400 /* VaultTabsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultTabsUITests.swift; sourceTree = "<group>"; };
 		335F0B3AF07342379236C86B /* SearchResults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchResults.swift; sourceTree = "<group>"; };
 		33EFF55AA7ADF95410EB9472 /* ApprovalsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsView.swift; sourceTree = "<group>"; };
+		35D984A9F9732D5299C2E567 /* ICloudCopyModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudCopyModel.swift; sourceTree = "<group>"; };
 		35FEB27DAC4943C23B689CEA /* ScanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanView.swift; sourceTree = "<group>"; };
 		3767CC017257A886D4694D81 /* LicensesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LicensesView.swift; sourceTree = "<group>"; };
 		37EB87FADDA39C0188CE2A54 /* CredentialRequestsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialRequestsModel.swift; sourceTree = "<group>"; };
@@ -394,6 +399,7 @@
 		6E55AB118DA00EE6D0529187 /* VaultText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultText.swift; sourceTree = "<group>"; };
 		7013F61D54B02E276D1A231A /* R9Components.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = R9Components.swift; sourceTree = "<group>"; };
 		72F2A54A46E570002DC8BEA8 /* NewCredentialView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewCredentialView.swift; sourceTree = "<group>"; };
+		73EA64BF09C9B68DBDA6F4BA /* ICloudCopyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ICloudCopyView.swift; sourceTree = "<group>"; };
 		74427ADC7A8D369B684760D0 /* SearchLandingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchLandingView.swift; sourceTree = "<group>"; };
 		7463C8BC62F2F34D33FC5007 /* DuplicatesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuplicatesView.swift; sourceTree = "<group>"; };
 		754532362990539A29A6EAE5 /* LibraryUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryUITests.swift; sourceTree = "<group>"; };
@@ -787,12 +793,14 @@
 			isa = PBXGroup;
 			children = (
 				F58D1C2BB6F8A7EB17A42568 /* AppWelcomeView.swift */,
+				0F6C509BA4A46959C79242A1 /* CreateVaultForm.swift */,
 				0DF7DFEA48D20D1D42CD9980 /* CredentialExchangeView.swift */,
 				4D67D2AF1025706BFBD48574 /* DesignScenes.swift */,
 				7463C8BC62F2F34D33FC5007 /* DuplicatesView.swift */,
 				206B8AB6FD1966B5CCE4E60A /* FolderPicker.swift */,
 				BF2A79F57FF5990313CBF219 /* FolderView.swift */,
 				38F3E0A15FE766FA331F02FD /* GeneratorView.swift */,
+				73EA64BF09C9B68DBDA6F4BA /* ICloudCopyView.swift */,
 				BCDF2D0D076678612EDDA49F /* ICloudVaultFlowView.swift */,
 				F3D12AC62CA251B3BDB3D870 /* ItemDetailView.swift */,
 				D22401E12E72EAFD4F8B7F52 /* ItemEditorView.swift */,
@@ -982,6 +990,7 @@
 				AD6D6261D20134D334FA9C37 /* DuplicatesModel.swift */,
 				27FCED0F2F37B942B42179FA /* FolderTree.swift */,
 				C03D253B246ED503A21556A3 /* GeneratorModel.swift */,
+				35D984A9F9732D5299C2E567 /* ICloudCopyModel.swift */,
 				95CB97B8F03841A75DB19BE7 /* ICloudVaultModel.swift */,
 				85D80182C9A54AC9ACC88F5C /* ItemDetailModel.swift */,
 				1C0D707D429BDDECB6D010D2 /* ItemEditorModel.swift */,
@@ -1358,6 +1367,7 @@
 				6B2670298B8143D54CCD9E3E /* CodeScannerPanel.swift in Sources */,
 				609072B00CF0B945807B0E6A /* CodeViews.swift in Sources */,
 				C75F905D2E169F09022BA2A5 /* CoverPolicy.swift in Sources */,
+				5D691E30871C6272539DE68D /* CreateVaultForm.swift in Sources */,
 				142FD425EE8AE3FDADFDA131 /* CredentialExchangeModel.swift in Sources */,
 				2E32DF09D768D97DC6730172 /* CredentialExchangeView.swift in Sources */,
 				F5C0E088EB98729A9BEEB891 /* CredentialLooks.swift in Sources */,
@@ -1382,6 +1392,8 @@
 				C6B241DE56F61F56D77E5647 /* GeneralSettingsView.swift in Sources */,
 				EE66CB21B35E83A303A648E2 /* GeneratorModel.swift in Sources */,
 				BBF4A5AD64CFAD14F670286E /* GeneratorView.swift in Sources */,
+				41360EA56BB249B38EAB96A0 /* ICloudCopyModel.swift in Sources */,
+				FF8D5CB0A15C5E91E65CC2AD /* ICloudCopyView.swift in Sources */,
 				904BCA91D44ADF8CE134333C /* ICloudVaultFlowView.swift in Sources */,
 				1E57AF690201D989941754AB /* ICloudVaultModel.swift in Sources */,
 				00DA596667674069A3E69886 /* InboxView.swift in Sources */,

@@ -343,6 +343,8 @@ private struct SyncSettingsSections: View {
     @State private var confirmingRelayCopy = false
     @State private var showsICloudPicker = false
     @State private var reconnectModel: ICloudReconnectModel?
+    @State private var copyModel: ICloudCopyModel?
+    @Environment(RootModel.self) private var root
 
     var body: some View {
         Group {
@@ -362,6 +364,19 @@ private struct SyncSettingsSections: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(get: { copyModel != nil }, set: { if !$0 { copyModel = nil } })) {
+            if let copyModel {
+                ICloudCopyView(model: copyModel, done: "Done", skip: "Cancel") { self.copyModel = nil }
+                    .interactiveDismissDisabled(copyModel.isWorking)
+            }
+        }
+    }
+
+    private func saveToICloudDrive() {
+        guard let entry = vault.vault else { return }
+        copyModel = ICloudCopyModel(
+            save: { [vault] in try await vault.saveToICloudDrive(folder: $0, passphrase: $1) },
+            hasUnfinished: { [vault] in await vault.service.hasUnfinishedICloudSave(vaultID: entry.id) })
     }
 
     @ViewBuilder
@@ -424,6 +439,10 @@ private struct SyncSettingsSections: View {
             } else {
                 Text("This vault is only on this iPhone.")
                     .foregroundStyle(R9.mut)
+                if vault.vault?.isOnlyCopy == true, !root.isDemo {
+                    Button("Save to iCloud Drive", systemImage: "icloud") { saveToICloudDrive() }
+                        .accessibilityIdentifier("devices.saveToICloud")
+                }
             }
         } header: {
             Text("Sync of “\(vault.vault?.name ?? "")”")

@@ -460,9 +460,14 @@ struct VaultModelTests {
         let settings = makeSettings()
         let (vault, recorder) = makeVault(store: store, settings: settings)
         await vault.start()
+        // Closed, nobody knows whether iCloud has the newest changes.
+        await #expect(throws: VaultError.self) { try await vault.removeVault(force: false) }
+        #expect(vault.hasVault)
+        await vault.unlock(passphrase: PreviewVaultService.passphrase)
         try await vault.enableFaceIDUnlock(passphrase: PreviewVaultService.passphrase)
         vault.toggleFavorite(100)
 
+        #expect(await waitUntil { vault.removalLoss == .nothing })
         try await vault.removeVault(force: false)
         #expect(!vault.hasVault)
         #expect(!store.hasPassphrase(vaultID: previewVaultID))

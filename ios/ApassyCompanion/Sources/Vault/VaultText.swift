@@ -587,3 +587,40 @@ enum MacReach: Equatable, CaseIterable {
         return routes
     }
 }
+
+// MARK: - Removing a vault
+
+/// What a removal of a vault from this iPhone can lose for good, and the texts that say it.
+enum RemovalLoss: Equatable {
+    /// The vault is on the relay or in iCloud Drive, as this iPhone has it.
+    case nothing
+    /// The iCloud file may miss the newest changes of this iPhone.
+    case newestChanges
+    /// No other copy that Apassy knows.
+    case onlyCopy
+
+    func message(name: String) -> String {
+        switch self {
+        case .nothing: ""
+        case .newestChanges: "The newest changes may be missing in iCloud. Nobody can restore them."
+        case .onlyCopy: "This deletes the only copy of “\(name)”. Nobody can restore it."
+        }
+    }
+
+    /// The reason in the Face ID and passphrase prompt.
+    func ownerReason(name: String) -> String {
+        self == .onlyCopy ? "Delete the only copy of “\(name)”" : "Remove “\(name)” without its newest changes"
+    }
+
+    func title(name: String) -> String {
+        self == .onlyCopy ? "Delete “\(name)”?" : "Remove “\(name)” from this iPhone?"
+    }
+
+    var button: String {
+        switch self {
+        case .nothing: "Remove"
+        case .newestChanges: "Remove anyway"
+        case .onlyCopy: "Delete the only copy"
+        }
+    }
+}

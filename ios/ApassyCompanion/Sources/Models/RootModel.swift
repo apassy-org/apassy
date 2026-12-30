@@ -232,10 +232,16 @@ final class RootModel {
         route()
     }
 
-    func addICloudVault(openRequests: Bool = false) {
+    /// "Create a Vault": a vault that needs no Mac.
+    func createVault() { addVaultWithoutMac(.new) }
+
+    func addICloudVault(openRequests: Bool = false) { addVaultWithoutMac(.iCloudFile, openRequests: openRequests) }
+
+    private func addVaultWithoutMac(_ origin: ICloudVaultModel.Origin, openRequests: Bool = false) {
         guard case .addVault = screen, let vault else { return }
         screen = .iCloud(
             ICloudVaultModel(
+                origin: origin,
                 service: vault.service, passphraseStore: vault.passphraseStore, settings: settings,
                 biometry: vault.gate.biometry,
                 isAway: { [weak vault] in vault?.isInBackground ?? false },
