@@ -464,14 +464,23 @@ impl Core {
         // every other change of the list away until it is in memory too.
         let mut next = guard(&self.list).clone();
         next.put(entry.clone());
-        if self.commit_list(&next)? == Written::Unsure
+        let written = self.commit_list(&next)?;
+        if written == Written::Unsure
             && !PhoneList::load(&self.paths.data_dir)
                 .is_ok_and(|list| list.get(&entry.id).is_some())
         {
             publishing.leave();
             return Err(CoreError::io());
         }
-        publishing.commit();
+        // While a power loss can bring the earlier list back, the marker stays: the next start
+        // removes a file that this list does not name.
+        if written == Written::Durable
+            || self.step("list-synced").is_ok() && sync_dir(&self.paths.data_dir).is_ok()
+        {
+            publishing.commit();
+        } else {
+            publishing.leave();
+        }
 
         // The vault that was open closes as after a selection: its questions stay, a kept
         // passphrase and the vaults beside it go. Its context first: it takes the vault that

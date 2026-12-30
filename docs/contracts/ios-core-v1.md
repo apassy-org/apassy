@@ -233,8 +233,8 @@ An app that can open more than one vault MUST send `in_vault` with each item cal
 
 The source is `ios/ApassyCore/src/core/local_vault.rs`. `create_local_vault` and `icloud_import` make the file under a private name, close it, and give it its final name with an exclusive link. They open it there and then write `phone.json`. That write is the commit.
 
-- **An error before the commit** changes nothing: the open vault stays open and selected, with its kept passphrase, the vaults beside it, the questions, the relay, and a waiting iCloud sync. No file stays.
-- **An error after the rename of `phone.json`** (the folder did not confirm it) is no failure. The core reads the list again. If it names the vault, the call succeeds. If the list cannot be read, the call fails with `io`, and the vault file and its marker stay for the next start.
+- **An error before the commit** changes nothing: the open vault stays open and selected, with its kept passphrase, the vaults beside it, the questions, and a waiting iCloud sync. No file stays. Of an open relay vault, only the session in memory ends: a running relay call can fail, and the next call signs in again. The call waits up to 10 s for a change of the active vault and is `busy` after it.
+- **An error after the rename of `phone.json`** (the folder did not confirm it) is no failure. The core reads the list again. If it names the vault, the call succeeds. If the list cannot be read, the call fails with `io`, and the vault file and its marker stay for the next start. If the folder still does not confirm the list, the call succeeds and only the marker stays, so a power loss that brings the earlier list back leaves no file without an entry.
 - **A `lock` or a `suspend`** that starts before the commit ends the call with `cancelled`.
 - **Markers.** `sync/icloud-import-<id>.json` (a new file) and `sync/remove-<id>.json` (a removal) name one file by vault ID, device, and inode. At start, the app removes a file that a marker names and the list does not. It never removes another file under the same name. A marker stays while its file cannot go.
 

@@ -227,7 +227,9 @@ final class ICloudVaultModel {
         message = nil
         copy = ICloudCopyModel(
             save: { [weak self] folder, passphrase in
-                try await self?.saveCopy(of: entry, folder: folder, passphrase: passphrase)
+                // Without the flow nothing was saved, so this is never a success.
+                guard let self else { throw VaultError(.cancelled, "Apassy closed. Try again.") }
+                try await self.saveCopy(of: entry, folder: folder, passphrase: passphrase)
             }, hasUnfinished: { [service] in await service.hasUnfinishedICloudSave(vaultID: entry.id) })
         step = .copy(entry)
     }

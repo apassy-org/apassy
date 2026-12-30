@@ -203,6 +203,48 @@ fn create_crash_matrix() {
     assert_tidy(&dir, "unsure");
 }
 
+/// The list has its new name, but the folder never confirmed it, and a power loss brings the
+/// earlier list back: the marker is still there, so no file stays without an entry.
+#[test]
+fn an_unconfirmed_list_that_goes_back_leaves_no_vault_file() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path().join("phone");
+    let phone = core(&dir, "app");
+    let home = id_of(&call(&phone, create("Home", PASS)));
+    let earlier = fs::read(dir.join("phone.json")).unwrap();
+    phone.set_test_steps(|name| !matches!(name, "list-written" | "list-synced"));
+    let new = id_of(&call(&phone, create("New", PASS)));
+    assert_eq!(names(&dir.join("sync")).len(), 1);
+    phone.shutdown();
+    drop(phone);
+
+    // The list stayed: so does the vault, and the marker ends.
+    let kept = root.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    for folder in ["vaults", "sync"] {
+        fs::create_dir(kept.join(folder)).unwrap();
+        for name in names(&dir.join(folder)) {
+            // The marker names the inode, so the copy needs the same file.
+            fs::hard_link(dir.join(folder).join(&name), kept.join(folder).join(&name)).unwrap();
+        }
+    }
+    fs::copy(dir.join("phone.json"), kept.join("phone.json")).unwrap();
+    let phone = core(&kept, "app");
+    assert_eq!(listed(&kept).len(), 2);
+    assert!(vault_file(&kept, &new).exists());
+    assert_tidy(&kept, "the new list");
+    phone.shutdown();
+    drop(phone);
+
+    // A vault file with a second name does not open.
+    fs::remove_dir_all(&kept).unwrap();
+    fs::write(dir.join("phone.json"), earlier).unwrap();
+    let phone = core(&dir, "app");
+    assert_eq!(listed(&dir), std::slice::from_ref(&home));
+    assert_tidy(&dir, "the earlier list");
+    call(&phone, json!({"op": "unlock", "passphrase": PASS}));
+}
+
 #[test]
 fn an_unknown_list_on_the_disk_never_deletes_the_new_vault() {
     let root = TempDir::new().unwrap();

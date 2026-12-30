@@ -21,7 +21,7 @@ struct AppWelcomeView: View {
                         .foregroundStyle(R9.fg)
                         .accessibilityAddTraits(.isHeader)
                     Text(
-                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Create one here, or open the one that you have."
+                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Create one here, or sync the one on your Mac through iCloud for free, Apassy Connect, or your own server."
                     )
                     .foregroundStyle(R9.mut)
                 }

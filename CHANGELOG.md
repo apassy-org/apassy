@@ -7,7 +7,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 ### Added
 
 - **Create a Vault on the iPhone:** you can start without a Mac. Choose a name and a passphrase, then turn on Face ID and AutoFill if you want. Nobody can reset the passphrase.
-- **Save to iCloud Drive:** a vault that is only on your iPhone can get an encrypted file in a folder that you choose. Apassy makes a new file and never replaces another one. After that, the vault syncs like any vault in iCloud Drive.
+- **Save to iCloud Drive:** a vault that is only on your iPhone can get an encrypted file in a folder that you choose. Apassy makes a new file and never replaces a file of another vault. If a file of the same vault is there already, the two merge. After that, the vault syncs like any vault in iCloud Drive.
 - **Privacy policy and support on the iPhone:** Settings › Advanced links both pages.
 
 ### Changed
