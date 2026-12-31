@@ -978,9 +978,8 @@ fn a_mac_that_was_turned_off_shows_nothing_until_it_is_on() {
 }
 
 /// A locked Mac shows nothing and answers nothing, and shows the request again after an unlock.
-/// While the asking Mac is locked, an answer to it has no effect.
 #[test]
-fn a_locked_mac_neither_answers_nor_takes_an_answer() {
+fn a_locked_mac_answers_nothing() {
     let w = world();
     for (asks, answers) in w.directions() {
         for kind in KINDS {
@@ -1008,17 +1007,31 @@ fn a_locked_mac_neither_answers_nor_takes_an_answer() {
             asks.assert_answered(asked, true);
             w.settled();
         }
+    }
+}
+
+/// An answer to a Mac that locked has no effect, also after its unlock. The lock settles nothing
+/// (relay-questions-v1 section 12.3), so the iPhone shows that request until it expires.
+#[test]
+fn a_mac_that_locked_takes_no_answer() {
+    for direction in [0, 1] {
+        let w = world();
+        let (asks, answers) = w.directions()[direction];
         let asked = asks.ask(Kind::Run);
         let card = answers.remote_card();
+        let before = w.phone(asks).open().pop().unwrap();
         asks.with(|vault| vault.lock().unwrap());
         let _ = answers.answer(&card, true);
         pause();
         asks.assert_waits(&asked);
-        // In the app the lock ends the run: this fixture has no host, so the owner denies it.
         asks.with(|vault| vault.unlock(PASS).unwrap());
+        pause();
+        // In the app the lock ends the run: this fixture has no host, so the owner denies it.
+        asks.assert_waits(&asked);
         asks.deny_here(&asked);
         asks.assert_answered(asked, false);
-        w.settled();
+        let open = w.phone(asks).open();
+        assert!(open.iter().any(|question| question.qid == before.qid));
     }
 }
 
@@ -1030,7 +1043,9 @@ fn a_mac_that_is_away_holds_back_no_request() {
     let mut w = world();
     w.mini.worker.stop();
     drop(w.mini_node.front.take());
-    let asked = KINDS.map(|kind| (kind, w.book.ask(kind)));
+    // A saved credential ends an open access request, so the answer to that one comes first.
+    let kinds = [Kind::Run, Kind::Access, Kind::Credential];
+    let asked = kinds.map(|kind| (kind, w.book.ask(kind)));
     wait_for("the iPhone gets a request", || {
         (!w.phone_at_book.open().is_empty()).then_some(())
     });
