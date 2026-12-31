@@ -9,6 +9,7 @@ use apassy::host::Host;
 use apassy::host::devices::{self, Devices};
 use apassy::host::owner_prompt::OwnerPrompt;
 use apassy::host::pairing::{Kind, Pairing, Route, Start};
+use apassy::host::requests;
 use apassy::native::AuthCancel;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,6 +19,14 @@ use super::{Context, Error, Reply, Result, SecretReply, parse};
 pub(super) const OPS: &[&str] = &[
     "devices",
     "device_remove",
+    "requests_allow",
+    "requests_refuse",
+    "requests_set",
+    "requests_move",
+    "requests_here",
+    "requests_ask",
+    "requests_ask_cancel",
+    "requests_cancel",
     "pair_start",
     "pair_code",
     "pair_status",
@@ -170,7 +179,7 @@ impl State {
 
 impl From<devices::Error> for Error {
     fn from(error: devices::Error) -> Self {
-        Self::new(error.code, error.message)
+        Self::new(error.code, error.message).because(error.reason)
     }
 }
 
@@ -190,6 +199,25 @@ struct Cancel {
 #[derive(Deserialize)]
 struct Session {
     pairing: String,
+}
+
+#[derive(Deserialize)]
+struct RequestsAsk {
+    ask: String,
+}
+
+/// The ask exactly as its row showed it to the owner. All three are required.
+#[derive(Deserialize)]
+struct RequestsAllow {
+    ask: String,
+    fingerprint: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+struct RequestsSet {
+    id: String,
+    on: bool,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +245,57 @@ pub(super) fn call(state: &State, host: &Arc<Mutex<Host>>, op: &str, input: &str
             state
                 .devices
                 .remove(&mut *crate::lock_host(host)?, &request.id, &request.watches)?;
+            Ok(empty())
+        }
+        "requests_here" => wire(requests::requests_here(&*crate::lock_host(host)?)?),
+        "requests_refuse" => {
+            let request: RequestsAsk = parse(input)?;
+            requests::refuse(&*crate::lock_host(host)?, &request.ask)?;
+            Ok(empty())
+        }
+        "requests_ask_cancel" => {
+            requests::cancel_here(&*crate::lock_host(host)?)?;
+            Ok(empty())
+        }
+        "requests_cancel" => {
+            // Before the change lock, which the waiting step holds.
+            state.cancel_start();
+            Ok(empty())
+        }
+        "requests_allow" | "requests_set" | "requests_move" | "requests_ask" => {
+            let _change = state.change()?;
+            let starting = state.begin();
+            let (attempt, prompt, cancel) = (state.next(), &state.prompt, &starting.cancel);
+            // Each step reads what it needs under the host lock, then blocks without it.
+            match op {
+                "requests_allow" => {
+                    let request: RequestsAllow = parse(input)?;
+                    let step = requests::Allow::prepare(
+                        &*crate::lock_host(host)?,
+                        &request.ask,
+                        &request.fingerprint,
+                        &request.revision,
+                    )?;
+                    step.run(attempt, prompt, cancel)?;
+                }
+                "requests_set" => {
+                    let request: RequestsSet = parse(input)?;
+                    let step = requests::Switch::prepare(
+                        &*crate::lock_host(host)?,
+                        &request.id,
+                        request.on,
+                    )?;
+                    step.run(attempt, prompt, cancel)?;
+                }
+                "requests_move" => {
+                    let step = requests::Move::prepare(&*crate::lock_host(host)?)?;
+                    step.run(attempt, prompt, cancel)?;
+                }
+                _ => {
+                    let step = requests::AskHere::prepare(&*crate::lock_host(host)?)?;
+                    step.run(attempt, prompt, cancel)?;
+                }
+            }
             Ok(empty())
         }
         "pair_start" => {

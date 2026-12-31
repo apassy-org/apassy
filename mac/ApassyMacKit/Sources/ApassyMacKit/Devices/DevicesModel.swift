@@ -5,6 +5,7 @@ import Observation
 public final class DevicesModel: OwnerCheckHandling {
     public let syncControls: SyncModel
     public let openVault: OpenVaultModel
+    public let requests: DeviceRequestsModel
 
     public private(set) var devices: DevicesSnapshot?
     public private(set) var sync: VaultSyncSnapshot?
@@ -36,6 +37,12 @@ public final class DevicesModel: OwnerCheckHandling {
     @ObservationIgnored private var deviceRead = 0
     @ObservationIgnored private var syncRead = 0
     @ObservationIgnored private var pairRead = 0
+    /// The unlock that the steps of `requests` belong to.
+    @ObservationIgnored private var unlock: (path: String?, id: String)?
+    @ObservationIgnored private var unlockKnown = false
+    @ObservationIgnored private var sessionRead = 0
+    /// The last read of the session. Each read of the list comes after it.
+    @ObservationIgnored private var sessionCheck: Task<Void, Never>?
     private var closeRequested = false
     /// The owner chose another route while a pairing action ran. The new route starts after it.
     @ObservationIgnored private var routeChanged = false
@@ -48,12 +55,15 @@ public final class DevicesModel: OwnerCheckHandling {
         self.core = core
         syncControls = SyncModel(core: core)
         openVault = OpenVaultModel(core: core)
+        requests = DeviceRequestsModel(core: core)
+        requests.reload = { [weak self] in await self?.loadDevices() }
     }
 
     public func start() {
         guard checkReader == nil else { return }
         Task { [weak self] in
             guard let self else { return }
+            await self.checkSession(ends: false)
             await self.openVault.probe()
             await self.syncControls.reload()
         }
@@ -75,10 +85,12 @@ public final class DevicesModel: OwnerCheckHandling {
         clearCheck()
         syncControls.hideControls()
         openVault.close()
+        requests.endSession()
     }
 
     public func prepareToLock() {
         openVault.close()
+        requests.endSession()
         syncControls.prepareToLock()
         if pairing != nil {
             closeRequested = true
@@ -90,7 +102,9 @@ public final class DevicesModel: OwnerCheckHandling {
         syncControls.receive(event)
         openVault.receive(event)
         let sessionChanged = event.topics.contains("session")
-        if sessionChanged || event.topics.contains("devices") {
+        if sessionChanged { sessionCheck = Task { [weak self] in await self?.checkSession() } }
+        // The asks and the state of this Mac also depend on the account.
+        if sessionChanged || event.topics.contains("devices") || event.topics.contains("connect") {
             if closeRequested, !pairBusy {
                 // A close changes core state and must finish even if another event arrives.
                 Task { [weak self] in await self?.closePairing() }
@@ -122,6 +136,26 @@ public final class DevicesModel: OwnerCheckHandling {
         }
     }
 
+    /// The core sends `session` also without a lock: for the Touch ID setting, or to show the window.
+    /// Only a lock, another vault, or a new unlock ends the step of a device and closes its sheet. A lock
+    /// and an unlock can come as one event: the `unlock_id` of the session shows them.
+    /// `ends`: false for the first read, before any step.
+    private func checkSession(ends: Bool = true) async {
+        sessionRead += 1
+        let read = sessionRead
+        let mark = try? await core.sessionMark()
+        guard read == sessionRead else { return }
+        let now = mark.flatMap { mark in
+            mark.state == "unlocked" ? mark.unlockID.map { (path: mark.vault?.path, id: $0) } : nil
+        }
+        if ends, now == nil || (unlockKnown && (now?.id != unlock?.id || now?.path != unlock?.path)) {
+            requests.endSession()
+            if pairing != nil { Task { await closePairing() } }
+        }
+        unlock = now
+        unlockKnown = true
+    }
+
     public func showDevices() async {
         devicesVisible = true
         await loadDevices()
@@ -131,16 +165,21 @@ public final class DevicesModel: OwnerCheckHandling {
         devicesVisible = false
         devicesReload?.cancel()
         deviceRead += 1
+        requests.dismiss()
         await closePairing()
     }
 
     public func loadDevices() async {
+        // The end of a session clears the state of this Mac: read it after that.
+        await sessionCheck?.value
         if devices == nil { devicesFailure = nil }
         deviceRead += 1
         let read = deviceRead
         do {
             let result: DevicesSnapshot = try await core.devicesReply(.init(op: "devices"))
-            if read == deviceRead, !Task.isCancelled { devices = result }
+            guard read == deviceRead, !Task.isCancelled else { return }
+            devices = result
+            await requests.loadHere(isCurrent: { read == self.deviceRead })
         } catch {
             if read == deviceRead, !Task.isCancelled, let failure = Self.failure(error) {
                 devices = nil
@@ -457,7 +496,11 @@ public final class DevicesModel: OwnerCheckHandling {
         case .cancel:
             await syncControls.receiveCheck(event)
             await openVault.receiveCheck(event)
+            await requests.receiveCheck(event)
             if case .cancel(let id) = event, ownerCheck?.checkID == id { clearCheck() }
+        case .check(let check) where check.subject == "devices" && requests.isRunning:
+            // The core runs one step of the devices at a time, so this check is of the requests.
+            await requests.receiveCheck(event)
         case .check(let check) where check.subject == "devices":
             guard expectsOwnerCheck, !closeRequested, !routeChanged else {
                 try? await core.ownerCheckFinish(check.checkID, outcome: .cancelled)

@@ -6,12 +6,41 @@ public enum FakeDevices {
     public enum State: String, CaseIterable, Identifiable, Sendable {
         case both, tailscaleOnly, connectOnly, relayTeam, macTeam, otherMac, removing
         case noRoute, connectSetup, slowStart, startFailed, notServed
+        /// Requests without a code: two devices ask, the move waits or can start, another Mac holds
+        /// them, or allowed this Mac already.
+        case asks, moveWaits, moveReady, secondMac, secondMacAllowed
 
         public var id: String { rawValue }
+
+        /// The states of the requests without a code need an open account.
+        var hasAccount: Bool { [.asks, .moveWaits, .moveReady, .secondMac, .secondMacAllowed].contains(self) }
     }
 }
 
 extension FakeTransport {
+    /// As `failure(_:_:)`, with the reason of `no_route`.
+    fileprivate func failure(_ failure: DevicesFailure) throws -> String {
+        let envelope = CoreEnvelope<EmptyResult>(
+            ok: false, result: nil,
+            error: CoreFailure(code: failure.code, message: failure.message, reason: failure.reason?.rawValue)
+        )
+        return String(decoding: try JSONEncoder().encode(envelope), as: UTF8.self)
+    }
+
+    static let openAccountHandler: Handler = { fake, _ in
+        let state = fake.session.state == .unlocked ? "open" : "locked"
+        return try fake.success(AccountSnapshot(
+            state: state, text: nil, name: "Synthetic account", accountId: "acc_k7m2q4x3ca", checkedAt: nil,
+            plan: nil,
+            devices: [
+                .init(id: "dev_aaaaaaaaaa", name: "MacBook Pro", this: true, addedAt: nil, seenAt: nil, removable: false),
+                .init(id: "dev_bbbbbbbbbb", name: "iPhone 17 Pro", this: false, addedAt: nil, seenAt: nil, removable: true),
+            ],
+            recovery: "ok", group: nil, sharedVaults: 0, syncedVaults: 1, onlyDevice: false, canRecover: true,
+            flow: nil
+        ))
+    }
+
     static func devicesDomain(
         _ scenario: FakeDevices.State
     ) -> (handlers: [String: Handler], gates: [String: CallGate]) {
@@ -19,6 +48,8 @@ extension FakeTransport {
         let ops = [
             "devices", "device_remove", "pair_start", "pair_status", "pair_confirm", "pair_refuse",
             "pair_cancel", "pair_new_code", "remote_retry", "sync", "sync_now", "sync_passphrase",
+            "requests_here", "requests_allow", "requests_refuse", "requests_set", "requests_move",
+            "requests_ask", "requests_ask_cancel", "requests_cancel",
         ]
         var handlers: [String: Handler] = [:]
         for op in ops {
@@ -30,9 +61,38 @@ extension FakeTransport {
                 return try state.value.withLock { try $0.respond(fake, request, data: data) }
             }
         }
-        guard scenario == .slowStart else { return (handlers, [:]) }
-        let gate: CallGate = { fake, data in try await slowStart(fake, data: data, state: state) }
-        return (handlers, ["pair_start": gate])
+        var gates: [String: CallGate] = [:]
+        for op in ["requests_allow", "requests_set", "requests_move", "requests_ask"] {
+            gates[op] = { fake, data in try await requestsGate(fake, data: data, state: state) }
+        }
+        if scenario == .slowStart {
+            gates["pair_start"] = { fake, data in try await slowStart(fake, data: data, state: state) }
+        }
+        return (handlers, gates)
+    }
+
+    /// The owner check of a step of the requests. Off needs none.
+    private static func requestsGate(
+        _ fake: isolated FakeTransport, data: Data, state: FakeDevicesStorage
+    ) async throws -> String? {
+        let request = try JSONDecoder().decode(DevicesRequest.self, from: data)
+        guard fake.session.state == .unlocked, request.on != false else { return nil }
+        // As the core: another ask than the one that the owner saw ends before any owner check.
+        if request.op == "requests_allow", let refused = state.value.withLock({ $0.refusedAllow(request) }) {
+            return try fake.failure(refused)
+        }
+        let title = switch request.op {
+        case "requests_allow": "Allow requests on a device"
+        case "requests_set": "Turn on requests on a device"
+        case "requests_move": "Move requests to this Mac"
+        default: "Get requests on this Mac"
+        }
+        let revision = fake.syntheticSessionRevision
+        let passed = try await devicesCheck(fake, title: title, reason: title, fresh: true, state: state)
+        guard revision == fake.syntheticSessionRevision else {
+            return try fake.failure("changed", "The vault changed.")
+        }
+        return passed ? nil : try fake.failure("cancelled", "The owner check was cancelled.")
     }
 
     /// This Mac needs five seconds, or until a `pair_cancel` without `pairing`.
@@ -79,7 +139,10 @@ extension FakeTransport {
             }
             state.value.withLock { $0.pair?.set(.confirming) }
             fake.emit(topics: ["devices"])
-            let passed = try await devicesCheck(fake, device: pair.device)
+            let passed = try await devicesCheck(
+                fake, title: "Connect \(pair.device.name)", reason: "Confirm the six safety words.", fresh: false,
+                state: state
+            )
             guard revision == fake.syntheticSessionRevision else {
                 return try fake.failure("changed", "The vault changed.")
             }
@@ -99,11 +162,15 @@ extension FakeTransport {
         if scanned { emit(topics: ["devices"]) }
     }
 
-    private static func devicesCheck(_ fake: isolated FakeTransport, device: PairDevice) async throws -> Bool {
+    private static func devicesCheck(
+        _ fake: isolated FakeTransport, title: String, reason: String, fresh: Bool, state: FakeDevicesStorage
+    ) async throws -> Bool {
+        defer { state.value.withLock { $0.check = nil } }
         var method = OwnerCheck.Method.touchID
         while !Task.isCancelled {
             let id = UUID().uuidString
             let (replies, reply) = AsyncStream<OwnerCheckOutcome>.makeStream()
+            state.value.withLock { $0.check = reply }
             fake.registerOwnerCheckFinish(subject: "devices") { fake, data in
                 let request = try JSONDecoder().decode(CoreRequest.self, from: data)
                 guard request.checkID == id, let outcome = request.outcome else {
@@ -118,8 +185,8 @@ extension FakeTransport {
                 return try fake.success(EmptyResult())
             }
             let check = OwnerCheck(
-                checkID: id, attempt: 0, question: nil, method: method, title: "Connect \(device.name)",
-                reason: "Confirm the six safety words.", fresh: false, allowPassphrase: method == .touchID,
+                checkID: id, attempt: 0, question: nil, method: method, title: title,
+                reason: reason, fresh: fresh, allowPassphrase: method == .touchID,
                 error: nil, subject: "devices"
             )
             fake.emitOwnerCheck(.check(check))
@@ -171,21 +238,25 @@ private struct FakeDevicesFixture {
 
     static var now: UInt64 { UInt64(Date.now.timeIntervalSince1970) }
 
-    let state: FakeDevices.State
+    var state: FakeDevices.State
     var pair: Pair?
     /// The `pair_start` that waits for this Mac.
     var waiting: AsyncStream<Bool>.Continuation?
+    /// The owner check that waits. `requests_cancel` ends it.
+    var check: AsyncStream<OwnerCheckOutcome>.Continuation?
+    var asks: [DeviceAsk] = []
+    var here = RequestsHere(state: .thisMac)
     var rows: [DeviceRow]
     var needsPassphrase = true
     /// Why this Mac does not serve its devices, until `remote_retry`.
-    var problem: String?
+    var problem: DevicesFailure?
 
     init(_ state: FakeDevices.State) {
         self.state = state
         // `both` also lists devices that answer, so the default fake shows the list and every route.
         rows = switch state {
-        case .both, .relayTeam: Self.fixtures
-        case .macTeam, .notServed: Self.fixtures.filter { $0.kind != .watch }
+        case .both, .relayTeam, .moveWaits, .moveReady: Self.fixtures
+        case .macTeam, .notServed, .asks: Self.fixtures.filter { $0.kind != .watch }
         case .removing:
             [Self.fixtures[0], DeviceRow(
                 id: "q:fake:7", name: "iPhone 17 Pro", kind: .iphone,
@@ -194,31 +265,69 @@ private struct FakeDevicesFixture {
             )]
         default: [Self.fixtures[0]]
         }
-        problem = state == .notServed ? "Turn on Tailscale. Your Connect plan has no remote access." : nil
+        problem = state == .notServed ? .init(
+            code: "no_route", message: "Turn on Tailscale. Your Connect plan has no remote access.", reason: .noPlan
+        ) : nil
+        if state.hasAccount { rows[0].accountDevice = "dev_aaaaaaaaaa" }
+        // The iPhone of these teams asked with its paired keys, so the core knows its account device.
+        // In `asks` the paired iPhone has only the name of the one that asks.
+        if [.moveWaits, .moveReady].contains(state), let phone = rows.firstIndex(where: { $0.id == "q:fake:7" }) {
+            rows[phone].accountDevice = "dev_bbbbbbbbbb"
+        }
+        if state == .asks {
+            asks = [
+                .init(id: "3f9a1c0b7d24e685", name: "iPhone 17 Pro", kind: .iphone, existing: false,
+                      fingerprint: "1a2b 3c4d 5e6f", revision: String(repeating: "9c56cc51", count: 8),
+                      accountDevice: "dev_bbbbbbbbbb"),
+                .init(id: "91c0b7d24e6853fa", name: "Apple Watch Ultra", kind: .watch, existing: false,
+                      fingerprint: "1a2b 3c4d 5e6f", revision: String(repeating: "4b7de210", count: 8)),
+            ]
+        }
+        if state == .secondMac { here = .init(state: .off) }
+        if state == .secondMacAllowed { here = .init(state: .waiting, waitingFor: .sync) }
+    }
+
+    /// Why `requests_allow` ends before its owner check. Nil: it names exactly an open ask.
+    func refusedAllow(_ request: DevicesRequest) -> DevicesFailure? {
+        guard let id = request.ask, let fingerprint = request.fingerprint, let revision = request.revision else {
+            return .init(code: "invalid_input", message: "The request is invalid.")
+        }
+        guard asks.contains(where: { $0.id == id && $0.fingerprint == fingerprint && $0.revision == revision }) else {
+            return .init(code: "changed", message: "This device does not ask any more.")
+        }
+        return nil
+    }
+
+    var move: DeviceMove? {
+        switch state {
+        case .moveWaits: .init(ready: false, missing: ["Apple Watch", "iPhone 13 mini"])
+        case .moveReady: .init(ready: true, missing: [])
+        default: nil
+        }
     }
 
     private static var fixtures: [DeviceRow] { [
         DeviceRow(id: "this", name: "MacBook Pro", kind: .mac, answers: "", state: .thisMac, lastSeen: nil, removable: false, parent: nil),
         DeviceRow(id: "q:fake:7", name: "iPhone 17 Pro", kind: .iphone,
-                  answers: "Every answer, production and new credentials too.", state: .ready, lastSeen: now, removable: true, parent: nil),
+                  answers: "Every answer, production and new credentials too.", state: .ready, lastSeen: now, removable: true, parent: nil, requests: .on),
         DeviceRow(id: "q:fake:8", name: "Apple Watch", kind: .watch,
-                  answers: "Access requests: Allow Once and Deny.", state: .ready, lastSeen: now, removable: true, parent: "q:fake:7"),
+                  answers: "Access requests: Allow Once and Deny.", state: .ready, lastSeen: now, removable: true, parent: "q:fake:7", requests: .on),
         DeviceRow(id: "q:fake:9", name: "iPhone 13 mini", kind: .iphone,
-                  answers: "Every answer, production and new credentials too.", state: .offline, lastSeen: now - 259_200, removable: true, parent: nil),
+                  answers: "Every answer, production and new credentials too.", state: .offline, lastSeen: now - 259_200, removable: true, parent: nil, requests: .off),
     ] }
 
     var choices: PairChoices {
         switch state {
-        case .relayTeam:
+        case .relayTeam, .moveWaits, .moveReady:
             .init(team: .relay, routes: [.relay], watch: true, reason: .removeFirst,
                   text: "To change the route, remove the paired devices first.")
-        case .macTeam, .notServed:
+        case .macTeam, .notServed, .asks:
             .init(team: .thisMac, routes: [.thisMac], watch: false, reason: .removeFirst,
                   text: "To change the route, remove the paired devices first.")
         case .removing:
             .init(team: .relay, routes: [.relay], watch: true, reason: .removing,
                   text: "A device is still being removed. Try again soon.")
-        case .otherMac:
+        case .otherMac, .secondMac, .secondMacAllowed:
             .init(team: nil, routes: [], watch: false, reason: .otherMac,
                   text: "Another computer holds these requests. Add the iPhone there.")
         default:
@@ -248,7 +357,8 @@ private struct FakeDevicesFixture {
             return try fake.success(DevicesSnapshot(
                 devices: rows, canAdd: !offered.routes.isEmpty,
                 addNote: offered.routes.isEmpty ? offered.text : nil, pair: offered,
-                problem: problem
+                problem: problem?.message, problemCode: problem?.code, problemReason: problem?.reason,
+                asks: asks, move: move
             ))
         case "device_remove":
             guard let index = rows.firstIndex(where: { $0.id == request.id && $0.removable }) else {
@@ -257,11 +367,42 @@ private struct FakeDevicesFixture {
             let row = rows.remove(at: index)
             rows.removeAll { $0.parent == row.id && request.watches?.contains($0.id) == true }
         case "remote_retry": problem = nil
+        case "requests_here": return try fake.success(here)
+        case "requests_cancel":
+            check?.yield(.cancelled)
+            check?.finish()
+            return try fake.success(EmptyResult())
+        case "requests_allow", "requests_refuse":
+            // The ask can change while the owner reads the check.
+            if request.op == "requests_allow", let refused = refusedAllow(request) { return try fake.failure(refused) }
+            guard let index = asks.firstIndex(where: { $0.id == request.ask }) else {
+                return try fake.failure("changed", "This device does not ask any more.")
+            }
+            let ask = asks.remove(at: index)
+            if request.op == "requests_allow" {
+                rows.append(DeviceRow(
+                    id: "q:fake:\(ask.id)", name: ask.name, kind: ask.kind, answers: "", state: .offline,
+                    lastSeen: nil, removable: true, parent: nil, requests: .on, accountDevice: ask.accountDevice
+                ))
+            }
+        case "requests_set":
+            guard let index = rows.firstIndex(where: { $0.id == request.id && $0.requests != nil }),
+                  let on = request.on else {
+                return try fake.failure("changed", "This device is no longer in the list.")
+            }
+            rows[index].requests = on ? .on : .off
+        case "requests_move":
+            guard state == .moveReady else {
+                return try fake.failure("not_ready", "Open Apassy on your other paired devices first.")
+            }
+            state = .macTeam
+        case "requests_ask": here = .init(state: .waiting, waitingFor: .approval)
+        case "requests_ask_cancel": here = .init(state: .off)
         case "pair_start":
             guard let kind = request.kind else { return try fake.failure("invalid_input", "Select a device.") }
             let route: PairRoute = kind == .watch ? .relay : request.route ?? choices.team ?? .relay
             if let error = refusal(kind, route: route) {
-                return try fake.failure(error.code, error.message)
+                return try fake.failure(error)
             }
             return try start(kind, route: route, fake: fake)
         case "pair_status", "pair_new_code", "pair_cancel", "pair_confirm", "pair_refuse":
@@ -278,7 +419,7 @@ private struct FakeDevicesFixture {
                 rows.append(DeviceRow(
                     id: "q:fake:\(pair.id)", name: pair.device.name, kind: pair.kind == .iphone ? .iphone : .watch,
                     answers: pair.kind == .iphone ? "Every answer, production and new credentials too." : "Access requests: Allow Once and Deny.",
-                    state: .ready, lastSeen: Self.now, removable: true, parent: nil
+                    state: .ready, lastSeen: Self.now, removable: true, parent: nil, requests: .on
                 ))
             default: break
             }
@@ -314,7 +455,7 @@ private struct FakeDevicesFixture {
         }
         guard route == .thisMac else { return nil }
         return switch state {
-        case .noRoute: .init(code: "no_route", message: "Turn on Tailscale. Apassy Connect does not answer.")
+        case .noRoute: .init(code: "no_route", message: "Turn on Tailscale. Apassy Connect does not answer.", reason: .offline)
         case .connectSetup: .init(code: "connect_setup", message: "Turn on Tailscale, or set up Apassy Connect.")
         case .startFailed: .init(code: "start_failed", message: "Apassy’s agent service is off.")
         default: nil

@@ -33,6 +33,9 @@ struct DevicesTests {
             if request["op"] as? String != "pair_code", (response as? [String: Any])?["ok"] as? Bool == false {
                 let error = try #require(decoder.decode(CoreEnvelope<EmptyResult>.self, from: data).error)
                 #expect(!error.code.isEmpty && !error.message.isEmpty)
+                let sent = (response as? [String: Any])?["error"] as? [String: Any]
+                #expect(error.reason == sent?["reason"] as? String)
+                #expect((error.reason != nil) == (error.code == "no_route"))
                 continue
             }
             switch request["op"] as? String {
@@ -45,6 +48,20 @@ struct DevicesTests {
                     #expect(snapshot.pair?.reason?.rawValue == pair["reason"] as? String)
                 }
                 #expect(snapshot.problem == result?["problem"] as? String)
+                #expect(snapshot.problemCode == result?["problem_code"] as? String)
+                #expect(snapshot.problemReason?.rawValue == result?["problem_reason"] as? String)
+                let asks = try #require(result?["asks"] as? [[String: Any]])
+                #expect(snapshot.asks?.map(\.id) == asks.compactMap { $0["id"] as? String })
+                #expect(snapshot.asks?.map(\.fingerprint) == asks.compactMap { $0["fingerprint"] as? String })
+                #expect(snapshot.asks?.map(\.revision) == asks.compactMap { $0["revision"] as? String })
+                #expect(snapshot.asks?.map(\.accountDevice) == asks.map { $0["account_device"] as? String })
+                let move = result?["move"] as? [String: Any]
+                #expect(snapshot.move?.ready == move?["ready"] as? Bool)
+                #expect(snapshot.move?.missing == move?["missing"] as? [String])
+                let rows = try #require(result?["devices"] as? [[String: Any]])
+                #expect(snapshot.devices.map(\.requests?.rawValue) == rows.map { $0["requests"] as? String })
+                #expect(snapshot.devices.map(\.accountDevice) == rows.map { $0["account_device"] as? String })
+                #expect(snapshot.devices.allSatisfy { $0.kind != .watch || $0.accountDevice == nil })
                 #expect((snapshot.problem != nil) == (name == "devices_not_served"))
                 guard name == "devices" else { continue }
                 #expect(snapshot.canAdd)
@@ -87,6 +104,16 @@ struct DevicesTests {
                 #expect(snapshot.vaults.first?.status == .upToDate)
                 #expect(snapshot.vaults.first?.canSyncNow == true)
                 #expect(snapshot.vaults.last?.kind == .off)
+            case "requests_here":
+                let here = try #require(decoder.decode(CoreEnvelope<RequestsHere>.self, from: data).result)
+                #expect(here == RequestsHere(state: .waiting, waitingFor: .approval))
+            case "requests_allow", "requests_refuse", "requests_set", "requests_move", "requests_ask",
+                 "requests_ask_cancel", "requests_cancel":
+                #expect(try decoder.decode(CoreEnvelope<EmptyResult>.self, from: data).result != nil)
+                // The app sends exactly the fields of the contract.
+                let sent = try decoder.decode(DevicesRequest.self, from: JSONSerialization.data(withJSONObject: request))
+                let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sent)) as? NSDictionary
+                #expect(encoded == request as NSDictionary)
             case "device_remove", "pair_confirm", "pair_refuse", "pair_cancel", "sync_now", "sync_passphrase":
                 #expect(try decoder.decode(CoreEnvelope<EmptyResult>.self, from: data).result != nil)
             default:
@@ -434,6 +461,7 @@ func aRefusedStartNamesItsWayOut(
     await model.showDevices()
     await model.startPairing(.iphone, route: .thisMac)
     #expect(model.pairFailure?.code == code)
+    #expect(model.pairFailure?.reason == (state == .noRoute ? RouteReason.offline : nil))
     #expect(model.pairFailure?.pairRecovery == recovery)
     #expect(model.pairing?.started == nil)
     #expect(model.pairing?.route == .thisMac)
@@ -468,6 +496,8 @@ func aRelayTeamNamesTheWayToThisMac(_ state: FakeDevices.State, _ note: String?)
     defer { model.stop() }
     await model.showDevices()
     #expect(model.devices?.problem == "Turn on Tailscale. Your Connect plan has no remote access.")
+    #expect(model.devices?.problemCode == "no_route")
+    #expect(model.devices?.problemReason == .noPlan)
     await model.retryThisMac()
     #expect(model.devices != nil)
     #expect(model.devices?.problem == nil)
@@ -515,9 +545,9 @@ func aRelayTeamNamesTheWayToThisMac(_ state: FakeDevices.State, _ note: String?)
     #expect(AccountDeviceTarget.iphone.failure == "Apassy could not add this iPhone.")
     #expect(AccountDeviceTarget.iphone.done("Test iPhone")
         == "“Test iPhone” was added to your account.")
-    #expect(AccountDeviceTarget.iphone.doneHelp
-        == "For requests, choose Add Device… › iPhone for Requests, with the route This Mac.")
-    #expect(AccountDeviceTarget.computer.doneHelp == nil)
+    #expect(AccountDeviceTarget.iphone.nextStep == "For requests, open the vault on the iPhone and turn on requests there. "
+        + "Then allow it in Settings › Devices on your Mac.")
+    #expect(AccountDeviceTarget.computer.nextStep == nil)
     #expect(AccountDeviceTarget.computer.title == "Add a Computer to Connect")
     #expect(AccountDeviceTarget.computer.instruction
         == "On the other computer, choose Add This Mac to an Account and enter this code.")

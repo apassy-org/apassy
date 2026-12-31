@@ -15,7 +15,9 @@
             "state": "this_mac",
             "last_seen": null,
             "removable": false,
-            "parent": null
+            "parent": null,
+            "requests": null,
+            "account_device": "dev_m2k7q3x4ab"
           },
           {
             "id": "q:t_7k2m5q4x3c:7",
@@ -25,7 +27,9 @@
             "state": "ready",
             "last_seen": 1764875000,
             "removable": true,
-            "parent": null
+            "parent": null,
+            "requests": "on",
+            "account_device": "dev_p4n6r2t7bc"
           },
           {
             "id": "q:t_7k2m5q4x3c:9",
@@ -35,7 +39,9 @@
             "state": "offline",
             "last_seen": null,
             "removable": true,
-            "parent": "q:t_7k2m5q4x3c:7"
+            "parent": "q:t_7k2m5q4x3c:7",
+            "requests": "on",
+            "account_device": null
           },
           {
             "id": "linux:personal:t_7k2m5q4x3c:11",
@@ -45,9 +51,18 @@
             "state": "offline",
             "last_seen": null,
             "removable": false,
-            "parent": null
+            "parent": null,
+            "requests": null,
+            "account_device": null
           }
         ],
+        "asks": [],
+        "move": {
+          "ready": false,
+          "missing": [
+            "iPhone 17 Pro"
+          ]
+        },
         "can_add": true,
         "add_note": null,
         "pair": {
@@ -59,7 +74,9 @@
           "reason": "remove_first",
           "text": "To change the route, remove the paired devices first."
         },
-        "problem": null
+        "problem": null,
+        "problem_code": null,
+        "problem_reason": null
       }
     }
   },
@@ -79,9 +96,23 @@
             "state": "this_mac",
             "last_seen": null,
             "removable": false,
-            "parent": null
+            "parent": null,
+            "requests": null,
+            "account_device": "dev_m2k7q3x4ab"
           }
         ],
+        "asks": [
+          {
+            "id": "3f9a1c0b7d24e685",
+            "name": "iPhone 17 Pro",
+            "kind": "iphone",
+            "existing": false,
+            "fingerprint": "1a2b 3c4d 5e6f",
+            "revision": "9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab",
+            "account_device": "dev_p4n6r2t7bc"
+          }
+        ],
+        "move": null,
         "can_add": true,
         "add_note": null,
         "pair": {
@@ -94,7 +125,9 @@
           "reason": null,
           "text": null
         },
-        "problem": null
+        "problem": null,
+        "problem_code": null,
+        "problem_reason": null
       }
     }
   },
@@ -114,9 +147,13 @@
             "state": "this_mac",
             "last_seen": null,
             "removable": false,
-            "parent": null
+            "parent": null,
+            "requests": null,
+            "account_device": "dev_m2k7q3x4ab"
           }
         ],
+        "asks": [],
+        "move": null,
         "can_add": false,
         "add_note": "Another computer holds these requests. Add the iPhone there.",
         "pair": {
@@ -126,7 +163,9 @@
           "reason": "other_mac",
           "text": "Another computer holds these requests. Add the iPhone there."
         },
-        "problem": null
+        "problem": null,
+        "problem_code": null,
+        "problem_reason": null
       }
     }
   },
@@ -146,7 +185,9 @@
             "state": "this_mac",
             "last_seen": null,
             "removable": false,
-            "parent": null
+            "parent": null,
+            "requests": null,
+            "account_device": "dev_m2k7q3x4ab"
           },
           {
             "id": "q:t_7k2m5q4x3c:7",
@@ -156,9 +197,13 @@
             "state": "offline",
             "last_seen": 1764875000,
             "removable": true,
-            "parent": null
+            "parent": null,
+            "requests": "on",
+            "account_device": null
           }
         ],
+        "asks": [],
+        "move": null,
         "can_add": true,
         "add_note": null,
         "pair": {
@@ -170,7 +215,9 @@
           "reason": "remove_first",
           "text": "To change the route, remove the paired devices first."
         },
-        "problem": "Turn on Tailscale. Your Connect plan has no remote access."
+        "problem": "Turn on Tailscale. Your Connect plan has no remote access.",
+        "problem_code": "no_route",
+        "problem_reason": "no_plan"
       }
     }
   },
@@ -233,7 +280,8 @@
       "ok": false,
       "error": {
         "code": "no_route",
-        "message": "Turn on Tailscale. Apassy Connect does not answer."
+        "message": "Turn on Tailscale. Apassy Connect does not answer.",
+        "reason": "offline"
       }
     }
   },
@@ -441,6 +489,87 @@
       "fresh": false,
       "allow_passphrase": true,
       "error": null
+    }
+  },
+  "requests_allow": {
+    "request": {
+      "op": "requests_allow",
+      "ask": "3f9a1c0b7d24e685",
+      "fingerprint": "1a2b 3c4d 5e6f",
+      "revision": "9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_refuse": {
+    "request": {
+      "op": "requests_refuse",
+      "ask": "3f9a1c0b7d24e685"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_set": {
+    "request": {
+      "op": "requests_set",
+      "id": "q:t_7k2m5q4x3c:7",
+      "on": false
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_move": {
+    "request": {
+      "op": "requests_move"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_here": {
+    "request": {
+      "op": "requests_here"
+    },
+    "response": {
+      "ok": true,
+      "result": {
+        "state": "waiting",
+        "waiting_for": "approval"
+      }
+    }
+  },
+  "requests_ask": {
+    "request": {
+      "op": "requests_ask"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_ask_cancel": {
+    "request": {
+      "op": "requests_ask_cancel"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
+    }
+  },
+  "requests_cancel": {
+    "request": {
+      "op": "requests_cancel"
+    },
+    "response": {
+      "ok": true,
+      "result": {}
     }
   }
 }

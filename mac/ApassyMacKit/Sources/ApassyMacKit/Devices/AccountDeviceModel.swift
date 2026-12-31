@@ -41,9 +41,9 @@ public enum AccountDeviceTarget: String, CaseIterable, Sendable {
     }
 
     /// What the join alone does not do. Nil: nothing is missing.
-    public var doneHelp: String? {
+    public var nextStep: String? {
         switch self {
-        case .iphone: "For requests, choose Add Device… › iPhone for Requests, with the route This Mac."
+        case .iphone: "For requests, open the vault on the iPhone and turn on requests there. Then allow it in Settings › Devices on your Mac."
         case .computer: nil
         }
     }
@@ -201,18 +201,24 @@ public final class AccountDeviceModel {
         busy = false
     }
 
-    /// The core uses account IDs for standalone account rows. It identifies
-    /// the current device with explicit structured markers in both snapshots.
-    public static func rows(_ existing: [DeviceRow], account: any AccountDevices) -> [AccountDeviceRow] {
+    /// One row for one device. Only the IDs of the core join a row with a device of the account
+    /// (`account_device`, or the ID of a standalone account row), never a name. An Apple Watch has no
+    /// account device. A device that asks shows as its ask, so it gets no second row here.
+    public static func rows(
+        _ existing: [DeviceRow], asks: [DeviceAsk] = [], account: any AccountDevices
+    ) -> [AccountDeviceRow] {
+        let snapshot = DevicesSnapshot(devices: existing, canAdd: false, addNote: nil, asks: asks)
         let devices = Dictionary(account.devices.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let current = account.devices.first(where: { $0.this })
-        var linked: Set<String> = []
-        var rows = existing.map { row in
+        var linked = snapshot.askingAccountDevices
+        var rows = snapshot.listed.map { row in
             let accountDevice: AccountDevice?
             if row.id.hasPrefix("account:") {
                 accountDevice = devices[String(row.id.dropFirst("account:".count))]
             } else if row.id == "this", row.state == .thisMac {
                 accountDevice = current
+            } else if row.kind != .watch {
+                accountDevice = row.accountDevice.flatMap { devices[$0] }
             } else {
                 accountDevice = nil
             }
@@ -223,6 +229,15 @@ public final class AccountDeviceModel {
             AccountDeviceRow(existing: nil, account: $0)
         })
         return rows
+    }
+
+    /// The account device of an ask that has no other row. Its ask must then offer the account removal.
+    public static func device(
+        of ask: DeviceAsk, in existing: [DeviceRow], account: any AccountDevices
+    ) -> AccountDevice? {
+        guard ask.kind != .watch, let id = ask.accountDevice,
+              !existing.contains(where: { !$0.id.hasPrefix("account:") && $0.accountDevice == id }) else { return nil }
+        return account.devices.first { $0.id == id }
     }
 }
 
