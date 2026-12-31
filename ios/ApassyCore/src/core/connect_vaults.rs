@@ -38,9 +38,10 @@ use apassy::sync::{
 
 use super::config::{VaultEntry, valid_id};
 use super::errors::{CoreError, CoreResult};
+use super::local_vault::{Session, StagedVault, state_file};
 use super::sync::StatusAnswer;
 use super::wire::{Empty, Secret, ok, params};
-use super::{Closing, Core, VaultId, guard, now, sidecar};
+use super::{Core, VaultId, guard, now, sidecar};
 
 /// `sync_source` of a vault that was opened from the Connect account.
 const SOURCE: &str = "connect";
@@ -140,7 +141,7 @@ struct Downloaded {
 #[derive(Serialize)]
 struct Opened {
     vault: VaultEntry,
-    /// False when the app locked or left the screen meanwhile: the vault is here, closed.
+    /// False when the app locked or left the screen right after: the vault is here, closed.
     unlocked: bool,
 }
 
@@ -560,6 +561,7 @@ impl Core {
 
     /// Open the copy that waits. After a failure the copy stays for another try.
     fn connect_vault_open(&self, team_id: &str, passphrase: &Secret) -> CoreResult<Opened> {
+        let session = self.new_vault_session();
         let (ready, turn, ends) = {
             let mut state = guard(&self.connect_vaults);
             let ready = state
@@ -568,12 +570,12 @@ impl Core {
                 .ok_or_else(choose_again)?;
             (ready, state.turn, state.ends)
         };
-        match self.adopt_from_account(&ready, passphrase.expose(), turn) {
+        match self.adopt_from_account(&ready, passphrase.expose(), turn, session) {
             Ok(vault) => {
                 drop(ready);
                 Ok(Opened {
                     vault,
-                    unlocked: self.unlock_opened(passphrase.expose(), ends),
+                    unlocked: guard(&self.connect_vaults).ends == ends,
                 })
             }
             Err(error) => {
@@ -584,13 +586,15 @@ impl Core {
         }
     }
 
-    /// Make the vault from the checked copy, then give it its name and its entry. Until the
-    /// commit nothing of this iPhone changed.
+    /// Make the vault from the checked copy, then give it its name and its entry, and select and
+    /// unlock it, in one step. Until the commit nothing of this iPhone changed, and the vault
+    /// that is open stays open.
     fn adopt_from_account(
         &self,
         ready: &Ready,
         passphrase: &str,
         turn: u64,
+        session: Session,
     ) -> CoreResult<VaultEntry> {
         // The account of the download, with the same key.
         let same = self
@@ -644,38 +648,19 @@ impl Core {
             ));
         }
 
-        // A lock or a suspend waits here, or it came first and the turn ended.
-        let _opening = guard(&self.opening);
-        if guard(&self.connect_vaults).turn != turn {
-            return Err(cancelled());
-        }
         let file = self.paths.vault_file(&ready.vault_id);
-        let state_file = sync_dir.join(format!("{}.json", ready.vault_id));
         if guard(&self.list).get(&ready.vault_id).is_some() {
             return Err(already_here());
         }
-        if is_taken(&file) || is_taken(&state_file) {
+        if is_taken(&file) || is_taken(&state_file(&self.paths, &ready.vault_id)) {
             return Err(CoreError::new(
                 "io",
                 "A file of this vault is on this iPhone already. Apassy did not replace it.",
             ));
         }
-        self.close(Closing::Switch);
-        let undo = || {
-            let _ = fs::remove_file(&file);
-            let _ = fs::remove_file(&state_file);
-        };
-        if fs::rename(&staged.file, &file)
-            .and_then(|()| fs::rename(&staged.state, &state_file))
-            .is_err()
-        {
-            undo();
-            return Err(CoreError::io());
-        }
-        let mut list = guard(&self.list);
         let entry = VaultEntry {
             id: ready.vault_id.clone(),
-            name: free_name(&list.vaults, &ready.name),
+            name: free_name(&guard(&self.list).vaults, &ready.name),
             sync_source: Some(SOURCE.to_owned()),
             relay_url: Some(report.link.url),
             // Not a relay team of this vault: see the module documentation. The sync state
@@ -687,30 +672,21 @@ impl Core {
             alt: Vec::new(),
             node_name: None,
         };
-        let mut next = list.clone();
-        next.put(entry.clone());
-        if let Err(error) = next.save(&self.paths.data_dir) {
-            drop(list);
-            undo();
-            return Err(error);
-        }
-        *list = next;
-        Ok(entry)
-    }
-
-    /// Select and unlock the vault that was just added. It is on this iPhone whatever happens
-    /// here, so a lock or a failure only leaves it closed.
-    fn unlock_opened(&self, passphrase: &str, ends: u64) -> bool {
-        let _ = self.select_relay();
-        let ended = || guard(&self.connect_vaults).ends != ends;
-        if ended() || self.unlock(passphrase, false).is_err() {
-            return false;
-        }
-        if ended() {
-            self.close(Closing::Lock);
-            return false;
-        }
-        true
+        // It opens this vault by its own file, so the passphrase never goes to the vault that
+        // is selected meanwhile. A failure leaves the open vault as it is.
+        self.publish_vault(
+            StagedVault::new(staged.file.clone()),
+            Some(&staged.state),
+            entry,
+            passphrase,
+            &|| {
+                // A cancel, a lock, or a suspend ends the turn.
+                if guard(&self.connect_vaults).turn != turn {
+                    return Err(cancelled());
+                }
+                self.check_session(session)
+            },
+        )
     }
 
     // ---- The sync of a vault of the account. ----

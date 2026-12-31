@@ -1031,10 +1031,12 @@ impl Core {
     fn unlock(&self, passphrase: &str, keep: bool) -> CoreResult<()> {
         // First the close: when an additional vault was active, it selects the home vault.
         self.close(Closing::Switch);
-        let entry = self.selected()?;
         // A lock or a suspend waits for the key derivation, then closes this vault.
         let _opening = guard(&self.opening);
         let closes = self.closes.load(Ordering::SeqCst);
+        // After the count: a selection from here on ends this unlock, so the vault that opens is
+        // always the selected one.
+        let entry = self.selected()?;
         let mut vault = Vault::open(&self.paths.vault_file(&entry.id))?;
         vault.unlock(passphrase)?;
         let mut slot = guard(&self.vault);

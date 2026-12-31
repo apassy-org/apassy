@@ -806,3 +806,119 @@ fn the_questions_of_another_vault_go_on_beside_an_active_connect_vault() {
     call(core, json!({"op": "access_requests_list"}));
     call(core, json!({"op": "credential_requests_list"}));
 }
+
+/// The vault that is open, and the one that the app shows.
+fn selected(phone: &Phone) -> (String, bool) {
+    let info = call(&phone.core, json!({"op": "info"}));
+    (
+        info["selected"].as_str().expect("selected").to_owned(),
+        info["unlocked"].as_bool().expect("unlocked"),
+    )
+}
+
+fn new_local(phone: &Phone, name: &str) -> String {
+    let made = call(
+        &phone.core,
+        json!({"op": "create_local_vault", "name": name, "passphrase": PASS}),
+    );
+    made["vault"]["id"].as_str().expect("id").to_owned()
+}
+
+/// An opening that fails at any step adds nothing, and the vault that is open stays open. The copy
+/// waits for another try.
+#[test]
+fn an_opening_that_fails_leaves_the_open_vault_as_it_is() {
+    let w = world();
+    let home = new_local(&w.phone, "Home");
+    call(
+        &w.phone.core,
+        json!({"op": "save", "item": {"title": "Kept", "kind": "login", "fields": [
+            {"name": "username", "value": "synthetic", "secret": false}]}}),
+    );
+    w.phone.download(&w.mac.team);
+    let open = json!({"op": "connect_vault_open", "team_id": w.mac.team, "passphrase": PASS});
+    for step in ["marked", "linked", "named", "opened", "list-write"] {
+        w.phone.core.set_test_steps(move |name| name != step);
+        assert_eq!(fail(&w.phone.core, open.clone()), "io", "{step}");
+        assert_eq!(selected(&w.phone), (home.clone(), true), "{step}");
+        assert_eq!(w.phone.titles(), ["Kept"], "{step}");
+        assert_eq!(w.phone.vault_count(), 1, "{step}");
+        assert!(!w.phone.vault_file(&w.mac.vault_id).exists(), "{step}");
+        let state = format!("sync/{}.json", w.mac.vault_id);
+        assert!(!w.phone.dir.path().join(state).exists(), "{step}");
+        w.phone.assert_nothing_staged();
+    }
+    w.phone.core.set_test_steps(|_| true);
+    assert_eq!(call(&w.phone.core, open)["unlocked"], true);
+    assert_eq!(selected(&w.phone), (w.mac.vault_id.clone(), true));
+    assert_eq!(w.phone.titles(), ["Alpha"]);
+    assert_eq!(w.phone.sync()["state"], "synced");
+}
+
+/// Another vault is selected while the copy opens: its passphrase is the same one, and still the
+/// opening unlocks no other vault than its own.
+#[test]
+fn a_selection_during_an_opening_gets_no_passphrase() {
+    let w = world();
+    let first = new_local(&w.phone, "First");
+    let _second = new_local(&w.phone, "Second");
+    w.phone.download(&w.mac.team);
+    let open = json!({"op": "connect_vault_open", "team_id": w.mac.team, "passphrase": PASS});
+    for step in ["marked", "named"] {
+        let (at_step, reached) = std::sync::mpsc::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        w.phone.core.set_test_steps(move |name| {
+            if name == step {
+                at_step.send(()).expect("the test");
+                wait.lock().unwrap().recv().expect("the test");
+            }
+            true
+        });
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| fail(&w.phone.core, open.clone()));
+            reached.recv().expect("the step");
+            call(&w.phone.core, json!({"op": "select", "vault_id": first}));
+            go_on.send(()).expect("the opening");
+            assert_eq!(opening.join().expect("the opening"), "cancelled", "{step}");
+        });
+        assert_eq!(selected(&w.phone), (first.clone(), false), "{step}");
+        assert_eq!(w.phone.vault_count(), 2, "{step}");
+        w.phone.assert_nothing_staged();
+    }
+    w.phone.core.set_test_steps(|_| true);
+    assert_eq!(call(&w.phone.core, open)["unlocked"], true);
+    assert_eq!(selected(&w.phone), (w.mac.vault_id.clone(), true));
+}
+
+/// The app ended while the files of the vault had their names and the list did not: the next start
+/// removes both, so the vault can be opened again.
+#[test]
+fn a_crash_during_an_opening_leaves_no_file_in_the_way() {
+    let w = world();
+    let Phone { dir, core } = w.phone;
+    let file = dir.path().join(format!("vaults/{}.apassy", w.mac.vault_id));
+    let state = dir.path().join(format!("sync/{}.json", w.mac.vault_id));
+    let meta = {
+        fs::write(&file, b"synthetic half-made vault").expect("vault");
+        fs::write(&state, b"{}").expect("state");
+        fs::metadata(&file).expect("meta")
+    };
+    use std::os::unix::fs::MetadataExt;
+    let marker = dir
+        .path()
+        .join(format!("sync/icloud-import-{}.json", w.mac.vault_id));
+    fs::write(
+        &marker,
+        json!({"id": w.mac.vault_id, "device": meta.dev(), "inode": meta.ino()}).to_string(),
+    )
+    .expect("marker");
+    core.shutdown();
+    drop(core);
+    let config = json!({"data_dir": dir.path(), "device_name": "Synthetic iPhone",
+                        "role": "app", "connect_url": w.connect.url});
+    let _core = Core::new(&config.to_string()).expect("core");
+    for left in [&file, &state, &marker] {
+        assert!(!left.exists(), "{} is left", left.display());
+    }
+}

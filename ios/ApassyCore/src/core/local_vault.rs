@@ -256,7 +256,12 @@ pub(super) fn recover_unfinished(paths: &Paths, when: Recovery) {
         let listed = list.get(id).is_some();
         let file = paths.vault_file(id);
         let done = match kind {
-            MarkerKind::Publish => listed || record.remove_file(&file),
+            // The sync state of a Connect vault goes with its file, never with another one.
+            MarkerKind::Publish => {
+                listed
+                    || (record.remove_file(&file)
+                        && (fs::symlink_metadata(&file).is_ok() || unlink(&state_file(paths, id))))
+            }
             MarkerKind::Remove if !listed => record.delete_vault(paths),
             MarkerKind::Remove => match fs::symlink_metadata(&file) {
                 // The removal did not get to the list: the vault stays.
@@ -272,6 +277,11 @@ pub(super) fn recover_unfinished(paths: &Paths, when: Recovery) {
             end_marker(&path);
         }
     }
+}
+
+/// The relay sync state of the vault `id`.
+pub(super) fn state_file(paths: &Paths, id: &str) -> PathBuf {
+    paths.data_dir.join("sync").join(format!("{id}.json"))
 }
 
 /// A closed new vault under a private name. It goes with its lock file when this drops.
@@ -297,6 +307,8 @@ impl Drop for StagedVault {
 /// marker stays while it cannot.
 struct Publishing {
     file: PathBuf,
+    /// The relay sync state that this call put beside the file.
+    state: Option<PathBuf>,
     marker: Option<Marker>,
 }
 
@@ -316,6 +328,7 @@ impl Publishing {
 impl Drop for Publishing {
     fn drop(&mut self) {
         if let Some(marker) = self.marker.take()
+            && self.state.as_deref().is_none_or(unlink)
             && marker.record.remove_file(&self.file)
         {
             marker.end();
@@ -366,7 +379,7 @@ impl Core {
         }
     }
 
-    fn check_session(&self, session: Session) -> CoreResult<()> {
+    pub(super) fn check_session(&self, session: Session) -> CoreResult<()> {
         if self.closes.load(Ordering::SeqCst) == session.closes
             && self.ends.load(Ordering::SeqCst) == session.ends
         {
@@ -427,9 +440,25 @@ impl Core {
         passphrase: &str,
         session: Session,
     ) -> CoreResult<VaultEntry> {
+        self.publish_vault(staged, None, entry, passphrase, &|| {
+            self.check_session(session)
+        })
+    }
+
+    /// As [`Self::publish_new_vault`], for a vault with a relay too: `state` is its staged sync
+    /// state. `still_wanted` says whether the call goes on; it runs under the vault mutex, and
+    /// takes no vault, list, or questions mutex.
+    pub(super) fn publish_vault(
+        &self,
+        staged: StagedVault,
+        state: Option<&Path>,
+        entry: VaultEntry,
+        passphrase: &str,
+        still_wanted: &dyn Fn() -> CoreResult<()>,
+    ) -> CoreResult<VaultEntry> {
         let file = self.paths.vault_file(&entry.id);
         // Drops last: the vault is closed when its file goes.
-        let publishing = Publishing {
+        let mut publishing = Publishing {
             marker: Some(Marker::new(
                 &self.paths,
                 MarkerKind::Publish,
@@ -437,6 +466,7 @@ impl Core {
                 &staged.0,
             )?),
             file: file.clone(),
+            state: None,
         };
         self.step("marked")?;
         // An exclusive link: no rename may replace an existing vault.
@@ -446,17 +476,25 @@ impl Core {
             return Err(CoreError::io());
         }
         sync_dir(&self.paths.data_dir.join("vaults"))?;
+        if let Some(staged) = state {
+            let state = state_file(&self.paths, &entry.id);
+            fs::hard_link(staged, &state).map_err(|_| CoreError::io())?;
+            publishing.state = Some(state);
+            sync_dir(&self.paths.data_dir.join("sync"))?;
+        }
         self.step("named")?;
 
         let _opening = guard(&self.opening);
-        self.check_session(session)?;
+        still_wanted()?;
         // Opened under its final name: SQLite makes the journal next to the name that it knows.
         let mut vault = Vault::open(&file)?;
         vault.unlock(passphrase)?;
         self.step("opened")?;
         let _switching = self.switch_active()?;
         let mut slot = guard(&self.vault);
-        self.check_session(session)?;
+        still_wanted()?;
+        // Its relay sync, before the commit: from there on nothing can fail.
+        let relay = self.relay_of(&entry)?;
         if guard(&self.list).get(&entry.id).is_some() {
             return Err(CoreError::invalid("This vault is on this iPhone already."));
         }
@@ -497,7 +535,11 @@ impl Core {
         self.close_beside();
         *guard(&self.kept) = None;
         *guard(&self.icloud_pending) = None;
-        *guard(&self.relay) = None;
+        // The keys of the earlier sync leave memory, as in `close`: the core can keep a clone.
+        let earlier = std::mem::replace(&mut *guard(&self.relay), relay);
+        if let Some(earlier) = earlier {
+            earlier.forget();
+        }
         *guard(&self.status) = super::sync::Memory::default();
         let vault = slot.insert(vault);
         let _ = self.questions_capture(vault);
