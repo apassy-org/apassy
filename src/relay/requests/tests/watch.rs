@@ -122,12 +122,12 @@ impl Owner {
         path
     }
 
-    fn to_mac(&mut self) {
+    fn carry_to_mac(&mut self) {
         let copy = self.copy_of_phone();
         self.mac.merge_from(&copy, &SyncScope::vault()).unwrap();
     }
 
-    fn to_phone(&mut self) {
+    fn carry_to_phone(&mut self) {
         let copy = self.copy_of_mac();
         self.phone.merge_from(&copy, &SyncScope::vault()).unwrap();
     }
@@ -286,7 +286,7 @@ fn a_grant_allows_exactly_this_watch_without_a_click() {
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
     assert_eq!(o.state(None), SwitchState::Asking);
-    o.to_mac();
+    o.carry_to_mac();
     let ask = open_asks(&o.mac, &o.known, NOW).unwrap().remove(0);
     let grant = check_grant(&o.mac, &o.known, &ask, NOW).unwrap().unwrap();
     assert_eq!(grant.iphone.uuid, o.phone_uuid);
@@ -297,7 +297,7 @@ fn a_grant_allows_exactly_this_watch_without_a_click() {
     // It is used: a second look allows nothing.
     assert_eq!(o.mac_allows(NOW), 0);
 
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Allowed);
     assert_eq!(o.state(Some(&watch.report(false))), SwitchState::Allowed);
     assert_eq!(o.state(Some(&watch.report(true))), SwitchState::On);
@@ -310,7 +310,7 @@ fn watch_grant_binds_every_field() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     let record = read_grant(&o.mac, &watch);
     let body = record["body"].as_str().unwrap().to_owned();
     let signature = decode_b64u(record["signature"].as_str().unwrap()).unwrap();
@@ -530,7 +530,7 @@ fn watch_grant_ignored_without_support() {
     };
     let before = names(&o.mac);
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     let after = names(&o.mac);
     let new: Vec<&String> = after.difference(&before).collect();
     let known: Vec<&&String> = new
@@ -579,7 +579,7 @@ fn a_damaged_or_late_grant_leaves_the_click() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     let with = open_asks(&o.mac, &o.known, NOW).unwrap();
     assert_eq!(with.len(), 1);
     assert_eq!(with[0].offer, watch.offer.open(NOW).unwrap());
@@ -598,7 +598,7 @@ fn a_damaged_or_late_grant_leaves_the_click() {
     }
     // The click still works.
     o.allow(&with[0], late).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(Some(&watch.report(true))), SwitchState::On);
 }
 
@@ -634,7 +634,7 @@ fn watch_pair_crash_matrix() {
         }
         if stop >= 2 {
             o.turn_on(&watch, NOW).unwrap();
-            o.to_mac();
+            o.carry_to_mac();
             expected = SwitchState::Asking;
         }
         if stop >= 3 {
@@ -657,7 +657,7 @@ fn watch_pair_crash_matrix() {
         }
         if stop >= 4 {
             assert_eq!(o.mac_allows(NOW), 1, "{what}");
-            o.to_phone();
+            o.carry_to_phone();
             expected = SwitchState::Allowed;
         }
         // A restart of the iPhone.
@@ -670,9 +670,9 @@ fn watch_pair_crash_matrix() {
             // Off works from each state, and it never says "off" before the Mac answered.
             o.turn_off(&watch);
             assert_eq!(o.state(None), SwitchState::Removing, "{what}");
-            o.to_mac();
+            o.carry_to_mac();
             o.assert_ended_on_the_mac(&watch, &what);
-            o.to_phone();
+            o.carry_to_phone();
             assert_eq!(o.state(None), SwitchState::Off, "{what}");
         } else {
             assert_eq!(o.mac_allows(NOW), 0, "{what}");
@@ -695,32 +695,32 @@ fn watch_revoke_wins() {
             0 => o.turn_off(&watch),
             // It has the grant and did not use it yet.
             1 => {
-                o.to_mac();
+                o.carry_to_mac();
                 o.turn_off(&watch);
             }
             // The grant is used, and the row did not reach the iPhone.
             2 => {
-                o.to_mac();
+                o.carry_to_mac();
                 assert_eq!(o.mac_allows(NOW), 1);
                 o.turn_off(&watch);
             }
             // The row is on the iPhone too.
             3 => {
-                o.to_mac();
+                o.carry_to_mac();
                 assert_eq!(o.mac_allows(NOW), 1);
-                o.to_phone();
+                o.carry_to_phone();
                 o.turn_off(&watch);
             }
             // The owner clicked on the Mac at the same time.
             4 => {
-                o.to_mac();
+                o.carry_to_mac();
                 o.turn_off(&watch);
                 let ask = open_asks(&o.mac, &o.known, NOW).unwrap().remove(0);
                 o.allow(&ask, NOW).unwrap();
             }
             // The watch cancelled first; the Mac had allowed it.
             5 => {
-                o.to_mac();
+                o.carry_to_mac();
                 assert_eq!(o.mac_allows(NOW), 1);
                 let own = o.phone_signer.public_key().to_vec();
                 let offer = watch.offer.open(NOW).unwrap();
@@ -730,12 +730,12 @@ fn watch_revoke_wins() {
             }
             // The Mac turned the requests of the watch off and on again after the revoke.
             _ => {
-                o.to_mac();
+                o.carry_to_mac();
                 assert_eq!(o.mac_allows(NOW), 1);
                 o.turn_off(&watch);
                 let uuid = Owner::row(&o.mac, &watch).unwrap().uuid;
                 o.mac.set_requests_on(&uuid, false).unwrap();
-                o.to_mac();
+                o.carry_to_mac();
                 o.mac.set_requests_on(&uuid, true).unwrap();
                 assert_eq!(o.mac.answering_device(&uuid).unwrap(), None);
             }
@@ -745,7 +745,7 @@ fn watch_revoke_wins() {
             SwitchState::Removing,
             "{what}"
         );
-        o.to_mac();
+        o.carry_to_mac();
         // A restart of the Mac right after the sync, before its cleanup.
         o.mac.lock().unwrap();
         o.mac.unlock(PASS).unwrap();
@@ -754,7 +754,7 @@ fn watch_revoke_wins() {
         o.mac.merge_from(&stale, &SyncScope::vault()).unwrap();
         o.phone.merge_from(&stale, &SyncScope::vault()).unwrap();
         o.assert_ended_on_the_mac(&watch, &what);
-        o.to_phone();
+        o.carry_to_phone();
         assert_eq!(
             o.state(Some(&watch.report(true))),
             SwitchState::Off,
@@ -785,7 +785,7 @@ fn watch_stale_attempt_never_counts() {
     // The next attempt waits for the end of this one.
     let second = Watch::new();
     assert!(o.turn_on(&second, NOW).is_ok(), "nobody answered the first");
-    o.to_mac();
+    o.carry_to_mac();
     let open = open_asks(&o.mac, &o.known, NOW).unwrap();
     assert_eq!(open.len(), 1, "only the second attempt asks");
     assert_eq!(open[0].id, second.id());
@@ -794,7 +794,7 @@ fn watch_stale_attempt_never_counts() {
     assert_eq!(o.mac_allows(NOW), 1);
     assert!(Owner::row(&o.mac, &first).is_none());
     assert!(Owner::row(&o.mac, &second).is_some());
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(Some(&second.report(true))), SwitchState::On);
     // While the second is on, no third attempt starts, and the first watch is not on.
     assert!(o.turn_on(&Watch::new(), NOW).is_err());
@@ -803,15 +803,15 @@ fn watch_stale_attempt_never_counts() {
     // Off and on again: the confirmation of the second says nothing about the third.
     o.turn_off(&second);
     assert!(o.turn_on(&Watch::new(), NOW).is_err(), "still removing");
-    o.to_mac();
+    o.carry_to_mac();
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Off);
     let third = Watch::new();
     o.turn_on(&third, NOW).unwrap();
     o.turn_off(&third);
     assert_eq!(o.state(None), SwitchState::Removing);
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Removing, "an old confirmation");
 }
 
@@ -836,13 +836,13 @@ fn a_refused_or_cancelled_watch_spends_its_grant() {
                     (name.clone(), value.to_vec())
                 })
                 .collect();
-            o.to_mac();
+            o.carry_to_mac();
             assert_eq!(open_asks(&o.mac, &o.known, NOW).unwrap().len(), 1);
             if cancelled {
                 let own = o.phone_signer.public_key().to_vec();
                 let offer = watch.offer.open(NOW).unwrap();
                 assert!(cancel_watch_ask(&mut o.phone, &o.known, &own, &offer, NOW).unwrap());
-                o.to_mac();
+                o.carry_to_mac();
             } else {
                 close_ask(&mut o.mac, &watch.id()).unwrap();
             }
@@ -857,7 +857,7 @@ fn a_refused_or_cancelled_watch_spends_its_grant() {
             );
             o.assert_ended_on_the_mac(&watch, &what);
             // The iPhone waits for the word of the Mac, and then it says what happened.
-            o.to_phone();
+            o.carry_to_phone();
             assert_eq!(o.state(None), SwitchState::Refused, "{what}");
             assert!(o.turn_on(&Watch::new(), NOW).is_ok(), "{what}");
         }
@@ -869,7 +869,7 @@ fn a_refused_or_cancelled_watch_spends_its_grant() {
     o.turn_on(&watch, NOW).unwrap();
     let ask = format!("{ASK_PREFIX}{}", watch.id());
     let value = o.phone.read_vault_secret(&ask).unwrap().unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
     o.mac.write_requests_record(&ask, &value).unwrap();
     close_ask(&mut o.mac, &watch.id()).unwrap();
@@ -897,9 +897,9 @@ fn watch_off_needs_every_confirmation() {
         NOW,
     )
     .unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
 
     // The MacBook, with its own file and its own queue, which has the watch in it.
@@ -924,9 +924,9 @@ fn watch_off_needs_every_confirmation() {
     assert_eq!(view(&mut o).waits_for.len(), 2);
 
     // The first Mac: its row alone, then its relay, then its word. Each step alone is not enough.
-    o.to_mac();
+    o.carry_to_mac();
     let removed = o.mac.remove_revoked_watches().unwrap().remove(0);
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(
         view(&mut o).waits_for.len(),
         2,
@@ -935,10 +935,10 @@ fn watch_off_needs_every_confirmation() {
     o.mac
         .confirm_relay_revocation(&removed.uuid, TEAM, 7)
         .unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(view(&mut o).waits_for.len(), 2, "no signed word yet");
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     let now = view(&mut o);
     assert_eq!(now.state, SwitchState::Removing);
     assert_eq!(now.waits_for, ["Synthetic MacBook"], "one Mac is away");
@@ -987,11 +987,11 @@ fn off_waits_for_a_mac_without_a_queue() {
     let watch = Watch::new();
     let book = second_mac(&mut o.mac, 3);
     o.known.known.push(book.signer.public_key().to_vec());
-    o.to_phone();
+    o.carry_to_phone();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
-    o.to_phone();
+    o.carry_to_phone();
     let copy = o.copy_of_mac();
     let (mut laptop, _) =
         Vault::adopt_sync_copy(&copy, &o.dir.path().join("book.db"), PASS).unwrap();
@@ -1006,9 +1006,9 @@ fn off_waits_for_a_mac_without_a_queue() {
     let allow = access::signed(&laptop, id, &uuid, Choice::AllowOnce, &watch.answer);
 
     o.turn_off(&watch);
-    o.to_mac();
+    o.carry_to_mac();
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     let view = |o: &mut Owner| watch_switch(&mut o.phone, &o.known, None, NOW).unwrap();
     // The race: this Mac did not sync, so the answer still counts there, and "off" would be wrong.
     assert!(RemoteAccessAnswer::verify(&laptop, id, allow.clone(), 7).is_ok());
@@ -1040,12 +1040,12 @@ fn a_word_without_a_node_is_not_enough_for_a_mac_with_a_team() {
     let mut o = owner();
     let watch = Watch::new();
     let book = second_mac(&mut o.mac, 3);
-    o.to_phone();
+    o.carry_to_phone();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
     o.turn_off(&watch);
-    o.to_mac();
+    o.carry_to_mac();
     assert!(
         !confirm_without_queue(&mut o.mac, &o.known, &o.mini, NOW).unwrap(),
         "the Mac of the route reads its node"
@@ -1061,7 +1061,7 @@ fn a_word_without_a_node_is_not_enough_for_a_mac_with_a_team() {
         NOW,
     )
     .unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     let waits = |o: &mut Owner| {
         let view = watch_switch(&mut o.phone, &o.known, None, NOW).unwrap();
         (view.state, view.waits_for.len())
@@ -1069,10 +1069,10 @@ fn a_word_without_a_node_is_not_enough_for_a_mac_with_a_team() {
     assert_eq!(waits(&mut o), (SwitchState::Removing, 2));
     // With the list of its node it counts, and the other Mac, which has no account here, does not.
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(waits(&mut o), (SwitchState::Removing, 1));
     o.mac.remove_trusted_device(&book.uuid).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(waits(&mut o), (SwitchState::Off, 0));
 }
 
@@ -1083,9 +1083,9 @@ fn an_unfinished_removal_outlives_the_row_of_the_iphone() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
-    o.to_phone();
+    o.carry_to_phone();
     let switch = format!("{SWITCH_PREFIX}{}", o.phone_uuid);
     let on = o.phone.read_vault_secret(&switch).unwrap().unwrap();
     o.turn_off(&watch);
@@ -1124,9 +1124,9 @@ fn an_unfinished_removal_outlives_the_row_of_the_iphone() {
         VaultErrorKind::AlreadyExists
     );
 
-    o.to_mac();
+    o.carry_to_mac();
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Off);
     assert!(pending_removal(&o.phone).unwrap().is_empty());
     o.turn_on(&next, NOW).unwrap();
@@ -1139,7 +1139,7 @@ fn an_unfinished_removal_outlives_the_row_of_the_iphone() {
 fn a_revoke_never_counts_for_an_iphone_or_a_mac() {
     let mut o = owner();
     let book = second_mac(&mut o.mac, 3);
-    o.to_phone();
+    o.carry_to_phone();
     let phone = o.mac.trusted_device(&o.phone_uuid).unwrap().unwrap();
     let mac = o.mac.trusted_device(&book.uuid).unwrap().unwrap();
     let phone_answer = o.phone_answer.public_key().to_vec();
@@ -1187,11 +1187,11 @@ fn a_revoke_never_counts_for_an_iphone_or_a_mac() {
     o.mac
         .register_trusted_device(&phone.uuid, name, kind, &phone.sign_key, answer)
         .unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     let watch = Watch::new();
     assert_eq!(o.state(None), SwitchState::Off);
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
 
     // A watch whose row names the answer key of the iPhone: only its own relay key ends.
@@ -1214,9 +1214,9 @@ fn two_macs_that_end_a_watch_agree_on_the_question_key() {
     let mut o = owner();
     let watch = Watch::new();
     let book = second_mac(&mut o.mac, 3);
-    o.to_phone();
+    o.carry_to_phone();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
     let copy = o.copy_of_mac();
     let (mut laptop, _) =
@@ -1238,7 +1238,7 @@ fn two_macs_that_end_a_watch_agree_on_the_question_key() {
     let from_laptop = o.copy_of(&mut laptop);
     laptop.merge_from(&from_mac, &SyncScope::vault()).unwrap();
     o.mac.merge_from(&from_laptop, &SyncScope::vault()).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     let now = key_of(&o.mac);
     assert_eq!(key_of(&laptop), now);
     assert_eq!(key_of(&o.phone), now);
@@ -1257,7 +1257,7 @@ fn a_removal_of_another_mac_team_or_key_confirms_nothing() {
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
     o.turn_off(&watch);
-    o.to_mac();
+    o.carry_to_mac();
     let done = |o: &Owner| {
         watch_removal(&o.mac, &o.known, watch.sign.public_key(), NOW)
             .unwrap()
@@ -1288,9 +1288,9 @@ fn watch_identity_lifecycle() {
         let mut o = owner();
         let watch = Watch::new();
         o.turn_on(&watch, NOW).unwrap();
-        o.to_mac();
+        o.carry_to_mac();
         assert_eq!(o.mac_allows(NOW), 1);
-        o.to_phone();
+        o.carry_to_phone();
         (o, watch)
     };
     let look = |o: &mut Owner, paired, report: Option<&WatchReport>, at| {
@@ -1330,7 +1330,7 @@ fn watch_identity_lifecycle() {
     let mut o = owner();
     let legacy = Watch::new();
     allow(&mut o.mac, &legacy.offer.open(NOW).unwrap(), TEAM, 7);
-    o.to_phone();
+    o.carry_to_phone();
     // It may answer requests, so without its word the switch says that, and never "off".
     assert_eq!(o.state(None), SwitchState::Registered);
     let without_vault = Some(legacy.report(false));
@@ -1369,9 +1369,9 @@ fn watch_identity_lifecycle() {
     // The owner turns it off with the same switch.
     o.turn_off(&legacy);
     assert_eq!(o.state(Some(&legacy.report(true))), SwitchState::Removing);
-    o.to_mac();
+    o.carry_to_mac();
     o.assert_ended_on_the_mac(&legacy, "legacy");
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(Some(&legacy.report(true))), SwitchState::Off);
 }
 
@@ -1381,14 +1381,14 @@ fn the_switch_shows_what_a_mac_did() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
     let uuid = Owner::row(&o.mac, &watch).unwrap().uuid;
     o.mac.set_requests_on(&uuid, false).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(Some(&watch.report(true))), SwitchState::Paused);
     o.mac.remove_trusted_device_and_rotate(&uuid).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(Some(&watch.report(true))), SwitchState::Removed);
     // A new attempt needs new keys.
     assert!(o.turn_on(&watch, NOW).is_err());
@@ -1398,13 +1398,13 @@ fn the_switch_shows_what_a_mac_did() {
     let mut o = owner();
     let watch = Watch::new();
     o.turn_on(&watch, NOW).unwrap();
-    o.to_mac();
+    o.carry_to_mac();
     close_ask(&mut o.mac, &watch.id()).unwrap();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Removing);
     assert!(o.turn_on(&Watch::new(), NOW).is_err());
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(o.state(None), SwitchState::Refused);
     assert!(o.turn_on(&Watch::new(), NOW).is_ok());
 }
@@ -1417,7 +1417,7 @@ fn another_watch_is_never_hidden() {
     let legacy = Watch::new();
     allow(&mut o.mac, &legacy.offer.open(NOW).unwrap(), TEAM, 8);
     let watch = Watch::new();
-    o.to_phone();
+    o.carry_to_phone();
     o.turn_on(&watch, NOW).unwrap();
     let view = |o: &mut Owner| {
         let shown = watch_switch(&mut o.phone, &o.known, Some(&watch.report(true)), NOW).unwrap();
@@ -1428,9 +1428,9 @@ fn another_watch_is_never_hidden() {
         view(&mut o),
         (SwitchState::Asking, vec![SwitchState::Registered])
     );
-    o.to_mac();
+    o.carry_to_mac();
     assert_eq!(o.mac_allows(NOW), 1);
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(
         view(&mut o),
         (SwitchState::On, vec![SwitchState::Registered])
@@ -1438,8 +1438,8 @@ fn another_watch_is_never_hidden() {
     // Off for the older one leaves this one on, and its own switch record stays as it is.
     o.turn_off(&legacy);
     assert_eq!(view(&mut o), (SwitchState::On, vec![SwitchState::Removing]));
-    o.to_mac();
+    o.carry_to_mac();
     o.mac_cleans();
-    o.to_phone();
+    o.carry_to_phone();
     assert_eq!(view(&mut o), (SwitchState::On, vec![]));
 }

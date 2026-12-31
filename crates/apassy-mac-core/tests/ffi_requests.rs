@@ -714,7 +714,7 @@ fn the_grant_of_the_iphone_allows_its_watch_and_off_removes_it() {
         write_grant(vault, known, &w.phone.signer, &offer, good, now()).unwrap();
     });
     let is_watch = |row: &Value| row["kind"] == "watch";
-    let snapshot = w.devices_when(|snapshot| rows(snapshot, "q:").iter().any(|row| is_watch(row)));
+    let snapshot = w.devices_when(|snapshot| rows(snapshot, "q:").iter().any(&is_watch));
     assert!(snapshot["asks"].as_array().unwrap().is_empty());
     while let Ok(event) = w.core.checks.try_recv() {
         assert_ne!(event["type"], "check", "the grant replaces the click");
@@ -734,7 +734,7 @@ fn the_grant_of_the_iphone_allows_its_watch_and_off_removes_it() {
         revoke_watch(vault, sign.public_key(), now()).unwrap();
         assert_eq!(state(vault).state, SwitchState::Removing);
     });
-    w.devices_when(|snapshot| !rows(snapshot, "q:").iter().any(|row| is_watch(row)));
+    w.devices_when(|snapshot| !rows(snapshot, "q:").iter().any(&is_watch));
     let copy = wait_for(|| {
         w.devices();
         let mut copy = w.other_copy();
