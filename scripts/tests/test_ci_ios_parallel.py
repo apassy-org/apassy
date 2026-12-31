@@ -121,6 +121,7 @@ case "$*" in
 *--show-sdk-version) echo 26.5 ;;
 'simctl list devices available --json') cat "$FIXTURES/devices.json" ;;
 'simctl bootstatus '*) exit "${BOOT_STATUS:-0}" ;;
+'simctl install '*) exit "${INSTALL_STATUS:-0}" ;;
 'xcresulttool get test-results summary '*) cat "$FIXTURES/summary-$shard.json" ;;
 'xcresulttool get test-results tests '*) cat "$FIXTURES/tests-$shard.json" ;;
 'xcresulttool export attachments '*) cp -R "$FIXTURES/attachments-$shard" "$output" ;;
@@ -355,10 +356,12 @@ esac
             calls = self.calls()[before:]
             run = self.shard_run(shard)
             boot = f'xcrun simctl bootstatus {UDID} -b'
-            self.assertEqual([call for call in calls if call.startswith('xcrun simctl') and ' list ' not in call],
-                             [boot])
-            self.assertLess(calls.index(boot), calls.index(run))
             work = self.machines[shard]
+            install = (f'xcrun simctl install {UDID} '
+                       f'{work}/ios-dd/Build/Products/Debug-iphonesimulator/ApassyCompanion.app')
+            self.assertEqual([call for call in calls if call.startswith('xcrun simctl') and ' list ' not in call],
+                             [boot, install])
+            self.assertLess(calls.index(install), calls.index(run))
             self.assertIn(f' -xctestrun {work}/ios-dd/Build/Products/Apassy.xctestrun ', run)
             self.assertIn(f' -destination platform=iOS Simulator,id={UDID} ', run)
             self.assertIn(f' -derivedDataPath {work}/ios-dd-{shard} ', run)
@@ -382,8 +385,10 @@ esac
 
     def test_no_test_starts_without_a_simulator(self):
         self.build()
-        self.assertEqual(self.run_phase('ui-tests', '0', 'flows', BOOT_STATUS='7').returncode, 7)
-        self.assertEqual(self.calls('xcodebuild test-without-building'), [])
+        for failure in ({'BOOT_STATUS': '7'}, {'INSTALL_STATUS': '7'}):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.run_phase('ui-tests', '0', 'flows', **failure).returncode, 7)
+                self.assertEqual(self.calls('xcodebuild test-without-building'), [])
 
     def test_a_failed_shard_keeps_its_status_and_its_evidence(self):
         self.build()
