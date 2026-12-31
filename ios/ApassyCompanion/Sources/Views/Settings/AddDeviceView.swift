@@ -182,7 +182,8 @@ struct WatchSwitchRows: View {
                     .modifier(TurnOffWatch(model: model, confirming: $confirming))
             }
         } else {
-            Toggle(isOn: Binding(get: { model.isOn }, set: change)) {
+            // A closure, not `set: change`: Swift 6.3 (Xcode 26.6) crashes on the method itself.
+            Toggle(isOn: Binding(get: { model.isOn }, set: { change($0) })) {
                 Label("Apple Watch", systemImage: "applewatch")
             }
             .disabled(model.isOn ? !model.canTurnOff : !model.canTurnOn)
