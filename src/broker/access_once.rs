@@ -259,6 +259,8 @@ impl RemoteAccessAnswer {
             .trusted_device_by_relay_id(&c.team_id, stamped)
             .map_err(|_| wire::Error::Identity)?
             .filter(|device| device.uuid == answer.by && device.uuid != c.asker.device)
+            // The owner can turn the requests of a device off (connect-requests-v1).
+            .filter(|device| vault.requests_on(&device.uuid).unwrap_or(false))
             .ok_or(wire::Error::Identity)?;
         use crate::vault::TrustedDeviceKind::{Iphone, Mac, Watch};
         let key = match (device.kind, answer.kind) {
@@ -284,7 +286,7 @@ impl RemoteAccessAnswer {
     pub fn commit(self, vault: &mut Vault) -> Result<(), wire::Error> {
         if self.epoch != vault.epoch()
             || vault
-                .trusted_device(&self.device.uuid)
+                .answering_device(&self.device.uuid)
                 .ok()
                 .flatten()
                 .as_ref()
@@ -824,6 +826,88 @@ mod tests {
         assert_eq!(receipt.outcome, Outcome::AllowedOnce);
         assert_eq!(receipt.device_kind, Some(DeviceKind::Watch));
         assert_eq!(receipt.device_name.as_deref(), Some("Synthetic Watch"));
+    }
+
+    /// Off refuses each answer of the device to a request that is open for the others, and on
+    /// takes the same keys and number again (connect-requests-v1 section 9).
+    ///
+    /// The switch comes before the request here: it is a record of the vault, and each change
+    /// of one ends the open requests (`access_scope_generation`).
+    #[test]
+    fn a_device_with_its_requests_off_cannot_answer() {
+        for on in [false, true] {
+            for choice in [Choice::Deny, Choice::AllowOnce] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let (sign, answer) = keys();
+                let (mut vault, id, phone) = open_request(&dir, |v| {
+                    let phone = device(v, TrustedDeviceKind::Iphone, &sign, &answer, TEAM);
+                    v.set_requests_on(&phone, false).unwrap();
+                    if on {
+                        v.set_requests_on(&phone, true).unwrap();
+                    }
+                    phone
+                });
+                assert!(vault.trusted_device(&phone).unwrap().is_some());
+                let key = if choice == Choice::Deny {
+                    &sign
+                } else {
+                    &answer
+                };
+                let reply = signed(&vault, id, &phone, choice, key);
+                let checked = RemoteAccessAnswer::verify(&vault, id, reply, 7);
+                if on {
+                    checked.unwrap().commit(&mut vault).unwrap();
+                    let receipt = vault.scoped_access_request(id).unwrap().receipt.unwrap();
+                    assert_eq!(receipt.answered_by.as_deref(), Some(phone.as_str()));
+                } else {
+                    assert_eq!(checked.unwrap_err(), wire::Error::Identity, "{choice:?}");
+                    let record = vault.scoped_access_request(id).unwrap();
+                    assert!(vault.access_record_live(&record), "open for the others");
+                }
+            }
+        }
+    }
+
+    /// Off between the check of an answer and its commit refuses it for the device, and the
+    /// open request ends: on again does not bring it back.
+    #[test]
+    fn requests_off_refuses_an_answer_that_verified_a_moment_ago() {
+        for (choice, back_on) in [
+            (Choice::Deny, false),
+            (Choice::AllowOnce, false),
+            (Choice::Deny, true),
+            (Choice::AllowOnce, true),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (sign, answer) = keys();
+            let (mut vault, id, phone) = open_request(&dir, |v| {
+                device(v, TrustedDeviceKind::Iphone, &sign, &answer, TEAM)
+            });
+            let key = if choice == Choice::Deny {
+                &sign
+            } else {
+                &answer
+            };
+            let reply = signed(&vault, id, &phone, choice, key);
+            let waiting = RemoteAccessAnswer::verify(&vault, id, reply, 7).unwrap();
+            vault.set_requests_on(&phone, false).unwrap();
+            if back_on {
+                vault.set_requests_on(&phone, true).unwrap();
+            }
+            let refused = if back_on {
+                wire::Error::Expired
+            } else {
+                wire::Error::Identity
+            };
+            assert_eq!(waiting.commit(&mut vault).unwrap_err(), refused);
+            let record = vault.scoped_access_request(id).unwrap();
+            assert!(!vault.access_record_live(&record), "the request ended");
+            assert!(
+                record
+                    .receipt
+                    .is_none_or(|receipt| receipt.answered_by.is_none())
+            );
+        }
     }
 
     #[test]

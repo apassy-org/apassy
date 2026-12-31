@@ -18,7 +18,9 @@ use zeroize::Zeroizing;
 
 use super::{ApiError, JoinedDevice, Request, Session, call, json_request};
 use crate::sync::relay_crypto::DeviceKey;
-use crate::sync::relay_http::{Cancel, RelayUrl, TlsTrust};
+use crate::sync::relay_http::{
+    self, Cancel, EitherCancel, ExternalAnswer, Forwarded, HttpError, RelayUrl, TlsTrust,
+};
 use crate::sync::{SyncError, relay_crypto::valid_team_id};
 use crate::vault::{RelayMembership, VaultErrorKind};
 
@@ -218,9 +220,8 @@ impl RelayMember {
     }
 
     /// [`Self::call`] that `cancel` ends: a long poll that the caller ends when it has
-    /// another question to wait for. A request has one cancel, so a call in flight
-    /// with `cancel` ends by `cancel` only: the caller closes it at a lock too. A later
-    /// call after [`Self::close`] still fails at once.
+    /// another question to wait for. It ends the sign-in before the call too, so a relay
+    /// that is away holds nobody back. [`Self::close`] ends the call as well.
     pub fn call_until(
         &self,
         method: &'static str,
@@ -232,18 +233,19 @@ impl RelayMember {
         let wait = wait.min(super::MAX_WAIT);
         let session = &self.session;
         let closed = || session.cancel.is_closed() || cancel.is_some_and(Cancel::is_closed);
-        let result = session.authed(|bearer| {
+        let either = cancel.map(|cancel| EitherCancel::of(&session.cancel, cancel));
+        let result = session.authed_until(None, None, cancel, |bearer| {
             let mut request = match body {
                 Some(body) => json_request(method, path, Some(bearer), body),
                 None => Request::new(method, path.to_owned(), Some(bearer)),
             };
             request.wait = wait;
             session.bind(&mut request, None);
-            if let Some(cancel) = cancel {
-                if cancel.is_closed() {
+            if let Some(either) = &either {
+                if either.cancel().is_closed() {
                     return Err(ApiError::Sync(SyncError::Vault(VaultErrorKind::Locked)));
                 }
-                request.cancel = Some(cancel);
+                request.cancel = Some(either.cancel());
             }
             call::<Value>(&session.url, &request)
         });
@@ -253,6 +255,13 @@ impl RelayMember {
             ))),
             other => other.map_err(RelayCallError::from),
         }
+    }
+
+    /// Send `request` of the Apple Watch to this relay, with its own token and not the one of
+    /// this device. The caller checked that the path is one that the watch may use.
+    /// [`Self::close`] ends it at once.
+    pub fn forward(&self, request: Forwarded<'_>) -> Result<ExternalAnswer, HttpError> {
+        relay_http::forward(&self.session.url, request, &self.session.cancel)
     }
 
     /// Drop the access token, end every call in flight, and refuse every later one.
@@ -277,8 +286,98 @@ impl JoinedDevice {
 }
 
 /// The address of the relay membership `membership`: its origin with its pin and its
-/// alternatives when it keeps them (vault schema 28).
+/// alternatives when it keeps them (vault schema 28), and with the dialer of this process
+/// when it has one (`crate::sync::set_host_dialer`).
 pub fn membership_relay_url(membership: &RelayMembership) -> Result<RelayUrl, SyncError> {
     let trust = TlsTrust::from_pin_text(membership.pin.as_deref())?;
-    RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)
+    let url =
+        RelayUrl::parse_with_trust(&membership.relay_url, trust)?.alternatives(&membership.alt)?;
+    Ok(match crate::sync::relay_http::host_dialer() {
+        Some(dialer) => url.with_dialer(dialer),
+        None => url,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// Less than the wait for the head of an answer (30 s).
+    const SOON: Duration = Duration::from_secs(10);
+
+    fn member(listener: &TcpListener) -> RelayMember {
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let key = DeviceKey::generate().unwrap();
+        RelayMember::new(&url, "t_7k2m5q4x3c", 1, key.pkcs8().unwrap().clone()).unwrap()
+    }
+
+    /// A relay that takes the connection and says nothing, as a Mac that sleeps: the cancel of a
+    /// call ends its sign-in, and the wait of a call for the sign-in of another one. The close of
+    /// the member ends a call with a cancel of its own too, and closes that cancel for nobody else.
+    #[test]
+    fn a_cancel_and_a_close_end_a_call_that_signs_in() {
+        for close in [false, true] {
+            let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+            let member = member(&silent);
+            let cancel = Cancel::default();
+            let started = Instant::now();
+            thread::scope(|scope| {
+                let calls: Vec<_> = (0..2)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let path = "/v1/questions?since=0";
+                            member.call_until("GET", path, None, Duration::ZERO, Some(&cancel))
+                        })
+                    })
+                    .collect();
+                // The first call is at the relay, and the other one waits for its sign-in.
+                let _held = silent.accept().unwrap();
+                thread::sleep(Duration::from_millis(200));
+                if close {
+                    member.close();
+                } else {
+                    cancel.close();
+                }
+                for call in calls {
+                    assert_eq!(
+                        call.join().unwrap(),
+                        Err(RelayCallError::Sync(SyncError::Vault(
+                            VaultErrorKind::Locked
+                        ))),
+                        "close: {close}"
+                    );
+                }
+            });
+            assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+            assert_eq!(cancel.is_closed(), !close);
+        }
+    }
+
+    #[test]
+    fn a_close_ends_a_forwarded_request() {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let member = member(&silent);
+        let forward = || {
+            member.forward(Forwarded {
+                method: "GET",
+                path: "/v1/questions?since=0&wait=25",
+                bearer: Some("synthetic"),
+                body: None,
+                timeout: Duration::from_secs(50),
+            })
+        };
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let waiting = scope.spawn(forward);
+            let _held = silent.accept().unwrap();
+            member.close();
+            assert!(waiting.join().unwrap().is_err());
+        });
+        assert!(forward().is_err(), "nothing goes out after the close");
+        assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+        silent.set_nonblocking(true).unwrap();
+        assert!(silent.accept().is_err(), "no second connection");
+    }
 }

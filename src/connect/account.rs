@@ -609,6 +609,11 @@ impl AccountState {
         texts.iter().filter_map(|text| point(text)).collect()
     }
 
+    /// The keys (X9.63) of the devices of the list that this device verified last.
+    pub fn known_keys(&self) -> Vec<Vec<u8>> {
+        Self::keys(&self.known)
+    }
+
     /// The pin of the device list.
     fn pin(&self) -> Pin<'_> {
         Pin {

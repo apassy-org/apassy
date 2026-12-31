@@ -38,7 +38,9 @@
 //!   (`QuestionsWorker::post_connect`, the iPhone card), and the end of each one that the
 //!   node no longer has (`QuestionsWorker::end_connect`): allowed or denied on this Mac,
 //!   expired, or withdrawn. An iPhone answer that the lane verified (Face ID for an
-//!   Allow) decides the request on the node ([`answer_connect`]).
+//!   Allow) decides the request on the node ([`Node::answer_connect`]). The node checks
+//!   the authority of that answer again in the step that decides: after an Off, a removal,
+//!   or a lock it decides nothing, and the request still waits.
 //!
 //! The Bouncer pages call the API of [`crate::node::Node`] through the helpers here:
 //! [`DesktopApp::pending_connects`], [`DesktopApp::ask_allow_connect`] (Touch ID),
