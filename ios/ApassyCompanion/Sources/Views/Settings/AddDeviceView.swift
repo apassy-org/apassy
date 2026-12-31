@@ -165,9 +165,13 @@ struct WatchSwitchRows: View {
 
     @ViewBuilder private var rows: some View {
         if model.isBetween {
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Apple Watch", systemImage: "applewatch")
-                line(model.line)
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Apple Watch")
+                    line(model.line)
+                }
+            } icon: {
+                Image(systemName: "applewatch")
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("devices.watchState")
