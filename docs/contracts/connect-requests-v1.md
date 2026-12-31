@@ -313,8 +313,8 @@ No record means on. A record that cannot be read means off.
 - A Mac refuses each answer of a device that is off: when it reads the answer and again when it
   applies it. This is true for access requests, commands, credentials, mail, and the feed.
 - An iPhone that is off reads no question key, shows no requests, and ends its pushes.
-- A Mac that is off shows no request of another device and sends no answer to one; its own requests
-  still go out, and it answers them itself.
+- A Mac that is off shows no request of another device and sends no answer to one. It also shows no
+  agents and no activity of the other Macs. Its own requests still go out, and it answers them itself.
 - **On** needs a fresh owner check on a Mac. On the iPhone the app asks for Face ID first; the core
   does not check it.
 

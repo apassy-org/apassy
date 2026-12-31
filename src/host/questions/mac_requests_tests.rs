@@ -1250,7 +1250,13 @@ fn an_answer_from_before_off_does_not_count_after_it() {
                         assert_eq!(sent(&w, asks, &card), 1, "{case}");
                         vault.set_requests_on(&uuid, false).unwrap();
                     });
-                    if kind != Kind::Access {
+                    if let Asked::Access(id) = &asked {
+                        wait_for("the end of the request", || {
+                            let request =
+                                asks.with(|vault| vault.scoped_access_request(*id).unwrap());
+                            (request.state != "open").then_some(())
+                        });
+                    } else {
                         wait_for("the refusal", || (refusals(asks) > before).then_some(()));
                     }
                     pause();
