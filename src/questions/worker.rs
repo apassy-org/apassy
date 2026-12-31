@@ -3623,6 +3623,8 @@ impl Shared {
         if own_queue(vault)?.is_some()
             && let Some(primary) = primary_membership(vault)?
             && let Some(me) = this_device(vault, &primary)?
+            // Off shows no requests, as in the queue of another Mac (`mac_queues`).
+            && vault.requests_on(&me.uuid)?
         {
             out.push((Queue::Primary, primary, me));
         }
