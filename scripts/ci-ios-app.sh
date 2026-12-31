@@ -253,7 +253,7 @@ phase_ui_tests() {
     simulator=$(pick_simulator)
     # The first boot migrates the data for a minute or more, so the first test must not wait for it.
     xcrun simctl bootstatus "$simulator" -b
-    # Nor for the first installation: on a slow runner it took longer than the 60 seconds that a test
+    # Nor for the first installation: on a slow runner it began only after the 60 seconds that a test
     # waits for the app to open. This proves nothing, so the tests still install and open the app.
     xcrun simctl install "$simulator" "$work/$products/Debug-iphonesimulator/ApassyCompanion.app"
 
