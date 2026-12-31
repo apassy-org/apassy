@@ -340,8 +340,8 @@ For a lost device, use both removal actions where applicable.
   reach. The iPhone tries again while the app runs, until a lock or a suspend; the watch tries once. A Mac
   that is away can keep the device in its team until the owner removes it on a Mac.
 - An ask, an allowance, and the switch arrive with the next sync of the vault.
-- A Mac of version 0.5.30 does not know the switch and accepts answers of a device that is off.
-  Update all Macs of the vault.
+- A Mac of version 0.5.31 or earlier does not know the switch and accepts answers of a device that is
+  off. Update all Macs of the vault.
 - The relay of the node does not know the switch. The Mac refuses the answer instead.
 - The replica on an Apple Watch does not learn that the watch is off. Its answers are refused.
 - Each written record ends the open scoped access of the vault.
