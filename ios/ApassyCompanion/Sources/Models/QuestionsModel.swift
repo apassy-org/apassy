@@ -1119,10 +1119,14 @@ final class QuestionsModel {
         vault.availability == .locked && withoutQuestions.contains(vault.vaultID) ? .off : vault.availability
     }
 
-    /// The vaults whose history can be cleared: read, with a row, and without an answer that can still
-    /// count.
-    var clearableHistoryVaults: [RequestHistoryVault] {
-        guard !historyLoading, historyError == nil else { return [] }
+    /// The vaults whose history can be cleared now: not while a read runs.
+    var clearableHistoryVaults: [RequestHistoryVault] { historyLoading ? [] : historyMenuVaults }
+
+    /// The vaults that the menu offers to clear: read, with a row, and without an answer that can still
+    /// count. They stay during a new read: a change of an open menu drops the touch of the owner. The
+    /// confirmation asks `clearableHistoryVaults` again.
+    var historyMenuVaults: [RequestHistoryVault] {
+        guard historyError == nil else { return [] }
         let at = Int64(now().timeIntervalSince1970)
         return historyVaults.filter { vault in
             vault.availability == .available && !vault.entries.isEmpty

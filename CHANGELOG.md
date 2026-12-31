@@ -27,6 +27,7 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 ### Fixed
 
 - **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
+- **Requests menu on the iPhone:** a tap in the open menu could do nothing while Apassy refreshed the list. The menu now stays as it is.
 
 ## [0.5.31] - 2026-12-30
 
