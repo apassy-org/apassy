@@ -186,6 +186,52 @@ struct CoreTransportPinTests {
         #expect(!line.contains("127.0.0.1") && !line.contains("Bearer"), "codes only: \(line)")
     }
 
+    /// An iPhone that answers every request with `answer` (nil: it sent nothing).
+    private final class Phone: WatchRequestForwarding {
+        let answer: String?
+        private let texts = Mutex<[String]>([])
+        init(_ answer: String?) { self.answer = answer }
+        var requests: [String] { texts.withLock { $0 } }
+        func forward(id: UInt64, request: String, seconds: Double) -> String? {
+            texts.withLock { $0.append(request) }
+            return answer
+        }
+        func cancel(id: UInt64) {}
+    }
+
+    @Test("a pinned request goes through the iPhone, with its pin, and only once")
+    func throughTheIPhone() async throws {
+        let server = try await CoreTLSServer.start()
+        defer { server.stop() }
+        let transport = URLSessionCoreTransport()
+        let url = "https://127.0.0.1:\(server.port)/v1/questions"
+        let answers = Phone(#"{"status":200,"headers":[]}"#)
+        transport.setForwarder(answers)
+        let pinned = Self.request(id: 21, url: url, pin: CoreTLSFixture.pin)
+        #expect(transport.perform(pinned) == answers.answer)
+        #expect(answers.requests == [pinned])
+        // The Mac may have it: no second try on the network of the watch.
+        let broken = Phone(#"{"error":"broken"}"#)
+        transport.setForwarder(broken)
+        #expect(transport.perform(Self.request(id: 22, url: url, pin: CoreTLSFixture.pin)) == broken.answer)
+        #expect(transport.problem(since: 0) == "through the iPhone: broken")
+        #expect(server.requests.isEmpty)
+    }
+
+    @Test("the network of the watch is next when the iPhone sent nothing; a request without a pin never goes there")
+    func pastTheIPhone() async throws {
+        let server = try await CoreTLSServer.start()
+        defer { server.stop() }
+        let transport = URLSessionCoreTransport()
+        let phone = Phone(nil)
+        transport.setForwarder(phone)
+        let url = "https://127.0.0.1:\(server.port)/v1/questions"
+        let text = transport.perform(Self.request(id: 23, url: url, pin: CoreTLSFixture.pin))
+        #expect(try Self.answer(text)["status"] as? Int == 200)
+        _ = transport.perform(Self.request(id: 24, url: url, pin: nil))
+        #expect(phone.requests.count == 1)
+    }
+
     @Test("a pin with http, or a pin of another form, is never sent")
     func badPinnedRequests() throws {
         let transport = URLSessionCoreTransport()

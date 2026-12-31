@@ -135,7 +135,7 @@ enum FreeRelayNotice {
     static let questions =
         "Free approvals through apassy-relay.wyderka.cc end with Apassy \(endVersion). Your Mac can keep them free over Tailscale, or use Apassy Connect. Choose in Apassy on your Mac."
 
-    /// Under "Sync service" while the vault syncs through the hosted relay.
+    /// Under "Sync service" while the vault syncs through a free team of the hosted relay.
     static let relaySync =
         "Relay sync on apassy-relay.wyderka.cc is free until Apassy \(endVersion). Then the hosted store is part of Apassy Connect; your own Mac or Linux node can be the sync home (free). Choose in Apassy on your Mac."
 
@@ -152,10 +152,27 @@ enum FreeRelayNotice {
         return true
     }
 
-    /// The line under "Sync service" for a vault, or nil.
+    /// The line under "Sync service" for a vault, or nil. A vault of the Apassy Connect account is
+    /// on the same host, but it is no free relay sync, so nothing ends for it.
     static func relaySyncLine(for vault: VaultEntry?) -> String? {
-        guard let vault, vault.isRelay, isHosted(vault.relayURL) else { return nil }
+        guard let vault, vault.isRelay, !vault.isConnect, isHosted(vault.relayURL) else { return nil }
         return relaySync
+    }
+}
+
+/// The texts of a synced copy that differs from this iPhone, by the place of the copy.
+struct SyncCopyText {
+    /// The vault belongs to the Apassy Connect account.
+    let managed: Bool
+
+    var place: String { managed ? "on Apassy Connect" : "on the relay" }
+    var title: String { managed ? "The copy on Apassy Connect differs" : "The relay copy differs" }
+    var use: String { managed ? "Use the copy on Apassy Connect" : "Use the relay copy" }
+    var stale: String {
+        "\(managed ? "Apassy Connect" : "The relay") serves an older copy of the vault than this iPhone saw. A Mac may have restored a backup."
+    }
+    var forked: String {
+        "The copy \(place) does not have the last change of this iPhone. Another device may have replaced it."
     }
 }
 
@@ -232,12 +249,16 @@ enum DeviceRoute: Equatable {
     }
 
     /// The same line with the reason of the Connect dial (`connect`), when it has one.
-    static func unreachableLine(_ nodes: [UnreachableNode], connect: ConnectStatus?) -> String? {
+    /// `managed`: the nodes are Macs of the Apassy Connect account, so the line names no other route.
+    static func unreachableLine(_ nodes: [UnreachableNode], connect: ConnectStatus?, managed: Bool = false) -> String? {
         guard !nodes.isEmpty else { return nil }
         let names = macNames(nodes)
         // The dial has one state for all Macs: with several, it does not say which one is offline.
         let mac = names.count > 1 && connect?.dialState == .macOffline ? "One of your Macs" : list(names)
-        return MacReach.unreachableLine(mac: mac, connect: connect) ?? tailscaleOffLine(nodes)
+        if let line = MacReach.unreachableLine(mac: mac, connect: connect, managed: managed) { return line }
+        guard managed else { return tailscaleOffLine(nodes) }
+        return names.count > 1
+            ? "Your Macs do not answer. Open Apassy there." : "\(names.first ?? "Your Mac") does not answer. Open Apassy there."
     }
 
     /// The names of the nodes, each once. A node without a name says nothing more.
@@ -261,8 +282,9 @@ enum DeviceRoute: Equatable {
 
 /// The footer of "Approve agent runs" in Settings > Devices.
 enum DevicesFooter {
-    static func text(wifiPaired: Bool) -> String {
-        "Questions reach this iPhone on any network and show in Requests. Via your Mac, use Tailscale or Apassy Connect."
+    static func text(wifiPaired: Bool, managed: Bool = false) -> String {
+        "Questions reach this iPhone on any network and show in Requests."
+            + (managed ? "" : " Via your Mac, use Tailscale or Apassy Connect.")
             + (wifiPaired ? " Runs of the Mac on Wi-Fi show on the same network." : "")
     }
 }
@@ -439,7 +461,7 @@ enum ConnectDevicesText {
     static let confirmJoinAgain =
         "This iPhone forgets the account file of an earlier version of Apassy and its account key. Nothing changes at Connect. To join again, use a new code from Apassy on your Mac."
     /// The footer while the section shows.
-    static let footer = "Your vaults, approvals over Tailscale, and Wi-Fi stay on this iPhone."
+    static let footer = "Your vaults and your Self-hosted connections stay on this iPhone."
     /// After a forget that failed.
     static let forgetFailed = "This iPhone could not forget the account. Try again."
     /// When the signed device list of Connect did not verify (`list_verified: false`): no device is
@@ -519,13 +541,15 @@ enum MacReach: Equatable, CaseIterable {
 
     /// Why `mac` (nil: "your Mac") does not answer, from the state of the dial. Nil when the dial
     /// gives no reason: the caller then asks for Tailscale. No plan, no price, no purchase.
-    static func unreachableLine(mac: String?, connect: ConnectStatus?) -> String? {
+    static func unreachableLine(mac: String?, connect: ConnectStatus?, managed: Bool = false) -> String? {
         guard let connect else { return nil }
         let name = mac ?? "your Mac"
         switch connect.dialState {
         case .unused, .connected, .unknown: return nil
         case .macOffline: return "\(mac ?? "Your Mac") is offline. Open Apassy there and unlock the vault."
         case .notOnConnect:
+            // Tailscale is no route of the account.
+            if managed { return nil }
             return connect.state == .none
                 ? "Turn on Tailscale, or join the Connect account of \(name) in Settings."
                 : "Apassy Connect does not reach \(name) now. Turn on Tailscale."

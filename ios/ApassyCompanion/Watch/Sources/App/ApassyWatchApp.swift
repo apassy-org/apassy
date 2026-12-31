@@ -2,7 +2,8 @@
 //
 // The watch answers access requests only: Allow once while it is unlocked on the wrist, or Deny.
 // It holds no credential, never shows run questions, and has its own relay key and answer key. The
-// iPhone scans the Connect code of the Mac and hands it to the watch; the owner confirms on the Mac.
+// iPhone scans the Connect code of the Mac and hands it to the watch, or asks for the watch through
+// Apassy Connect; the owner confirms on the Mac.
 
 import ApassyVaultDemo
 import ApassyVaultKit
@@ -21,7 +22,19 @@ struct ApassyWatchApp: App {
         let (model, notifications) = WatchLaunch.makeModels()
         _model = State(initialValue: model)
         _notifications = State(initialValue: notifications)
-        _receiver = State(initialValue: WatchLinkReceiver { link in await model.receiveLink(link) })
+        let receiver = WatchLinkReceiver(
+            handler: { link in await model.receiveLink(link) },
+            begin: { vaultID in
+                do {
+                    return WatchRequestsMessage.offerReply(try await model.beginRequests(vaultID: vaultID))
+                } catch {
+                    return WatchRequestsMessage.errorReply(error.localizedDescription)
+                }
+            },
+            refresh: { vaultID in await model.keysChanged(vaultID: vaultID) })
+        _receiver = State(initialValue: receiver)
+        // Before the replica opens: its first request can go through the iPhone.
+        if !WatchLaunch.isDemo { receiver.activate() }
         let registrar = WatchPushRegistrar.shared
         registrar.onToken = { token in Task { await notifications.receiveToken(token) } }
         registrar.onFailure = { message in notifications.registrationFailed(message) }

@@ -138,6 +138,56 @@ import Testing
     }
 }
 
+/// The fingerprint of the account key of this iPhone, which the Mac shows before it allows requests.
+@Suite struct ConnectKeyFingerprintTests {
+    private func status(_ fields: String) throws -> ConnectStatus {
+        try JSONDecoder().decode(ConnectStatus.self, from: Data("{\(fields)}".utf8))
+    }
+
+    @Test func onlyADeviceOfTheAccountHasOne() throws {
+        let key = #""key_fingerprint":"1a2b 3c4d 5e6f""#
+        #expect(try status(#""state":"account","# + key).keyFingerprint == "1a2b 3c4d 5e6f")
+        #expect(try status(#""state":"account""#).keyFingerprint == nil)
+        #expect(try status(#""state":"none","# + key).keyFingerprint == nil)
+        #expect(try status(#""state":"account","removed":true,"# + key).keyFingerprint == nil)
+        #expect(try status(#""state":"account","join_again":true,"# + key).keyFingerprint == nil)
+        #expect(try status(#""state":"account","key_fingerprint":7"#).keyFingerprint == nil)
+    }
+}
+
+/// The vaults of the account (contract ios-core-v1 section 5.14a): the fixture that the test of the
+/// core compares with its answers (`connect_vaults_flow.rs`).
+@Suite struct ConnectVaultWireTests {
+    private struct Answer<Result: Decodable>: Decodable { var result: Result }
+
+    private static func result<Result: Decodable>(_ name: String, as type: Result.Type) throws -> Result {
+        let file = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+            .appending(path: "tests/fixtures/ios-core-v1/connect-vaults.json")
+        let cases = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: Any]])
+        let response = try #require(cases[name]?["response"])
+        return try JSONDecoder().decode(
+            Answer<Result>.self, from: JSONSerialization.data(withJSONObject: response)).result
+    }
+
+    @Test func theListOfTheContractDecodesWithEveryState() throws {
+        let list = try Self.result("connect_vaults", as: ConnectVaultList.self)
+        #expect(list.signedIn)
+        #expect(list.vaults.map(\.state) == [.ready, .here, .waiting, .shared])
+        #expect(list.vaults.first == ConnectVault(
+            teamID: "t_7k2m5q4x3c", vaultID: "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", name: "Personal", state: .ready))
+        #expect(try Self.result("connect_vaults_signed_out", as: ConnectVaultList.self)
+            == ConnectVaultList(signedIn: false, vaults: []))
+    }
+
+    @Test func theOpenedVaultOfTheContractIsAConnectVault() throws {
+        let opened = try Self.result("connect_vault_open", as: OpenedConnectVault.self)
+        #expect(opened.unlocked && opened.vault.isConnect && opened.vault.isRelay)
+        #expect(opened.vault.id == "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c")
+        #expect(opened.vault.teamID == nil && opened.vault.deviceID == nil)
+    }
+}
+
 /// The wire of plan s7 unit I3: `connect_status` as the contract has it now (`devices` with
 /// `verified`, `removed` with an account, `dial_route`, `dial_state`), and the end of the free hosted
 /// paths in the answers of the questions and the feed (`relay_ended`). Synthetic values only.

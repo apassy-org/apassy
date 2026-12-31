@@ -7,6 +7,8 @@ import WatchConnectivity
 /// `[WatchHandoff.linkKey: <link>]` while this app is in the foreground. The reply is
 /// `[okKey: true]` when the watch took the link, else `[errorKey: <a sentence>]`.
 ///
+/// It also takes the start of the requests through Apassy Connect (`WatchRequestsMessage.begin`).
+///
 /// It also tells the iPhone the connection of this watch (`WatchConnectionReport`, the application
 /// context) for Settings › Devices › Apple Watch.
 ///
@@ -14,12 +16,22 @@ import WatchConnectivity
 final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
     typealias Handler = @Sendable (String) async -> String?
 
+    /// The offer of this watch for a vault, or an error (`WatchRequestsMessage`).
+    typealias Begin = @Sendable (String) async -> [String: String]
+
+    /// The iPhone has new keys for a vault (`WatchRequestsMessage.refresh`).
+    typealias Refresh = @Sendable (String) async -> Void
+
     private let handler: Handler
+    private let begin: Begin
+    private let refresh: Refresh
     /// The last connection to tell the iPhone; sent again when the session activates.
     private let report = Mutex<WatchConnectionReport?>(nil)
 
-    init(handler: @escaping Handler) {
+    init(handler: @escaping Handler, begin: @escaping Begin, refresh: @escaping Refresh) {
         self.handler = handler
+        self.begin = begin
+        self.refresh = refresh
         super.init()
     }
 
@@ -59,6 +71,19 @@ final class WatchLinkReceiver: NSObject, WCSessionDelegate, Sendable {
         _ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void
     ) {
         let reply = Reply(send: replyHandler)
+        if let vaultID = WatchRequestsMessage.beginVault(WatchSessionMessages.strings(message)) {
+            let begin = begin
+            Task { reply.send(await begin(vaultID)) }
+            return
+        }
+        if let vaultID = WatchRequestsMessage.refreshVault(WatchSessionMessages.strings(message)) {
+            let refresh = refresh
+            Task {
+                await refresh(vaultID)
+                reply.send(WatchRequestsMessage.refreshReply())
+            }
+            return
+        }
         guard let link = message[WatchHandoff.linkKey] as? String else {
             reply.send([WatchHandoff.errorKey: "Update Apassy on your iPhone and on this watch."])
             return

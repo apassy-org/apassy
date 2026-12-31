@@ -18,6 +18,9 @@ import Synchronization
 /// answers `pin_mismatch` before any request byte. Only the watch installs the transport; the
 /// type builds everywhere so that the macOS tests reach it.
 ///
+/// A pinned request goes through the paired iPhone first (`setForwarder`, connect-requests-v1 section
+/// 8): the watch has no Connect dial. Its own network is next, only when the iPhone sent nothing.
+///
 /// Both sessions keep the network settings of the system, proxies included: with the iPhone near,
 /// the watch reaches the internet through it. A request waits for a network path up to its
 /// deadline instead of failing at once. Each failure is kept as a line of codes for the screen
@@ -33,6 +36,7 @@ final class URLSessionCoreTransport: Sendable {
     /// The session of the pinned requests: TLS 1.3 at least, as the core's own pinned client.
     private let pinnedSession: URLSession
     private let state = Mutex(State())
+    private let forwarder = Mutex<(any WatchRequestForwarding)?>(nil)
     /// The requests so far, and the line of the last one, nil after a JSON answer.
     private let record = Mutex<(sends: UInt64, problem: String?)>((0, nil))
 
@@ -45,7 +49,12 @@ final class URLSessionCoreTransport: Sendable {
         var running: [UInt64: Running] = [:]
         /// Requests that `cancel` named before their `send` started.
         var cancelled: Set<UInt64> = []
+        /// Requests that the iPhone sends now.
+        var forwarded: Set<UInt64> = []
     }
+
+    /// The way through the paired iPhone, for the pinned requests.
+    func setForwarder(_ value: (any WatchRequestForwarding)?) { forwarder.withLock { $0 = value } }
 
     init() {
         session = URLSession(configuration: Self.configuration(minimumTLS: .TLSv12))
@@ -124,6 +133,7 @@ final class URLSessionCoreTransport: Sendable {
             return unsent("the pin of the request is not valid")
         }
         let seconds = Double(min(max(request.timeout_ms, 1), 600_000)) / 1000
+        if request.pin != nil, let answer = forward(id: request.id, json: json, seconds: seconds) { return answer }
         var urlRequest = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: seconds)
         urlRequest.httpMethod = request.method
         urlRequest.httpShouldHandleCookies = false
@@ -159,6 +169,33 @@ final class URLSessionCoreTransport: Sendable {
         return exchange.answer()
     }
 
+    /// The answer through the iPhone, or nil when the iPhone sent nothing.
+    private func forward(id: UInt64, json: String, seconds: Double) -> String? {
+        guard let forwarder = forwarder.withLock({ $0 }) else { return nil }
+        let started = state.withLock { (state: inout State) -> Bool in
+            if state.cancelled.remove(id) != nil { return false }
+            state.forwarded.insert(id)
+            return true
+        }
+        guard started else { return Answer.failure("broken") }
+        let answer = forwarder.forward(id: id, request: json, seconds: seconds)
+        state.withLock { (state: inout State) in
+            state.forwarded.remove(id)
+            // A cancel ended this answer; without one it ends the request on the network of the watch.
+            if answer != nil { state.cancelled.remove(id) }
+        }
+        if let answer {
+            let failed = answer.hasPrefix(#"{"error""#)
+            note(failed ? "through the iPhone: \(Self.failureKind(answer))" : nil)
+        }
+        return answer
+    }
+
+    /// The code of a failed answer: never another part of it.
+    private static func failureKind(_ answer: String) -> String {
+        ["connect", "broken", "protocol", "pin_mismatch"].first { answer.contains("\"\($0)\"") } ?? "broken"
+    }
+
     /// A request that is not sent: `connect`, with its line.
     private func unsent(_ problem: String) -> String {
         note("connect, \(problem)")
@@ -182,10 +219,13 @@ final class URLSessionCoreTransport: Sendable {
         let running = state.withLock { (state: inout State) -> Running? in
             if let running = state.running[id] { return running }
             state.cancelled.insert(id)
+            if state.forwarded.contains(id) { return nil }
             // Keep only recent marks: the ids of the core grow.
             if state.cancelled.count > 64, let oldest = state.cancelled.min() { state.cancelled.remove(oldest) }
             return nil
         }
+        let isForwarded = state.withLock { $0.forwarded.contains(id) }
+        if isForwarded { forwarder.withLock { $0 }?.cancel(id: id) }
         // A cancelled request answers `broken`, as the core expects.
         running?.exchange.end()
         running?.task.cancel()

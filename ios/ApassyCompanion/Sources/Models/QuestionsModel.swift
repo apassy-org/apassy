@@ -281,6 +281,8 @@ final class QuestionsModel {
     /// Whether the core lists every vault that it keeps (`QuestionsList.vaults`).
     @ObservationIgnored private var listsEveryVault = false
     @ObservationIgnored private var focusPending = false
+    /// Runs after each list that was read: what the core knows of the Macs can be new.
+    @ObservationIgnored var onRead: (@MainActor () -> Void)?
     private var sentAt: [String: Date] = [:]
     @ObservationIgnored private var notificationAuthorization: RequestNotificationAuthorization?
     @ObservationIgnored private var notificationStatusTask: Task<Void, Never>?
@@ -325,6 +327,11 @@ final class QuestionsModel {
         self.onCompanionCode = onCompanionCode
         notificationsOn = defaults.bool(forKey: Self.notificationsKey)
         notificationStatus = notificationsOn ? .checking : .off
+        let primaryTeam: @MainActor (String) -> String? = { [weak self] id in
+            self?.vaults.first { $0.vaultID == id }?.status.teamID
+        }
+        access.primaryTeam = primaryTeam
+        credentials.primaryTeam = primaryTeam
         push?.observeOpens { [weak self] in self?.notificationOpened() }
         push?.observeForegroundRequests { [weak self] in
             Task { await self?.refresh() }
@@ -394,7 +401,14 @@ final class QuestionsModel {
     }
 
     /// The quiet line of Requests and Settings > Devices while a node does not answer, or nil.
-    var unreachableLine: String? { DeviceRoute.unreachableLine(unreachableNodes, connect: dialStatus) }
+    var unreachableLine: String? {
+        let managed = Set((vault?.vaults ?? []).filter(\.isConnect).map(\.id))
+        return DeviceRoute.unreachableLine(
+            unreachableNodes, connect: dialStatus, managed: unreachableNodes.allSatisfy { managed.contains($0.id) })
+    }
+
+    /// The open vault belongs to the Apassy Connect account: no text names a relay.
+    private var isManaged: Bool { vault?.vault?.isConnect == true }
 
     /// Keep the nodes that do not answer. The state of the dial is read when they stop answering
     /// and when the owner asks again (`manual`), never at each poll.
@@ -486,10 +500,28 @@ final class QuestionsModel {
             selectedOff: selectedOff, withoutQuestions: withoutQuestions)
     }
 
+    /// The line of `wifiOnlyVaultNames`. Two vaults can have one name: only when both belong to the
+    /// Apassy Connect account does the line leave out the other routes.
+    func wifiOnlyLine(vault name: String) -> String {
+        let named = (vault?.vaults ?? []).filter { $0.name == name }
+        return Decisions.wifiOnlyLine(vault: name, managed: !named.isEmpty && named.allSatisfy(\.isConnect))
+    }
+
     /// The vault of `question`, with this iPhone's row in its team.
     func vault(of question: RemoteQuestion) -> QuestionsVault? {
         guard let id = question.vaultID else { return vaults.isEmpty ? contexts.first : nil }
         return vaults.first { $0.vaultID == id }
+    }
+
+    /// The code of the last failed call on the way of `question`: the queue of its Mac, or the team of
+    /// its vault. Another Mac that is away never blocks it. A queue that the core does not list any
+    /// more has no way.
+    private func routeError(_ question: RemoteQuestion) -> String? {
+        guard let team = question.queueTeam else { return vault(of: question)?.error }
+        guard let mac = vault(of: question)?.macs?.first(where: { $0.teamID == team }) else {
+            return VaultError.Code.notRouted.rawValue
+        }
+        return mac.error
     }
 
     /// The answer key that the row of this iPhone holds in the questions team `team` of `vaultID`,
@@ -534,9 +566,15 @@ final class QuestionsModel {
             await access.refresh()
             await credentials.refresh()
             guard generation == openGeneration, request == listGeneration else { return }
-            let accessIDs = Set(access.requests.map { "\($0.vault_id):\($0.card.qid)" })
-                .union(credentials.requests.map { "\($0.vault_id):\($0.card.qid)" })
-            questions = list.questions.filter { !accessIDs.contains("\($0.vaultID ?? ""):\($0.qid)") }.map { question in
+            let cards = access.requests.map { RequestKey(vaultID: $0.vault_id, qid: $0.card.qid, teamID: $0.card.team_id) }
+                + credentials.requests.map { RequestKey(vaultID: $0.vault_id, qid: $0.card.qid, teamID: $0.card.team_id) }
+            // Another Mac of the vault can have a question with the qid of a card.
+            questions = list.questions.filter { question in
+                !cards.contains {
+                    $0.vaultID == (question.vaultID ?? "") && $0.qid == question.qid
+                        && (question.teamID == nil || question.teamID == $0.teamID)
+                }
+            }.map { question in
                 var current = question
                 if current.settle == nil, case .sent(let answer) = scopedDeliveries[current.requestIdentity] {
                     current.answered = answer
@@ -561,6 +599,7 @@ final class QuestionsModel {
             await updatePushToken()
             guard generation == openGeneration, request == listGeneration else { return }
             scheduleAlertReconciliation()
+            onRead?()
             await refreshHistory()
         } catch let error as VaultError where error.code == .locked {
             guard generation == openGeneration, request == listGeneration else { return }
@@ -837,7 +876,7 @@ final class QuestionsModel {
         let row = vault(of: question)?.status ?? status
         do {
             let prepared = try await service.questionAnswerString(
-                qid: question.qid, answer: answer, vaultID: question.vaultID)
+                qid: question.qid, answer: answer, vaultID: question.vaultID, teamID: question.teamID)
             guard generation == openGeneration, isCurrentUnanswered(question),
                 prepared.needsFaceID == answer.needsFaceID else {
                 throw VaultError(.invalidInput, "Request changed. Review the updated request before answering.")
@@ -888,10 +927,12 @@ final class QuestionsModel {
         _ question: RemoteQuestion, _ answer: RemoteAnswer, _ prepared: PreparedAnswer, _ signature: Data?, generation: Int
     ) async throws -> SentAnswer {
         var attempted = false
-        let originalVault = vault(of: question)
+        // The row and the team of this iPhone. The errors of the way are in `isCurrentRetry`: another
+        // Mac that goes away must not stop this answer.
+        let originalStatus = vault(of: question)?.status
         while true {
             guard generation == openGeneration, !Task.isCancelled,
-                vault(of: question) == originalVault,
+                vault(of: question)?.status == originalStatus,
                 isCurrentRetry(question, answer: answer, allowOwnAttempt: attempted) else {
                 throw VaultError(.invalidInput, "Request changed. Review the updated request before answering.")
             }
@@ -899,7 +940,7 @@ final class QuestionsModel {
                 attempted = true
                 return try await service.questionAnswer(
                     qid: question.qid, answer: answer, time: prepared.time, signature: signature,
-                    vaultID: question.vaultID)
+                    vaultID: question.vaultID, teamID: question.teamID)
             } catch let error as VaultError
                 where error.code == .relayUnreachable
                 && Int64(now().timeIntervalSince1970) - prepared.time < 55 && !Task.isCancelled
@@ -927,7 +968,7 @@ final class QuestionsModel {
     /// Only an immutable snapshot from the latest successful list may be answered.
     private func isCurrentUnanswered(_ question: RemoteQuestion) -> Bool {
         guard phase == .ready, refreshError == nil, question.problem == nil,
-            vault(of: question)?.error == nil,
+            routeError(question) == nil,
             question.state == .open, question.answered == nil, question.settle == nil,
             question.expiresAt > Int64(now().timeIntervalSince1970),
             let live = questions.first(where: { $0.requestIdentity == question.requestIdentity }) else { return false }
@@ -939,7 +980,7 @@ final class QuestionsModel {
     private func isCurrentRetry(_ question: RemoteQuestion, answer: RemoteAnswer, allowOwnAttempt: Bool) -> Bool {
         if isCurrentUnanswered(question) { return true }
         guard allowOwnAttempt, scopedDeliveries[question.requestIdentity] == .sending,
-            phase == .ready, refreshError == nil, vault(of: question)?.error == nil,
+            phase == .ready, refreshError == nil, routeError(question) == nil,
             question.expiresAt > Int64(now().timeIntervalSince1970),
             var current = questions.first(where: { $0.requestIdentity == question.requestIdentity }),
             current.answered == answer.kind else { return false }
@@ -1520,6 +1561,8 @@ final class QuestionsModel {
         case .checking: "Checking notification settings…"
         case .permissionRequired: "Notification permission has not been granted. Retry to allow notifications."
         case .denied: "Notifications are off for Apassy in iOS Settings. Open Settings to allow them."
+        case .noRelayVault where isManaged:
+            "Requests are not on for this vault, so nothing can notify you. Turn them on in Settings › Devices."
         case .noRelayVault:
             "No vault on this iPhone sends its requests through the relay, so nothing can notify you. \(ApassyCode.macPlace) Then connect this iPhone. Requests over Wi-Fi never notify."
         case .registering: "Waiting for Apple to register this iPhone. Requests still appear in Apassy."
@@ -1636,7 +1679,8 @@ final class QuestionsModel {
             return
         }
         guard let keys = try? await service.pushSummaryKeys() else { return }
-        summaryKeys.sync(keys, known: Set(contexts.compactMap(\.status.teamID)))
+        let teams = contexts.compactMap(\.status.teamID) + contexts.flatMap { ($0.macs ?? []).map(\.teamID) }
+        summaryKeys.sync(keys, known: Set(teams))
     }
 
     /// Send the token to the teams of the list that do not have it in this launch. A core that keeps
@@ -1698,7 +1742,7 @@ final class QuestionsModel {
     /// Local alerts are off; remote token removal waits for these vaults to open.
     var notificationsPendingText: String? {
         notificationsPending.isEmpty
-            ? nil : "Alerts are off on this iPhone. Relay registration remains for: \(notificationsPending.joined(separator: ", ")) until you open them."
+            ? nil : "Alerts are off on this iPhone. \(isManaged ? "Registration" : "Relay registration") remains for: \(notificationsPending.joined(separator: ", ")) until you open them."
     }
 
     // MARK: Connecting a vault from iCloud Drive

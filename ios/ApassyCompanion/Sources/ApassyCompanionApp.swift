@@ -56,6 +56,8 @@ struct RootView: View {
                 AddVaultChoiceView()
             case .iCloud(let model):
                 ICloudVaultFlowView(model: model)
+            case .connectVault(let model):
+                ConnectVaultFlowView(model: model, onJoin: root.joinFromConnectVault)
             case .join(let model):
                 JoinFlowView(model: model)
             case .companion:

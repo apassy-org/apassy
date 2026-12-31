@@ -25,6 +25,8 @@ final class CredentialRequestsModel {
   private(set) var busy: String?
   @ObservationIgnored private let service: any VaultService
   @ObservationIgnored private let signers: any AnswerSigners
+  /// The questions team of a vault: its key answers for the queue of each Mac too.
+  @ObservationIgnored var primaryTeam: @MainActor (_ vaultID: String) -> String? = { _ in nil }
   @ObservationIgnored private var authentication: ApprovalAuthentication?
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var sent: Set<String> = []
@@ -122,10 +124,17 @@ final class CredentialRequestsModel {
     }
   }
 
+  /// The signer whose key is exactly the one of the row. The queue of a Mac has no key of its own.
+  private func answerSigner(_ request: RelayCredentialRequest, registered key: Data) -> (any AnswerSigner)? {
+    if let signer = signers.signer(team: request.card.team_id, registered: key) { return signer }
+    guard request.queueTeam != nil, let team = primaryTeam(request.vault_id) else { return nil }
+    return signers.signer(team: team, registered: key)
+  }
+
   /// The answer key of this iPhone for the team can sign a save with Face ID.
   func canSign(_ request: RelayCredentialRequest) -> Bool {
     guard let key = request.answer_key.flatMap(Base64URL.decode),
-      let signer = signers.signer(team: request.card.team_id, registered: key)
+      let signer = answerSigner(request, registered: key)
     else { return false }
     return signer.canSignAccess
   }
@@ -236,7 +245,7 @@ final class CredentialRequestsModel {
       let signature: Data?
       if choice == .save {
         guard let key = request.answer_key.flatMap(Base64URL.decode),
-          let signer = signers.signer(team: card.team_id, registered: key),
+          let signer = answerSigner(request, registered: key),
           try signer.publicKey() == key
         else { throw CompanionKeyError.biometryChanged }
         messages[request.id] = "Face ID…"

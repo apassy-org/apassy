@@ -16,6 +16,8 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
         static let connectPoll = "watch_connect_poll"
         static let connectCancel = "watch_connect_cancel"
         static let forget = "watch_forget"
+        static let requestsOffer = "watch_requests_offer"
+        static let requestsApply = "watch_requests_apply"
         static let select = "select"
         static let unlock = "unlock"
         static let lock = "lock"
@@ -32,6 +34,8 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
 
     private struct Empty: Decodable, Sendable {}
     private struct Waited: Decodable, Sendable { var changed: Bool }
+    private struct Offered: Decodable, Sendable { var offer: String }
+    private struct Attached: Decodable, Sendable { var vault: WatchVault }
 
     private let core: CorePointer
     /// `networkProblem`: the line of the transport after the last `connectStart` that could not
@@ -42,8 +46,10 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     /// - Parameters:
     ///   - dataDirectory: the data folder of the watch app (its replica vault and state).
     ///   - deviceName: the name of the watch, when a link names none.
-    public init(dataDirectory: URL, deviceName: String) throws {
+    ///   - phone: sends the requests to a Mac through the iPhone, before the network of the watch.
+    public init(dataDirectory: URL, deviceName: String, phone: (any WatchRequestForwarding)? = nil) throws {
         #if os(watchOS)
+            URLSessionCoreTransport.shared.setForwarder(phone)
             URLSessionCoreTransport.install()
         #endif
         let config: [String: Any] = [
@@ -103,6 +109,21 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
 
     public func forget() async throws { try await call(Op.forget) }
 
+    public func requestsOffer(name: String, answerKey: Data, passphrase: String) async throws -> String {
+        try await call(
+            Op.requestsOffer,
+            ["name": name, "answer_key": Base64URL.encode(answerKey), "passphrase": passphrase], as: Offered.self
+        ).offer
+    }
+
+    public func requestsApply(handoff: String, answerKey: Data, passphrase: String) async throws -> WatchVault {
+        try await call(
+            Op.requestsApply,
+            ["handoff": handoff, "answer_key": Base64URL.encode(answerKey), "passphrase": passphrase],
+            as: Attached.self
+        ).vault
+    }
+
     // MARK: - The replica vault
 
     public func select(vaultID: String) async throws { try await call(Op.select, ["vault_id": vaultID]) }
@@ -124,15 +145,18 @@ public final class WatchCoreService: WatchService, @unchecked Sendable {
     {
         try await call(
             Op.prepare,
-            ["vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue])
+            [
+                "vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid,
+                "digest": request.digest, "kind": choice.rawValue,
+            ])
     }
 
     public func accessRequestAnswer(
         _ request: RelayAccessRequest, choice: AccessChoice, prepared: PreparedAccessAnswer, signature: Data?
     ) async throws -> SentAccessAnswer {
         var input: [String: Any] = [
-            "vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest,
-            "kind": choice.rawValue, "time": prepared.time,
+            "vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid,
+            "digest": request.digest, "kind": choice.rawValue, "time": prepared.time,
         ]
         if let signature { input["signature"] = Base64URL.encode(signature) }
         return try await call(Op.answer, input)

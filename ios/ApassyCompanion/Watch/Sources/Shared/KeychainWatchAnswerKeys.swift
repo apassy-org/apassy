@@ -12,6 +12,16 @@ import LocalAuthentication
 struct KeychainWatchAnswerKeys: WatchAnswerKeys {
     static let account = "answer-key"
 
+    /// The keychain service whose key answers for `team`: the key of that team, else the key that this
+    /// watch connected with. An ask names no team, and a Mac can move the watch to another team with
+    /// the key that it has. The row of the watch decides whether the key counts.
+    private static func service(team: String) -> String {
+        let own = WatchAnswerKeyPolicy.service(team: team)
+        if let blob = try? WatchKeychain.load(service: own, account: account), !blob.isEmpty { return own }
+        guard let connected = (try? KeychainWatchReplicaStore().load())?.team else { return own }
+        return WatchAnswerKeyPolicy.service(team: connected)
+    }
+
     var canSign: Bool {
         #if targetEnvironment(simulator)
             return true
@@ -38,7 +48,7 @@ struct KeychainWatchAnswerKeys: WatchAnswerKeys {
     }
 
     func publicKey(team: String) -> Data? {
-        guard let blob = try? WatchKeychain.load(service: WatchAnswerKeyPolicy.service(team: team), account: Self.account)
+        guard let blob = try? WatchKeychain.load(service: Self.service(team: team), account: Self.account)
         else { return nil }
         #if targetEnvironment(simulator)
             return (try? P256.Signing.PrivateKey(rawRepresentation: blob))?.publicKey.x963Representation
@@ -53,6 +63,6 @@ struct KeychainWatchAnswerKeys: WatchAnswerKeys {
     }
 
     func attempt(team: String) -> any WatchSigningAttempt {
-        WristSigningAttempt(service: WatchAnswerKeyPolicy.service(team: team), account: Self.account)
+        WristSigningAttempt(service: Self.service(team: team), account: Self.account)
     }
 }

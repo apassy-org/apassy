@@ -413,6 +413,14 @@ struct ConnectJoinModelTests {
         await fixture.model.start()
         #expect(fixture.model.step == .failed(title: "This iPhone is on Apassy Connect already", message: "On Connect already."))
 
+        // Without an answer, the text names the account, not a relay.
+        let offline = Fixture()
+        offline.model.handleCode(Self.code)
+        #expect(offline.model.joinsAccount)
+        await offline.service.failNextConnect(VaultError(.relayUnreachable, "No answer."))
+        await offline.model.start()
+        #expect(offline.model.step == .failed(title: "Apassy Connect does not answer", message: "No answer."))
+
         let other = Fixture()
         other.model.handleCode(Self.code)
         await other.model.start()

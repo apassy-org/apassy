@@ -25,6 +25,11 @@ public actor PreviewWatchService: WatchService {
     private var failures: [VaultError] = []
     private var problem: String?
     private let settles: Bool
+    /// The keys of each `watch_requests_offer` and `watch_requests_apply`.
+    private var offers: [(answerKey: Data, passphrase: String)] = []
+    private var applies: [(handoff: String, answerKey: Data, passphrase: String)] = []
+    private var applyFailures: [VaultError] = []
+    private var applyDelay: Duration = .zero
     /// How long `watch_connect_start` and `unlock` take: the core sets the join, and opens the
     /// replica, only when they return.
     private let startDelay: Duration
@@ -55,7 +60,27 @@ public actor PreviewWatchService: WatchService {
     /// The answers posted so far: the request, the choice, and the signature (Allow once).
     public func postedAnswers() -> [(id: String, choice: AccessChoice, signature: Data?)] { posts }
 
+    public func requestsOffers() -> [(answerKey: Data, passphrase: String)] { offers }
+    public func requestsApplies() -> [(handoff: String, answerKey: Data, passphrase: String)] { applies }
+    public func failNextApply(_ error: VaultError) { applyFailures.append(error) }
+    public func setApplyDelay(_ value: Duration) { applyDelay = value }
+
     // MARK: WatchService
+
+    public func requestsOffer(name: String, answerKey: Data, passphrase: String) -> String {
+        offers.append((answerKey, passphrase))
+        return "synthetic-offer-\(offers.count)"
+    }
+
+    public func requestsApply(handoff: String, answerKey: Data, passphrase: String) async throws -> WatchVault {
+        await Self.pause(applyDelay)
+        if !applyFailures.isEmpty { throw applyFailures.removeFirst() }
+        applies.append((handoff, answerKey, passphrase))
+        state = .ready
+        let vault = vault ?? WatchPreview.vault
+        self.vault = vault
+        return vault
+    }
 
     public func status(answerKey: Data?) throws -> WatchStatus {
         let own = state == .ready ? WatchStatus.Own(found: true, answerKeyMatches: true) : nil

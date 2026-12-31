@@ -10,7 +10,7 @@ struct AddVaultChoiceView: View {
         PairingScreen {
             PairingHero(
                 symbol: "externaldrive.badge.plus", title: "Add a vault",
-                message: "Open your vault from iCloud Drive, or scan the code of your Mac.")
+                message: "Open a vault from iCloud Drive or your account, or scan the code of your Mac.")
         } actions: {
             Button {
                 root.addICloudVault()
@@ -18,6 +18,15 @@ struct AddVaultChoiceView: View {
                 Label("iCloud · Free", systemImage: "icloud")
             }
             .buttonStyle(R9PrimaryButtonStyle())
+            if root.offersConnectVaults {
+                Button {
+                    root.addConnectVault()
+                } label: {
+                    Label("Apassy Connect", systemImage: "person.crop.circle")
+                }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .accessibilityIdentifier("addVault.connect")
+            }
             Button {
                 root.joinTeam()
             } label: {
