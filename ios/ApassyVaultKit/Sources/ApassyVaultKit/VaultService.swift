@@ -95,6 +95,8 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case credentialUnavailable = "credential_unavailable"
         /// A value is too long for the relay: paste it on the asking Mac.
         case credentialTooLong = "credential_too_long"
+        /// The declaration request ended or changed (ADR 0053).
+        case declarationUnavailable = "declaration_unavailable"
         // The Apple Watch (section 5.13, ADR 0039).
         /// The watch holds a vault already: forget it first.
         case alreadyConnected = "already_connected"
@@ -265,6 +267,18 @@ public protocol VaultService: Sendable {
     ) async throws -> SentCredentialAnswer
     /// Drop every prepared credential answer with its values.
     func credentialRequestCancelPrepared() async
+    /// The declaration requests of agents on the Macs of each vault (ADR 0053), verified by the
+    /// core. The app only.
+    func declarationRequestsList() async throws -> DeclarationRequestsSnapshot
+    func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice)
+        async throws -> DeclarationPrepared
+    /// Send the prepared answer: an approval with the Face ID signature of the answer key, a
+    /// denial without one (the core signs it with the relay key).
+    func declarationRequestAnswer(
+        _ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared,
+        signature: Data?
+    ) async throws
+    func declarationRequestCancelPrepared() async
     /// Make the questions context of `vaultID` without selecting it (a vault that is not open
     /// after `resume`, or after the app started): the core opens the vault, reads what its
     /// questions need, and closes it again. Returns the status of its questions team
@@ -401,6 +415,19 @@ public extension VaultService {
         throw VaultError(.unsupported, "Answer this request on the Mac.")
     }
     func credentialRequestCancelPrepared() async {}
+    func declarationRequestsList() async throws -> DeclarationRequestsSnapshot { .empty }
+    func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice)
+        async throws -> DeclarationPrepared
+    {
+        throw VaultError(.unsupported, "Set the declaration on the Mac.")
+    }
+    func declarationRequestAnswer(
+        _ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared,
+        signature: Data?
+    ) async throws {
+        throw VaultError(.unsupported, "Set the declaration on the Mac.")
+    }
+    func declarationRequestCancelPrepared() async {}
     func requestHistory() async throws -> RequestHistorySnapshot {
         throw VaultError(.notAllowed, "Update Apassy to view saved request history.")
     }

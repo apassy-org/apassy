@@ -38,9 +38,11 @@ const MAX_CARD_WRAPPER: usize = 14_000;
 const MAX_SETTLE_BODY: usize = 512;
 const MAX_SETTLE_WRAPPER: usize = 1024;
 /// A DER ECDSA P-256 signature has at most 72 bytes.
-const MAX_SIGNATURE: usize = 72;
+pub(super) const MAX_SIGNATURE: usize = 72;
 
-fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     Option::deserialize(d)
 }
 
@@ -260,11 +262,11 @@ pub enum Error {
     Expired,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex32(text: &str) -> Result<[u8; 32], Error> {
+pub(super) fn unhex32(text: &str) -> Result<[u8; 32], Error> {
     if !super::access_request::is_hex(text, 64) {
         return Err(Error::Malformed);
     }
@@ -276,23 +278,23 @@ fn unhex32(text: &str) -> Result<[u8; 32], Error> {
     Ok(out)
 }
 
-fn positive(text: &str) -> bool {
+pub(super) fn positive(text: &str) -> bool {
     super::envelope::parse_decimal(text).is_some_and(|n| n > 0)
 }
 
-fn canonical_b64(text: &str) -> Option<Vec<u8>> {
+pub(super) fn canonical_b64(text: &str) -> Option<Vec<u8>> {
     let bytes = decode_b64u(text)?;
     (encode_b64u(&bytes) == text).then_some(bytes)
 }
 
-fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+pub(super) fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
     let n = u32::try_from(bytes.len()).map_err(|_| Error::Bounds)?;
     out.extend(n.to_be_bytes());
     out.extend(bytes);
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut context = DigestContext::new(&SHA256);
     context.update(bytes);
     let mut out = [0u8; 32];

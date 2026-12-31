@@ -200,6 +200,7 @@ final class QuestionsModel {
     private(set) var questions: [RemoteQuestion] = []
     let access: AccessRequestsModel
     let credentials: CredentialRequestsModel
+    let declarations: DeclarationRequestsModel
     /// The vaults whose questions the core keeps; empty with an older core (the selected vault).
     private(set) var vaults: [QuestionsVault] = []
     private var scopedDeliveries: [String: Delivery] = [:]
@@ -317,6 +318,7 @@ final class QuestionsModel {
         self.signers = signers
         self.access = AccessRequestsModel(service:service,signers:signers)
         self.credentials = CredentialRequestsModel(service: service, signers: signers)
+        self.declarations = DeclarationRequestsModel(service: service, signers: signers)
         self.push = push
         self.summaryKeys = summaryKeys
         self.deviceName = deviceName
@@ -332,6 +334,7 @@ final class QuestionsModel {
         }
         access.primaryTeam = primaryTeam
         credentials.primaryTeam = primaryTeam
+        declarations.primaryTeam = primaryTeam
         push?.observeOpens { [weak self] in self?.notificationOpened() }
         push?.observeForegroundRequests { [weak self] in
             Task { await self?.refresh() }
@@ -565,9 +568,11 @@ final class QuestionsModel {
             }
             await access.refresh()
             await credentials.refresh()
+            await declarations.refresh()
             guard generation == openGeneration, request == listGeneration else { return }
             let cards = access.requests.map { RequestKey(vaultID: $0.vault_id, qid: $0.card.qid, teamID: $0.card.team_id) }
                 + credentials.requests.map { RequestKey(vaultID: $0.vault_id, qid: $0.card.qid, teamID: $0.card.team_id) }
+                + declarations.requests.map { RequestKey(vaultID: $0.vault_id, qid: $0.card.qid, teamID: $0.card.team_id) }
             // Another Mac of the vault can have a question with the qid of a card.
             questions = list.questions.filter { question in
                 !cards.contains {
@@ -1253,6 +1258,7 @@ final class QuestionsModel {
     private func showLocked() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []
@@ -1299,6 +1305,7 @@ final class QuestionsModel {
     func vaultDidOpen(reads: (any PassphraseReads)? = nil) {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         let generation = openGeneration
         reopenTask?.cancel()
@@ -1330,6 +1337,7 @@ final class QuestionsModel {
     func vaultDidLock() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         reopenTask?.cancel()
         reopenTask = nil
@@ -1343,6 +1351,7 @@ final class QuestionsModel {
     func vaultWillLeave() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []

@@ -985,7 +985,7 @@ Added 2026-12-26. The iPhone opens a vault that syncs through a vault store of i
 | --- | --- | --- |
 | `connect_vaults` | | `{"signed_in": bool, "vaults": [ConnectVault]}`. Asks Connect for the stores that this account made. A store that another account shared with it is not in the list. Without an account: `signed_in` false and an empty list, no error. |
 | `connect_vault_download` | `team_id` | `{"team_id": "t_…", "vault_id": "<vault_id>", "name": "Personal"}`. Reads the device list again, downloads the copy, and checks it. The copy then waits for its passphrase. A new download replaces a copy that waits. |
-| `connect_vault_open` | `team_id`, `passphrase` | `{"vault": Vault, "unlocked": bool}`. Opens the copy that waits, adds the vault to this iPhone, and selects and unlocks it. The open vaults close first. The core does not keep the passphrase for `resume`. |
+| `connect_vault_open` | `team_id`, `passphrase` | `{"vault": Vault, "unlocked": bool}`. Opens the copy that waits, then adds the vault to this iPhone, selects it, and unlocks it in one step. The passphrase goes only to this vault, also when the owner selects another one meanwhile. The open vaults close only with that step: after a failure they stay open. The core does not keep the passphrase for `resume`. |
 | `connect_vault_cancel` | | `{}`. Drops the copy that waits, and ends a download or an opening that runs: that call answers `cancelled`. Works also when nothing waits. |
 
 `ConnectVault`: `{"team_id": "t_…", "vault_id": "<vault_id>", "name": "Personal", "state": "ready"}`. `team_id` names the store in the other calls. `state`:
@@ -1001,7 +1001,7 @@ The app offers only `ready`, and reads a state that it does not know as not offe
 
 - **Checks.** The signers of the copy come only from the device list that verified from the pinned root (connect-account-v1 section 7.5). A copy with a wrong hash, head, or signer is `damaged` or `forked_copy`, and nothing is added.
 - **The copy that waits.** A wrong passphrase, and every other failure of `connect_vault_open`, keeps it for another try. `connect_vault_cancel`, `lock`, `suspend`, and `connect_forget` drop it with its files; then `connect_vault_open` is `invalid_input`, and the owner chooses the vault again.
-- **`unlocked`** is false when a lock or a suspend came during the opening. The vault is on this iPhone, closed.
+- **`unlocked`** is false when a lock or a suspend came right after the vault was added. The vault is on this iPhone, closed. One that comes before answers `cancelled`, and nothing is added.
 - **`Vault`** has `sync_source` `"connect"` (section 6). A name that another vault has gets a number ("Personal 2"). A vault or a file that is on this iPhone is never replaced.
 
 Errors, beside `relay_unreachable`, `rate_limited`, `removed` (no account, a removed iPhone, or an account to join again), and `not_allowed` (the role, or the Keychain is not available):
@@ -1248,3 +1248,13 @@ Calls of the `app` role only: the `watch` and `autofill` roles get `not_allowed`
 
 `credential_request_answer` takes `{vault_id,qid,digest,kind,time}` with the original `time` and, for a save only, the DER `signature` of `bytes` by the answer key after Face ID. A dismissal has no signature from Swift: the core signs it with the relay key of the membership. The answer must match the preparation (kind, digest, time, the selected vault, the trusted rows, no drop in between, younger than 50 seconds, before `retry_before`). The core verifies a save with the answer key of this iPhone's row, pads the plaintext with spaces to its bucket (1024 bytes, then powers of two; relay-credential-request-v1 section 1), seals it with the question key and the answer AAD of this device, and posts it once to `/v1/questions/{qid}/answers`. It returns `{sent:true,receipt:null,relay:...}`; only the Mac's signed settle confirms the save. The preparation is dropped after the POST and after any error, so a retry needs a new preparation (and a new Face ID). The submission guard is in memory: at most three POSTs for each vault and `qid` in this process, and no new preparation after a POST that the relay took; the relay limits the answers of a device as well. `credential_request_cancel_prepared` takes `{}` and drops every preparation with its values.
 
+### ADR 0053 declaration requests (version 1)
+
+The iPhone app only (contract [relay-declaration-request-v1](relay-declaration-request-v1.md)). The core never changes the vault with these calls.
+
+- `declaration_requests_list` takes `{}` and returns `{protocol:"apassy-declaration-request",version:1,requests:[...]}`. A row has `vault_id`, the verified `card`, `digest`, `effects` (`[{weaker,text}]`, computed from the values of the card), `state`, the optional verified `receipt` (`outcome` `applied`, `denied`, or `ended`), and `answer_key` (null when this iPhone cannot approve), and `own_queue` as in the access calls. The trust checks are those of `credential_requests_list`.
+- `declaration_request_prepare` takes `{vault_id,team_id?,qid,digest,kind}` with `kind` `approve` or `deny`, and returns `{bytes,time,digest,needs_face_id,retry_before}`.
+- `declaration_request_answer` takes `{vault_id,team_id?,qid,digest,kind,time}`, and for an approval the DER `signature` of `bytes` by the answer key after a new Face ID. The core signs a denial with the relay key. The limits of `credential_request_answer` apply: the same trusted rows and selected vault, younger than 50 seconds, one successful POST, at most three attempts.
+- `team_id` names the team of the card. Without it the call works only while one route of the vault holds `qid`. The core reads the trust, the switch, and the address of the Mac again right before the answer goes.
+- `declaration_request_cancel_prepared` takes `{}` and drops every preparation.
+- A request that ended, changed, or cannot be answered gives `declaration_unavailable`.

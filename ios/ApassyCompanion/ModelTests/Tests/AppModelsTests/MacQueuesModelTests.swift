@@ -214,6 +214,51 @@ struct MacQueuesModelTests {
         #expect(!model.canAllow(row))
     }
 
+    // MARK: Declaration requests
+
+    /// The sample request, asked by the Mac behind `team`.
+    private func declaration(team: String, device: String, ownQueue: Bool?) throws -> RelayDeclarationRequest {
+        let sample = PreviewVaultService.sampleDeclarationRequest(answerKey: AccessKey.key)
+        var json = try #require(
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(sample)) as? [String: Any])
+        var card = try #require(json["card"] as? [String: Any])
+        var asker = try #require(card["asker"] as? [String: Any])
+        asker["device"] = device
+        card["asker"] = asker
+        card["team_id"] = team
+        json["card"] = card
+        json["own_queue"] = ownQueue
+        return try JSONDecoder().decode(
+            RelayDeclarationRequest.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @Test("a declaration in a queue is approved with the key of the vault's team, and only its Mac gets it")
+    func declarationInAQueue() async throws {
+        let service = PreviewVaultService()
+        let first = try declaration(team: Self.studio, device: "0b7e5c3a-9d1f-4a2b-8c6d-000000000001", ownQueue: true)
+        let second = try declaration(team: Self.laptop, device: "0b7e5c3a-9d1f-4a2b-8c6d-000000000002", ownQueue: true)
+        #expect(first.card.qid == second.card.qid && first.id != second.id)
+        await service.setDeclarationRequests([first, second])
+        let model = DeclarationRequestsModel(service: service, signers: OneTeamSigners(team: Self.primary))
+        await model.refresh()
+        #expect(!model.canSign(second), "no key is known for the queue alone")
+        model.primaryTeam = { _ in Self.primary }
+        #expect(model.canSign(second))
+        await model.approve(second)
+        #expect(!model.actionable(second) && model.actionable(first))
+    }
+
+    @Test("the key of the vault's team approves no declaration of another team that is no queue")
+    func declarationKeepsItsKey() async throws {
+        let row = try declaration(team: Self.studio, device: "0b7e5c3a-9d1f-4a2b-8c6d-000000000001", ownQueue: nil)
+        let service = PreviewVaultService()
+        await service.setDeclarationRequests([row])
+        let model = DeclarationRequestsModel(service: service, signers: OneTeamSigners(team: Self.primary))
+        model.primaryTeam = { _ in Self.primary }
+        await model.refresh()
+        #expect(!model.canSign(row))
+    }
+
     @Test("an access card hides only the question of its own Mac")
     func cardHidesItsOwnQuestion() async throws {
         let card = try access(team: Self.studio, device: "0b7e5c3a-9d1f-4a2b-8c6d-000000000001", ownQueue: true)

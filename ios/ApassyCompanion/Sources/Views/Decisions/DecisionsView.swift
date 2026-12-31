@@ -8,6 +8,8 @@ enum DecisionRoute: Hashable {
     case access(String, history: Bool)
     /// A credential request of an agent (ADR 0049), by its request identity.
     case credential(String)
+    /// A declaration request of an agent (ADR 0053), by its request identity.
+    case declaration(String)
     /// A question through the relay, by its vault-qualified request identity.
     case question(String)
     case history(String)
@@ -18,6 +20,7 @@ enum DecisionRoute: Hashable {
         switch self {
         case .access(let identity, let history): hasher.combine("access-\(identity)-\(history)")
         case .credential(let identity): hasher.combine("credential-\(identity)")
+        case .declaration(let identity): hasher.combine("declaration-\(identity)")
         case .question(let qid): hasher.combine("question-\(qid)")
         case .history(let id): hasher.combine("history-\(id)")
         case .run(let sourceID, let run): hasher.combine("run-\(sourceID)-\(run.id)-\(run.digest)")
@@ -263,6 +266,8 @@ struct DecisionsView: View {
                     if let questions { AccessRequestDetailView(model: questions.access, identity: identity, history: history).id(identity) }
                 case .credential(let identity):
                     if let questions { CredentialRequestDetailView(model: questions.credentials, identity: identity).id(identity) }
+                case .declaration(let identity):
+                    if let questions { DeclarationRequestDetailView(model: questions.declarations, identity: identity).id(identity) }
                 case .question(let identity):
                     if let questions { QuestionDetailView(model: questions, requestIdentity: identity).id(identity) }
                 case .history(let id):
@@ -484,6 +489,7 @@ struct DecisionsView: View {
         case decision(WaitingDecision)
         case access(RelayAccessRequest)
         case credential(RelayCredentialRequest)
+        case declaration(RelayDeclarationRequest)
         /// An access request of the Mac on Wi-Fi.
         case wifiAccess(AccessRequest)
         /// A question that ended. The history shows it, unless it has no row for it.
@@ -535,6 +541,17 @@ struct DecisionsView: View {
                     deadline: deadline, state: ended ? .ended : waiting.contains(request.id) ? .waiting : .held,
                     words: [c.name, c.agent.name, c.project, c.asker.name, c.vault_name])
             }
+            let undecided = Set(questions.declarations.waiting(at: now).map(\.id))
+            rows += questions.declarations.requests.map { request in
+                let c = request.card
+                let deadline = Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                let ended = request.receipt != nil || request.state != "open" || deadline <= now
+                return RequestsEntry(
+                    id: "declaration:\(request.id)", source: .declaration(request),
+                    key: RequestKey(vaultID: request.vault_id, qid: c.qid, teamID: request.queueTeam), vaultID: request.vault_id,
+                    deadline: deadline, state: ended ? .ended : undecided.contains(request.id) ? .waiting : .held,
+                    words: [c.item.name, c.agent.name, c.project, c.asker.name, c.vault_name])
+            }
         }
         rows += accessRows.map { request in
             RequestsEntry(
@@ -577,6 +594,7 @@ struct DecisionsView: View {
         case .decision(let decision): decisionCard(decision, now: now)
         case .access(let request): accessCard(request, ended: entry.state == .ended)
         case .credential(let request): credentialCard(request, ended: entry.state == .ended, now: now)
+        case .declaration(let request): declarationCard(request, ended: entry.state == .ended, now: now)
         case .wifiAccess(let request): wifiAccessCard(request)
         case .ended(let question): questionCard(question, ended: questions?.outcome(for: question), now: now)
         }
@@ -688,6 +706,33 @@ struct DecisionsView: View {
                 }
             }
             .accessibilityIdentifier("credential.request.\(c.request_id)")
+        }
+    }
+
+    /// The values do not fit a card, so the answers are on its page.
+    private func declarationCard(_ request: RelayDeclarationRequest, ended: Bool, now: Date) -> some View {
+        let c = request.card
+        return R9Card {
+            RequestsRowLink(route: .declaration(request.id)) {
+                RequestsRowSummary(
+                    tile: .credential(AccessText.escaped(c.item.name)),
+                    title: AccessText.escaped(c.item.name),
+                    requester: AccessText.escaped(c.agent.name),
+                    project: c.project.isEmpty ? nil : AccessText.escaped(c.project),
+                    vault: AccessText.escaped(c.vault_name),
+                    device: AccessText.escaped(c.asker.name),
+                    deadline: ended ? nil : Date(timeIntervalSince1970: TimeInterval(c.expires_at))
+                ) {
+                    DecisionSubtitle(
+                        detail: "Asks to change its declaration",
+                        environment: DeclarationWords.value(c.after.environment))
+                        .font(.subheadline.weight(.medium))
+                    if let status = questions?.declarations.statusText(request, at: now) {
+                        Text(verbatim: status).font(.subheadline).foregroundStyle(R9.fg)
+                    }
+                }
+            }
+            .accessibilityIdentifier("declaration.request.\(c.request_id)")
         }
     }
 

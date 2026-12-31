@@ -26,6 +26,8 @@
 //! - [`credential_request`]: the credential requests of agents (ADR 0049, contract
 //!   relay-credential-request-v1): the card, the answer with the values, and the settle;
 //!   `credential_worker` posts them and applies the answers on the asking Mac.
+//! - [`declaration_request`]: the declaration requests of agents (ADR 0053, contract
+//!   relay-declaration-request-v1); `declaration_worker` posts them and applies the answers.
 //! - [`connect`]: the connect requests of remote agents as connect cards (card v2, section
 //!   7.4) for the iPhones, and their checked answers for the node (section 12.7).
 //!
@@ -39,6 +41,8 @@ pub mod client;
 pub mod connect;
 pub mod credential_request;
 mod credential_worker;
+pub mod declaration_request;
+mod declaration_worker;
 pub mod device_link;
 pub mod effect;
 pub mod envelope;

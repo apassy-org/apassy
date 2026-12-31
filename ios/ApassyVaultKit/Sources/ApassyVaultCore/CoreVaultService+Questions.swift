@@ -31,6 +31,17 @@ extension CoreVaultService {
         return try await call("credential_request_answer", input)
     }
     public func credentialRequestCancelPrepared() async { try? await call("credential_request_cancel_prepared") }
+    // ADR 0053 declaration requests.
+    public func declarationRequestsList() async throws -> DeclarationRequestsSnapshot { try await call("declaration_requests_list") }
+    public func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice) async throws -> DeclarationPrepared {
+        try await call("declaration_request_prepare", ["vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue])
+    }
+    public func declarationRequestAnswer(_ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared, signature: Data?) async throws {
+        var input: [String: Any] = ["vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue, "time": prepared.time]
+        if let signature { input["signature"] = Base64URL.encode(signature) }
+        try await call("declaration_request_answer", input)
+    }
+    public func declarationRequestCancelPrepared() async { try? await call("declaration_request_cancel_prepared") }
     public func requestHistory() async throws -> RequestHistorySnapshot {
         try await call("request_history")
     }

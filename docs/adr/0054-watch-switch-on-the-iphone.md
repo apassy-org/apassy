@@ -1,8 +1,8 @@
-# ADR 0053 — Face ID on the iPhone allows its Apple Watch
+# ADR 0054 — Face ID on the iPhone allows its Apple Watch
 
 Date: 2026-12-30.
 Status: accepted by the owner as a requirement (2026-12-30: one switch on the iPhone, no QR code and no click on
-the Mac). Implemented on a local integration branch; not released.
+the Mac). Implemented; not tried on real devices yet.
 
 Amends [ADR 0039](0039-apple-watch-access-requests.md) (who adds a watch). Contract:
 [connect-requests-v1](../contracts/connect-requests-v1.md) sections 8.1 to 8.4.

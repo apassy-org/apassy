@@ -43,6 +43,8 @@
 mod access_requests;
 #[path = "credential_requests.rs"]
 mod credential_requests;
+#[path = "declaration_requests.rs"]
+mod declaration_requests;
 pub(super) mod envelope;
 #[path = "mac_queues.rs"]
 mod mac_queues;
@@ -115,6 +117,10 @@ pub struct State {
     /// The answer POSTs of each credential card in this process: no secret, kept over a
     /// lock (`credential_requests.rs`).
     credential_sends: BTreeMap<(String, String), credential_requests::Sends>,
+    /// The prepared declaration answers (ADR 0053), dropped with `access_prepared`, and the
+    /// answer POSTs of each card in this process, kept over a lock.
+    declaration_prepared: BTreeMap<(String, String), declaration_requests::PreparedDeclaration>,
+    declaration_sends: BTreeMap<(String, String), declaration_requests::Sends>,
     /// By slot (`mac_queues.rs`): the vault ID for the primary route of a vault, and the vault ID
     /// with the team ID for the queue of another Mac.
     pub(super) contexts: BTreeMap<String, Context>,
@@ -414,6 +420,8 @@ impl State {
         }
         self.access_prepared.retain(|(held, _), _| held != slot);
         self.credential_prepared.retain(|(held, _), _| held != slot);
+        self.declaration_prepared
+            .retain(|(held, _), _| held != slot);
         let handle = self.push_handles.remove(slot).is_some();
         self.push_clear.remove(slot) || handle
     }
@@ -1771,6 +1779,7 @@ impl Core {
         state.drops += 1;
         state.access_prepared.clear();
         state.credential_prepared.clear();
+        state.declaration_prepared.clear();
         let leftovers = std::mem::take(&mut state.leftovers);
         let members = std::mem::take(&mut state.contexts)
             .into_values()
@@ -1800,6 +1809,7 @@ impl Core {
             let mut state = guard(&self.questions);
             state.access_prepared.clear();
             state.credential_prepared.clear();
+            state.declaration_prepared.clear();
         }
         Ended {
             members: Vec::new(),

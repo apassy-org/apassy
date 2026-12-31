@@ -25,6 +25,7 @@ mod candidate;
 mod cloud;
 mod companion;
 mod connect;
+pub mod declaration_request;
 mod dedup;
 pub mod detect;
 pub mod exceptions;
@@ -281,6 +282,7 @@ pub struct Vault {
     access_once: access_once::Runtime,
     /// The field lists of the open credential requests (ADR 0049), in memory.
     request_memory: request_fields::RequestMemory,
+    declaration_memory: declaration_request::DeclarationMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(feature = "host")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -369,6 +371,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,
@@ -387,6 +390,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,
@@ -757,6 +761,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,

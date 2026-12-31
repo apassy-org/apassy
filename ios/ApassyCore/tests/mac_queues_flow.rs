@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use apassy::connect::{AccountSigner, AccountState, MemoryKeyStore, account_file};
 use apassy::net::certificate::NodeCertificate;
 use apassy::net::tls_front::{Front, FrontHandle, FrontOptions};
-use apassy::questions::access_request as access;
+use apassy::questions::{access_request as access, declaration_request as declaration};
 use apassy::relay::membership::new_device_uuid;
 use apassy::relay::requests::{Account, publish_queue};
 use apassy::sync::{DeviceKey, decode_b64u, encode_b64u, sha256_hex, sign_in_message};
@@ -359,6 +359,100 @@ fn access_requests_of_two_macs_with_one_qid_stay_apart() {
         assert_eq!(other.answers().len(), before, "{team}");
         assert_eq!(fails(&setup.core, send), "access_unavailable", "{team}");
     }
+}
+
+/// The same for the declaration requests, with the approval that Face ID signs. A queue that ended
+/// after Face ID gets no answer.
+#[test]
+fn declaration_requests_of_two_macs_with_one_qid_stay_apart() {
+    let (setup, second) = two_macs();
+    let vault_identity = as_the_mac(&setup, |vault| vault.sync_identity().unwrap().vault_id);
+    let post_card = |relay: &QuestionsRelay, key: &DeviceKey, asker: &str| {
+        let mut card: declaration::Card = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/declaration-request-v1/card-body.json"
+        ))
+        .unwrap();
+        card.vault_id = vault_identity.clone();
+        card.team_id = relay.team_id.clone();
+        card.qid = QID.to_owned();
+        card.key_id = KEY_ID.to_owned();
+        card.asker.device = asker.to_owned();
+        card.asker.relay_device_id = 1;
+        card.created_at = now();
+        card.expires_at = card.created_at + declaration::LIFETIME;
+        let body = serde_json::to_vec(&card).unwrap();
+        let signature = key
+            .sign(&declaration::body_signature_message("card", &body).unwrap())
+            .unwrap();
+        let signed = declaration::SignedBody::new("card", &body, &signature).unwrap();
+        let text = serde_json::to_string(&signed).unwrap();
+        post(relay, &QUESTION_KEY, QID, &text, card.expires_at);
+    };
+    post_card(&setup.relay, &setup.mac_key, ASKER);
+    post_card(&second.relay, &second.key, &second.uuid);
+    let listed = call(&setup.core, json!({"op": "declaration_requests_list"}));
+    let rows = listed["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{listed}");
+    let row = |team: &str| {
+        rows.iter()
+            .find(|row| row["card"]["team_id"] == team)
+            .unwrap()
+    };
+    assert_eq!(row(TEAM)["own_queue"], false);
+    assert_eq!(row(OWN)["own_queue"], true);
+    // The phone-local ID of the vault, not the slot of a queue.
+    assert_eq!(row(TEAM)["vault_id"], row(OWN)["vault_id"]);
+    let request = |op: &str, team: &str| {
+        let row = row(team);
+        json!({"op": op, "vault_id": row["vault_id"], "team_id": team, "qid": QID,
+               "digest": row["digest"], "kind": "approve"})
+    };
+    let prepare = "declaration_request_prepare";
+    assert_eq!(
+        fails(&setup.core, without_team(request(prepare, OWN))),
+        "invalid_input"
+    );
+    let mut crossed = request(prepare, OWN);
+    crossed["team_id"] = json!(TEAM);
+    assert_eq!(fails(&setup.core, crossed), "declaration_unavailable");
+
+    let key =
+        DeviceKey::from_raw(&unhex(ANSWER_PRIVATE), &decode_b64u(ANSWER_PUBLIC).unwrap()).unwrap();
+    let answer = |team: &str| {
+        let prepared = call(&setup.core, request(prepare, team));
+        assert_eq!(prepared["needs_face_id"], true);
+        let bytes = decode_b64u(prepared["bytes"].as_str().unwrap()).unwrap();
+        let mut send = request("declaration_request_answer", team);
+        send["time"] = prepared["time"].clone();
+        send["signature"] = json!(encode_b64u(&key.sign(&bytes).unwrap()));
+        send
+    };
+    let first = answer(TEAM);
+    assert_eq!(call(&setup.core, first.clone())["sent"], true);
+    assert_eq!(setup.relay.answers().len(), 1);
+    assert!(second.relay.answers().is_empty());
+    assert_eq!(fails(&setup.core, first), "declaration_unavailable");
+
+    // The switch goes off between Face ID and the answer.
+    let own = answer(OWN);
+    let phone = list(&setup)["status"]["device_uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    as_the_mac(&setup, |vault| {
+        vault.set_requests_on(&phone, false).unwrap()
+    });
+    assert_eq!(fails(&setup.core, own.clone()), "declaration_unavailable");
+    assert!(second.relay.answers().is_empty());
+    as_the_mac(&setup, |vault| vault.set_requests_on(&phone, true).unwrap());
+    assert_eq!(
+        fails(&setup.core, own),
+        "declaration_unavailable",
+        "an old Face ID does not come back with the switch"
+    );
+    assert_eq!(call(&setup.core, answer(OWN))["sent"], true);
+    assert_eq!(second.relay.answers().len(), 1);
+    assert_eq!(setup.relay.answers().len(), 1);
 }
 
 /// The first Mac does not answer at all. The requests of the second one still show soon, and an
