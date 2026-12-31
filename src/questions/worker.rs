@@ -3458,7 +3458,16 @@ impl Shared {
         let (since, generation, wait) = {
             // Validate before starting a new receiving session, including after a lock.
             let mut guard = lock(&self.vault);
-            if Self::vault_of(&mut guard, &active).is_none() {
+            let Some(vault) = Self::vault_of(&mut guard, &active) else {
+                return;
+            };
+            if self.devices_of(vault, &active).is_none() {
+                // Nothing to receive now: no long poll.
+                drop(guard);
+                if lock(&self.remote).session.is_some() {
+                    self.forget_remote();
+                }
+                self.sleep(Duration::from_secs(1));
                 return;
             }
             let mut remote = lock(&self.remote);
@@ -3507,7 +3516,8 @@ impl Shared {
             };
             let keys: Vec<_> = vault.question_key().ok().flatten().into_iter().collect();
             let Some(devices) = self.devices_of(vault, &active) else {
-                // The queue of the other Mac does not hold any more: nothing of it stays.
+                // The queue of the other Mac does not hold any more, or the requests of this
+                // Mac are off: nothing of it stays.
                 drop(guard);
                 self.forget_remote();
                 self.sleep(Duration::from_secs(1));
@@ -3574,16 +3584,21 @@ impl Shared {
     }
 
     /// The devices whose cards and feeds can count in the team of `active`. `None`: the queue
-    /// of the other Mac does not hold now, with the account and the vault of now.
+    /// of the other Mac does not hold now, with the account and the vault of now, or the
+    /// requests of this Mac are off.
     pub(super) fn devices_of(&self, vault: &Vault, active: &Active) -> Option<Vec<TrustedDevice>> {
         if active.queue == Queue::Mac {
             return self.place(vault, active).map(|place| place.devices);
+        }
+        if !vault.requests_on(&active.me.uuid).unwrap_or(false) {
+            return None;
         }
         Some(vault.trusted_devices().unwrap_or_default())
     }
 
     /// This Mac in the team of `active` as the vault, and for the queue of another Mac also the
-    /// account, have it now. `None`: it may not answer there any more.
+    /// account, have it now. `None`: it may not answer there any more, or its requests are off.
+    /// The poster does not ask this: the requests of this Mac itself still go out.
     fn place(&self, vault: &Vault, active: &Active) -> Option<Place> {
         let membership = match active.queue {
             Queue::Shared | Queue::Own => questions_membership(vault).ok().flatten(),
@@ -3606,9 +3621,14 @@ impl Shared {
             }
         }
         .filter(|membership| membership.team_id == active.team_id)?;
+        let me = this_device(vault, &membership).ok().flatten()?;
+        // An asking Mac of version 0.5.31 or earlier would accept the answer.
+        if !vault.requests_on(&me.uuid).unwrap_or(false) {
+            return None;
+        }
         Some(Place {
             device_id: membership.device_id,
-            me: this_device(vault, &membership).ok().flatten()?,
+            me,
             devices: vault.trusted_devices().ok()?,
         })
     }
@@ -3642,8 +3662,29 @@ impl Shared {
         Ok(out)
     }
 
+    /// The requests and the feeds of the other devices leave this session when the requests of
+    /// this Mac went off: its long polls would see that only when they end.
+    fn forget_when_off(&self) {
+        let Some(active) = lock(&self.state).active.clone() else {
+            return;
+        };
+        let off = {
+            let mut guard = lock(&self.vault);
+            Self::vault_of(&mut guard, &active)
+                .is_some_and(|vault| self.devices_of(vault, &active).is_none())
+        };
+        if !off {
+            return;
+        }
+        if lock(&self.remote).session.is_some() {
+            self.forget_remote();
+        }
+        self.forget_feeds();
+    }
+
     /// Start a reader for each other queue, and end the ones that do not hold any more.
     fn peers_step(&self) {
+        self.forget_when_off();
         let account = self.account_now();
         let found = {
             let guard = lock(&self.vault);
