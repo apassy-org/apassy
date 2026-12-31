@@ -176,7 +176,8 @@ struct VaultTabView: View {
         let now = Date()
         return Decisions.badge(
             questions: root.questions?.questions ?? [], session: session,
-            credentialRequests: root.questions?.credentials.waiting(at: now).count ?? 0, now: now)
+            credentialRequests: root.questions?.credentials.waiting(at: now).count ?? 0,
+            declarationRequests: root.questions?.declarations.waiting(at: now).count ?? 0, now: now)
     }
 
     /// A development aid of the Simulator, and of the demo in every build (screenshots), to reach
