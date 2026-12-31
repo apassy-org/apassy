@@ -4,6 +4,13 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- **Requests through Apassy Connect:** an iPhone, an Apple Watch or another Mac of your account can ask for the requests of a vault, with no code. You allow each device once on the Mac that holds the requests, with Touch ID. Pairing with a code and your own server work as before.
+- **Two Macs answer each other:** each Mac that you allowed keeps its own requests, so your other Mac and your iPhone can answer them also when the first Mac is away.
+- **Requests switch for each device:** turn the requests of one device off in Settings › Devices and keep it paired. Update all your Macs: version 0.5.31 and earlier do not know this switch.
+- **Connect vaults on the iPhone:** open a vault of your Connect account on your iPhone with its passphrase.
+
 ### Changed
 
 - **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
