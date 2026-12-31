@@ -44,7 +44,8 @@ reversibility.
    credential shows production (or a higher risk, a wider scope, or a less reversible effect) and
    the agent asks for less, nothing goes to the iPhone. The owner can still decide on the computer.
 8. **Short and in memory.** A card lives 5 minutes. A lock, another vault, a restart, a cancelled
-   call, or the end of the wait drops the request. An agent makes at most 5 requests in an hour.
+   call, or the end of the wait drops the request. An agent has
+   one open request and makes at most 5 in an hour; a lock clears the count.
 9. **A new inner protocol on the unchanged relay.** `apassy-declaration-request` version 1 uses the
    carrier of ADR 0049. The relay server does not change. Old apps show their "update" state and
    offer no action. Without an iPhone with an answer key, the agent gets `no_approver` at once. The
@@ -57,6 +58,10 @@ reversibility.
 - A looser declaration of an unconfirmed value lets the bouncer decide runs that asked before. That is
   the purpose of a declaration. The iPhone says so before Face ID. Nothing runs from the approval
   itself.
+- An approval also confirms values that were a guess, even when they do not change. The bouncer then
+  drops its stricter match for guesses (ADR 0031). The iPhone names this as less protection.
+- An agent can rename a credential that it made, so the name on the card can be its choice. The card
+  does not say this in version 1. The reason is agent text, as in ADR 0049.
 - Remembered answers are local to each Mac (`owner_answer` does not sync). Another Mac of the vault
   keeps its own; they apply there as after any change of a declaration.
 - The Mac has no card of its own for this request in this version. It shows the question in Activity.

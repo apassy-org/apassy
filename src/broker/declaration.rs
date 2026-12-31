@@ -25,8 +25,6 @@ use crate::vault::{
 
 const OPERATION: &str = "request a declaration";
 const POLL: Duration = Duration::from_millis(100);
-/// A denied change is not asked again for this long.
-const DENIED_REPEAT_SECONDS: u64 = 3600;
 
 /// A `request_declaration` request, as the agent sent it.
 #[derive(Debug)]
@@ -70,6 +68,17 @@ fn refusal(refusal: DeclarationRefusal, item_id: u64) -> WireResponse {
         DeclarationRefusal::Invalid => (
             "invalid_request",
             "State a project of 1 to 64 bytes and a reason of 1 to 500 bytes.".to_owned(),
+        ),
+        DeclarationRefusal::Denied => return denied(),
+        DeclarationRefusal::Busy => (
+            codes::QUESTION_WAITING,
+            super::run::QUESTION_WAITING.to_owned(),
+        ),
+        DeclarationRefusal::TooMany => (
+            codes::TOO_MANY_REQUESTS,
+            format!(
+                "This agent made {MAX_DECLARATION_REQUESTS_PER_HOUR} declaration requests in the last hour. Tell the user."
+            ),
         ),
         DeclarationRefusal::Changed => ("declaration_changed", CHANGED.to_owned()),
         DeclarationRefusal::AlreadySet | DeclarationRefusal::Storage => (
@@ -165,48 +174,15 @@ pub(super) fn request(ctx: &BrokerContext, token: &str, ask: &DeclarationAsk<'_>
             },
         };
         let now = crate::broker::learning::now();
-        let known = vault.declaration_requests();
-        let mine = || known.iter().filter(|r| r.agent_id == caller.agent.id);
-        let same = |r: &crate::vault::declaration_request::DeclarationRequest| {
-            r.basis.item_id == item_id
-                && r.after.declaration.environment == environment
-                && r.after.declaration.risk == risk
-                && r.after.declaration.scope == scope
-                && r.after.declaration.reversibility == reversibility
-        };
-        if mine().any(|r| {
-            r.state == DeclarationRequestState::Denied
-                && same(r)
-                && r.decided_at
-                    .is_some_and(|at| at.saturating_add(DENIED_REPEAT_SECONDS) > now)
-        }) {
-            return denied();
-        }
-        let joins = mine().any(|r| r.state == DeclarationRequestState::Open && same(r));
-        if !joins {
-            // One waiting question for each agent (ADR 0025 section 3).
-            let busy = mine().any(|r| r.state == DeclarationRequestState::Open)
-                || ctx
-                    .approvals
-                    .pending()
-                    .iter()
-                    .any(|pending| pending.agent == caller.agent.name);
-            if busy {
-                let response =
-                    WireResponse::failure(codes::QUESTION_WAITING, super::run::QUESTION_WAITING);
-                return refused(vault, response);
-            }
-            if vault.declaration_requests_in_last_hour(caller.agent.id)
-                >= MAX_DECLARATION_REQUESTS_PER_HOUR
-            {
-                let response = WireResponse::failure(
-                    codes::TOO_MANY_REQUESTS,
-                    format!(
-                        "This agent made {MAX_DECLARATION_REQUESTS_PER_HOUR} declaration requests in the last hour. Tell the user."
-                    ),
-                );
-                return refused(vault, response);
-            }
+        // One waiting question for each agent (ADR 0025 section 3). The vault counts the
+        // declaration requests.
+        if ctx
+            .approvals
+            .pending()
+            .iter()
+            .any(|pending| pending.agent == caller.agent.name)
+        {
+            return refused(vault, refusal(DeclarationRefusal::Busy, item_id));
         }
         if !has_approver(vault) {
             let response = WireResponse::failure(
@@ -232,14 +208,14 @@ pub(super) fn request(ctx: &BrokerContext, token: &str, ask: &DeclarationAsk<'_>
                         item_id: Some(item_id),
                         operation: OPERATION.to_owned(),
                         decision: ActivityDecision::Allow,
-                        reason: format!(
+                        reason: crate::text::strip_hidden(&format!(
                             "{} asked the owner to declare \"{name}\" as {}, {} risk, {}, {}. It waits for your iPhone.",
                             caller.agent.name,
                             environment.as_str(),
                             risk.as_str(),
                             scope.as_str(),
                             reversibility.as_str()
-                        ),
+                        )),
                     });
                 }
                 id
@@ -269,19 +245,12 @@ pub(super) fn request(ctx: &BrokerContext, token: &str, ask: &DeclarationAsk<'_>
                 }
                 Some(DeclarationRequestState::Denied) => return denied(),
                 Some(DeclarationRequestState::Open) if cancelled => {
-                    vault.end_declaration_request(id, DeclarationRequestState::Ended);
+                    vault.leave_declaration_request(id);
                     return super::operations::cancelled_response();
                 }
                 Some(DeclarationRequestState::Open) => {
-                    // Another call of the agent can wait longer for the same request.
-                    if now >= deadline
-                        && vault.declaration_request(id).is_none_or(|request| {
-                            request.waiting_until <= crate::broker::learning::now()
-                        })
-                    {
-                        vault.end_declaration_request(id, DeclarationRequestState::Ended);
-                    }
                     if now >= deadline {
+                        vault.leave_declaration_request(id);
                         return WireResponse::failure(
                             "declaration_waiting",
                             "The owner did not answer in time. Nothing was saved. Tell the user, or call again.",

@@ -85,7 +85,7 @@ passes all of these, under one vault lock:
 Check 6 failing ends the request (`ended`). Checks 1–5 failing refuses the answer with an Activity
 line; the request stays open. The write is one transaction: the declaration, its sources (all from
 the owner), one history event, and the removal of the remembered answers and the active patterns of
-the credential. Nothing else changes.
+the credential. The existing triggers also remove the evaluation scopes of the credential.
 
 ## 5. The settle
 

@@ -172,7 +172,7 @@ Scopes are local schema-20 data. Migration creates an empty table; scopes do not
 [ADR 0053](../adr/0053-declaration-requests-on-iphone.md). Away from the computer, you can set the declaration of one credential from an iPhone of the vault. An agent asks with `apassy_request_declaration`; it names all four values and a reason.
 
 1. The request shows in Requests on the iPhone for 5 minutes, with each value before and after, where the old value came from, and a warning when the change weakens the protection.
-2. **Approve Change** always asks for a new Face ID. **Deny** does not, and the agent cannot ask for the same values again for one hour.
+2. **Approve Change** always asks for a new Face ID. **Deny** does not, and the agent cannot ask for the same values again for one hour, or until you lock the vault.
 3. The computer checks the answer and the credential again, then saves exactly these values. The iPhone then says "Approved on DEVICE". If something changed in between, it says "Ended. This request changed nothing."
 
 What it does not do:

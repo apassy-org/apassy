@@ -113,6 +113,9 @@ extension PreviewVaultService {
       effects: [
         .init(weaker: true, text: "The production checks no longer apply."),
         .init(weaker: true, text: "The bouncer can allow more uses without asking you."),
+        .init(
+          weaker: true,
+          text: "Guessed values become confirmed, so the bouncer checks uses less strictly."),
         .init(weaker: false, text: "Answers you saved for this credential are removed."),
         .init(
           weaker: false,

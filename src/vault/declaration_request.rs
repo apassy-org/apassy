@@ -32,8 +32,6 @@ pub const MAX_DECLARATION_REQUESTS_PER_HOUR: usize = 5;
 /// The longest reason of the agent, in bytes.
 pub const MAX_REASON_BYTES: usize = 500;
 const HOUR_SECONDS: u64 = 3600;
-/// Finished requests that the session keeps for the answer to a repeated call.
-const MAX_KEPT: usize = 100;
 
 /// The declaration of a credential as the vault stores it, with its provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +85,8 @@ pub struct DeclarationRequest {
     pub decided_at: Option<u64>,
     /// A call of the agent waits until this Unix time.
     pub waiting_until: u64,
+    /// The calls of the agent that wait for this request.
+    waiters: u32,
 }
 
 /// A request to open.
@@ -117,6 +117,12 @@ pub enum DeclarationRefusal {
     AlreadySet,
     /// The credential, its declaration, or the agent changed, or the request is not open.
     Changed,
+    /// The owner denied the same values for this credential in the last hour.
+    Denied,
+    /// Another request of the agent is open.
+    Busy,
+    /// The agent made [`MAX_DECLARATION_REQUESTS_PER_HOUR`] requests in the last hour.
+    TooMany,
     Invalid,
     Storage,
 }
@@ -313,14 +319,13 @@ impl Vault {
         &mut self.declaration_memory
     }
 
-    /// Everything that must hold for `agent_id` to ask for `after` on `item_id`, now.
-    /// Returns the credential as it is and what Apassy found in it.
-    fn declaration_allowed(
+    /// The credential `item_id` as it is, when `agent_id` can ask about it now. Reads no
+    /// secret value.
+    fn declaration_basis(
         &self,
         agent_id: u64,
         item_id: u64,
-        after: &Declaration,
-    ) -> Result<(DeclarationBasis, providers::Suggestion), DeclarationRefusal> {
+    ) -> Result<DeclarationBasis, DeclarationRefusal> {
         // Also a revoked agent: it sees nothing.
         match self.agent_item_standing(agent_id, item_id) {
             Ok(Standing::Never) => return Err(DeclarationRefusal::NotFound),
@@ -339,6 +344,18 @@ impl Vault {
         if self.needs_review(item_id).unwrap_or(true) {
             return Err(DeclarationRefusal::NeedsReview);
         }
+        Ok(basis)
+    }
+
+    /// Everything that must hold for `agent_id` to ask for `after` on `item_id`, now.
+    /// Returns the credential as it is and what Apassy found in it.
+    fn declaration_allowed(
+        &self,
+        agent_id: u64,
+        item_id: u64,
+        after: &Declaration,
+    ) -> Result<(DeclarationBasis, providers::Suggestion), DeclarationRefusal> {
+        let basis = self.declaration_basis(agent_id, item_id)?;
         let suggestion = self
             .suggest_declaration(item_id)
             .map_err(|_| DeclarationRefusal::Storage)?;
@@ -349,7 +366,9 @@ impl Vault {
     }
 
     /// Open a request, or join the open one of the same agent for the same change. The
-    /// `bool` is true for a new request. Stores nothing in the vault file.
+    /// `bool` is true for a new request. An agent has one open request, and the limits
+    /// count here, under the lock of the vault. Each `Ok` is one waiting call: it ends
+    /// with [`Self::leave_declaration_request`]. Stores nothing in the vault file.
     pub fn open_declaration_request(
         &mut self,
         new: &NewDeclarationRequest,
@@ -392,15 +411,46 @@ impl Vault {
             reversibility: suggestion.reversibility.as_ref().map(|s| s.value),
         };
         let now = now_unix();
+        let recent = |at: u64| at.saturating_add(HOUR_SECONDS) > now;
         let memory = self.declaration_memory_mut();
-        if let Some(known) = memory.entries.values_mut().find(|known| {
+        // Only what no limit needs any more goes.
+        memory.entries.retain(|_, known| {
             known.state == DeclarationRequestState::Open
+                || recent(known.created_at)
+                || known.decided_at.is_some_and(recent)
+        });
+        // Another project does not make it another question.
+        if memory.entries.values().any(|known| {
+            let (denied, asked) = (&known.after.declaration, &after.declaration);
+            known.state == DeclarationRequestState::Denied
                 && known.agent_id == new.agent_id
-                && known.basis == basis
-                && known.after == after
+                && known.basis.uuid == basis.uuid
+                && denied.environment == asked.environment
+                && denied.risk == asked.risk
+                && denied.scope == asked.scope
+                && denied.reversibility == asked.reversibility
+                && known.decided_at.is_some_and(recent)
         }) {
+            return Err(DeclarationRefusal::Denied);
+        }
+        if let Some(known) = memory.entries.values_mut().find(|known| {
+            known.state == DeclarationRequestState::Open && known.agent_id == new.agent_id
+        }) {
+            if known.basis != basis || known.after != after {
+                return Err(DeclarationRefusal::Busy);
+            }
             known.waiting_until = known.waiting_until.max(waiting_until);
+            known.waiters = known.waiters.saturating_add(1);
             return Ok((known.id, false));
+        }
+        if memory
+            .entries
+            .values()
+            .filter(|known| known.agent_id == new.agent_id && recent(known.created_at))
+            .count()
+            >= MAX_DECLARATION_REQUESTS_PER_HOUR
+        {
+            return Err(DeclarationRefusal::TooMany);
         }
         memory.next += 1;
         let id = memory.next;
@@ -419,11 +469,9 @@ impl Vault {
                 state: DeclarationRequestState::Open,
                 decided_at: None,
                 waiting_until,
+                waiters: 1,
             },
         );
-        while memory.entries.len() > MAX_KEPT {
-            memory.entries.pop_first();
-        }
         Ok((id, true))
     }
 
@@ -442,13 +490,14 @@ impl Vault {
         self.declaration_memory.entries.get(&id).cloned()
     }
 
-    /// The requests that `agent_id` made in the last hour.
-    pub fn declaration_requests_in_last_hour(&self, agent_id: u64) -> usize {
-        let after = now_unix().saturating_sub(HOUR_SECONDS);
-        self.declaration_requests()
-            .iter()
-            .filter(|known| known.agent_id == agent_id && known.created_at > after)
-            .count()
+    /// One call of the agent stops waiting for `id`. The last one ends an open request.
+    pub fn leave_declaration_request(&mut self, id: u64) {
+        if let Some(known) = self.declaration_memory_mut().entries.get_mut(&id) {
+            known.waiters = known.waiters.saturating_sub(1);
+            if known.waiters == 0 {
+                self.end_declaration_request(id, DeclarationRequestState::Ended);
+            }
+        }
     }
 
     /// End an open request without a write. A request that ended stays as it is.
@@ -466,20 +515,16 @@ impl Vault {
 
     /// Look at the open request `id` again: it ends when the credential, its declaration,
     /// or the agent changed. When the owner set exactly these values on this computer, it
-    /// ends as applied.
+    /// ends as applied. It runs often, so it reads no secret value: the signals in the
+    /// credential are checked before the question and before the write.
     pub fn refresh_declaration_request(&mut self, id: u64) -> Option<DeclarationRequestState> {
         let request = self.declaration_request(id)?;
         if request.state != DeclarationRequestState::Open {
             return Some(request.state);
         }
-        let allowed = self.declaration_allowed(
-            request.agent_id,
-            request.basis.item_id,
-            &request.after.declaration,
-        );
-        let state = match allowed {
-            Ok((basis, _)) if basis == request.basis => return Some(DeclarationRequestState::Open),
-            Ok((basis, _)) if basis.uuid == request.basis.uuid && basis.has(&request.after) => {
+        let state = match self.declaration_basis(request.agent_id, request.basis.item_id) {
+            Ok(basis) if basis == request.basis => return Some(DeclarationRequestState::Open),
+            Ok(basis) if basis.uuid == request.basis.uuid && basis.has(&request.after) => {
                 DeclarationRequestState::Applied
             }
             _ => DeclarationRequestState::Ended,
@@ -856,8 +901,16 @@ mod tests {
         ]
         .concat();
         f.vault.conn_mut().unwrap().execute_batch(&sql).unwrap();
+        let scope = format!(
+            "INSERT INTO bouncer_scope (agent_id, item_id, item_uuid, project_key, project_label,
+                 action_kind, revision, hosts, answered_on)
+             VALUES ({}, {}, 'u', 'k', 'l', 'read', 1, '[]', 'this Mac');",
+            f.agent, f.item
+        );
+        f.vault.conn_mut().unwrap().execute_batch(&scope).unwrap();
         let id = f.ask(development()).unwrap();
         f.vault.apply_declaration_request(id).unwrap();
+        assert_eq!(f.count("bouncer_scope"), 0, "the evaluation permission");
         assert!(f.vault.answers_for_item(f.item).unwrap().is_empty());
         assert_eq!(f.vault.answers_for_item(other).unwrap().len(), 1);
         // The active pattern of the credential went; its blocked one and the other stay.
@@ -900,6 +953,37 @@ mod tests {
         let id = f.ask(stricter.clone()).unwrap();
         f.vault.apply_declaration_request(id).unwrap();
         assert_eq!(f.vault.declaration(f.item).unwrap(), Some(stricter));
+    }
+
+    /// One open question, five in an hour, and a denial that another project does not avoid.
+    #[test]
+    fn the_limits_do_not_depend_on_the_project() {
+        let project = |name: &str| Declaration {
+            project: name.to_owned(),
+            ..development()
+        };
+        let mut f = fixture();
+        let id = f.ask(project("one")).unwrap();
+        assert_eq!(f.ask(project("two")), Err(DeclarationRefusal::Busy));
+        // Two calls wait: the first that leaves does not end the question of the other.
+        assert_eq!(f.ask(project("one")).unwrap(), id);
+        f.vault.leave_declaration_request(id);
+        assert_eq!(f.state(id), DeclarationRequestState::Open);
+        f.vault
+            .end_declaration_request(id, DeclarationRequestState::Denied);
+        assert_eq!(f.ask(project("two")), Err(DeclarationRefusal::Denied));
+
+        let mut f = fixture();
+        for number in 0..MAX_DECLARATION_REQUESTS_PER_HOUR {
+            let id = f.ask(project(&format!("p{number}"))).unwrap();
+            f.vault.leave_declaration_request(id);
+            assert_eq!(f.state(id), DeclarationRequestState::Ended);
+        }
+        assert_eq!(f.ask(project("last")), Err(DeclarationRefusal::TooMany));
+        assert_eq!(
+            f.vault.declaration_requests().len(),
+            MAX_DECLARATION_REQUESTS_PER_HOUR
+        );
     }
 
     #[test]

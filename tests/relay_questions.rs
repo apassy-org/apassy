@@ -4421,6 +4421,10 @@ mod declaration_requests {
         assert_eq!(phone.declaration_receipt(&card).outcome, Outcome::Denied);
         let posted = asking.world.relay.questions_posted();
         assert_eq!(code(&asking.ask().join().unwrap()), "declaration_denied");
+        let mut other_project = asking.arguments();
+        other_project["project"] = json!("another-synthetic-shop");
+        let again = asking.call_as(&asking.token, "apassy_request_declaration", other_project);
+        assert_eq!(code(&again.join().unwrap()), "declaration_denied");
         assert_eq!(asking.world.relay.questions_posted(), posted);
         assert_eq!(asking.stored(), None);
     }
@@ -4486,6 +4490,47 @@ mod declaration_requests {
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(asking.stored(), None);
         assert_ne!(answer.digest, answer_after_lock.digest);
+    }
+
+    /// A second question waits its turn, and a cancelled call withdraws its card.
+    #[test]
+    fn a_cancelled_call_withdraws_the_question() {
+        use apassy::agent::{client, wire::Action};
+        let asking = asking(Duration::from_secs(60));
+        let phone = asking.world.iphone();
+        let (socket, token) = (asking.broker.socket_path().to_owned(), asking.token.clone());
+        let (item_id, cwd) = (asking.item, asking.world.a.data.display().to_string());
+        let operation_id = "1234567890abcdef1234567890abcdef";
+        let waiting = std::thread::spawn(move || {
+            let action = Box::new(Action::RequestDeclaration {
+                item_id,
+                environment: "development".into(),
+                risk: "medium".into(),
+                scope: "read-write".into(),
+                reversibility: "reversible".into(),
+                project: Some("synthetic-shop".into()),
+                reason: "Synthetic cancellation test".into(),
+                cwd: Some(cwd),
+            });
+            let tracked = Action::Tracked {
+                operation_id: operation_id.into(),
+                idempotency_key: None,
+                action,
+            };
+            client::send(&socket, &token, tracked).unwrap()
+        });
+        let card = phone.next_declaration(&asking.world.vault_id(), &[]);
+        let mut other_project = asking.arguments();
+        other_project["project"] = json!("another-synthetic-shop");
+        let second = asking.call_as(&asking.token, "apassy_request_declaration", other_project);
+        assert_eq!(code(&second.join().unwrap()), "question_waiting");
+        let cancel = Action::CancelOperation {
+            operation_id: operation_id.into(),
+        };
+        client::send(asking.broker.socket_path(), &asking.token, cancel).unwrap();
+        assert_eq!(waiting.join().unwrap().error.unwrap().code, "cancelled");
+        assert_eq!(phone.declaration_receipt(&card).outcome, Outcome::Ended);
+        assert_eq!(asking.stored(), None);
     }
 
     /// A question that nobody can answer ends without a change: no iPhone, no relay, or no
@@ -4566,7 +4611,7 @@ mod declaration_requests {
             &phone.keys,
         );
         let ended = waiting.join().unwrap();
-        assert_eq!(ended["isError"], true, "{ended}");
+        assert_eq!(code(&ended), "authorization_changed", "{ended}");
         assert!(!world.a.data.join("waiting.txt").exists());
         // The agent that asked for the declaration has to ask for the use too.
         let after = run(&asking.token, "after.txt");

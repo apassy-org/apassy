@@ -358,7 +358,8 @@ fn log(vault: &mut Vault, card: &Card, decision: ActivityDecision, reason: Strin
         item_id: None,
         operation: OPERATION.to_owned(),
         decision,
-        reason,
+        // The names come from the agent and the credential.
+        reason: crate::text::strip_hidden(&reason),
     });
 }
 

@@ -368,6 +368,9 @@ pub struct Effect {
     pub text: String,
 }
 
+/// The approval makes values that Apassy guessed into values of the owner.
+pub const CONFIRMS_GUESSES: &str =
+    "Guessed values become confirmed, so the bouncer checks uses less strictly.";
 /// The line that is in every card.
 pub const NO_PERMISSION: &str =
     "This gives no permission to use the credential. Apassy still checks each use.";
@@ -483,6 +486,14 @@ impl Card {
         }
         if weaker {
             add(true, "The bouncer can allow more uses without asking you.");
+        }
+        // The bouncer asks for a better match while a value is only a guess.
+        let guessed = match &self.before {
+            Some(before) => before.sources.parsed()? != DeclarationSources::default(),
+            None => true,
+        };
+        if guessed {
+            add(true, CONFIRMS_GUESSES);
         }
         let below = |found: &Option<String>, rank: &dyn Fn(&str) -> bool| {
             found.as_deref().is_some_and(rank)
@@ -953,8 +964,17 @@ mod tests {
         card.after = card.before.as_ref().unwrap().values.clone();
         card.after.scope = "read-only".into();
         assert!(has(&texts(&card), true, "read-only access"));
-        // Nothing gets weaker: no warning.
+        // The same values: the approval still confirms what was a guess.
         card.after.scope = "admin".into();
+        assert!(has(&texts(&card), true, "Guessed values become confirmed"));
+        // Nothing gets weaker: no warning.
+        let owner = || "owner".to_owned();
+        card.before.as_mut().unwrap().sources = Sources {
+            environment: owner(),
+            risk: owner(),
+            scope: owner(),
+            reversibility: owner(),
+        };
         assert!(texts(&card).iter().all(|(weaker, _)| !weaker));
     }
 
