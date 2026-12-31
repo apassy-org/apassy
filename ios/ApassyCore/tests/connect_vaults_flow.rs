@@ -843,7 +843,7 @@ fn new_local(phone: &Phone, name: &str) -> String {
 /// waits for another try.
 #[test]
 fn an_opening_that_fails_leaves_the_open_vault_as_it_is() {
-    let w = world();
+    let mut w = world();
     let home = new_local(&w.phone, "Home");
     call(
         &w.phone.core,
@@ -868,7 +868,10 @@ fn an_opening_that_fails_leaves_the_open_vault_as_it_is() {
     assert_eq!(call(&w.phone.core, open)["unlocked"], true);
     assert_eq!(selected(&w.phone), (w.mac.vault_id.clone(), true));
     assert_eq!(w.phone.titles(), ["Alpha"]);
-    assert_eq!(w.phone.sync()["state"], "synced");
+    // It syncs with the store of this vault.
+    w.mac.add("Beta");
+    assert_eq!(w.phone.sync()["state"], "ok");
+    assert_eq!(w.phone.titles(), ["Alpha", "Beta"]);
 }
 
 /// Another vault is selected while the copy opens: its passphrase is the same one, and still the
