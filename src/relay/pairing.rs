@@ -48,6 +48,89 @@ pub struct Handoff {
     pub key_updated_by: String,
     pub devices: Vec<TrustedDevice>,
 }
+impl Handoff {
+    /// The question key and the trusted devices of the team `team` for its device
+    /// `recipient`. `InvalidInput`: that device has no live row with an answer key there.
+    ///
+    /// An iPhone never checks a watch signature, and an iPhone on 0.5.15 does not know the
+    /// kind `watch`: one such row makes the whole handoff unreadable to it. A watch (or a Mac)
+    /// gets every row of the team.
+    pub fn for_device(vault: &Vault, team: &str, recipient: &[u8]) -> VaultResult<Self> {
+        use crate::vault::TrustedDeviceKind::{Iphone, Watch};
+        let invalid = || crate::vault::VaultError::new(VaultErrorKind::InvalidInput);
+        let rows = vault.trusted_devices()?;
+        let kind = rows
+            .iter()
+            .find(|device| device.sign_key == recipient && device.answer_key.is_some())
+            .filter(|device| device.relay_devices.contains_key(team))
+            .ok_or_else(invalid)?
+            .kind;
+        let (key, at, by) = vault.question_key_for_handoff()?;
+        Ok(Self {
+            v: 1,
+            vault_id: vault.sync_identity()?.vault_id,
+            team_id: team.to_owned(),
+            recipient: recipient.to_vec(),
+            question_key: Zeroizing::new(key.bytes().to_vec()),
+            key_updated_at: at,
+            key_updated_by: by,
+            devices: rows
+                .into_iter()
+                .filter(|device| device.relay_devices.contains_key(team))
+                .filter(|device| kind != Iphone || device.kind != Watch)
+                .collect(),
+        })
+    }
+
+    /// The handoff as JSON in one buffer that is erased on drop and never grows.
+    pub(super) fn plaintext(value: &impl Serialize) -> VaultResult<Zeroizing<Vec<u8>>> {
+        // A fixed-capacity writer never reallocates a secret-bearing plaintext buffer.
+        struct Plaintext(Zeroizing<Vec<u8>>);
+        impl std::io::Write for Plaintext {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0.len().saturating_add(bytes.len())
+                    > crate::questions::envelope::MAX_CARD_BYTES
+                {
+                    return Err(std::io::Error::other(
+                        "Connection key transfer is too large",
+                    ));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut plain = Plaintext(Zeroizing::new(Vec::with_capacity(
+            crate::questions::envelope::MAX_CARD_BYTES,
+        )));
+        serde_json::to_writer(&mut plain, value)
+            .map_err(|_| crate::vault::VaultError::new(VaultErrorKind::Storage))?;
+        Ok(plain.0)
+    }
+}
+
+/// The key that the holder of `private` (PKCS#8) and the holder of `peer` (X9.63) share, by
+/// ECDH and HKDF-SHA256 with `salt` and `info`.
+pub(super) fn ecdh_key(
+    private: &[u8],
+    peer: &[u8],
+    salt: &[u8],
+    info: &[u8],
+) -> Option<QuestionKey> {
+    let secret = p256::SecretKey::from_pkcs8_der(private).ok()?;
+    let public = p256::PublicKey::from_sec1_bytes(peer).ok()?;
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, salt);
+    let prk = salt.extract(shared.raw_secret_bytes());
+    let info = [info];
+    let okm = prk.expand(&info, ring::hkdf::HKDF_SHA256).ok()?;
+    let mut key = Zeroizing::new([0; 32]);
+    okm.fill(key.as_mut()).ok()?;
+    Some(QuestionKey::from_bytes(*key))
+}
+
 mod secret_bytes {
     use super::*;
     pub fn serialize<S: serde::Serializer>(
@@ -155,16 +238,7 @@ impl PairingChannel {
     }
     // ECDH possession, not a public recipient label, controls access to the handoff.
     fn shared_key(&self, private: &[u8], peer: &[u8]) -> Option<QuestionKey> {
-        let secret = p256::SecretKey::from_pkcs8_der(private).ok()?;
-        let public = p256::PublicKey::from_sec1_bytes(peer).ok()?;
-        let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
-        let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, self.key.bytes());
-        let prk = salt.extract(shared.raw_secret_bytes());
-        let info = [b"apassy-connect-ecdh-v2".as_slice()];
-        let okm = prk.expand(&info, ring::hkdf::HKDF_SHA256).ok()?;
-        let mut key = Zeroizing::new([0; 32]);
-        okm.fill(key.as_mut()).ok()?;
-        Some(QuestionKey::from_bytes(*key))
+        ecdh_key(private, peer, self.key.bytes(), b"apassy-connect-ecdh-v2")
     }
     fn aad(&self, team: &str, recipient: &[u8], device_name: &str) -> Zeroizing<Vec<u8>> {
         Zeroizing::new(
@@ -221,59 +295,9 @@ impl PairingChannel {
             .as_ref()
             .and_then(|k| self.shared_key(k, recipient))
             .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::InvalidInput))?;
-        let (key, at, by) = vault.question_key_for_handoff()?;
-        let handoff = Handoff {
-            v: 1,
-            vault_id: vault.sync_identity()?.vault_id,
-            team_id: team.to_owned(),
-            recipient: recipient.to_vec(),
-            question_key: Zeroizing::new(key.bytes().to_vec()),
-            key_updated_at: at,
-            key_updated_by: by,
-            // An iPhone never checks a watch signature, and an iPhone on 0.5.15 does not
-            // know the kind `watch`: one such row makes the whole handoff unreadable to it.
-            // A watch (or a Mac) gets every row of the team.
-            devices: vault
-                .trusted_devices()?
-                .into_iter()
-                .filter(|d| d.relay_devices.contains_key(team))
-                .filter(|d| {
-                    device.kind != crate::vault::TrustedDeviceKind::Iphone
-                        || d.kind != crate::vault::TrustedDeviceKind::Watch
-                })
-                .collect(),
-        };
-        if !handoff
-            .devices
-            .iter()
-            .any(|d| d.sign_key == recipient && d.answer_key.is_some())
-        {
-            return Err(crate::vault::VaultError::new(VaultErrorKind::InvalidInput));
-        }
-        // A fixed-capacity writer never reallocates a secret-bearing plaintext buffer.
-        struct Plaintext(Zeroizing<Vec<u8>>);
-        impl std::io::Write for Plaintext {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.0.len().saturating_add(bytes.len())
-                    > crate::questions::envelope::MAX_CARD_BYTES
-                {
-                    return Err(std::io::Error::other(
-                        "Connection key transfer is too large",
-                    ));
-                }
-                self.0.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut plain = Plaintext(Zeroizing::new(Vec::with_capacity(
-            crate::questions::envelope::MAX_CARD_BYTES,
-        )));
-        serde_json::to_writer(&mut plain, &handoff)
-            .map_err(|_| crate::vault::VaultError::new(VaultErrorKind::Storage))?;
-        let mut sealed = Sealed::new(&wrapping, &self.aad(team, recipient, &name), &plain.0)
+        let handoff = Handoff::for_device(vault, team, recipient)?;
+        let plain = Handoff::plaintext(&handoff)?;
+        let mut sealed = Sealed::new(&wrapping, &self.aad(team, recipient, &name), &plain)
             .ok_or_else(|| crate::vault::VaultError::new(VaultErrorKind::Storage))?;
         sealed.key_id = HANDOFF_KEY_ID.to_owned();
         Ok(sealed)

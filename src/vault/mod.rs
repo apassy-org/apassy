@@ -25,6 +25,7 @@ mod candidate;
 mod cloud;
 mod companion;
 mod connect;
+pub mod declaration_request;
 mod dedup;
 pub mod detect;
 pub mod exceptions;
@@ -43,6 +44,7 @@ mod public_link;
 pub mod questions;
 mod relay_device;
 pub mod request_fields;
+mod requests;
 mod run_bindings;
 mod schema18;
 mod schema19;
@@ -156,6 +158,8 @@ pub use public_link::{LinkRoot, MAX_LINK_ADDRESSES, MAX_LINK_NAME_BYTES, PublicL
 pub(crate) use public_link::{NewPublicLink, valid_link_origin};
 pub use questions::{QUESTION_KEY_NAME, QuestionKey, question_key_id};
 pub use relay_device::RelayDevice;
+pub(crate) use requests::AllowedDevice;
+pub use requests::MAX_REQUESTS_RECORD_BYTES;
 pub use run_bindings::{
     AWS_KEY_ID_VARIABLE, AWS_SECRET_VARIABLE, GOOGLE_KEY_VARIABLE, LEASES_IN_RUNS, RunBindingError,
     static_variable, static_variable_names,
@@ -179,8 +183,8 @@ pub use suggestions::{DeclarationField, SuggestedDeclaration, SuggestionOutcome,
 pub use sync::{AdoptedCopy, CopyPassphraseError, MAX_DEVICE_NAME_BYTES, SyncCopy, SyncIdentity};
 pub(crate) use sync::{copy_hashing, hash_open_file, sync_dir, to_hex};
 pub use trusted_device::{
-    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, RelayMembership, TrustedDevice,
-    TrustedDeviceKind,
+    ItemHome, MAX_TRUSTED_DEVICE_NAME_BYTES, MembershipPurpose, REQUESTS_ASK_TEAM, RelayMembership,
+    TrustedDevice, TrustedDeviceKind,
 };
 pub(crate) use types::is_passkey_field;
 pub use types::{
@@ -278,6 +282,7 @@ pub struct Vault {
     access_once: access_once::Runtime,
     /// The field lists of the open credential requests (ADR 0049), in memory.
     request_memory: request_fields::RequestMemory,
+    declaration_memory: declaration_request::DeclarationMemory,
     session_cleanup: Vec<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(feature = "host")]
     access_expiry: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -366,6 +371,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,
@@ -384,6 +390,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,
@@ -754,6 +761,7 @@ impl Vault {
             delivery: Default::default(),
             access_once: Default::default(),
             request_memory: Default::default(),
+            declaration_memory: Default::default(),
             session_cleanup: Vec::new(),
             #[cfg(feature = "host")]
             access_expiry: None,
@@ -833,6 +841,12 @@ impl Vault {
         } else {
             Ok(())
         }
+    }
+
+    /// The open connection, for a test that makes a write fail.
+    #[cfg(test)]
+    pub(crate) fn conn_for_test(&mut self) -> &mut Connection {
+        self.conn_mut().expect("an open vault")
     }
 
     fn conn_ref(&self) -> VaultResult<&Connection> {

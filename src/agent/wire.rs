@@ -440,6 +440,20 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         placeholder_hosts: Option<Vec<String>>,
     },
+    /// ADR 0053: ask the owner for one exact declaration of a credential. The owner
+    /// approves it on an iPhone of the vault. The call waits like a question.
+    RequestDeclaration {
+        item_id: u64,
+        environment: String,
+        risk: String,
+        scope: String,
+        reversibility: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
 }
 
 fn mail_task_recipients<'de, D: serde::Deserializer<'de>>(
@@ -493,6 +507,7 @@ impl Action {
             Self::AskOwnerForCredential { .. } => "ask_owner_for_credential",
             Self::UpdateCredential { .. } => "update_credential",
             Self::DescribeCredential { .. } => "describe_credential",
+            Self::RequestDeclaration { .. } => "request_declaration",
         }
     }
 
@@ -506,6 +521,7 @@ impl Action {
                 | Self::CaptureCredential { .. }
                 | Self::AskOwnerForCredential { .. }
                 | Self::UpdateCredential { .. }
+                | Self::RequestDeclaration { .. }
         )
     }
 

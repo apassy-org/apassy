@@ -1417,7 +1417,8 @@ impl Core {
     /// `wait`. With `early`, the first context with news ends the long polls of the
     /// others. Returns whether any came; an error only when every context failed.
     fn feed_fetch(&self, wait: Duration, early: bool) -> CoreResult<bool> {
-        let targets = self.fetch_targets();
+        // Only the primary route of a vault carries the feeds of its Macs.
+        let targets = self.primary_targets();
         let drops = guard(&self.questions).drops;
         let results: Vec<(String, Arc<RelayMember>, CoreResult<bool>)> = match targets.as_slice() {
             // No team to ask (every one removed, or ended by the hosted relay): a long poll
@@ -1702,6 +1703,7 @@ impl Core {
         let copies: Vec<Snapshot> = state
             .contexts
             .iter()
+            .filter(|(_, context)| !context.is_queue())
             .map(|(id, context)| Snapshot {
                 relay_ended: !context.keys.is_removed() && state.is_ended(&context.member),
                 vault_id: id.clone(),

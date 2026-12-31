@@ -10,14 +10,29 @@ struct AddVaultChoiceView: View {
         PairingScreen {
             PairingHero(
                 symbol: "externaldrive.badge.plus", title: "Add a vault",
-                message: "Open your vault from iCloud Drive, or scan the code of your Mac.")
+                message: "Create a vault, open one from iCloud Drive or your account, or scan the code of your Mac.")
         } actions: {
+            Button {
+                root.createVault()
+            } label: {
+                Label("Create a Vault", systemImage: "plus")
+            }
+            .buttonStyle(R9PrimaryButtonStyle())
             Button {
                 root.addICloudVault()
             } label: {
                 Label("iCloud · Free", systemImage: "icloud")
             }
-            .buttonStyle(R9PrimaryButtonStyle())
+            .buttonStyle(R9SecondaryButtonStyle())
+            if root.offersConnectVaults {
+                Button {
+                    root.addConnectVault()
+                } label: {
+                    Label("Apassy Connect", systemImage: "person.crop.circle")
+                }
+                .buttonStyle(R9SecondaryButtonStyle())
+                .accessibilityIdentifier("addVault.connect")
+            }
             Button {
                 root.joinTeam()
             } label: {
@@ -36,9 +51,18 @@ struct ICloudVaultFlowView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showsPicker = false
     @State private var passphrase = ""
-    @FocusState private var focused: Bool
 
     var body: some View {
+        if case .copy = model.step, let copy = model.copy {
+            ICloudCopyView(model: copy, done: "Open the vault", skip: "Not now") { model.finishCopy() }
+        } else if case .create = model.step {
+            CreateVaultForm(model: model)
+        } else {
+            setup
+        }
+    }
+
+    private var setup: some View {
         PairingScreen {
             VStack(spacing: 24) {
                 switch model.step {
@@ -58,7 +82,10 @@ struct ICloudVaultFlowView: View {
                         symbol: "key.fill", title: "Open “\(url.deletingPathExtension().lastPathComponent)”",
                         message: "Type the passphrase that opens this vault on your Mac.")
                     VaultUtilityCard {
-                        passphraseField.padding(.vertical, R9.inset)
+                        VaultPassphraseField(
+                            title: "Passphrase", text: $passphrase, isDisabled: model.isWorking, onSubmit: open
+                        )
+                        .padding(.vertical, R9.inset)
                     }
                 case .faceID:
                     PairingHero(
@@ -84,7 +111,7 @@ struct ICloudVaultFlowView: View {
                     if let message = model.autoFillMessage {
                         CalloutView(symbol: "exclamationmark.triangle", tint: R9.warn, text: message)
                     }
-                case .cancelled:
+                case .create, .copy, .cancelled:
                     ProgressView()
                 }
                 if let message = model.message {
@@ -119,17 +146,17 @@ struct ICloudVaultFlowView: View {
                 Button("Unlock with \(model.biometry.name)") { model.turnOnFaceID() }
                     .buttonStyle(R9PrimaryButtonStyle())
                 Button("Not now") { model.notNow() }.buttonStyle(R9SecondaryButtonStyle())
-                cancel
+                if model.canCancelSetup { cancel }
             case .done:
                 if model.autoFillEnabled == true {
-                    Button("Open credentials") { model.complete() }.buttonStyle(R9PrimaryButtonStyle())
+                    Button(model.canCancelSetup ? "Open credentials" : "Continue") { model.complete() }.buttonStyle(R9PrimaryButtonStyle())
                 } else {
                     Button("Enable AutoFill") { Task { await model.enableAutoFill() } }
                         .buttonStyle(R9PrimaryButtonStyle())
                     Button("Later") { model.complete() }.buttonStyle(R9SecondaryButtonStyle())
                 }
                 if model.cleanupPending { cancel }
-            case .cancelled:
+            case .create, .copy, .cancelled:
                 EmptyView()
             }
         }
@@ -159,36 +186,6 @@ struct ICloudVaultFlowView: View {
             .foregroundStyle(R9.mut)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.vertical, 12)
-    }
-
-    private var passphraseField: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Passphrase")
-                .font(.subheadline)
-                .foregroundStyle(R9.mut)
-                .accessibilityHidden(true)
-            SecureField("Passphrase", text: $passphrase, prompt: Text(verbatim: ""))
-                .textFieldStyle(.plain)
-                .foregroundStyle(R9.fg)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .focused($focused)
-                .disabled(model.isWorking)
-                .onSubmit(open)
-                .accessibilityLabel("Passphrase")
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .frame(minHeight: R9.buttonHeight)
-                .background(R9.raised, in: .rect(cornerRadius: 9, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(focused ? R9.link : R9.edge, lineWidth: focused ? 2 : 1)
-                        .allowsHitTesting(false)
-                }
-                // The margin of the field is part of its touch target.
-                .contentShape(.rect)
-                .onTapGesture { focused = true }
-        }
     }
 
     private var cancel: some View {

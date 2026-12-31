@@ -766,7 +766,7 @@ fn mcp_adapter_process_round_trip() {
     assert_eq!(init["result"]["serverInfo"]["name"], "apassy");
     let tools = mcp.request(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
     let tools = tools["result"]["tools"].as_array().expect("tool list");
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     for name in [
         "apassy_fill_in_browser",
         "apassy_prepare_mail_task",

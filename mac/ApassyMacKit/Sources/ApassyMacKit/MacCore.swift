@@ -194,6 +194,8 @@ struct CoreRequest: Codable, Sendable {
 struct CoreFailure: Codable {
     let code: String
     let message: String
+    /// Only with the code `no_route` of the devices: why Apassy Connect refuses this Mac.
+    var reason: String? = nil
 
     var error: CoreError {
         let mapped: CoreError = switch code {

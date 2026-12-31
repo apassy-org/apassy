@@ -19,6 +19,9 @@
 //! sync goes through one transport (`transport.rs`, section 5.15): the tailnet route of a
 //! pinned node first, and its Apassy Connect dial second, with the same pinned TLS.
 //!
+//! A new vault and a removal go through `local_vault.rs`: a crash between two of their steps
+//! leaves no file without a list entry, and no entry without a file.
+//!
 //! The Apple Watch runs this core with the role `watch` (ADR 0039, section 5.13): it holds
 //! one questions-only replica vault, answers access requests only, and refuses every
 //! other call ([`WATCH_OPS`]).
@@ -31,6 +34,7 @@
 mod autofill;
 mod config;
 mod connect;
+mod connect_vaults;
 mod credential_export;
 mod dedup;
 mod errors;
@@ -39,6 +43,7 @@ mod generate;
 mod icloud;
 mod items;
 mod join;
+mod local_vault;
 mod multi_vault;
 mod organize;
 mod otp;
@@ -103,6 +108,8 @@ const WATCH_OPS: &[&str] = &[
     "watch_connect_cancel",
     "watch_status",
     "watch_forget",
+    "watch_requests_offer",
+    "watch_requests_apply",
     // The watch's own push handle (push-gateway-v1 section 11) and its summary key.
     "push_token_set",
     "push_token_clear",
@@ -162,6 +169,11 @@ pub struct Core {
     /// without the mutex and stores the vault only when no close came in between: a
     /// `lock`, `suspend`, or `select` during the key derivation wins.
     closes: AtomicU64,
+    /// Counts each lock and suspend when it starts, before it waits for a key derivation:
+    /// a new vault that is not in the list yet gives up then (`local_vault.rs`).
+    ends: AtomicU64,
+    /// The failure points of the tests ([`Core::set_test_steps`]); None in the app.
+    steps: Mutex<Option<local_vault::Steps>>,
     /// The relay sync of the selected vault, when it syncs through the relay.
     relay: Mutex<Option<RelaySync>>,
     join: Mutex<Option<join::Joining>>,
@@ -183,6 +195,9 @@ pub struct Core {
     /// The Apassy Connect account of this iPhone (section 5.14, `connect.rs`): its state,
     /// the Keychain store of its key, its file, and the Connect origin.
     connect: Arc<connect::Accounts>,
+    /// Opening the vaults of that account, and their account key (`connect_vaults.rs`). A
+    /// leaf: nothing that holds it takes another mutex.
+    connect_vaults: Mutex<connect_vaults::State>,
     /// The routes of the relay calls (section 5.15, `transport.rs`): the tailnet, then
     /// the Connect dial with the account token.
     transport: transport::Transport,
@@ -351,7 +366,10 @@ impl Core {
             connect_origin,
         ));
         // Only the app dials through Connect: not the AutoFill extension, not the watch.
-        let transport = transport::Transport::new(Arc::clone(&connect), role == Role::App);
+        let transport = transport::Transport::new(connect.clone(), role == Role::App);
+        if role == Role::App {
+            local_vault::recover_unfinished(&paths, local_vault::Recovery::Start);
+        }
         let list = PhoneList::load(&paths.data_dir)?;
         let questions = questions::State::load(&paths.data_dir);
         let core = Self {
@@ -372,6 +390,8 @@ impl Core {
             switching: RwLock::new(()),
             kept: Mutex::new(None),
             closes: AtomicU64::new(0),
+            ends: AtomicU64::new(0),
+            steps: Mutex::new(None),
             relay: Mutex::new(None),
             join: Mutex::new(None),
             joins: AtomicU64::new(0),
@@ -381,13 +401,14 @@ impl Core {
             opening: Mutex::new(()),
             feed_rate_pause: feed::FEED_RATE_PAUSE,
             connect,
+            connect_vaults: Mutex::new(connect_vaults::State::default()),
             transport,
         };
         if core.role != Role::Autofill {
             core.clear_unfinished_joins();
         }
         if core.role == Role::App {
-            core.clear_unfinished_icloud_imports();
+            core.clear_unfinished_connect_downloads();
         }
         core.select_relay()?;
         Ok(core)
@@ -534,32 +555,36 @@ impl Core {
                     vault_id: String,
                     #[serde(default)]
                     force: bool,
+                    #[serde(default)]
+                    delete_only_copy: bool,
                 }
-                let Remove { vault_id, force } = params(request)?;
-                self.remove_any_vault(&vault_id, force)
+                let Remove {
+                    vault_id,
+                    force,
+                    delete_only_copy,
+                } = params(request)?;
+                self.remove_any_vault(&vault_id, force, delete_only_copy)
             }
             // Several open vaults: the app only.
+            "multi_vault_sync" => self.sync_beside_with_account(request),
             "multi_vault_status"
             | "multi_vault_unlock"
             | "multi_vault_activate"
-            | "multi_vault_lock"
-            | "multi_vault_sync" => self.multi_vault_call(&op, request),
+            | "multi_vault_lock" => self.multi_vault_call(&op, request),
             // A move between two open vaults: the app only. The request names both vaults.
             "vault_transfer_preview" | "vault_transfer_commit" | "vault_transfer_cancel" => {
                 self.require_app()?;
                 self.vault_transfer_call(&op, request)
             }
             // 5.2
-            "icloud_import" | "icloud_sync_prepare" | "icloud_sync_complete" => {
+            "icloud_import"
+            | "icloud_sync_prepare"
+            | "icloud_sync_complete"
+            | "icloud_publish_prepare"
+            | "icloud_publish_attach"
+            | "icloud_publish_complete" => {
                 self.require_app()?;
-                let answer = self.icloud_call(&op, request)?;
-                if op == "icloud_import" {
-                    // The new vault took the place of the active one. It opens alone, as
-                    // after a join.
-                    let _slot = guard(&self.vault);
-                    self.close_beside();
-                }
-                Ok(answer)
+                self.icloud_call(&op, request)
             }
             "join_start" | "join_poll" | "join_cancel" | "join_finish" => {
                 self.require_app()?;
@@ -700,7 +725,31 @@ impl Core {
             // 5.5
             "sync" | "sync_wait" | "take_new_passphrase" | "use_relay_copy" | "devices" => {
                 self.require_app()?;
-                self.sync_call(&op, request)
+                let answer = self.sync_with_account(&op, request)?;
+                if op == "sync" {
+                    // The sync can bring the row of this iPhone and the route to its requests.
+                    self.requests_settle();
+                }
+                Ok(answer)
+            }
+            // 5.17 Requests through the Connect account: the app only.
+            "requests_state"
+            | "requests_ask"
+            | "requests_ask_cancel"
+            | "requests_set"
+            | "requests_watch_ask"
+            | "requests_watch_cancel"
+            | "requests_watch_handoff"
+            | "requests_watch_revision"
+            | "requests_watch_grant"
+            | "requests_watch_on"
+            | "requests_watch_off"
+            | "requests_watch_leave"
+            | "requests_watch_seen"
+            | "requests_watch_state"
+            | "requests_forward" => {
+                self.require_app()?;
+                self.requests_call(&op, request)
             }
             "sync_status" => Ok(ok(&sync::StatusAnswer {
                 status: self.status(),
@@ -777,6 +826,14 @@ impl Core {
                 self.require_app()?;
                 self.credential_call(&op, request)
             }
+            // ADR 0053 declaration requests: the app only, never the watch.
+            "declaration_requests_list"
+            | "declaration_request_prepare"
+            | "declaration_request_answer"
+            | "declaration_request_cancel_prepared" => {
+                self.require_app()?;
+                self.declaration_call(&op, request)
+            }
             // 5.13 The Apple Watch: the long poll of its access requests, and its
             // connection.
             "questions_wait" if self.role == Role::Watch => self.questions_call(&op, request),
@@ -784,7 +841,9 @@ impl Core {
             | "watch_connect_poll"
             | "watch_connect_cancel"
             | "watch_status"
-            | "watch_forget" => {
+            | "watch_forget"
+            | "watch_requests_offer"
+            | "watch_requests_apply" => {
                 self.require_watch()?;
                 self.watch_call(&op, request)
             }
@@ -824,8 +883,18 @@ impl Core {
             | "connect_forget"
             | "connect_recovery_change_seen" => {
                 self.require_app()?;
-                self.connect_call(&op, request)
+                let answer = self.connect_call(&op, request)?;
+                if op == "connect_forget" {
+                    self.connect_vaults_forget_account();
+                    self.questions_account_changed();
+                }
+                Ok(answer)
             }
+            // The vaults of that account: the app only.
+            "connect_vaults"
+            | "connect_vault_download"
+            | "connect_vault_open"
+            | "connect_vault_cancel" => self.connect_vaults_call(&op, request),
             // 5.12 The agent feeds of the Macs: the app only.
             "feed_list" | "feed_wait" | "feed_action_string" | "feed_action"
             | "feed_action_wait" | "feed_action_status" => {
@@ -921,9 +990,13 @@ impl Core {
     /// alternatives, and its Connect route (node-pairing-v1 sections 7a and 9), dialled by
     /// the transport of this core.
     fn relay_of(&self, entry: &VaultEntry) -> CoreResult<Option<RelaySync>> {
-        Ok(entry
+        let relay = entry
             .relay_config(&self.paths.data_dir, &self.paths.vault_file(&entry.id))?
-            .map(|config| RelaySync::new(self.transport.config(config))))
+            .map(|config| RelaySync::new(self.transport.config(config)));
+        if let Some(relay) = &relay {
+            self.keep_connect_relay(entry, relay);
+        }
+        Ok(relay)
     }
 
     fn select(&self, id: &str) -> CoreResult<()> {
@@ -958,10 +1031,12 @@ impl Core {
     fn unlock(&self, passphrase: &str, keep: bool) -> CoreResult<()> {
         // First the close: when an additional vault was active, it selects the home vault.
         self.close(Closing::Switch);
-        let entry = self.selected()?;
         // A lock or a suspend waits for the key derivation, then closes this vault.
         let _opening = guard(&self.opening);
         let closes = self.closes.load(Ordering::SeqCst);
+        // After the count: a selection from here on ends this unlock, so the vault that opens is
+        // always the selected one.
+        let entry = self.selected()?;
         let mut vault = Vault::open(&self.paths.vault_file(&entry.id))?;
         vault.unlock(passphrase)?;
         let mut slot = guard(&self.vault);
@@ -983,6 +1058,11 @@ impl Core {
 
     /// Close every open vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
+        if closing != Closing::Switch {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+            // First, so that an opening or a sync that runs now sees the end.
+            self.connect_vaults_end();
+        }
         if let Some(relay) = guard(&self.relay).as_ref() {
             relay.forget();
         }
@@ -1066,50 +1146,6 @@ impl Core {
             _ if guard(&self.list).selected.is_none() => Err(CoreError::no_vault()),
             _ => Err(CoreError::locked()),
         }
-    }
-
-    /// A vault on this iPhone only, without the relay (Simulator builds and tests).
-    fn create_local_vault(&self, name: &str, passphrase: &str) -> CoreResult<VaultEntry> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 64 {
-            return Err(CoreError::invalid("Type a name of 1 to 64 bytes."));
-        }
-        if passphrase.len() < apassy::vault::MIN_PASSPHRASE_BYTES {
-            return Err(CoreError::invalid(format!(
-                "The passphrase needs at least {} characters.",
-                apassy::vault::MIN_PASSPHRASE_BYTES
-            )));
-        }
-        self.close(Closing::Switch);
-        let temp = self.paths.new_vault_file(&format!("{}", now()));
-        let vault = Vault::create(&temp, passphrase)?;
-        let mut vault = vault;
-        vault.unlock(passphrase)?;
-        let id = vault.sync_identity()?.vault_id;
-        drop(vault);
-        let file = self.paths.vault_file(&id);
-        std::fs::rename(&temp, &file).map_err(|_| CoreError::io())?;
-        let _ = std::fs::remove_file(sidecar(&temp));
-        let entry = VaultEntry {
-            id,
-            name: name.to_owned(),
-            sync_source: None,
-            relay_url: None,
-            team_id: None,
-            device_id: None,
-            added_at: now() as i64,
-            pin: None,
-            alt: Vec::new(),
-            node_name: None,
-        };
-        {
-            let mut list = guard(&self.list);
-            list.put(entry.clone());
-            list.save(&self.paths.data_dir)?;
-        }
-        self.select_relay()?;
-        self.unlock(passphrase, false)?;
-        Ok(entry)
     }
 }
 

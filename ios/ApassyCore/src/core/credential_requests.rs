@@ -31,6 +31,9 @@ struct PrepareInput {
     #[serde(rename = "op")]
     _op: String,
     vault_id: String,
+    /// The team of the card. Without it, the one route of the vault that holds `qid`.
+    #[serde(default)]
+    team_id: Option<String>,
     qid: String,
     digest: String,
     kind: credential::Choice,
@@ -45,6 +48,9 @@ struct AnswerInput {
     #[serde(rename = "op")]
     _op: String,
     vault_id: String,
+    /// The team of the card. Without it, the one route of the vault that holds `qid`.
+    #[serde(default)]
+    team_id: Option<String>,
     qid: String,
     digest: String,
     kind: credential::Choice,
@@ -171,19 +177,38 @@ impl Keys {
 }
 
 impl Core {
+    /// Take the prepared answers of `qid` in `vault_id` out of the state, by slot: what the
+    /// caller drops erases its values.
+    fn take_credentials(&self, vault_id: &str, qid: &str) -> BTreeMap<String, PreparedCredential> {
+        let mut state = guard(&self.questions);
+        let held: Vec<(String, String)> = state
+            .credential_prepared
+            .keys()
+            .filter(|(slot, held)| held == qid && vault_of(slot) == vault_id)
+            .cloned()
+            .collect();
+        held.into_iter()
+            .filter_map(|key| {
+                let prepared = state.credential_prepared.remove(&key)?;
+                Some((key.0, prepared))
+            })
+            .collect()
+    }
+
     /// The open card of `qid` in `vault_id` with this `digest`, and this iPhone's row,
     /// able to answer `kind`.
     fn credential_open(
         &self,
         vault_id: &str,
+        team_id: Option<&str>,
         qid: &str,
         digest: &str,
         kind: credential::Choice,
     ) -> CoreResult<(Using, Record, credential::VerifiedCard, TrustedDevice)> {
-        let using = self.context_for(qid, Some(vault_id))?;
+        let using = self.context_for(qid, Some(vault_id), team_id)?;
         let r = guard(&self.questions)
             .contexts
-            .get(&using.vault_id)
+            .get(&using.slot)
             .and_then(|c| c.records.get(qid))
             .cloned()
             .ok_or_else(unavailable)?;
@@ -213,7 +238,8 @@ impl Core {
                 self.questions_fetch(Duration::ZERO, false)?;
                 let state = guard(&self.questions);
                 let mut rows = Vec::new();
-                for (vault, context) in &state.contexts {
+                for (slot, context) in &state.contexts {
+                    let vault = vault_of(slot);
                     for record in context.records.values() {
                         let Ok(card) = context.keys.credential_card(record, now()) else {
                             continue;
@@ -226,7 +252,8 @@ impl Core {
                         rows.push(
                             json!({"vault_id":vault,"card":card.card,"digest":card.digest,
                             "state":state_of(record,now()),"receipt":receipt,
-                            "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k))}),
+                            "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k)),
+                            "own_queue":context.is_queue()}),
                         );
                     }
                 }
@@ -236,11 +263,16 @@ impl Core {
             }
             "credential_request_prepare" => {
                 let input: PrepareInput = params(request)?;
-                let key = (input.vault_id.clone(), input.qid.clone());
                 // A new preparation replaces the last one of this card, erasing its values.
-                guard(&self.questions).credential_prepared.remove(&key);
-                let (using, _r, card, own) =
-                    self.credential_open(&input.vault_id, &input.qid, &input.digest, input.kind)?;
+                drop(self.take_credentials(&input.vault_id, &input.qid));
+                let (using, _r, card, own) = self.credential_open(
+                    &input.vault_id,
+                    input.team_id.as_deref(),
+                    &input.qid,
+                    &input.digest,
+                    input.kind,
+                )?;
+                let key = (using.slot.clone(), input.qid.clone());
                 if guard(&self.questions)
                     .credential_sends
                     .get(&key)
@@ -307,10 +339,11 @@ impl Core {
             }
             "credential_request_answer" => {
                 let input: AnswerInput = params(request)?;
-                let key = (input.vault_id.clone(), input.qid.clone());
                 let lock = {
                     let mut locks = guard(&self.question_sending);
-                    let weak = locks.entry(key.clone()).or_default();
+                    let weak = locks
+                        .entry((input.vault_id.clone(), input.qid.clone()))
+                        .or_default();
                     if let Some(lock) = weak.upgrade() {
                         lock
                     } else {
@@ -321,12 +354,20 @@ impl Core {
                 };
                 let _sending = guard(&lock);
                 // Out of the state: any failure below drops it, and so erases its values.
-                let prepared = guard(&self.questions)
-                    .credential_prepared
-                    .remove(&key)
-                    .ok_or_else(unavailable)?;
-                let (using, record, card, own) =
-                    self.credential_open(&input.vault_id, &input.qid, &input.digest, input.kind)?;
+                let mut held = self.take_credentials(&input.vault_id, &input.qid);
+                if held.is_empty() {
+                    return Err(unavailable());
+                }
+                let (using, record, card, own) = self.credential_open(
+                    &input.vault_id,
+                    input.team_id.as_deref(),
+                    &input.qid,
+                    &input.digest,
+                    input.kind,
+                )?;
+                let key = (using.slot.clone(), input.qid.clone());
+                let prepared = held.remove(&using.slot).ok_or_else(unavailable)?;
+                drop(held);
                 let mut answer = prepared.answer;
                 if input.time != answer.time
                     || input.kind != answer.kind
@@ -363,11 +404,13 @@ impl Core {
                         );
                     }
                 }
+                // The trust, the switch, and the address of now, right before the answer goes.
+                self.still_holds(&using).map_err(|_| unavailable())?;
                 {
                     let mut state = guard(&self.questions);
                     let live = state
                         .contexts
-                        .get(&using.vault_id)
+                        .get(&using.slot)
                         .filter(|c| Arc::ptr_eq(&c.member, &using.member))
                         .is_some_and(|c| {
                             c.keys.devices == using.keys.devices && !c.keys.is_removed()

@@ -56,4 +56,14 @@ struct FreeRelayNoticeTests {
         #expect(FreeRelayNotice.relaySyncLine(for: icloud) == nil)
         #expect(FreeRelayNotice.relaySyncLine(for: nil) == nil)
     }
+
+    @Test("a vault of the Apassy Connect account on the hosted relay has no notice")
+    func connectVault() {
+        let connect = VaultEntry(
+            id: "7f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", name: "Personal",
+            relayURL: "https://apassy-relay.wyderka.cc", teamID: nil, deviceID: nil, addedAt: 0,
+            syncSource: "connect")
+        #expect(connect.isRelay && FreeRelayNotice.isHosted(connect.relayURL))
+        #expect(FreeRelayNotice.relaySyncLine(for: connect) == nil)
+    }
 }

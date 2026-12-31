@@ -87,7 +87,7 @@ pub fn prepare_connect_for(
     }
     match purpose {
         MembershipPurpose::Questions => {
-            if super::membership::questions_membership(vault)?.is_some()
+            if super::membership::primary_membership(vault)?.is_some()
                 || super::membership::existing_questions_team(vault)?.is_some()
             {
                 return Err(SyncError::AlreadyEnabled.into());
@@ -99,7 +99,11 @@ pub fn prepare_connect_for(
             }
         }
         // A shared vault comes from its host, never from a Connect team.
-        MembershipPurpose::Share => return Err(ConnectError::Refused),
+        MembershipPurpose::Share
+        | MembershipPurpose::RequestsAsk
+        | MembershipPurpose::RequestsMac => {
+            return Err(ConnectError::Refused);
+        }
     }
     new_connect(vault, relay, team, device)
 }

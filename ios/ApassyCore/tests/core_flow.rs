@@ -479,7 +479,7 @@ fn a_local_vault_lists_shows_reveals_and_saves_like_the_mac() {
     assert_eq!(
         call(
             &phone,
-            json!({"op": "remove_vault", "vault_id": other, "force": true})
+            json!({"op": "remove_vault", "vault_id": other, "force": true, "delete_only_copy": true})
         )["left_relay"],
         true
     );
@@ -499,7 +499,7 @@ fn a_local_vault_lists_shows_reveals_and_saves_like_the_mac() {
     assert_eq!(
         call(
             &phone,
-            json!({"op": "remove_vault", "vault_id": id, "force": false})
+            json!({"op": "remove_vault", "vault_id": id, "delete_only_copy": true})
         )["left_relay"],
         true
     );

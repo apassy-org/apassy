@@ -13,7 +13,7 @@ and `removable: false`. Revoke their account keys in Apassy Connect settings.
 
 | Operation | Request fields | Result |
 | --- | --- | --- |
-| `devices` | None | `{devices, can_add, add_note, pair, problem}`. `pair` is what a new pairing can use, see [Pairing routes](#pairing-routes). `problem` is a short text that says why the devices paired with this Mac cannot reach it now, else null; it does not depend on remote access for agents. `remote_retry` starts the node again. Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, and `parent`. |
+| `devices` | None | `{devices, asks, move, can_add, add_note, pair, problem, problem_code, problem_reason}`. `asks` and `move` are in [Requests without a code](#requests-without-a-code). `pair` is what a new pairing can use, see [Pairing routes](#pairing-routes). `problem` is a short text that says why the devices paired with this Mac cannot reach it now, else null; it does not depend on remote access for agents. `problem_code` is its error code (`no_route`, `connect_setup`, `start_failed`, `io`, or `changed`), and `problem_reason` is the [reason](#reasons-of-no_route) of `no_route`; both are null without them. `remote_retry` starts the node again. Each row has `id`, `name`, `kind`, `answers`, `state`, `last_seen`, `removable`, `parent`, `requests` (`on`, `off`, or null for a row that has no switch), and `account_device` ([below](#one-row-for-one-device)). |
 | `device_remove` | `id`, optional `watches` array of Watch IDs in the same team as the iPhone | `{}`. The vault revokes local trust and changes its question key. A row is `removing` until the relay confirms removal. A failed relay removal shows `not_removed`. Call again with the same ID to retry. This operation uses no owner check. |
 | `pair_start` | `kind`: `iphone` or `watch`; optional `route`: `this_mac` or `relay` | `{pairing, step: "code", expires_at, via}`. Without `route`, the route of the present team, else `relay`. `via` lists the routes that this code carries: `tailscale` and `connect` for `this_mac`, `relay` for `relay`. The iPhone route can turn on this Mac's node or a hosted questions team after an owner check. With `this_mac` it can block up to 60 seconds after that check. The Watch route needs an active hosted questions team and a handoff channel. |
 | `pair_code` | `pairing` | Secret reply `{link}`. Use `callSecret` and keep the link in erasable bytes for QR rendering. |
@@ -83,6 +83,81 @@ The code names the pinned address of the node ([node-pairing-v1](../node-pairing
 sections 4 and 7a). With Tailscale off it carries the Connect route alone. The address of a
 team never changes, so paired devices stay valid. The iPhone needs an account on the same
 Apassy Connect to use the `connect` route.
+
+### Requests without a code
+
+A device of the Apassy Connect account asks for the requests through the synced vault
+([connect-requests-v1](../connect-requests-v1.md)). The owner allows it on the Mac that holds them.
+
+- `asks`: rows of `{id, name, kind, existing, fingerprint, revision, account_device}`. `kind` is `iphone`, `watch`, or `mac`.
+  `existing` is true when the device is trusted already with the same keys. `fingerprint` is of the
+  account key that sent the ask; for a watch that is the key of its iPhone. The name is a label only.
+  `revision` names exactly this ask with its name, kind, and all of its keys. It is opaque: give it
+  back as it is. `account_device` is described [below](#one-row-for-one-device).
+  An ask with an `account_device` replaces the row `account:<id>` of that device: `devices` does not
+  have both.
+- `move`: null, or `{ready, missing}` when paired devices still use a hosted relay. `missing` has the
+  names of the devices on which Apassy must open once first: the paired devices that did not ask, and the
+  devices that **only the old relay knows**, because another device paired them and that change did not
+  reach this vault yet. A device without a name is `Another device`. The core reads the list of the old
+  relay in the background, so `ready` can be true before the first read. `requests_move` reads it again.
+
+| Operation | Request fields | Result |
+| --- | --- | --- |
+| `requests_allow` | `ask`, `fingerprint`, `revision`: all required, from the row that the owner saw | `{}`. `changed` when the ask is not exactly that one, before any owner check. Then a fresh owner check for the exact keys, a second read of the account and the ask, and the team on this Mac. It can block up to 60 seconds after the check. |
+| `requests_refuse` | `ask` | `{}`. Ends the ask. No owner check. |
+| `requests_set` | `id` of a device row, `on` | `{}`. Off works at once and keeps the device paired. On needs a fresh owner check. Off is not a revocation. An iPhone can turn itself on again. For a lost device use `device_remove` ([the switch](../connect-requests-v1.md#9-the-switch-of-one-device)). |
+| `requests_move` | None | `{}`. Moves all paired devices to this Mac after a fresh owner check. They keep their keys. It reads the device list of the old relay before the check and again before the change ([conditions](../connect-requests-v1.md#move-from-a-hosted-team)). An error leaves the requests where they were. |
+| `requests_here` | None | `{state, waiting_for}`. `state`: `this_mac` (no other Mac holds the requests), `no_account`, `off`, `waiting`, `on`, or `removed`. `waiting_for` is null, except with `waiting`: `approval` (the owner must allow this Mac on the other one; this Mac does not know whether the ask arrived there yet; also when the owner turned this Mac off there and it asked again) or `sync` (this Mac is allowed, and the rest comes with a next sync). |
+| `requests_ask` | None | `{}`. This Mac asks another Mac, after an owner check for this account and this team. `changed` when one of them changed during the check. |
+| `requests_ask_cancel` | None | `{}`, also when the other Mac allowed this one first: the allowance wins, and the key stays. Read `requests_here` after it: `off`, or `on`, or `waiting` for `sync`. |
+| `requests_cancel` | None | `{}`. Ends the `requests_*` call that waits for an owner check, Connect, or the node. That call answers `cancelled`. |
+
+**This Mac's own queue** ([connect-requests-v1](../connect-requests-v1.md#71-each-macs-own-queue)). When
+`requests_here` is `on` through another Mac of the account, this Mac starts to serve its own requests from its
+own node. There is no operation, no owner check, and no field for it: `requests_here` still says `on`, and
+`devices` does not list the queue. The core adds and removes the devices of the queue by itself in the
+background. A device that was removed while this Mac was away leaves its queue in a later pass; its answers do
+not count after the removal reached this Mac with a sync. The queue ends when this Mac holds the requests
+itself, leaves the Connect account, or is removed. A version without queues asks through the other Mac.
+
+**Removing a device.** `device_remove` applies to the open vault. Other Macs may still accept
+answers until they sync that vault. Removing the device from the Connect account closes its
+Connect tunnels. For a lost device, [remove both kinds of access](../connect-requests-v1.md#9-the-switch-of-one-device)
+where applicable.
+
+Only one of `requests_allow`, `requests_set`, `requests_move`, and `requests_ask` runs at a time.
+The owner checks have the subject `devices`. Read `devices` again after each `devices` event.
+
+| Code | Meaning |
+| --- | --- |
+| `connect_setup` | This Mac has no Apassy Connect account. |
+| `signed_out`, `connect_removed` | This Mac must sign in again, or the account removed it. |
+| `network` | Apassy Connect did not answer, so the device list is not verified. |
+| `changed` | The ask ended, it is not the one that the owner saw, or its device has other keys now. |
+| `no_route` | Apassy Connect refuses this Mac. The error has a `reason`. |
+| `move_first` | Paired devices use a hosted relay: use `requests_move` first. |
+| `not_ready` | A paired device did not ask yet, or only the old relay knows a device (`missing`). Open Apassy on it, or remove a paired device that is no longer used. |
+| `devices_unread` | `requests_move` got no complete device list from the old relay. Nothing changed. Try again. |
+
+#### One row for one device
+
+`account_device` is the ID (`dev_…`) of the device of the Connect account that a row or an ask is.
+Such a device has no second row with an ID that starts with `account:`.
+
+- The core compares keys, never names: the account key that signed the ask which the owner allowed
+  (a signed record of the vault, [connect-requests-v1](../connect-requests-v1.md) section 5.1), an open
+  ask with exactly the keys of the row, or an older pairing whose relay key is the account key.
+- Only a device that the verified device list holds counts, and only with the same kind.
+- It is null while Connect gave no list yet, for a device that was paired with a code and did not ask,
+  and always for a watch: the account key of its ask is that of its iPhone.
+- It is for the list only. It gives no right and proves nothing for an owner check.
+
+#### Reasons of `no_route`
+
+An error with the code `no_route`, also of `pair_start`, has the field `reason` beside `code` and
+`message`: `no_plan`, `signed_out`, `offline`, `too_many_macs`, `key_in_other_vault`, `removed`, or
+`failed`. Other errors do not have it. Read an unknown word as `failed`.
 
 Sync kinds are `off`, `folder`, `relay`, and `connect`. Sync statuses are `off`,
 `up_to_date`, `syncing`, `waiting`, `needs_passphrase`, `folder_unavailable`,

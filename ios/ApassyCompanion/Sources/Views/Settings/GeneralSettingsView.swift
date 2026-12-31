@@ -19,8 +19,8 @@ struct GeneralSettingsView: View {
                 GeneralVaultSections(vault: vault, close: close)
             } else {
                 Section {
-                    Text("No vault is on this iPhone. Add the vault of your Mac to see your logins and keys here.")
-                    Button("Add your vault", systemImage: "plus") {
+                    Text("No vault is on this iPhone. Create one, or add yours, to see your logins and keys here.")
+                    Button("Add a vault", systemImage: "plus") {
                         close()
                         root.addVault()
                     }
@@ -137,7 +137,9 @@ private struct GeneralVaultSections: View {
                 )
             }
             Section {
-                Button("Remove “\(vault.vault?.name ?? "")” from this iPhone", role: .destructive) {
+                Button(
+                    isOnlyCopy
+                        ? "Delete “\(vault.vault?.name ?? "")”" : "Remove “\(vault.vault?.name ?? "")” from this iPhone", role: .destructive) {
                     if root.isDemo { root.showNotAvailableInDemo() } else { confirmingRemove = true }
                 }
                 .disabled(working)
@@ -145,25 +147,33 @@ private struct GeneralVaultSections: View {
                 R9SectionHeader("Remove vault")
             } footer: {
                 Text(
-                    vault.vault?.isICloud == true
+                    isOnlyCopy
+                        ? RemovalLoss.onlyCopy.message(name: vault.vault?.name ?? "")
+                        : vault.vault?.isICloud == true
                         ? "This removes the local vault and stored passphrase. The file in iCloud Drive stays."
-                        : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
+                        : vault.vault?.isConnect == true
+                            ? "This removes the vault from this iPhone. You can open it from your account again."
+                            : "This removes the vault from this iPhone and from the relay. The vault stays on your Macs.")
             }
         }
         .confirmationDialog(
-            "Remove “\(vault.vault?.name ?? "")” from this iPhone?", isPresented: $confirmingRemove,
+            vault.removalLoss.title(name: vault.vault?.name ?? ""), isPresented: $confirmingRemove,
             titleVisibility: .visible
         ) {
-            Button("Remove", role: .destructive) { remove(force: false) }
+            // What this button says is what the owner accepts.
+            let loss = vault.removalLoss
+            Button(loss.button, role: .destructive) { remove(force: false, accepting: loss) }
         } message: {
             Text(
-                vault.vault?.isICloud == true
+                vault.removalLoss != .nothing
+                    ? vault.removalLoss.message(name: vault.vault?.name ?? "")
+                    : vault.vault?.isICloud == true
                     ? "This removes the local vault, sync state, and stored passphrase. The file in iCloud Drive stays."
                     : "This removes the vault, sync state, and stored passphrase from this iPhone. Your Macs keep the vault."
             )
         }
         .alert(
-            "The relay did not answer",
+            vault.vault?.isConnect == true ? "The vault was not removed" : "The relay did not answer",
             isPresented: Binding(get: { removeError != nil }, set: { if !$0 { removeError = nil } }),
             presenting: removeError
         ) { _ in
@@ -171,10 +181,15 @@ private struct GeneralVaultSections: View {
             Button("Cancel", role: .cancel) {}
         } message: { error in
             Text(
-                "\(error.message) Remove anyway deletes the vault on this iPhone, and the relay keeps listing this iPhone until a Mac removes it (Devices… > Remove)."
+                vault.vault?.isConnect == true
+                    ? "\(error.message) Remove anyway deletes the vault on this iPhone."
+                    : "\(error.message) Remove anyway deletes the vault on this iPhone, and the relay keeps listing this iPhone until a Mac removes it (Devices… > Remove)."
             )
         }
     }
+
+    /// The demo keeps the texts of a vault that has other copies: it removes nothing.
+    private var isOnlyCopy: Bool { vault.vault?.isOnlyCopy == true && !root.isDemo }
 
     // MARK: AutoFill
 
@@ -218,16 +233,18 @@ private struct GeneralVaultSections: View {
 
     // MARK: Actions
 
-    private func remove(force: Bool) {
+    private func remove(force: Bool, accepting: RemovalLoss = .nothing) {
         working = true
         Task {
             defer { working = false }
             do {
-                try await vault.removeVault(force: force)
+                try await vault.removeVault(force: force, accepting: accepting)
                 close()
                 root.didRemoveVault()
             } catch let error as VaultError where !force && (error.code == .relayUnreachable || error.code == .locked) {
                 removeError = error
+            } catch let error as VaultError where error.code == .cancelled {
+                // The owner did not confirm: nothing happened.
             } catch {
                 vault.alert = error.localizedDescription
             }

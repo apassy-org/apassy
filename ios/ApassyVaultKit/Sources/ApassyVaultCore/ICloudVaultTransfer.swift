@@ -41,6 +41,15 @@ struct ICloudPrepared: Decodable, Sendable {
     }
 }
 
+struct ICloudFirstCopy: Decodable, Sendable {
+    var token: String
+    var outputSHA256: String
+    enum CodingKeys: String, CodingKey {
+        case token
+        case outputSHA256 = "output_sha256"
+    }
+}
+
 /// This actor serializes complete cloud transfers, not just their individual steps.
 /// Each transfer owns a private directory and the provider does not see plaintext.
 actor ICloudVaultTransfer {
@@ -144,6 +153,7 @@ actor ICloudVaultTransfer {
     }
     func remove(_ id: String) {
         try? FileManager.default.removeItem(at: bookmarkPath(id))
+        try? FileManager.default.removeItem(at: destinationPath(id))
         statuses[id] = nil
         inputHashes[id] = nil
     }
@@ -176,6 +186,174 @@ actor ICloudVaultTransfer {
             throw error
         }
         return vault
+    }
+
+    // MARK: The first iCloud file of a vault that is only on this iPhone
+
+    /// Where the first file of a vault goes. It is on disk before the file is, so a try that a
+    /// crash ended goes on in the same folder and finds its own file there.
+    private struct Destination: Codable {
+        var folder: Data
+        var name: String
+    }
+
+    private func destinationPath(_ id: String) -> URL {
+        bookmarkPath(id).appendingPathExtension("destination")
+    }
+
+    private func destination(_ id: String) -> Destination? {
+        (try? Data(contentsOf: destinationPath(id))).flatMap { try? JSONDecoder().decode(Destination.self, from: $0) }
+    }
+
+    func hasDestination(_ id: String) -> Bool { destination(id) != nil }
+
+    /// "Personal.apassy", then "Personal 2.apassy". The name of a vault can hold characters that a
+    /// file name cannot.
+    static func fileName(_ name: String, attempt: Int) -> String {
+        let clean = String(name.map { "/:\\".contains($0) ? "-" : $0 })
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        return (clean.isEmpty ? "Vault" : clean) + (attempt == 1 ? "" : " \(attempt)") + ".apassy"
+    }
+
+    static let maximumNames = 50
+
+    /// Write the vault to a new file in `folder`, or in the folder of an earlier try. A file with
+    /// the name that holds this vault under this key merges (`attach`); another file is left alone
+    /// and the next name is tried. The vault stays a local one until `complete`.
+    func publishNew(id: String, name: String, folder: URL?, epoch: UInt64,
+        prepare: @Sendable (URL) async throws -> ICloudFirstCopy,
+        attach: @Sendable (URL, URL) async throws -> ICloudPrepared,
+        complete: @Sendable (String) async throws -> SyncStatus) async throws -> SyncStatus {
+        await enter()
+        defer { leave() }
+        try session.check(epoch)
+        let target: Destination
+        if let folder {
+            let bookmark = try await Task.detached { [files] in try files.makeFolderBookmark(for: folder) }.value
+            target = Destination(folder: bookmark, name: name)
+        } else if let earlier = destination(id) {
+            target = earlier
+        } else {
+            throw VaultError(.invalidInput, "Select a folder in iCloud Drive.")
+        }
+        let place: URL
+        do { place = try files.resolveBookmark(target.folder) }
+        catch {
+            try? FileManager.default.removeItem(at: destinationPath(id))
+            throw VaultError(.io, "Select the folder in iCloud Drive again.")
+        }
+        try saveDestination(target, id: id)
+
+        var attempt = 1
+        var changes = 0
+        while attempt <= Self.maximumNames {
+            try session.check(epoch)
+            let fileName = Self.fileName(target.name, attempt: attempt)
+            let work = try self.folder()
+            defer { try? FileManager.default.removeItem(at: work) }
+            let output = work.appendingPathComponent("output")
+            let token: String
+            let expected: String
+            switch try await existing(fileName, in: place, work: work) {
+            case .taken:
+                attempt += 1
+                continue
+            case .free:
+                let copy = try await prepare(output)
+                try session.check(epoch)
+                let written = try await Task.detached { [files, session] in
+                    try files.publishNew(from: output, named: fileName, in: place, outputHash: copy.outputSHA256,
+                        authorize: { operation in try session.authorize(epoch, operation) })
+                }.value
+                // Another file took the name meanwhile: look at it.
+                guard written else { continue }
+                (token, expected) = (copy.token, copy.outputSHA256)
+            case .file(let provider, let input):
+                let prepared: ICloudPrepared
+                do { prepared = try await attach(input, output) }
+                catch let error as VaultError where error.code == .occupied {
+                    attempt += 1
+                    continue
+                }
+                try session.check(epoch)
+                guard try CoordinatedICloudFileAccess.hash(input) == prepared.inputSHA256 else {
+                    throw VaultError(.damaged, "The encrypted input file did not pass its check.")
+                }
+                if prepared.writeRequired {
+                    guard let outputHash = prepared.outputSHA256 else {
+                        throw VaultError(.damaged, "The encrypted output file has no check value.")
+                    }
+                    // The file holds this vault, and the output holds everything of the file.
+                    let written = try await Task.detached { [files, session] in
+                        try files.publish(from: output, to: provider, expectedInputHash: prepared.inputSHA256,
+                            outputHash: outputHash,
+                            authorize: { operation in try session.authorize(epoch, operation) })
+                    }.value
+                    guard written else {
+                        changes += 1
+                        guard changes < 3 else {
+                            throw VaultError(.busy, "The iCloud file changed. Try again.")
+                        }
+                        continue
+                    }
+                }
+                (token, expected) = (prepared.token, prepared.outputSHA256 ?? prepared.inputSHA256)
+            }
+            try session.check(epoch)
+            // Read the file back through its own bookmark, as every later sync does.
+            let check = work.appendingPathComponent("check")
+            let bookmark = try await Task.detached { [files] in
+                guard let bookmark = try files.makeBookmark(named: fileName, in: place) else {
+                    throw VaultError(.io, "The iCloud file is not there any more. Try again.")
+                }
+                try files.snapshot(from: files.resolveBookmark(bookmark), to: check)
+                return bookmark
+            }.value
+            guard try CoordinatedICloudFileAccess.hash(check) == expected else {
+                throw VaultError(.busy, "The iCloud file changed. Try again.")
+            }
+            try session.check(epoch)
+            // Before the vault becomes an iCloud vault, so it never is one without its file.
+            try saveBookmark(bookmark, id: id)
+            var status = try await complete(token)
+            try? FileManager.default.removeItem(at: destinationPath(id))
+            status.message = status.state == .pending
+                ? "Saved to the iCloud file. New local changes need sync."
+                : "Saved to the iCloud file."
+            statuses[id] = status
+            inputHashes[id] = expected
+            return status
+        }
+        throw VaultError(.io, "The folder has too many files with this name. Select another folder.")
+    }
+
+    private func saveDestination(_ target: Destination, id: String) throws {
+        try FileManager.default.createDirectory(at: bookmarks, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let path = destinationPath(id)
+        try JSONEncoder().encode(target).write(to: path, options: .atomic)
+        try protect(path)
+    }
+
+    private enum Existing {
+        case free
+        /// Something that is no vault file.
+        case taken
+        case file(URL, input: URL)
+    }
+
+    private func existing(_ name: String, in place: URL, work: URL) async throws -> Existing {
+        let input = work.appendingPathComponent("input")
+        return try await Task.detached { [files] in
+            do {
+                guard let bookmark = try files.makeBookmark(named: name, in: place) else { return .free }
+                let provider = try files.resolveBookmark(bookmark)
+                try files.snapshot(from: provider, to: input)
+                return .file(provider, input: input)
+            } catch let error as VaultError where error.code == .invalidInput || error.code == .tooLarge {
+                return .taken
+            }
+        }.value
     }
 
     func reconnect(url: URL, id: String, epoch: UInt64, prepare: Prepare) async throws {

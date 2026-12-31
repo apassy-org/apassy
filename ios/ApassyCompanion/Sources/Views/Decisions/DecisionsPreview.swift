@@ -174,6 +174,10 @@ import SwiftUI
                         await service.setAccessRequests([PreviewVaultService.sampleAccessRequest(
                             answerKey:try? signers?.joinKey(team:"t_7k2m5q4x3c"),expiresIn:mode == "access-expiry" ? 5 : 300)])
                     }
+                    if mode == "declaration" {
+                        await service.setDeclarationRequests([PreviewVaultService.sampleDeclarationRequest(
+                            answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"))])
+                    }
                     await service.setQuestionsReportVaultScope(true)
                     await service.setQuestions(
                         enabled: true, questions: mode == "history" ? [] : DecisionsPreview.questions(),

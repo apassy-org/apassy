@@ -120,6 +120,30 @@ import Testing
         #expect(list.questions[0].vaultName == "Work")
     }
 
+    /// Two Macs with a queue of their own in one vault, and the primary route of an older core's shape.
+    @Test func theQueuesOfTheMacsDecode() throws {
+        let json = """
+            {"status": {"enabled": true, "team_id": "t_7k2m5q4x3c", "has_key": true, "registered": true},
+             "vaults": [
+              {"vault_id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "vault_name": "Personal",
+               "status": {"enabled": true, "team_id": "t_7k2m5q4x3c", "has_key": true, "registered": true},
+               "macs": [{"team_id": "t_studio0001", "mac_name": "Studio", "error": "relay_unreachable"},
+                        {"team_id": "t_laptop0001", "mac_name": "Laptop", "error": null}]}],
+             "questions": [
+              {"qid": "AAAAAAAAAAAAAAAAAAAAAA", "state": "open", "asker_name": "Laptop",
+               "created_at": 1790000001, "expires_at": 1790000300, "card": null, "team_id": "t_laptop0001",
+               "own_queue": true, "vault_id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "vault_name": "Personal"},
+              {"qid": "AAAAAAAAAAAAAAAAAAAAAA", "state": "open", "asker_name": "Main",
+               "created_at": 1790000001, "expires_at": 1790000300, "card": null, "team_id": "t_7k2m5q4x3c",
+               "vault_id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "vault_name": "Personal"}]}
+            """
+        let list = try JSONDecoder().decode(QuestionsList.self, from: Data(json.utf8))
+        #expect(list.vaults?[0].macs?.map(\.error) == ["relay_unreachable", nil])
+        #expect(list.vaults?[0].macs?.map(\.macName) == ["Studio", "Laptop"])
+        #expect(list.questions.map(\.queueTeam) == ["t_laptop0001", nil])
+        #expect(list.questions.map(\.teamID) == ["t_laptop0001", "t_7k2m5q4x3c"])
+    }
+
     @Test func aListOfVaultsThatDoesNotDecodeIsLeftOut() throws {
         let json = """
             {"status": {"enabled": true, "team_id": "t_7k2m5q4x3c", "has_key": true},

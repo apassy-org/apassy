@@ -20,4 +20,19 @@ extension CoreVaultService {
 
     public func connectForget() async throws -> Bool { try await call("connect_forget", as: Forgot.self).forgotten }
 }
+
+/// The vaults of that account (`connect_vaults.rs`). The core makes every check of the copy.
+extension CoreVaultService: ConnectVaultOpening {
+    public func connectVaults() async throws -> ConnectVaultList { try await call("connect_vaults") }
+
+    public func connectVaultDownload(teamID: String) async throws {
+        try await call("connect_vault_download", ["team_id": teamID])
+    }
+
+    public func connectVaultOpen(teamID: String, passphrase: String) async throws -> OpenedConnectVault {
+        try await call("connect_vault_open", ["team_id": teamID, "passphrase": passphrase])
+    }
+
+    public func connectVaultCancel() async throws { try await call("connect_vault_cancel") }
+}
 #endif

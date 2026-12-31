@@ -39,7 +39,7 @@
 //!   (`QuestionsWorker::post_connect`, the iPhone card), and the end of each one that the
 //!   node no longer has (`QuestionsWorker::end_connect`): allowed or denied on this Mac,
 //!   expired, or withdrawn. An iPhone answer that the lane verified (Face ID for an
-//!   Allow) decides the request on the node ([`answer_connect`]).
+//!   Allow) decides the request on the node ([`Node::answer_connect`]).
 //!
 use std::collections::BTreeMap;
 use std::sync::{
@@ -66,9 +66,7 @@ use crate::node::backend::NodeBackend;
 use crate::node::{
     CloudAgentView, ConnectRouteStatus, Node, NodeOptions, NodeStatus, PublicRoute, connect_name,
 };
-use crate::questions::{
-    ConnectAnswer, ConnectApplied, ConnectDecision, ConnectEnd, PendingConnectCard,
-};
+use crate::questions::{ConnectEnd, PendingConnectCard};
 
 /// The frames of a window in use compare the node with the vault at most this often.
 const SYNC_INTERVAL: Duration = Duration::from_secs(1);
@@ -430,8 +428,9 @@ impl Host {
         if !self.node.connect_hooked {
             let answering = Arc::clone(node);
             let vault = self.session.shared_vault();
-            questions
-                .set_on_connect_answer(move |answer| answer_connect(&answering, &vault, answer));
+            questions.set_on_connect_answer(move |answer, authority| {
+                answering.answer_connect(&vault, answer, authority)
+            });
             self.node.connect_hooked = true;
         }
         let pending = node.pending_connects();
@@ -478,23 +477,6 @@ impl Host {
         for (id, end) in ends {
             questions.end_connect(&id, end);
         }
-    }
-}
-/// The answer of an iPhone to a connect card, after the questions lane checked it (an
-/// Allow is signed with the Face ID answer key of the iPhone): decide the request on the
-/// node. A request that the node no longer has, or that it cannot decide, is
-/// `NotPending`: the lane then settles with the end that this Mac gives it.
-fn answer_connect(node: &Node, vault: &SharedVault, answer: &ConnectAnswer) -> ConnectApplied {
-    let decided = match answer.decision {
-        ConnectDecision::Allow => node
-            .allow_connect_on(vault, &answer.id, Some(&answer.device_name))
-            .map(drop),
-        ConnectDecision::Deny => node.deny_connect(&answer.id),
-    };
-    if decided.is_ok() {
-        ConnectApplied::Applied
-    } else {
-        ConnectApplied::NotPending
     }
 }
 

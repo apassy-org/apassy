@@ -16,6 +16,8 @@ Status: ACCEPTED in scope by the owner on 2026-10-07 ("build a companion app for
 
 The app offers two paths. **iCloud** opens a personal vault from iCloud Drive. **Join a team** uses the relay device link.
 
+**Note of 2026-12-30.** There is a third path: **Create a Vault** makes a vault on the iPhone, without a Mac. It is the same file as on a Mac, with its own vault ID and no relay. "Save to iCloud Drive" then makes its first iCloud file, and from there it syncs as below. Until then the iPhone has the only copy: the app says so, and it deletes that copy only after a fresh Face ID or passphrase. Built and tested locally, not released; see [the design](../design/iphone-own-vault.md).
+
 For iCloud, the owner selects the Mac's `.apassy` file with the iOS document picker and enters the vault passphrase. Swift keeps a security-scoped bookmark. It copies encrypted snapshots under file coordination. Rust adopts a stripped local copy with a new device identity and uses the same credential merge as the Mac. The active SQLCipher vault stays in the App Group container. SQLite never opens the provider file.
 
 Each sync merges a private snapshot and prepares an encrypted output. Before publication, Swift compares the current provider file with the input snapshot under write coordination. If it changed, the app retries the merge. The core records completion only after the provider accepts the write. This confirms the local iCloud file, not receipt on another device. Unresolved iCloud file conflicts stop publication and preserve the local vault. Lost file access offers selection of the same vault again. Removing the vault from the iPhone keeps the iCloud file.

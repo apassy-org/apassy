@@ -575,7 +575,7 @@ fn removing_a_vault_takes_its_push_token_and_its_device_off_the_team() {
         .to_owned();
     let removed = call(
         &setup.core,
-        json!({"op": "remove_vault", "vault_id": id, "force": false}),
+        json!({"op": "remove_vault", "vault_id": id, "delete_only_copy": true}),
     );
     assert_eq!(removed["left_relay"], true);
     assert!(
@@ -708,7 +708,7 @@ fn request_history_survives_restart_hides_on_lock_and_never_invents_a_settle() {
     drop(extension);
     call(
         &setup.core,
-        json!({"op":"remove_vault", "vault_id":vault_id, "force":true}),
+        json!({"op":"remove_vault", "vault_id":vault_id, "delete_only_copy":true}),
     );
     assert!(!journal_path.exists());
 }
@@ -744,7 +744,7 @@ fn history_intent_survives_lock_during_post_and_removal_never_resurrects_it() {
             if remove {
                 call(
                     &setup.core,
-                    json!({"op":"remove_vault", "vault_id":vault_id,"force":true}),
+                    json!({"op":"remove_vault", "vault_id":vault_id, "delete_only_copy":true}),
                 );
             } else {
                 call(&setup.core, json!({"op":"lock"}));

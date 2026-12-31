@@ -4,13 +4,30 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.32] - 2026-12-31
+
+### Added
+
+- **Create a Vault on the iPhone:** you can start without a Mac. Choose a name and a passphrase, then turn on Face ID and AutoFill if you want. Nobody can reset the passphrase.
+- **Save to iCloud Drive:** a vault that is only on your iPhone can get an encrypted file in a folder that you choose. Apassy makes a new file and never replaces a file of another vault. If a file of the same vault is there already, the two merge. After that, the vault syncs like any vault in iCloud Drive.
+- **Privacy policy and support on the iPhone:** Settings › Advanced links both pages.
+- **Requests through Apassy Connect:** an iPhone or another Mac of your account can ask for the requests of a vault, with no code. You allow each one once on the Mac that holds the requests, with Touch ID. Pairing with a code and your own server work as before.
+- **Two Macs answer each other:** each Mac that you allowed keeps its own requests, so your other Mac and your iPhone can answer them also when the first Mac is away.
+- **Requests switch for each device:** turn the requests of one device off in Settings › Devices and keep it paired. Update all your Macs: version 0.5.31 and earlier do not know this switch.
+- **Connect vaults on the iPhone:** open a vault of your Connect account on your iPhone with its passphrase.
+- **Apple Watch switch on the iPhone:** with Apassy Connect, turn your watch on or off in Settings › Devices. Turning it on needs Face ID, with no code and no click on the Mac. Turning it off ends the keys of that watch, and Apassy says Removing… until each of your Macs confirmed it, and names the Mac that it waits for. A watch that you added earlier with a code shows as allowed, and you can turn it off there too. Your watch gets requests while Apassy is open and unlocked on the iPhone. Update all your Macs: an earlier version asks you to allow the watch there, and does not confirm that it is off.
+- **Approve a declaration on the iPhone:** an agent can ask you to correct the environment, risk, access, and reversibility of a credential. Your iPhone shows each value before and after, and **Approve Change** asks for Face ID. This gives the agent no permission to use the credential, and it cannot loosen a value that you confirmed. Update Apassy on the Mac and the iPhone.
+
 ### Changed
 
+- **Removing a vault from the iPhone:** when the iPhone has the only copy, Apassy says that nobody can restore it, and asks for Face ID or the passphrase first. It asks the same way when iCloud may miss your newest changes.
+- **Leaving Apassy Connect on the iPhone:** **Forget This iPhone…** now says that it does not delete the account, and where to delete it on your Mac.
 - **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
 
 ### Fixed
 
 - **Long requests:** when a request is too long for the bouncer, Apassy now says so. Before, it said that the bouncer brain was not running.
+- **Requests menu on the iPhone:** a tap in the open menu could do nothing while Apassy refreshed the list. A refresh alone no longer changes the menu.
 
 ## [0.5.31] - 2026-12-30
 

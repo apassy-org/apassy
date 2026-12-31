@@ -830,6 +830,58 @@ struct QuestionsModelTests {
         #expect(fixture.model.questions.isEmpty)
     }
 
+    @MainActor
+    private final class SeenDuringRead {
+        var value: (loading: Bool, menu: [String], clearable: [String])?
+    }
+
+    /// The menu of the Requests tab can be open during a read. When its entries went away for the time
+    /// of the read, iOS built the menu again and dropped the touch of the owner.
+    @Test("a new read of the history keeps the entries of the menu, and nothing is cleared meanwhile")
+    func historyMenuStaysDuringARead() async throws {
+        let fixture = Fixture()
+        _ = await fixture.withQuestion()
+        let vaultID = try #require(try await fixture.service.info().selected)
+        let entry = RequestHistoryEntry(id: "relay:\(vaultID):synthetic", vaultID: vaultID,
+            qid: "synthetic", title: "SYNTHETIC_TOKEN", agent: "codex", project: "Synthetic",
+            action: "Read", production: false, deviceName: "Synthetic Mac",
+            firstSeenAt: 100, lastSeenAt: 120, expiresAt: 300, selectedKind: "approve_once", sentAt: 125)
+        await fixture.service.setRequestHistory([
+            RequestHistoryVault(vaultID: vaultID, vaultName: "Synthetic", availability: .available, entries: [entry])
+        ])
+        await fixture.model.refreshHistory()
+        #expect(fixture.model.historyMenuVaults.map(\.vaultID) == [vaultID])
+        #expect(fixture.model.clearableHistoryVaults.map(\.vaultID) == [vaultID])
+
+        // The answer of the read changes the history, and at that change the read still runs.
+        var second = entry
+        second.id = "relay:\(vaultID):second"
+        await fixture.service.setRequestHistory([
+            RequestHistoryVault(vaultID: vaultID, vaultName: "Synthetic", availability: .available, entries: [entry, second])
+        ])
+        let model = fixture.model
+        let seen = SeenDuringRead()
+        withObservationTracking {
+            _ = model.historyVaults
+        } onChange: {
+            MainActor.assumeIsolated {
+                seen.value = (
+                    model.historyLoading, model.historyMenuVaults.map(\.vaultID),
+                    model.clearableHistoryVaults.map(\.vaultID))
+            }
+        }
+        await model.refreshHistory()
+        let during = try #require(seen.value, "The read must change the history")
+        #expect(during.loading)
+        #expect(during.menu == [vaultID])
+        #expect(during.clearable.isEmpty)
+        #expect(model.history.count == 2)
+        #expect(model.clearableHistoryVaults.map(\.vaultID) == [vaultID])
+
+        fixture.model.vaultWillLeave()
+        #expect(fixture.model.historyMenuVaults.isEmpty)
+    }
+
     @Test("a request changed while Face ID is pending never posts the old choice")
     func changedDuringAuthentication() async {
         let fixture = Fixture()

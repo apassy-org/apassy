@@ -116,15 +116,29 @@ pub enum MembershipPurpose {
     Questions,
     /// A shared vault (V3).
     Share,
+    /// The key of this device that waits for a Mac to allow its requests (contract
+    /// connect-requests-v1 section 3). It is in no relay team yet: the row names
+    /// [`REQUESTS_ASK_TEAM`], and no relay call uses it.
+    RequestsAsk,
+    /// The team of this Mac's own requests on its own node, beside the questions team that
+    /// another Mac holds (connect-requests-v1). It has the key of the membership in that
+    /// team. It is never the questions team of the vault, and no move sees it.
+    RequestsMac,
 }
 
+/// The team ID of a membership with the purpose `requests-ask`: a placeholder of the
+/// right form, never a team of a relay.
+pub const REQUESTS_ASK_TEAM: &str = "t_requestask";
+
 impl MembershipPurpose {
-    /// The stored name: `sync`, `questions`, or `share`.
+    /// The stored name: `sync`, `questions`, `share`, `requests-ask`, or `requests-mac`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Sync => "sync",
             Self::Questions => "questions",
             Self::Share => "share",
+            Self::RequestsAsk => "requests-ask",
+            Self::RequestsMac => "requests-mac",
         }
     }
 
@@ -133,6 +147,8 @@ impl MembershipPurpose {
             "sync" => Some(Self::Sync),
             "questions" => Some(Self::Questions),
             "share" => Some(Self::Share),
+            "requests-ask" => Some(Self::RequestsAsk),
+            "requests-mac" => Some(Self::RequestsMac),
             _ => None,
         }
     }
@@ -384,7 +400,10 @@ pub(super) fn delete_removed_membership(conn: &Connection, public_key: &[u8]) ->
 
 /// Insert the new `membership`, inside the caller's transaction, with the checks of
 /// [`Vault::add_relay_membership`].
-fn insert_membership(conn: &Connection, membership: &RelayMembership) -> VaultResult<()> {
+pub(super) fn insert_membership(
+    conn: &Connection,
+    membership: &RelayMembership,
+) -> VaultResult<()> {
     if !membership.is_valid() || membership.purposes.is_empty() {
         return Err(err(VaultErrorKind::InvalidInput));
     }
@@ -541,7 +560,7 @@ fn valid_relay_number(id: u64) -> bool {
 }
 
 /// The live device `uuid`. A removed device is `None`.
-fn live_device(conn: &Connection, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
+pub(super) fn live_device(conn: &Connection, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
     conn.query_row(
         &format!(
             "SELECT {DEVICE_COLUMNS} FROM trusted_device WHERE uuid = ?1 AND deleted_at IS NULL"
@@ -555,7 +574,125 @@ fn live_device(conn: &Connection, uuid: &str) -> VaultResult<Option<TrustedDevic
     .transpose()
 }
 
-/// Whether `key` is the `sign_key` or the `answer_key` of a removed device.
+/// Register the device `uuid` or update its name, kind, and keys, inside the caller's
+/// transaction. The checks and errors are those of [`Vault::register_trusted_device`].
+pub(super) fn write_device(
+    conn: &Connection,
+    uuid: &str,
+    name: &str,
+    kind: TrustedDeviceKind,
+    sign_key: &[u8],
+    answer_key: Option<&[u8]>,
+) -> VaultResult<()> {
+    let name = clean_name(name)?;
+    if !valid_uuid(uuid)
+        || !valid_point(sign_key)
+        || answer_key.is_some_and(|key| !valid_point(key))
+    {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    if key_removed(conn, sign_key)?
+        || answer_key.map_or(Ok(false), |key| key_removed(conn, key))?
+        || super::requests::watch_keys_revoked(conn, kind, sign_key, answer_key)?
+    {
+        return Err(err(VaultErrorKind::AlreadyExists));
+    }
+    let existing: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT updated_at, deleted_at FROM trusted_device WHERE uuid = ?1",
+            [uuid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    match existing {
+        Some((_, Some(_))) => return Err(err(VaultErrorKind::AlreadyExists)),
+        Some((previous, None)) => {
+            let (at, by) = next_version(conn, Some(previous))?;
+            conn.execute(
+                "UPDATE trusted_device SET name = ?1, kind = ?2, sign_key = ?3,
+                     answer_key = ?4, updated_at = ?5, updated_by = ?6
+                 WHERE uuid = ?7",
+                rusqlite::params![name, kind.as_str(), sign_key, answer_key, at, by, uuid],
+            )
+            .map_err(storage)?;
+        }
+        None => {
+            let (at, by) = next_version(conn, None)?;
+            conn.execute(
+                "INSERT INTO trusted_device (uuid, name, kind, sign_key, answer_key,
+                     created_at, updated_at, updated_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    uuid,
+                    name,
+                    kind.as_str(),
+                    sign_key,
+                    answer_key,
+                    to_sql_time(now_unix())?,
+                    at,
+                    by
+                ],
+            )
+            .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
+/// Set the number of the live device `uuid` in `team_id`, inside the caller's transaction.
+/// `devices`: the live devices of now. The checks and errors are those of
+/// [`Vault::set_trusted_device_relay_id`].
+pub(super) fn write_relay_number(
+    conn: &Connection,
+    devices: &[TrustedDevice],
+    uuid: &str,
+    team_id: &str,
+    relay_device_id: u64,
+) -> VaultResult<()> {
+    if !valid_team_id(team_id) || !valid_relay_number(relay_device_id) {
+        return Err(err(VaultErrorKind::InvalidInput));
+    }
+    if live_device(conn, uuid)?.is_none() {
+        return Err(err(VaultErrorKind::NotFound));
+    }
+    if devices.iter().any(|device| {
+        device.uuid != uuid && device.relay_devices.get(team_id) == Some(&relay_device_id)
+    }) {
+        return Err(err(VaultErrorKind::AlreadyExists));
+    }
+    change_relay_devices(conn, uuid, |map| {
+        map.insert(team_id.to_owned(), relay_device_id) != Some(relay_device_id)
+    })
+    .map(|_| ())
+}
+
+/// Change the relay device numbers of the live device `uuid` with `change`, which returns
+/// whether it changed the map, inside the caller's transaction. A change is a new version of
+/// the row.
+fn change_relay_devices(
+    conn: &Connection,
+    uuid: &str,
+    change: impl FnOnce(&mut BTreeMap<String, u64>) -> bool,
+) -> VaultResult<bool> {
+    let device = live_device(conn, uuid)?.ok_or_else(|| err(VaultErrorKind::NotFound))?;
+    let mut map = device.relay_devices;
+    if !change(&mut map) {
+        return Ok(false);
+    }
+    let (at, by) = next_version(conn, Some(device.updated_at))?;
+    conn.execute(
+        "UPDATE trusted_device SET relay_devices = ?1, updated_at = ?2, updated_by = ?3
+         WHERE uuid = ?4",
+        rusqlite::params![relay_devices_json(&map)?, at, by, uuid],
+    )
+    .map_err(storage)?;
+    Ok(true)
+}
+
+/// Whether `key` is the `sign_key` or the `answer_key` of a removed device. A revoke
+/// (connect-requests-v1 section 8.2) is another thing, and it counts for a watch only
+/// ([`super::requests::watch_keys_revoked`]).
 pub(super) fn key_removed(conn: &Connection, key: &[u8]) -> VaultResult<bool> {
     let found: Option<i64> = conn
         .query_row(
@@ -676,7 +813,9 @@ fn require_item(conn: &Connection, item: i64) -> VaultResult<()> {
 impl Vault {
     // ---- Trusted devices ----
 
-    /// The trusted devices that are not removed, by registration time, name, and UUID.
+    /// The trusted devices that are not removed, by registration time, name, and UUID. On a
+    /// Mac with its own requests queue each one also has its number there
+    /// ([`Vault::add_own_queue_numbers`]).
     pub fn trusted_devices(&self) -> VaultResult<Vec<TrustedDevice>> {
         let conn = self.conn_ref()?;
         let mut stmt = conn
@@ -690,12 +829,52 @@ impl Vault {
         for row in rows {
             out.push(row.map_err(storage)?.into_device()?);
         }
+        self.add_own_queue_numbers(&mut out);
         Ok(out)
     }
 
     /// The trusted device `uuid`, or `None` when it is not registered or was removed.
     pub fn trusted_device(&self, uuid: &str) -> VaultResult<Option<TrustedDevice>> {
-        live_device(self.conn_ref()?, uuid)
+        let mut found = live_device(self.conn_ref()?, uuid)?;
+        self.add_own_queue_numbers(found.as_mut_slice());
+        Ok(found)
+    }
+
+    /// Fill in the numbers of `devices` in the team of this Mac's own requests queue. They are
+    /// in this Mac's own record and never in the synced rows: two Macs that wrote the same
+    /// row would lose one of the two changes. Only a record that this Mac's relay key signed
+    /// counts; without one no device has a number there, and no answer counts.
+    fn add_own_queue_numbers(&self, devices: &mut [TrustedDevice]) {
+        let Ok(Some(own)) = crate::relay::requests::own_queue(self) else {
+            return;
+        };
+        for device in devices {
+            if let Some(number) = own.numbers.get(&device.sign_key) {
+                device
+                    .relay_devices
+                    .insert(own.membership.team_id.clone(), *number);
+            }
+        }
+    }
+
+    /// The UUID of the live Mac with the relay key `key`; `None` also when two rows have it.
+    pub(crate) fn live_mac_uuid(&self, key: &[u8]) -> VaultResult<Option<String>> {
+        let mut stmt = self
+            .conn_ref()?
+            .prepare(
+                "SELECT uuid FROM trusted_device
+                 WHERE deleted_at IS NULL AND kind = ?1 AND sign_key = ?2 LIMIT 2",
+            )
+            .map_err(storage)?;
+        let found = stmt
+            .query_map(
+                rusqlite::params![TrustedDeviceKind::Mac.as_str(), key],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        Ok(<[String; 1]>::try_from(found).ok().map(|[uuid]| uuid))
     }
 
     /// Whether `key` (a relay key or an answer key) belongs to a removed device. Such a
@@ -741,62 +920,11 @@ impl Vault {
         sign_key: &[u8],
         answer_key: Option<&[u8]>,
     ) -> VaultResult<TrustedDevice> {
-        let name = clean_name(name)?;
-        if !valid_uuid(uuid)
-            || !valid_point(sign_key)
-            || answer_key.is_some_and(|key| !valid_point(key))
-        {
-            return Err(err(VaultErrorKind::InvalidInput));
-        }
-        let conn = self.conn_mut()?;
-        let tx = conn
+        let tx = self
+            .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        if key_removed(&tx, sign_key)?
-            || answer_key.map_or(Ok(false), |key| key_removed(&tx, key))?
-        {
-            return Err(err(VaultErrorKind::AlreadyExists));
-        }
-        let existing: Option<(i64, Option<i64>)> = tx
-            .query_row(
-                "SELECT updated_at, deleted_at FROM trusted_device WHERE uuid = ?1",
-                [uuid],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(storage)?;
-        match existing {
-            Some((_, Some(_))) => return Err(err(VaultErrorKind::AlreadyExists)),
-            Some((previous, None)) => {
-                let (at, by) = next_version(&tx, Some(previous))?;
-                tx.execute(
-                    "UPDATE trusted_device SET name = ?1, kind = ?2, sign_key = ?3,
-                         answer_key = ?4, updated_at = ?5, updated_by = ?6
-                     WHERE uuid = ?7",
-                    rusqlite::params![name, kind.as_str(), sign_key, answer_key, at, by, uuid],
-                )
-                .map_err(storage)?;
-            }
-            None => {
-                let (at, by) = next_version(&tx, None)?;
-                tx.execute(
-                    "INSERT INTO trusted_device (uuid, name, kind, sign_key, answer_key,
-                         created_at, updated_at, updated_by)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    rusqlite::params![
-                        uuid,
-                        name,
-                        kind.as_str(),
-                        sign_key,
-                        answer_key,
-                        to_sql_time(now_unix())?,
-                        at,
-                        by
-                    ],
-                )
-                .map_err(storage)?;
-            }
-        }
+        write_device(&tx, uuid, name, kind, sign_key, answer_key)?;
         let stored = live_device(&tx, uuid)?.ok_or_else(|| storage(()))?;
         tx.commit().map_err(storage)?;
         Ok(stored)
@@ -815,18 +943,13 @@ impl Vault {
         team_id: &str,
         relay_device_id: u64,
     ) -> VaultResult<()> {
-        if !valid_team_id(team_id) || !valid_relay_number(relay_device_id) {
-            return Err(err(VaultErrorKind::InvalidInput));
-        }
-        self.change_relay_devices(uuid, |others, map| {
-            if others.iter().any(|device| {
-                device.uuid != uuid && device.relay_devices.get(team_id) == Some(&relay_device_id)
-            }) {
-                return Err(err(VaultErrorKind::AlreadyExists));
-            }
-            Ok(map.insert(team_id.to_owned(), relay_device_id) != Some(relay_device_id))
-        })
-        .map(|_| ())
+        let devices = self.trusted_devices()?;
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        write_relay_number(&tx, &devices, uuid, team_id, relay_device_id)?;
+        tx.commit().map_err(storage)
     }
 
     /// Remove the device number of the live device `uuid` in the relay team `team_id`.
@@ -836,36 +959,13 @@ impl Vault {
         uuid: &str,
         team_id: &str,
     ) -> VaultResult<bool> {
-        self.change_relay_devices(uuid, |_, map| Ok(map.remove(team_id).is_some()))
-    }
-
-    /// Change the relay device numbers of the live device `uuid` with `change`, which
-    /// gets the live devices and the map and returns whether it changed the map. A change
-    /// is a new version of the row.
-    fn change_relay_devices(
-        &mut self,
-        uuid: &str,
-        change: impl FnOnce(&[TrustedDevice], &mut BTreeMap<String, u64>) -> VaultResult<bool>,
-    ) -> VaultResult<bool> {
-        let devices = self.trusted_devices()?;
-        let conn = self.conn_mut()?;
-        let tx = conn
+        let tx = self
+            .conn_mut()?
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let device = live_device(&tx, uuid)?.ok_or_else(|| err(VaultErrorKind::NotFound))?;
-        let mut map = device.relay_devices;
-        if !change(&devices, &mut map)? {
-            return Ok(false);
-        }
-        let (at, by) = next_version(&tx, Some(device.updated_at))?;
-        tx.execute(
-            "UPDATE trusted_device SET relay_devices = ?1, updated_at = ?2, updated_by = ?3
-             WHERE uuid = ?4",
-            rusqlite::params![relay_devices_json(&map)?, at, by, uuid],
-        )
-        .map_err(storage)?;
+        let had = change_relay_devices(&tx, uuid, |map| map.remove(team_id).is_some())?;
         tx.commit().map_err(storage)?;
-        Ok(true)
+        Ok(had)
     }
 
     /// Remove a trusted device: its row stays with `deleted_at`, so the removal reaches
@@ -925,6 +1025,46 @@ impl Vault {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         delete_removed_membership(&tx, removed_key)?;
+        insert_membership(&tx, membership)?;
+        tx.commit().map_err(storage)
+    }
+
+    /// Put this device into the questions team of `membership` with a key that the vault holds
+    /// already (connect-requests-v1 section 6): the key that waits, or the key of its
+    /// membership in `old_team`. In one transaction the waiting row goes, `old_team` loses the
+    /// purpose `questions` (a questions-only row goes), and the new row comes.
+    /// `InvalidInput`: no such row holds exactly this key.
+    pub(crate) fn take_requests_membership(
+        &mut self,
+        old_team: Option<&str>,
+        membership: &RelayMembership,
+    ) -> VaultResult<()> {
+        let tx = self
+            .conn_mut()?
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut held = false;
+        for team in [Some(REQUESTS_ASK_TEAM), old_team].into_iter().flatten() {
+            let Some(mut row) = load_memberships(&tx, Some(team))?.pop() else {
+                continue;
+            };
+            held |=
+                row.public_key == membership.public_key && row.key_pkcs8 == membership.key_pkcs8;
+            row.purposes.remove(&MembershipPurpose::Questions);
+            row.purposes.remove(&MembershipPurpose::RequestsAsk);
+            if row.purposes.is_empty() {
+                tx.execute("DELETE FROM relay_membership WHERE team_id = ?1", [team])
+            } else {
+                tx.execute(
+                    "UPDATE relay_membership SET purposes = ?1 WHERE team_id = ?2",
+                    (purposes_json(&row.purposes), team),
+                )
+            }
+            .map_err(storage)?;
+        }
+        if !held || key_removed(&tx, &membership.public_key)? {
+            return Err(err(VaultErrorKind::InvalidInput));
+        }
         insert_membership(&tx, membership)?;
         tx.commit().map_err(storage)
     }

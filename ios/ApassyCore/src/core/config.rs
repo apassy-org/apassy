@@ -43,6 +43,27 @@ pub struct VaultEntry {
 }
 
 impl VaultEntry {
+    /// A vault that is only on this iPhone, added now.
+    pub fn local(id: String, name: &str) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            sync_source: None,
+            relay_url: None,
+            team_id: None,
+            device_id: None,
+            added_at: super::now() as i64,
+            pin: None,
+            alt: Vec::new(),
+            node_name: None,
+        }
+    }
+
+    /// No relay and no iCloud file: this iPhone has the only copy that Apassy knows.
+    pub fn is_only_copy(&self) -> bool {
+        self.sync_source.is_none() && self.relay_url.is_none()
+    }
+
     pub fn is_icloud(&self) -> bool {
         self.sync_source.as_deref() == Some("icloud")
     }
@@ -115,10 +136,20 @@ impl PhoneList {
         Ok(list)
     }
 
-    /// Write the list: a private temporary file, then a rename.
+    /// Write the list: a private temporary file, then a rename. An error can also come after
+    /// the rename; a caller that deletes something after an error uses [`Self::commit`].
     pub fn save(&self, data_dir: &Path) -> CoreResult<()> {
+        match self.commit(data_dir)? {
+            Written::Durable => Ok(()),
+            Written::Unsure => Err(CoreError::io()),
+        }
+    }
+
+    /// Write the list, and say whether the new list is in place. An error means that the old
+    /// list is still there.
+    pub fn commit(&self, data_dir: &Path) -> CoreResult<Written> {
         let text = serde_json::to_vec_pretty(self).map_err(|_| CoreError::io())?;
-        write_private(data_dir, LIST_FILE, &text)
+        replace_private(data_dir, LIST_FILE, &text)
     }
 
     pub fn get(&self, id: &str) -> Option<&VaultEntry> {
@@ -147,8 +178,18 @@ impl PhoneList {
     }
 }
 
-/// Write `name` in `data_dir`: a private temporary file, then a rename.
-pub fn write_private(data_dir: &Path, name: &str, text: &[u8]) -> CoreResult<()> {
+/// A file that [`replace_private`] put in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Durable,
+    /// The new file has its name, but the folder did not confirm it: a power loss can bring
+    /// the earlier file back.
+    Unsure,
+}
+
+/// Write `name` in `data_dir`: a private temporary file, then a rename. An error means that
+/// the earlier file is still in place.
+pub fn replace_private(data_dir: &Path, name: &str, text: &[u8]) -> CoreResult<Written> {
     let temp = data_dir.join(format!(".{name}.tmp"));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -161,7 +202,23 @@ pub fn write_private(data_dir: &Path, name: &str, text: &[u8]) -> CoreResult<()>
         .and_then(|()| file.sync_all())
         .map_err(|_| CoreError::io())?;
     fs::rename(&temp, data_dir.join(name)).map_err(|_| CoreError::io())?;
-    fs::File::open(data_dir)
+    Ok(match sync_dir(data_dir) {
+        Ok(()) => Written::Durable,
+        Err(_) => Written::Unsure,
+    })
+}
+
+/// [`replace_private`] for a caller that needs a durable file.
+pub fn write_private(data_dir: &Path, name: &str, text: &[u8]) -> CoreResult<()> {
+    match replace_private(data_dir, name, text)? {
+        Written::Durable => Ok(()),
+        Written::Unsure => Err(CoreError::io()),
+    }
+}
+
+/// Make the names in `dir` durable.
+pub fn sync_dir(dir: &Path) -> CoreResult<()> {
+    fs::File::open(dir)
         .and_then(|dir| dir.sync_all())
         .map_err(|_| CoreError::io())
 }

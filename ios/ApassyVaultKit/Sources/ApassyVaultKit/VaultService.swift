@@ -33,6 +33,10 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case busy
         case tooLarge = "too_large"
         case io
+        /// This iPhone has the only copy of the vault: only `deleteOnlyCopy` removes it.
+        case onlyCopy = "only_copy"
+        /// Another file has the name of a first iCloud copy. The transfer takes the next name.
+        case occupied
         case `internal`
         /// The owner cancelled Face ID or the passphrase sheet (app side, not the core).
         case cancelled
@@ -91,11 +95,20 @@ public struct VaultError: Error, Sendable, Equatable, LocalizedError {
         case credentialUnavailable = "credential_unavailable"
         /// A value is too long for the relay: paste it on the asking Mac.
         case credentialTooLong = "credential_too_long"
+        /// The declaration request ended or changed (ADR 0053).
+        case declarationUnavailable = "declaration_unavailable"
         // The Apple Watch (section 5.13, ADR 0039).
         /// The watch holds a vault already: forget it first.
         case alreadyConnected = "already_connected"
         /// The Mac that confirmed the watch wrote no answer key for it: update Apassy on the Mac.
         case macUpdateNeeded = "mac_update_needed"
+        // Requests through Apassy Connect (section 5.17).
+        /// A Mac did not allow the device yet, or the allowance did not sync yet.
+        case notReady = "not_ready"
+        /// This iPhone is on no Connect account.
+        case connectNoAccount = "connect_no_account"
+        /// The requests of the vault are not on here.
+        case notEnabled = "not_enabled"
     }
 
     public var code: Code
@@ -134,12 +147,22 @@ public protocol VaultService: Sendable {
     func checkPassphrase(_ passphrase: String) async throws -> Bool
     func createLocalVault(name: String, passphrase: String) async throws -> VaultEntry
     /// Returns whether this iPhone left the relay team.
+    /// `onlyCopy` for a vault that is only on this iPhone, also with `force`.
     func removeVault(id: String, force: Bool) async throws -> Bool
+    /// Delete a vault that is only on this iPhone, for good. The app asks the owner first.
+    func deleteOnlyCopy(id: String) async throws
 
     /// Open an encrypted vault from iCloud Drive. Keep the selected file in iCloud Drive.
     func openICloudVault(url: URL, name: String, passphrase: String) async throws -> VaultEntry
     /// Connect an unlocked vault to its iCloud file after an identity check.
     func reconnectICloudVault(url: URL, vaultID: String) async throws
+    /// Make the first iCloud file of the selected, unlocked vault that is only on this iPhone.
+    /// It is a new file in `folder`; no file there is ever replaced by another vault. Nil: the
+    /// folder of an earlier try that did not finish. A failure leaves the vault as it was.
+    func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus
+    /// Whether an earlier `saveToICloudDrive` of the vault did not finish, so it can go on
+    /// without another choice of the folder.
+    func hasUnfinishedICloudSave(vaultID: String) async -> Bool
 
     // Several open vaults (`MultiVault.swift`). The app only. An item ID is a number of its vault,
     // so with more than one open vault every item call goes through `bound(to:)`.
@@ -244,6 +267,18 @@ public protocol VaultService: Sendable {
     ) async throws -> SentCredentialAnswer
     /// Drop every prepared credential answer with its values.
     func credentialRequestCancelPrepared() async
+    /// The declaration requests of agents on the Macs of each vault (ADR 0053), verified by the
+    /// core. The app only.
+    func declarationRequestsList() async throws -> DeclarationRequestsSnapshot
+    func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice)
+        async throws -> DeclarationPrepared
+    /// Send the prepared answer: an approval with the Face ID signature of the answer key, a
+    /// denial without one (the core signs it with the relay key).
+    func declarationRequestAnswer(
+        _ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared,
+        signature: Data?
+    ) async throws
+    func declarationRequestCancelPrepared() async
     /// Make the questions context of `vaultID` without selecting it (a vault that is not open
     /// after `resume`, or after the app started): the core opens the vault, reads what its
     /// questions need, and closes it again. Returns the status of its questions team
@@ -263,6 +298,13 @@ public protocol VaultService: Sendable {
     func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?) async throws -> PreparedAnswer
     func questionAnswer(qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?)
         async throws -> SentAnswer
+    /// The same for the question of the Mac behind `teamID` (`RemoteQuestion.teamID`). Nil: the core
+    /// refuses a qid that two Macs of the vault have; it never chooses one.
+    func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?, teamID: String?) async throws
+        -> PreparedAnswer
+    func questionAnswer(
+        qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?, teamID: String?
+    ) async throws -> SentAnswer
     /// Check that the vault row of this iPhone has this Secure Enclave answer key (X9.63). It writes
     /// nothing: the Mac that confirmed the join writes the row.
     func answerKeyRegister(publicKey: Data) async throws -> AnswerKeyRegistration
@@ -373,6 +415,19 @@ public extension VaultService {
         throw VaultError(.unsupported, "Answer this request on the Mac.")
     }
     func credentialRequestCancelPrepared() async {}
+    func declarationRequestsList() async throws -> DeclarationRequestsSnapshot { .empty }
+    func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice)
+        async throws -> DeclarationPrepared
+    {
+        throw VaultError(.unsupported, "Set the declaration on the Mac.")
+    }
+    func declarationRequestAnswer(
+        _ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared,
+        signature: Data?
+    ) async throws {
+        throw VaultError(.unsupported, "Set the declaration on the Mac.")
+    }
+    func declarationRequestCancelPrepared() async {}
     func requestHistory() async throws -> RequestHistorySnapshot {
         throw VaultError(.notAllowed, "Update Apassy to view saved request history.")
     }
@@ -388,6 +443,16 @@ public extension VaultService {
     func reconnectICloudVault(url: URL, vaultID: String) async throws {
         throw VaultError(.notAllowed, "This service cannot connect an iCloud vault.")
     }
+
+    func deleteOnlyCopy(id: String) async throws {
+        throw VaultError(.notAllowed, "This service cannot delete this vault.")
+    }
+
+    func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus {
+        throw VaultError(.notAllowed, "This service cannot save to iCloud Drive.")
+    }
+
+    func hasUnfinishedICloudSave(vaultID: String) async -> Bool { false }
 
     func identitySet() async throws -> IdentitySet {
         IdentitySet(passwords: try await credentialIdentities(), passkeys: [], codes: [])

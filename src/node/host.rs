@@ -40,12 +40,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::backend::{
-    CreatedAgent, NewCloudAgent, NodeAgentId, NodeError, NodeRunId, NodeSecret, NodeTeamId,
-    PendingConnect, PendingRun, RunStatus, RunningNode, TokenIssue,
+    ConnectDecision, CreatedAgent, NewCloudAgent, NodeAgentId, NodeError, NodeRunId, NodeSecret,
+    NodeTeamId, PendingConnect, PendingRun, RunStatus, RunningNode, TokenIssue,
 };
 use super::catalog::{self, Checked};
 use crate::broker::decide::BrokerContext;
 use crate::broker::{CloudContext, CloudDecision, CloudRequest, SharedVault, evaluate_cloud};
+use crate::questions::ConnectAuthority;
 use crate::vault::{ActivityDecision, EnvDelivery, NewActivity, NewCloudRun, Vault, format_utc};
 
 /// The longest wait for pending runs. The wait holds the node, and a stop waits for it
@@ -68,9 +69,31 @@ pub(super) const RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// A retry mark of a run that the node no longer gives is dropped after this time (the
 /// relay times a run out after 300 s).
 const RETRY_FORGET: Duration = Duration::from_secs(600);
-/// The error code of [`Shared::add_agent`] when the vault did not take the agent: the
+/// The error code of [`Shared::make_agent`] when the vault did not take the agent: the
 /// node agent is revoked again.
 pub(super) const AGENT_NOT_SAVED: &str = "agent_not_saved";
+
+fn vault_locked() -> NodeError {
+    NodeError::new("vault_locked", "The vault is locked.")
+}
+
+fn agent_not_saved() -> NodeError {
+    NodeError::new(
+        AGENT_NOT_SAVED,
+        "The remote agent cannot be saved in the vault. Nothing was made.",
+    )
+}
+
+/// What must hold while [`Shared::make_agent`] makes an agent.
+struct Fence<'a> {
+    /// Asked with the vault locked, the last time right before the save.
+    current: &'a dyn Fn(&Vault) -> bool,
+    /// The error when it does not hold before the node agent is made.
+    ended: fn() -> NodeError,
+    /// The error when it does not hold at the save.
+    unsaved: fn() -> NodeError,
+}
+
 /// The refusal code of the broker for a second question of one agent.
 const QUESTION_WAITING: &str = "question_waiting";
 
@@ -325,44 +348,129 @@ impl Shared {
         Ok(mirror)
     }
 
-    /// Make a remote agent with no item in the node and in the vault: an agent of the
-    /// MCP authorization flow (`TokenIssue::Later`, with the OAuth `client_id` of its
-    /// connect request) or of the command line (`TokenIssue::Now`, no client). A name
-    /// that another active agent has gets a number ("Grok Bot 2"). The catalog state is
-    /// held from the mirror to the save, so the periodic refresh does not send an item
-    /// list for the agent in between. A failed save revokes the node agent. Returns the
-    /// vault agent, its name, and the node agent with its token.
-    pub(super) fn add_agent(
-        &self,
-        name: &str,
-        token: TokenIssue,
-        client_id: Option<&str>,
-    ) -> Result<(u64, String, CreatedAgent), NodeError> {
-        self.add_agent_fenced(name, token, client_id, None, false, || true)
-    }
-
+    /// Make a remote agent with no item in the node and in the vault, for the command line
+    /// (`TokenIssue::Now`), while `live` holds and the vault session is `epoch`. See
+    /// [`Shared::make_agent`].
     pub(super) fn add_agent_fenced(
         &self,
         name: &str,
         token: TokenIssue,
-        client_id: Option<&str>,
-        epoch: Option<[u8; 32]>,
+        epoch: [u8; 32],
         track_cli: bool,
         live: impl Fn() -> bool,
     ) -> Result<(u64, String, CreatedAgent), NodeError> {
-        let current = |vault: &Vault| epoch.is_none_or(|epoch| vault.epoch() == epoch) && live();
+        self.make_agent(
+            name,
+            token,
+            None,
+            &Fence {
+                current: &|vault: &Vault| vault.epoch() == epoch && live(),
+                ended: super::remote_request_ended,
+                unsaved: agent_not_saved,
+            },
+            |_, created, agent| {
+                if track_cli {
+                    lock(&self.pending_cli).insert(agent, created.agent_id);
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Make the remote agent of the connect request `connect` (the MCP authorization flow:
+    /// no token, the OAuth client of the request) and allow the request for it. With
+    /// `authority`, the answer of another device: it must still hold when the vault saves the
+    /// agent and the node decides. See [`Shared::make_agent`].
+    pub(super) fn allow_connect(
+        &self,
+        connect: &PendingConnect,
+        name: &str,
+        authority: Option<&ConnectAuthority>,
+    ) -> Result<(u64, String), NodeError> {
+        let current = |vault: &Vault| authority.is_none_or(|authority| authority.holds(vault));
+        type FenceError = fn() -> NodeError;
+        let (ended, unsaved): (FenceError, FenceError) = match authority {
+            Some(_) => (super::connect_answer_ended, super::connect_answer_ended),
+            None => (vault_locked, agent_not_saved),
+        };
+        let fence = Fence {
+            current: &current,
+            ended,
+            unsaved,
+        };
+        let (agent, name, _) = self.make_agent(
+            name,
+            TokenIssue::Later,
+            Some(&connect.client_id),
+            &fence,
+            |node, created, _| {
+                node.decide_connect(
+                    &connect.id,
+                    ConnectDecision::Allow {
+                        team: self.team.clone(),
+                        agent: created.agent_id,
+                    },
+                )
+            },
+        )?;
+        Ok((agent, name))
+    }
+
+    /// Deny the connect request `id` on the node. With `authority`, the answer of another
+    /// device: the vault stays locked from its check until the node decided. Without it, the
+    /// owner on this Mac: that needs no open vault.
+    pub(super) fn deny_connect(
+        &self,
+        id: &str,
+        authority: Option<&ConnectAuthority>,
+    ) -> Result<(), NodeError> {
+        self.with_node(|node| {
+            let deny = || node.decide_connect(id, ConnectDecision::Deny);
+            match authority {
+                None => deny(),
+                Some(authority) => self
+                    .with_vault(|vault| authority.holds(vault).then(deny))
+                    .flatten()
+                    .unwrap_or_else(|| Err(super::connect_answer_ended())),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(NodeError::new(
+                "node_stopped",
+                "Remote access is not running.",
+            ))
+        })
+    }
+
+    /// Make a remote agent with no item in the node, then in the vault. A name that another
+    /// active agent has gets a number ("Grok Bot 2"). The catalog state is held from the
+    /// mirror to the save, so the periodic refresh does not send an item list for the agent
+    /// in between. Returns the vault agent, its name, and the node agent with its token.
+    ///
+    /// The last check of `fence`, the save, and `finish` run under one lock of the vault (the
+    /// lock order: node, catalog, vault): the session and the trusted devices cannot change
+    /// between them. `finish` may only call the node, which is in this process and never
+    /// takes the vault. When one of the three fails, both agents are revoked again.
+    fn make_agent(
+        &self,
+        name: &str,
+        token: TokenIssue,
+        client_id: Option<&str>,
+        fence: &Fence<'_>,
+        finish: impl FnOnce(&dyn RunningNode, &CreatedAgent, u64) -> Result<(), NodeError>,
+    ) -> Result<(u64, String, CreatedAgent), NodeError> {
         let guard = self.node.read().unwrap_or_else(PoisonError::into_inner);
         let node: &dyn RunningNode = guard
             .as_deref()
             .ok_or_else(|| NodeError::new("node_stopped", "The node is not running."))?;
         let mut state = lock(&self.catalog);
-        if epoch.is_some() && self.with_vault(|vault| current(vault)) != Some(true) {
-            return Err(super::remote_request_ended());
+        if self.with_vault(|vault| (fence.current)(vault)) != Some(true) {
+            return Err((fence.ended)());
         }
         self.refresh_with(node, &mut state, &[])?;
         let name = self
             .with_vault(|vault| {
-                current(vault).then(|| {
+                (fence.current)(vault).then(|| {
                     let taken: Vec<String> = vault
                         .list_agents()
                         .unwrap_or_default()
@@ -374,13 +482,7 @@ impl Shared {
                 })
             })
             .flatten()
-            .ok_or_else(|| match epoch {
-                Some(_) => super::remote_request_ended(),
-                None => NodeError::new("vault_locked", "The vault is locked."),
-            })?;
-        if !live() {
-            return Err(super::remote_request_ended());
-        }
+            .ok_or_else(fence.ended)?;
         let created = node.create_agent(
             &self.team,
             &NewCloudAgent {
@@ -394,33 +496,39 @@ impl Shared {
             // The node refreshes the tokens of the flow: the vault keeps no end.
             TokenIssue::Later => super::NO_TOKEN_EXPIRY,
         };
+        let mut undone = None;
         let saved = self
             .with_vault(|vault| {
-                current(vault).then(|| {
-                    vault
-                        .add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
-                        .inspect(|agent| {
-                            if track_cli {
-                                lock(&self.pending_cli).insert(*agent, created.agent_id);
-                            }
-                        })
-                })
+                if !(fence.current)(vault) {
+                    return Err((fence.unsaved)());
+                }
+                let agent = vault
+                    .add_remote_agent(&name, created.agent_id.0, expires_at, client_id)
+                    .map_err(|_| agent_not_saved())?;
+                finish(node, &created, agent).inspect_err(|_| {
+                    // A node link that stays is a pending revocation of the next refresh.
+                    let _ = vault.revoke_agent(agent);
+                    undone = Some(agent);
+                })?;
+                Ok(agent)
             })
-            .flatten();
+            .unwrap_or_else(|| Err((fence.unsaved)()));
         match saved {
-            Some(Ok(agent_id)) => {
+            Ok(agent_id) => {
                 state.lists.insert(created.agent_id, Vec::new());
                 Ok((agent_id, name, created))
             }
-            _ => {
+            Err(failure) => {
                 let created_id = created.agent_id;
                 drop(created);
-                let _ = node.revoke_agent(&self.team, created_id);
+                let revoked = node.revoke_agent(&self.team, created_id);
+                if let Some(agent) = undone
+                    && (revoked.is_ok() || revoked.is_err_and(|error| error.code == "not_found"))
+                {
+                    self.with_vault(|vault| vault.forget_cloud_agent(agent));
+                }
                 let _ = self.refresh_with(node, &mut state, &[]);
-                Err(NodeError::new(
-                    AGENT_NOT_SAVED,
-                    "The remote agent cannot be saved in the vault. Nothing was made.",
-                ))
+                Err(failure)
             }
         }
     }

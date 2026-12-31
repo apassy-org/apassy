@@ -15,11 +15,11 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::envelope::{Sealed, VERSION, valid_qid};
-use crate::sync::relay::{ApiError, sync_error};
+use crate::sync::relay::{ApiError, call, json_request, sync_error};
 use crate::sync::relay_http::Cancel;
 use crate::sync::{
     LinkCode, PendingLink, RelayCallError, RelayMember, RelayRefusal, SyncError, decode_b64u,
-    link_code_team, safety_words,
+    encode_b64u, link_code_team, safety_words,
 };
 use crate::vault::{RelayMembership, VaultErrorKind};
 
@@ -693,6 +693,52 @@ impl QuestionsClient {
         self.device_call("POST", &path, Some(&serde_json::json!({"safety": safety})))
     }
 
+    /// Add the device with the key `public_key` to the team without a code on that device
+    /// (connect-requests-v1 section 5): this Mac makes a link and redeems it itself for that
+    /// key, then confirms exactly the link of that key. A device that is in the team already
+    /// keeps its number, so a repeated call adds nothing. The caller checked the owner for
+    /// this key, and that the device holds it. Returns the device number.
+    pub fn enroll_key(&self, device_name: &str, public_key: &[u8]) -> Result<u64, SyncError> {
+        #[derive(Deserialize)]
+        struct Live {
+            id: u64,
+            public_key: String,
+        }
+        #[derive(Deserialize)]
+        struct Asked {
+            id: u64,
+        }
+        let live: Vec<Live> = self.device_call("GET", "/v1/devices", None)?;
+        if let Some(device) = live
+            .iter()
+            .find(|device| decode_b64u(&device.public_key).as_deref() == Some(public_key))
+        {
+            return Ok(device.id);
+        }
+        let code = self.create_link()?;
+        let key = encode_b64u(public_key);
+        let asked: Asked = call(
+            self.member.url(),
+            &json_request(
+                "POST",
+                "/v1/devices/link",
+                None,
+                &serde_json::json!({
+                    "code": code.code.as_str(),
+                    "device_name": device_name,
+                    "public_key": key,
+                }),
+            ),
+        )
+        .map_err(sync_error)?;
+        let link = self
+            .pending_links(Some(&code))?
+            .into_iter()
+            .find(|link| link.id == asked.id && link.public_key == public_key)
+            .ok_or(SyncError::Relay(RelayRefusal::Conflict))?;
+        self.confirm_link(&link).map(|device| device.id)
+    }
+
     /// `POST /v1/devices/links/{id}/refuse`.
     pub fn refuse_link(&self, link_id: u64) -> Result<(), SyncError> {
         let path = format!("/v1/devices/links/{link_id}/refuse");
@@ -703,6 +749,24 @@ impl QuestionsClient {
     /// `GET /v1/devices`: the live devices of the team.
     pub fn devices(&self) -> Result<Vec<TeamDevice>, SyncError> {
         self.device_call("GET", "/v1/devices", None)
+    }
+
+    /// The live devices of the team with their relay keys: number and key. A device without a
+    /// readable key makes the whole list unreadable, so nothing is concluded from a part of it.
+    pub fn device_keys(&self) -> Result<Vec<(u64, Vec<u8>)>, SyncError> {
+        #[derive(Deserialize)]
+        struct Live {
+            id: u64,
+            public_key: String,
+        }
+        let live: Vec<Live> = self.device_call("GET", "/v1/devices", None)?;
+        live.into_iter()
+            .map(|device| {
+                decode_b64u(&device.public_key)
+                    .map(|key| (device.id, key))
+                    .ok_or(SyncError::RelayUnreachable)
+            })
+            .collect()
     }
 
     /// `DELETE /v1/devices/{id}`: revoke a device of the team (relay-sync-v1 section 9),

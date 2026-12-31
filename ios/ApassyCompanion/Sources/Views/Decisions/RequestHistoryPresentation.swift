@@ -74,8 +74,8 @@ enum RequestHistoryItem: Identifiable, Sendable {
 
     var key: RequestKey {
         switch self {
-        case .question(let entry): RequestKey(vaultID: entry.vaultID, qid: entry.qid)
-        case .access(let row): RequestKey(vaultID: row.vault_id, qid: row.card.qid)
+        case .question(let entry): RequestKey(vaultID: entry.vaultID, qid: entry.qid, teamID: entry.teamID)
+        case .access(let row): RequestKey(vaultID: row.vault_id, qid: row.card.qid, teamID: row.queueTeam)
         }
     }
 

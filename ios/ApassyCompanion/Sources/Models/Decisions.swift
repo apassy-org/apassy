@@ -155,13 +155,15 @@ enum Decisions {
     }
 
     /// The number on the Decisions tab: the rows of Waiting (a run that a question shows counts
-    /// once), the requests of the Mac, and the open credential requests (ADR 0049).
+    /// once), the requests of the Mac, and the open credential
+    /// requests (ADR 0049) and declaration requests (ADR 0053).
     @MainActor
     static func badge(
-        questions: [RemoteQuestion], session: SessionModel?, credentialRequests: Int = 0, now: Date
+        questions: [RemoteQuestion], session: SessionModel?, credentialRequests: Int = 0,
+        declarationRequests: Int = 0, now: Date
     ) -> Int {
         waiting(questions: questions, session: session, now: now).count + (session?.accessRequests.count ?? 0)
-            + credentialRequests
+            + credentialRequests + declarationRequests
     }
 
     /// Whether `question` is the same run as `run`: the asking Mac sends each waiting run to the
@@ -192,8 +194,11 @@ enum Decisions {
 
 extension Decisions {
     /// The one quiet line in Requests for a vault whose requests do not come through the relay.
-    static func wifiOnlyLine(vault name: String) -> String {
-        "Requests from \(name) reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac."
+    /// `managed`: a vault of the Apassy Connect account, which this iPhone turns on itself.
+    static func wifiOnlyLine(vault name: String, managed: Bool = false) -> String {
+        managed
+            ? "Requests of \(name) are not on for this iPhone. Turn them on in Settings › Devices."
+            : "Requests from \(name) reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac."
     }
 
     /// The vaults of `entries` (in their order, each once) whose requests do not come through the

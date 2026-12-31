@@ -1,0 +1,31 @@
+{
+  "connect_vaults": {
+    "request": {"op": "connect_vaults"},
+    "response": {"ok": true, "result": {"signed_in": true, "vaults": [
+      {"team_id": "t_7k2m5q4x3c", "vault_id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Personal", "state": "ready"},
+      {"team_id": "t_7k2m5q4x3d", "vault_id": "5f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Home", "state": "here"},
+      {"team_id": "t_7k2m5q4x3e", "vault_id": "6f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Work", "state": "waiting"},
+      {"team_id": "t_7k2m5q4x3f", "vault_id": "7f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Family", "state": "shared"}
+    ]}}
+  },
+  "connect_vaults_signed_out": {
+    "request": {"op": "connect_vaults"},
+    "response": {"ok": true, "result": {"signed_in": false, "vaults": []}}
+  },
+  "connect_vault_download": {
+    "request": {"op": "connect_vault_download", "team_id": "t_7k2m5q4x3c"},
+    "response": {"ok": true, "result": {"team_id": "t_7k2m5q4x3c", "vault_id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Personal"}}
+  },
+  "connect_vault_open_wrong_passphrase": {
+    "request": {"op": "connect_vault_open", "team_id": "t_7k2m5q4x3c", "passphrase": "synthetic-wrong-pass"},
+    "response": {"ok": false, "error": {"code": "wrong_passphrase", "message": "The passphrase does not open this vault."}}
+  },
+  "connect_vault_open": {
+    "request": {"op": "connect_vault_open", "team_id": "t_7k2m5q4x3c", "passphrase": "synthetic-connect-pass"},
+    "response": {"ok": true, "result": {"vault": {"id": "4f1c0a2b9d8e7f6a5b4c3d2e1f0a9b8c", "name": "Personal", "sync_source": "connect", "relay_url": "https://connect.example.test", "team_id": null, "device_id": null, "added_at": 1791200000}, "unlocked": true}}
+  },
+  "connect_vault_cancel": {
+    "request": {"op": "connect_vault_cancel"},
+    "response": {"ok": true, "result": {}}
+  }
+}

@@ -129,4 +129,35 @@ struct DeviceRouteTests {
             DeviceRoute.unreachableLine(two, connect: dial(.notOnConnect))
                 == "Apassy Connect does not reach Mac mini and MacBook Pro now. Turn on Tailscale.")
     }
+
+    @Test("a vault of the Apassy Connect account names no relay and no Tailscale")
+    func managedTexts() {
+        let nodes = [UnreachableNode(id: "a", vaultName: "a", nodeName: "Mac mini")]
+        var texts = ConnectDialState.allTested.compactMap {
+            DeviceRoute.unreachableLine(nodes, connect: ConnectStatus(state: .account, dialState: $0), managed: true)
+        }
+        #expect(texts.count == ConnectDialState.allTested.count)
+        #expect(
+            DeviceRoute.unreachableLine(nodes, connect: nil, managed: true)
+                == "Mac mini does not answer. Open Apassy there.")
+        let copy = SyncCopyText(managed: true)
+        texts += [copy.title, copy.use, copy.stale, copy.forked, copy.place, ConnectDevicesText.footer]
+        texts += [DevicesFooter.text(wifiPaired: true, managed: true), Decisions.wifiOnlyLine(vault: "Personal", managed: true)]
+        for error in ["relay_unreachable", "feed_unavailable", "feed_rate"] {
+            let vault = FeedVault(vaultID: "v", vaultName: "Personal", teamID: "t", error: error, relayEnded: false, macs: [])
+            texts += [AgentsText.vaultProblem(vault, managed: true) ?? "relay"]
+        }
+        for text in texts {
+            #expect(!text.localizedCaseInsensitiveContains("relay"), "\(text)")
+            #expect(!text.contains("Tailscale"), "\(text)")
+        }
+        // The self-hosted texts stay.
+        #expect(SyncCopyText(managed: false).use == "Use the relay copy")
+    }
+}
+
+private extension ConnectDialState {
+    static let allTested: [ConnectDialState] = [
+        .unused, .connected, .macOffline, .notOnConnect, .limit, .unreachable, .refused, .unknown,
+    ]
 }

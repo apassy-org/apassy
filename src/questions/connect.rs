@@ -19,6 +19,7 @@
 //! The run questions of the poster and the reader are not touched: run cards stay card v1.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -30,10 +31,15 @@ use super::envelope::{
     SettleOutcome, TO_MEMBER, VERSION, answer_aad, card_aad, connect_answer_string,
     is_connect_card, new_qid, settle_aad,
 };
-use super::worker::{Active, Shared, UNSUPPORTED, lock, unix_now};
+use super::worker::{
+    Active, NO_LONGER_ANSWERS, Shared, UNSUPPORTED, answering_in, lock, still_answers, unix_now,
+};
 use crate::companion::crypto::verify_ecdsa;
+use crate::relay::membership::questions_membership;
 use crate::sync::decode_b64u;
-use crate::vault::{ActivityDecision, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind};
+use crate::vault::{
+    ActivityDecision, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind, Vault,
+};
 
 /// An answer counts only when its `time` is within this many seconds of this Mac's clock,
 /// both ways (section 12.4).
@@ -127,6 +133,50 @@ pub struct ConnectAnswer {
     pub time: u64,
 }
 
+/// What must still be true when a verified answer takes effect: the vault session that read
+/// it, its questions team, and its device as the lane verified it. The node calls
+/// [`ConnectAuthority::holds`] with the vault locked, and keeps that lock until its decision
+/// is made: an Off, a removal, or a lock comes before the decision and refuses it, or after.
+#[derive(Debug, Clone)]
+pub struct ConnectAuthority {
+    team_id: String,
+    path: PathBuf,
+    epoch: [u8; 32],
+    device: TrustedDevice,
+}
+
+impl ConnectAuthority {
+    /// Whether the answer still counts for `vault`: the same unlocked session, the same
+    /// questions team, and a live device with its requests on and the same kind, keys, and
+    /// number (connect-requests-v1 section 9). A read error is a no.
+    pub fn holds(&self, vault: &Vault) -> bool {
+        !vault.is_locked()
+            && vault.path() == self.path
+            && vault.epoch() == self.epoch
+            && questions_membership(vault)
+                .ok()
+                .flatten()
+                .is_some_and(|membership| membership.team_id == self.team_id)
+            && still_answers(vault, &self.team_id, &self.device)
+    }
+
+    /// The name of the device that answered.
+    pub fn device_name(&self) -> &str {
+        &self.device.name
+    }
+
+    /// The authority of the live device `uuid` in `vault` as it is now.
+    #[cfg(test)]
+    pub(crate) fn for_test(vault: &Vault, team_id: &str, uuid: &str) -> Self {
+        Self {
+            team_id: team_id.to_owned(),
+            path: vault.path().to_path_buf(),
+            epoch: vault.epoch(),
+            device: vault.trusted_device(uuid).unwrap().unwrap(),
+        }
+    }
+}
+
 /// What the node did with a verified answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectApplied {
@@ -136,6 +186,9 @@ pub enum ConnectApplied {
     /// The connect request no longer waits (decided on this Mac, expired, or gone): the
     /// lane reads no more answers and settles when [`ConnectEnd`] comes, or at the expiry.
     NotPending,
+    /// The [`ConnectAuthority`] of the answer did not hold any more. Nothing was decided: the
+    /// request still waits, and the lane reads the next answer.
+    Refused,
 }
 
 /// How a connect request ended on this Mac.
@@ -150,8 +203,10 @@ pub enum ConnectEnd {
     Withdrawn,
 }
 
-/// The handler of the verified answers: the node decides the connect request.
-pub type ConnectAnswerHandler = Arc<dyn Fn(&ConnectAnswer) -> ConnectApplied + Send + Sync>;
+/// The handler of the verified answers: the node decides the connect request, and only while
+/// the authority holds.
+pub type ConnectAnswerHandler =
+    Arc<dyn Fn(&ConnectAnswer, &ConnectAuthority) -> ConnectApplied + Send + Sync>;
 
 /// The connect requests that the node gave the lane, and how each ended.
 #[derive(Default)]
@@ -569,6 +624,44 @@ impl Shared {
         }
     }
 
+    /// Give a verified answer to the node. `None`: its device may not answer any more
+    /// (connect-requests-v1 section 9), or the vault locked, and the node decided nothing.
+    ///
+    /// The check here only spares the node an answer that is already dead. The handler takes
+    /// the vault itself, so the vault is not locked across the two: the check that counts is
+    /// [`ConnectAuthority::holds`], which the node makes in the step that decides.
+    fn hand_over(&self, active: &Active, id: &str, verified: &Verified) -> Option<ConnectApplied> {
+        let handler = lock(&self.connects).handler.clone();
+        {
+            let mut guard = lock(&self.vault);
+            let vault = Self::vault_of(&mut guard, active)?;
+            if !still_answers(vault, &active.team_id, &verified.device) {
+                return None;
+            }
+        }
+        let decision = match verified.choice {
+            ConnectChoice::Allow => ConnectDecision::Allow,
+            ConnectChoice::Deny => ConnectDecision::Deny,
+        };
+        let answer = ConnectAnswer {
+            id: id.to_owned(),
+            decision,
+            device_uuid: verified.device.uuid.clone(),
+            device_name: verified.device.name.clone(),
+            time: verified.time,
+        };
+        let authority = ConnectAuthority {
+            team_id: active.team_id.clone(),
+            path: active.path.clone(),
+            epoch: active.epoch,
+            device: verified.device.clone(),
+        };
+        let applied = handler.map_or(ConnectApplied::NotPending, |handler| {
+            handler(&answer, &authority)
+        });
+        (applied != ConnectApplied::Refused).then_some(applied)
+    }
+
     /// Read and check the new answers of the connect card `id`. True when the question
     /// settled.
     fn read_connect(
@@ -595,7 +688,7 @@ impl Shared {
         let devices = {
             let mut guard = lock(&self.vault);
             match Self::vault_of(&mut guard, active) {
-                Some(vault) => vault.trusted_devices().unwrap_or_default(),
+                Some(vault) => answering_in(vault, active).unwrap_or_default(),
                 None => return false,
             }
         };
@@ -632,21 +725,18 @@ impl Shared {
                 }
             };
             // The first valid answer goes to the node, once: no later answer is read.
-            attempt.done_reading = true;
-            let handler = lock(&self.connects).handler.clone();
-            let decision = match verified.choice {
-                ConnectChoice::Allow => ConnectDecision::Allow,
-                ConnectChoice::Deny => ConnectDecision::Deny,
+            let Some(applied) = self.hand_over(active, id, &verified) else {
+                self.connect_activity(
+                    active,
+                    &client_name,
+                    &format!(
+                        "An answer from {} did not count: {NO_LONGER_ANSWERS}.",
+                        verified.device.name
+                    ),
+                );
+                continue;
             };
-            let applied = handler.map_or(ConnectApplied::NotPending, |handler| {
-                handler(&ConnectAnswer {
-                    id: id.to_owned(),
-                    decision,
-                    device_uuid: verified.device.uuid.clone(),
-                    device_name: verified.device.name.clone(),
-                    time: verified.time,
-                })
-            });
+            attempt.done_reading = true;
             return match applied {
                 ConnectApplied::Applied => {
                     let outcome = match verified.choice {
@@ -665,7 +755,8 @@ impl Shared {
                     );
                     true
                 }
-                ConnectApplied::NotPending => {
+                // `hand_over` gives no `Refused`.
+                ConnectApplied::NotPending | ConnectApplied::Refused => {
                     attempt.not_pending = true;
                     false
                 }
@@ -975,5 +1066,113 @@ mod tests {
         host.id = "cr_4".to_owned();
         host.redirect_host = Some("grok example".to_owned());
         assert_eq!(lane.post(host), Err(ConnectPostError::Invalid));
+    }
+
+    /// Off refuses a connect answer when the Mac reads it, and again just before the node gets
+    /// it (connect-requests-v1 section 9). This is so for a Deny too.
+    #[test]
+    fn the_node_gets_no_answer_of_an_iphone_that_is_off() {
+        use super::super::worker::test_session::Session;
+        use std::sync::Mutex;
+
+        let session = Session::new();
+        let device = session.device(TrustedDeviceKind::Iphone, 3);
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&taken);
+        lock(&session.shared.connects).handler = Some(Arc::new(
+            move |answer: &ConnectAnswer, _: &ConnectAuthority| {
+                seen.lock().unwrap().push(answer.decision);
+                ConnectApplied::Applied
+            },
+        ));
+        let verified = |choice| Verified {
+            choice,
+            device: device.row.clone(),
+            time: NOW,
+        };
+        let phone = Phone {
+            row: device.row.clone(),
+            relay: DeviceKey::from_pkcs8(device.relay.pkcs8().unwrap().clone()).unwrap(),
+            answer: DeviceKey::from_pkcs8(device.answer.pkcs8().unwrap().clone()).unwrap(),
+        };
+        let answers = [
+            (ConnectChoice::Allow, &phone.answer),
+            (ConnectChoice::Deny, &phone.relay),
+        ];
+
+        session.turn(&device, false);
+        let devices = session.vault(|vault| vault.answering_devices().unwrap());
+        for (choice, key) in answers {
+            let body = signed(&phone, key, choice, &digest(), NOW);
+            assert_eq!(
+                judge(&record(&body, QID, 3), &devices, NOW)
+                    .unwrap_err()
+                    .reason,
+                "only an iPhone of this vault answers a connect request",
+                "{choice:?}"
+            );
+            // The switch went off after the check of the answer.
+            assert_eq!(
+                session
+                    .shared
+                    .hand_over(&session.active, "cr_1", &verified(choice)),
+                None,
+                "{choice:?}"
+            );
+        }
+        assert!(taken.lock().unwrap().is_empty());
+
+        session.turn(&device, true);
+        let devices = session.vault(|vault| vault.answering_devices().unwrap());
+        for (choice, key) in answers {
+            let body = signed(&phone, key, choice, &digest(), NOW);
+            let verified = judge(&record(&body, QID, 3), &devices, NOW).unwrap();
+            assert_eq!(
+                session.shared.hand_over(&session.active, "cr_1", &verified),
+                Some(ConnectApplied::Applied)
+            );
+        }
+        assert_eq!(
+            *taken.lock().unwrap(),
+            [ConnectDecision::Allow, ConnectDecision::Deny]
+        );
+    }
+
+    /// The node refuses an answer whose authority went between the check of the lane and its
+    /// decision: the lane must not take the request as decided.
+    #[test]
+    fn an_answer_that_the_node_refused_is_not_applied() {
+        use super::super::worker::test_session::Session;
+
+        let session = Session::new();
+        let device = session.device(TrustedDeviceKind::Iphone, 3);
+        let vault = Arc::clone(&session.shared.vault);
+        let uuid = device.row.uuid.clone();
+        lock(&session.shared.connects).handler = Some(Arc::new(
+            move |_: &ConnectAnswer, authority: &ConnectAuthority| {
+                // The handler runs with no lock of the lane held.
+                let mut guard = vault.try_lock().expect("the vault is free");
+                let vault = guard.as_mut().unwrap();
+                vault.set_requests_on(&uuid, false).unwrap();
+                if authority.holds(vault) {
+                    ConnectApplied::Applied
+                } else {
+                    ConnectApplied::Refused
+                }
+            },
+        ));
+        for choice in [ConnectChoice::Allow, ConnectChoice::Deny] {
+            session.turn(&device, true);
+            let verified = Verified {
+                choice,
+                device: device.row.clone(),
+                time: NOW,
+            };
+            assert_eq!(
+                session.shared.hand_over(&session.active, "cr_1", &verified),
+                None,
+                "{choice:?}"
+            );
+        }
     }
 }

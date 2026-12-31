@@ -209,6 +209,11 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
   public let receipt: AccessReceipt?
   public let answer_key: String?
   public let duration_choices: [AccessChoice]?
+  /// The card came through the own queue of a Mac, not through the team of its vault. Nil from an
+  /// older core.
+  public let own_queue: Bool?
+  /// The team of the card when it is the own queue of a Mac.
+  public var queueTeam: String? { own_queue == true ? card.team_id : nil }
 
   public func offers(_ choice: AccessChoice) -> Bool {
     card.valid_answers.contains(choice) || (duration_choices?.contains(choice) == true)
@@ -223,7 +228,8 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     state: String,
     receipt: AccessReceipt?,
     answer_key: String?,
-    duration_choices: [AccessChoice]? = nil
+    duration_choices: [AccessChoice]? = nil,
+    own_queue: Bool? = nil
   ) {
     self.vault_id = vault_id
     self.card = card
@@ -232,6 +238,7 @@ public struct RelayAccessRequest: Codable, Equatable, Identifiable, Sendable {
     self.receipt = receipt
     self.answer_key = answer_key
     self.duration_choices = duration_choices
+    self.own_queue = own_queue
   }
 }
 public struct AccessRequestsSnapshot: Decodable, Sendable {

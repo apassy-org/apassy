@@ -8,10 +8,10 @@ extension CoreVaultService {
     public func accessRequestsHistory() async throws -> AccessRequestsSnapshot { try await call("access_requests_history") }
     public func accessRequestsList() async throws -> AccessRequestsSnapshot { try await call("access_requests_list") }
     public func accessRequestPrepare(_ request: RelayAccessRequest, choice: AccessChoice) async throws -> PreparedAccessAnswer {
-        try await call("access_request_prepare", ["vault_id":request.vault_id,"qid":request.card.qid,"digest":request.digest,"kind":choice.rawValue])
+        try await call("access_request_prepare", ["vault_id":request.vault_id,"team_id":request.card.team_id,"qid":request.card.qid,"digest":request.digest,"kind":choice.rawValue])
     }
     public func accessRequestAnswer(_ request: RelayAccessRequest, choice: AccessChoice, prepared: PreparedAccessAnswer, signature: Data?) async throws -> SentAccessAnswer {
-        var input:[String:Any] = ["vault_id":request.vault_id,"qid":request.card.qid,"digest":request.digest,"kind":choice.rawValue,"time":prepared.time]
+        var input:[String:Any] = ["vault_id":request.vault_id,"team_id":request.card.team_id,"qid":request.card.qid,"digest":request.digest,"kind":choice.rawValue,"time":prepared.time]
         if let signature { input["signature"] = Base64URL.encode(signature) }
         return try await call("access_request_answer", input)
     }
@@ -21,16 +21,27 @@ extension CoreVaultService {
     public func credentialRequestsList() async throws -> CredentialRequestsSnapshot { try await call("credential_requests_list") }
     public func credentialRequestPrepare(_ request: RelayCredentialRequest, choice: CredentialChoice, values: [CredentialValue]) async throws -> CredentialPrepared {
         try await call("credential_request_prepare", [
-            "vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue,
+            "vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue,
             "values": values.map { ["name": $0.name, "value": $0.value] },
         ])
     }
     public func credentialRequestAnswer(_ request: RelayCredentialRequest, choice: CredentialChoice, prepared: CredentialPrepared, signature: Data?) async throws -> SentCredentialAnswer {
-        var input: [String: Any] = ["vault_id": request.vault_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue, "time": prepared.time]
+        var input: [String: Any] = ["vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue, "time": prepared.time]
         if let signature { input["signature"] = Base64URL.encode(signature) }
         return try await call("credential_request_answer", input)
     }
     public func credentialRequestCancelPrepared() async { try? await call("credential_request_cancel_prepared") }
+    // ADR 0053 declaration requests.
+    public func declarationRequestsList() async throws -> DeclarationRequestsSnapshot { try await call("declaration_requests_list") }
+    public func declarationRequestPrepare(_ request: RelayDeclarationRequest, choice: DeclarationChoice) async throws -> DeclarationPrepared {
+        try await call("declaration_request_prepare", ["vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue])
+    }
+    public func declarationRequestAnswer(_ request: RelayDeclarationRequest, choice: DeclarationChoice, prepared: DeclarationPrepared, signature: Data?) async throws {
+        var input: [String: Any] = ["vault_id": request.vault_id, "team_id": request.card.team_id, "qid": request.card.qid, "digest": request.digest, "kind": choice.rawValue, "time": prepared.time]
+        if let signature { input["signature"] = Base64URL.encode(signature) }
+        try await call("declaration_request_answer", input)
+    }
+    public func declarationRequestCancelPrepared() async { try? await call("declaration_request_cancel_prepared") }
     public func requestHistory() async throws -> RequestHistorySnapshot {
         try await call("request_history")
     }
@@ -74,9 +85,16 @@ extension CoreVaultService {
     public func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?) async throws
         -> PreparedAnswer
     {
+        try await questionAnswerString(qid: qid, answer: answer, vaultID: vaultID, teamID: nil)
+    }
+
+    public func questionAnswerString(qid: String, answer: RemoteAnswer, vaultID: String?, teamID: String?) async throws
+        -> PreparedAnswer
+    {
         var params = answer.parameters
         params["qid"] = qid
         if let vaultID { params["vault_id"] = vaultID }
+        if let teamID { params["team_id"] = teamID }
         return try await call("question_answer_string", params)
     }
 
@@ -89,11 +107,19 @@ extension CoreVaultService {
     public func questionAnswer(
         qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?
     ) async throws -> SentAnswer {
+        try await questionAnswer(
+            qid: qid, answer: answer, time: time, signature: signature, vaultID: vaultID, teamID: nil)
+    }
+
+    public func questionAnswer(
+        qid: String, answer: RemoteAnswer, time: Int64, signature: Data?, vaultID: String?, teamID: String?
+    ) async throws -> SentAnswer {
         var params = answer.parameters
         params["qid"] = qid
         params["time"] = time
         if let signature { params["signature"] = Base64URL.encode(signature) }
         if let vaultID { params["vault_id"] = vaultID }
+        if let teamID { params["team_id"] = teamID }
         return try await call("question_answer", params)
     }
 

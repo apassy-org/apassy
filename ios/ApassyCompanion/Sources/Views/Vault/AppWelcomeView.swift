@@ -1,7 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// No vault and no pairing yet: add the vault of the Mac, approve agent runs, or try the demo.
+/// No vault and no pairing yet: create a vault, add one, approve agent runs, or try the demo.
 struct AppWelcomeView: View {
     @Environment(RootModel.self) private var root
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -21,7 +21,7 @@ struct AppWelcomeView: View {
                         .foregroundStyle(R9.fg)
                         .accessibilityAddTraits(.isHeader)
                     Text(
-                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Sync it with your Mac through iCloud for free, Apassy Connect, or your own server."
+                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Create one here, or sync the one on your Mac through iCloud for free, Apassy Connect, or your own server."
                     )
                     .foregroundStyle(R9.mut)
                 }
@@ -31,11 +31,8 @@ struct AppWelcomeView: View {
                         symbol: "lock.iphone", text: "The vault is encrypted on this iPhone with your passphrase.")
                     divider
                     WelcomePoint(symbol: "key.fill", text: "Fill passwords in Safari and in apps with AutoFill.")
-                    divider
-                    WelcomePoint(
-                        symbol: "checkmark.seal.fill", text: "Approve the runs that wait for you on your Mac.")
                 }
-                // Four buttons of very large text fill the screen: they scroll with the content.
+                // Five buttons of very large text fill the screen: they scroll with the content.
                 if typeSize.isAccessibilitySize {
                     VStack(spacing: 12) { choices }
                 }
@@ -59,11 +56,19 @@ struct AppWelcomeView: View {
     @ViewBuilder private var choices: some View {
         Button {
             root.addVault()
+            root.createVault()
+        } label: {
+            Label("Create a Vault", systemImage: "plus")
+        }
+        .buttonStyle(R9PrimaryButtonStyle())
+        .accessibilityIdentifier("welcome.create")
+        Button {
+            root.addVault()
             root.addICloudVault()
         } label: {
             Label("iCloud · Free", systemImage: "icloud")
         }
-        .buttonStyle(R9PrimaryButtonStyle())
+        .buttonStyle(R9SecondaryButtonStyle())
         Button {
             root.addVault()
             root.joinTeam()
@@ -89,7 +94,7 @@ struct AppWelcomeView: View {
 private struct WelcomePoint: View {
     let symbol: String
     let text: String
-    /// One width for every symbol, so the three texts start at the same x.
+    /// One width for every symbol, so the texts start at the same x.
     @ScaledMetric(relativeTo: .callout) private var iconWidth: CGFloat = 28
 
     var body: some View {

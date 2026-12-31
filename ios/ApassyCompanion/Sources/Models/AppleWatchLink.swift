@@ -21,6 +21,7 @@ final class AppleWatchLink {
     private(set) var isReachable = false
     /// What Apassy on the watch said about its connection, nil before it said anything.
     private(set) var report: WatchConnectionReport?
+    private(set) var identity = WatchIdentity()
 
     /// This iPhone can pair with an Apple Watch.
     var isSupported: Bool { WCSession.isSupported() }
@@ -34,9 +35,27 @@ final class AppleWatchLink {
     /// watch, the page says how to install it and keeps the scan off.
     var canAddWatch: Bool { WCSession.isSupported() && isPaired }
 
-    @ObservationIgnored private let delegate = WatchSessionDelegate { state in
-        Task { @MainActor in AppleWatchLink.shared.apply(state) }
+    /// The requests of the watch through Apassy Connect; nil before the vault core started.
+    @ObservationIgnored weak var requests: WatchRequestsSetup?
+
+    /// The state changed, also the report of the watch.
+    @ObservationIgnored var onChange: @MainActor () -> Void = {}
+
+    /// For the switch of the watch (`WatchSwitchModel`).
+    var watch: WatchSwitchModel.Watch {
+        .init(
+            isSupported: isSupported, isActivated: isActivated, isPaired: isPaired, isInstalled: isWatchAppInstalled,
+            isReachable: isReachable, report: report, identity: identity)
     }
+
+    @ObservationIgnored private let delegate = WatchSessionDelegate(
+        onChange: { state in Task { @MainActor in AppleWatchLink.shared.apply(state) } },
+        onMessage: { message in
+            guard let requests = await AppleWatchLink.shared.requests else {
+                return WatchRequestsMessage.errorReply(WatchRequestsSetup.openText)
+            }
+            return await requests.reply(to: message)
+        })
 
     private init() {}
 
@@ -60,6 +79,27 @@ final class AppleWatchLink {
         isPaired = state.paired
         isWatchAppInstalled = state.installed
         isReachable = state.reachable
+        identity = state.identity
+        onChange()
+    }
+
+    /// Ask Apassy on the watch, which must be open, for its offer for the vault `vaultID`.
+    /// `fresh`: with new keys, for the switch.
+    func beginRequests(vaultID: String, fresh: Bool = false) async throws -> String {
+        let message = WatchRequestsMessage.beginMessage(vaultID: vaultID, fresh: fresh)
+        guard isReachable, let reply = try? await WatchSessionMessages.send(message)
+        else { throw VaultError(.notReady, "Open Apassy on your Apple Watch, then try again.") }
+        guard let offer = WatchRequestsMessage.offerText(in: reply) else {
+            throw VaultError(.notReady, WatchRequestsMessage.errorText(in: reply) ?? "Update Apassy on your Apple Watch.")
+        }
+        return offer
+    }
+
+    /// Tell Apassy on the watch, when it is open, that the keys of `vaultID` changed. The message holds no
+    /// key. True: the watch answered, also an earlier version, which asks when it opens.
+    func refreshRequests(vaultID: String) async -> Bool {
+        guard isReachable else { return false }
+        return (try? await WatchSessionMessages.send(WatchRequestsMessage.refreshMessage(vaultID: vaultID))) != nil
     }
 
     /// Send the Connect code to Apassy on the watch, which must be open.

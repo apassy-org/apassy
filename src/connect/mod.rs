@@ -2,8 +2,8 @@
 //! [connect-account-v1](../../docs/contracts/connect-account-v1.md)).
 //!
 //! - [`device_key`]: the account device key. One non-exportable-by-Apassy P-256 key for
-//!   each device, kept on the device ([`vault_key`] on the Mac). It signs only the twelve
-//!   messages of sections 5 and 16 ([`SIGNING_TAGS`]) and refuses any other.
+//!   each device, kept on the device ([`vault_key`] on the Mac). It signs only the thirteen
+//!   messages of sections 5 and 16 and of connect-requests-v1 ([`SIGNING_TAGS`]) and refuses any other.
 //! - [`words`]: the ids, the link code with its key fingerprint and its hash, the six
 //!   safety words, and the recovery code with its Ed25519 key.
 //! - [`trust`]: the signed device list and its check against the pin of this device: an
@@ -25,6 +25,7 @@
 //!   folder, sealed with a key that only the link holds, and the calls that keep, list,
 //!   and revoke it.
 //! - [`entitlement`]: the check of an entitlement token (section 10).
+//! - [`dial`]: the dial through Connect to the node of another Mac of the account.
 //! - [`session`]: the one account session of the app (plan s7 unit M5b): opened with the
 //!   vault unlock, closed at a lock and a quit; Settings › Connect, the sync of the vault
 //!   stores, and the node's tunnel share its account, key, and token.
@@ -38,6 +39,7 @@
 pub mod account;
 pub mod client;
 pub mod device_key;
+pub mod dial;
 pub mod entitlement;
 pub mod key_file;
 pub mod link;
@@ -102,7 +104,7 @@ pub const PLATFORM: &str = if cfg!(target_os = "ios") {
 pub const PLATFORMS: [&str; 3] = ["mac", "iphone", "linux"];
 
 /// Sign `message` with the account device key, only when it begins with one of the
-/// twelve tags of sections 5 and 16 (plan 0035 I-1: the allow-list contains
+/// thirteen tags of [`SIGNING_TAGS`] (plan 0035 I-1: the allow-list contains
 /// `apassy-bouncer sign-in v1`). The same as [`AccountSigner::sign`].
 pub fn sign(signer: &AccountSigner, message: &[u8]) -> Result<Vec<u8>, ConnectError> {
     signer.sign(message)

@@ -70,7 +70,7 @@ struct PairSheet: View {
                         if pair.kind == .iphone {
                             if pair.via.contains(.connect) {
                                 Text("First add the iPhone to your Connect account.")
-                                    .help("Add Device… › iPhone for Connect. Without it, the iPhone needs Tailscale.")
+                                    .help("Add Device… › Apassy Connect › iPhone. Without it, the iPhone needs Tailscale.")
                             }
                             Text("On the iPhone, choose Connect this iPhone and scan this code.")
                             if let via = pair.viaText {

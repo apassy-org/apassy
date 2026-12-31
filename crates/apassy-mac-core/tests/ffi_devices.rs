@@ -1223,6 +1223,9 @@ mod this_mac {
                 == "Turn on Tailscale. Your Connect plan has no remote access.")
                 .then_some(())
         });
+        let snapshot = client.ok(json!({"op":"devices"}));
+        assert_eq!(snapshot["problem_code"], "no_route");
+        assert_eq!(snapshot["problem_reason"], "no_plan");
     }
 
     /// Without Tailscale the code carries Connect alone, and the tunnel stays open for the
@@ -1514,41 +1517,52 @@ mod this_mac {
         };
         let mac = Mac::new(false, true);
         let client = mac.open();
-        for (failure, message) in [
+        for (failure, reason, message) in [
             (
                 Failure::NotEntitled,
+                "no_plan",
                 "Turn on Tailscale. Your Connect plan has no remote access.",
             ),
             (
                 Failure::SignedOut,
+                "signed_out",
                 "Turn on Tailscale. Apassy Connect is signed out.",
             ),
             (
                 Failure::Offline("synthetic".to_owned()),
+                "offline",
                 "Turn on Tailscale. Apassy Connect does not answer.",
             ),
             (
                 refused(403, "account_limit"),
+                "too_many_macs",
                 "Turn on Tailscale. Your Connect account has too many Macs.",
             ),
             (
                 Failure::KeyInOtherVault,
+                "key_in_other_vault",
                 "Turn on Tailscale. The Connect key is in another vault.",
             ),
             (
                 Failure::Removed,
+                "removed",
                 "Turn on Tailscale. This Mac was removed from your Connect account.",
             ),
             (
                 Failure::Failed("synthetic".to_owned()),
+                "failed",
                 "Turn on Tailscale. Apassy Connect did not accept this Mac.",
             ),
         ] {
             *mac.account.failure.lock().unwrap() = Some(failure);
             assert_eq!(client.refused(start("this_mac"), "no_route"), message);
+            let error = client.call(start("this_mac"))["error"].clone();
+            assert_eq!(error["reason"], reason, "{error}");
         }
         *mac.account.failure.lock().unwrap() = Some(Failure::NoAccount);
         client.refused(start("this_mac"), "connect_setup");
+        let error = client.call(start("this_mac"))["error"].clone();
+        assert!(error.get("reason").is_none(), "{error}");
         assert_eq!(pair(&client), free(None));
         drop(client);
         assert!(!mac.tailnet_on());

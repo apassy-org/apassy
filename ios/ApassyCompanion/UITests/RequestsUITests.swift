@@ -281,6 +281,9 @@ final class RequestsUITests: XCTestCase {
     }
     func testAccessExpiryAndAccessibilitySizeDisableControls() {
         let app=launch(["-ApassyPreviewDecisions","access-expiry","-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"])
+        // The request ends after five seconds, and its card then moves below the open ones. Scroll after that.
+        let expired=app.buttons.matching(NSPredicate(format:"label CONTAINS %@ AND label CONTAINS %@", "Synthetic API key", "Access expired")).firstMatch
+        XCTAssertTrue(expired.waitForExistence(timeout:20))
         accessDetail(app);accessActions(app)
         XCTAssertTrue(app.staticTexts["Access expired"].exists)
         XCTAssertFalse(app.buttons["access.deny"].isEnabled)

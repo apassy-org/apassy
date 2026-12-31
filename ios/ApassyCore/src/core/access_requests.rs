@@ -16,6 +16,9 @@ struct AccessInput {
     #[serde(rename = "op")]
     _op: String,
     vault_id: String,
+    /// The team of the card. Without it, the one route of the vault that holds `qid`.
+    #[serde(default)]
+    team_id: Option<String>,
     qid: String,
     digest: String,
     kind: access::Choice,
@@ -63,6 +66,14 @@ struct GuardSeal {
     nonce: String,
     ciphertext: String,
 }
+/// The guard of `qid` in `team`. An entry of an earlier version is under its `qid` alone.
+fn guard_key(guards: &Guards, team: &str, qid: &str) -> String {
+    match guards.entries.get(qid) {
+        Some(entry) if entry.team == team => qid.to_owned(),
+        _ => format!("{team}/{qid}"),
+    }
+}
+
 fn unavailable() -> CoreError {
     CoreError::new(
         "access_unavailable",
@@ -221,10 +232,11 @@ impl Core {
         if guards.version != 1
             || guards.entries.len() > 1000
             || guards.high_water > now()
-            || guards
-                .entries
-                .iter()
-                .any(|(qid, g)| qid != &g.qid || g.protocol != access::PROTOCOL || g.attempts > 3)
+            || guards.entries.iter().any(|(key, g)| {
+                (key != &g.qid && *key != format!("{}/{}", g.team, g.qid))
+                    || g.protocol != access::PROTOCOL
+                    || g.attempts > 3
+            })
         {
             return Err(guard_unavailable());
         }
@@ -254,10 +266,11 @@ impl Core {
         &self,
         input: &AccessInput,
     ) -> CoreResult<(Using, Record, access::VerifiedCard)> {
-        let using = self.context_for(&input.qid, Some(&input.vault_id))?;
+        let using =
+            self.context_for(&input.qid, Some(&input.vault_id), input.team_id.as_deref())?;
         let r = guard(&self.questions)
             .contexts
-            .get(&using.vault_id)
+            .get(&using.slot)
             .and_then(|c| c.records.get(&input.qid))
             .cloned()
             .ok_or_else(unavailable)?;
@@ -286,7 +299,8 @@ impl Core {
                 self.questions_fetch(Duration::ZERO, false)?;
                 let state = guard(&self.questions);
                 let mut rows = Vec::new();
-                for (vault, context) in &state.contexts {
+                for (slot, context) in &state.contexts {
+                    let vault = vault_of(slot);
                     for record in context.records.values() {
                         if let Ok(card) = context.keys.access_card(record, now()) {
                             let receipt = context.keys.access_receipt(record, &card);
@@ -295,22 +309,21 @@ impl Core {
                             {
                                 g.entries
                                     .retain(|_, g| g.expires_at.saturating_add(30 * 86400) > now());
-                                if g.entries.len() < 1000 || g.entries.contains_key(&record.qid) {
-                                    let entry = g.entries.entry(record.qid.clone()).or_insert(
-                                        AccessGuard {
-                                            protocol: access::PROTOCOL.into(),
-                                            vault_identity: card.card.vault_id.clone(),
-                                            team: card.card.team_id.clone(),
-                                            asker: card.card.asker.device.clone(),
-                                            qid: record.qid.clone(),
-                                            digest: card.digest.clone(),
-                                            expires_at: card.card.expires_at,
-                                            attempts: 0,
-                                            posted: false,
-                                            card: Some(card.card.clone()),
-                                            receipt: None,
-                                        },
-                                    );
+                                let key_of = guard_key(&g, &card.card.team_id, &record.qid);
+                                if g.entries.len() < 1000 || g.entries.contains_key(&key_of) {
+                                    let entry = g.entries.entry(key_of).or_insert(AccessGuard {
+                                        protocol: access::PROTOCOL.into(),
+                                        vault_identity: card.card.vault_id.clone(),
+                                        team: card.card.team_id.clone(),
+                                        asker: card.card.asker.device.clone(),
+                                        qid: record.qid.clone(),
+                                        digest: card.digest.clone(),
+                                        expires_at: card.card.expires_at,
+                                        attempts: 0,
+                                        posted: false,
+                                        card: Some(card.card.clone()),
+                                        receipt: None,
+                                    });
                                     if entry.digest == card.digest && entry.receipt.is_none() {
                                         entry.receipt = receipt.clone();
                                     }
@@ -331,7 +344,8 @@ impl Core {
                                 .collect();
                             rows.push(json!({"vault_id":vault,"card":card.card,"digest":card.digest,
                                 "state":state_of(record,now()),"receipt":receipt,"duration_choices":choices,
-                                "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k))}));
+                                "answer_key":own.and_then(|d|d.answer_key).map(|k|encode_b64u(&k)),
+                                "own_queue":context.is_queue()}));
                         }
                     }
                 }
@@ -351,7 +365,8 @@ impl Core {
                 let state = guard(&self.questions);
                 let mut rows = Vec::new();
                 for (vault, context) in &state.contexts {
-                    if context.keys.is_removed() {
+                    // The guards of a vault hold the requests of all its Macs.
+                    if queue_team(vault).is_some() || context.keys.is_removed() {
                         continue;
                     }
                     let Ok((guards, _)) = self.access_guards(vault) else {
@@ -362,7 +377,8 @@ impl Core {
                             continue;
                         }
                         if let Some(card) = &g.card {
-                            rows.push(json!({"vault_id":vault,"card":card,"digest":g.digest,"state":"history","receipt":g.receipt,"answer_key":null}));
+                            rows.push(json!({"vault_id":vault,"card":card,"digest":g.digest,"state":"history","receipt":g.receipt,"answer_key":null,
+                                "own_queue":g.team != context.keys.team_id}));
                         }
                     }
                 }
@@ -382,7 +398,7 @@ impl Core {
                 let bytes = answer.message(&card).map_err(|_| unavailable())?;
                 let (g, _) = self.access_guards(&using.vault_id)?;
                 if g.entries
-                    .get(&input.qid)
+                    .get(&guard_key(&g, &using.keys.team_id, &input.qid))
                     .is_some_and(|g| g.posted || g.attempts >= 3)
                 {
                     return Err(unavailable());
@@ -398,7 +414,7 @@ impl Core {
                 };
                 state
                     .access_prepared
-                    .insert((using.vault_id, input.qid), prepared);
+                    .insert((using.slot, input.qid), prepared);
                 Ok(ok(
                     &json!({"bytes":encode_b64u(&bytes),"time":answer.time,"digest":answer.digest,"needs_face_id":input.kind!=access::Choice::Deny,"retry_before":answer.retry_before()}),
                 ))
@@ -422,7 +438,7 @@ impl Core {
                 let (using, record, card) = self.access_open(&input)?;
                 let prepared = guard(&self.questions)
                     .access_prepared
-                    .get(&(input.vault_id.clone(), input.qid.clone()))
+                    .get(&(using.slot.clone(), input.qid.clone()))
                     .cloned()
                     .ok_or_else(unavailable)?;
                 let mut answer = prepared.answer;
@@ -458,16 +474,18 @@ impl Core {
                             .sign(&answer.message(&card).map_err(|_| unavailable())?)?,
                     );
                 }
+                // The trust, the switch, and the address of now, right before the answer goes.
+                self.still_holds(&using).map_err(|_| unavailable())?;
                 let storage_lock = guard(&self.questions);
                 let live = storage_lock
                     .contexts
-                    .get(&using.vault_id)
+                    .get(&using.slot)
                     .filter(|c| Arc::ptr_eq(&c.member, &using.member))
                     .is_some_and(|c| c.keys.devices == using.keys.devices && !c.keys.is_removed());
                 if !live
                     || !storage_lock
                         .access_prepared
-                        .get(&(input.vault_id.clone(), input.qid.clone()))
+                        .get(&(using.slot.clone(), input.qid.clone()))
                         .is_some_and(|p| {
                             p.answer.time == answer.time
                                 && p.answer.digest == answer.digest
@@ -480,25 +498,23 @@ impl Core {
                 guards
                     .entries
                     .retain(|_, g| g.expires_at.saturating_add(30 * 86400) > now());
-                if guards.entries.len() >= 1000 && !guards.entries.contains_key(&input.qid) {
+                let key_of = guard_key(&guards, &using.keys.team_id, &input.qid);
+                if guards.entries.len() >= 1000 && !guards.entries.contains_key(&key_of) {
                     return Err(guard_unavailable());
                 }
-                let g = guards
-                    .entries
-                    .entry(input.qid.clone())
-                    .or_insert(AccessGuard {
-                        protocol: access::PROTOCOL.into(),
-                        vault_identity: card.card.vault_id.clone(),
-                        team: card.card.team_id.clone(),
-                        asker: card.card.asker.device.clone(),
-                        qid: input.qid.clone(),
-                        digest: card.digest.clone(),
-                        expires_at: card.card.expires_at,
-                        attempts: 0,
-                        posted: false,
-                        card: self.request_history_enabled.then(|| card.card.clone()),
-                        receipt: None,
-                    });
+                let g = guards.entries.entry(key_of.clone()).or_insert(AccessGuard {
+                    protocol: access::PROTOCOL.into(),
+                    vault_identity: card.card.vault_id.clone(),
+                    team: card.card.team_id.clone(),
+                    asker: card.card.asker.device.clone(),
+                    qid: input.qid.clone(),
+                    digest: card.digest.clone(),
+                    expires_at: card.card.expires_at,
+                    attempts: 0,
+                    posted: false,
+                    card: self.request_history_enabled.then(|| card.card.clone()),
+                    receipt: None,
+                });
                 if g.digest != card.digest
                     || g.vault_identity != card.card.vault_id
                     || g.posted
@@ -530,15 +546,15 @@ impl Core {
                     .map_err(call_error)?;
                 // A successful POST never proves consent. The signed Mac settle does that.
                 let mut state = guard(&self.questions);
-                state.context_mut(&using.vault_id, &using.member)?;
+                state.context_mut(&using.slot, &using.member)?;
                 let (mut latest, key) = self.access_guards(&using.vault_id)?;
                 latest
                     .entries
-                    .get_mut(&input.qid)
+                    .get_mut(&key_of)
                     .ok_or_else(unavailable)?
                     .posted = true;
                 self.save_access_guards(&using.vault_id, &latest, key.as_slice())?;
-                state.access_prepared.remove(&(input.vault_id, input.qid));
+                state.access_prepared.remove(&(using.slot, input.qid));
                 Ok(ok(&json!({"sent":true,"receipt":null,"relay":result})))
             }
             "access_request_cancel_prepared" => {
@@ -548,5 +564,42 @@ impl Core {
             }
             _ => Err(unavailable()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QID: &str = "oKGio6SlpqeoqaqrrK2urw";
+
+    fn entry(team: &str) -> AccessGuard {
+        AccessGuard {
+            protocol: access::PROTOCOL.into(),
+            vault_identity: "d070dc14-a3ac-42c2-95aa-cc85d6d58900".into(),
+            team: team.into(),
+            asker: "6f1c0e2a-3b4d-4e5f-8a9b-0c1d2e3f4a5b".into(),
+            qid: QID.into(),
+            digest: "a".repeat(64),
+            expires_at: 1,
+            attempts: 1,
+            posted: true,
+            card: None,
+            receipt: None,
+        }
+    }
+
+    /// An answer to one Mac never closes the request with the same ID of another Mac, and the
+    /// guard of an earlier version still counts for its own team.
+    #[test]
+    fn one_qid_on_two_macs_has_two_guards() {
+        let (first, second) = ("t_7k2m5q4x3c", "t_5n4p6r7t2v");
+        let mut guards = Guards::default();
+        assert_eq!(guard_key(&guards, first, QID), format!("{first}/{QID}"));
+        guards.entries.insert(QID.into(), entry(first));
+        assert_eq!(guard_key(&guards, first, QID), QID);
+        let other = guard_key(&guards, second, QID);
+        assert_eq!(other, format!("{second}/{QID}"));
+        assert!(!guards.entries.contains_key(&other));
     }
 }

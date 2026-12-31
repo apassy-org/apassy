@@ -685,6 +685,7 @@ impl Vault {
             && self.agent_view(agent).is_ok_and(|view| view.visible(item))
             && self.is_archived(item).is_ok_and(|archived| !archived)
             && self.needs_review(item).is_ok_and(|marked| !marked)
+            && !self.answerer_revoked(record)
             // ADR 0049: the run gets exactly the variables and the delivery the owner saw.
             && self.access_delivery(item).is_ok_and(|current| {
                 current.binding_name == c.item.binding_name && current.delivery == c.item.delivery
@@ -694,6 +695,24 @@ impl Vault {
                 agent, item, &c.cwd, c.project.as_ref().map_or("", |p| p.key.as_str()),
                 c.offers(Choice::Always),
             ).is_ok_and(|d| d == c.policy_digest)
+    }
+
+    /// Whether the watch that answered `record` has a revoked key now. Its allowance ends with the
+    /// revoke, also before this Mac removed the row. A read error is a yes.
+    fn answerer_revoked(&self, record: &AccessRecord) -> bool {
+        let Some(uuid) = record
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.answered_by.as_deref())
+        else {
+            return false;
+        };
+        match self.trusted_device(uuid) {
+            Ok(Some(device)) => self.watch_revoked(&device).unwrap_or(true),
+            // A removed row is in the policy digest already.
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     fn scoped_grant_record(&self, id: u64) -> VaultResult<(AccessRecord, Option<u64>)> {

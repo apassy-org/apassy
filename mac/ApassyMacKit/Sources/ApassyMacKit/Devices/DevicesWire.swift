@@ -19,10 +19,16 @@ public struct DeviceRow: Codable, Equatable, Identifiable, Sendable {
     public let lastSeen: UInt64?
     public let removable: Bool
     public let parent: String?
+    /// Whether the requests come to this device. Nil: the row has no switch.
+    public var requests: RequestsSwitch? = nil
+    /// The device of the Connect account that this row is. Nil: not known, or an Apple Watch. It joins
+    /// rows of the list only and gives no right.
+    public var accountDevice: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, answers, state, removable, parent
+        case id, name, kind, answers, state, removable, parent, requests
         case lastSeen = "last_seen"
+        case accountDevice = "account_device"
     }
 }
 
@@ -96,6 +102,14 @@ public struct DevicesSnapshot: Codable, Equatable, Sendable {
     public var pair: PairChoices? = nil
     /// Why the devices paired with this Mac cannot reach it now.
     public var problem: String? = nil
+    /// The error code of `problem`.
+    public var problemCode: String? = nil
+    /// Only with the code `no_route`.
+    public var problemReason: RouteReason? = nil
+    /// The devices of the account that ask for the requests. Nil: a core without them.
+    public var asks: [DeviceAsk]? = nil
+    /// Paired devices still use another connection and can move to this Mac together.
+    public var move: DeviceMove? = nil
 
     /// The choices that the app can offer. A core without `pair` has only the relay.
     public var choices: PairChoices {
@@ -109,9 +123,11 @@ public struct DevicesSnapshot: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case devices, pair, problem
+        case devices, pair, problem, asks, move
         case canAdd = "can_add"
         case addNote = "add_note"
+        case problemCode = "problem_code"
+        case problemReason = "problem_reason"
     }
 }
 
@@ -261,9 +277,27 @@ public enum PairCodeWire {
     }
 }
 
+/// Why Apassy Connect refuses this Mac (`no_route`).
+public enum RouteReason: String, Codable, Sendable {
+    case offline, removed, failed
+    case noPlan = "no_plan"
+    case signedOut = "signed_out"
+    case tooManyMacs = "too_many_macs"
+    case keyInOtherVault = "key_in_other_vault"
+
+    /// The contract reads an unknown word as `failed`.
+    init(word: String) { self = Self(rawValue: word) ?? .failed }
+
+    public init(from decoder: any Decoder) throws {
+        self.init(word: try decoder.singleValueContainer().decode(String.self))
+    }
+}
+
 public struct DevicesFailure: Error, Equatable, Sendable {
     public let code: String
     public let message: String
+    /// Only with the code `no_route`.
+    public var reason: RouteReason? = nil
 
     /// The way out of a failed pairing. The code selects it; the sheet shows the message as it is.
     public enum PairRecovery: Equatable, Sendable {
@@ -298,7 +332,10 @@ struct DevicesRequest: Codable, Sendable {
     var option: String? = nil
     var file: String? = nil
     var path: String? = nil
-
+    var ask: String? = nil
+    var fingerprint: String? = nil
+    var revision: String? = nil
+    var on: Bool? = nil
 
     func bytes(passphrase: VaultPassphrase? = nil) throws -> CoreRequestBytes {
         let data = try JSONEncoder().encode(self)
@@ -323,7 +360,7 @@ extension MacCore {
         let envelope = try JSONDecoder().decode(CoreEnvelope<Result>.self, from: Data(json.utf8))
         if envelope.ok { return envelope.result }
         if !envelope.ok, let error = envelope.error {
-            throw DevicesFailure(code: error.code, message: error.message)
+            throw DevicesFailure(code: error.code, message: error.message, reason: error.reason.map(RouteReason.init(word:)))
         }
         throw DevicesFailure(code: "internal", message: "Invalid Devices response.")
     }

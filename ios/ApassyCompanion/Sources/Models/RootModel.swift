@@ -24,6 +24,8 @@ final class RootModel {
         case welcome
         case addVault
         case iCloud(ICloudVaultModel)
+        /// A vault of the Apassy Connect account of this iPhone.
+        case connectVault(ConnectVaultModel)
         case join(JoinModel)
         /// No vault: only the approval of agent runs.
         case companion
@@ -39,6 +41,12 @@ final class RootModel {
     private(set) var vault: VaultModel?
     /// Questions through the relay of the vaults on this iPhone (contract relay-questions-v1).
     private(set) var questions: QuestionsModel?
+    /// The Requests switch of this iPhone through Apassy Connect. Nil in the demo.
+    private(set) var connectRequests: ConnectRequestsModel?
+    /// The Apple Watch through Apassy Connect. Nil in the demo.
+    private(set) var watchRequests: WatchRequestsSetup?
+    /// The Apple Watch switch in Settings › Devices.
+    private(set) var watchSwitch: WatchSwitchModel?
     /// The agents that the Macs publish for the vaults on this iPhone (contract relay-feed-v1).
     private(set) var agents: AgentsModel?
     /// The answer keys of this iPhone, one per questions team: the joins and the questions use them.
@@ -114,6 +122,9 @@ final class RootModel {
         return false
     }
 
+    /// The open vault belongs to the Apassy Connect account: its screens name no route.
+    var isManaged: Bool { vault?.vault?.isConnect == true }
+
     // MARK: Start
 
     func start() async {
@@ -125,6 +136,7 @@ final class RootModel {
                 exchange = CredentialExchangeModel(vault: made, system: Self.exchangeSystem())
                 transfer = makeTransfer(vault: made)
                 makeQuestions(vault: made)
+                makeConnectRequests(vault: made)
                 if let token = earlyImportToken {
                     earlyImportToken = nil
                     exchange?.receive(token: token)
@@ -166,7 +178,7 @@ final class RootModel {
         guard !isDemo else { return showNotAvailableInDemo() }
         guard let vault else { return }
         switch screen {
-        case .addVault, .iCloud, .join: return
+        case .addVault, .iCloud, .connectVault, .join: return
         default: break
         }
         vault.stopSync()
@@ -232,10 +244,16 @@ final class RootModel {
         route()
     }
 
-    func addICloudVault(openRequests: Bool = false) {
+    /// "Create a Vault": a vault that needs no Mac.
+    func createVault() { addVaultWithoutMac(.new) }
+
+    func addICloudVault(openRequests: Bool = false) { addVaultWithoutMac(.iCloudFile, openRequests: openRequests) }
+
+    private func addVaultWithoutMac(_ origin: ICloudVaultModel.Origin, openRequests: Bool = false) {
         guard case .addVault = screen, let vault else { return }
         screen = .iCloud(
             ICloudVaultModel(
+                origin: origin,
                 service: vault.service, passphraseStore: vault.passphraseStore, settings: settings,
                 biometry: vault.gate.biometry,
                 isAway: { [weak vault] in vault?.isInBackground ?? false },
@@ -243,6 +261,33 @@ final class RootModel {
                 openAutoFillSettings: { try await ASSettingsHelper.openCredentialProviderAppSettings() },
                 onFinished: { [weak self] _ in self?.finishAddVault(openRequests: openRequests) },
                 onCancel: { [weak self] in self?.cancelAddVault() }))
+    }
+
+    /// Whether the service can open the vaults of a Connect account (the core can).
+    var offersConnectVaults: Bool { vault?.service is any ConnectVaultOpening }
+
+    /// "Apassy Connect" of "Add a vault": a vault of the account of this iPhone.
+    func addConnectVault() {
+        guard case .addVault = screen, let vault,
+            let service = vault.service as? any ConnectVaultOpening
+        else { return }
+        let store = vault.passphraseStore
+        screen = .connectVault(
+            ConnectVaultModel(
+                service: service, biometry: vault.gate.biometry,
+                keepPassphrase: { [settings] passphrase, vaultID in
+                    try store.save(passphrase, vaultID: vaultID)
+                    settings.setFaceIDUnlock(true, vaultID: vaultID)
+                },
+                onFinished: { [weak self] _ in self?.finishAddVault() },
+                onCancel: { [weak self] in self?.cancelAddVault() }))
+    }
+
+    /// This iPhone is on no account yet: the scan of the code of the Mac, from the same start.
+    func joinFromConnectVault() {
+        guard case .connectVault(let model) = screen, model.step == .notSignedIn else { return }
+        screen = .addVault
+        joinTeam(purpose: .account)
     }
 
     /// `openRequests`: the owner came to approve agent runs, so the vault opens on Requests, where
@@ -355,10 +400,13 @@ final class RootModel {
         switch phase {
         case .background:
             if case .iCloud(let model) = screen { model.enterBackground() }
+            if case .connectVault(let model) = screen { model.enterBackground() }
             exchange?.enterBackground()
+            watchRequests?.enterBackground()
             vault.enterBackground()
         case .active:
             if case .iCloud(let model) = screen { model.enterForeground() }
+            if case .connectVault(let model) = screen { Task { await model.enterForeground() } }
             vault.enterForeground()
         case .inactive:
             // The Face ID prompt and the camera dialog of the app keep what they show.
@@ -411,6 +459,12 @@ final class RootModel {
             onCompanionCode: { [weak self] code in self?.prepareCompanion(code: code) },
             onDeviceName: { [settings] name in settings.deviceName = name })
         model.follow(vault)
+        model.onRead = { [weak self] in
+            Task {
+                await self?.watchRequests?.refreshWatch()
+                await self?.watchSwitch?.load()
+            }
+        }
         questions = model
         if let registrar = push as? PushRegistrar {
             registrar.onToken = { [weak model] token in
@@ -423,8 +477,75 @@ final class RootModel {
             service: vault.service, signers: answerSigners,
             registeredKey: { [weak model] vaultID, team in model?.registeredAnswerKey(vaultID: vaultID, team: team) },
             keys: Self.agentKeys(model, service: vault.service))
+        agents.isManaged = { [weak vault] id in vault?.vaults.first { $0.id == id }?.isConnect == true }
         vault.agents = agents
         self.agents = agents
+    }
+
+    private func makeConnectRequests(vault: VaultModel) {
+        connectRequests = ConnectRequestsModel(
+            hooks: .init(
+                session: { [weak vault] in vault?.requestsSession },
+                service: { [weak vault] id in vault?.service.bound(to: id) as? any ConnectRequestsCalling },
+                registration: { [weak self] id in
+                    let row = self?.questions?.contexts.first { $0.vaultID == id || $0.vaultID.isEmpty }?.status
+                    return .init(team: row?.teamID, answerKey: row?.answerKey)
+                },
+                deviceName: { [settings] in settings.deviceName ?? DeviceName.current() },
+                sync: { [weak vault] in await vault?.syncRequests() ?? false },
+                syncedAt: { [weak vault] in
+                    vault?.syncStatus.flatMap { $0.state == .ok ? $0.lastSyncAt : nil }
+                },
+                changed: { [weak self] in await self?.questions?.refresh() }),
+            signers: answerSigners,
+            // No Face ID window: turning requests on always asks now.
+            freshCheck: PromptTrackingOwnerCheck(inner: BiometricOwnerCheck()))
+        let watch = WatchRequestsSetup(
+            hooks: .init(
+                session: { [weak vault] in vault?.requestsSession },
+                service: { [weak vault] id in vault?.service.bound(to: id) as? any WatchRequestsCalling },
+                sync: { [weak vault] in await vault?.syncRequests() ?? false },
+                begin: { vaultID in try await AppleWatchLink.shared.beginRequests(vaultID: vaultID, fresh: true) },
+                // The core finds the open vault by the pinned address of the request.
+                forward: { [weak self] request in
+                    guard let service = await self?.vault?.service as? any WatchRequestsCalling else {
+                        throw VaultError(.locked, WatchRequestsSetup.openText)
+                    }
+                    return try await service.requestsForward(request: request)
+                },
+                notify: { vaultID in await AppleWatchLink.shared.refreshRequests(vaultID: vaultID) },
+                // Face ID on this iPhone stands in for the click on the Mac.
+                write: { [weak self] service, offer in
+                    guard let watchSwitch = self?.watchSwitch else {
+                        throw VaultError(.locked, WatchRequestsSetup.openText)
+                    }
+                    try await watchSwitch.grant(service, offer: offer)
+                }))
+        watchRequests = watch
+        let watchSwitch = WatchSwitchModel(
+            hooks: .init(
+                session: { [weak vault] in vault?.requestsSession },
+                service: { [weak vault] id in vault?.service.bound(to: id) as? any WatchRequestsCalling },
+                watch: { AppleWatchLink.shared.watch },
+                registration: { [weak self] id in
+                    let row = self?.questions?.contexts.first { $0.vaultID == id || $0.vaultID.isEmpty }?.status
+                    return .init(team: row?.teamID, answerKey: row?.answerKey)
+                },
+                sync: { [weak vault] in await vault?.syncRequests() ?? false }),
+            signers: answerSigners, setup: watch)
+        vault.onRequestsEnd = { [weak self] in self?.endRequestsWork() }
+        guard vault.service is any WatchRequestsCalling else { return }
+        self.watchSwitch = watchSwitch
+        AppleWatchLink.shared.requests = watch
+        AppleWatchLink.shared.onChange = { [weak watchSwitch] in Task { await watchSwitch?.load() } }
+        AppleWatchLink.shared.activate()
+    }
+
+    /// A lock, or the end of the Connect account: no step that runs goes on, and no answer waits.
+    func endRequestsWork() {
+        connectRequests?.reset()
+        watchRequests?.reset()
+        watchSwitch?.reset()
     }
 
     /// The keys of a vault that is not selected, read again with Face ID before a removal on its

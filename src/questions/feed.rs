@@ -48,7 +48,7 @@ use zeroize::Zeroizing;
 
 use super::client::{FeedActionRecord, FeedRecord, MAX_WAIT, QuestionsError};
 use super::envelope::{Sealed, new_nonce, parse_decimal, valid_qid};
-use super::worker::{Active, Shared, lock, unix_now};
+use super::worker::{Active, Shared, answering_in, lock, still_answers, unix_now};
 use crate::broker::approvals::{OwnerAction, OwnerAuthError, OwnerCheck, verify_remote_action};
 use crate::sync::decode_b64u;
 use crate::sync::relay_http::Cancel;
@@ -56,8 +56,8 @@ use crate::vault::exceptions::{AgentException, ExceptionKind, MAX_AGENT_NOTE_BYT
 use crate::vault::overview::{DAY, valid_item_uuid};
 use crate::vault::usage::{InteractionKind, MAX_COMMAND_SUMMARY_BYTES, clean};
 use crate::vault::{
-    ActivityDecision, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind, Vault,
-    VaultResult,
+    ActivityDecision, AgentSummary, NewActivity, QuestionKey, TrustedDevice, TrustedDeviceKind,
+    Vault, VaultResult,
 };
 
 /// The tag of every AAD of the feed (section 6.1).
@@ -1393,8 +1393,7 @@ impl Shared {
     fn look(&self, active: &Active) -> Option<Look> {
         let mut guard = lock(&self.vault);
         let vault = Self::vault_of(&mut guard, active)?;
-        let others = vault
-            .trusted_devices()
+        let others = answering_in(vault, active)
             .ok()?
             .iter()
             .any(|device| reads_the_feed(device, active));
@@ -1938,7 +1937,7 @@ impl Shared {
             };
             (
                 vault.question_key().ok().flatten(),
-                vault.trusted_devices().unwrap_or_default(),
+                answering_in(vault, active).unwrap_or_default(),
             )
         };
         let target = Target {
@@ -2070,7 +2069,7 @@ impl Shared {
         } else {
             None
         };
-        // 9 and 10 under one vault lock: the row as the feed showed it, the names again
+        // 9 and 10 under one vault lock: the sender and the row as they are now, the names again
         // (a rename that synced since the checks above is not what the owner saw), then
         // the removal as the Mac's own "Remove exception" does after its owner check.
         let last_seq = lock(&self.feed).last_seq.unwrap_or(0);
@@ -2084,55 +2083,7 @@ impl Shared {
             {
                 return Handled::Aborted;
             }
-            let exceptions = vault.agent_exceptions(agent.id).unwrap_or_default();
-            still_shown(removal, item_id, &exceptions, last_seq)
-                .and_then(|()| {
-                    if names_hold(vault, removal, agent.id, item_id, mac_uuid) {
-                        Ok(())
-                    } else {
-                        Err(NAMES_CHANGED)
-                    }
-                })
-                .and_then(|()| {
-                    match vault.remove_agent_exception(agent.id, item_id, removal.kind) {
-                        Ok(true) => {
-                            let title = vault
-                                .item_refs()
-                                .ok()
-                                .and_then(|refs| refs.get(&item_id).map(|r| r.title.clone()))
-                                .unwrap_or_default();
-                            let mut reason = format!(
-                                "Removed on {name}: {} for {} and {title}",
-                                kind_words(removal.kind),
-                                agent.name
-                            );
-                            if removal.names.is_none() {
-                                // A v1 `only` removal: ids only (section 15).
-                                reason.push_str(&format!(
-                                    ". {name} did not sign the names; update Apassy on it"
-                                ));
-                            }
-                            let _ = vault.record_activity(&NewActivity {
-                                agent_id: Some(agent.id),
-                                agent_name: agent.name.clone(),
-                                item_id: Some(item_id),
-                                operation: ACTIVITY_OPERATION.to_owned(),
-                                decision: ActivityDecision::Allow,
-                                reason,
-                            });
-                            if removal.gives_authority() {
-                                let _ = vault.record_interaction(
-                                    InteractionKind::OwnerCheck,
-                                    &action.reason(),
-                                    &[item_id],
-                                );
-                            }
-                            Ok(())
-                        }
-                        Ok(false) => Err(CHANGED),
-                        Err(_) => Err(NOT_REMOVED),
-                    }
-                })
+            apply_removal(vault, active, &opened, &agent, item_id, &action, last_seq)
         };
         if let Err(refusal) = done {
             return self.refuse_action(active, record, key.as_ref(), &name, agent_line, refusal);
@@ -2270,6 +2221,63 @@ impl Shared {
             }
         }
     }
+}
+
+/// Steps 9 and 10 of section 9.5 for an action that passed its checks, with the vault locked
+/// by the caller: the sender may still answer (connect-requests-v1 section 9), the row is as
+/// the feed showed it, the names hold, and then the removal with its Activity line.
+fn apply_removal(
+    vault: &mut Vault,
+    active: &Active,
+    opened: &OpenedAction,
+    agent: &AgentSummary,
+    item_id: u64,
+    action: &OwnerAction,
+    last_seq: u64,
+) -> Result<(), Refusal> {
+    let removal = &opened.removal;
+    let name = &opened.sender.name;
+    if !still_answers(vault, &active.team_id, &opened.sender) {
+        return Err(NOT_A_DEVICE);
+    }
+    let exceptions = vault.agent_exceptions(agent.id).unwrap_or_default();
+    still_shown(removal, item_id, &exceptions, last_seq)?;
+    if !names_hold(vault, removal, agent.id, item_id, &active.me.uuid) {
+        return Err(NAMES_CHANGED);
+    }
+    match vault.remove_agent_exception(agent.id, item_id, removal.kind) {
+        Ok(true) => {}
+        Ok(false) => return Err(CHANGED),
+        Err(_) => return Err(NOT_REMOVED),
+    }
+    let title = vault
+        .item_refs()
+        .ok()
+        .and_then(|refs| refs.get(&item_id).map(|r| r.title.clone()))
+        .unwrap_or_default();
+    let mut reason = format!(
+        "Removed on {name}: {} for {} and {title}",
+        kind_words(removal.kind),
+        agent.name
+    );
+    if removal.names.is_none() {
+        // A v1 `only` removal: ids only (section 15).
+        reason.push_str(&format!(
+            ". {name} did not sign the names; update Apassy on it"
+        ));
+    }
+    let _ = vault.record_activity(&NewActivity {
+        agent_id: Some(agent.id),
+        agent_name: agent.name.clone(),
+        item_id: Some(item_id),
+        operation: ACTIVITY_OPERATION.to_owned(),
+        decision: ActivityDecision::Allow,
+        reason,
+    });
+    if removal.gives_authority() {
+        let _ = vault.record_interaction(InteractionKind::OwnerCheck, &action.reason(), &[item_id]);
+    }
+    Ok(())
 }
 
 /// What became of one action of an answer.
@@ -2877,5 +2885,113 @@ mod tests {
             names_here(&"a".repeat(80), "Shop database", "MacBook Pro")[0],
             digest(&"a".repeat(64), "Shop database", "MacBook Pro")
         );
+    }
+
+    /// Off refuses an action of the feed when the Mac reads it, and again in the step that
+    /// removes the row (connect-requests-v1 section 9): for a row that gives authority back
+    /// (Face ID key) and for one that takes it away (relay key).
+    #[test]
+    fn an_action_of_an_iphone_that_is_off_removes_nothing() {
+        use super::super::worker::test_session::{Session, TEAM};
+
+        const SEQ: u64 = 5;
+        for kind in [
+            ExceptionKind::Never,
+            ExceptionKind::AlwaysAsk,
+            ExceptionKind::Only,
+        ] {
+            let session = Session::new();
+            let device = session.device(TrustedDeviceKind::Iphone, 7);
+            let (agent, item) = session.agent_and_item();
+            let me = session.active.me.uuid.clone();
+            let now = unix_now();
+            let (item_uuid, created_at, names) = session.vault(|vault| {
+                vault.add_agent_exception(agent.id, item, kind).unwrap();
+                (
+                    vault.item_uuid(item).unwrap().unwrap(),
+                    vault.agent_exceptions(agent.id).unwrap()[0].created_at,
+                    names_in_vault(vault, agent.id, item, &me)
+                        .unwrap()
+                        .unwrap()
+                        .remove(0),
+                )
+            });
+            lock(&session.shared.feed).last_seq = Some(SEQ);
+            let mut removal = RemovalAction {
+                by: device.row.uuid.clone(),
+                to: me,
+                team_id: TEAM.to_owned(),
+                action_id: crate::questions::envelope::new_qid().unwrap(),
+                agent_id: agent.id,
+                item_uuid,
+                kind,
+                created_at,
+                feed_seq: SEQ,
+                time: now,
+                names: None,
+            };
+            let key = if removal.gives_authority() {
+                removal.names = Some(names);
+                &device.answer
+            } else {
+                &device.relay
+            };
+            let signature = key.sign(removal.string().unwrap().as_bytes()).unwrap();
+            let sealed = Sealed::new(
+                &session.key,
+                &action_aad(TEAM, &removal.action_id, &session.key.key_id(), 7, 1),
+                &ActionBody::new(&removal, &signature)
+                    .to_plaintext()
+                    .unwrap(),
+            )
+            .unwrap();
+            let record = FeedActionRecord {
+                action_id: removal.action_id.clone(),
+                seq: 1,
+                from_device_id: 7,
+                key_id: sealed.key_id,
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+                created_at: now,
+                expires_at: now + 60,
+            };
+            let rows = || session.vault(|vault| vault.agent_exceptions(agent.id).unwrap().len());
+            let target = Target {
+                team_id: TEAM.to_owned(),
+                me: session.active.me.clone(),
+                device_id: 1,
+            };
+            let open = || {
+                let devices = session.vault(|vault| vault.answering_devices().unwrap());
+                open_action(&record, &target, Some(&session.key), &devices, now)
+            };
+            let opened = open().unwrap();
+            let action = OwnerAction::RemoveAgentException {
+                agent_id: agent.id,
+                item_id: item,
+                kind,
+            };
+            let apply = || {
+                session.vault(|vault| {
+                    apply_removal(vault, &session.active, &opened, &agent, item, &action, SEQ)
+                })
+            };
+
+            session.turn(&device, false);
+            assert_eq!(open().unwrap_err(), NOT_A_DEVICE, "{kind:?}");
+            assert_eq!(
+                session.shared.handle_action(&session.active, &record),
+                Handled::Opened,
+                "{kind:?}"
+            );
+            assert_eq!(rows(), 1, "{kind:?}");
+            // The switch went off after every check of the action.
+            assert_eq!(apply(), Err(NOT_A_DEVICE), "{kind:?}");
+            assert_eq!(rows(), 1, "{kind:?}");
+
+            session.turn(&device, true);
+            assert_eq!(apply(), Ok(()), "{kind:?}");
+            assert_eq!(rows(), 0, "{kind:?}");
+        }
     }
 }

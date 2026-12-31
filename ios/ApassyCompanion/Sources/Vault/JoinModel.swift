@@ -86,6 +86,8 @@ final class JoinModel {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     /// The link of this join carries the Connect route, so its dial can say why the Mac is silent.
     @ObservationIgnored private var linkDials = false
+    /// The code of this join is one of the Apassy Connect account: no text names a relay.
+    private(set) var joinsAccount = false
     /// The passphrase that opened the copy, only until the owner answers the Face ID offer.
     @ObservationIgnored private var openedWith: String?
 
@@ -141,11 +143,13 @@ final class JoinModel {
         case .deviceLink(let link):
             scanNote = nil
             node = nil
+            joinsAccount = false
             step = .name(link: link.text)
         case .connect(let connectCode):
             // Apassy Connect: the same name step, then the words of the account.
             scanNote = nil
             node = nil
+            joinsAccount = true
             step = .name(link: connectCode)
         case .nodePairing, .unusable, .notApassy:
             scanNote = code.problem
@@ -156,12 +160,12 @@ final class JoinModel {
     static let approvalsInstructions = "\(ApassyCode.macPlace) The Mac shows a QR code."
 
     /// The item of that menu for the code of the Connect account.
-    static let accountPlace = "\(ApassyCode.macPlace) › iPhone for Connect"
+    static let accountPlace = "\(ApassyCode.macPlace) › Apassy Connect › iPhone"
     static let accountInstructions = "\(accountPlace). The Mac shows a QR code."
 
     /// A requests code in the scan of the Connect account.
     static let requestsCodeNote =
-        "This code is for requests, not for your account. On your Mac, choose Add Device… › iPhone for Connect."
+        "This code is for requests, not for your account. On your Mac, choose Add Device… › Apassy Connect › iPhone."
 
     /// Approvals come through a vault on this iPhone. A vault that syncs through iCloud Drive comes
     /// from Files first; Requests then connects it with the same code.
@@ -505,7 +509,7 @@ final class JoinModel {
         case .joinRefused?: title = "The Mac did not add this iPhone"
         case .alreadyConnected?: title = "This iPhone is on Apassy Connect already"
         case .safetyMismatch?: title = "The words do not match"
-        case .relayUnreachable?: title = "The relay does not answer"
+        case .relayUnreachable?: title = joinsAccount ? "Apassy Connect does not answer" : "The relay does not answer"
         case .unsupportedSchema?: title = "Update Apassy"
         default: title = "This iPhone was not added"
         }

@@ -65,6 +65,7 @@ const FENCED: &[&str] = &[
     "agent_add",
     "agent_remove",
     "device_remove",
+    "requests_refuse",
     "history_act",
     "item_create",
     "item_update",

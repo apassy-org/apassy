@@ -157,12 +157,23 @@ pub enum QuestionsAvailability {
     Removed { team_id: String, sync: bool },
 }
 
+/// The membership that this device asks through: the one of this Mac's own requests queue
+/// while it has one ([`crate::relay::requests::own_queue`]), else [`primary_membership`].
+/// Code that changes, moves, or names the questions team of the vault uses
+/// [`primary_membership`].
+pub fn questions_membership(vault: &Vault) -> VaultResult<Option<RelayMembership>> {
+    match crate::relay::requests::own_queue(vault)? {
+        Some(own) => Ok(Some(own.membership)),
+        None => primary_membership(vault),
+    }
+}
+
 /// The membership with the purpose `questions`, or `None`. At most one is used: the
 /// membership of the questions team that the vault names (`Vault::questions_team`), else
 /// the first by team. During "Move Approvals to Connect" the vault keeps the hosted
 /// membership beside the node one until the first round trip
 /// ([`move_questions_keeping_hosted`]); the named team is the node team then.
-pub fn questions_membership(vault: &Vault) -> VaultResult<Option<RelayMembership>> {
+pub fn primary_membership(vault: &Vault) -> VaultResult<Option<RelayMembership>> {
     let mut asking: Vec<RelayMembership> = vault
         .relay_memberships()?
         .into_iter()
@@ -212,7 +223,7 @@ pub fn move_questions_keeping_hosted(
     if node.pin.is_none() || node.team_id == hosted_team {
         return Err(SyncError::InvalidRelayAddress);
     }
-    questions_membership(vault)?
+    primary_membership(vault)?
         .filter(|membership| membership.team_id == hosted_team)
         .ok_or(SyncError::NotEnabled)?;
     if vault.trusted_key_removed(&node.public_key)? {
@@ -332,7 +343,7 @@ impl PathEnded {
 /// What "Send questions through the relay" can do for the open vault. Off by default:
 /// only a membership with the purpose `questions` turns it on.
 pub fn questions_availability(vault: &Vault) -> VaultResult<QuestionsAvailability> {
-    if let Some(membership) = questions_membership(vault)? {
+    if let Some(membership) = primary_membership(vault)? {
         if vault.trusted_key_removed(&membership.public_key)? {
             return Ok(QuestionsAvailability::Removed {
                 sync: membership.purposes.contains(&MembershipPurpose::Sync),
@@ -396,7 +407,7 @@ pub fn questions_team_for_sync(
     vault: &Vault,
     url: &RelayUrl,
 ) -> Result<Option<RelayMembership>, SyncError> {
-    let Some(membership) = questions_membership(vault)? else {
+    let Some(membership) = primary_membership(vault)? else {
         return Ok(None);
     };
     let same_relay =
@@ -422,7 +433,7 @@ pub fn this_device_removed(vault: &Vault, membership: &RelayMembership) -> Vault
 /// Mac registers as a trusted device named `device_name`. No relay call. `NotEnabled`:
 /// the vault does not sync through the relay ([`create_questions_team`] then).
 pub fn enable_questions(vault: &mut Vault, device_name: &str) -> Result<TrustedDevice, SyncError> {
-    if let Some(membership) = questions_membership(vault)? {
+    if let Some(membership) = primary_membership(vault)? {
         vault.ensure_question_key()?;
         return Ok(register_this_device(vault, &membership, device_name)?);
     }
@@ -460,7 +471,7 @@ pub fn create_questions_team(
     if vault.is_locked() {
         return Err(SyncError::Vault(VaultErrorKind::Locked));
     }
-    if questions_membership(vault)?.is_some() || existing_questions_team(vault)?.is_some() {
+    if primary_membership(vault)?.is_some() || existing_questions_team(vault)?.is_some() {
         return Err(SyncError::AlreadyEnabled);
     }
     let membership = new_questions_team(relay_url, team_code, vault_name, device_name)?;
@@ -529,7 +540,7 @@ pub fn adopt_questions_team(
     if vault.is_locked() {
         return Err(SyncError::Vault(VaultErrorKind::Locked));
     }
-    if questions_membership(vault)?.is_some()
+    if primary_membership(vault)?.is_some()
         || existing_questions_team(vault)?.is_some_and(|team| team != membership.team_id)
     {
         return Err(SyncError::AlreadyEnabled);
@@ -604,7 +615,8 @@ pub fn move_questions_to_relay(
 
 /// Put the questions of the vault on `next` instead of the membership of `old_team`, and
 /// name its team as the questions team. A membership that the vault has already (relay
-/// sync) only gets the purpose `questions`. On a failure the old questions come back.
+/// sync) only gets the purpose `questions`. On a failure the old questions come back. After
+/// a success the old row of this Mac goes with its key ([`retire_old_key`]).
 fn swap_questions(
     vault: &mut Vault,
     next: &RelayMembership,
@@ -617,7 +629,7 @@ fn swap_questions(
     if next.team_id == old_team {
         return Err(SyncError::InvalidRelayAddress);
     }
-    let old = questions_membership(vault)?
+    let old = primary_membership(vault)?
         .filter(|membership| membership.team_id == old_team)
         .ok_or(SyncError::NotEnabled)?;
     if vault.trusted_key_removed(&next.public_key)? {
@@ -641,7 +653,12 @@ fn swap_questions(
         }),
     };
     match kept {
-        Ok(()) => Ok(old),
+        Ok(()) => {
+            // The questions are on the new team already, so a failure here is no failure of
+            // the change: the old row then stays in the list, where the owner can remove it.
+            let _ = retire_old_key(vault, &old);
+            Ok(old)
+        }
         Err(error) => {
             // The old questions come back as they were.
             let _ = if questions_only(&old) {
@@ -653,6 +670,25 @@ fn swap_questions(
             Err(error)
         }
     }
+}
+
+/// Remove the trusted device row of this Mac for `old`, a membership that it left: its private
+/// key is gone, and the row would stay as another trusted Mac. A key that a membership still
+/// uses (relay sync) keeps its row. Only the row with exactly this key goes. The question key
+/// stays, because this Mac still reads the questions. The number of the old team stays in the
+/// removed row until its relay confirms the revocation.
+fn retire_old_key(vault: &mut Vault, old: &RelayMembership) -> VaultResult<()> {
+    if vault
+        .relay_memberships()?
+        .iter()
+        .any(|membership| membership.public_key == old.public_key)
+    {
+        return Ok(());
+    }
+    if let Some(device) = this_device(vault, old)? {
+        vault.remove_trusted_device(&device.uuid)?;
+    }
+    Ok(())
 }
 
 /// Take the purpose `questions` from `membership`; a notifications-only one goes with its
@@ -682,7 +718,7 @@ pub fn join_questions_team(
     if vault.is_locked() {
         return Err(SyncError::Vault(VaultErrorKind::Locked));
     }
-    if questions_membership(vault)?.is_some()
+    if primary_membership(vault)?.is_some()
         || vault
             .questions_team()?
             .is_some_and(|team| team != membership.team_id)
@@ -773,10 +809,10 @@ pub fn questions_only(membership: &RelayMembership) -> bool {
 /// During "Move Approvals to Connect" the kept hosted membership loses the purpose too,
 /// so off never falls back to the old path.
 pub fn disable_questions(vault: &mut Vault) -> VaultResult<bool> {
-    let mut any = false;
+    let mut any = vault.forget_own_queue()?;
     // At most the node team and the kept hosted team; the bound guards a loop.
     for _ in 0..4 {
-        let Some(membership) = questions_membership(vault)? else {
+        let Some(membership) = primary_membership(vault)? else {
             break;
         };
         drop_questions(vault, &membership)?;
@@ -1329,6 +1365,78 @@ mod tests {
                 .purposes,
             both
         );
+    }
+
+    /// The move to the node leaves one live row of this Mac, with its new key. The other devices
+    /// of the old team and the question key stay, and a key that still syncs keeps its row.
+    #[test]
+    fn a_move_retires_only_the_old_key_of_this_mac() {
+        const HOSTED: &str = "t_hostedaaaa";
+        for syncs in [false, true] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut vault = Vault::create(&dir.path().join("r.db"), "synthetic-row-pass").unwrap();
+            vault.unlock("synthetic-row-pass").unwrap();
+            let hosted = membership(HOSTED, crate::sync::DEFAULT_RELAY_URL, false);
+            let old = adopt_questions_team(&mut vault, &hosted, "Synthetic Mac").unwrap();
+            if syncs {
+                let both = BTreeSet::from([MembershipPurpose::Questions, MembershipPurpose::Sync]);
+                vault.set_membership_purposes(HOSTED, &both).unwrap();
+            }
+            // Another Mac with the same name, and an iPhone.
+            let mut others = Vec::new();
+            for (number, name, kind) in [
+                (2, "Synthetic Mac", TrustedDeviceKind::Mac),
+                (3, "Synthetic iPhone", TrustedDeviceKind::Iphone),
+            ] {
+                let uuid = new_device_uuid().unwrap();
+                let key = DeviceKey::generate().unwrap();
+                vault
+                    .register_trusted_device(&uuid, name, kind, key.public_key(), None)
+                    .unwrap();
+                vault
+                    .set_trusted_device_relay_id(&uuid, HOSTED, number)
+                    .unwrap();
+                others.push(vault.trusted_device(&uuid).unwrap().unwrap());
+            }
+            let question_key = vault.question_key().unwrap().unwrap().key_id();
+
+            let node = membership("t_nodebbbbbb", "https://100.64.0.7:8444", true);
+            // A move that fails retires nothing.
+            assert!(
+                move_questions_to_node(&mut vault, &node, "t_otherddddd", "Synthetic Mac").is_err()
+            );
+            assert!(vault.trusted_device(&old.uuid).unwrap().is_some());
+
+            move_questions_to_node(&mut vault, &node, HOSTED, "Synthetic Mac").unwrap();
+            assert!(this_device(&vault, &node).unwrap().is_some());
+            for other in &others {
+                assert_eq!(
+                    vault.trusted_device(&other.uuid).unwrap().as_ref(),
+                    Some(other)
+                );
+            }
+            assert_eq!(
+                vault.question_key().unwrap().unwrap().key_id(),
+                question_key
+            );
+            assert_eq!(this_device(&vault, &hosted).unwrap().is_some(), syncs);
+            assert_eq!(
+                vault.trusted_key_removed(&hosted.public_key).unwrap(),
+                !syncs
+            );
+            assert_eq!(
+                vault.trusted_devices().unwrap().len(),
+                if syncs { 4 } else { 3 }
+            );
+            // The number of the old key waits for the old relay, as after each removal.
+            let pending = vault.pending_relay_revocations(HOSTED).unwrap();
+            assert_eq!(pending.len(), usize::from(!syncs));
+            assert!(
+                pending
+                    .iter()
+                    .all(|row| row.uuid == old.uuid && row.relay_device_id == hosted.device_id)
+            );
+        }
     }
 
     #[test]

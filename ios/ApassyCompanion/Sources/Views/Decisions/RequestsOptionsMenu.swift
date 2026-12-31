@@ -40,7 +40,7 @@ struct RequestsOptionsMenu: View {
                 }
             }
             Section {
-                ForEach(model?.clearableHistoryVaults ?? [], id: \.vaultID) { vault in
+                ForEach(model?.historyMenuVaults ?? [], id: \.vaultID) { vault in
                     Button("Clear \(vault.vaultName) History", systemImage: "trash", role: .destructive) { clear(vault) }
                 }
             }

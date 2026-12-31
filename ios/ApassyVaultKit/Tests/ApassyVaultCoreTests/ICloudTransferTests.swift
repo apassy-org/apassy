@@ -31,6 +31,21 @@ final class LocalICloudFiles: ICloudFileAccess, @unchecked Sendable {
         if stale { throw VaultError(.io, "Select the file again.") }
         return URL(fileURLWithPath: String(decoding: data, as: UTF8.self))
     }
+    /// Runs right after a new file is complete. A throw here is a crash before the core knows it.
+    var afterNewFile: (@Sendable () throws -> Void)?
+
+    func makeFolderBookmark(for folder: URL) throws -> Data { try makeBookmark(for: folder) }
+    func makeBookmark(named name: String, in folder: URL) throws -> Data? {
+        let url = folder.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? try makeBookmark(for: url) : nil
+    }
+    func publishNew(from source: URL, named name: String, in folder: URL, outputHash: String,
+        authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool {
+        let written = try CoordinatedICloudFileAccess(items: FakeICloud()).publishNew(
+            from: source, named: name, in: folder, outputHash: outputHash, authorize: authorize)
+        if written { try afterNewFile?() }
+        return written
+    }
     func hasChanged(at url: URL, previousHash: String?) throws -> Bool {
         if !conflicts.isEmpty { return true }
         return try CoordinatedICloudFileAccess.hash(url) != previousHash

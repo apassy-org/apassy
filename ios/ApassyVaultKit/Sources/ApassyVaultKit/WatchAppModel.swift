@@ -8,6 +8,10 @@ public enum WatchConnectProblem: Equatable, Sendable {
     case codeExpired
     /// `detail`: what the network layer of the watch said (`WatchService.networkProblem`).
     case relayUnreachable(detail: String?)
+    /// Cancel found no open request: a Mac may have allowed this watch before.
+    case askNotPending
+    /// The owner left a request that the iPhone did not take back.
+    case askMayBeOpen
     /// A sentence of the core or of this watch.
     case other(String)
 
@@ -18,8 +22,17 @@ public enum WatchConnectProblem: Equatable, Sendable {
         case .relayUnreachable(let detail):
             "Couldn't reach the relay. Check that this watch is online, then start again on your iPhone."
                 + (detail.map { "\n\nDetails: \($0)" } ?? "")
+        case .askNotPending:
+            "No request was open. If your Mac already allowed this watch, remove it there."
+        case .askMayBeOpen: "The request may still be open. Don't allow this watch on your Mac."
         case .other(let message): message
         }
+    }
+
+    /// A failure of the requests through the iPhone: no code and no words are part of them.
+    static func ofAsk(_ error: any Error) -> WatchConnectProblem {
+        guard let error = error as? VaultError else { return of(error) }
+        return .other(error.message)
     }
 
     static func of(_ error: any Error) -> WatchConnectProblem {
@@ -47,6 +60,10 @@ public enum WatchScreen: Equatable, Sendable {
     case connecting
     /// S3: the six safety words.
     case words([String])
+    /// The iPhone asked for this watch, and a Mac must allow it. `note`: what the watch waits for.
+    case askingMac(note: String?)
+    /// Cancel of that request: the iPhone takes it back. `problem`: why it is not cancelled yet.
+    case cancellingAsk(problem: String?)
     /// S5: connected to `vault`, on these Macs.
     case connected(vault: String, macs: [String])
     /// A1 and the screens above it.
@@ -84,6 +101,15 @@ public final class WatchAppModel {
     @ObservationIgnored private let deviceName: String
     @ObservationIgnored private let pollInterval: Duration
     @ObservationIgnored private var launchLink: String?
+    /// The iPhone, for the requests through Apassy Connect. Nil in previews.
+    @ObservationIgnored private let phone: (any WatchRequestsPhone)?
+    @ObservationIgnored private let settings: any SettingsStore
+    @ObservationIgnored private let askInterval: Duration
+    @ObservationIgnored private let refreshPause: Duration
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var lastPhoneRefresh: ContinuousClock.Instant?
+    /// The iPhone said that its keys changed, and this watch did not take them yet.
+    @ObservationIgnored private var hasNewKeys = false
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     @ObservationIgnored private var connectGeneration = 0
     @ObservationIgnored private var started = false
@@ -98,13 +124,20 @@ public final class WatchAppModel {
     ///   - service: the core, or nil when it did not start (`startupError` says why).
     ///   - deviceName: the name of the watch, for the link name (`WatchConnectLink.defaultName`).
     ///   - launchLink: a Connect code to start with (a development aid of the Simulator).
+    ///   - phone, settings: the iPhone, and whether this watch gets its keys from it.
     ///   - progress, path, showsSettings: the state of a preview.
     public init(
         service: (any WatchService)?, keys: any WatchAnswerKeys, replica: any WatchReplicaStore,
         deviceName: String, startupError: String? = nil, launchLink: String? = nil,
         progress: [String: WatchAnswerProgress] = [:], path: [WatchRoute] = [], showsSettings: Bool = false,
-        pollInterval: Duration = .seconds(2), retryDelays: [Duration] = [.seconds(2), .seconds(4)]
+        pollInterval: Duration = .seconds(2), retryDelays: [Duration] = [.seconds(2), .seconds(4)],
+        phone: (any WatchRequestsPhone)? = nil, settings: any SettingsStore = MemorySettingsStore(),
+        askInterval: Duration = .seconds(5), refreshPause: Duration = .seconds(60)
     ) {
+        self.phone = phone
+        self.settings = settings
+        self.askInterval = askInterval
+        self.refreshPause = refreshPause
         self.service = service
         self.keys = keys
         self.replica = replica
@@ -115,10 +148,29 @@ public final class WatchAppModel {
         self.pollInterval = pollInterval
         self.requests = WatchRequestsModel(
             service: service ?? UnavailableWatchService(), keys: keys, progress: progress, retryDelays: retryDelays)
+        requests.usesPhone = settings.bool(forKey: Self.usesPhoneKey)
         if service == nil {
             screen = .unavailable(startupError ?? "Apassy couldn't open its data on this watch.")
         }
     }
+
+    /// Which watch this is, for the switch of the iPhone. Nil fingerprint while the first status runs, or
+    /// while the replica is closed after a launch: the iPhone ends nothing for that.
+    public var identity: WatchIdentity {
+        let fingerprint: String? =
+            switch screen {
+            case .starting, .unavailable: nil
+            case .connect, .removed, .connecting, .words: knowsItself ? "" : nil
+            case .askingMac, .cancellingAsk, .connected, .requests: ownFingerprint
+            }
+        return WatchIdentity(fingerprint: fingerprint, hasPasscode: hasPasscode)
+    }
+
+    /// The fingerprint of the relay key, from the last offer or status.
+    private var ownFingerprint: String?
+    private var hasPasscode: Bool?
+    /// The first status and the ask of an earlier launch are read.
+    private var knowsItself = false
 
     /// The live updates run: the requests show and the app is not in the background. Wrist down
     /// (inactive, Always On) keeps the running long poll; a wrist flick does not start another.
@@ -135,7 +187,7 @@ public final class WatchAppModel {
     public var connectionReport: WatchConnectionReport? {
         switch screen {
         case .starting, .unavailable: nil
-        case .connect, .connecting, .words: .notConnected
+        case .connect, .connecting, .words, .askingMac, .cancellingAsk: .notConnected
         case .removed: .removed
         case .connected(let vault, _): .connected(vault: vault)
         case .requests: .connected(vault: vaultName ?? "")
@@ -161,6 +213,7 @@ public final class WatchAppModel {
             break
         case .background:
             reopenWhenActive = true
+            refreshTask?.cancel()
             requests.clearSensitive()
             path = []
             showsSettings = false
@@ -179,6 +232,8 @@ public final class WatchAppModel {
 
     private func becameActive() async {
         guard phase == .active else { return }
+        hasPasscode = await Self.canSign(keys)
+        guard phase == .active else { return }
         if !started {
             started = true
             reopenWhenActive = false
@@ -192,6 +247,11 @@ public final class WatchAppModel {
         }
     }
 
+    /// Off the main actor: the answer comes from the system.
+    private nonisolated static func canSign(_ keys: any WatchAnswerKeys) async -> Bool {
+        await Task.detached { keys.canSign }.value
+    }
+
     private func suspendInBackground() async {
         guard phase == .background, screen == .requests, let service else { return }
         try? await service.suspend()
@@ -200,12 +260,14 @@ public final class WatchAppModel {
     /// The first status after launch.
     func start() async {
         guard let service else { return }
+        defer { knowsItself = true }
         do {
             let status = try await service.status(answerKey: nil)
             self.status = status
             switch status.state {
             case .unpaired:
                 screen = .connect(nil)
+                await resumeAsk()
             case .connecting:
                 // A connection of an earlier launch does not survive; start again.
                 try? await service.connectCancel()
@@ -213,6 +275,11 @@ public final class WatchAppModel {
             case .removed:
                 screen = .removed
             case .locked, .ready:
+                if settings.bool(forKey: Self.cancelsAskKey) {
+                    // The keys came while the owner cancelled, and the app ended before it forgot them.
+                    await forgetLocally(problem: .askNotPending)
+                    return
+                }
                 screen = .requests
                 await open()
             }
@@ -255,6 +322,7 @@ public final class WatchAppModel {
             apply(status)
             guard screen == .requests else { return }
             await refreshRequests()
+            refreshFromPhone()
         } catch let error as VaultError where error.code == .wrongPassphrase {
             await forgetLocally(problem: .other(WatchListNotice.connectAgain.message))
         } catch {
@@ -266,6 +334,7 @@ public final class WatchAppModel {
 
     private func apply(_ status: WatchStatus) {
         self.status = status
+        if let identity = status.identity { ownFingerprint = identity }
         switch status.state {
         case .removed:
             requests.clearSensitive()
@@ -286,7 +355,11 @@ public final class WatchAppModel {
 
     /// Read the requests; a removal or a lock found on the way changes the screen.
     public func refreshRequests() async {
-        guard let problem = await requests.refresh() else { return }
+        guard let problem = await requests.refresh() else {
+            // The Mac made a new question key: the iPhone has it after its next sync.
+            if requests.notice == .connectAgain || hasNewKeys { refreshFromPhone() }
+            return
+        }
         let status = try? await service?.status(answerKey: nil)
         switch problem.code {
         case .locked:
@@ -295,6 +368,7 @@ public final class WatchAppModel {
             apply(WatchStatus(state: .removed, vault: status?.vault, macs: status?.macs ?? [], own: status?.own))
         default:
             if let status { apply(status) }
+            if hasNewKeys { refreshFromPhone() }
         }
     }
 
@@ -318,6 +392,7 @@ public final class WatchAppModel {
                 let changed = try await service.wait(timeout: 25)
                 failures = 0
                 guard !Task.isCancelled, isLive else { return }
+                if hasNewKeys { refreshFromPhone() }
                 if changed {
                     await refreshRequests()
                 } else if began.duration(to: .now) < .seconds(1) {
@@ -345,7 +420,7 @@ public final class WatchAppModel {
         guard service != nil else { return "Apassy can't open on this watch." }
         guard screen.takesLink else {
             switch screen {
-            case .connecting, .words: return "This watch is connecting. Finish or cancel on the watch."
+            case .connecting, .words, .askingMac, .cancellingAsk: return "This watch is connecting. Finish or cancel on the watch."
             default: return "This watch is connected already. Remove it in This watch first."
             }
         }
@@ -386,6 +461,7 @@ public final class WatchAppModel {
             let answerKey = try keys.create(team: team)
             let secret = try replica.create(team: team)
             let name = WatchConnectLink.defaultName(deviceName: deviceName)
+            setUsesPhone(false)
             var info = try await service.connectStart(
                 link: link, name: name, answerKey: answerKey, passphrase: secret.passphrase)
             while generation == connectGeneration, !Task.isCancelled {
@@ -435,19 +511,339 @@ public final class WatchAppModel {
         guard generation == connectGeneration else { return }
         keys.delete(team: team)
         replica.delete()
+        dropSentAsk()
         screen = .connect(problem)
+    }
+
+    // MARK: - Requests through Apassy Connect
+
+    static let usesPhoneKey = "requests.keys-from-iphone"
+
+    /// Whether this watch gets its keys and its route from the iPhone (connect-requests-v1 section 8).
+    private func setUsesPhone(_ value: Bool) {
+        settings.set(value, forKey: Self.usesPhoneKey)
+        requests.usesPhone = value
+        if !value { hasNewKeys = false }
+    }
+
+    /// The vault and the offer that the iPhone got last. A cancel names exactly this offer, also after a
+    /// new launch. It holds public keys and their signature, no secret.
+    static let sentAskKey = "requests.sent-ask"
+    /// The owner chose Cancel, and the iPhone did not confirm it yet.
+    static let cancelsAskKey = "requests.cancels-ask"
+
+    private var sentAsk: (vaultID: String, offer: String)? {
+        guard let kept = settings.stringArray(forKey: Self.sentAskKey), kept.count == 2 else { return nil }
+        return (kept[0], kept[1])
+    }
+
+    private func dropSentAsk() {
+        settings.removeObject(forKey: Self.sentAskKey)
+        settings.removeObject(forKey: Self.cancelsAskKey)
+    }
+
+    /// The iPhone wants to ask a Mac for this watch: the offer of this watch for `vaultID`. The answer
+    /// key and the passphrase stay here, the same ones for the keys that come later. An error is a
+    /// sentence for the iPhone.
+    ///
+    /// `fresh`: the switch of the iPhone starts over. The keys of this vault and of an earlier ask go, and
+    /// every key of the offer is new. A watch of another vault keeps it.
+    public func beginRequests(vaultID: String, fresh: Bool = false) async throws -> String {
+        guard service != nil, phone != nil else { throw VaultError(.internal, "Apassy can't open on this watch.") }
+        guard WatchRequestsAsk.isVaultID(vaultID) else { throw VaultError(.invalidInput, "Update Apassy on your iPhone.") }
+        guard phase != .background else {
+            throw VaultError(.locked, "Open Apassy on your Apple Watch, then try again.")
+        }
+        switch screen {
+        case .requests where !fresh: return try await offerOfReplica(vaultID: vaultID)
+        case .requests: try requireReplica(of: vaultID)
+        case .connect, .removed, .askingMac, .cancellingAsk: break
+        case .connecting, .words, .connected:
+            throw VaultError(.busy, "This watch is connecting. Finish or cancel on the watch.")
+        case .starting, .unavailable: throw VaultError(.busy, "Apassy is not ready on your watch. Try again.")
+        }
+        let startsOver = fresh || screen == .removed
+        if fresh {
+            path = []
+            showsSettings = false
+            refreshTask?.cancel()
+            setUsesPhone(false)
+        }
+        let team = WatchRequestsAsk.team(vaultID: vaultID)
+        connectGeneration += 1
+        let generation = connectGeneration
+        let previous = connectTask
+        previous?.cancel()
+        screen = .askingMac(note: nil)
+        let making = Task { [weak self] () async throws -> String in
+            await previous?.value
+            guard let self else { throw CancellationError() }
+            return try await self.makeAsk(team: team, wasRemoved: startsOver, generation: generation)
+        }
+        connectTask = Task { _ = await making.result }
+        settings.removeObject(forKey: Self.cancelsAskKey)
+        do {
+            let offer = try await making.value
+            guard generation == connectGeneration else { throw CancellationError() }
+            settings.set([vaultID, offer], forKey: Self.sentAskKey)
+            ownFingerprint = WatchRequestsAsk.identity(offer: offer)
+            connectTask = Task { [weak self] in
+                await self?.awaitMac(vaultID: vaultID, team: team, offer: offer, generation: generation)
+            }
+            return offer
+        } catch {
+            guard generation == connectGeneration, !(error is CancellationError) else {
+                throw VaultError(.cancelled, "The connection was cancelled on the watch.")
+            }
+            fail(.ofAsk(error), team: team, generation: generation)
+            throw error
+        }
+    }
+
+    /// The keys of the ask: those that wait already for the same vault, else new ones.
+    private func makeAsk(team: String, wasRemoved: Bool, generation: Int) async throws -> String {
+        guard let service, generation == connectGeneration else { throw CancellationError() }
+        let old = try replica.load()
+        if wasRemoved {
+            // A key of a removed watch never counts again, and a new attempt has new keys.
+            try? await service.forget()
+            requests.reset()
+            guard generation == connectGeneration else { throw CancellationError() }
+        }
+        let answerKey: Data
+        let secret: WatchReplicaSecret
+        if !wasRemoved, let old, old.team == team, let key = keys.publicKey(team: team) {
+            (answerKey, secret) = (key, old)
+        } else {
+            if let old { keys.delete(team: old.team) }
+            answerKey = try keys.create(team: team)
+            secret = try replica.create(team: team)
+        }
+        return try await service.requestsOffer(
+            name: WatchConnectLink.defaultName(deviceName: deviceName), answerKey: answerKey,
+            passphrase: secret.passphrase)
+    }
+
+    /// The offer of a connected watch, with the keys that it has: a Mac moves it to Apassy Connect.
+    private func offerOfReplica(vaultID: String) async throws -> String {
+        try requireReplica(of: vaultID)
+        let generation = connectGeneration
+        guard let offer = try await replicaOffer(), generation == connectGeneration, screen == .requests else {
+            throw VaultError(.busy, "Apassy is not ready on your watch. Try again.")
+        }
+        setUsesPhone(true)
+        return offer
+    }
+
+    private func requireReplica(of vaultID: String) throws {
+        guard status?.vault?.id == vaultID else {
+            throw VaultError(.alreadyConnected, "This watch is connected to another vault. Remove it in This watch first.")
+        }
+    }
+
+    private func replicaOffer() async throws -> String? {
+        guard let service, let secret = try replica.load(), let key = keys.publicKey(team: secret.team) else { return nil }
+        return try await service.requestsOffer(
+            name: WatchConnectLink.defaultName(deviceName: deviceName), answerKey: key, passphrase: secret.passphrase)
+    }
+
+    /// An ask of an earlier launch goes on with its keys.
+    private func resumeAsk() async {
+        if phone != nil, sentAsk != nil, settings.bool(forKey: Self.cancelsAskKey) {
+            // The owner cancelled in an earlier launch: this watch takes no keys for it.
+            screen = .cancellingAsk(problem: "The request isn't cancelled yet.")
+            return
+        }
+        guard phone != nil, let secret = try? replica.load(),
+            let vaultID = WatchRequestsAsk.vaultID(team: secret.team), keys.publicKey(team: secret.team) != nil
+        else { return }
+        let generation = connectGeneration
+        guard let offer = try? await replicaOffer(), generation == connectGeneration, screen == .connect(nil) else { return }
+        ownFingerprint = WatchRequestsAsk.identity(offer: offer)
+        screen = .askingMac(note: nil)
+        connectTask = Task { [weak self] in
+            await self?.awaitMac(vaultID: vaultID, team: secret.team, offer: offer, generation: generation)
+        }
+    }
+
+    /// Ask the iPhone for the sealed keys until a Mac allowed this watch, then make the replica.
+    private func awaitMac(vaultID: String, team: String, offer: String, generation: Int) async {
+        guard let service, let phone else { return }
+        while generation == connectGeneration {
+            do { try await Task.sleep(for: askInterval) } catch { return }
+            guard generation == connectGeneration else { return }
+            guard phase != .background else { continue }
+            let handoff: String
+            do {
+                handoff = try await phone.handoff(vaultID: vaultID, offer: offer)
+            } catch let error as VaultError where error.code == .cancelled {
+                // The iPhone gave up: no Face ID, or it was turned off there.
+                return fail(.other(error.message), team: team, generation: generation)
+            } catch {
+                guard generation == connectGeneration else { return }
+                let waits = (error as? VaultError)?.code == .notReady
+                screen = .askingMac(note: waits ? nil : error.localizedDescription)
+                continue
+            }
+            guard generation == connectGeneration else { return }
+            guard phase != .background else { continue }
+            guard let secret = try? replica.load(), secret.team == team, let key = keys.publicKey(team: team) else {
+                return fail(.other(WatchListNotice.connectAgain.message), team: team, generation: generation)
+            }
+            do {
+                _ = try await service.requestsApply(handoff: handoff, answerKey: key, passphrase: secret.passphrase)
+            } catch let error as VaultError
+                where [.relayUnreachable, .rateLimited, .busy, .locked, .cancelled].contains(error.code)
+            {
+                continue
+            } catch {
+                return fail(.ofAsk(error), team: team, generation: generation)
+            }
+            guard generation == connectGeneration else {
+                // Cancelled while the core made the replica: nothing of it stays.
+                try? await service.forget()
+                return
+            }
+            setUsesPhone(true)
+            lastPhoneRefresh = .now
+            guard phase != .background else {
+                dropSentAsk()
+                try? await service.suspend()
+                screen = .requests
+                return reopenLater()
+            }
+            let fresh = try? await service.status(answerKey: key)
+            guard generation == connectGeneration else {
+                try? await service.forget()
+                return
+            }
+            dropSentAsk()
+            guard let fresh else {
+                screen = .requests
+                return
+            }
+            apply(fresh)
+            screen = .connected(
+                vault: WatchRequestText.escaped(fresh.vault?.name ?? ""), macs: fresh.macs.map(WatchRequestText.escaped))
+            return
+        }
+    }
+
+    /// Take the question key and the route of now from the iPhone, at most once in a while. Only for a
+    /// watch that asked through its iPhone; it never interrupts an answer.
+    private func refreshFromPhone() {
+        guard requests.usesPhone, phone != nil, refreshTask == nil, isLive else { return }
+        let told = hasNewKeys
+        if !told, let last = lastPhoneRefresh, last.duration(to: .now) < refreshPause { return }
+        // During an answer the keys stay as they are: `refreshRequests` comes back here after it.
+        if told, requests.isAnswering { return }
+        hasNewKeys = false
+        lastPhoneRefresh = .now
+        let generation = connectGeneration
+        refreshTask = Task { [weak self] in
+            let taken = await self?.takeKeys(generation: generation) ?? true
+            guard let self else { return }
+            refreshTask = nil
+            if hasNewKeys {
+                // The keys changed again during this refresh.
+                refreshFromPhone()
+            } else if told, !taken, generation == connectGeneration {
+                hasNewKeys = true
+            }
+        }
+    }
+
+    /// The iPhone says that the keys or the routes of `vaultID` changed: a Mac came, moved, or left. The
+    /// watch asks for them now, or after the answer that runs. The message itself changes nothing.
+    public func keysChanged(vaultID: String) {
+        guard requests.usesPhone, status?.vault?.id == vaultID else { return }
+        hasNewKeys = true
+        refreshFromPhone()
+    }
+
+    /// The refresh that runs, for tests.
+    func phoneRefreshFinished() async {
+        while let task = refreshTask { await task.value }
+    }
+
+    /// False: this watch still has its earlier keys.
+    private func takeKeys(generation: Int) async -> Bool {
+        guard let service, let phone, let vaultID = status?.vault?.id, let secret = try? replica.load(),
+            let key = keys.publicKey(team: secret.team), let offer = try? await replicaOffer(),
+            let handoff = try? await phone.handoff(vaultID: vaultID, offer: offer)
+        else { return false }
+        guard generation == connectGeneration, isLive, !Task.isCancelled, !requests.isAnswering else { return false }
+        guard (try? await service.requestsApply(handoff: handoff, answerKey: key, passphrase: secret.passphrase)) != nil,
+            generation == connectGeneration, isLive, !Task.isCancelled,
+            let fresh = try? await service.status(answerKey: key), generation == connectGeneration, isLive
+        else { return false }
+        apply(fresh)
+        if screen == .requests { await requests.refresh() }
+        return true
+    }
+
+    /// Cancel while the watch waits for a Mac: the iPhone takes the request back. The keys of the watch
+    /// stay until it answered, so the owner can try again. This never ends an allowance: when a Mac was
+    /// first, the owner removes the watch there.
+    public func cancelAsk() {
+        switch screen {
+        case .askingMac, .cancellingAsk(problem: .some): break
+        default: return
+        }
+        // No offer left this watch: only its own keys go.
+        guard let phone, let ask = sentAsk else { return cancelConnect() }
+        connectGeneration += 1
+        let generation = connectGeneration
+        settings.set(true, forKey: Self.cancelsAskKey)
+        let previous = connectTask
+        previous?.cancel()
+        screen = .cancellingAsk(problem: nil)
+        connectTask = Task { [weak self] in
+            let result: Result<Bool, any Error>
+            do {
+                result = .success(try await phone.cancelAsk(vaultID: ask.vaultID, offer: ask.offer))
+            } catch {
+                result = .failure(error)
+            }
+            // A replica that the core makes now is forgotten first (`awaitMac`).
+            await previous?.value
+            await self?.endCancelledAsk(result, generation: generation)
+        }
+    }
+
+    private func endCancelledAsk(_ result: Result<Bool, any Error>, generation: Int) async {
+        guard generation == connectGeneration else { return }
+        switch result {
+        case .success(let cancelled):
+            await endCancelledConnect(generation: generation)
+            guard generation == connectGeneration else { return }
+            dropSentAsk()
+            screen = .connect(cancelled ? nil : .askNotPending)
+        case .failure(let error):
+            screen = .cancellingAsk(problem: error.localizedDescription)
+        }
+    }
+
+    /// Leave a request that the iPhone did not take back: this watch forgets its keys, so an allowance
+    /// that comes later gives it nothing.
+    public func leaveAsk() {
+        guard case .cancellingAsk = screen else { return }
+        cancelConnect(problem: .askMayBeOpen)
     }
 
     /// Cancel on S3: the core gives the join up, and this watch forgets the new keys.
     ///
     /// A `watch_connect_start` that runs ends first: before it returns, the core has no join to
     /// cancel, and a cancel then would leave the join live.
-    public func cancelConnect() {
+    public func cancelConnect() { cancelConnect(problem: nil) }
+
+    private func cancelConnect(problem: WatchConnectProblem?) {
         connectGeneration += 1
         let generation = connectGeneration
         let previous = connectTask
         previous?.cancel()
-        screen = .connect(nil)
+        dropSentAsk()
+        screen = .connect(problem)
         connectTask = Task { [weak self] in
             await previous?.value
             await self?.endCancelledConnect(generation: generation)
@@ -494,7 +890,10 @@ public final class WatchAppModel {
 
     private func forgetLocally(problem: WatchConnectProblem?) async {
         requests.reset()
+        refreshTask?.cancel()
+        setUsesPhone(false)
         if let service { try? await service.forget() }
+        dropSentAsk()
         if let team = (try? replica.load())?.team { keys.delete(team: team) }
         replica.delete()
         status = nil

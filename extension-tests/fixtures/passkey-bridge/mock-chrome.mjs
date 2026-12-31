@@ -26,13 +26,15 @@ const source = (name) => fs.readFileSync(path.join(EXTENSION_DIR, name), "utf8")
 // turns on a busy CI runner. The background gets a crypto whose in-flight calls
 // are counted, and `flush` also waits until none is left.
 let cryptoInFlight = 0;
-function trackedCrypto() {
-  const subtle = new Proxy(webcrypto.subtle, {
+let cryptoStarted = 0;
+export function trackedCrypto(real = webcrypto.subtle) {
+  const subtle = new Proxy(real, {
     get(target, key) {
       const value = target[key];
       if (typeof value !== "function") return value;
       return (...args) => {
         cryptoInFlight += 1;
+        cryptoStarted += 1;
         const done = () => { cryptoInFlight -= 1; };
         let result;
         try { result = value.apply(target, args); } catch (error) { done(); throw error; }
@@ -52,15 +54,19 @@ const turns = async (rounds) => {
   for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setImmediate(resolve));
 };
 
-// A few turns for plain callbacks, then until every WebCrypto call has finished
-// (5 s at most, then it fails with a message instead of a wrong assertion).
+// Runs turns for plain callbacks until `rounds` turns in a row had no WebCrypto call:
+// a call that ends during the last turns still has its own callbacks to run (a port
+// message takes another turn). 5 s at most, then it fails with a message instead of a
+// wrong assertion.
 export const flush = async (rounds = 20) => {
   const deadline = Date.now() + 5000;
-  await turns(rounds);
-  while (cryptoInFlight > 0) {
-    if (Date.now() > deadline) throw new Error("flush: a WebCrypto call was still pending after 5000 ms");
-    await new Promise((resolve) => setTimeout(resolve, 1));
+  for (;;) {
+    const quiet = cryptoInFlight === 0;
+    const started = cryptoStarted;
     await turns(rounds);
+    if (quiet && cryptoInFlight === 0 && cryptoStarted === started) return;
+    if (Date.now() > deadline) throw new Error("flush: a WebCrypto call was still pending after 5000 ms");
+    if (cryptoInFlight > 0) await new Promise((resolve) => setTimeout(resolve, 1));
   }
 };
 

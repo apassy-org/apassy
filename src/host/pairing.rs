@@ -30,7 +30,7 @@ use crate::questions::{QuestionsClient, QuestionsError};
 use crate::relay::connect::{self, ConnectError};
 use crate::relay::membership::{
     QuestionsAvailability, adopt_questions_team, enable_questions, existing_questions_team,
-    move_questions_to_relay, on_hosted_relay, questions_availability, questions_membership,
+    move_questions_to_relay, on_hosted_relay, primary_membership, questions_availability,
     questions_only, register_linked_device,
 };
 use crate::relay::pairing::{PairingChannel, pairing_route};
@@ -191,7 +191,7 @@ impl PairChoices {
 pub(super) fn choices(vault: &Vault, node: Option<&Node>) -> Result<PairChoices> {
     use Route::{Relay, ThisMac};
     let row = |team, routes: &[Route], why| Ok(PairChoices::new(team, routes, why, node.is_some()));
-    let member = questions_membership(vault)?;
+    let member = primary_membership(vault)?;
     let own = node.and_then(|node| node.own_questions_team(vault));
     // A team that this Mac is not in: the one that the vault names, and without a
     // membership also the one that its devices are in.
@@ -292,6 +292,16 @@ struct NodePlan {
     check: bool,
 }
 
+impl NodePlan {
+    /// Whether this plan changes nothing about the questions team: `own`, the one on this Mac's
+    /// node now, is `team`, as it was when the plan was made.
+    fn keeps(&self, team: &str, own: Option<&RelayMembership>) -> bool {
+        !self.swap
+            && self.team.as_deref() == Some(team)
+            && own.is_some_and(|own| own.team_id == team)
+    }
+}
+
 fn hosted_url(url: &str) -> bool {
     on_hosted_relay(url)
         // The FFI integration tests use only an in-process relay on loopback.
@@ -306,13 +316,13 @@ fn hosted_member(member: &RelayMembership) -> bool {
 
 /// The membership of the questions of the vault, when it is one of `route`.
 fn member_of(route: Route, vault: &Vault) -> Result<Option<RelayMembership>> {
-    Ok(questions_membership(vault)?.filter(|member| match route {
+    Ok(primary_membership(vault)?.filter(|member| match route {
         Route::ThisMac => member.pin.is_some(),
         Route::Relay => hosted_member(member),
     }))
 }
 
-fn unavailable() -> Error {
+pub(super) fn unavailable() -> Error {
     Error::new("unavailable", "This Mac cannot pair a device now.")
 }
 
@@ -361,7 +371,7 @@ fn plan(vault: &Vault, node: Option<&Node>, kind: Kind, route: Option<Route>) ->
     if !choices.routes.contains(&route) {
         return Err(choices.why.map_or_else(unavailable, Reason::error));
     }
-    let team = questions_membership(vault)?.map(|member| member.team_id);
+    let team = primary_membership(vault)?.map(|member| member.team_id);
     Ok(match (route, choices.team, team) {
         (Route::ThisMac, now, team) => Plan::Node(NodePlan {
             swap: now == Some(Route::Relay),
@@ -378,13 +388,13 @@ fn plan(vault: &Vault, node: Option<&Node>, kind: Kind, route: Option<Route>) ->
 }
 
 /// What one pairing talks to, and what its codes name.
-struct Target {
-    client: QuestionsClient,
+pub(super) struct Target {
+    pub(super) client: QuestionsClient,
     route: Route,
     via: Vec<&'static str>,
     /// The address and the name of this Mac's node in the code; `None`: the hosted relay,
     /// whose link names itself.
-    address: Option<(RelayUrl, String)>,
+    pub(super) address: Option<(RelayUrl, String)>,
     /// The node keeps its tunnel for this pairing.
     hold: Option<PairingHold>,
     control: Option<Arc<RemoteControl>>,
@@ -529,7 +539,7 @@ impl Start {
     /// The questions are still on `team`, and only this Mac is in it: its route can
     /// change.
     fn only_this_mac(&self, vault: &Vault, team: &str) -> Result<()> {
-        let member = questions_membership(vault)?
+        let member = primary_membership(vault)?
             .filter(|member| member.team_id == team)
             .ok_or_else(Error::changed)?;
         if has_other_device(vault, &member) {
@@ -576,13 +586,7 @@ impl Start {
         let control = self.control.as_ref().ok_or_else(unavailable)?;
         let node = control.node().ok_or_else(unavailable)?;
         // No Touch ID for a route that cannot work.
-        match node.pairing_way(&|| cancel.is_cancelled() || !self.session.is_current()) {
-            PairingWay::Ready => {}
-            PairingWay::NoAccount => return Err(connect_setup()),
-            _ if cancel.is_cancelled() => return Err(Error::cancelled()),
-            PairingWay::Opening => return Err(start_timeout()),
-            PairingWay::Refused(reason) => return Err(no_route(reason)),
-        }
+        node_way(&node, &self.session, cancel)?;
         if plan.check {
             let action = OwnerAction::PairWithThisMac {
                 team_id: plan.team.clone(),
@@ -596,6 +600,55 @@ impl Start {
             }
         }
         self.team_on_node(plan, control, &node, cancel)
+    }
+
+    /// The team on this Mac's node for the owner action `action`, which covers the route
+    /// too (`OwnerAction::AllowRequests`): a pairing without a code.
+    ///
+    /// The grant of an iPhone covers one watch in the team that is on this node now. It never makes
+    /// a team, and it never moves the requests: with another team, or none, nothing goes on.
+    pub(super) fn node_target_for(
+        &self,
+        action: &OwnerAction,
+        cancel: &AuthCancel,
+        check: impl FnOnce(&OwnerGate) -> Result<OwnerProof>,
+    ) -> Result<Target> {
+        let Plan::Node(plan) = &self.plan else {
+            return Err(unavailable());
+        };
+        let control = self.control.as_ref().ok_or_else(unavailable)?;
+        let node = control.node().ok_or_else(unavailable)?;
+        let granted = match action {
+            OwnerAction::AllowWatchByGrant { team_id, .. } => Some(team_id.as_str()),
+            _ => None,
+        };
+        let same_team = |vault: &Vault| match granted {
+            Some(team) if !plan.keeps(team, node.own_questions_team(vault).as_ref()) => {
+                Err(Error::changed())
+            }
+            _ => Ok(()),
+        };
+        self.session.with(|vault| same_team(vault))?;
+        node_way(&node, &self.session, cancel)?;
+        let proof = check(&self.gate)?;
+        self.session.with(|vault| {
+            same_team(vault)?;
+            checked(proof, action, cancel, vault).map(|_| ())
+        })?;
+        if granted.is_none() {
+            return self.team_on_node(plan, control, &node, cancel);
+        }
+        let (hold, ready) = hold_ready(&self.session, control, &node, cancel)?;
+        self.session.with(|vault| same_team(vault))?;
+        ready.target(&self.session, control, &node, hold)
+    }
+
+    /// The questions team that the vault has before this step.
+    pub(super) fn node_team(&self) -> Option<String> {
+        match &self.plan {
+            Plan::Node(plan) => plan.team.clone(),
+            _ => None,
+        }
     }
 
     fn team_on_node(
@@ -627,7 +680,7 @@ impl Start {
         // would lose the requests: a relay that does not answer stops the move.
         let member = self.session.with(|vault| {
             self.only_this_mac(vault, hosted)?;
-            Ok(questions_membership(vault)?.filter(questions_only))
+            Ok(primary_membership(vault)?.filter(questions_only))
         })?;
         if let Some(member) = member {
             let client = QuestionsClient::from_membership(&member)?;
@@ -668,7 +721,7 @@ impl Start {
         Ok(())
     }
 
-    fn owner_check(
+    pub(super) fn owner_check(
         &self,
         prompt: &Arc<OwnerPrompt>,
         attempt: u64,
@@ -679,14 +732,25 @@ impl Start {
     }
 }
 
+/// This Mac's node can get a route for its devices: `Ok`, else the reason.
+pub(super) fn node_way(node: &Node, session: &VaultSession, cancel: &AuthCancel) -> Result<()> {
+    match node.pairing_way(&|| cancel.is_cancelled() || !session.is_current()) {
+        PairingWay::Ready => Ok(()),
+        PairingWay::NoAccount => Err(connect_setup()),
+        _ if cancel.is_cancelled() => Err(Error::cancelled()),
+        PairingWay::Opening => Err(start_timeout()),
+        PairingWay::Refused(reason) => Err(no_route(reason)),
+    }
+}
+
 /// This Mac's node serves the vault session, and these are the routes of a code now.
-struct Ready {
+pub(super) struct Ready {
     tailscale: bool,
     tunnel: Option<TunnelRoute>,
 }
 
 impl Ready {
-    fn target(
+    pub(super) fn target(
         self,
         session: &VaultSession,
         control: &Arc<RemoteControl>,
@@ -715,7 +779,7 @@ impl Ready {
 }
 
 /// Hold the node for a pairing and wait until it is ready for a code.
-fn hold_ready(
+pub(super) fn hold_ready(
     session: &VaultSession,
     control: &RemoteControl,
     node: &Arc<Node>,
@@ -838,16 +902,12 @@ fn no_route(reason: ConnectReason) -> Error {
             }
         },
     )
-}
-
-/// The short text for a node that does not serve the paired devices.
-pub(super) fn node_problem(error: NodeError) -> String {
-    node_error(error).message
+    .because(reason.word())
 }
 
 /// The error of a node step. The message of the node can name an address or a path, so
 /// the owner reads a short text for its code.
-fn node_error(error: NodeError) -> Error {
+pub(super) fn node_error(error: NodeError) -> Error {
     if let Some(reason) = ConnectReason::of_code(&error.code) {
         return match reason {
             ConnectReason::NoAccount => connect_setup(),
@@ -940,7 +1000,7 @@ fn connect_error(error: ConnectError) -> Error {
     }
 }
 
-fn authorize(
+pub(super) fn authorize(
     prompt: &Arc<OwnerPrompt>,
     gate: &OwnerGate,
     attempt: u64,
@@ -973,7 +1033,7 @@ fn authorize(
     })
 }
 
-fn checked(
+pub(super) fn checked(
     mut proof: OwnerProof,
     action: &OwnerAction,
     cancel: &AuthCancel,
@@ -1525,5 +1585,38 @@ impl Worker {
             seed.apply();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A grant of an iPhone stays in the team that is on the node: another team, none, a team that
+    /// went meanwhile, and a team that would move are all refused.
+    #[test]
+    fn a_grant_never_makes_or_moves_a_team() {
+        let plan = |team: Option<&str>, swap| NodePlan {
+            team: team.map(str::to_owned),
+            swap,
+            check: false,
+        };
+        let own = |team: &str| RelayMembership {
+            team_id: team.to_owned(),
+            relay_url: "https://100.64.0.7:8444".to_owned(),
+            device_id: 1,
+            public_key: vec![4],
+            key_pkcs8: Zeroizing::new(vec![1]),
+            purposes: BTreeSet::new(),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        };
+        assert!(plan(Some("t_a"), false).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(Some("t_a"), true).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(None, false).keeps("t_a", Some(&own("t_a"))));
+        assert!(!plan(Some("t_a"), false).keeps("t_a", None));
+        assert!(!plan(Some("t_a"), false).keeps("t_a", Some(&own("t_b"))));
+        assert!(!plan(Some("t_b"), false).keeps("t_a", Some(&own("t_a"))));
     }
 }

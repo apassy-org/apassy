@@ -83,6 +83,8 @@ pub mod question_alerts;
 #[cfg(feature = "vault")]
 pub mod questions;
 #[cfg(feature = "vault")]
+pub mod requests;
+#[cfg(feature = "vault")]
 pub mod review;
 #[cfg(feature = "vault")]
 mod service_inbox;

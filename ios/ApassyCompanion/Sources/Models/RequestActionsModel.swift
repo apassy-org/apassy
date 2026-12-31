@@ -48,6 +48,8 @@ extension RemoteQuestion {
     /// Length framing prevents ambiguous delimiters; legacy selected-vault questions are isolated.
     var requestIdentity: String {
         let scope = vaultID ?? "legacy-selected-vault"
-        return "question:\(scope.utf8.count):\(scope):\(qid.utf8.count):\(qid)"
+        let place = "question:\(scope.utf8.count):\(scope):\(qid.utf8.count):\(qid)"
+        // Two Macs of one vault can have the same qid.
+        return queueTeam.map { "\(place):\($0.utf8.count):\($0)" } ?? place
     }
 }
