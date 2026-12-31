@@ -28,7 +28,8 @@ use crate::questions::{
     send_answer,
 };
 use crate::relay::membership::{
-    adopt_node_team, new_device_uuid, new_questions_team_at, questions_membership,
+    adopt_node_team, join_questions_team, new_device_uuid, new_questions_team_at,
+    primary_membership, questions_membership,
 };
 use crate::relay::requests::{Account, link_device, publish_queue, serves_own_queue};
 use crate::sync::{DeviceKey, FolderSync, RelayUrl, SyncConfig, TlsTrust};
@@ -564,6 +565,26 @@ struct World {
 }
 
 fn world() -> World {
+    world_with(true)
+}
+
+/// The same two Macs, but the MacBook joined the questions team with a code. No link of the
+/// account names it, so it serves no queue of its own and asks through the questions team
+/// (connect-requests-v1 section 7.1, "Start").
+fn world_with_a_code() -> World {
+    let w = world_with(false);
+    for mac in [&w.mini, &w.book] {
+        mac.with(|vault| {
+            assert!(vault.own_queue_membership().unwrap().is_none());
+            let asks_through = questions_membership(vault).unwrap().unwrap();
+            let primary = primary_membership(vault).unwrap().unwrap();
+            assert_eq!(asks_through.team_id, primary.team_id);
+        });
+    }
+    w
+}
+
+fn world_with(own_queue: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("synced");
     std::fs::create_dir(&folder).unwrap();
@@ -618,13 +639,16 @@ fn world() -> World {
         Some(&phone_answer),
         phone_member.device_id,
     );
-    let book_uuid = row(
-        "MacBook",
-        TrustedDeviceKind::Mac,
-        &book_key,
-        None,
-        book_member.device_id,
-    );
+    // A Mac that a code pairs writes its row itself.
+    let book_uuid = own_queue.then(|| {
+        row(
+            "MacBook",
+            TrustedDeviceKind::Mac,
+            &book_key,
+            None,
+            book_member.device_id,
+        )
+    });
     let (mini_signer, book_signer) = (
         AccountSigner::with_key(key()),
         AccountSigner::with_key(key()),
@@ -636,16 +660,10 @@ fn world() -> World {
             .map(|signer| signer.public_key().to_vec())
             .into(),
     };
-    let book_account_key = book_signer.public_key();
-    link_device(
-        &mut vault,
-        &account,
-        &mini_signer,
-        &book_uuid,
-        book_account_key,
-        now(),
-    )
-    .unwrap();
+    if let Some(uuid) = &book_uuid {
+        let key = book_signer.public_key();
+        link_device(&mut vault, &account, &mini_signer, uuid, key, now()).unwrap();
+    }
     let file = mini_sync.enable(&mut vault, "Personal").unwrap().file_name;
 
     // The MacBook takes the synced vault, and names its own queue in it.
@@ -653,8 +671,13 @@ fn world() -> World {
     let (mut replica, _) = book_sync.adopt(&file, PASS).unwrap();
     replica.unlock(PASS).unwrap();
     assert!(replica.relay_memberships().unwrap().is_empty());
-    replica.add_relay_membership(&book_member).unwrap();
-    assert!(serves_own_queue(&replica, &account, &book_signer).unwrap());
+    if own_queue {
+        replica.add_relay_membership(&book_member).unwrap();
+    } else {
+        join_questions_team(&mut replica, &book_member, "MacBook").unwrap();
+    }
+    let serves = serves_own_queue(&replica, &account, &book_signer).unwrap();
+    assert_eq!(serves, own_queue);
     let book_node = NodeRelay::start();
     // Each fake relay counts its teams from the same number, and a real one gives a random id.
     book_node.team();
@@ -667,18 +690,21 @@ fn world() -> World {
     };
     let mini_there = book_node.join(&own_team, "Mac mini", &mini_key);
     let phone_there = book_node.join(&own_team, "Synthetic iPhone", &phone_key);
-    replica.set_own_queue_membership(&own).unwrap();
     let numbers = BTreeMap::from([
         (mini_key.public_key().to_vec(), mini_there.device_id),
         (phone_key.public_key().to_vec(), phone_there.device_id),
     ]);
-    publish_queue(&mut replica, &account, &book_signer, &own, &numbers, now()).unwrap();
+    if own_queue {
+        replica.set_own_queue_membership(&own).unwrap();
+        publish_queue(&mut replica, &account, &book_signer, &own, &numbers, now()).unwrap();
+    }
     book_sync.sync(&mut replica).unwrap();
     mini_sync.sync(&mut vault).unwrap();
 
     let asks_through = |vault: &Vault| questions_membership(vault).unwrap().unwrap().team_id;
     assert_eq!(asks_through(&vault), team.team_id);
-    assert_eq!(asks_through(&replica), own_team.team_id);
+    let book_team = if own_queue { &own_team } else { &team };
+    assert_eq!(asks_through(&replica), book_team.team_id);
     World {
         mini: Mac::start("Mac mini", vault, mini_sync, &account),
         book: Mac::start("MacBook", replica, book_sync, &account),
@@ -686,7 +712,11 @@ fn world() -> World {
         book_node,
         phone_uuid,
         phone_at_mini: Phone::new(&phone_member),
-        phone_at_book: Phone::new(&phone_there),
+        phone_at_book: Phone::new(if own_queue {
+            &phone_there
+        } else {
+            &phone_member
+        }),
         _dir: dir,
     }
 }
@@ -704,6 +734,36 @@ impl World {
         } else {
             &self.phone_at_mini
         }
+    }
+
+    /// The node that has the requests of `asks`.
+    fn node(&self, asks: &Mac) -> &NodeRelay {
+        if self.phone(asks).team == self.phone_at_mini.team {
+            &self.mini_node
+        } else {
+            &self.book_node
+        }
+    }
+
+    /// The iPhone denies the run `record` of `asks`.
+    fn phone_denies(&self, asks: &Mac, record: &QuestionRecord) -> Result<(), AnswerError> {
+        let phone = self.phone(asks);
+        let (key, devices) = asks.with(|vault| {
+            let mut devices = vault.trusted_devices().unwrap();
+            // The iPhone reads the number of the asking Mac from the record of the queue.
+            for device in &mut devices {
+                if device.name == asks.name {
+                    let number = record.from_device_id;
+                    device.relay_devices.insert(phone.team.clone(), number);
+                }
+            }
+            (vault.question_key().unwrap().unwrap(), devices)
+        });
+        let keys = [key];
+        let opened = open_question(record, &phone.team, &keys, &devices, now()).unwrap();
+        let answer = prepare_answer(&opened, &self.phone_uuid, RunChoice::Deny, now()).unwrap();
+        let signature = phone.client.sign(answer.text.as_bytes()).unwrap();
+        send_answer(&phone.client, &opened, &answer, &signature, &keys).map(drop)
     }
 
     /// Bring the changes of `from` to the other Mac.
@@ -847,24 +907,7 @@ fn the_first_answer_wins() {
         let asked = asks.ask(Kind::Run);
         let card = answers.remote_card();
         let phone = w.phone(asks);
-        let deny = |record: &QuestionRecord| {
-            let (key, devices) = asks.with(|vault| {
-                let mut devices = vault.trusted_devices().unwrap();
-                // The iPhone reads the number of the asking Mac from the record of the queue.
-                for device in &mut devices {
-                    if device.name == asks.name {
-                        let number = record.from_device_id;
-                        device.relay_devices.insert(phone.team.clone(), number);
-                    }
-                }
-                (vault.question_key().unwrap().unwrap(), devices)
-            });
-            let keys = [key];
-            let opened = open_question(record, &phone.team, &keys, &devices, now()).unwrap();
-            let answer = prepare_answer(&opened, &w.phone_uuid, RunChoice::Deny, now()).unwrap();
-            let signature = phone.client.sign(answer.text.as_bytes()).unwrap();
-            send_answer(&phone.client, &opened, &answer, &signature, &keys)
-        };
+        let deny = |record: &QuestionRecord| w.phone_denies(asks, record);
         let record = phone.open().pop().unwrap();
         deny(&record).unwrap();
         let _ = answers.answer(&card, true);
@@ -1070,4 +1113,263 @@ fn a_mac_that_is_away_holds_back_no_request() {
     w.book.assert_waits(&asked);
     w.book.deny_here(&asked);
     w.book.assert_answered(asked, false);
+}
+
+/// The switch of the Mac `answers` in Settings › Devices of the Mac `asks` (`requests_set`), and
+/// the next sync. The row has the switch also when only a code paired that Mac.
+fn switch(w: &World, asks: &Mac, answers: &Mac, on: bool) {
+    let uuid = other_mac(asks, answers);
+    asks.with(|vault| vault.set_requests_on(&uuid, on).unwrap());
+    w.sync(asks);
+}
+
+/// The device behind the row that `requests_set` takes in Settings › Devices of `asks`.
+fn other_mac(asks: &Mac, answers: &Mac) -> String {
+    let member = answers.with(|vault| primary_membership(vault).unwrap().unwrap());
+    let id = format!("q:{}:{}", member.team_id, member.device_id);
+    let row = asks.with(|vault| crate::host::devices::other_device(vault, &id).unwrap());
+    assert_eq!(row.name, answers.name);
+    row.uuid
+}
+
+/// The refused answers in Activity of `mac`.
+fn refusals(mac: &Mac) -> usize {
+    let lines = mac.with(|vault| vault.recent_activity(500).unwrap());
+    lines
+        .iter()
+        .filter(|line| {
+            line.reason.contains("did not count")
+                || line.reason.starts_with("An access answer was refused")
+        })
+        .count()
+}
+
+/// No answer allowed or denied the request. Off ends an open access request by itself.
+fn assert_not_answered(asks: &Mac, asked: &Asked) {
+    if let Asked::Access(id) = asked {
+        let receipt = asks.with(|vault| vault.scoped_access_request(*id).unwrap().receipt);
+        assert!(receipt.is_none_or(|receipt| receipt.answered_by.is_none()));
+    } else {
+        asks.assert_waits(asked);
+    }
+    assert_eq!(asks.permits(), 0);
+}
+
+/// The number of answers that reached the relay for a card of `asks`.
+fn sent(w: &World, asks: &Mac, (_, target, _): &LocalCard) -> usize {
+    let Target::Remote { qid, .. } = target else {
+        panic!("a card of the other Mac");
+    };
+    w.node(asks).relay.answer_count(qid)
+}
+
+/// `to` answers each kind of request of `from`, and the iPhone gets it too.
+fn answers_each_kind(w: &World, from: &Mac, to: &Mac) {
+    for kind in KINDS {
+        for allow in [true, false] {
+            let case = format!("{kind:?} of {}, allow {allow}", from.name);
+            let asked = from.ask(kind);
+            let card = to.remote_card();
+            assert_eq!(card.1.device(), Some(from.name), "{case}");
+            assert_eq!(w.phone(from).open().len(), 1, "{case}: the iPhone too");
+            to.answer(&card, allow).expect(&case);
+            from.assert_answered(asked, allow);
+            w.settled();
+        }
+    }
+}
+
+/// Off does not stop the requests of the Mac that is off (connect-requests-v1 section 9): the
+/// other Mac, the iPhone, and that Mac itself answer them.
+fn a_mac_that_is_off_still_asks(make: fn() -> World) {
+    for direction in [0, 1] {
+        let w = make();
+        let (other, off) = w.directions()[direction];
+        switch(&w, other, off, false);
+        answers_each_kind(&w, off, other);
+
+        let asked = off.ask(Kind::Run);
+        other.remote_card();
+        let record = w.phone(off).open().pop().unwrap();
+        w.phone_denies(off, &record).unwrap();
+        off.assert_answered(asked, false);
+        w.settled();
+
+        let Asked::Run(waiting) = off.ask(Kind::Run) else {
+            unreachable!();
+        };
+        other.remote_card();
+        let run = off.queue.pending().pop().expect("a waiting run");
+        let proof = OwnerGate::new(Arc::clone(&off.vault), None)
+            .authorize(OwnerAction::ApproveRun(run), OwnerCheck::passphrase(PASS))
+            .unwrap();
+        off.queue.approve(proof).unwrap();
+        let settled = waiting.join().unwrap().expect("an answer on this Mac");
+        assert_eq!(settled.outcome, ApprovalOutcome::Approved);
+        assert_ne!(settled.method, Some(CheckMethod::Remote));
+        w.settled();
+        let asked = off.ask(Kind::Access);
+        other.remote_card();
+        off.answer(&off.own_card(), true).unwrap();
+        off.assert_answered(asked, true);
+        w.settled();
+
+        switch(&w, other, off, true);
+        answers_each_kind(&w, off, other);
+        answers_each_kind(&w, other, off);
+    }
+}
+
+#[test]
+fn a_mac_that_is_off_still_asks_through_its_own_queue() {
+    a_mac_that_is_off_still_asks(world);
+}
+
+#[test]
+fn a_mac_that_a_code_paired_still_asks_while_it_is_off() {
+    a_mac_that_is_off_still_asks(world_with_a_code);
+}
+
+/// An answer that was sent before Off, and that the asking Mac reads after it, does not count.
+#[test]
+fn an_answer_from_before_off_does_not_count_after_it() {
+    for make in [world, world_with_a_code] {
+        for direction in [0, 1] {
+            let w = make();
+            let (asks, answers) = w.directions()[direction];
+            for kind in KINDS {
+                for allow in [true, false] {
+                    let case = format!("{kind:?} of {}, allow {allow}", asks.name);
+                    let uuid = other_mac(asks, answers);
+                    let asked = asks.ask(kind);
+                    let card = answers.remote_card();
+                    let before = refusals(asks);
+                    // The asking Mac cannot judge an answer while its vault is in use here.
+                    asks.with(|vault| {
+                        answers.answer(&card, allow).expect(&case);
+                        assert_eq!(sent(&w, asks, &card), 1, "{case}");
+                        vault.set_requests_on(&uuid, false).unwrap();
+                    });
+                    if kind != Kind::Access {
+                        wait_for("the refusal", || (refusals(asks) > before).then_some(()));
+                    }
+                    pause();
+                    assert_not_answered(asks, &asked);
+                    if kind != Kind::Access {
+                        asks.deny_here(&asked);
+                        asks.assert_answered(asked, false);
+                    }
+                    switch(&w, asks, answers, true);
+                    w.settled();
+                }
+            }
+        }
+    }
+}
+
+/// Off did not reach the Mac that is off: its answers go out, and the asking Mac refuses each
+/// one. The request stays open for the iPhone.
+#[test]
+fn the_asking_mac_refuses_a_mac_that_does_not_know_that_it_is_off() {
+    for make in [world, world_with_a_code] {
+        for direction in [0, 1] {
+            let w = make();
+            let (asks, answers) = w.directions()[direction];
+            let uuid = other_mac(asks, answers);
+            asks.with(|vault| vault.set_requests_on(&uuid, false).unwrap());
+            for kind in KINDS {
+                for allow in [true, false] {
+                    let case = format!("{kind:?} of {}, allow {allow}", asks.name);
+                    let asked = asks.ask(kind);
+                    let card = answers.remote_card();
+                    let before = refusals(asks);
+                    answers.answer(&card, allow).expect(&case);
+                    assert_eq!(sent(&w, asks, &card), 1, "{case}");
+                    wait_for("the refusal", || (refusals(asks) > before).then_some(()));
+                    asks.assert_waits(&asked);
+                    assert_eq!(asks.permits(), 0, "{case}");
+                    assert_eq!(w.phone(asks).open().len(), 1, "{case}: for the iPhone");
+                    asks.deny_here(&asked);
+                    asks.assert_answered(asked, false);
+                    w.settled();
+                }
+            }
+        }
+    }
+}
+
+/// A Mac that knows that it is off sends no answer from the moment of the sync: an asking Mac of
+/// version 0.5.31 or earlier would accept it. The cards leave it, and no new one comes until On.
+fn a_mac_that_is_off_sends_and_shows_nothing(make: fn() -> World) {
+    for direction in [0, 1] {
+        let w = make();
+        let (asks, answers) = w.directions()[direction];
+        // A run goes out before the other kinds, so it comes last.
+        let asked = [Kind::Credential, Kind::Access, Kind::Run].map(|kind| {
+            let asked = asks.ask(kind);
+            (asked, answers.remote_card_of(kind))
+        });
+        switch(&w, asks, answers, false);
+        let mut went_out = Vec::new();
+        for (_, card) in &asked {
+            for allow in [false, true] {
+                if answers.answer(card, allow).is_ok() || sent(&w, asks, card) > 0 {
+                    went_out.push(format!("{:?}, allow {allow}", card.0.action));
+                }
+            }
+        }
+        // The readers look at the vault every two seconds.
+        std::thread::sleep(Duration::from_secs(5));
+        let left = answers.remote_cards().len();
+        for (request, _) in &asked {
+            assert_not_answered(asks, request);
+            if !matches!(request, Asked::Access(_)) {
+                asks.deny_here(request);
+            }
+        }
+        wait_for("the iPhone has none", || {
+            w.phone(asks).open().is_empty().then_some(())
+        });
+
+        let mut came = Vec::new();
+        for kind in KINDS {
+            let new = asks.ask(kind);
+            wait_for("the iPhone gets it", || {
+                (w.phone(asks).open().len() == 1).then_some(())
+            });
+            pause();
+            if !answers.remote_cards().is_empty() {
+                came.push(kind);
+            }
+            asks.deny_here(&new);
+            asks.assert_answered(new, false);
+            w.settled();
+        }
+
+        // On shows a request that came before it, and all kinds work again.
+        let waiting = asks.ask(Kind::Run);
+        wait_for("the iPhone gets it", || {
+            (w.phone(asks).open().len() == 1).then_some(())
+        });
+        switch(&w, asks, answers, true);
+        let card = answers.remote_card();
+        answers.answer(&card, true).unwrap();
+        asks.assert_answered(waiting, true);
+        w.settled();
+        answers_each_kind(&w, asks, answers);
+
+        let found = (went_out, left, came);
+        let none = (Vec::new(), 0, Vec::new());
+        assert_eq!(found, none, "{} was off: sent, left, came", answers.name);
+    }
+}
+
+#[test]
+fn a_mac_with_its_own_queue_sends_and_shows_nothing_while_it_is_off() {
+    a_mac_that_is_off_sends_and_shows_nothing(world);
+}
+
+#[test]
+fn a_mac_that_a_code_paired_sends_and_shows_nothing_while_it_is_off() {
+    a_mac_that_is_off_sends_and_shows_nothing(world_with_a_code);
 }
