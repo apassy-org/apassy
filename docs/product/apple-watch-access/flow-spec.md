@@ -6,6 +6,10 @@ Sources: [ADR 0033](../../adr/0033-iphone-access-requests.md) §7 (the iPhone sc
 `AccessRequestDetailView.swift`, and Apple's watchOS HIG pages (quoted where used, fetched 2026-11-03).
 Owner decisions (2026-11-03): an independent watch (its own relay membership), **access requests only**,
 **Allow once** while the watch is unlocked on the wrist, arm64 watches only.
+**Amended** by [ADR 0051](../../adr/0051-watch-run-questions.md) (owner decisions of 2026-12-04 and
+2026-12-18): the watch also answers run questions with Deny and, except for deleting, Allow Once,
+production included. This flow spec still covers access requests; the run card is in ADR 0051 ("The
+watch card"). The texts below that said "access requests only" are changed.
 
 ## 0. Context
 
@@ -37,7 +41,9 @@ Owner decisions (2026-11-03): an independent watch (its own relay membership), *
     (ADR 0033 §7, Defaults/trust).
   - **Allow once** signs with the watch's Secure Enclave answer key, which works only while the watch is
     unlocked and on the wrist. **Deny** signs with the relay device key and needs no authentication.
-  - The watch never shows run questions, vault items, or agents.
+  - The watch never shows vault items. Since ADR 0051 it shows run questions and their agents, with
+    Deny and, when the asking Mac permits it, Allow Once; never a lasting answer and never a delete.
+    *Earlier text: "The watch never shows run questions, vault items, or agents."*
   - One connected vault per watch in v1 (default; the owner can change it).
   - The watch app has no push of its own in v1. Without the iPhone nearby, the owner opens the app by hand.
 
@@ -148,7 +154,8 @@ Wireframes are for a 45 mm screen. Text uses semantic styles and wraps; nothing 
   2. Supporting: "On your iPhone, open Apassy › Settings › Devices › Add Apple Watch."
   3. Status: "Waiting for your iPhone", with the `iphone` symbol and **no spinner**. HIG feedback.md ›
      watchOS: "Avoid displaying an indeterminate progress indicator".
-  4. Reassurance: "This watch answers access requests only. Your passwords stay on your Mac and iPhone."
+  4. Reassurance: "This watch answers requests from your agents. Your passwords stay on your Mac and iPhone."
+     (Before ADR 0051: "This watch answers access requests only. …")
 - **Defaults and prefills:** none.
 - **Trust element at the anxiety point:** the owner worries about putting passwords on the watch. The
   reassurance line says that no credential reaches the watch.
@@ -229,8 +236,11 @@ Wireframes are for a 45 mm screen. Text uses semantic styles and wraps; nothing 
 - **Primary action:** "Done" (full width).
 - **Hierarchy:**
   1. `checkmark.circle.fill` and the headline "Connected".
-  2. "This watch answers access requests for “<vault>” on <Mac>."
-  3. "Allow once works while this watch is unlocked on your wrist. Run approvals stay on your iPhone and Mac."
+  2. "This watch answers access requests and runs for “<vault>” on <Mac>."
+  3. "Allow once works while this watch is unlocked on your wrist, one at a time, production included.
+     Deleting and lasting answers stay on your iPhone and Mac." (ADR 0051. Before it: "This watch
+     answers access requests for “<vault>” on <Mac>." and "… Run approvals stay on your iPhone and
+     Mac.")
   4. Primary: "Done".
 - **States:** none (this screen exists only after a verified handoff).
 - **Principles applied:** **Peak-End Rule** (setup ends on a clear, specific success); **Cognitive
@@ -405,7 +415,7 @@ Wireframes are for a 45 mm screen. Text uses semantic styles and wraps; nothing 
   2. "Macs that can ask": the trusted Mac names.
   3. "Allow once needs this watch unlocked on your wrist."
   4. "Remove This Watch" (`role: .destructive`).
-- **Remove:** a confirmation dialog: "Remove this watch? It stops answering access requests. Also remove
+- **Remove:** a confirmation dialog: "Remove this watch? It stops answering requests. Also remove
   it on your Mac in Settings › Devices." with "Remove" and "Cancel". This is the one irreversible local
   action, so it gets a warning and a Cancel. Removing deletes the watch's keys and state and goes to S1.
 

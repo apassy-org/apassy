@@ -5,7 +5,7 @@ Mode: master-product **Build**. Branch `feat/apple-watch-access`, based on `orig
 Owner decisions (2026-11-03):
 
 - the watch is independent, with its own relay membership;
-- it answers **access requests only** (ADR 0033);
+- it answers **access requests only** (ADR 0033). Amended by [ADR 0051](../../adr/0051-watch-run-questions.md) (contract 2026-12-18, not implemented): it also answers run questions with Deny and, except for deleting, Allow Once, production included; never a lasting answer;
 - **Allow once** works while the watch is unlocked on the wrist;
 - arm64 watches only.
 
