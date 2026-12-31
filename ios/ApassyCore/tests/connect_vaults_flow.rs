@@ -285,18 +285,33 @@ impl Phone {
 
     /// No copy, staged vault, or state of an opening is left.
     fn assert_nothing_staged(&self) {
+        assert_eq!(self.staged(), Vec::<String>::new());
+    }
+
+    /// Only the checked copy of the last download is left, for another try.
+    fn assert_only_the_copy_waits(&self) {
+        let staged = self.staged();
+        assert!(
+            matches!(staged.as_slice(), [copy] if copy.starts_with("sync/.connect-open-")),
+            "{staged:?}"
+        );
+    }
+
+    fn staged(&self) -> Vec<String> {
+        let mut staged = Vec::new();
         for folder in ["vaults", "sync"] {
             for entry in fs::read_dir(self.dir.path().join(folder)).expect("folder") {
                 let name = entry.expect("entry").file_name();
                 let name = name.to_str().expect("name").to_owned();
-                assert!(
-                    !name.starts_with(".new-")
-                        && !name.starts_with("new-")
-                        && !name.starts_with(".connect-open-"),
-                    "{folder}/{name} is left"
-                );
+                if [".new-", "new-", ".connect-open-", "icloud-import-"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                {
+                    staged.push(format!("{folder}/{name}"));
+                }
             }
         }
+        staged
     }
 }
 
@@ -833,7 +848,8 @@ fn an_opening_that_fails_leaves_the_open_vault_as_it_is() {
     call(
         &w.phone.core,
         json!({"op": "save", "item": {"title": "Kept", "kind": "login", "fields": [
-            {"name": "username", "value": "synthetic", "secret": false}]}}),
+            {"name": "username", "value": "synthetic", "secret": false},
+            {"name": "password", "value": "synthetic-value", "secret": true}]}}),
     );
     w.phone.download(&w.mac.team);
     let open = json!({"op": "connect_vault_open", "team_id": w.mac.team, "passphrase": PASS});
@@ -846,7 +862,7 @@ fn an_opening_that_fails_leaves_the_open_vault_as_it_is() {
         assert!(!w.phone.vault_file(&w.mac.vault_id).exists(), "{step}");
         let state = format!("sync/{}.json", w.mac.vault_id);
         assert!(!w.phone.dir.path().join(state).exists(), "{step}");
-        w.phone.assert_nothing_staged();
+        w.phone.assert_only_the_copy_waits();
     }
     w.phone.core.set_test_steps(|_| true);
     assert_eq!(call(&w.phone.core, open)["unlocked"], true);
@@ -884,7 +900,7 @@ fn a_selection_during_an_opening_gets_no_passphrase() {
         });
         assert_eq!(selected(&w.phone), (first.clone(), false), "{step}");
         assert_eq!(w.phone.vault_count(), 2, "{step}");
-        w.phone.assert_nothing_staged();
+        w.phone.assert_only_the_copy_waits();
     }
     w.phone.core.set_test_steps(|_| true);
     assert_eq!(call(&w.phone.core, open)["unlocked"], true);
