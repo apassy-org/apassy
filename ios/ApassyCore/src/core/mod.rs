@@ -31,6 +31,7 @@
 mod autofill;
 mod config;
 mod connect;
+mod connect_vaults;
 mod credential_export;
 mod dedup;
 mod errors;
@@ -103,6 +104,8 @@ const WATCH_OPS: &[&str] = &[
     "watch_connect_cancel",
     "watch_status",
     "watch_forget",
+    "watch_requests_offer",
+    "watch_requests_apply",
     // The watch's own push handle (push-gateway-v1 section 11) and its summary key.
     "push_token_set",
     "push_token_clear",
@@ -183,6 +186,9 @@ pub struct Core {
     /// The Apassy Connect account of this iPhone (section 5.14, `connect.rs`): its state,
     /// the Keychain store of its key, its file, and the Connect origin.
     connect: Arc<connect::Accounts>,
+    /// Opening the vaults of that account, and their account key (`connect_vaults.rs`). A
+    /// leaf: nothing that holds it takes another mutex.
+    connect_vaults: Mutex<connect_vaults::State>,
     /// The routes of the relay calls (section 5.15, `transport.rs`): the tailnet, then
     /// the Connect dial with the account token.
     transport: transport::Transport,
@@ -351,7 +357,7 @@ impl Core {
             connect_origin,
         ));
         // Only the app dials through Connect: not the AutoFill extension, not the watch.
-        let transport = transport::Transport::new(Arc::clone(&connect), role == Role::App);
+        let transport = transport::Transport::new(connect.clone(), role == Role::App);
         let list = PhoneList::load(&paths.data_dir)?;
         let questions = questions::State::load(&paths.data_dir);
         let core = Self {
@@ -381,6 +387,7 @@ impl Core {
             opening: Mutex::new(()),
             feed_rate_pause: feed::FEED_RATE_PAUSE,
             connect,
+            connect_vaults: Mutex::new(connect_vaults::State::default()),
             transport,
         };
         if core.role != Role::Autofill {
@@ -388,6 +395,7 @@ impl Core {
         }
         if core.role == Role::App {
             core.clear_unfinished_icloud_imports();
+            core.clear_unfinished_connect_downloads();
         }
         core.select_relay()?;
         Ok(core)
@@ -539,11 +547,11 @@ impl Core {
                 self.remove_any_vault(&vault_id, force)
             }
             // Several open vaults: the app only.
+            "multi_vault_sync" => self.sync_beside_with_account(request),
             "multi_vault_status"
             | "multi_vault_unlock"
             | "multi_vault_activate"
-            | "multi_vault_lock"
-            | "multi_vault_sync" => self.multi_vault_call(&op, request),
+            | "multi_vault_lock" => self.multi_vault_call(&op, request),
             // A move between two open vaults: the app only. The request names both vaults.
             "vault_transfer_preview" | "vault_transfer_commit" | "vault_transfer_cancel" => {
                 self.require_app()?;
@@ -700,7 +708,25 @@ impl Core {
             // 5.5
             "sync" | "sync_wait" | "take_new_passphrase" | "use_relay_copy" | "devices" => {
                 self.require_app()?;
-                self.sync_call(&op, request)
+                let answer = self.sync_with_account(&op, request)?;
+                if op == "sync" {
+                    // The sync can bring the row of this iPhone and the route to its requests.
+                    self.requests_settle();
+                }
+                Ok(answer)
+            }
+            // 5.17 Requests through the Connect account: the app only.
+            "requests_state"
+            | "requests_ask"
+            | "requests_ask_cancel"
+            | "requests_set"
+            | "requests_watch_ask"
+            | "requests_watch_cancel"
+            | "requests_watch_handoff"
+            | "requests_watch_revision"
+            | "requests_forward" => {
+                self.require_app()?;
+                self.requests_call(&op, request)
             }
             "sync_status" => Ok(ok(&sync::StatusAnswer {
                 status: self.status(),
@@ -784,7 +810,9 @@ impl Core {
             | "watch_connect_poll"
             | "watch_connect_cancel"
             | "watch_status"
-            | "watch_forget" => {
+            | "watch_forget"
+            | "watch_requests_offer"
+            | "watch_requests_apply" => {
                 self.require_watch()?;
                 self.watch_call(&op, request)
             }
@@ -824,8 +852,18 @@ impl Core {
             | "connect_forget"
             | "connect_recovery_change_seen" => {
                 self.require_app()?;
-                self.connect_call(&op, request)
+                let answer = self.connect_call(&op, request)?;
+                if op == "connect_forget" {
+                    self.connect_vaults_forget_account();
+                    self.questions_account_changed();
+                }
+                Ok(answer)
             }
+            // The vaults of that account: the app only.
+            "connect_vaults"
+            | "connect_vault_download"
+            | "connect_vault_open"
+            | "connect_vault_cancel" => self.connect_vaults_call(&op, request),
             // 5.12 The agent feeds of the Macs: the app only.
             "feed_list" | "feed_wait" | "feed_action_string" | "feed_action"
             | "feed_action_wait" | "feed_action_status" => {
@@ -921,9 +959,13 @@ impl Core {
     /// alternatives, and its Connect route (node-pairing-v1 sections 7a and 9), dialled by
     /// the transport of this core.
     fn relay_of(&self, entry: &VaultEntry) -> CoreResult<Option<RelaySync>> {
-        Ok(entry
+        let relay = entry
             .relay_config(&self.paths.data_dir, &self.paths.vault_file(&entry.id))?
-            .map(|config| RelaySync::new(self.transport.config(config))))
+            .map(|config| RelaySync::new(self.transport.config(config)));
+        if let Some(relay) = &relay {
+            self.keep_connect_relay(entry, relay);
+        }
+        Ok(relay)
     }
 
     fn select(&self, id: &str) -> CoreResult<()> {
@@ -983,6 +1025,10 @@ impl Core {
 
     /// Close every open vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
+        if closing != Closing::Switch {
+            // First, so that an opening or a sync that runs now sees the end.
+            self.connect_vaults_end();
+        }
         if let Some(relay) = guard(&self.relay).as_ref() {
             relay.forget();
         }

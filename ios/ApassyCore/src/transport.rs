@@ -101,6 +101,100 @@ pub(crate) fn parse_answer(text: &[u8], pinned: bool) -> Result<ExternalAnswer, 
     })
 }
 
+/// A request that the Apple Watch gave its iPhone: the JSON of [`request_json`] without the
+/// NUL byte.
+#[derive(Deserialize)]
+pub(crate) struct ForwardWire {
+    pub(crate) method: String,
+    url: String,
+    #[serde(default)]
+    headers: Vec<(String, SecretText)>,
+    #[serde(default)]
+    body_b64u: Option<SecretText>,
+    pub(crate) timeout_ms: u64,
+    #[serde(default)]
+    pub(crate) pin: Option<String>,
+}
+
+pub(crate) fn parse_request(text: &[u8]) -> Option<ForwardWire> {
+    serde_json::from_slice(text).ok()
+}
+
+impl ForwardWire {
+    /// Where the path begins: after `https://` and the host.
+    fn split(&self) -> Option<usize> {
+        const SCHEME: &str = "https://";
+        let rest = self.url.strip_prefix(SCHEME)?;
+        rest.find('/').map(|at| SCHEME.len() + at)
+    }
+
+    pub(crate) fn origin(&self) -> Option<&str> {
+        self.split().map(|at| &self.url[..at])
+    }
+
+    /// The path with its query.
+    pub(crate) fn path(&self) -> Option<&str> {
+        self.split().map(|at| &self.url[at..])
+    }
+
+    /// The access token of the `Authorization` header. The other headers of the watch do not
+    /// pass: the iPhone writes its own.
+    pub(crate) fn bearer(&self) -> Result<Option<&str>, ()> {
+        match self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            None => Ok(None),
+            Some((_, value)) => value.0.strip_prefix("Bearer ").map(Some).ok_or(()),
+        }
+    }
+
+    pub(crate) fn body(&self) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
+        self.body_b64u
+            .as_ref()
+            .map(|text| decode_b64u(&text.0).map(Zeroizing::new).ok_or(()))
+            .transpose()
+    }
+}
+
+/// The answer to a forwarded request, as [`parse_answer`] reads it on the watch.
+pub(crate) fn answer_json(answer: &Result<ExternalAnswer, HttpError>) -> Option<Zeroizing<String>> {
+    #[derive(Serialize)]
+    struct Answered<'a> {
+        status: u16,
+        headers: &'a [(String, String)],
+        body_b64u: &'a str,
+    }
+    #[derive(Serialize)]
+    struct Failed {
+        error: &'static str,
+    }
+    let mut bytes = match answer {
+        Ok(answer) => {
+            let body = Zeroizing::new(encode_b64u(&answer.body));
+            exact_json(&Answered {
+                status: answer.status,
+                headers: &answer.headers,
+                body_b64u: &body,
+            })?
+        }
+        Err(error) => exact_json(&Failed {
+            error: match error {
+                HttpError::Connect => "connect",
+                HttpError::Broken => "broken",
+                HttpError::Protocol => "protocol",
+                HttpError::PinMismatch => "pin_mismatch",
+            },
+        })?,
+    };
+    // Without the NUL byte of the C interface.
+    bytes.pop();
+    String::from_utf8(std::mem::take(&mut *bytes))
+        .ok()
+        .map(Zeroizing::new)
+}
+
 /// `value` as JSON with a NUL byte, in one erasing buffer of the exact size: the length
 /// is counted first. `None` when the serializer fails or changes its length.
 fn exact_json<T: Serialize>(value: &T) -> Option<Zeroizing<Vec<u8>>> {
@@ -153,6 +247,44 @@ fn exact_json<T: Serialize>(value: &T) -> Option<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// What the watch sends reaches the iPhone whole, and the answer reads back on the watch.
+    #[test]
+    fn a_forwarded_request_and_its_answer_read_back() {
+        let request = ExternalRequest {
+            id: 9,
+            method: "POST",
+            url: "https://100.64.0.7:8444/v1/questions/abc/answers".to_owned(),
+            headers: vec![(
+                "Authorization",
+                Zeroizing::new("Bearer apassy_acc_synthetic".to_owned()),
+            )],
+            body: Some(&b"{\"v\":1}"[..]),
+            timeout: Duration::from_secs(30),
+            pin: Some("synthetic-pin".to_owned()),
+        };
+        let json = request_json(&request).unwrap();
+        let wire = parse_request(&json[..json.len() - 1]).unwrap();
+        assert_eq!(wire.origin(), Some("https://100.64.0.7:8444"));
+        assert_eq!(wire.path(), Some("/v1/questions/abc/answers"));
+        assert_eq!(wire.bearer(), Ok(Some("apassy_acc_synthetic")));
+        assert_eq!(wire.body().unwrap().unwrap().as_slice(), b"{\"v\":1}");
+        assert_eq!(wire.pin.as_deref(), Some("synthetic-pin"));
+
+        let answer = answer_json(&Ok(ExternalAnswer {
+            status: 200,
+            headers: vec![("retry-after".to_owned(), "1".to_owned())],
+            body: Zeroizing::new(b"{}".to_vec()),
+        }))
+        .unwrap();
+        let back = parse_answer(answer.as_bytes(), true).unwrap();
+        assert_eq!((back.status, back.body.as_slice()), (200, &b"{}"[..]));
+        let failed = answer_json(&Err(HttpError::PinMismatch)).unwrap();
+        assert!(matches!(
+            parse_answer(failed.as_bytes(), true),
+            Err(HttpError::PinMismatch)
+        ));
+    }
 
     #[test]
     fn a_request_is_json_with_its_headers_and_body() {

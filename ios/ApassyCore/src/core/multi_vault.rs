@@ -95,6 +95,13 @@ const ACTIVE_OPS: &[&str] = &[
     "take_new_passphrase",
     "use_relay_copy",
     "devices",
+    "requests_state",
+    "requests_ask",
+    "requests_ask_cancel",
+    "requests_set",
+    "requests_watch_ask",
+    "requests_watch_cancel",
+    "requests_watch_handoff",
 ];
 
 /// The calls that use the relay sync, the status, or the kept passphrase of the active vault

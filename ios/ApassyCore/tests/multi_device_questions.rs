@@ -873,6 +873,11 @@ fn selecting_another_vault_keeps_the_questions_of_both() {
     );
     assert_eq!(settled(waiting_b).outcome, ApprovalOutcome::Denied);
     assert_eq!(settled(waiting_a).outcome, ApprovalOutcome::Approved);
+    // A Mac can finish before the relay receives its settlement. Read both settlements
+    // so neither wakes the long poll or leaves the old Work question listed as open.
+    for question in [from_a, from_b] {
+        settled_question(iphone, question["qid"].as_str().unwrap());
+    }
     // One long poll covers both vaults.
     let waiting = setup.mac_b.ask();
     let start = Instant::now();
@@ -880,6 +885,7 @@ fn selecting_another_vault_keeps_the_questions_of_both() {
         assert!(start.elapsed() < WAIT, "the long poll never woke");
     }
     let next = open_of(iphone, &setup.work);
+    assert_ne!(next["qid"], from_b["qid"], "the answered question of Work");
     deny(iphone, next["qid"].as_str().unwrap(), &json!({}));
     assert_eq!(settled(waiting).outcome, ApprovalOutcome::Denied);
 }
