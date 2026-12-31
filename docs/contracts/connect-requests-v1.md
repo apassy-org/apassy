@@ -298,8 +298,9 @@ take back: the owner turns the watch off on the iPhone (section 8.2), or removes
 The watch sends `cancel` with its offer to the iPhone. The answer is `cancelled` (the ask is closed in the
 vault of the iPhone), `not_pending` (no ask is open, so a Mac can have allowed the watch), `not_allowed` (the
 ask has other keys or is of another iPhone, and stays), or an error text. `cancelled` does not wait for the
-sync, so a Mac can still allow the ask until the sync brings the cancel. After an error or no answer the ask
-can still be open.
+sync, so a Mac can still allow the ask until the sync brings the cancel. An ask with a grant (section 8.1) ends
+its keys, so the cancel then also removes a watch that a Mac allowed in between. After an error or no answer
+the ask can still be open.
 
 The offer, the ask, the cancel, the handoff, and the forwarded requests need Apassy open on the iPhone, with
 the vault of the watch unlocked. The iPhone keeps no message for later. A lock ends a forwarded request.

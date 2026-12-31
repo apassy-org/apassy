@@ -57,6 +57,7 @@ final class WatchSwitchModel {
     static let faceIDProblem = "The watch stays off. Turning it on needs Face ID."
     static let routeText = "Needs your iPhone with Apassy open and unlocked."
     static let notCheckedText = "Not checked"
+    static let elsewhereText = "To turn it off, use Apassy on your Mac."
 
     init(
         hooks: Hooks, signers: any AnswerSigners, setup: WatchRequestsSetup, leavePause: Duration = .seconds(60)
@@ -83,9 +84,15 @@ final class WatchSwitchModel {
     /// Something can be turned off. On another route the owner removes the watch where it was added.
     var canTurnOff: Bool { state?.key != nil && canEnd }
 
-    private var canEnd: Bool {
-        guard !isWorking, let state, hooks.session() != nil else { return false }
-        return state.unavailable != .hosted && state.unavailable != .selfHosted
+    private var canEnd: Bool { !isWorking && state != nil && hooks.session() != nil && !endsOnMac }
+
+    /// The requests do not come through Apassy Connect, so a Mac removes the watch.
+    private var endsOnMac: Bool { state?.unavailable == .hosted || state?.unavailable == .selfHosted }
+
+    /// Instead of the Off buttons on another route: where the owner removes a watch that shows here.
+    var elsewhere: String? {
+        let shows = state?.key != nil || others.contains { $0.key != nil }
+        return endsOnMac && shows ? Self.elsewhereText : nil
     }
 
     /// Every other watch that may answer requests or is not removed yet: the switch says nothing about
@@ -156,7 +163,7 @@ final class WatchSwitchModel {
 
     /// How the requests reach the watch, only while it is on: being on promises no way to a Mac.
     var route: (needs: String, lastContact: Date?)? {
-        guard isOn, state?.unavailable != .hosted, state?.unavailable != .selfHosted else { return nil }
+        guard isOn, !endsOnMac else { return nil }
         return (Self.routeText, state?.lastContact.map { Date(timeIntervalSince1970: TimeInterval($0)) })
     }
 

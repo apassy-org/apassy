@@ -704,7 +704,8 @@ fn find_ask(vault: &Vault, account: &Account, id: &str) -> Result<Ask> {
         .ok_or_else(|| Error::new("changed", "This device does not ask any more."))
 }
 
-/// `requests_refuse`: the ask ends, and nothing else changes.
+/// `requests_refuse`: the ask ends. With a grant of the iPhone the keys of its watch end too
+/// (`close_ask`), also when another Mac allowed them and that did not sync yet.
 pub fn refuse(host: &Host, id: &str) -> Result<()> {
     let session = VaultSession::open(host)?;
     let account = account_of(&host.connect_session()).ok_or_else(no_account)?;

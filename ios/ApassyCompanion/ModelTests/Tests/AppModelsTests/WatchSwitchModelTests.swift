@@ -311,7 +311,14 @@ struct WatchSwitchModelTests {
         for route in [WatchSwitchState.Unavailable.hosted, .selfHosted] {
             await fixture.show(.init(state: .off, others: [old], unavailable: route))
             #expect(!model.canTurnOff(old))
+            #expect(model.elsewhere == WatchSwitchModel.elsewhereText)
+            await fixture.show(.init(state: .registered, key: "old", unavailable: route))
+            #expect(!model.canTurnOff && model.elsewhere == WatchSwitchModel.elsewhereText)
+            await fixture.show(.init(state: .off, others: [going], unavailable: route))
+            #expect(model.elsewhere == nil, "nothing here to turn off")
         }
+        await fixture.show(.init(state: .off, others: [old]))
+        #expect(model.elsewhere == nil, "it has a button")
         fixture.session = nil
         await model.load()
         #expect(model.others.isEmpty)

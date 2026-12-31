@@ -930,6 +930,61 @@ fn this_mac_asks_another_mac_in_the_words_of_connect() {
     assert_eq!(w.core.ok(here), off);
 }
 
+/// This Mac asks through the team of another Mac and has no queue of its own, because only a code
+/// paired it. The relay there can still give it an old answer of a watch, so "off" waits for this
+/// Mac too. Its own tick confirms the revoke after the sync brought it.
+#[test]
+fn a_mac_without_a_queue_confirms_a_watch_that_is_off() {
+    let other = key();
+    let member = team_of_another_mac(&other);
+    let (own, sign, answer) = (key(), key(), key());
+    let w = World::new(|vault, phone| {
+        held_by_another_mac(vault, phone, &member);
+        for (kind, name, key, answer, number) in [
+            (TrustedDeviceKind::Mac, "Synthetic Mac", &own, None, 2),
+            (
+                TrustedDeviceKind::Watch,
+                WATCH,
+                &sign,
+                Some(answer.public_key()),
+                3,
+            ),
+        ] {
+            let uuid = new_device_uuid().unwrap();
+            vault
+                .register_trusted_device(&uuid, name, kind, key.public_key(), answer)
+                .unwrap();
+            vault
+                .set_trusted_device_relay_id(&uuid, &member.team_id, number)
+                .unwrap();
+        }
+        vault
+            .add_relay_membership(&RelayMembership {
+                device_id: 2,
+                public_key: own.public_key().to_vec(),
+                key_pkcs8: own.pkcs8().unwrap().clone(),
+                ..team_of_another_mac(&other)
+            })
+            .unwrap();
+    });
+    let waits_for = |vault: &mut Vault| {
+        let view = watch_switch(vault, &w.phone.account, None, now()).unwrap();
+        assert_eq!(view.state, SwitchState::Removing);
+        let mut names = view.waits_for;
+        names.sort();
+        names
+    };
+    w.sync_from_other_device(|vault| {
+        revoke_watch(vault, sign.public_key(), now()).unwrap();
+        assert_eq!(waits_for(vault), ["Other Mac", "Synthetic Mac"]);
+    });
+    // The other Mac is away, so only its name stays.
+    wait_for(|| {
+        w.devices();
+        (waits_for(&mut w.other_copy()) == ["Other Mac"]).then_some(())
+    });
+}
+
 /// The owner turned the requests of this Mac off on the other Mac. This Mac asks again with the key
 /// that it has: it says that it waits, and the ask can be taken back.
 #[test]

@@ -143,9 +143,10 @@ struct WatchSwitchRows: View {
 
     var body: some View {
         rows
-        ForEach(model.others) { watch in
+        // By place: two watches that are being removed can have one name, and no key here.
+        ForEach(Array(model.others.enumerated()), id: \.offset) { _, watch in
             line(model.line(of: watch))
-            if watch.key != nil {
+            if watch.key != nil, model.elsewhere == nil {
                 Button("Turn Off", role: .destructive) { other = watch }
                     .disabled(!model.canTurnOff(watch))
                     .accessibilityLabel("Turn Off \(watch.name)")
@@ -156,6 +157,7 @@ struct WatchSwitchRows: View {
                             confirming: Binding(get: { other == watch }, set: { if !$0 { other = nil } })))
             }
         }
+        line(model.elsewhere)
         if let problem = model.problem {
             Text(verbatim: problem).font(.footnote).foregroundStyle(R9.bad)
         }
@@ -169,7 +171,7 @@ struct WatchSwitchRows: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("devices.watchState")
-            if model.state?.state != .removing {
+            if model.state?.state != .removing, model.elsewhere == nil {
                 Button("Turn Off", role: .destructive) { confirming = true }
                     .disabled(!model.canTurnOff)
                     .accessibilityIdentifier("devices.watchOff")

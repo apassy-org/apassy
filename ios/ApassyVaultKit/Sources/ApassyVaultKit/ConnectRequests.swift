@@ -171,14 +171,12 @@ public struct WatchSwitchState: Decodable, Equatable, Sendable {
     }
 
     /// Another watch that may answer requests, or that is not removed yet.
-    public struct Other: Decodable, Equatable, Sendable, Identifiable {
+    public struct Other: Decodable, Equatable, Sendable {
         public var name: String
         /// `registered`, `paused`, or `removing`.
         public var state: State
         /// What `requestsWatchOff` ends; nil while it is removed.
         public var key: String?
-
-        public var id: String { key ?? "\(state.rawValue) \(name)" }
 
         public init(name: String, state: State, key: String? = nil) {
             self.name = name
