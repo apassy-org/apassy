@@ -4,6 +4,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.5.32] - 2026-12-31
+
 ### Added
 
 - **Create a Vault on the iPhone:** you can start without a Mac. Choose a name and a passphrase, then turn on Face ID and AutoFill if you want. Nobody can reset the passphrase.
