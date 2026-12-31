@@ -26,6 +26,10 @@ final class FakeICloud: ICloudItems, @unchecked Sendable {
         try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
     }
 
+    func isICloudFolder(_ url: URL) throws -> Bool {
+        try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+    }
+
     func requestLatest(_ url: URL) throws {
         lock.withLock {
             requestCount += 1
@@ -62,6 +66,15 @@ struct FakeICloudFiles: ICloudFileAccess {
         authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool {
         try coordinated.publish(from: source, to: url, expectedInputHash: expectedInputHash,
             outputHash: outputHash, authorize: authorize)
+    }
+    func makeFolderBookmark(for folder: URL) throws -> Data { Data(folder.path.utf8) }
+    func makeBookmark(named name: String, in folder: URL) throws -> Data? {
+        let url = folder.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? Data(url.path.utf8) : nil
+    }
+    func publishNew(from source: URL, named name: String, in folder: URL, outputHash: String,
+        authorize: @Sendable (@Sendable () throws -> Void) throws -> Void) throws -> Bool {
+        try coordinated.publishNew(from: source, named: name, in: folder, outputHash: outputHash, authorize: authorize)
     }
 }
 

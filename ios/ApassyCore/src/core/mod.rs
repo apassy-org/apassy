@@ -19,6 +19,9 @@
 //! sync goes through one transport (`transport.rs`, section 5.15): the tailnet route of a
 //! pinned node first, and its Apassy Connect dial second, with the same pinned TLS.
 //!
+//! A new vault and a removal go through `local_vault.rs`: a crash between two of their steps
+//! leaves no file without a list entry, and no entry without a file.
+//!
 //! The Apple Watch runs this core with the role `watch` (ADR 0039, section 5.13): it holds
 //! one questions-only replica vault, answers access requests only, and refuses every
 //! other call ([`WATCH_OPS`]).
@@ -40,6 +43,7 @@ mod generate;
 mod icloud;
 mod items;
 mod join;
+mod local_vault;
 mod multi_vault;
 mod organize;
 mod otp;
@@ -165,6 +169,11 @@ pub struct Core {
     /// without the mutex and stores the vault only when no close came in between: a
     /// `lock`, `suspend`, or `select` during the key derivation wins.
     closes: AtomicU64,
+    /// Counts each lock and suspend when it starts, before it waits for a key derivation:
+    /// a new vault that is not in the list yet gives up then (`local_vault.rs`).
+    ends: AtomicU64,
+    /// The failure points of the tests ([`Core::set_test_steps`]); None in the app.
+    steps: Mutex<Option<local_vault::Steps>>,
     /// The relay sync of the selected vault, when it syncs through the relay.
     relay: Mutex<Option<RelaySync>>,
     join: Mutex<Option<join::Joining>>,
@@ -358,6 +367,9 @@ impl Core {
         ));
         // Only the app dials through Connect: not the AutoFill extension, not the watch.
         let transport = transport::Transport::new(connect.clone(), role == Role::App);
+        if role == Role::App {
+            local_vault::recover_unfinished(&paths, local_vault::Recovery::Start);
+        }
         let list = PhoneList::load(&paths.data_dir)?;
         let questions = questions::State::load(&paths.data_dir);
         let core = Self {
@@ -378,6 +390,8 @@ impl Core {
             switching: RwLock::new(()),
             kept: Mutex::new(None),
             closes: AtomicU64::new(0),
+            ends: AtomicU64::new(0),
+            steps: Mutex::new(None),
             relay: Mutex::new(None),
             join: Mutex::new(None),
             joins: AtomicU64::new(0),
@@ -394,7 +408,6 @@ impl Core {
             core.clear_unfinished_joins();
         }
         if core.role == Role::App {
-            core.clear_unfinished_icloud_imports();
             core.clear_unfinished_connect_downloads();
         }
         core.select_relay()?;
@@ -542,9 +555,15 @@ impl Core {
                     vault_id: String,
                     #[serde(default)]
                     force: bool,
+                    #[serde(default)]
+                    delete_only_copy: bool,
                 }
-                let Remove { vault_id, force } = params(request)?;
-                self.remove_any_vault(&vault_id, force)
+                let Remove {
+                    vault_id,
+                    force,
+                    delete_only_copy,
+                } = params(request)?;
+                self.remove_any_vault(&vault_id, force, delete_only_copy)
             }
             // Several open vaults: the app only.
             "multi_vault_sync" => self.sync_beside_with_account(request),
@@ -558,16 +577,14 @@ impl Core {
                 self.vault_transfer_call(&op, request)
             }
             // 5.2
-            "icloud_import" | "icloud_sync_prepare" | "icloud_sync_complete" => {
+            "icloud_import"
+            | "icloud_sync_prepare"
+            | "icloud_sync_complete"
+            | "icloud_publish_prepare"
+            | "icloud_publish_attach"
+            | "icloud_publish_complete" => {
                 self.require_app()?;
-                let answer = self.icloud_call(&op, request)?;
-                if op == "icloud_import" {
-                    // The new vault took the place of the active one. It opens alone, as
-                    // after a join.
-                    let _slot = guard(&self.vault);
-                    self.close_beside();
-                }
-                Ok(answer)
+                self.icloud_call(&op, request)
             }
             "join_start" | "join_poll" | "join_cancel" | "join_finish" => {
                 self.require_app()?;
@@ -1026,6 +1043,7 @@ impl Core {
     /// Close every open vault and end its relay sync calls (see [`Closing`]).
     fn close(&self, closing: Closing) {
         if closing != Closing::Switch {
+            self.ends.fetch_add(1, Ordering::SeqCst);
             // First, so that an opening or a sync that runs now sees the end.
             self.connect_vaults_end();
         }
@@ -1112,50 +1130,6 @@ impl Core {
             _ if guard(&self.list).selected.is_none() => Err(CoreError::no_vault()),
             _ => Err(CoreError::locked()),
         }
-    }
-
-    /// A vault on this iPhone only, without the relay (Simulator builds and tests).
-    fn create_local_vault(&self, name: &str, passphrase: &str) -> CoreResult<VaultEntry> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 64 {
-            return Err(CoreError::invalid("Type a name of 1 to 64 bytes."));
-        }
-        if passphrase.len() < apassy::vault::MIN_PASSPHRASE_BYTES {
-            return Err(CoreError::invalid(format!(
-                "The passphrase needs at least {} characters.",
-                apassy::vault::MIN_PASSPHRASE_BYTES
-            )));
-        }
-        self.close(Closing::Switch);
-        let temp = self.paths.new_vault_file(&format!("{}", now()));
-        let vault = Vault::create(&temp, passphrase)?;
-        let mut vault = vault;
-        vault.unlock(passphrase)?;
-        let id = vault.sync_identity()?.vault_id;
-        drop(vault);
-        let file = self.paths.vault_file(&id);
-        std::fs::rename(&temp, &file).map_err(|_| CoreError::io())?;
-        let _ = std::fs::remove_file(sidecar(&temp));
-        let entry = VaultEntry {
-            id,
-            name: name.to_owned(),
-            sync_source: None,
-            relay_url: None,
-            team_id: None,
-            device_id: None,
-            added_at: now() as i64,
-            pin: None,
-            alt: Vec::new(),
-            node_name: None,
-        };
-        {
-            let mut list = guard(&self.list);
-            list.put(entry.clone());
-            list.save(&self.paths.data_dir)?;
-        }
-        self.select_relay()?;
-        self.unlock(passphrase, false)?;
-        Ok(entry)
     }
 }
 

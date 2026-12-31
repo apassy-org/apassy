@@ -6,7 +6,7 @@
 import Legal from "../layouts/Legal.astro";
 import OwnerFact from "../components/OwnerFact.astro";
 import { REPO } from "../lib/site";
-const UPDATED = "2026-11-21";
+const UPDATED = "2026-12-30";
 const doc = (path: string) => `${REPO}/blob/main/${path}`;
 ---
 <Legal
@@ -29,32 +29,36 @@ const doc = (path: string) => `${REPO}/blob/main/${path}`;
     for any question or request about your data.
   </p>
 
-  <h2>What changes in the privacy policy</h2>
+  <h2>How your devices use Connect</h2>
   <ul>
     <li>
-      The first sentence becomes: "Apassy keeps your credentials on your devices. Apassy needs no account: only Apassy
-      Connect, the optional paid service, has accounts. There are no analytics and no ads. We never receive your
-      passwords, your keys, or the contents of your vault."
+      <strong>Your vault.</strong> A vault goes to Connect only when you choose Connect as its sync home. Connect gets the
+      encrypted vault file only.
     </li>
     <li>
-      The vault leaves your Mac only when you choose it: a backup file, sync through a folder that you pick, your own sync
-      home, or the sync home of Apassy Connect. Each of them gets the encrypted vault file only.
+      <strong>Your iPhone.</strong> The iPhone joins an account that you made on your Mac: you scan a code from the Mac and
+      confirm the iPhone there. It cannot make an account, asks for no e-mail address, and takes no payment. It sends
+      Connect its name, the kind of device, and a public key, and signs in with that key. It gets the list of devices of
+      the account and shows your plan.
     </li>
     <li>
-      The iPhone and the Apple Watch reach your Mac on your local network, over your tailnet, or, with Connect, through
-      its byte relay. With the relay, the connection stays encrypted with TLS between your devices, checked against your
-      Mac's own certificate.
+      <strong>Your Mac from outside.</strong> The iPhone reaches your Mac on your own network, over your tailnet, or, with
+      Connect, through its byte relay. There the connection stays encrypted with TLS between your devices, checked
+      against your Mac's own certificate.
     </li>
     <li>
-      Agents in the cloud can reach your Mac at its public name through the relay. That connection uses an ordinary
-      public certificate for the name, as a Tailscale Funnel name does: whoever runs Connect, or controls the DNS of the
-      name, could get a certificate for it and read those agents' requests. Your own devices do not depend on this.
+      <strong>Agents in the cloud</strong> can reach your Mac at its public name through the relay. That connection uses an
+      ordinary public certificate for the name, as a Tailscale Funnel name does: whoever runs Connect, or controls the DNS
+      of the name, could get a certificate for it and read those agents' requests. Your own devices do not depend on this.
     </li>
     <li>
-      The bouncer brain runs on your Mac or on a server of yours. Only if you turn on the hosted brain of Connect does it
-      receive the command and the task of each question (below).
+      <strong>The bouncer brain</strong> runs on your Mac or on a server of yours. Only if you turn on the hosted brain of
+      Connect does it receive the command and the task of each question (below).
     </li>
-    <li>The sections about the browser extension and this website do not change.</li>
+    <li>
+      <strong>Notifications</strong> of requests do not go through Connect. The <a href="/privacy">privacy policy</a> says
+      how the push gateway handles them.
+    </li>
   </ul>
 
   <h2>What Apassy Connect stores</h2>
@@ -62,7 +66,7 @@ const doc = (path: string) => `${REPO}/blob/main/${path}`;
     <thead><tr><th scope="col">Data</th><th scope="col">Why</th><th scope="col">How long</th></tr></thead>
     <tbody>
       <tr>
-        <td>The account id, and the name, public key, and dates of each device of the account</td>
+        <td>The account id, and the name, kind (for example iPhone), public key, and dates of each device of the account</td>
         <td>To sign your devices in and to show the list of devices</td>
         <td>Until you delete the account. A removed device is deleted at once.</td>
       </tr>
@@ -199,8 +203,13 @@ const doc = (path: string) => `${REPO}/blob/main/${path}`;
       to its use. Write to <OwnerFact name="email" what="e-mail" />.
     </li>
     <li>
-      Delete your account in Apassy on your Mac (Settings › Connect): we cancel the plan at once and delete your vault
-      copies, links, and devices. Stripe keeps the invoices as the law requires.
+      Delete your account in Apassy on your Mac (Settings › Apassy Connect › Delete Account…): we cancel the plan at once
+      and delete your vault copies, links, and devices. Stripe keeps the invoices as the law requires. If you cannot use
+      a Mac of the account any more, write to us.
+    </li>
+    <li>
+      "Forget This iPhone…" in Apassy on your iPhone does not delete the account. It deletes the account's key and file on
+      the iPhone and tells Connect nothing: the iPhone stays in the list of devices until you remove it on your Mac.
     </li>
     <li>
       You can complain to a data protection authority: in Poland, the President of the Personal Data Protection Office

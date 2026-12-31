@@ -6,6 +6,9 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Added
 
+- **Create a Vault on the iPhone:** you can start without a Mac. Choose a name and a passphrase, then turn on Face ID and AutoFill if you want. Nobody can reset the passphrase.
+- **Save to iCloud Drive:** a vault that is only on your iPhone can get an encrypted file in a folder that you choose. Apassy makes a new file and never replaces a file of another vault. If a file of the same vault is there already, the two merge. After that, the vault syncs like any vault in iCloud Drive.
+- **Privacy policy and support on the iPhone:** Settings › Advanced links both pages.
 - **Requests through Apassy Connect:** an iPhone, an Apple Watch or another Mac of your account can ask for the requests of a vault, with no code. You allow each device once on the Mac that holds the requests, with Touch ID. Pairing with a code and your own server work as before.
 - **Two Macs answer each other:** each Mac that you allowed keeps its own requests, so your other Mac and your iPhone can answer them also when the first Mac is away.
 - **Requests switch for each device:** turn the requests of one device off in Settings › Devices and keep it paired. Update all your Macs: version 0.5.31 and earlier do not know this switch.
@@ -13,6 +16,8 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ### Changed
 
+- **Removing a vault from the iPhone:** when the iPhone has the only copy, Apassy says that nobody can restore it, and asks for Face ID or the passphrase first. It asks the same way when iCloud may miss your newest changes.
+- **Leaving Apassy Connect on the iPhone:** **Forget This iPhone…** now says that it does not delete the account, and where to delete it on your Mac.
 - **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.
 
 ### Fixed

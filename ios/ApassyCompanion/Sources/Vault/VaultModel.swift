@@ -99,6 +99,8 @@ final class VaultModel {
     /// (`holdTransferSource`). In memory only, with vault IDs: a lock and the background keep them,
     /// the end of the app does not.
     private var transferHolds: [TransferHold] = []
+    /// The vaults with a change that no finished sync has sent yet.
+    private var unsentChanges: Set<String> = []
     /// The source of a transfer did not sync after its destination did. The next sync tries again.
     private var sourceSyncFailure: TransferSyncFailure?
     /// `retryTransferSync` runs.
@@ -1703,6 +1705,10 @@ final class VaultModel {
             end()
         }
         let before = syncStatus
+        // A change during the sync counts as a new one.
+        unsentChanges.remove(targetID)
+        var isSent = false
+        defer { if !isSent { unsentChanges.insert(targetID) } }
         let status: SyncStatus
         do {
             status = try await service.sync()
@@ -1724,7 +1730,8 @@ final class VaultModel {
         }
         guard isCurrentSession(vaultID: targetID, epoch: epoch), !Task.isCancelled else { return nil }
         syncStatus = status
-        if status.state == .ok { didSync(targetID) }
+        isSent = status.state == .ok
+        if isSent { didSync(targetID) }
         if Self.merged(status, since: before) { await reloadAndPublish(vaultID: targetID, epoch: epoch) }
         return status
     }
@@ -1816,6 +1823,7 @@ final class VaultModel {
     /// again with each change; another open vault syncs at once.
     private func scheduleSync(of vaultID: String?) {
         guard let vaultID, vaults.first(where: { $0.id == vaultID })?.syncs == true else { return }
+        unsentChanges.insert(vaultID)
         guard vaultID == vault?.id else {
             Task { [weak self] in await self?.syncOther(vaultID) }
             return
@@ -1986,17 +1994,68 @@ final class VaultModel {
         settings.setFaceIDUnlock(false, vaultID: vault.id)
     }
 
+    // MARK: The first iCloud file
+
+    /// "Save to iCloud Drive" for a vault that is only on this iPhone. Nil: the folder of an
+    /// earlier try. A failure leaves the vault as it was.
+    func saveToICloudDrive(folder: URL?, passphrase: String) async throws {
+        while let activation { _ = await activation.value }
+        guard let vault, let session = currentSession else {
+            throw VaultError(.locked, "Unlock the vault first.")
+        }
+        guard !isSyncPaused, !transferHolds.contains(where: { $0.sourceID == vault.id || $0.destinationID == vault.id })
+        else { throw VaultError(.busy, "An item moves between your vaults now. Try again after it.") }
+        let end = hooks.beginBackgroundWork("Save to iCloud Drive")
+        defer { end() }
+        let status = try await base.saveToICloudDrive(vaultID: vault.id, folder: folder, passphrase: passphrase)
+        await refreshInfo()
+        guard isOpen(session) else { return }
+        syncStatus = status
+        // The file of an earlier try can bring changes of another device.
+        await reloadAndPublish()
+        startSync()
+    }
+
     // MARK: Removing the vault
 
-    /// Remove the selected vault from this iPhone. Throws the core's error (`relay_unreachable`,
-    /// `locked`) so the screen can offer "Remove anyway".
-    func removeVault(force: Bool) async throws {
-        while let activation { _ = await activation.value }
-        guard let vault else { return }
-        // The core removes the file without a sync, and with it the only copy of the moved item.
+    /// What a removal of the active vault can lose for good.
+    var removalLoss: RemovalLoss {
+        guard let vault else { return .nothing }
+        if vault.isOnlyCopy { return .onlyCopy }
+        guard vault.isICloud else { return .nothing }
+        let isCurrent = syncStatus?.state == .ok && !isSyncing && !unsentChanges.contains(vault.id)
+        return isCurrent ? .nothing : .newestChanges
+    }
+
+    /// The core removes the file without a sync, and with it the only copy of a moved item.
+    private func requireNoTransfer(into vault: VaultEntry) throws {
         guard !isSyncPaused, !transferHolds.contains(where: { $0.destinationID == vault.id }) else {
             throw VaultError(
                 .busy, "“\(vault.name)” has a moved item that is not synced yet. Sync it before you remove the vault.")
+        }
+    }
+
+    /// Remove the selected vault from this iPhone. Throws the core's error (`relay_unreachable`,
+    /// `locked`) so the screen can offer "Remove anyway".
+    ///
+    /// `accepting` is the loss that the screen showed and the owner accepted. When the removal can
+    /// lose more by now, it throws `onlyCopy` and nothing goes. A loss needs a new owner check, for
+    /// this vault in this session: an earlier Face ID match does not count.
+    func removeVault(force: Bool, accepting: RemovalLoss = .nothing) async throws {
+        while let activation { _ = await activation.value }
+        guard let vault else { return }
+        try requireNoTransfer(into: vault)
+        if removalLoss != .nothing {
+            guard removalLoss == accepting else {
+                throw VaultError(.onlyCopy, removalLoss.message(name: vault.name))
+            }
+            guard let session = currentSession else { throw VaultError(.locked, "Unlock the vault first.") }
+            hooks.endFaceIDWindow()
+            let confirmed = await gate.confirm(reason: accepting.ownerReason(name: vault.name))
+            guard confirmed, isOpen(session), !isActivating else {
+                throw VaultError(.cancelled, "Nothing was removed.")
+            }
+            try requireNoTransfer(into: vault)
         }
         let end = hooks.beginBackgroundWork("Remove the vault")
         defer { end() }
@@ -2007,7 +2066,18 @@ final class VaultModel {
         // ends: none of them may reach QuickType or the screen after the removal.
         endSession()
         revealEpoch += 1
-        _ = try await base.removeVault(id: vault.id, force: force)
+        if vault.isOnlyCopy {
+            do {
+                try await base.deleteOnlyCopy(id: vault.id)
+            } catch {
+                // The core can have closed the vault before the failure: show what is there.
+                await start()
+                throw error
+            }
+        } else {
+            _ = try await base.removeVault(id: vault.id, force: force)
+        }
+        unsentChanges.remove(vault.id)
         // The core closed every vault that was open and dropped the questions of all.
         dropOtherVaults()
         contentEpoch += 1

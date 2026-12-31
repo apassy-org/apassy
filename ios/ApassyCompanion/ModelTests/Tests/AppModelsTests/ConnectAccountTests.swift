@@ -38,7 +38,7 @@ struct ConnectAccountTests {
             ConnectDevicesText.confirmButton, ConnectDevicesText.confirmOnAccount, ConnectDevicesText.confirmRemoved,
             ConnectDevicesText.footer, ConnectDevicesText.forgetFailed, ConnectDevicesText.listNotVerifiedLine,
             ConnectPlanRow.removedLine, ConnectPlanRow.joinAgainLine, ConnectDevicesText.confirmJoinAgain,
-            RelayEndedNotice.value, RelayEndedNotice.line, JoinModel.connectCodeInvalid, JoinModel.accountInstructions,
+            ConnectDevicesText.accountStaysLine, RelayEndedNotice.value, RelayEndedNotice.line, JoinModel.connectCodeInvalid, JoinModel.accountInstructions,
             JoinModel.requestsCodeNote,
             ConnectDevicesText.notVerifiedLine(account(devices: [unverified("Mac Studio")]))!,
             ConnectDevicesText.notVerifiedLine(account(devices: [unverified("Mac Studio"), unverified("iMac")]))!,
@@ -184,6 +184,28 @@ struct ConnectAccountTests {
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .map { line in line.range(of: "///").map { String(line[..<$0.lowerBound]) } ?? String(line) }
             .joined(separator: "\n")
+    }
+
+    @Test("the section says that forgetting this iPhone does not delete the account, and where to delete it")
+    func deletionLine() {
+        #expect(ConnectDevicesText.deletionLine(Self.account()) == ConnectDevicesText.accountStaysLine)
+        #expect(ConnectDevicesText.accountStaysLine.contains("does not delete the account"))
+        #expect(ConnectDevicesText.accountStaysLine.contains("on your Mac, in Settings > Apassy Connect"))
+        #expect(ConnectDevicesText.confirmOnAccount.contains("This does not delete the account."))
+        // An account file of an earlier version says nothing about the account itself: the line stays.
+        #expect(
+            ConnectDevicesText.deletionLine(ConnectStatus(state: .account, joinAgain: true))
+                == ConnectDevicesText.accountStaysLine)
+        // After a removal the account may be gone; without an account there is nothing to delete.
+        #expect(ConnectDevicesText.deletionLine(Self.account(removed: true)) == nil)
+        #expect(ConnectDevicesText.deletionLine(ConnectStatus(state: .none)) == nil)
+        #expect(ConnectDevicesText.deletionLine(nil) == nil)
+    }
+
+    @Test("the app links its privacy policy and its support page, and nothing that sells")
+    func appLinks() {
+        #expect(AppLinks.privacyPolicy.absoluteString == "https://apassy.wyderka.cc/privacy")
+        #expect(AppLinks.support.absoluteString == "https://apassy.wyderka.cc/support")
     }
 
     @Test("the section has one control (and its confirmation), no link, URL, price, or plan choice")

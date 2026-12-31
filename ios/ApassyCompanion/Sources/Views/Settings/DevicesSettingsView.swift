@@ -76,8 +76,8 @@ struct DevicesSettingsView: View {
 /// this iPhone could not verify (or, when the signed device list itself did not verify, the line that
 /// says so and that nothing was changed), and the one control of the account, "Forget This iPhone…"
 /// with a confirmation, which calls `connect_forget`. Leaving an account is no purchase action (plan
-/// section 6): no price, no plan choice, and no link here. After it, this iPhone can join an account
-/// again.
+/// section 6): no price, no plan choice, and no link here. The footer says that this does not delete
+/// the account, and where the owner deletes it. After it, this iPhone can join an account again.
 struct ConnectAccountSection: View {
     let status: ConnectStatus?
     var header = ConnectDevicesText.header
@@ -113,7 +113,12 @@ struct ConnectAccountSection: View {
         } header: {
             Text(verbatim: header)
         } footer: {
-            Text(verbatim: ConnectDevicesText.footer)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(verbatim: ConnectDevicesText.footer)
+                if let line = ConnectDevicesText.deletionLine(status) {
+                    Text(verbatim: line).accessibilityIdentifier("devices.connectDeletion")
+                }
+            }
         }
         .confirmationDialog(ConnectDevicesText.confirmTitle, isPresented: $confirming, titleVisibility: .visible) {
             Button(ConnectDevicesText.confirmButton, role: .destructive) { forget() }
@@ -311,6 +316,8 @@ private struct SyncSettingsSections: View {
     @State private var confirmingRelayCopy = false
     @State private var showsICloudPicker = false
     @State private var reconnectModel: ICloudReconnectModel?
+    @State private var copyModel: ICloudCopyModel?
+    @Environment(RootModel.self) private var root
 
     var body: some View {
         Group {
@@ -330,6 +337,19 @@ private struct SyncSettingsSections: View {
                 }
             }
         }
+        .sheet(isPresented: Binding(get: { copyModel != nil }, set: { if !$0 { copyModel = nil } })) {
+            if let copyModel {
+                ICloudCopyView(model: copyModel, done: "Done", skip: "Cancel") { self.copyModel = nil }
+                    .interactiveDismissDisabled(copyModel.isWorking)
+            }
+        }
+    }
+
+    private func saveToICloudDrive() {
+        guard let entry = vault.vault else { return }
+        copyModel = ICloudCopyModel(
+            save: { [vault] in try await vault.saveToICloudDrive(folder: $0, passphrase: $1) },
+            hasUnfinished: { [vault] in await vault.service.hasUnfinishedICloudSave(vaultID: entry.id) })
     }
 
     @ViewBuilder
@@ -392,6 +412,10 @@ private struct SyncSettingsSections: View {
             } else {
                 Text("This vault is only on this iPhone.")
                     .foregroundStyle(R9.mut)
+                if vault.vault?.isOnlyCopy == true, !root.isDemo {
+                    Button("Save to iCloud Drive", systemImage: "icloud") { saveToICloudDrive() }
+                        .accessibilityIdentifier("devices.saveToICloud")
+                }
             }
         } header: {
             Text("Sync of “\(vault.vault?.name ?? "")”")

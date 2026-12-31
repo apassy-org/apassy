@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 use apassy::sync::RelaySync;
 use apassy::vault::{Vault, VaultErrorKind};
 
-use super::config::VaultEntry;
+use super::config::{PhoneList, VaultEntry};
 use super::errors::{CoreError, CoreResult};
 use super::sync::{Memory, Merged};
 use super::wire::{Empty, Secret, ok, params};
@@ -113,6 +113,9 @@ const HOLDING_OPS: &[&str] = &[
     "devices",
     "icloud_sync_prepare",
     "icloud_sync_complete",
+    "icloud_publish_prepare",
+    "icloud_publish_attach",
+    "icloud_publish_complete",
 ];
 
 /// How long a switch waits for the calls of [`HOLDING_OPS`], whose relay calls it ends.
@@ -576,7 +579,7 @@ impl Core {
     }
 
     /// End the relay sync calls of the active vault, and wait for the calls that hold it.
-    fn switch_active(&self) -> CoreResult<RwLockWriteGuard<'_, ()>> {
+    pub(super) fn switch_active(&self) -> CoreResult<RwLockWriteGuard<'_, ()>> {
         let deadline = Instant::now() + SWITCH_LIMIT;
         loop {
             let relay = guard(&self.relay).clone();
@@ -796,7 +799,25 @@ impl Core {
     /// `remove_vault` of any vault. An additional vault gets active for it: its relay key
     /// takes this iPhone out of the team, and its file closes before it goes. A removal that
     /// fails changes nothing; one that works closes every vault that was open with it.
-    pub(super) fn remove_any_vault(&self, id: &str, force: bool) -> CoreResult<String> {
+    ///
+    /// The only copy of a vault goes only with `delete_only_copy`: `force` is about a relay
+    /// that does not answer. The check comes before an additional vault gets active.
+    pub(super) fn remove_any_vault(
+        &self,
+        id: &str,
+        force: bool,
+        delete_only_copy: bool,
+    ) -> CoreResult<String> {
+        if !delete_only_copy
+            && guard(&self.list)
+                .get(id)
+                .is_some_and(VaultEntry::is_only_copy)
+        {
+            return Err(CoreError::new(
+                "only_copy",
+                "This iPhone has the only copy of this vault.",
+            ));
+        }
         let active = guard(&self.list).selected.clone();
         let was_beside = guard(&self.beside).open.contains_key(id);
         if was_beside {
@@ -810,29 +831,21 @@ impl Core {
                 self.remove_vault(id, force)
             }
         };
-        match (&removed, active) {
-            (Ok(_), _) => self.save_home(),
-            (Err(_), Some(active)) if was_beside => {
-                let _ = self.activate(&active);
-            }
-            (Err(_), _) => {}
+        if let (Err(_), Some(active)) = (&removed, active)
+            && was_beside
+        {
+            let _ = self.activate(&active);
         }
         removed
     }
 
-    /// A removal writes the list with the active vault as the selected one. AutoFill reads
-    /// the list: write it again with the home vault while an additional one is active.
-    fn save_home(&self) {
+    /// The list as `phone.json` must have it: AutoFill reads the file, so it names the home
+    /// vault as the selected one, also while an additional vault is active.
+    pub(super) fn list_for_file(&self) -> PhoneList {
+        let beside = guard(&self.beside);
         let mut list = guard(&self.list).clone();
-        let Some(active) = list.selected.clone() else {
-            return;
-        };
-        let home = guard(&self.beside).home_of(&active);
-        if home != active {
-            list.selected = Some(home);
-            // The removal itself is done and saved. The next save of the list repairs this.
-            let _ = list.save(&self.paths.data_dir);
-        }
+        list.selected = list.selected.map(|active| beside.home_of(&active));
+        list
     }
 }
 

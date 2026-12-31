@@ -715,6 +715,7 @@ jobs:
       - name: Test CI helpers
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_*.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_app_store_links.py'
           python3 -m unittest discover -s scripts/tests -p 'test_build_app.py'
           python3 -m unittest discover -s scripts/tests -p 'test_extension_package.py'
           python3 -m unittest discover -s scripts/tests -p 'test_dmg_notary_retry.py'

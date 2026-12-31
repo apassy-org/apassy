@@ -211,6 +211,13 @@ actor SpyVaultService: VaultService {
         var resumeDelay: Duration?
         var unlockError: VaultError?
         var iCloudOpenDelay: Duration?
+        var iCloudVaults: Set<String> = []
+        var createDelay: Duration?
+        var createError: VaultError?
+        var creations: [String] = []
+        var savedFolders: [URL?] = []
+        var saveError: VaultError?
+        var deletedOnlyCopies: [String] = []
         var iCloudOpenCount = 0
         var iCloudError: VaultError?
         var removeError: VaultError?
@@ -332,6 +339,8 @@ actor SpyVaultService: VaultService {
         }
         var entry = try await inner.createLocalVault(name: name, passphrase: "test passphrase for local fixture")
         entry.syncSource = "icloud"
+        let id = entry.id
+        state.withLock { _ = $0.iCloudVaults.insert(id) }
         return entry
     }
     func reconnectICloudVault(url: URL, vaultID: String) async throws {
@@ -354,10 +363,49 @@ actor SpyVaultService: VaultService {
     func lock() async throws { try await inner.lock() }
     func checkPassphrase(_ passphrase: String) async throws -> Bool { try await inner.checkPassphrase(passphrase) }
     func createLocalVault(name: String, passphrase: String) async throws -> VaultEntry {
-        try await inner.createLocalVault(name: name, passphrase: passphrase)
+        let (delay, error) = state.withLock { ($0.createDelay, $0.createError) }
+        state.withLock { $0.creations.append(name) }
+        if let delay { try? await Task.sleep(for: delay) }
+        if let error { throw error }
+        return try await inner.createLocalVault(name: name, passphrase: passphrase)
+    }
+    /// How long a creation takes, the error it ends with, and the names it got.
+    nonisolated var createDelay: Duration? {
+        get { state.withLock { $0.createDelay } }
+        set { state.withLock { $0.createDelay = newValue } }
+    }
+    nonisolated var createError: VaultError? {
+        get { state.withLock { $0.createError } }
+        set { state.withLock { $0.createError = newValue } }
+    }
+    nonisolated var creations: [String] { state.withLock { $0.creations } }
+    /// The folders of `saveToICloudDrive`, and the error that it ends with.
+    nonisolated var savedFolders: [URL?] { state.withLock { $0.savedFolders } }
+    nonisolated var saveError: VaultError? {
+        get { state.withLock { $0.saveError } }
+        set { state.withLock { $0.saveError = newValue } }
+    }
+    nonisolated var deletedOnlyCopies: [String] { state.withLock { $0.deletedOnlyCopies } }
+
+    func saveToICloudDrive(vaultID: String, folder: URL?, passphrase: String) async throws -> SyncStatus {
+        state.withLock { $0.savedFolders.append(folder) }
+        if let saveError { throw saveError }
+        return try await inner.saveToICloudDrive(vaultID: vaultID, folder: folder, passphrase: passphrase)
+    }
+    /// As the transfer: a try that failed after the choice of the folder can go on.
+    func hasUnfinishedICloudSave(vaultID: String) async -> Bool { saveError != nil && !savedFolders.isEmpty }
+    func deleteOnlyCopy(id: String) async throws {
+        if let error = removeError { throw error }
+        state.withLock { $0.deletedOnlyCopies.append(id) }
+        try await inner.deleteOnlyCopy(id: id)
     }
     func removeVault(id: String, force: Bool) async throws -> Bool {
         if let error = removeError { throw error }
+        // `openICloudVault` of this fake makes a local vault inside.
+        if state.withLock({ $0.iCloudVaults.contains(id) }) {
+            try await inner.deleteOnlyCopy(id: id)
+            return true
+        }
         return try await inner.removeVault(id: id, force: force)
     }
 
@@ -581,6 +629,8 @@ func makeSettings() -> VaultSettings {
 /// What the model asked the app to do, and the clock of the model.
 @MainActor
 final class VaultRecorder {
+    /// The owner checks that had run at each end of the Face ID window.
+    var faceIDWindowEnds: [Int] = []
     struct Copy: Equatable {
         let value: String
         let secret: Bool
@@ -607,6 +657,7 @@ func makeVault(
 ) -> (VaultModel, VaultRecorder) {
     let recorder = VaultRecorder()
     var hooks = VaultModel.Hooks()
+    hooks.endFaceIDWindow = { [recorder] in recorder.faceIDWindowEnds.append(check.calls) }
     hooks.copy = { [recorder] value, secret in
         recorder.copies.append(VaultRecorder.Copy(value: value, secret: secret))
     }

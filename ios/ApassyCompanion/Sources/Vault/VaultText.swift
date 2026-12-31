@@ -442,6 +442,14 @@ enum ConnectPlanRow: Equatable {
     }
 }
 
+/// The pages of the site that the app links (Settings > Advanced > About). App Review Guideline 5.1.1(i)
+/// asks for the privacy policy inside the app, and 1.5 for an easy way to reach us. They lead to no
+/// price and no purchase (3.1). `scripts/tests/test_app_store_links.py` checks that the site has them.
+enum AppLinks {
+    static let privacyPolicy = URL(string: "https://apassy.wyderka.cc/privacy")!
+    static let support = URL(string: "https://apassy.wyderka.cc/support")!
+}
+
 /// The section "Apassy Connect" of Settings > Devices (plan s7 unit I3): one quiet line for the
 /// devices of the account that this iPhone could not verify, and the one control "Forget This
 /// iPhone…". Leaving an account is no purchase action (plan section 6); no text here names a plan, a
@@ -453,7 +461,7 @@ enum ConnectDevicesText {
     static let confirmButton = "Forget This iPhone"
     /// The message of the confirmation while this iPhone is a device of the account.
     static let confirmOnAccount =
-        "This iPhone forgets its Apassy Connect account and its account key. Your Mac lists this iPhone until you remove it there. To join again, use a new code from Apassy on your Mac."
+        "This iPhone forgets its Apassy Connect account and its account key. This does not delete the account. Your Mac lists this iPhone until you remove it there. To join again, use a new code from Apassy on your Mac."
     /// The message of the confirmation after the removal.
     static let confirmRemoved =
         "This iPhone forgets its Apassy Connect account and its account key. To join an account again, use a new code from Apassy on your Mac."
@@ -462,6 +470,9 @@ enum ConnectDevicesText {
         "This iPhone forgets the account file of an earlier version of Apassy and its account key. Nothing changes at Connect. To join again, use a new code from Apassy on your Mac."
     /// The footer while the section shows.
     static let footer = "Your vaults and your Self-hosted connections stay on this iPhone."
+    /// Where the account is deleted: text, no link. `connect_forget` asks nothing of Connect.
+    static let accountStaysLine =
+        "Forgetting this iPhone does not delete the account. Delete it on your Mac, in Settings > Apassy Connect."
     /// After a forget that failed.
     static let forgetFailed = "This iPhone could not forget the account. Try again."
     /// When the signed device list of Connect did not verify (`list_verified: false`): no device is
@@ -479,6 +490,12 @@ enum ConnectDevicesText {
         if status.joinAgain { return ConnectPlanRow.joinAgainLine }
         if status.removed { return ConnectPlanRow.removedLine }
         return nil
+    }
+
+    /// `accountStaysLine`, or nil when the account may be gone already (this iPhone was removed).
+    static func deletionLine(_ status: ConnectStatus?) -> String? {
+        guard let status, status.state == .account, !status.removed else { return nil }
+        return accountStaysLine
     }
 
     /// "1 device of the account is not verified. Check Apassy on your Mac.", or nil when every
@@ -592,5 +609,42 @@ enum MacReach: Equatable, CaseIterable {
         }
         if wifiPaired { routes.append(.wifi) }
         return routes
+    }
+}
+
+// MARK: - Removing a vault
+
+/// What a removal of a vault from this iPhone can lose for good, and the texts that say it.
+enum RemovalLoss: Equatable {
+    /// The vault is on the relay or in iCloud Drive, as this iPhone has it.
+    case nothing
+    /// The iCloud file may miss the newest changes of this iPhone.
+    case newestChanges
+    /// No other copy that Apassy knows.
+    case onlyCopy
+
+    func message(name: String) -> String {
+        switch self {
+        case .nothing: ""
+        case .newestChanges: "The newest changes may be missing in iCloud. Nobody can restore them."
+        case .onlyCopy: "This deletes the only copy of “\(name)”. Nobody can restore it."
+        }
+    }
+
+    /// The reason in the Face ID and passphrase prompt.
+    func ownerReason(name: String) -> String {
+        self == .onlyCopy ? "Delete the only copy of “\(name)”" : "Remove “\(name)” without its newest changes"
+    }
+
+    func title(name: String) -> String {
+        self == .onlyCopy ? "Delete “\(name)”?" : "Remove “\(name)” from this iPhone?"
+    }
+
+    var button: String {
+        switch self {
+        case .nothing: "Remove"
+        case .newestChanges: "Remove anyway"
+        case .onlyCopy: "Delete the only copy"
+        }
     }
 }

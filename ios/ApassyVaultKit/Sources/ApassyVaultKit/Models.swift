@@ -79,6 +79,8 @@ public struct VaultEntry: Codable, Sendable, Hashable, Identifiable {
     public var isICloud: Bool { syncSource == "icloud" }
     public var isRelay: Bool { !isICloud && relayURL != nil }
     public var syncs: Bool { isICloud || isRelay }
+    /// No relay and no iCloud file: this iPhone has the only copy that Apassy knows.
+    public var isOnlyCopy: Bool { syncSource == nil && relayURL == nil }
     /// Whether the vault syncs through a node on the tailnet (a pinned relay): "via your Mac".
     public var isNode: Bool { isRelay && pin != nil }
 }
