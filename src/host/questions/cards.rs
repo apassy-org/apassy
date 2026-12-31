@@ -1966,3 +1966,7 @@ mod tests {
         assert_eq!(target.apply(&card.action, epoch, Some(proof)), Err(CHANGED));
     }
 }
+
+#[cfg(test)]
+#[path = "mac_requests_tests.rs"]
+mod mac_requests_tests;
