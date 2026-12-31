@@ -547,6 +547,7 @@ impl Vault {
                 delivery: Default::default(),
                 access_once: Default::default(),
                 request_memory: Default::default(),
+                declaration_memory: Default::default(),
                 session_cleanup: Vec::new(),
                 #[cfg(feature = "host")]
                 access_expiry: None,

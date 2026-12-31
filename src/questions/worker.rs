@@ -582,6 +582,17 @@ impl Remote {
                 Err(Unreadable::Expired) => {
                     self.open.remove(&qid);
                 }
+                // ADR 0053: only an iPhone answers a declaration request, so this Mac leaves
+                // the card of another Mac out, with no problem in the view.
+                Err(_)
+                    if super::declaration_worker::is_declaration_record(
+                        &pending.record,
+                        team_id,
+                        keys,
+                    ) =>
+                {
+                    self.open.remove(&qid);
+                }
                 // A connect card (card v2) of another Mac: only iPhones answer it, so this
                 // Mac leaves it out, with no problem in the view.
                 Err(Unreadable::Update) if is_connect_record(&pending.record, team_id, keys) => {
@@ -1532,6 +1543,10 @@ impl QuestionsWorker {
             (
                 "apassy-credential-requests",
                 super::credential_worker::run as fn(&Shared),
+            ),
+            (
+                "apassy-declaration-requests",
+                super::declaration_worker::run as fn(&Shared),
             ),
             ("apassy-feed-publish", feed_publisher as fn(&Shared)),
             ("apassy-feed-actions", feed_actions as fn(&Shared)),

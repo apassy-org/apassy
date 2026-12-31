@@ -62,6 +62,7 @@ final class PreviewStore: @unchecked Sendable {
     var credentialPreviewFailures: [VaultError] = []
     var credentialPreviewPrepared: [String: [CredentialValue]] = [:]
     var credentialPreviewHoldsSettle = false
+    var declarationState = PreviewDeclarations()
     var feedState = PreviewFeed()
     var connectState = PreviewConnect()
     var scriptedPasskeyImports: [PasskeyImportResult] = []
@@ -174,6 +175,12 @@ extension PreviewVaultService {
     var credentialPreviewHoldsSettle: Bool {
         get { store.credentialPreviewHoldsSettle }
         set { store.credentialPreviewHoldsSettle = newValue }
+    }
+
+    /// Declaration requests (`PreviewVaultService+DeclarationRequests.swift`).
+    var declarationState: PreviewDeclarations {
+        get { store.declarationState }
+        set { store.declarationState = newValue }
     }
 
     /// The agents of the Macs (`PreviewVaultService+Feed.swift`).

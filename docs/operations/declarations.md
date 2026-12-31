@@ -167,6 +167,20 @@ Ordinary "Allow once" changes no declaration and creates no scope. Existing "All
 
 Scopes are local schema-20 data. Migration creates an empty table; scopes do not sync and are removed from sync exports and restored backups. Credential/access edits, revocation, stricter policy, and sync conflicts invalidate them. Removing one takes authority away and needs no owner check. The evaluation offer is outside relay/iPhone cards and signed answers, whose wire format and meanings are unchanged. See [the bouncer](bouncer.md), sections 3.0 and 3.1.
 
+## 3d. Approve a declaration on the iPhone
+
+[ADR 0053](../adr/0053-declaration-requests-on-iphone.md). Away from the computer, you can set the declaration of one credential from an iPhone of the vault. An agent asks with `apassy_request_declaration`; it names all four values and a reason.
+
+1. The request shows in Requests on the iPhone for 5 minutes, with each value before and after, where the old value came from, and a warning when the change weakens the protection.
+2. **Approve Change** always asks for a new Face ID. **Deny** does not, and the agent cannot ask for the same values again for one hour.
+3. The computer checks the answer and the credential again, then saves exactly these values. The iPhone then says "Approved on DEVICE". If something changed in between, it says "Ended. This request changed nothing."
+
+What it does not do:
+
+- It gives no permission. The bouncer still decides each use, and the answers that you saved for this credential on this computer are removed.
+- It cannot loosen a value that you confirmed, change a project that is set, or go below a strong signal in the credential. Set these in Apassy on the computer.
+- An Apple Watch and another Mac cannot approve it. The computer must be on, unlocked, and online, and Apassy on the computer and on the iPhone must have this function.
+
 ## 4. Synthetic evaluation
 
 ### Set

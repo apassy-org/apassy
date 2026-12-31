@@ -554,11 +554,11 @@ pub(super) struct UpdateRequest<'a> {
 }
 
 /// The agent, the vault session, and the place of a request.
-struct Caller {
-    agent: AgentSummary,
+pub(super) struct Caller {
+    pub(super) agent: AgentSummary,
     vault_file: PathBuf,
     /// The vault epoch of the first check. A question belongs to this session.
-    epoch: [u8; 32],
+    pub(super) epoch: [u8; 32],
     project: Option<Project>,
     folder: Option<String>,
     cwd: Option<PathBuf>,
@@ -583,7 +583,7 @@ impl Caller {
             .map_or_else(String::new, |project| project.key.clone())
     }
 
-    fn project_label(&self) -> String {
+    pub(super) fn project_label(&self) -> String {
         self.project
             .as_ref()
             .map_or_else(String::new, |project| project.label.clone())
@@ -643,7 +643,7 @@ fn own_tree(project: Option<&Project>, home: Option<&Path>) -> Option<PathBuf> {
     (!broad(&project.root) && !broad(&root)).then_some(root)
 }
 
-fn invalid(message: &str) -> WireResponse {
+pub(super) fn invalid(message: &str) -> WireResponse {
     WireResponse::failure("invalid_request", message)
 }
 
@@ -684,7 +684,7 @@ fn dismissed() -> WireResponse {
 }
 
 /// Store a refusal in the activity log and return it. The text has no secret value.
-fn deny(
+pub(super) fn deny(
     vault: &mut Vault,
     agent: &AgentSummary,
     item_id: Option<u64>,
@@ -1143,7 +1143,7 @@ fn resolve_folder(vault: &Vault, text: Option<&str>) -> Result<Option<String>, W
 }
 
 /// Authenticate and read the place of a request. The caller holds no lock after it.
-fn begin(
+pub(super) fn begin(
     ctx: &BrokerContext,
     token: &str,
     operation: &str,
@@ -1179,7 +1179,7 @@ fn begin(
 
 /// The vault of the request again, after a step without the lock: unlocked, the same
 /// file, and the agent still connected.
-fn resume<'a>(
+pub(super) fn resume<'a>(
     guard: &'a mut std::sync::MutexGuard<'_, Option<Vault>>,
     caller: &Caller,
     token: &str,

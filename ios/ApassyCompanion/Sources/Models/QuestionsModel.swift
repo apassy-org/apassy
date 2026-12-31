@@ -200,6 +200,7 @@ final class QuestionsModel {
     private(set) var questions: [RemoteQuestion] = []
     let access: AccessRequestsModel
     let credentials: CredentialRequestsModel
+    let declarations: DeclarationRequestsModel
     /// The vaults whose questions the core keeps; empty with an older core (the selected vault).
     private(set) var vaults: [QuestionsVault] = []
     private var scopedDeliveries: [String: Delivery] = [:]
@@ -315,6 +316,7 @@ final class QuestionsModel {
         self.signers = signers
         self.access = AccessRequestsModel(service:service,signers:signers)
         self.credentials = CredentialRequestsModel(service: service, signers: signers)
+        self.declarations = DeclarationRequestsModel(service: service, signers: signers)
         self.push = push
         self.summaryKeys = summaryKeys
         self.deviceName = deviceName
@@ -533,9 +535,11 @@ final class QuestionsModel {
             }
             await access.refresh()
             await credentials.refresh()
+            await declarations.refresh()
             guard generation == openGeneration, request == listGeneration else { return }
             let accessIDs = Set(access.requests.map { "\($0.vault_id):\($0.card.qid)" })
                 .union(credentials.requests.map { "\($0.vault_id):\($0.card.qid)" })
+                .union(declarations.requests.map { "\($0.vault_id):\($0.card.qid)" })
             questions = list.questions.filter { !accessIDs.contains("\($0.vaultID ?? ""):\($0.qid)") }.map { question in
                 var current = question
                 if current.settle == nil, case .sent(let answer) = scopedDeliveries[current.requestIdentity] {
@@ -1212,6 +1216,7 @@ final class QuestionsModel {
     private func showLocked() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []
@@ -1258,6 +1263,7 @@ final class QuestionsModel {
     func vaultDidOpen(reads: (any PassphraseReads)? = nil) {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         let generation = openGeneration
         reopenTask?.cancel()
@@ -1289,6 +1295,7 @@ final class QuestionsModel {
     func vaultDidLock() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         reopenTask?.cancel()
         reopenTask = nil
@@ -1302,6 +1309,7 @@ final class QuestionsModel {
     func vaultWillLeave() {
         access.cancel()
         credentials.cancel()
+        declarations.cancel()
         openGeneration += 1
         historyGeneration += 1
         historyVaults = []

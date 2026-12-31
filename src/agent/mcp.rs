@@ -31,6 +31,7 @@ pub const TOOL_REQUEST_ACCESS: &str = "apassy_request_access";
 pub const TOOL_CAPTURE_CREDENTIAL: &str = "apassy_capture_credential";
 pub const TOOL_GENERATE_CREDENTIAL: &str = "apassy_generate_credential";
 pub const TOOL_SAVE_CREDENTIAL: &str = "apassy_save_credential";
+pub const TOOL_REQUEST_DECLARATION: &str = "apassy_request_declaration";
 pub const TOOL_ASK_OWNER_FOR_CREDENTIAL: &str = "apassy_ask_owner_for_credential";
 pub const TOOL_UPDATE_CREDENTIAL: &str = "apassy_update_credential";
 pub const TOOL_DESCRIBE_CREDENTIAL: &str = "apassy_describe_credential";
@@ -549,6 +550,26 @@ pub fn tool_list() -> Value {
             }
         },
         {
+            "name": TOOL_REQUEST_DECLARATION,
+            "title": "Ask the owner to declare a credential",
+            "description": "Ask the owner to confirm what a credential is: its environment, risk, scope, and reversibility. Use it when a use of the credential asks the owner because the declaration is missing or only a default, and you know the true values. State the values that are true, never lower ones to get past a question. The owner sees the values before and after on their iPhone and approves with Face ID. The call waits up to 5 minutes. saved means that the declaration is stored; it gives no permission, and Apassy still decides each use. A value that the owner confirmed only gets stricter this way. On no_approver or declaration_refused, ask the owner to set it in Apassy. On dismissed, tell the user and do not ask again. At most 5 requests per hour.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "integer", "minimum": 1, "description": "The credential, from apassy_list_access." },
+                    "environment": { "type": "string", "enum": ["local", "development", "staging", "production"], "description": "Where the credential acts." },
+                    "risk": { "type": "string", "enum": ["low", "medium", "high"], "description": "How much harm a misuse can do." },
+                    "scope": { "type": "string", "enum": ["read-only", "read-write", "admin"], "description": "What the credential permits at the provider, not what you plan to do." },
+                    "reversibility": { "type": "string", "enum": ["reversible", "partial", "irreversible"], "description": "Whether an action with it can be undone." },
+                    "project": { "type": "string", "description": "The project of the credential, 1 to 64 bytes. Default: its declared project, or this project." },
+                    "reason": { "type": "string", "description": "How you know these values. The owner reads it. At most 500 bytes. Never a secret value." },
+                    "cwd": { "type": "string", "description": "Absolute project folder. Default: the folder of this MCP server." }
+                },
+                "required": ["item_id", "environment", "risk", "scope", "reversibility", "reason"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": TOOL_UPDATE_CREDENTIAL,
             "title": "Give your credential a new value",
             "description": "Give a credential that you created with capture, generate, or save a new value: from a command or a file (as apassy_capture_credential, also with extract; the same owner questions apply) or generated. You never see the value. Apassy keeps the previous value for the owner to restore. Counts toward the 10 changes per hour. Any other credential gives not_owner: ask the owner.",
@@ -700,6 +721,7 @@ fn call_tool_control(
         TOOL_ASK_OWNER_FOR_CREDENTIAL => ask_owner_action(&arguments),
         TOOL_UPDATE_CREDENTIAL => update_action(&arguments),
         TOOL_DESCRIBE_CREDENTIAL => describe_action(&arguments),
+        TOOL_REQUEST_DECLARATION => declaration_action(&arguments),
         _ => Err("The tool name is not known.".to_owned()),
     };
     let action = match action {
@@ -1400,6 +1422,36 @@ fn ask_owner_action(arguments: &Value) -> Result<Action, String> {
     })
 }
 
+fn declaration_action(arguments: &Value) -> Result<Action, String> {
+    let object = arguments_object(
+        arguments,
+        &[
+            "item_id",
+            "environment",
+            "risk",
+            "scope",
+            "reversibility",
+            "project",
+            "reason",
+            "cwd",
+        ],
+    )?;
+    Ok(Action::RequestDeclaration {
+        item_id: object
+            .get("item_id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "Use a positive item_id.".to_owned())?,
+        environment: required_text(object, "environment")?,
+        risk: required_text(object, "risk")?,
+        scope: required_text(object, "scope")?,
+        reversibility: required_text(object, "reversibility")?,
+        project: optional_text(object, "project")?,
+        reason: required_text(object, "reason")?,
+        cwd: cwd_or_here(object)?,
+    })
+}
+
 fn update_action(arguments: &Value) -> Result<Action, String> {
     let object = arguments_object(
         arguments,
@@ -1536,6 +1588,30 @@ pub(crate) fn broker_error(code: &str) -> Value {
             "The credential request is still waiting for the owner.",
         ),
         "dismissed" => (code, "The owner declined to add this credential."),
+        "no_approver" => (
+            code,
+            concat!(
+                "No iPhone of this vault can approve a declaration. Ask the owner to set it in Apassy on the ",
+                crate::computer!(),
+                "."
+            ),
+        ),
+        "declaration_waiting" => (
+            code,
+            "The owner did not answer in time. The declaration did not change. Tell the user before you ask again.",
+        ),
+        "declaration_denied" => (
+            code,
+            "The owner denied this declaration. Do not ask for it again; tell the user.",
+        ),
+        "declaration_refused" => (
+            code,
+            "These values are less strict than what the owner confirmed or what Apassy found in the credential, or they name another project. Only the owner can set them, in Apassy.",
+        ),
+        "declaration_changed" => (
+            code,
+            "The credential, its declaration, or its access changed after the question. Nothing was saved. Read apassy_list_access first.",
+        ),
         "owner_timeout" | "approval_timeout" => (code, "The owner approval timed out."),
         "timeout" => (code, "The operation timed out; its outcome may be unknown."),
         "approval_denied" => (code, "The owner denied the request."),
@@ -2169,6 +2245,11 @@ mod tests {
             "access_once_unavailable",
             "access_request_waiting",
             "access_request_rate_limited",
+            "no_approver",
+            "declaration_waiting",
+            "declaration_denied",
+            "declaration_refused",
+            "declaration_changed",
         ] {
             assert_eq!(broker_error(code)["structuredContent"]["code"], code);
         }
@@ -2209,7 +2290,7 @@ mod tests {
         )
         .expect("reply");
         let tools = reply["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 17);
         for name in [
             TOOL_ACCESS_STATUS,
             TOOL_ACCESS_CANCEL,
@@ -2266,6 +2347,7 @@ mod tests {
             TOOL_REQUEST_ACCESS,
             TOOL_CAPTURE_CREDENTIAL,
             TOOL_ASK_OWNER_FOR_CREDENTIAL,
+            TOOL_REQUEST_DECLARATION,
         ] {
             assert!(description(name).contains("5 minutes"), "{name}");
         }

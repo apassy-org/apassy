@@ -4,6 +4,10 @@ All notable changes to Apassy. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+### Added
+
+- **Approve a declaration on the iPhone:** an agent can ask you to correct the environment, risk, access, and reversibility of a credential. Your iPhone shows each value before and after, and **Approve Change** asks for Face ID. This gives the agent no permission to use the credential, and it cannot loosen a value that you confirmed. Update Apassy on the Mac and the iPhone.
+
 ### Changed
 
 - **Requests from another Mac:** besides **Once**, you can now mark a new credential as development or production, or allow the action in the project from then on. Before, each answer counted one time, so the same question came back. Longer answers need a click and their own Touch ID, and Apassy shows beside it exactly what you allow. For a new credential, Touch ID no longer starts by itself, so you can choose the label first.

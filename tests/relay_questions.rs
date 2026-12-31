@@ -3413,13 +3413,13 @@ mod credential_requests {
             })
         }
 
-        fn vault_id(&self) -> String {
+        pub(super) fn vault_id(&self) -> String {
             self.with_a(|vault| vault.sync_identity().unwrap().vault_id)
         }
 
         /// A device of `kind` that joined the team, registered in vault A with
         /// `answer_public` as its answer key.
-        fn device_named(
+        pub(super) fn device_named(
             &self,
             uuid: &str,
             name: &str,
@@ -3977,5 +3977,644 @@ mod credential_requests {
             .expect("A signed it");
         assert_eq!(answer.values[1].value.expose(), CLIENT_SECRET);
         assert!(!format!("{answer:?}").contains(CLIENT_SECRET));
+    }
+}
+
+// ---- Declaration requests (ADR 0053, contract relay-declaration-request-v1). ----
+
+/// The agent calls the MCP tool, the broker and the worker of Mac A are the real ones, and
+/// an iPhone answers through the fake relay with the bytes that the app signs.
+mod declaration_requests {
+    use super::*;
+    use apassy::agent::mcp::{AdapterConfig, handle_message};
+    use apassy::broker::{BrokerOptions, http::TlsClient, server};
+    use apassy::questions::declaration_request::{self as declaration, Outcome, VerifiedCard};
+    use apassy::vault::{Declaration, DeclarationSources, Reversibility, RiskLevel, Scope};
+    use serde_json::{Value, json};
+
+    const OPERATION: &str = "answer declaration request";
+    const WATCH_UUID: &str = "3b8e0d52-9f4c-4a7b-8e3d-2c1f6a5b4d3e";
+    const REMOVED_UUID: &str = "4c9f1e63-af5d-4b8c-9f4e-3d2a7b6c5e4f";
+    const OTHER_UUID: &str = "5daf2f74-b06e-4c9d-a05f-4e3b8c7d6f50";
+    const THIRD_UUID: &str = "6ebf3f85-c17f-4dae-b16f-5f4c9d8e7f61";
+
+    struct Asking {
+        world: World,
+        broker: server::BrokerHandle,
+        token: String,
+        agent: u64,
+        item: u64,
+    }
+
+    /// Mac A with a real broker; the agent sees the API token, which has no declaration.
+    fn asking(wait: Duration) -> Asking {
+        let mut world = world(true);
+        let item = world.items[1];
+        let (agent, token) = world.with_a(|vault| {
+            vault
+                .set_env_binding(item, "SYNTHETIC_API", "token")
+                .unwrap();
+            let (agent, token) = vault.register_agent("Synthetic agent").unwrap();
+            vault.set_agent_sees_all(agent.id, true).unwrap();
+            (agent.id, token.expose().to_owned())
+        });
+        world.worker.stop();
+        let mut options = BrokerOptions::with_tls(TlsClient::platform().unwrap());
+        options.approval_timeout = wait;
+        options.run_timeout = Duration::from_secs(2);
+        let broker = server::start_with(
+            Arc::clone(&world.shared_a),
+            &world._root.path().join("broker/run.sock"),
+            options,
+        )
+        .unwrap();
+        world.queue = Arc::clone(broker.approvals());
+        world.worker = QuestionsWorker::start(
+            Arc::clone(&world.queue),
+            Arc::clone(&world.shared_a),
+            OwnerGate::new(Arc::clone(&world.shared_a), None),
+            QuestionsConfig {
+                tick: Duration::from_millis(20),
+                feed: false,
+                ..fast_polls()
+            },
+        );
+        Asking {
+            world,
+            broker,
+            token,
+            agent,
+            item,
+        }
+    }
+
+    fn development() -> Declaration {
+        Declaration {
+            project: "synthetic-shop".into(),
+            environment: Environment::Development,
+            risk: RiskLevel::Medium,
+            scope: Scope::ReadWrite,
+            reversibility: Reversibility::Reversible,
+        }
+    }
+
+    impl Asking {
+        fn arguments(&self) -> Value {
+            json!({"item_id": self.item, "project": "synthetic-shop",
+                "environment": "development", "risk": "medium", "scope": "read-write",
+                "reversibility": "reversible", "reason": "It reaches only the synthetic account.",
+                "cwd": self.world.a.data.display().to_string()})
+        }
+
+        /// The `tools/call` of the agent, on its own thread as in an agent host.
+        fn call_as(&self, token: &str, tool: &str, arguments: Value) -> JoinHandle<Value> {
+            let config = AdapterConfig {
+                socket: self.broker.socket_path().to_owned(),
+                token: Some(token.to_owned()),
+                host_session: None,
+            };
+            let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}})
+            .to_string();
+            std::thread::spawn(move || {
+                handle_message(&config, &line).expect("reply")["result"].clone()
+            })
+        }
+
+        fn ask(&self) -> JoinHandle<Value> {
+            self.call_as(&self.token, "apassy_request_declaration", self.arguments())
+        }
+
+        fn stored(&self) -> Option<Declaration> {
+            self.world
+                .with_a(|vault| vault.declaration(self.item).unwrap())
+        }
+
+        fn lines(&self) -> Vec<String> {
+            self.world.with_a(|vault| {
+                vault
+                    .recent_activity(200)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.operation == OPERATION)
+                    .map(|row| row.reason)
+                    .collect()
+            })
+        }
+
+        fn wait_lines(&self, count: usize) -> Vec<String> {
+            wait(|| Some(self.lines()).filter(|lines| lines.len() >= count))
+        }
+    }
+
+    fn wait<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn code(reply: &Value) -> &str {
+        assert_eq!(reply["isError"], true, "{reply}");
+        reply["structuredContent"]["code"].as_str().expect("a code")
+    }
+
+    fn with_answer_key(message: &[u8]) -> Vec<u8> {
+        answer_key().sign(message).expect("sign")
+    }
+
+    fn signed(
+        card: &VerifiedCard,
+        by: &str,
+        kind: declaration::Choice,
+        time: u64,
+        sign: impl Fn(&[u8]) -> Vec<u8>,
+    ) -> declaration::Answer {
+        let mut answer = declaration::Answer::prepare(card, by, kind, now()).expect("prepare");
+        answer.time = time;
+        answer.signature = encode_b64u(&sign(&answer.message(card).expect("message")));
+        answer
+    }
+
+    impl Answerer {
+        /// The next open declaration card not in `seen`, checked as an iPhone checks it.
+        fn next_declaration(&self, vault_id: &str, seen: &[String]) -> VerifiedCard {
+            wait(|| {
+                let list = self.client.list(0, Duration::from_secs(1)).expect("list");
+                let record = list
+                    .questions
+                    .iter()
+                    .find(|record| record.state == "open" && !seen.contains(&record.qid))?;
+                let aad = card_aad(
+                    &self.team,
+                    &record.qid,
+                    &record.key_id,
+                    &record.to,
+                    record.expires_at,
+                );
+                let plain = record.card().open(&self.keys[0], &aad)?;
+                assert!(declaration::is_declaration_card(&plain));
+                // An older app reads it as no question of its own.
+                assert!(
+                    open_question(record, &self.team, &self.keys, &self.devices, now()).is_err()
+                );
+                let mac = self
+                    .devices
+                    .iter()
+                    .find(|d| d.relay_devices.get(&self.team) == Some(&record.from_device_id))
+                    .expect("the asking Mac");
+                let context = declaration::Context {
+                    vault_id,
+                    team_id: &self.team,
+                    qid: &record.qid,
+                    key_id: &record.key_id,
+                    asker: &mac.uuid,
+                    relay_device_id: record.from_device_id,
+                    expires_at: record.expires_at,
+                };
+                Some(
+                    declaration::verify_card(&plain, &mac.sign_key, &context, now())
+                        .expect("the card verifies"),
+                )
+            })
+        }
+
+        fn post_declaration(&self, card: &VerifiedCard, answer: &declaration::Answer) {
+            self.post_sealed_for(&self.team, card, answer);
+        }
+
+        fn post_sealed_for(&self, team: &str, card: &VerifiedCard, answer: &declaration::Answer) {
+            let key = &self.keys[0];
+            let sealed = Sealed::new(
+                key,
+                &answer_aad(
+                    team,
+                    &card.card.qid,
+                    &key.key_id(),
+                    self.client.device_id().expect("device id"),
+                ),
+                &declaration::padded(&serde_json::to_vec(answer).unwrap()).unwrap(),
+            )
+            .unwrap();
+            self.client
+                .post_answer(&card.card.qid, &sealed)
+                .expect("the relay takes it");
+        }
+
+        fn declaration_receipt(&self, card: &VerifiedCard) -> declaration::Receipt {
+            wait(|| {
+                let list = self.client.list(0, Duration::from_secs(1)).expect("list");
+                let record = list
+                    .questions
+                    .iter()
+                    .find(|r| r.qid == card.card.qid && r.state == "settled")?;
+                let settle = record.settle.as_ref()?.sealed();
+                let plain = settle
+                    .open(
+                        &self.keys[0],
+                        &settle_aad(&self.team, &card.card.qid, &settle.key_id),
+                    )
+                    .expect("opens");
+                let mac = self
+                    .devices
+                    .iter()
+                    .find(|d| d.uuid == card.card.asker.device)
+                    .unwrap();
+                Some(declaration::verify_receipt(&plain, &mac.sign_key, card).expect("signed"))
+            })
+        }
+    }
+
+    /// Every answer that is not a new, exact approval of a live iPhone is refused; the
+    /// valid one stores exactly the values of the card and gives the agent nothing else.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn only_a_valid_iphone_approval_stores_the_exact_declaration() {
+        let asking = asking(Duration::from_secs(120));
+        let world = &asking.world;
+        let vault_id = world.vault_id();
+        let phone = world.iphone();
+        let public = decode_b64u(ANSWER_PUBLIC).unwrap();
+        let watch = world.device_named(WATCH_UUID, "Test Watch", TrustedDeviceKind::Watch, &public);
+        let removed = world.device_named(
+            REMOVED_UUID,
+            "Old iPhone",
+            TrustedDeviceKind::Iphone,
+            &public,
+        );
+        let other = world.device_named(
+            OTHER_UUID,
+            "Other iPhone",
+            TrustedDeviceKind::Iphone,
+            &public,
+        );
+        // The relay takes three answers of a device to one question.
+        let third = world.device_named(
+            THIRD_UUID,
+            "Third iPhone",
+            TrustedDeviceKind::Iphone,
+            &public,
+        );
+        let mac_b = world.mac_b();
+        let grants = || {
+            world.with_a(|vault| {
+                format!(
+                    "{:?}{:?}{:?}{:?}{:?}",
+                    vault.answers_for_item(asking.item).unwrap(),
+                    vault.grants_for_agent(asking.agent).unwrap(),
+                    vault.exec_grants_for_agent(asking.agent).unwrap(),
+                    vault.scoped_grants_for_item(asking.item).unwrap(),
+                    vault.list_agents().unwrap(),
+                )
+            })
+        };
+        let before = grants();
+        let call = asking.ask();
+        let card = phone.next_declaration(&vault_id, &[]);
+        let shown = &card.card;
+        assert_eq!(shown.agent.id, asking.agent.to_string());
+        assert_eq!(shown.item.name, "API token");
+        assert_eq!(shown.before, None, "nothing is declared");
+        assert_eq!(shown.after.environment, "development");
+        assert_eq!(shown.after.project, "synthetic-shop");
+        assert_eq!(asking.stored(), None, "the question changes nothing");
+        for secret in [API_SECRET, &asking.token] {
+            assert!(!String::from_utf8_lossy(&card.body).contains(secret));
+        }
+
+        let approve = declaration::Choice::Approve;
+        let good = |by: &str| signed(&card, by, approve, now(), with_answer_key);
+        // No Face ID: the relay key signed.
+        phone.post_declaration(
+            &card,
+            &signed(&card, PHONE_UUID, approve, now(), |m| phone.sign(m)),
+        );
+        // A denial changed to an approval after the signature.
+        let mut changed = signed(&card, PHONE_UUID, declaration::Choice::Deny, now(), |m| {
+            phone.sign(m)
+        });
+        changed.kind = approve;
+        phone.post_declaration(&card, &changed);
+        // Another card, another revision, another credential: each one signed.
+        type Change = fn(&mut declaration::Answer);
+        let changes: [Change; 3] = [
+            |a| a.digest = "0".repeat(64),
+            |a| a.item_revision += 1,
+            |a| a.item_uuid = "0".repeat(32),
+        ];
+        for change in changes {
+            let mut answer = good(THIRD_UUID);
+            change(&mut answer);
+            answer.signature = encode_b64u(&with_answer_key(&answer.message(&card).unwrap()));
+            third.post_declaration(&card, &answer);
+        }
+        // A Watch, and another Mac with its relay key.
+        watch.post_declaration(&card, &good(WATCH_UUID));
+        mac_b.post_declaration(
+            &card,
+            &signed(&card, &mac_b.uuid, approve, now(), |m| mac_b.sign(m)),
+        );
+        let lines = asking.wait_lines(7);
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.contains("only an iPhone can answer it"))
+                .count()
+                == 2,
+            "{lines:?}"
+        );
+        // Sealed for another team; the line limit is reached here.
+        phone.post_sealed_for("t_other_team", &card, &good(PHONE_UUID));
+        let lines = asking.wait_lines(8);
+        assert!(lines[0].contains("does not open"), "{lines:?}");
+        // A removed iPhone, the answer of another iPhone, and one from the future.
+        world.with_a(|vault| assert!(vault.remove_trusted_device(REMOVED_UUID).unwrap()));
+        removed.post_declaration(&card, &good(REMOVED_UUID));
+        other.post_declaration(&card, &good(PHONE_UUID));
+        other.post_declaration(
+            &card,
+            &signed(&card, OTHER_UUID, approve, now() + 60, with_answer_key),
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(asking.stored(), None);
+        assert!(!call.is_finished());
+
+        let valid = good(OTHER_UUID);
+        other.post_declaration(&card, &valid);
+        let reply = call.join().unwrap();
+        assert_eq!(reply["isError"], false, "{reply}");
+        assert_eq!(
+            reply["structuredContent"]["result"]["status"], "saved",
+            "{reply}"
+        );
+        assert_eq!(asking.stored(), Some(development()));
+        world.with_a(|vault| {
+            assert_eq!(
+                vault.declaration_sources(asking.item).unwrap(),
+                DeclarationSources::default()
+            );
+        });
+        assert_eq!(
+            grants(),
+            before,
+            "no answer and no agent right came with it"
+        );
+        let receipt = phone.declaration_receipt(&card);
+        assert_eq!(receipt.outcome, Outcome::Applied);
+        assert_eq!(receipt.answered_by, OTHER_UUID);
+        let lines = asking.lines();
+        assert_eq!(
+            lines.len(),
+            9,
+            "eight refusals at most, and the approval: {lines:?}"
+        );
+        assert!(lines[0].contains("was approved on"), "{lines:?}");
+        // The same call again asks nobody.
+        let again = asking.ask().join().unwrap();
+        assert_eq!(
+            again["structuredContent"]["result"]["status"],
+            "already_set"
+        );
+
+        // The old approval for a new card: refused.
+        let mut stricter = asking.arguments();
+        stricter["environment"] = json!("staging");
+        let call = asking.call_as(&asking.token, "apassy_request_declaration", stricter);
+        let next = phone.next_declaration(&vault_id, std::slice::from_ref(&card.card.qid));
+        assert_eq!(
+            next.card.before.as_ref().unwrap().values.environment,
+            "development"
+        );
+        other.post_declaration(&next, &valid);
+        let lines = asking.wait_lines(10);
+        assert!(lines[0].contains("did not count"), "{lines:?}");
+        assert_eq!(asking.stored(), Some(development()));
+        let deny = signed(&next, PHONE_UUID, declaration::Choice::Deny, now(), |m| {
+            phone.sign(m)
+        });
+        phone.post_declaration(&next, &deny);
+        assert_eq!(code(&call.join().unwrap()), "declaration_denied");
+        world.with_a(|vault| {
+            let text = format!("{:?}", vault.recent_activity(500).unwrap());
+            for secret in [API_SECRET, &asking.token] {
+                assert!(!text.contains(secret));
+            }
+        });
+    }
+
+    /// A denial changes nothing and the same question does not come again.
+    #[test]
+    fn a_denial_stores_nothing_and_is_not_asked_again() {
+        let asking = asking(Duration::from_secs(60));
+        let phone = asking.world.iphone();
+        let call = asking.ask();
+        let card = phone.next_declaration(&asking.world.vault_id(), &[]);
+        let deny = signed(&card, PHONE_UUID, declaration::Choice::Deny, now(), |m| {
+            phone.sign(m)
+        });
+        phone.post_declaration(&card, &deny);
+        assert_eq!(code(&call.join().unwrap()), "declaration_denied");
+        assert_eq!(phone.declaration_receipt(&card).outcome, Outcome::Denied);
+        let posted = asking.world.relay.questions_posted();
+        assert_eq!(code(&asking.ask().join().unwrap()), "declaration_denied");
+        assert_eq!(asking.world.relay.questions_posted(), posted);
+        assert_eq!(asking.stored(), None);
+    }
+
+    /// A change on the Mac, a lock, and a new question key each make a signed approval
+    /// worthless.
+    #[test]
+    fn an_approval_after_a_change_a_lock_or_a_rotation_stores_nothing() {
+        // The credential changed.
+        let asking = asking(Duration::from_secs(60));
+        let world = &asking.world;
+        let phone = world.iphone();
+        let vault_id = world.vault_id();
+        let call = asking.ask();
+        let card = phone.next_declaration(&vault_id, &[]);
+        let approve = |card: &VerifiedCard| {
+            signed(
+                card,
+                PHONE_UUID,
+                declaration::Choice::Approve,
+                now(),
+                with_answer_key,
+            )
+        };
+        let answer = approve(&card);
+        world.with_a(|vault| {
+            vault
+                .update(
+                    asking.item,
+                    card.card.item.revision,
+                    secret_item("API token", "SYNTH-new-token-secret"),
+                )
+                .unwrap();
+        });
+        assert_eq!(code(&call.join().unwrap()), "declaration_changed");
+        assert_eq!(phone.declaration_receipt(&card).outcome, Outcome::Ended);
+        assert_eq!(asking.stored(), None);
+        let mut seen = vec![card.card.qid.clone()];
+
+        // The question key changed after the card.
+        let call = asking.ask();
+        let card = phone.next_declaration(&vault_id, &seen);
+        seen.push(card.card.qid.clone());
+        world.with_a(|vault| vault.rotate_question_key().map(drop).unwrap());
+        let lines = asking.lines().len();
+        phone.post_declaration(&card, &approve(&card));
+        let after = asking.wait_lines(lines + 1);
+        assert!(
+            after[0].contains("devices of the vault changed"),
+            "{after:?}"
+        );
+        assert_eq!(asking.stored(), None);
+
+        // The vault was locked and opened again: another session.
+        let answer_after_lock = approve(&card);
+        world.with_a(|vault| vault.lock().unwrap());
+        assert_eq!(call.join().unwrap()["isError"], true);
+        world.with_a(|vault| {
+            vault.unlock(PASS).unwrap();
+            assert!(vault.declaration_requests().is_empty());
+        });
+        phone.post_declaration(&card, &answer_after_lock);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(asking.stored(), None);
+        assert_ne!(answer.digest, answer_after_lock.digest);
+    }
+
+    /// A question that nobody can answer ends without a change: no iPhone, no relay, or no
+    /// answer.
+    #[test]
+    fn without_an_iphone_or_the_relay_nothing_changes() {
+        let asking = asking(Duration::from_secs(2));
+        let public = decode_b64u(ANSWER_PUBLIC).unwrap();
+        asking
+            .world
+            .device_named(WATCH_UUID, "Test Watch", TrustedDeviceKind::Watch, &public);
+        let reply = asking.ask().join().unwrap();
+        assert_eq!(code(&reply), "no_approver", "{reply}");
+        let _phone = asking.world.iphone();
+        asking.world.relay.fail_next("/v1/questions", 1000, 503);
+        assert_eq!(code(&asking.ask().join().unwrap()), "declaration_waiting");
+        assert_eq!(asking.stored(), None);
+        asking.world.with_a(|vault| {
+            assert!(
+                vault.declaration_requests().iter().all(|r| r.state
+                    == apassy::vault::declaration_request::DeclarationRequestState::Ended)
+            );
+        });
+    }
+
+    /// An approved declaration is no permission: a waiting run of another agent does not
+    /// go on with an answer that it got before, and a production use still asks.
+    #[test]
+    fn an_approved_declaration_gives_no_use() {
+        let asking = asking(Duration::from_secs(60));
+        let world = &asking.world;
+        let phone = world.iphone();
+        let vault_id = world.vault_id();
+        let other = world.with_a(|vault| {
+            let (agent, token) = vault.register_agent("Synthetic second agent").unwrap();
+            vault.set_agent_sees_all(agent.id, true).unwrap();
+            token.expose().to_owned()
+        });
+        let run = |token: &str, name: &str| {
+            asking.call_as(
+                token,
+                "apassy_run_with_secrets",
+                json!({"items": [asking.item],
+                    "command": ["/bin/sh", "-c", format!("printf forbidden > {name}")],
+                    "cwd": world.a.data.display().to_string(),
+                    "purpose": "Synthetic permission test", "user_request": "Test the declaration"}),
+            )
+        };
+        let mut arguments = asking.arguments();
+        arguments["environment"] = json!("production");
+        arguments["scope"] = json!("admin");
+        let call = asking.call_as(&asking.token, "apassy_request_declaration", arguments);
+        let card = phone.next_declaration(&vault_id, &[]);
+        let waiting = run(&other, "waiting.txt");
+        wait(|| (!world.queue.pending().is_empty()).then_some(()));
+        let opened = phone.next(std::slice::from_ref(&card.card.qid));
+        phone.post_declaration(
+            &card,
+            &signed(
+                &card,
+                PHONE_UUID,
+                declaration::Choice::Approve,
+                now(),
+                with_answer_key,
+            ),
+        );
+        assert_eq!(
+            call.join().unwrap()["structuredContent"]["result"]["status"],
+            "saved"
+        );
+        // The owner allows the run that asked under the old declaration.
+        let prepared = prepare_answer(&opened, PHONE_UUID, Choice::ApproveOnce, now()).unwrap();
+        let _ = send_answer(
+            &phone.client,
+            &opened,
+            &prepared,
+            &with_answer_key(prepared.text.as_bytes()),
+            &phone.keys,
+        );
+        let ended = waiting.join().unwrap();
+        assert_eq!(ended["isError"], true, "{ended}");
+        assert!(!world.a.data.join("waiting.txt").exists());
+        // The agent that asked for the declaration has to ask for the use too.
+        let after = run(&asking.token, "after.txt");
+        wait(|| (!world.queue.pending().is_empty()).then_some(()));
+        assert!(!after.is_finished());
+        // A second question of an agent that already waits is refused.
+        let mut stricter = asking.arguments();
+        stricter["environment"] = json!("production");
+        stricter["scope"] = json!("admin");
+        stricter["risk"] = json!("high");
+        let busy = asking.call_as(&asking.token, "apassy_request_declaration", stricter);
+        assert_eq!(code(&busy.join().unwrap()), "question_waiting");
+        world.with_a(|vault| vault.lock().unwrap());
+        assert_eq!(after.join().unwrap()["isError"], true);
+        assert!(!world.a.data.join("after.txt").exists());
+    }
+
+    /// Another Mac of the vault neither shows the card as a question nor reports an
+    /// unreadable one.
+    #[test]
+    fn another_mac_leaves_the_card_out() {
+        let asking = asking(Duration::from_secs(60));
+        let world = &asking.world;
+        let phone = world.iphone();
+        let queue = Arc::new(ApprovalQueue::new());
+        let mut worker_b = QuestionsWorker::start(
+            queue,
+            Arc::clone(&world.shared_b),
+            OwnerGate::new(Arc::clone(&world.shared_b), None),
+            QuestionsConfig {
+                tick: Duration::from_millis(20),
+                feed: false,
+                ..fast_polls()
+            },
+        );
+        let call = asking.ask();
+        let card = phone.next_declaration(&world.vault_id(), &[]);
+        // The long poll of B ends with the new card.
+        wait(|| worker_b.view().remote_listed.then_some(()));
+        std::thread::sleep(Duration::from_millis(300));
+        let view = worker_b.view();
+        assert!(view.remote.is_empty() && view.remote_credentials.is_empty());
+        assert!(view.receive_problem.is_none(), "{:?}", view.receive_problem);
+        worker_b.stop();
+        let deny = signed(&card, PHONE_UUID, declaration::Choice::Deny, now(), |m| {
+            phone.sign(m)
+        });
+        phone.post_declaration(&card, &deny);
+        assert_eq!(code(&call.join().unwrap()), "declaration_denied");
     }
 }
