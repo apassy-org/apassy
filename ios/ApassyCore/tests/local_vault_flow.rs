@@ -305,24 +305,45 @@ fn recovery_leaves_a_foreign_file_and_keeps_the_marker_while_a_file_cannot_go() 
             .find(|name| name.ends_with(".apassy"))
             .unwrap(),
     );
-    immutable(&file, true);
+    let held = Immutable::new(&file);
     drop(core(&dir, "app"));
     assert!(file.exists());
     assert_eq!(names(&dir.join("sync")).len(), 1, "the marker stays");
-    immutable(&file, false);
+    drop(held);
     drop(core(&dir, "app"));
     assert_tidy(&dir, "the next start removes it");
 }
 
-/// The user immutable flag of macOS: an unlink of the file fails.
-fn immutable(file: &Path, on: bool) {
-    let flag = if on { "uchg" } else { "nouchg" };
-    let done = Command::new("/usr/bin/chflags")
-        .arg(flag)
-        .arg(file)
-        .status()
-        .unwrap();
-    assert!(done.success());
+/// A file with the immutable flag of the system: an unlink of it fails, until this drops.
+struct Immutable(PathBuf);
+
+impl Immutable {
+    fn new(file: &Path) -> Self {
+        assert!(Self::set(file, true), "the immutable flag of {file:?}");
+        Self(file.to_owned())
+    }
+
+    /// On macOS the owner of a file sets the flag. Linux keeps it for root, so there the test
+    /// needs `sudo` without a password, as the GitHub runners have it.
+    fn set(file: &Path, on: bool) -> bool {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = Command::new("/usr/bin/chflags");
+            command.arg(if on { "uchg" } else { "nouchg" });
+            command
+        } else {
+            let mut command = Command::new("sudo");
+            command.args(["-n", "chattr", if on { "+i" } else { "-i" }]);
+            command
+        };
+        command.arg(file).status().unwrap().success()
+    }
+}
+
+impl Drop for Immutable {
+    fn drop(&mut self) {
+        let cleared = Self::set(&self.0, false);
+        assert!(cleared || std::thread::panicking(), "the flag stays on");
+    }
 }
 
 /// Two open vaults: "Home", unlocked with a kept passphrase, and "Work" beside it, active.
@@ -713,9 +734,9 @@ fn remove_only_copy_recovery() {
 
     // A file that cannot go is reported, and goes at the next start.
     let stuck = id_of(&call(&phone, create("Stuck", PASS)));
-    immutable(&vault_file(dir, &stuck), true);
+    let held = Immutable::new(&vault_file(dir, &stuck));
     assert_eq!(call(&phone, remove(&stuck))["files_left"], json!(true));
-    immutable(&vault_file(dir, &stuck), false);
+    drop(held);
     phone.shutdown();
     let phone = core(dir, "app");
     assert_tidy(dir, "stuck");
