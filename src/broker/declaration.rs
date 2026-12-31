@@ -14,13 +14,14 @@ use serde_json::json;
 use super::agent_items::{begin, deny, invalid, resume};
 use super::decide::{BrokerContext, lock};
 use crate::agent::wire::{WireResponse, codes};
+use crate::relay::membership::questions_membership;
 use crate::vault::declaration_request::{
     DeclarationRefusal, DeclarationRequestState, MAX_DECLARATION_REQUESTS_PER_HOUR,
     NewDeclarationRequest,
 };
 use crate::vault::{
-    ActivityDecision, Declaration, Environment, NewActivity, Reversibility, RiskLevel, Scope,
-    TrustedDeviceKind, Vault,
+    ActivityDecision, Declaration, Environment, MembershipPurpose, NewActivity, RelayMembership,
+    Reversibility, RiskLevel, Scope, TrustedDeviceKind, Vault,
 };
 
 const OPERATION: &str = "request a declaration";
@@ -107,13 +108,28 @@ fn denied() -> WireResponse {
 }
 
 /// An iPhone of the vault that can sign an approval: its requests are on, and it has a relay
-/// number and an answer key of its own.
+/// number and an answer key of its own. When this Mac asks through its own queue, only a number
+/// in that queue counts, as for the answer (`questions::worker::answering_in`).
 fn has_approver(vault: &Vault) -> bool {
+    questions_membership(vault)
+        .ok()
+        .flatten()
+        .is_some_and(|membership| has_approver_in(vault, &membership))
+}
+
+fn has_approver_in(vault: &Vault, membership: &RelayMembership) -> bool {
+    let own = membership
+        .purposes
+        .contains(&MembershipPurpose::RequestsMac);
     vault.question_key().ok().flatten().is_some()
         && vault.answering_devices().is_ok_and(|devices| {
             devices.iter().any(|device| {
                 device.kind == TrustedDeviceKind::Iphone
-                    && !device.relay_devices.is_empty()
+                    && if own {
+                        device.relay_devices.contains_key(&membership.team_id)
+                    } else {
+                        !device.relay_devices.is_empty()
+                    }
                     && device
                         .answer_key
                         .as_ref()
@@ -272,6 +288,24 @@ mod tests {
     use crate::relay::membership::new_device_uuid;
     use crate::sync::DeviceKey;
 
+    const TEAM: &str = "t_7k2m5q4x3c";
+    const OWN: &str = "t_5n4p6r7t2v";
+
+    fn membership(team: &str, purpose: MembershipPurpose) -> RelayMembership {
+        let key = DeviceKey::generate().unwrap();
+        RelayMembership {
+            team_id: team.to_owned(),
+            relay_url: "https://relay.example.test".to_owned(),
+            device_id: 1,
+            public_key: key.public_key().to_vec(),
+            key_pkcs8: key.pkcs8().unwrap().clone(),
+            purposes: [purpose].into_iter().collect(),
+            created_at: 0,
+            pin: None,
+            alt: Vec::new(),
+        }
+    }
+
     #[test]
     fn an_iphone_with_its_requests_off_is_no_approver() {
         const PASS: &str = "synthetic-approver-pass";
@@ -279,6 +313,9 @@ mod tests {
         let mut vault = Vault::create(&dir.path().join("mac.apassy"), PASS).unwrap();
         vault.unlock(PASS).unwrap();
         vault.ensure_question_key().unwrap();
+        vault
+            .add_relay_membership(&membership(TEAM, MembershipPurpose::Questions))
+            .unwrap();
         assert!(!has_approver(&vault));
         let phone = new_device_uuid().unwrap();
         let (relay, answer) = (
@@ -294,13 +331,19 @@ mod tests {
                 Some(answer.public_key()),
             )
             .unwrap();
-        vault
-            .set_trusted_device_relay_id(&phone, "t_7k2m5q4x3c", 7)
-            .unwrap();
+        vault.set_trusted_device_relay_id(&phone, TEAM, 7).unwrap();
         assert!(has_approver(&vault));
         vault.set_requests_on(&phone, false).unwrap();
         assert!(!has_approver(&vault));
         vault.set_requests_on(&phone, true).unwrap();
         assert!(has_approver(&vault));
+
+        // The own queue of this Mac: only an iPhone with a number there can answer.
+        let own = membership(OWN, MembershipPurpose::RequestsMac);
+        assert!(!has_approver_in(&vault, &own));
+        vault.set_trusted_device_relay_id(&phone, OWN, 8).unwrap();
+        assert!(has_approver_in(&vault, &own));
+        vault.set_requests_on(&phone, false).unwrap();
+        assert!(!has_approver_in(&vault, &own));
     }
 }
