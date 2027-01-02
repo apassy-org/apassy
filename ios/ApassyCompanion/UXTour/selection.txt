@@ -1,30 +1,24 @@
 # The tests of this run; without this file the whole tour runs.
-# Iteration 1: requests, the two key copies, and the release tests of requests.
+# Iteration 2: agents, sharing, options and deletion of an item, and their release tests.
 
-testR01BadgeOfOneAccessRequest
-testR01WaitingAndHistory
-testR02AllowAProductionRead
-testR03AnswerOnTheCard
-testR04DenyWithComment
-testR05TimeRunsOut
-testR06RiskRequests
-testR07AccessWithRisks
-testR07AllowAccessOnce
-testR08DenyAccess
-testR09AccessExpires
-testR11DeclarationRequest
-testR12CredentialRequest
-testR13ConnectRequest
-testR14KindsWithoutAFixture
-testR15DemoWithFaceID
-testR16FilterSearchAndClear
-testR17SeveralVaults
-testR18EmptyAndNotConnected
-testR22HistoryDetails
-testR99NotificationsAreOff
-testV03CopyPasswordFromLibrary
-testV04CopyCodeFromLibrary
-RequestsUITests
+testI13Passkey
+testI19ArchiveRestoreDelete
+testI21AgentOptions
+testI26ShareItem
+testI27ShareFolderAndVault
+testI28SharingWithoutConnect
+testR30AgentsReportAndAgent
+testR31RemoveANeverException
+testR32AgentAccessInSettings
+testR33OutdatedReport
+testR34RemovalThatIsNotCertain
+testR35AgentsWithoutAReport
+testV18Login
+testV18LoginLargestText
+testV19ItemMenusAndAgentAccess
+testV21APIKey
+testV32Passkey
+VaultTabsUITests
 DesignScenesUITests
 testR40LargestTextRequests
 testR41LargestTextDeclarationAndAgents
