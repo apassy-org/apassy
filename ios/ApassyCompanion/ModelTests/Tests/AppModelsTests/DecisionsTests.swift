@@ -159,6 +159,59 @@ struct DecisionsTests {
         #expect(Decisions.badge(questions: [question], session: session, now: now) == 4)
     }
 
+    @Test("a relay access request counts on the tab while it waits", arguments: [
+        (sent: false, state: "open", left: 300, count: 1), (sent: true, state: "open", left: 300, count: 0),
+        (sent: false, state: "settled", left: 300, count: 0), (sent: false, state: "expired", left: 300, count: 0),
+        (sent: false, state: "open", left: 0, count: 0),
+    ])
+    @MainActor
+    func accessBadge(sent: Bool, state: String, left: Int, count: Int) {
+        let sample = PreviewVaultService.sampleAccessRequest()
+        let request = RelayAccessRequest(
+            vault_id: sample.vault_id, card: sample.card, digest: sample.digest, state: state, receipt: nil,
+            answer_key: sample.answer_key)
+        let now = Date(timeIntervalSince1970: TimeInterval(sample.card.expires_at)).addingTimeInterval(-Double(left))
+        let waiting = [request].filter { Decisions.isWaiting($0, sent: sent, at: now) }
+        #expect(waiting.count == count)
+        #expect(Decisions.badge(questions: [], session: nil, accessRequests: waiting.count, now: now) == count)
+        // The list counts the same request, and a filter hides it without an effect on that count.
+        let entry = RequestsEntry(
+            id: "a", source: "a", key: nil, vaultID: "A", deadline: nil, state: count == 1 ? .waiting : .held, words: [])
+        let all = RequestsFeed([entry], history: RequestsHistoryIndex(), filter: RequestsFilter())
+        #expect(all.waitingCount == count)
+        let filtered = RequestsFeed([entry], history: RequestsHistoryIndex(), filter: RequestsFilter(vaultID: "B"))
+        #expect(filtered.waitingCount == 0 && filtered.hiddenCount == 1)
+    }
+
+    @Test("an answer on its way is not counted, and its run on Wi-Fi does not come back")
+    @MainActor
+    func sendingBadge() async {
+        let mac = ScriptedConnection()
+        let session = SessionModel(
+            record: PreviewData.record, mac: mac, keysInSecureEnclave: false,
+            store: InMemoryPairingStore(PreviewData.record), onEnded: { _ in })
+        let now = Date()
+        var question = PreviewVaultService.sampleQuestion(qid: "q", now: now)
+        question.askerName = PreviewData.record.macName
+        let card = question.card!.run
+        question.card?.run.id = "77"
+        await mac.setInbox(
+            Inbox(runs: [Self.run("77", waited: 3, agent: card.agent, command: card.command)], accessRequests: [], activity: []))
+        await session.refresh()
+        #expect(Decisions.badge(questions: [question], session: session, now: now) == 1)
+        #expect(Decisions.badge(questions: [question], session: session, now: now, isWaiting: { _ in false }) == 0)
+        question.answered = .deny
+        #expect(Decisions.badge(questions: [question], session: session, now: now) == 0)
+    }
+
+    @Test("the number on the tab changes when the next request ends")
+    func nextEnd() {
+        let soon = Self.now.addingTimeInterval(5)
+        let ends = [Self.now.addingTimeInterval(90), Self.now.addingTimeInterval(-1), soon]
+        #expect(Decisions.nextEnd(ends, after: Self.now) == soon)
+        #expect(Decisions.nextEnd(ends, after: Self.now.addingTimeInterval(90)) == nil)
+    }
+
     @Test("a tap right after a decision appears or changes does not answer")
     func answerGuard() {
         var guarded = AnswerGuard()
@@ -207,7 +260,7 @@ struct DecisionsTests {
         #expect(row[0].title == "ls")
     }
 
-    @Test("agent names and the environment of a question")
+    @Test("agent names")
     func names() {
         #expect(AgentName.display("claude-code") == "Claude Code")
         #expect(AgentName.display("my-agent") == "my-agent")
@@ -216,11 +269,5 @@ struct DecisionsTests {
         #expect(AgentName.brand("codex") == .codex)
         #expect(AgentName.brand("codex-helper") == nil, "Only the agent itself has its mark")
         #expect(AgentName.brand("Claude deploy bot") == nil)
-        let items = PreviewVaultService.sampleQuestion().card!.question.items
-        #expect(Decisions.environment(items) == "Production?")
-        #expect(Decisions.environment([items[1]]) == "Production?")
-        var development = items[1]
-        development.unconfirmed = false
-        #expect(Decisions.environment([development]) == "Development")
     }
 }

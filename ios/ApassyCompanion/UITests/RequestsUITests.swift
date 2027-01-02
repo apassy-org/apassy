@@ -31,7 +31,7 @@ final class RequestsUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Waiting · 2"].exists)
         attach(app, "native-waiting")
         allow.tap()
-        let sent = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Waiting for the Mac")).firstMatch
+        let sent = app.staticTexts.matching(NSPredicate(format: "label == %@", "Allowed once · Waiting for Mac mini to confirm")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Done"].exists)
         XCTAssertFalse(app.buttons["Allow OpenAI API"].exists)
@@ -204,7 +204,7 @@ final class RequestsUITests: XCTestCase {
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.70))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.52))
         // The request with the shortest time left is first, so this card is the second one.
-        for _ in 0..<30 {
+        for _ in 0..<50 {
             if app.canTap(allow) { break }
             start.press(forDuration: 0.1, thenDragTo: end)
         }
@@ -236,6 +236,11 @@ final class RequestsUITests: XCTestCase {
         let hosts=app.anything(containing:"api.example.test:8443","xn--bcher-kva.example","only these 3 hosts")
         XCTAssertTrue(hosts.exists)
         XCTAssertTrue(app.staticTexts["Synthetic Codex agent says"].exists)
+        // What the approval covers, and until when, is not behind Details.
+        let scope=app.anything(containing:"Allow once covers","One attempt before","only to the hosts above")
+        XCTAssertTrue(scope.exists)
+        XCTAssertLessThan(scope.frame.maxY,app.buttons["access.allow-once"].frame.minY)
+        XCTAssertEqual(app.buttons["access.deny"].frame.size,app.buttons["access.allow-once"].frame.size)
         // The folder and the variable are one tap away.
         XCTAssertFalse(app.anything(containing:"API_TOKEN").exists)
         let details=app.buttons["Details"]
@@ -292,6 +297,90 @@ final class RequestsUITests: XCTestCase {
         // iOS has no launch argument for the appearance: `-AppleInterfaceStyle` is one of macOS.
         XCTAssertTrue(app.setAppearance(dark: true), "The picture must be dark, as its name says")
         attach(app,"iphone-access-expired-accessibility-dark")
+    }
+
+    /// A card with Allow once has every fact that its page has: the effect, the key, the destination,
+    /// the reason of Apassy, the reason of the agent, and the command.
+    func testCardSaysWhatThePageSays() {
+        let app = launch()
+        let stripe = app.button(
+            containing: "Read live data", "This is a production key", "production key", "api.stripe.com",
+            "Claude Code says: List the last payouts.", "stripe payouts list --limit 10")
+        XCTAssertTrue(stripe.waitForExistence(timeout: 10))
+        XCTAssertTrue(
+            app.button(
+                containing: "Read data", "Codex has not used OpenAI API", "not a production key", "Destination unknown",
+                "Codex gave no reason.", "git status --short"
+            ).exists)
+        app.button(containing: "OpenAI API", "git status").tap()
+        let deny = app.buttons["Deny"]
+        XCTAssertTrue(deny.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.anything(containing: "Destination unknown").exists)
+        XCTAssertEqual(deny.frame.size, app.button(containing: "Allow once").frame.size, "Deny is as large as Allow")
+        app.goBack()
+        let denyStripe = app.buttons["Dismiss Stripe live"]
+        app.stepDown(to: denyStripe)
+        denyStripe.tap()
+        XCTAssertTrue(app.staticTexts["Denied · Waiting for Mac mini to confirm"].waitForExistence(timeout: 10))
+    }
+
+    /// One access request through the relay is one waiting request, and none after the answer.
+    func testOneAccessRequestIsCountedUntilItsAnswer() {
+        let app = launch(["-ApassyPreviewDecisions", "access-only"])
+        XCTAssertTrue(app.staticTexts["Waiting · 1"].waitForExistence(timeout: 10))
+        attach(app, "one-access-request-badge")
+        accessDetail(app)
+        app.buttons["access.deny"].tap()
+        XCTAssertTrue(app.staticTexts["Answered on Synthetic iPhone"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["No requests waiting"].waitForExistence(timeout: 10))
+    }
+
+    func testRiskOfAnAccessRequestShowsBeforeTheAnswers() {
+        let app = launch(["-ApassyPreviewDecisions", "access-risk"])
+        accessDetail(app)
+        XCTAssertTrue(app.staticTexts["Delete live data"].exists)
+        XCTAssertTrue(app.anything(containing: "Synthetic API key", "the command gets the key").exists)
+        XCTAssertTrue(app.anything(containing: "not limited to these 3 hosts").exists)
+        XCTAssertTrue(app.anything(containing: "do not limit where it can send it").exists)
+        attach(app, "iphone-access-risk")
+    }
+
+    /// A weaker declaration: the change, the reason, and the loss of saved answers are above the
+    /// answers without a scroll, and the card says them too.
+    func testDeclarationShowsTheLossBeforeTheAnswers() {
+        let app = launch(["-ApassyPreviewDecisions", "declaration"])
+        let card = app.button(
+            containing: "Less protection", "Production", "Development", "The token is only for", "Answers you saved")
+        app.stepDown(to: card)
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        card.tap()
+        let approve = app.buttons["declaration.approve"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 5))
+        XCTAssertTrue(approve.isHittable, "The facts of this request fit above the answers")
+        XCTAssertTrue(app.staticTexts["Less protection"].exists)
+        for fact in ["from Production to Development", "Answers you saved for this credential are removed.", "The token is only for"] {
+            let text = app.anything(containing: fact)
+            XCTAssertTrue(text.exists, fact)
+            XCTAssertLessThanOrEqual(text.frame.maxY, approve.frame.minY, fact)
+        }
+        XCTAssertEqual(app.buttons["declaration.deny"].frame.size, approve.frame.size)
+        attach(app, "iphone-declaration")
+    }
+
+    func testConnectAndCredentialRequestsOfTheFixtures() {
+        var app = launch(["-ApassyPreviewDecisions", "connect"])
+        let connect = app.button(containing: "Grok Bot wants to connect", "K7Q-4MD", "Returns to grok.example")
+        app.stepDown(to: connect)
+        XCTAssertTrue(connect.waitForExistence(timeout: 10))
+        attach(app, "iphone-connect-card")
+        app = launch(["-ApassyPreviewDecisions", "credential"])
+        let credential = app.button(containing: "Synthetic OAuth client", "Asks you for this credential")
+        app.stepDown(to: credential)
+        credential.tap()
+        XCTAssertTrue(app.buttons["credential.save"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["credential.save"].isEnabled)
+        XCTAssertTrue(app.buttons["credential.dismiss"].isEnabled)
     }
 
     private func attach(_ app: XCUIApplication, _ name: String) { keepScreenshot(app, name) }

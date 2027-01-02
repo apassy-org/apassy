@@ -1,8 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// A declaration request of an agent (ADR 0053): every value before and after, what the change
-/// does, and Approve / Deny at the fixed place at the bottom. Agent text is plain text.
+/// A declaration request of an agent (ADR 0053): what the change does, every value before and after,
+/// the reason, and Approve / Deny at the fixed place at the bottom. Agent text is plain text.
 struct DeclarationRequestDetailView: View {
   let model: DeclarationRequestsModel
   let identity: String
@@ -33,38 +33,35 @@ struct DeclarationRequestDetailView: View {
     let open =
       r.state == "open" && r.receipt == nil
       && date.timeIntervalSince1970 < Double(c.expires_at)
-    let agent = AccessText.escaped(c.agent.name)
-    let name = AccessText.escaped(c.item.name)
-    let weaker = r.effects.filter(\.weaker).map(\.text)
+    let summary = DeclarationSummary(r, open: open)
     return DecisionPage(
       title: "Declaration request", device: AccessText.escaped(c.asker.name),
       deadline: open ? Date(timeIntervalSince1970: TimeInterval(c.expires_at)) : nil,
       showsActions: open
     ) {
-      DecisionHeader(
-        agent: agent, tile: .credential(name),
-        sentence: open
-          ? "Change how Apassy protects \(name)?" : "\(agent) asked to change \(name)",
-        detail: "\(agent) asks", environment: DeclarationWords.value(c.after.environment))
+      RequestHero(
+        headline: summary.headline, why: summary.sentence, tone: summary.isWeaker ? .caution : .calm)
+    } content: {
       if let status = model.statusText(r, at: date) {
         DecisionNotice(tone: .plain, title: status)
           .accessibilityIdentifier("declaration.status")
+          .padding(.top, 12)
       }
-      if !weaker.isEmpty {
-        DecisionNotice(
-          tone: .warning, title: "Less protection", text: weaker.joined(separator: "\n"))
-          .accessibilityIdentifier("declaration.weaker")
+      VStack(alignment: .leading, spacing: 16) {
+        if summary.isWeaker {
+          lines(summary.weaker).accessibilityIdentifier("declaration.weaker").padding(.top, 12)
+        }
+        VStack(spacing: 0) {
+          DecisionDivider()
+          ForEach(summary.changed) { DeclarationRowView(row: $0) }
+        }
+        lines(summary.effects).accessibilityIdentifier("declaration.effects")
+        DecisionText(summary.reasonLabel, summary.reason)
       }
+      .decisionFacts()
       VStack(spacing: 0) {
         DecisionDivider()
-        ForEach(DeclarationWords.rows(c)) { DeclarationRowView(row: $0) }
-      }
-      DecisionText("The agent says", AccessText.escaped(c.reason))
-      VStack(alignment: .leading, spacing: 8) {
-        ForEach(r.effects.filter { !$0.weaker }, id: \.text) { DecisionNote(text: $0.text) }
-      }
-      VStack(spacing: 0) {
-        DecisionDivider()
+        ForEach(summary.unchanged) { DeclarationRowView(row: $0) }
         if !c.project.isEmpty { DecisionFact("Agent works in", AccessText.escaped(c.project)) }
         DecisionFact("Vault", AccessText.escaped(c.vault_name))
         DecisionFact("Asked on", AccessText.escaped(c.asker.name))
@@ -74,30 +71,42 @@ struct DeclarationRequestDetailView: View {
     }
   }
 
+  private func lines(_ texts: [String]) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      ForEach(texts, id: \.self) { Text(verbatim: $0).font(.subheadline).foregroundStyle(R9.fg) }
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
   /// Approve asks for Face ID; Deny does not.
   @ViewBuilder
   private func actions(_ r: RelayDeclarationRequest, at date: Date) -> some View {
-    if model.busy == r.id {
-      Button("Cancel Face ID") { model.cancel(clear: false) }
-        .buttonStyle(R9SecondaryButtonStyle())
-    } else {
-      if !model.canSign(r) {
-        DecisionNote(
-          text:
-            "Approve needs Face ID and this iPhone's answer key. Set it on \(AccessText.escaped(r.card.asker.name)), or deny."
-        )
-      }
-      Button { Task { await model.approve(r) } } label: {
-        Label("Approve Change", systemImage: OwnerCheckName.current.symbol)
-      }
-      .buttonStyle(R9PrimaryButtonStyle())
-      .disabled(!model.actionable(r, at: date) || !model.canSign(r))
-      .accessibilityIdentifier("declaration.approve")
+    if model.busy != r.id, !model.canSign(r) {
+      DecisionNote(
+        text:
+          "Approve needs Face ID and this iPhone's answer key. Set it on \(AccessText.escaped(r.card.asker.name)), or deny."
+      )
     }
-    Button("Deny", role: .destructive) { Task { await model.deny(r) } }
-      .buttonStyle(DecisionTextButtonStyle())
-      .disabled(!model.actionable(r, at: date) && model.busy != r.id)
-      .accessibilityIdentifier("declaration.deny")
+    DecisionButtonRow {
+      Button("Deny", role: .destructive) { Task { await model.deny(r) } }
+        .buttonStyle(R9SecondaryButtonStyle())
+        .disabled(!model.actionable(r, at: date) && model.busy != r.id)
+        .accessibilityIdentifier("declaration.deny")
+      if model.busy == r.id {
+        Button("Cancel Face ID") { model.cancel(clear: false) }
+          .buttonStyle(R9SecondaryButtonStyle())
+      } else {
+        Button { Task { await model.approve(r) } } label: {
+          Label("Approve", systemImage: OwnerCheckName.current.symbol)
+        }
+        .buttonStyle(R9PrimaryButtonStyle())
+        .disabled(!model.actionable(r, at: date) || !model.canSign(r))
+        .accessibilityLabel("Approve change")
+        .accessibilityIdentifier("declaration.approve")
+      }
+    }
   }
 }
 
@@ -107,9 +116,7 @@ private struct DeclarationRowView: View {
   @Environment(\.dynamicTypeSize) private var typeSize
 
   private var spoken: String {
-    let change =
-      row.changes ? "from \(row.before ?? "not set") to \(row.after)" : "\(row.after), no change"
-    return [row.label, change, row.note].compactMap { $0 }.joined(separator: ", ")
+    [row.label, row.spoken, row.note].compactMap { $0 }.joined(separator: ", ")
   }
 
   var body: some View {
@@ -138,8 +145,8 @@ private struct DeclarationRowView: View {
         .frame(maxWidth: .infinity, alignment: large ? .leading : .trailing)
       }
       .fixedSize(horizontal: false, vertical: true)
-      .padding(.vertical, 12)
-      .frame(maxWidth: .infinity, minHeight: R9.rowHeight, alignment: .leading)
+      .padding(.vertical, 8)
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
       DecisionDivider()
     }
     .accessibilityElement(children: .ignore)

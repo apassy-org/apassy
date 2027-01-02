@@ -301,8 +301,9 @@ struct DecisionCommand: View {
 // MARK: The page and its answers
 
 /// A decision as a full screen: the asking Mac and the time left in the bar, the content on one
-/// surface, and the answers at a fixed place at the bottom. At the accessibility text sizes the
-/// answers follow the content, so they do not cover the request.
+/// surface, and the answers at a fixed place at the bottom. At the accessibility text sizes, and when
+/// the facts (`decisionFacts`) do not fit above them, the answers follow the content: an approval is
+/// never in reach while a fact is still below it.
 struct DecisionPage<Hero: View, Content: View, Actions: View>: View {
     /// The name of the page for VoiceOver and the back button.
     let title: String
@@ -316,17 +317,37 @@ struct DecisionPage<Hero: View, Content: View, Actions: View>: View {
     @ViewBuilder let content: () -> Content
     @ViewBuilder let actions: () -> Actions
     @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var heroHeight: CGFloat = 0
+    @State private var factsHeight: CGFloat = 0
+    @State private var pageHeight: CGFloat = 0
+    /// The first height at a text size: a button that changes while it works must not move the answers.
+    @State private var barHeight: CGFloat = 0
+    @State private var barTypeSize: DynamicTypeSize?
 
     private var hasHero: Bool { Hero.self != EmptyView.self }
 
+    private var factsFit: Bool {
+        guard factsHeight > 0, pageHeight > 0, barHeight > 0 else { return true }
+        return heroHeight + factsHeight + barHeight + 12 <= pageHeight
+    }
+
+    private var bar: some View {
+        DecisionBar(content: actions)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                guard barTypeSize != typeSize else { return }
+                barHeight = $0
+                barTypeSize = typeSize
+            }
+    }
+
     var body: some View {
-        let inline = typeSize.isAccessibilitySize
+        let inline = typeSize.isAccessibilitySize || !factsFit
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                hero()
+                hero().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heroHeight = $0 }
                 VStack(alignment: .leading, spacing: 20) {
                     content()
-                    if showsActions, inline { DecisionBar(content: actions) }
+                    if showsActions, inline { bar }
                 }
                 .padding(.horizontal, R9.inset)
                 .padding(.top, hasHero ? 4 : 20)
@@ -334,16 +355,18 @@ struct DecisionPage<Hero: View, Content: View, Actions: View>: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+        .environment(\.decisionFactsHeight, $factsHeight)
         .modifier(DecisionPageEdge(hasLine: !hasHero))
         .r9SurfaceBackground()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if showsActions, !inline {
-                DecisionBar(content: actions)
+                bar
                     .padding(.horizontal, R9.inset)
                     .padding(.bottom, 8)
                     .r9SurfaceBackground()
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -363,6 +386,24 @@ struct DecisionPage<Hero: View, Content: View, Actions: View>: View {
             }
         }
     }
+}
+
+extension EnvironmentValues {
+    /// Where a page learns the height of its facts.
+    @Entry fileprivate var decisionFactsHeight: Binding<CGFloat>?
+}
+
+private struct DecisionFacts: ViewModifier {
+    @Environment(\.decisionFactsHeight) private var height
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height?.wrappedValue = $0 }
+    }
+}
+
+extension View {
+    /// What the owner must be able to read before the answers of the page (`DecisionPage`).
+    func decisionFacts() -> some View { modifier(DecisionFacts()) }
 }
 
 extension DecisionPage where Hero == EmptyView {
@@ -385,7 +426,7 @@ private struct DecisionPageEdge: ViewModifier {
     }
 }
 
-/// The answers of a decision under a thin line: the main answer first, then the denials.
+/// The answers of a decision under a thin line.
 struct DecisionBar<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
@@ -397,7 +438,7 @@ struct DecisionBar<Content: View>: View {
     }
 }
 
-/// The denials, next to each other, or one under the other when the text is large.
+/// Answers of one size next to each other, or one under the other when the text is large.
 struct DecisionButtonRow<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -409,41 +450,7 @@ struct DecisionButtonRow<Content: View>: View {
     }
 }
 
-/// "Deny" has a third of the width and "Deny with comment" the rest, as their texts need it.
-struct DecisionDenyRow<Content: View>: View {
-    @ViewBuilder let content: () -> Content
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    var body: some View {
-        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(Columns())
-        layout { content() }
-    }
-
-    private struct Columns: Layout {
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 0)).width
-            let heights = zip(subviews, widths(width, subviews.count)).map { view, width in
-                view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-            }
-            return CGSize(width: width, height: heights.max() ?? 0)
-        }
-
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            var x = bounds.minX
-            for (view, width) in zip(subviews, widths(bounds.width, subviews.count)) {
-                view.place(
-                    at: CGPoint(x: x, y: bounds.minY), proposal: ProposedViewSize(width: width, height: bounds.height))
-                x += width
-            }
-        }
-
-        private func widths(_ total: CGFloat, _ count: Int) -> [CGFloat] {
-            count == 2 ? [total / 3, total * 2 / 3] : Array(repeating: total / CGFloat(max(count, 1)), count: count)
-        }
-    }
-}
-
-/// An answer without a surface, as "Deny" under the main answer: red with the `.destructive` role.
+/// A lesser action without a surface, as "Deny with comment": red with the `.destructive` role.
 struct DecisionTextButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { Label(configuration: configuration) }
 

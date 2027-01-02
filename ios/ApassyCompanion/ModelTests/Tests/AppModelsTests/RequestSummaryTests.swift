@@ -37,8 +37,11 @@ import Testing
         #expect(summary.credentials.map(\.note) == ["production key", "environment not confirmed"])
         #expect(summary.command == "npm run migrate")
         #expect(summary.details.map(\.label) == [
-            "Check before you allow", "You asked", "Reason from the agent", "Folder", "Variables", "Vault",
+            "Reason from the agent", "Folder", "Variables", "Vault",
         ])
+        // These two are facts for the decision, so they are not behind Details.
+        #expect(summary.risk == "production credential: always asks the owner")
+        #expect(summary.userRequest == "Deploy the new schema to staging.")
     }
 
     /// Red is for a delete, amber for production, and a routine request has no color.
@@ -53,7 +56,7 @@ import Testing
             }, vault: nil)
         #expect(read.headline == "Read data")
         #expect(read.tone == .calm)
-        #expect(read.credentials.map(\.note) == ["key"])
+        #expect(read.credentials.map(\.note) == ["not a production key"])
         let delete = RequestSummary(try card { $0.question.action = .delete }, vault: nil)
         #expect(delete.headline == "Delete live data")
         #expect(delete.tone == .danger)
@@ -63,6 +66,7 @@ import Testing
     @Test func anOlderCoreStillGivesAWholePage() throws {
         let summary = RequestSummary(try card(), vault: nil)
         #expect(summary.hosts.isEmpty)
+        #expect(summary.destinations == ["Destination unknown"])
         #expect(summary.hostNote == "see the command")
         #expect(summary.purpose == "Apply the new migration.")
         #expect(summary.note.isEmpty)
@@ -117,7 +121,8 @@ import Testing
                 $0.run.hosts = ["api.example.test", "db.example.test"]
             }, vault: nil)
         #expect(summary.agent.note == "in /tmp/synthetic-shop")
-        #expect(summary.hostNote == "2 destinations")
+        #expect(summary.hostNote == "2 destinations in the command, not a limit")
+        #expect(summary.destinations == ["api.example.test", "db.example.test"])
     }
 
     @Test func anAccessRequestSaysWhereTheKeyWorks() {
@@ -138,7 +143,43 @@ import Testing
         #expect(real.credentials == [.init(name: "Synthetic API key", note: "the command gets the key", isRisk: true)])
         #expect(real.hosts == ["a.test", "b.test:8443"])
         #expect(real.hostNote == "not limited to these 2 hosts")
-        #expect(real.remarks.first == "The process gets the real value. The listed destinations do not limit its network access.")
+        #expect(real.scope.contains("The command gets the real key. The hosts above do not limit where it can send it."))
+    }
+
+    /// What Allow once covers and when it ends is for the page, not for Details.
+    @Test func anAccessRequestSaysWhatAnApprovalCovers() {
+        let card = access()
+        let end = Date(timeIntervalSince1970: TimeInterval(card.expires_at)).formatted(date: .omitted, time: .shortened)
+        let open = RequestSummary(card, receipt: nil)
+        #expect(open.scopeLabel == "Allow once covers")
+        #expect(open.scope == [
+            "One attempt before \(end). It can make several network calls.",
+            "The key goes only to the hosts above, while access is active.",
+            "Apassy checks each command and remembers no answer.",
+        ])
+        let denied = AccessReceipt(
+            vault_id: card.vault_id, team_id: card.team_id, qid: card.qid, request_id: card.request_id,
+            asker: card.asker.device, digest: "d", outcome: "denied", answered_by: nil, device_name: nil,
+            device_kind: nil, kind: "deny", at: card.created_at, expires_at: card.expires_at)
+        #expect(RequestSummary(card, receipt: denied).scope == ["The key goes only to the hosts above, while access is active."])
+    }
+
+    /// A fact that nobody reported is named as unknown.
+    @Test func missingFactsAreSaid() throws {
+        let run = RequestSummary(
+            try card {
+                $0.run.purpose = ""
+                $0.run.agentRequest = ""
+                $0.run.risk = ""
+                $0.question.why = ""
+            }, vault: nil)
+        #expect(run.why == "Apassy did not report why it asks.")
+        #expect(run.missingReason == "Claude Code gave no reason.")
+        let limited = RequestSummary(access(hosts: [], reason: ""), receipt: nil)
+        #expect(limited.destinations == ["Destination unknown"])
+        #expect(limited.scope.contains("The request names no host for this key."))
+        let real = RequestSummary(access(delivery: "real_value", hosts: []), receipt: nil)
+        #expect(real.scope.contains("The command gets the real key. Nothing limits where it can send it."))
     }
 
     @Test func anUnknownActionOrEnvironmentIsNotCalledSafe() {

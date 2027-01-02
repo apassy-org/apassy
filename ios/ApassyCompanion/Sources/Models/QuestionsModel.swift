@@ -1040,10 +1040,10 @@ final class QuestionsModel {
         }
         switch scopedDeliveries[question.requestIdentity] {
         case .sending: return "Sending…"
-        case .sent: return unconfirmedText(for: question)
+        case .sent(let answer): return receiptText(answer, for: question)
         case .failed(let message): return message
         case nil:
-            if question.answered != nil { return Self.unconfirmedText }
+            if let answer = question.answered { return Self.unconfirmedText(answer, mac: question.askerName) }
             if question.state == .expired { return "Expired" }
             return question.problem
         }
@@ -1063,9 +1063,11 @@ final class QuestionsModel {
             default: return QuestionOutcome(text: "Ended on \(question.askerName)", tone: .neutral)
             }
         }
-        if case .sent = scopedDeliveries[question.requestIdentity] { return QuestionOutcome(text: unconfirmedText(for: question), tone: .neutral) }
-        if question.answered != nil {
-            return QuestionOutcome(text: Self.unconfirmedText, tone: .neutral)
+        if case .sent(let answer) = scopedDeliveries[question.requestIdentity] {
+            return QuestionOutcome(text: receiptText(answer, for: question), tone: .neutral)
+        }
+        if let answer = question.answered {
+            return QuestionOutcome(text: Self.unconfirmedText(answer, mac: question.askerName), tone: .neutral)
         }
         if question.state != .open || question.expiresAt <= Int64(now().timeIntervalSince1970) {
             return QuestionOutcome(text: "Expired", tone: .neutral)
@@ -1073,16 +1075,46 @@ final class QuestionsModel {
         return nil
     }
 
-    static let sentText = "Sent. Waiting for the Mac to confirm."
-    static let unconfirmedText = "Not confirmed. The Mac may be offline. Check again for the result."
+    /// The answer of this iPhone, in words. It never says that the command ran.
+    static func answerText(_ answer: AnswerKind) -> String {
+        switch answer {
+        case .approve, .approveOnce: "Allowed once"
+        case .approveAsDevelopment: "Allowed as development"
+        case .approveAsProduction: "Allowed as production"
+        case .allowConnect: "Allowed"
+        case .deny: "Denied"
+        case .denyWithComment: "Denied with comment"
+        default: "Answer sent"
+        }
+    }
 
-    private func unconfirmedText(for question: RemoteQuestion) -> String {
+    static func sentText(_ answer: AnswerKind, mac: String) -> String {
+        "\(answerText(answer)) · Waiting for \(mac) to confirm"
+    }
+
+    /// The choice, not an outcome: an answer that the core remembers can be one that never arrived.
+    static func unconfirmedText(_ answer: AnswerKind, mac: String) -> String {
+        let choice: String? =
+            switch answer {
+            case .approve, .approveOnce: "Allow once"
+            case .approveAsDevelopment: "Allow as dev"
+            case .approveAsProduction: "Allow as prod"
+            case .allowConnect: "Allow"
+            case .deny: "Deny"
+            case .denyWithComment: "Deny with comment"
+            default: nil
+            }
+        return ["Not confirmed.", choice.map { "You chose: \($0)." }, "Check on \(mac)."]
+            .compactMap(\.self).joined(separator: " ")
+    }
+
+    private func receiptText(_ answer: AnswerKind, for question: RemoteQuestion) -> String {
         if question.expiresAt <= Int64(now().timeIntervalSince1970)
             || sentAt[question.requestIdentity].map({ now().timeIntervalSince($0) >= 60 }) == true
         {
-            return Self.unconfirmedText
+            return Self.unconfirmedText(answer, mac: question.askerName)
         }
-        return Self.sentText
+        return Self.sentText(answer, mac: question.askerName)
     }
 
     func needsConfirmation(for question: RemoteQuestion) -> Bool {

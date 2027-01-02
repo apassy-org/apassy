@@ -30,8 +30,8 @@ struct RequestsWaitingRow: View {
         R9Card {
             RequestsRowLink(route: .question(question.requestIdentity)) {
                 RequestsRowSummary(
-                    tile: .credential(question.credentialTitle),
-                    title: question.credentialTitle,
+                    tile: .credential(title),
+                    title: title,
                     requester: question.card.map { AgentName.display($0.run.agent) },
                     project: question.card?.question.project?.label,
                     vault: question.vaultName,
@@ -39,7 +39,8 @@ struct RequestsWaitingRow: View {
                     deadline: hasReceipt || ended != nil ? nil : Date(timeIntervalSince1970: TimeInterval(question.expiresAt))
                 ) {
                     if let card = question.card {
-                        facts(card)
+                        RequestCardFacts(summary: RequestSummary(card, vault: question.vaultName))
+                        if let text = DecisionWords.unconfirmedNotice(card) { RequestCardWarning(text: text) }
                     } else {
                         Label("This question could not be read", systemImage: "lock.trianglebadge.exclamationmark")
                             .font(.subheadline).foregroundStyle(R9.mut)
@@ -66,37 +67,10 @@ struct RequestsWaitingRow: View {
         }
     }
 
-    /// The agent's reason and the owner's own words come before the command, so the owner can tell
-    /// what the request is for without reading shell code. The full command stays on the card: the
-    /// reason is the agent's claim, the command is what runs.
-    @ViewBuilder
-    private func facts(_ card: QuestionCard) -> some View {
-        DecisionSubtitle(
-            detail: card.question.action.label, environment: Decisions.environment(card.question.items))
-            .font(.subheadline.weight(.medium))
-        if card.question.items.count > 1 {
-            Text(verbatim: card.question.items.map(\.name).joined(separator: ", "))
-                .font(.subheadline).foregroundStyle(R9.mut)
-        }
-        if !card.run.risk.isEmpty {
-            Label {
-                Text(verbatim: card.run.risk).foregroundStyle(R9.fg)
-            } icon: {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(R9.warn)
-                    .accessibilityLabel("Warning")
-            }
-            .font(.subheadline)
-        }
-        if !card.run.purpose.isEmpty {
-            Text(verbatim: "Purpose: \(card.run.purpose)")
-                .font(.body).foregroundStyle(R9.fg).lineLimit(4)
-        }
-        if !card.run.userRequest.isEmpty {
-            Text(verbatim: "You asked: \(card.run.userRequest)")
-                .font(.subheadline).foregroundStyle(R9.mut).lineLimit(3)
-        }
-        Text(verbatim: CommandDisplay.line(card.run.command))
-            .font(.footnote.monospaced()).foregroundStyle(R9.fg)
+    /// A capture uses no credential, so its card names the new value.
+    private var title: String {
+        guard let card = question.card, card.question.items.isEmpty else { return question.credentialTitle }
+        return RequestSummary(card, vault: question.vaultName).credentials.first?.name ?? question.credentialTitle
     }
 
     // MARK: Answers
@@ -243,10 +217,10 @@ struct ConnectRequestRow: View {
                             .accessibilityLabel("Warning")
                     }
                     .font(.subheadline)
-                    // A program on a computer gets the code: that warning must not wait for the page.
-                    if connect.localRedirect, let returnsTo = connect.returnsTo {
-                        Text(verbatim: returnsTo).font(.subheadline).foregroundStyle(R9.warn)
-                    }
+                    // A program on a computer gets the code: that is a warning.
+                    Text(verbatim: connect.returnsTo ?? "Destination unknown")
+                        .font(.subheadline)
+                        .foregroundStyle(connect.localRedirect || connect.returnsTo == nil ? R9.warn : R9.fg)
                 }
             }
             RequestsCardFooter {

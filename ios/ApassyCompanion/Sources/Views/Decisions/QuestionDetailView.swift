@@ -56,11 +56,7 @@ struct QuestionDetailView: View {
         ) {
             RequestHero(headline: summary.headline, why: summary.why, tone: summary.tone)
         } content: {
-            RequestSummaryContent(summary: summary) {
-                if let text = DecisionWords.unconfirmedNotice(card) {
-                    DecisionNotice(tone: .warning, title: "Environment not confirmed", text: text)
-                }
-            }
+            RequestSummaryContent(summary: summary, unconfirmed: DecisionWords.unconfirmedNotice(card)) {}
         } actions: {
             if let outcome {
                 DecisionOutcomeBar(outcome: outcome)
@@ -99,16 +95,15 @@ struct QuestionDetailView: View {
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
             }
-            DecisionDenyRow {
-                Button(role: .destructive) { answer(bar.deny, question) } label: {
-                    Text(DecisionWords.label(bar.deny, card: card))
-                }
-                // Without the role: red marks the plain denial only, as in the design.
-                ForEach(bar.menu.filter(\.destructive)) { choice in
-                    Button { answer(choice, question) } label: { Text(DecisionWords.label(choice, card: card)) }
-                }
+            Button(role: .destructive) { answer(bar.deny, question) } label: {
+                Text(DecisionWords.label(bar.deny, card: card))
             }
-            .buttonStyle(DecisionTextButtonStyle())
+            .buttonStyle(R9SecondaryButtonStyle())
+            // Without the role: red marks the plain denial only, as in the design.
+            ForEach(bar.menu.filter(\.destructive)) { choice in
+                Button { answer(choice, question) } label: { Text(DecisionWords.label(choice, card: card)) }
+                    .buttonStyle(DecisionTextButtonStyle())
+            }
             if busy { ProgressView("Sending answer…").font(.footnote) }
         }
         .disabled(busy)
@@ -211,10 +206,10 @@ struct ConnectRequestDetail: View {
                 tone: .warning, title: "Compare the code",
                 text: QuestionsModel.connectCodeWarning(code: connect.code))
             // Where the code goes back (review 0.5.16); a program on a computer is a warning.
-            if let returnsTo = connect.returnsTo {
-                DecisionNotice(tone: connect.localRedirect ? .warning : .plain, title: returnsTo)
-                    .accessibilityIdentifier("connect.returnsTo")
-            }
+            DecisionNotice(
+                tone: connect.localRedirect || connect.returnsTo == nil ? .warning : .plain,
+                title: connect.returnsTo ?? "Destination unknown")
+                .accessibilityIdentifier("connect.returnsTo")
             VStack(spacing: 0) {
                 DecisionDivider()
                 DecisionFact("Asked on", question.askerName)
@@ -237,13 +232,13 @@ struct ConnectRequestDetail: View {
         let busy = model.delivery(for: question) == .sending
         let enabled = model.canAnswerConnect(question, now: now)
         DeliveryFailure(delivery: model.delivery(for: question), device: connect.macName)
-        Group {
+        DecisionButtonRow {
+            Button("Deny", role: .destructive) { answer(allow: false) }
+                .buttonStyle(R9SecondaryButtonStyle())
             Button { answer(allow: true) } label: {
                 Label("Allow", systemImage: OwnerCheckName.current.symbol)
             }
             .buttonStyle(R9PrimaryButtonStyle())
-            Button("Deny", role: .destructive) { answer(allow: false) }
-                .buttonStyle(DecisionTextButtonStyle())
         }
         .disabled(!enabled || busy)
         if busy { ProgressView("Sending answer…").font(.footnote) }

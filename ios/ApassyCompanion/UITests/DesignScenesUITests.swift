@@ -218,6 +218,9 @@ final class DesignScenesUITests: XCTestCase {
             let row = app.button(containing: "Stripe · Payments API key", "payments work in \(project)")
             XCTAssertTrue(row.waitForExistence(timeout: 20), scene)
             app.scroll(to: row, swipes: 3)
+            XCTAssertTrue(
+                app.button(containing: effect, why, "api.stripe.com", "payments work in \(project)").exists,
+                "\(scene): the card says what the page says")
             row.tap()
             XCTAssertTrue(app.staticTexts[effect].waitForExistence(timeout: 5), scene)
             XCTAssertTrue(app.staticTexts[why].exists, scene)

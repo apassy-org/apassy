@@ -154,11 +154,43 @@ struct DeclarationRequestsModelTests {
     let (service, _, model, row) = await fixture()
     await service.holdDeclarationSettle(true)
     await model.approve(row)
-    #expect(model.statusText(row, at: .now) == "Sent. Waiting for Synthetic Mac mini to confirm.")
+    #expect(model.statusText(row, at: .now) == "Approved · Waiting for Synthetic Mac mini to confirm")
     #expect(
       model.statusText(row, at: .now.addingTimeInterval(61))
-        == "Not confirmed. Check on Synthetic Mac mini.")
+        == "Not confirmed. You chose: Approve. Check on Synthetic Mac mini.")
     #expect(!model.actionable(row) && model.waiting().isEmpty)
+  }
+
+  @Test func aSentDenialIsNamed() async {
+    let (service, _, model, row) = await fixture()
+    await service.holdDeclarationSettle(true)
+    await model.deny(row)
+    #expect(model.statusText(row, at: .now) == "Denied · Waiting for Synthetic Mac mini to confirm")
+  }
+
+  /// The card and the page show the value now with the value after, and the loss of saved answers.
+  @Test func theSummarySaysWhatTheChangeTakesAway() {
+    let summary = DeclarationSummary(PreviewVaultService.sampleDeclarationRequest())
+    #expect(summary.headline == "Less protection" && summary.isWeaker)
+    #expect(summary.environment?.transition == "Production → Development")
+    #expect(summary.environment?.note == "Assumed, not confirmed")
+    #expect(
+      summary.sentence
+        == "Synthetic Codex agent in synthetic-shop asks to change how Apassy protects Synthetic API token.")
+    #expect(summary.weaker.first == "The production checks no longer apply.")
+    #expect(summary.effects.first == "Answers you saved for this credential are removed.")
+    #expect(summary.reason == "The token is only for the synthetic test account.")
+    #expect(summary.changed.map(\.label) == ["Environment", "Risk", "Undo"])
+    #expect(summary.unchanged.map(\.label) == ["Access", "Project"])
+  }
+
+  @Test func aFirstDeclarationClaimsNoValueBefore() {
+    let sample = PreviewVaultService.sampleDeclarationRequest(declared: false)
+    #expect(DeclarationSummary(sample).environment?.transition == "Not set → Development")
+    let harmless = RelayDeclarationRequest(
+      vault_id: sample.vault_id, card: sample.card, digest: sample.digest, effects: [], state: "open",
+      receipt: nil, answer_key: nil)
+    #expect(DeclarationSummary(harmless).headline == "Set protection")
   }
 
   @Test func aFailedOrCancelledFaceIDSendsNothing() async {

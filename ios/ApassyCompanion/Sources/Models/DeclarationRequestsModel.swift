@@ -21,6 +21,8 @@ final class DeclarationRequestsModel {
   @ObservationIgnored private var generation = 0
   /// When each answer went to the relay: a cancel then cannot say "nothing was sent".
   @ObservationIgnored private var sentDates: [String: Date] = [:]
+  /// The answer of each of them, for its receipt.
+  @ObservationIgnored private var sentChoices: [String: DeclarationChoice] = [:]
   @ObservationIgnored private var submitted: Set<String> = []
 
   init(service: any VaultService, signers: any AnswerSigners) {
@@ -72,6 +74,7 @@ final class DeclarationRequestsModel {
       requests = []
       messages = [:]
       sentDates = [:]
+      sentChoices = [:]
       submitted = []
     }
   }
@@ -107,8 +110,10 @@ final class DeclarationRequestsModel {
       }
     }
     if let sentAt = sentDates[request.id] {
+      let denied = sentChoices[request.id] == .deny
       return ended || date.timeIntervalSince(sentAt) >= 60
-        ? Self.notConfirmed(mac) : "Sent. Waiting for \(mac) to confirm."
+        ? "Not confirmed. You chose: \(denied ? "Deny" : "Approve"). Check on \(mac)."
+        : "\(denied ? "Denied" : "Approved") · Waiting for \(mac) to confirm"
     }
     if let message = messages[request.id] { return message }
     if request.state == "expired" || (ended && request.state == "open") {
@@ -200,6 +205,7 @@ final class DeclarationRequestsModel {
         request, choice: choice, prepared: prepared, signature: signature)
       guard current == generation else { return }
       sentDates[request.id] = .now
+      sentChoices[request.id] = choice
       messages[request.id] = nil
       await refresh()
     } catch {
@@ -233,6 +239,49 @@ struct DeclarationRow: Equatable, Identifiable {
   let note: String?
   var id: String { label }
   var changes: Bool { before != after }
+  /// "Production → Development"; an unchanged value shows once.
+  var transition: String { changes ? "\(before ?? "Not set") → \(after)" : after }
+  /// The same for VoiceOver, without the name and the note.
+  var spoken: String { changes ? "from \(before ?? "not set") to \(after)" : "\(after), no change" }
+}
+
+/// What the card and the page of a declaration request show first: both read it, so they never say
+/// different things.
+struct DeclarationSummary: Equatable {
+  let headline: String
+  /// The change takes protection away.
+  let isWeaker: Bool
+  /// Who asks for what.
+  let sentence: String
+  /// What gets weaker, in the words of the core.
+  let weaker: [String]
+  /// The other effects, such as the loss of saved answers.
+  let effects: [String]
+  /// The environment now and after the change. The value after is never shown alone.
+  let environment: DeclarationRow?
+  let changed: [DeclarationRow]
+  let unchanged: [DeclarationRow]
+  /// "Codex says".
+  let reasonLabel: String
+  let reason: String
+
+  init(_ request: RelayDeclarationRequest, open: Bool = true) {
+    let card = request.card
+    let agent = AgentName.display(AccessText.escaped(card.agent.name))
+    let asker = card.project.isEmpty ? agent : "\(agent) in \(AccessText.escaped(card.project))"
+    weaker = request.effects.filter(\.weaker).map(\.text)
+    effects = request.effects.filter { !$0.weaker }.map(\.text)
+    isWeaker = !weaker.isEmpty
+    headline = isWeaker ? "Less protection" : card.before == nil ? "Set protection" : "Change protection"
+    sentence =
+      "\(asker) \(open ? "asks" : "asked") to change how Apassy protects \(AccessText.escaped(card.item.name))."
+    let rows = DeclarationWords.rows(card)
+    environment = rows.first { $0.label == "Environment" }
+    changed = rows.filter(\.changes)
+    unchanged = rows.filter { !$0.changes }
+    reasonLabel = "\(agent) says"
+    reason = card.reason.isEmpty ? "No reason given." : AccessText.escaped(card.reason)
+  }
 }
 
 /// The words of a declaration on the iPhone, as on the Mac.

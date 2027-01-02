@@ -9,6 +9,8 @@ struct VaultTabView: View {
     @State private var ui = VaultUI()
     /// Keep an incoming credential exchange queued until the current sheet finishes dismissal.
     @State private var presentedSheetID: String?
+    /// Moves when a request ends, so the number on the tab does not wait for a new read.
+    @State private var badgeTime = Date.now
 
     init() { R9TabBar.applyLook() }
 
@@ -25,7 +27,7 @@ struct VaultTabView: View {
                     isPresented: ui.tab == .decisions && ui.sheet == nil && presentedSheetID == nil
                         && vault.alert == nil)
             }
-            .badge(waitingCount)
+            .badge(waitingCount(at: max(badgeTime, .now)))
             Tab("Agents", image: "icon-agents", value: VaultTab.agents) {
                 AgentsView(
                     model: root.agents, questions: root.questions, companion: root.companion, showsTitle: false)
@@ -39,6 +41,11 @@ struct VaultTabView: View {
         .tint(R9.link)
         .folderPrompts()
         .environment(ui)
+        .task(id: nextRequestEnd) {
+            guard let end = nextRequestEnd else { return }
+            do { try await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow) + 0.1)) } catch { return }
+            badgeTime = .now
+        }
         .onAppear {
             if !root.isDemo { ui.libraryOptions = LibraryOptions(from: UserDefaults.standard) }
         }
@@ -169,15 +176,39 @@ struct VaultTabView: View {
         Toast.shared.show("\(description) saved in \(place).")
     }
 
+    private var session: SessionModel? {
+        if case .paired(let session) = root.companion.phase { return session }
+        return nil
+    }
+
+    private func waitingAccess(at now: Date) -> [RelayAccessRequest] {
+        guard let access = root.questions?.access else { return [] }
+        return access.requests.filter { Decisions.isWaiting($0, sent: access.isSent($0), at: now) }
+    }
+
     /// The rows of Decisions, as it lists them: a run that a question shows counts once.
-    private var waitingCount: Int {
-        var session: SessionModel?
-        if case .paired(let paired) = root.companion.phase { session = paired }
-        let now = Date()
+    private func waitingCount(at now: Date) -> Int {
+        let questions = root.questions
+        // The models do not publish which answers they sent; the end of `busy` tells it.
+        _ = (questions?.access.busy, questions?.credentials.busy, questions?.declarations.busy)
         return Decisions.badge(
-            questions: root.questions?.questions ?? [], session: session,
-            credentialRequests: root.questions?.credentials.waiting(at: now).count ?? 0,
-            declarationRequests: root.questions?.declarations.waiting(at: now).count ?? 0, now: now)
+            questions: questions?.questions ?? [], session: session, accessRequests: waitingAccess(at: now).count,
+            credentialRequests: questions?.credentials.waiting(at: now).count ?? 0,
+            declarationRequests: questions?.declarations.waiting(at: now).count ?? 0, now: now,
+            isWaiting: { questions?.isWaiting($0, at: now) ?? true })
+    }
+
+    private var nextRequestEnd: Date? {
+        let now = max(badgeTime, .now)
+        let questions = root.questions
+        let seconds =
+            waitingAccess(at: now).map { TimeInterval($0.card.expires_at) }
+            + (questions?.credentials.waiting(at: now) ?? []).map { TimeInterval($0.card.expires_at) }
+            + (questions?.declarations.waiting(at: now) ?? []).map { TimeInterval($0.card.expires_at) }
+        let rows = Decisions.waiting(questions: questions?.questions ?? [], session: session, now: now)
+        return Decisions.nextEnd(
+            seconds.map(Date.init(timeIntervalSince1970:))
+                + rows.compactMap { if case .question = $0.source { $0.deadline } else { nil } }, after: now)
     }
 
     /// A development aid of the Simulator, and of the demo in every build (screenshots), to reach

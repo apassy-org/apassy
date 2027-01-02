@@ -134,14 +134,6 @@ enum Decisions {
         }.map(\.element)
     }
 
-    /// The environment of a question: "Production", "Production?" (production only by default:
-    /// the owner can correct it), or "Development".
-    static func environment(_ items: [QuestionInfo.Item]) -> String {
-        if items.contains(where: \.unconfirmed) { return "Production?" }
-        if items.contains(where: { $0.production && !$0.unconfirmed }) { return "Production" }
-        return "Development"
-    }
-
     /// Waiting as Decisions shows it: the questions, and the runs of `session`'s Mac.
     @MainActor
     static func waiting(
@@ -156,15 +148,30 @@ enum Decisions {
 
     /// The number on the Decisions tab: the rows of Waiting (a run that a question shows counts
     /// once), the requests of the Mac, and the open credential
-    /// requests (ADR 0049) and declaration requests (ADR 0053).
+    /// requests (ADR 0049), declaration requests (ADR 0053), and access requests through the relay.
+    /// `isWaiting` leaves out a question whose answer is on its way. No filter of the list changes it.
     @MainActor
     static func badge(
-        questions: [RemoteQuestion], session: SessionModel?, credentialRequests: Int = 0,
-        declarationRequests: Int = 0, now: Date
+        questions: [RemoteQuestion], session: SessionModel?, accessRequests: Int = 0, credentialRequests: Int = 0,
+        declarationRequests: Int = 0, now: Date, isWaiting: (RemoteQuestion) -> Bool = { _ in true }
     ) -> Int {
-        waiting(questions: questions, session: session, now: now).count + (session?.accessRequests.count ?? 0)
-            + credentialRequests + declarationRequests
+        let rows = waiting(questions: questions, session: session, now: now).filter {
+            if case .question(let question) = $0.source { return isWaiting(question) }
+            return true
+        }
+        return rows.count + (session?.accessRequests.count ?? 0) + accessRequests + credentialRequests
+            + declarationRequests
     }
+
+    /// Whether the owner must still answer an access request through the relay. `sent`: this iPhone
+    /// answered it, so it waits for the Mac.
+    static func isWaiting(_ request: RelayAccessRequest, sent: Bool, at date: Date) -> Bool {
+        request.state == "open" && request.receipt == nil && !sent
+            && date.timeIntervalSince1970 < Double(request.card.expires_at)
+    }
+
+    /// When the next request ends, so that the number on the tab changes without a new read.
+    static func nextEnd(_ ends: [Date], after now: Date) -> Date? { ends.filter { $0 > now }.min() }
 
     /// Whether `question` is the same run as `run`: the asking Mac sends each waiting run to the
     /// relay too. The run IDs of two Macs can meet, so the question must come from the paired Mac.

@@ -39,7 +39,7 @@ final class TourRequests: XCTestCase {
         press(t, app.buttons["Details"], "Details", above: allowOnce(app))
         t.captureAll("R02-02-question-details", "Run question: Details open", pages: 3)
         t.tap(allowOnce(app), "Allow once with Face ID", scrolls: false)
-        t.wait(text(app, "Waiting for the Mac"))
+        t.wait(text(app, "to confirm"))
         t.capture("R02-03-sent", "Answer sent, the Mac did not confirm yet", state: "success")
         t.tap(app.buttons["Check Again"], "Check Again", scrolls: false)
         t.capture("R02-04-checked-again", "Checked again, still not confirmed", state: "success")
@@ -72,7 +72,7 @@ final class TourRequests: XCTestCase {
         let app = t.app
         t.wait(app.buttons["Allow OpenAI API"])
         press(t, app.buttons["Allow OpenAI API"], "Allow once")
-        t.wait(text(app, "Waiting for the Mac"))
+        t.wait(text(app, "to confirm"))
         t.capture("R03-01-allowed-on-card", "Allow once on the card: receipt", state: "success", audit: true)
         press(t, app.buttons["Dismiss Stripe live"], "Deny")
         t.settle(1)
@@ -106,7 +106,7 @@ final class TourRequests: XCTestCase {
         } else {
             missed(t, "Deny in the sheet")
         }
-        t.wait(text(app, "Waiting for the Mac"))
+        t.wait(text(app, "to confirm"))
         t.capture("R04-04-denied-with-comment", "Denied with a comment: sent", state: "success")
     }
 
@@ -117,8 +117,8 @@ final class TourRequests: XCTestCase {
         let app = t.app
         t.wait(app.buttons["Allow OpenAI API"])
         press(t, app.buttons["Allow Stripe live"], "Allow once")
-        t.wait(text(app, "Waiting for the Mac"))
-        t.wait(text(app, "The Mac may be offline"), 75)
+        t.wait(text(app, "to confirm"))
+        t.wait(text(app, "Not confirmed. You chose"), 75)
         t.capture("R05-01-not-confirmed", "No confirmation of the Mac after one minute", state: "error")
         guard press(t, button(app, "OpenAI API", "git status"), "OpenAI API card") else { return }
         t.wait(app.buttons["Deny with comment"])
@@ -186,11 +186,6 @@ final class TourRequests: XCTestCase {
                 "The fixture settles every approval as `allowed_once`, and no fixture offers a duration."),
             ("R07-12-more-than-four-hosts", "Access request with more than four hosts",
                 "The fixture has three hosts, the demo has one."),
-            ("R07-13-production", "Access request with a production credential",
-                "Both access fixtures have the environment `development`."),
-            ("R07-14-delete", "Access request for a delete", "Both access fixtures have the action `read`."),
-            ("R07-15-real-value", "Access request where the command gets the key",
-                "Both access fixtures have the delivery `placeholder`."),
             ("R07-16-review-on-mac", "Access request that only the Mac can review",
                 "No fixture sets `local_review_reason` or the answers without Allow once."),
             ("R07-17-not-confirmed", "Access request: sent, the Mac does not confirm",
@@ -198,6 +193,40 @@ final class TourRequests: XCTestCase {
             ("R07-18-unavailable", "Access requests cannot be read",
                 "`AccessRequestsModel.unavailable` needs a failed read of the core; no fixture fails it."),
         ] { t.blocked(id, title, reason) }
+    }
+
+    /// R07, the risks: a delete with a production key that the command gets.
+    func testR07AccessWithRisks() {
+        let t = Tour(self, flow: "R07", job: "J5", Self.decisions("access-risk"))
+        openRequests(t)
+        let app = t.app
+        let card = button(app, "Synthetic API key", "Delete live data")
+        t.wait(card, 12)
+        reveal(t, card)
+        t.capture("R07-14-delete", "Access request for a delete: the card", both: true)
+        guard press(t, card, "Access request card") else { return }
+        t.wait(app.buttons["access.deny"])
+        t.capture("R07-13-production", "Access request with a production credential", both: true, audit: true)
+        press(t, app.buttons["Details"], "Details", above: app.buttons["access.allow-once"])
+        t.captureAll("R07-15-real-value", "Access request where the command gets the key: Details open", pages: 4)
+    }
+
+    /// R01, the number on the tab: one access request through the relay, and nothing else.
+    func testR01BadgeOfOneAccessRequest() {
+        let t = Tour(self, flow: "R01", job: "J5", Self.decisions("access-only"))
+        openRequests(t)
+        t.wait(t.app.staticTexts["Waiting · 1"])
+        t.capture("R01-05-one-access-request", "One access request: the list and the tab say 1")
+        openOptions(t)
+        t.tap(t.app.buttons["Denied"], "Denied", scrolls: false)
+        t.wait(t.app.buttons["Remove filter Denied"])
+        t.capture("R01-06-filtered", "A filter hides it, and the tab still says 1")
+        t.tap(t.app.buttons["Show All"], "Show All", scrolls: false)
+        guard openAccess(t) else { return }
+        t.tap(t.app.buttons["access.deny"], "Deny", scrolls: false)
+        t.wait(t.app.staticTexts["Answered on Synthetic iPhone"])
+        t.back()
+        t.capture("R01-07-no-badge", "After the answer: the tab has no number", state: "empty")
     }
 
     /// R08: an access request denied, and its page in the history.
@@ -243,7 +272,7 @@ final class TourRequests: XCTestCase {
         var app = t.app
         let approve = app.buttons["declaration.approve"]
         t.captureAll("R11-02-declaration", "Declaration request: before and after", both: true, audit: true, pages: 3)
-        reveal(t, text(app, "Change how Apassy protects"), above: approve)
+        reveal(t, text(app, "to change how Apassy protects"), above: approve)
         t.tap(approve, "Approve Change", scrolls: false)
         t.tap(app.buttons["Cancel Face ID"], "Cancel Face ID", wait: 3, scrolls: false)
         t.capture("R11-03-check-cancelled", "Declaration request: the check was cancelled", state: "error")
@@ -263,30 +292,57 @@ final class TourRequests: XCTestCase {
         t.wait(text(app, "Denied on Synthetic iPhone"))
         t.capture("R11-07-denied", "Declaration request: denied", state: "success")
         t.blocked(
-            "R11-08-no-declaration-before", "Declaration request: the credential had no declaration",
-            "`sampleDeclarationRequest(declared: false)` exists, but no launch argument uses it.")
-        t.blocked(
             "R11-09-declaration-expired", "Declaration request: expired",
             "The fixture lives 300 s and no launch argument makes it shorter.")
+
+        t = Tour(self, flow: "R11", job: "J5", Self.decisions("declaration-new"))
+        openRequests(t)
+        guard openDeclaration(t) else { return }
+        t.captureAll(
+            "R11-08-no-declaration-before", "Declaration request: the credential had no declaration", audit: true, pages: 3)
     }
 
-    /// R12 to R14 and R20: kinds of requests and states that no launch argument reaches.
-    func testR12KindsWithoutAFixture() {
-        var t = Tour(self, flow: "R12", job: "J5", Self.decisions("list"))
-        let credential = "`sampleCredentialRequest` exists in PreviewVaultService, but no launch argument and no demo uses it."
-        t.blocked("R12-01-credential-card", "Credential request: the card", credential)
-        t.blocked("R12-02-credential-form", "Credential request: the empty fields", credential)
-        t.blocked("R12-03-credential-filled", "Credential request: the filled fields", credential)
-        t.blocked("R12-04-credential-saved", "Credential request: saved", credential)
-        t.blocked("R12-05-credential-dismissed", "Credential request: dismissed", credential)
-        t.blocked("R12-06-credential-too-short", "Credential request: a secret that is too short", credential)
+    /// R12: an agent asks for a credential: too short, saved, and dismissed.
+    func testR12CredentialRequest() {
+        var t = Tour(self, flow: "R12", job: "J5", Self.decisions("credential"))
+        openRequests(t)
+        guard openCredential(t, capturing: "R12-01-credential-card") else { return }
+        var app = t.app
+        t.captureAll("R12-02-credential-form", "Credential request: the empty fields", both: true, audit: true, pages: 2)
+        t.type("synthetic-client\n", into: app.textFields["Client ID"], "Client ID")
+        t.type("abc\n", into: app.secureTextFields["Client secret"], "Client secret")
+        t.capture("R12-06-credential-too-short", "Credential request: a secret that is too short", state: "error")
+        t.type("defgh\n", into: app.secureTextFields["Client secret"], "Client secret")
+        t.capture("R12-03-credential-filled", "Credential request: the filled fields")
+        press(t, app.buttons["credential.save"], "Save")
+        t.wait(text(app, "Saved on Synthetic iPhone"), 15)
+        t.capture("R12-04-credential-saved", "Credential request: saved", state: "success")
 
-        t = Tour(self, flow: "R13", job: "J5", Self.decisions("list"))
-        let connect = "`sampleConnectQuestion` exists in PreviewVaultService, but no launch argument uses it."
-        t.blocked("R13-01-connect-card", "Connect request: the card with its code", connect)
-        t.blocked("R13-02-connect-page", "Connect request: the page with its code", connect)
+        t = Tour(self, flow: "R12", job: "J5", Self.decisions("credential"))
+        openRequests(t)
+        guard openCredential(t) else { return }
+        app = t.app
+        t.tap(app.buttons["credential.dismiss"], "Dismiss", scrolls: false)
+        t.wait(text(app, "Dismissed on Synthetic iPhone"))
+        t.capture("R12-05-credential-dismissed", "Credential request: dismissed", state: "success")
+    }
 
-        t = Tour(self, flow: "R14", job: "J5", Self.decisions("list"))
+    /// R13: a program asks to connect to the Mac.
+    func testR13ConnectRequest() {
+        let t = Tour(self, flow: "R13", job: "J5", Self.decisions("connect"))
+        openRequests(t)
+        let card = button(t.app, "Grok Bot wants to connect")
+        t.wait(card, 12)
+        reveal(t, card)
+        t.capture("R13-01-connect-card", "Connect request: the card with its code", both: true, audit: true)
+        guard press(t, card, "Connect request card") else { return }
+        t.wait(text(t.app, "Compare the code"))
+        t.capture("R13-02-connect-page", "Connect request: the page with its code", both: true, audit: true)
+    }
+
+    /// R14 and R20: kinds of requests and states that no launch argument reaches.
+    func testR14KindsWithoutAFixture() {
+        var t = Tour(self, flow: "R14", job: "J5", Self.decisions("list"))
         let companion =
             "It needs a Mac paired on Wi-Fi with a live listener. `SessionModel.preview` has the data for Xcode previews only."
         t.blocked("R14-01-companion-run-card", "Run of the Mac on Wi-Fi: the card with Deny and Review", companion)
@@ -373,7 +429,7 @@ final class TourRequests: XCTestCase {
         t.back()
         if press(t, app.buttons["Allow Stripe live key"], "Allow once") {
             t.faceIDMatches()
-            t.wait(text(app, "Waiting for the Mac"))
+            t.wait(text(app, "to confirm"))
             t.capture("R15-09-demo-question-sent", "Demo: the run question, answered with Face ID", state: "success")
         }
     }
@@ -728,7 +784,7 @@ final class TourRequests: XCTestCase {
     }
 
     private func openAccess(_ t: Tour, capturing id: String? = nil, steps: Int = 14) -> Bool {
-        let card = button(t.app, "Synthetic API key", "Access · Read")
+        let card = button(t.app, "Synthetic API key", "Read data")
         t.wait(card, 12)
         if let id {
             reveal(t, card, steps: steps)
@@ -739,7 +795,7 @@ final class TourRequests: XCTestCase {
     }
 
     private func openDeclaration(_ t: Tour, capturing id: String? = nil, steps: Int = 14) -> Bool {
-        let card = button(t.app, "Synthetic API token", "Asks to change its declaration")
+        let card = button(t.app, "Synthetic API token", "to Development")
         t.wait(card, 12)
         if let id {
             reveal(t, card, steps: steps)
@@ -747,6 +803,17 @@ final class TourRequests: XCTestCase {
         }
         guard press(t, card, "Declaration request card", steps: steps) else { return false }
         return t.wait(t.app.navigationBars["Declaration request"])
+    }
+
+    private func openCredential(_ t: Tour, capturing id: String? = nil) -> Bool {
+        let card = button(t.app, "Synthetic OAuth client", "Asks you for this credential")
+        t.wait(card, 12)
+        if let id {
+            reveal(t, card)
+            t.capture(id, "Credential request: the card")
+        }
+        guard press(t, card, "Credential request card") else { return false }
+        return t.wait(t.app.buttons["credential.save"])
     }
 
     // MARK: Elements

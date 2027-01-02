@@ -3,13 +3,15 @@ import SwiftUI
 
 /// An access request, on the layout of the question page (`QuestionDetailView`): what it does, who
 /// gets which key for which hosts, what the agent says, and the answers at the fixed place at the
-/// bottom. The rules of "Allow once", the full folder, and the exact identities are behind a
-/// closed "Details".
+/// bottom. The full folder and the exact identities are behind a
+/// closed "Details", but what an approval covers is not.
 struct AccessRequestDetailView: View {
   let model: AccessRequestsModel
   let identity: String
   var history = false
   @Environment(\.scenePhase) private var scenePhase
+  /// The last answer that the owner chose here. Only `isSent` says that it went out.
+  @State private var chosen: AccessChoice?
   private var request: RelayAccessRequest? {
     (history ? model.history : model.requests).first { $0.id == identity }
   }
@@ -67,6 +69,7 @@ struct AccessRequestDetailView: View {
         if let receipt = r.receipt {
           outcome(receipt, card: c, at: date)
         } else if let message = model.statusText(r, at: date) {
+          if let chosen, model.isSent(r) { Text("Your answer: \(chosen.title)").font(.headline) }
           Text(verbatim: message).accessibilityIdentifier("access.answer.status")
         } else if expired {
           Text("Access expired")
@@ -129,7 +132,7 @@ struct AccessRequestDetailView: View {
     let canAllowOnce = c.valid_answers.contains(.allow_once) && model.canAllow(r)
     let ready = model.actionable(r, at: date) && model.busy == nil
     if canAllowOnce, model.busy != r.id {
-      Button { Task { await model.answer(r, choice: .allow_once) } } label: {
+      Button { answer(r, .allow_once) } label: {
         Label("Allow once with \(OwnerCheckName.current.name)", systemImage: OwnerCheckName.current.symbol)
       }
       .buttonStyle(R9PrimaryButtonStyle())
@@ -158,16 +161,21 @@ struct AccessRequestDetailView: View {
       .disabled(!ready)
       .accessibilityIdentifier("access.durations")
     }
-    Button("Deny", role: .destructive) { Task { await model.answer(r, choice: .deny) } }
-      .buttonStyle(DecisionTextButtonStyle())
+    Button("Deny", role: .destructive) { answer(r, .deny) }
+      .buttonStyle(R9SecondaryButtonStyle())
       .disabled(!model.actionable(r, at: date) && model.busy != r.id)
       .accessibilityIdentifier("access.deny")
   }
 
   private func choices(_ durations: [AccessChoice], of r: RelayAccessRequest) -> some View {
     ForEach(durations, id: \.rawValue) { duration in
-      Button(duration.title) { Task { await model.answer(r, choice: duration) } }
+      Button(duration.title) { answer(r, duration) }
     }
+  }
+
+  private func answer(_ r: RelayAccessRequest, _ choice: AccessChoice) {
+    chosen = choice
+    Task { await model.answer(r, choice: choice) }
   }
 
   /// `AccessText.escaped`: the same rules as the watch, with U+2028 and U+2029.

@@ -14,7 +14,7 @@ struct RequestParties: View {
                     DecisionTileView(tile: .credential(credential.name))
                 }
             }
-            RequestPartyRow(names: summary.hosts.isEmpty ? ["No host named"] : summary.hosts, note: summary.hostNote) {
+            RequestPartyRow(names: summary.destinations, note: summary.hostNote) {
                 DecisionTileView(tile: .symbol("globe"))
             }
         }

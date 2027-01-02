@@ -3,7 +3,6 @@ import SwiftUI
 /// The technical facts of a request, one tap away.
 struct RequestDetails: View {
     let details: [RequestSummary.Detail]
-    let remarks: [String]
     @State private var isOpen = false
 
     var body: some View {
@@ -16,7 +15,6 @@ struct RequestDetails: View {
                     }
                     .accessibilityElement(children: .combine)
                 }
-                ForEach(remarks, id: \.self) { DecisionNote(text: $0) }
             }
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 8)

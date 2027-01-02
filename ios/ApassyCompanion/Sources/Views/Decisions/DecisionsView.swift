@@ -523,10 +523,11 @@ struct DecisionsView: View {
                 let c = request.card
                 let deadline = Date(timeIntervalSince1970: TimeInterval(c.expires_at))
                 let ended = request.receipt != nil || request.state != "open" || deadline <= now
+                let waits = Decisions.isWaiting(request, sent: questions.access.isSent(request), at: now)
                 return RequestsEntry(
                     id: "access:\(request.id)", source: .access(request),
                     key: RequestKey(vaultID: request.vault_id, qid: c.qid, teamID: request.queueTeam), vaultID: request.vault_id,
-                    deadline: deadline, state: ended ? .ended : questions.access.isSent(request) ? .held : .waiting,
+                    deadline: deadline, state: ended ? .ended : waits ? .waiting : .held,
                     words: [c.item.name, c.agent.name, c.project?.label, c.asker.name, c.action, c.vault_name]
                         .compactMap { $0 })
             }
@@ -655,14 +656,7 @@ struct DecisionsView: View {
                     device: AccessText.escaped(c.asker.name),
                     deadline: ended ? nil : Date(timeIntervalSince1970: TimeInterval(c.expires_at))
                 ) {
-                    DecisionSubtitle(
-                        detail: "Access · \(c.action.map { AccessText.escaped($0).capitalized } ?? "Action not reported")",
-                        environment: AccessText.escaped(c.item.environment).capitalized)
-                        .font(.subheadline.weight(.medium))
-                    if !c.reason.isEmpty {
-                        Text(verbatim: "The agent says: \(AccessText.escaped(c.reason))")
-                            .font(.body).foregroundStyle(R9.fg).lineLimit(4)
-                    }
+                    RequestCardFacts(summary: RequestSummary(c, receipt: request.receipt))
                     if let receipt = request.receipt {
                         DecisionOutcomeLabel(
                             outcome: QuestionOutcome(
@@ -698,7 +692,7 @@ struct DecisionsView: View {
                         .font(.subheadline.weight(.medium)).foregroundStyle(R9.mut)
                     if !c.purpose.isEmpty {
                         Text(verbatim: "The agent says: \(AccessText.escaped(c.purpose))")
-                            .font(.body).foregroundStyle(R9.fg).lineLimit(4)
+                            .font(.body).foregroundStyle(R9.fg)
                     }
                     if let status = questions?.credentials.statusText(request, at: now) {
                         Text(verbatim: status).font(.subheadline).foregroundStyle(R9.fg)
@@ -712,6 +706,7 @@ struct DecisionsView: View {
     /// The values do not fit a card, so the answers are on its page.
     private func declarationCard(_ request: RelayDeclarationRequest, ended: Bool, now: Date) -> some View {
         let c = request.card
+        let summary = DeclarationSummary(request, open: !ended)
         return R9Card {
             RequestsRowLink(route: .declaration(request.id)) {
                 RequestsRowSummary(
@@ -723,10 +718,22 @@ struct DecisionsView: View {
                     device: AccessText.escaped(c.asker.name),
                     deadline: ended ? nil : Date(timeIntervalSince1970: TimeInterval(c.expires_at))
                 ) {
-                    DecisionSubtitle(
-                        detail: "Asks to change its declaration",
-                        environment: DeclarationWords.value(c.after.environment))
-                        .font(.subheadline.weight(.medium))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(verbatim: summary.headline)
+                            .font(.title3.bold()).foregroundStyle(summary.isWeaker ? R9.warn : R9.fg)
+                        if let environment = summary.environment {
+                            Text(verbatim: environment.transition)
+                                .font(.body.weight(.semibold)).foregroundStyle(R9.fg)
+                                .accessibilityLabel("Environment, \(environment.spoken)")
+                            if let note = environment.note {
+                                Text(verbatim: note).font(.footnote).foregroundStyle(R9.mut)
+                            }
+                        }
+                    }
+                    Text(verbatim: "\(summary.reasonLabel): \(summary.reason)").font(.body).foregroundStyle(R9.fg)
+                    ForEach(summary.effects, id: \.self) { effect in
+                        Text(verbatim: effect).font(.subheadline).foregroundStyle(R9.fg)
+                    }
                     if let status = questions?.declarations.statusText(request, at: now) {
                         Text(verbatim: status).font(.subheadline).foregroundStyle(R9.fg)
                     }
@@ -759,12 +766,15 @@ struct DecisionsView: View {
     private func waitingRows(now: Date) -> [WaitingDecision] {
         let receipts = questions?.receiptQuestions ?? []
         let receiptIDs = Set(receipts.map(\.requestIdentity))
+        // With the answered questions: the run of one of them must not come back as a card of its own.
         var rows = Decisions.waiting(
-            questions: (questions?.questions ?? []).filter { !receiptIDs.contains($0.requestIdentity) },
-            session: session, namesVaults: questions?.namesVaults ?? false, now: now)
+            questions: questions?.questions ?? [], session: session, namesVaults: questions?.namesVaults ?? false,
+            now: now)
         rows.removeAll { decision in
-            if case .run(let run) = decision.source { return heldRuns[run.id] != nil }
-            return false
+            switch decision.source {
+            case .question(let question): receiptIDs.contains(question.requestIdentity)
+            case .run(let run): heldRuns[run.id] != nil
+            }
         }
         rows += receipts.map { question in
             WaitingDecision(source: .question(question),

@@ -384,7 +384,7 @@ struct QuestionsModelTests {
         #expect(sent[0].signature == Data("signature".utf8))
         #expect(fixture.model.delivery(for: question) == .sent(.approveAsDevelopment))
         #expect(fixture.model.deliveryText(for: fixture.model.questions[0])
-            == QuestionsModel.sentText)
+            == QuestionsModel.sentText(.approveAsDevelopment, mac: question.askerName))
     }
 
     @Test("a production request asks for Face ID at each answer; a development one may use the window")
@@ -612,15 +612,15 @@ struct QuestionsModelTests {
         let fixture = Fixture(now: { time })
         let question = await fixture.withQuestion()
         await fixture.model.send(AnswerBar.make(for: question.card!).deny, for: question)
-        #expect(fixture.model.outcome(for: question)?.text == QuestionsModel.sentText)
+        #expect(fixture.model.outcome(for: question)?.text == "Denied · Waiting for MacBook Pro to confirm")
         #expect(fixture.model.waitingCount == 0)
         time = time.addingTimeInterval(61)
-        #expect(fixture.model.outcome(for: question) == QuestionOutcome(text: QuestionsModel.unconfirmedText, tone: .neutral))
+        #expect(fixture.model.outcome(for: question) == QuestionOutcome(text: "Not confirmed. You chose: Deny. Check on MacBook Pro.", tone: .neutral))
         #expect(fixture.model.needsConfirmation(for: question))
         time = time.addingTimeInterval(301)
-        #expect(fixture.model.outcome(for: question)?.text == QuestionsModel.unconfirmedText)
+        #expect(fixture.model.outcome(for: question)?.text == "Not confirmed. You chose: Deny. Check on MacBook Pro.")
         await fixture.model.refresh()
-        #expect(fixture.model.outcome(for: fixture.model.questions[0])?.text == QuestionsModel.unconfirmedText)
+        #expect(fixture.model.outcome(for: fixture.model.questions[0])?.text == "Not confirmed. You chose: Deny. Check on MacBook Pro.")
         #expect(fixture.model.delivery(for: question) == .sent(.deny))
     }
 
@@ -795,8 +795,19 @@ struct QuestionsModelTests {
         attempted.answered = .approveOnce
         await fixture.service.setQuestions(enabled: true, questions: [attempted])
         await fixture.model.refresh()
-        #expect(fixture.model.deliveryText(for: attempted) == QuestionsModel.unconfirmedText)
-        #expect(fixture.model.outcome(for: attempted) == QuestionOutcome(text: QuestionsModel.unconfirmedText, tone: .neutral))
+        let unconfirmed = "Not confirmed. You chose: Allow once. Check on MacBook Pro."
+        #expect(fixture.model.deliveryText(for: attempted) == unconfirmed)
+        #expect(fixture.model.outcome(for: attempted) == QuestionOutcome(text: unconfirmed, tone: .neutral))
+    }
+
+    @Test("a receipt names the answer, and never an execution", arguments: [
+        (AnswerKind.approve, "Allowed once"), (.approveAsDevelopment, "Allowed as development"),
+        (.approveAsProduction, "Allowed as production"), (.deny, "Denied"),
+        (.denyWithComment, "Denied with comment"), (.allowConnect, "Allowed"),
+    ])
+    func receiptNamesTheAnswer(answer: AnswerKind, words: String) {
+        #expect(QuestionsModel.sentText(answer, mac: "Mac mini") == "\(words) · Waiting for Mac mini to confirm")
+        #expect(QuestionsModel.unconfirmedText(answer, mac: "Mac mini").hasPrefix("Not confirmed. You chose: "))
     }
 
     @Test("history is only available metadata, clears locally, and disappears on leave")
@@ -1317,7 +1328,7 @@ struct QuestionsModelTests {
 
         await fixture.model.send(AnswerBar.make(for: question.card!).deny, for: fixture.model.questions[0])
         #expect(fixture.model.outcome(for: fixture.model.questions[0])
-            == QuestionOutcome(text: QuestionsModel.sentText, tone: .neutral))
+            == QuestionOutcome(text: QuestionsModel.sentText(.deny, mac: question.askerName), tone: .neutral))
 
         await fixture.service.settleQuestion(qid: question.qid, by: "Mac mini")
         await fixture.model.refresh()

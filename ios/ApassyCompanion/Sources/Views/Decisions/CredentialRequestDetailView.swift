@@ -123,25 +123,27 @@ struct CredentialRequestDetailView: View {
   /// The answers: Save asks for Face ID, Dismiss sends no value.
   @ViewBuilder
   private func actions(_ r: RelayCredentialRequest, at date: Date) -> some View {
-    if model.busy == r.id {
-      Button("Cancel Face ID") { model.cancel(clear: false) }
-        .buttonStyle(R9SecondaryButtonStyle())
-    } else {
-      if !model.canSign(r) {
-        DecisionNote(
-          text: "Save needs Face ID and this iPhone's answer key. Paste it on \(escaped(r.card.asker.name)), or dismiss.")
-      }
-      Button { Task { await model.save(r) } } label: {
-        Label("Save", systemImage: OwnerCheckName.current.symbol)
-      }
-      .buttonStyle(R9PrimaryButtonStyle())
-      .disabled(!model.canSave(r, at: date))
-      .accessibilityIdentifier("credential.save")
+    if model.busy != r.id, !model.canSign(r) {
+      DecisionNote(
+        text: "Save needs Face ID and this iPhone's answer key. Paste it on \(escaped(r.card.asker.name)), or dismiss.")
     }
-    Button("Dismiss", role: .destructive) { Task { await model.dismiss(r) } }
-      .buttonStyle(DecisionTextButtonStyle())
-      .disabled(!model.actionable(r, at: date) && model.busy != r.id)
-      .accessibilityIdentifier("credential.dismiss")
+    DecisionButtonRow {
+      Button("Dismiss", role: .destructive) { Task { await model.dismiss(r) } }
+        .buttonStyle(R9SecondaryButtonStyle())
+        .disabled(!model.actionable(r, at: date) && model.busy != r.id)
+        .accessibilityIdentifier("credential.dismiss")
+      if model.busy == r.id {
+        Button("Cancel Face ID") { model.cancel(clear: false) }
+          .buttonStyle(R9SecondaryButtonStyle())
+      } else {
+        Button { Task { await model.save(r) } } label: {
+          Label("Save", systemImage: OwnerCheckName.current.symbol)
+        }
+        .buttonStyle(R9PrimaryButtonStyle())
+        .disabled(!model.canSave(r, at: date))
+        .accessibilityIdentifier("credential.save")
+      }
+    }
   }
 
   /// `AccessText.escaped`: control, format, and separator characters shown, not obeyed.

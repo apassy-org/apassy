@@ -96,6 +96,24 @@ import SwiftUI
             ]
         }
 
+        /// `request` as a delete with a production key that the process gets.
+        static func riskAccess(_ request: RelayAccessRequest) -> RelayAccessRequest {
+            let c = request.card
+            let card = RelayAccessCard(
+                vault_id: c.vault_id, team_id: c.team_id, qid: c.qid, key_id: c.key_id, to: c.to,
+                request_id: c.request_id, asker: c.asker, vault_name: c.vault_name, agent: c.agent,
+                item: .init(
+                    local_id: c.item.local_id, uuid: c.item.uuid, revision: c.item.revision, name: c.item.name,
+                    environment: "production", delivery: "real_value", binding_name: c.item.binding_name),
+                project: c.project, cwd: c.cwd, action: "delete", hosts: c.hosts, scope_source: c.scope_source,
+                reason: "Delete the synthetic test orders.", policy_digest: c.policy_digest,
+                created_at: c.created_at, expires_at: c.expires_at, valid_answers: c.valid_answers,
+                local_review_reason: nil)
+            return RelayAccessRequest(
+                vault_id: request.vault_id, card: card, digest: request.digest, state: request.state,
+                receipt: request.receipt, answer_key: request.answer_key)
+        }
+
         /// The second vault of `-ApassyPreviewDecisions vaults`.
         static let workVault = (id: "8e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b", name: "Work", team: "t_wq3k7m2p5x")
         /// The locked vault of `-ApassyPreviewDecisions locked`.
@@ -132,7 +150,10 @@ import SwiftUI
             /// opens the newest as a notification would; `vaults` adds a second vault, "Work", with
             /// its own questions team, as a core that keeps every unlocked vault lists it; `locked`
             /// adds a third vault on this iPhone too, "Family", whose questions are not open: its row
-            /// has Unlock, and the passphrase of the preview opens it. The vault itself opens beside
+            /// has Unlock, and the passphrase of the preview opens it. `access` and `access-expiry`,
+            /// `access-risk` (production, a delete, and the process gets the real value),
+            /// `declaration`, `declaration-new` (no declaration before), `credential`, and `connect`
+            /// add one request of that kind; `access-only` has nothing but one access request. The vault itself opens beside
             /// "Personal" from the vault picker, with items of its own under the same IDs.
             func decisionsPreviewSeed(_ model: QuestionsModel?) -> some View {
                 modifier(DecisionsPreviewSeed(model: model))
@@ -174,13 +195,30 @@ import SwiftUI
                         await service.setAccessRequests([PreviewVaultService.sampleAccessRequest(
                             answerKey:try? signers?.joinKey(team:"t_7k2m5q4x3c"),expiresIn:mode == "access-expiry" ? 5 : 300)])
                     }
-                    if mode == "declaration" {
-                        await service.setDeclarationRequests([PreviewVaultService.sampleDeclarationRequest(
+                    if mode == "access-only" || mode == "access-risk" {
+                        let sample = PreviewVaultService.sampleAccessRequest(
+                            answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"))
+                        await service.setAccessRequests([
+                            mode == "access-risk" ? DecisionsPreview.riskAccess(sample) : sample
+                        ])
+                    }
+                    if mode == "credential" {
+                        await service.setCredentialRequests([PreviewVaultService.sampleCredentialRequest(
                             answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"))])
                     }
+                    if mode == "declaration" || mode == "declaration-new" {
+                        await service.setDeclarationRequests([PreviewVaultService.sampleDeclarationRequest(
+                            answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"),
+                            declared: mode == "declaration")])
+                    }
+                    let isQuiet = mode == "history" || mode == "access-only"
                     await service.setQuestionsReportVaultScope(true)
                     await service.setQuestions(
-                        enabled: true, questions: mode == "history" ? [] : DecisionsPreview.questions(),
+                        enabled: true,
+                        questions: isQuiet
+                            ? []
+                            : DecisionsPreview.questions()
+                                + (mode == "connect" ? [PreviewVaultService.sampleConnectQuestion()] : []),
                         answerKey: try? signers?.joinKey(team: "t_7k2m5q4x3c"))
                     if mode == "vaults" || mode == "locked" {
                         let work = DecisionsPreview.workVault
@@ -198,7 +236,7 @@ import SwiftUI
                         await vault?.refreshInfo()
                     }
                     if let info = try? await service.info(), let id = info.selected {
-                        let fixtures = DecisionsPreview.history(vaultID: id, waiting: mode != "history")
+                        let fixtures = DecisionsPreview.history(vaultID: id, waiting: !isQuiet)
                         await service.setRequestHistory([RequestHistoryVault(
                             vaultID: id, vaultName: "Personal", availability: .available, entries: fixtures)])
                     }
