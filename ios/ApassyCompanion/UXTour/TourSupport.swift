@@ -87,8 +87,8 @@ final class Tour {
     @discardableResult
     func tap(_ element: XCUIElement, _ name: String, wait: TimeInterval = 6, scrolls: Bool = true) -> Bool {
         guard element.waitForExistence(timeout: wait) || scrolls else { return miss(name) }
-        if !app.canTap(element), scrolls {
-            app.stepDown(to: element, steps: 6)
+        if !isClear(element), scrolls {
+            scroll(to: element)
             path.append("scroll")
         }
         guard element.exists, app.canTap(element) else { return miss(name) }
@@ -106,14 +106,22 @@ final class Tour {
         return tap(exact.waitForExistence(timeout: wait) ? exact : app.row(name), name, wait: 1, scrolls: scrolls)
     }
 
-    /// Type into a field. The field gets one tap for the focus.
+    /// Type into a field. The field gets one tap for the focus, unless it has the keyboard already.
     @discardableResult
     func type(_ text: String, into field: XCUIElement, _ name: String) -> Bool {
-        guard tap(field, name) else { return false }
+        let focused = field.waitForExistence(timeout: 6) && field.value(forKey: "hasKeyboardFocus") as? Bool == true
+        guard focused || tap(field, name) else { return false }
         field.typeText(text)
         typed += 1
         settle(0.3)
         return true
+    }
+
+    /// A long press, a swipe, or a pull that a suite made itself: it costs the owner as much as a tap.
+    func gesture(_ name: String) {
+        taps += 1
+        path.append(name)
+        settle()
     }
 
     func back() {
@@ -121,6 +129,27 @@ final class Tour {
         taps += 1
         path.append("Back")
         settle()
+    }
+
+    /// Whether a tap reaches the element. A row under the glass of the tab bar counts as hittable, but
+    /// the bar takes its tap.
+    private func isClear(_ element: XCUIElement) -> Bool {
+        guard app.canTap(element) else { return false }
+        let bar = app.tabBars.firstMatch
+        guard bar.exists, element.frame.midY >= bar.frame.minY else { return true }
+        return !bar.isHittable || bar.buttons[element.label].exists
+    }
+
+    /// Go down in short steps until the element can be tapped. Above an open keyboard only: a drag on the
+    /// keyboard would type.
+    private func scroll(to element: XCUIElement) {
+        let keyboard = app.keyboards.firstMatch.exists
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: keyboard ? 0.48 : 0.70))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: keyboard ? 0.22 : 0.28))
+        for _ in 0..<(keyboard ? 10 : 6) {
+            if isClear(element) { return }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.1)
+        }
     }
 
     /// Wait for something without a check. False when it does not come.
