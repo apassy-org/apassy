@@ -73,7 +73,8 @@ PYTHON
 }
 
 # The tests of each part. Neighbours in the order of Xcode stay together, so a test that must be last
-# stays last. UXTour/selection.txt with test names (one on a line) narrows the tour to them.
+# stays last. UXTour/selection.txt (one name on a line) narrows the run to test names of the tour, and
+# adds whole classes of the release UI tests, such as RequestsUITests.
 #   parts             # the matrix for GitHub Actions: [{"suite": …, "part": "1/2"}, …]
 #   parts Suite 1/2   # the test names of one part
 parts() {
@@ -88,18 +89,21 @@ file = folder / "selection.txt"
 lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
 selected = {name for line in lines if (name := line.split("#")[0].strip())}
 current, suites, known = None, {}, set()
-for source in sorted(folder.glob("*.swift")):
+for source in sorted(folder.glob("*.swift")) + sorted((folder.parent / "UITests").glob("*.swift")):
+    is_tour = source.parent == folder
     for line in source.read_text(encoding="utf-8").splitlines():
         if match := re.match(r"(?:@?\w+ )*(?:class|extension|struct|enum) (\w+)", line):
             current = match[1]
         elif match := re.match(r"\s+func (test\w*)\(\)", line):
-            known.add(match[1])
-            if current != "TourSmoke" and (not selected or match[1] in selected):
+            known.add(match[1] if is_tour else current)
+            if current != "TourSmoke" and (
+                (not selected or match[1] in selected) if is_tour else current in selected
+            ):
                 suites.setdefault(current, []).append(match[1])
 if unknown := selected - known:
     sys.exit(f"ux-tour: unknown tests in selection.txt: {sorted(unknown)}")
 # A job of more tests could reach its time limit and lose its evidence.
-size = 13 if not selected else 7
+size = 13 if not selected else 8
 count = {suite: -(-len(tests) // size) for suite, tests in suites.items()}
 if len(sys.argv) == 2:
     print(json.dumps([{"suite": s, "part": f"{i + 1}/{n}"} for s, n in count.items() for i in range(n)]))

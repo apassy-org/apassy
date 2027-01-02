@@ -1,21 +1,30 @@
 # The tests of this run; without this file the whole tour runs.
-# Second baseline run: what the robot or the Simulator stopped in the first one. The app is unchanged.
-testC07DeleteTheOnlyCopy
-testC13SyncState
-testC14SaveToICloudDrive
-testC18ConnectAccount
-testC20SettingsOfTheDemo
-testI10VaultAndFolderOfANewItem
-testI17MoveInAVault
-testI26ShareItem
+# Iteration 1: requests, the two key copies, and the release tests of requests.
+
+testR01BadgeOfOneAccessRequest
 testR01WaitingAndHistory
+testR02AllowAProductionRead
 testR03AnswerOnTheCard
+testR04DenyWithComment
+testR05TimeRunsOut
+testR06RiskRequests
+testR07AccessWithRisks
+testR07AllowAccessOnce
+testR08DenyAccess
+testR09AccessExpires
+testR11DeclarationRequest
+testR12CredentialRequest
+testR13ConnectRequest
+testR14KindsWithoutAFixture
+testR15DemoWithFaceID
 testR16FilterSearchAndClear
-testR32AgentAccessInSettings
-testS02CreateAVault
-testS03SaveTheNewVaultToICloudDrive
-testS08JoinTheConnectAccount
-testS14UnlockWithFaceID
-testS16Demo
-testS16DemoFromSettings
-testV13EmptyVault
+testR17SeveralVaults
+testR18EmptyAndNotConnected
+testR22HistoryDetails
+testR99NotificationsAreOff
+testV03CopyPasswordFromLibrary
+testV04CopyCodeFromLibrary
+RequestsUITests
+DesignScenesUITests
+testR40LargestTextRequests
+testR41LargestTextDeclarationAndAgents
