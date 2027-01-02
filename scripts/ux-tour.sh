@@ -3,7 +3,7 @@
 # screen in an iPhone Simulator, with synthetic data only. It proves no release; ci-ios-app.sh does.
 #
 #   scripts/ux-tour.sh build          # the app and the tour, into $RUNNER_TEMP/ux-tour-build.tar
-#   scripts/ux-tour.sh run Suite...   # run tour suites; evidence in $RUNNER_TEMP/ux-evidence
+#   scripts/ux-tour.sh run Suite 1/2  # run one part of a suite; evidence in $RUNNER_TEMP/ux-evidence
 #
 # On a disposable GitHub runner only: build writes a throwaway project into the checkout.
 set -euo pipefail
@@ -72,9 +72,34 @@ PYTHON
 }
 
 run() {
-    local simulator suite selection=() status=0
+    local simulator test selection=() status=0
     tar -xpf "$work/ux-tour-build.tar" -C "$work"
-    for suite in "$@"; do selection+=("-only-testing:ApassyCompanionUITests/$suite"); done
+    # The tests of a part are neighbours in the order of Xcode, so a test that must be last stays last.
+    while IFS= read -r test; do
+        selection+=("-only-testing:ApassyCompanionUITests/$1/$test")
+    done < <(python3 -I - "$app/UXTour" "$1" "$2" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+
+folder, suite, (part, parts) = sys.argv[1], sys.argv[2], map(int, sys.argv[3].split("/"))
+current, tests = None, []
+for source in sorted(Path(folder).glob("*.swift")):
+    for line in source.read_text(encoding="utf-8").splitlines():
+        if match := re.match(r"(?:@?\w+ )*(?:class|extension|struct|enum) (\w+)", line):
+            current = match[1]
+        elif (match := re.match(r"\s+func (test\w*)\(\)", line)) and current == suite:
+            tests.append(match[1])
+tests.sort()
+chosen = tests[len(tests) * (part - 1) // parts : len(tests) * part // parts]
+print(f"ux-tour: {suite} {part}/{parts}: {len(chosen)} of {len(tests)} tests", file=sys.stderr)
+print("\n".join(chosen))
+PYTHON
+    )
+    if [ "${#selection[@]}" -eq 0 ]; then
+        echo "ux-tour: no tests in $1 $2" >&2
+        return 1
+    fi
     simulator=$(pick_simulator)
     xcrun simctl bootstatus "$simulator" -b
     xcrun simctl status_bar "$simulator" override --time 09:41 --batteryState charged --batteryLevel 100 \
@@ -86,7 +111,7 @@ run() {
         -maximum-test-execution-time-allowance 600 \
         -resultBundlePath "$work/ux.xcresult" "${selection[@]}" || status=$?
     mkdir -p "$work/ux-evidence"
-    xcrun xcresulttool get test-results tests --path "$work/ux.xcresult" --compact >"$work/ux-evidence/tests-$1.json"
+    xcrun xcresulttool get test-results tests --path "$work/ux.xcresult" --compact >"$work/ux-evidence/tests-$1-${2%/*}.json"
     xcrun xcresulttool export attachments --path "$work/ux.xcresult" --output-path "$work/ux-attachments"
     python3 -I - "$work/ux-attachments" "$work/ux-evidence" <<'PYTHON'
 import json
@@ -116,7 +141,7 @@ run)
     run "$@"
     ;;
 *)
-    echo "usage: scripts/ux-tour.sh build | run Suite..." >&2
+    echo "usage: scripts/ux-tour.sh build | run Suite 1/2" >&2
     exit 2
     ;;
 esac

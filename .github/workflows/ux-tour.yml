@@ -50,7 +50,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [TourStart, TourVault, TourVaultItems, TourItems, TourRequests, TourSettings]
+        # Short jobs: a job that reaches its limit loses its evidence.
+        include:
+          - { suite: TourStart, part: 1/2 }
+          - { suite: TourStart, part: 2/2 }
+          - { suite: TourVault, part: 1/2 }
+          - { suite: TourVault, part: 2/2 }
+          - { suite: TourVaultItems, part: 1/2 }
+          - { suite: TourVaultItems, part: 2/2 }
+          - { suite: TourItems, part: 1/2 }
+          - { suite: TourItems, part: 2/2 }
+          - { suite: TourRequests, part: 1/2 }
+          - { suite: TourRequests, part: 2/2 }
+          - { suite: TourSettings, part: 1/2 }
+          - { suite: TourSettings, part: 2/2 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,11 +73,11 @@ jobs:
           name: ux-tour-build
           path: ${{ runner.temp }}
       - name: Walk the app
-        run: bash scripts/ux-tour.sh run ${{ matrix.suite }}
+        run: bash scripts/ux-tour.sh run ${{ matrix.suite }} ${{ matrix.part }}
       - name: Keep the evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ux-evidence-${{ matrix.suite }}
+          name: ux-evidence-${{ matrix.suite }}-${{ strategy.job-index }}
           path: ${{ runner.temp }}/ux-evidence/
           retention-days: 7
