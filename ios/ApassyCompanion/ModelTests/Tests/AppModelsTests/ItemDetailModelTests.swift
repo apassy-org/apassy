@@ -151,6 +151,28 @@ struct ItemDetailModelTests {
         #expect(vault.item(100) == nil)
     }
 
+    @Test("the delete question names the reach, the other people, and the loss")
+    func deleteQuestion() async {
+        let (detail, vault) = await makeDetail()
+        #expect(detail.offersDelete)
+        let onlyCopy = vault.vault?.isOnlyCopy == true
+        let text = detail.deleteMessage(others: 3)
+        #expect(
+            text.hasPrefix(
+                onlyCopy
+                    ? "This deletes it from the only copy of the vault that Apassy knows."
+                    : "This deletes it on all devices with this vault, at their next sync."))
+        #expect(text.contains("3 other people with this vault lose it too."))
+        #expect(text.hasSuffix("There is no undo. To keep it, archive it instead."))
+        #expect(detail.deleteMessage(others: 1).contains("1 other person with this vault loses it too."))
+        #expect(!detail.deleteMessage(others: 0).contains("people"))
+        #expect(detail.deleteMessage(others: nil).contains("Other people with this vault, if any") == !onlyCopy)
+        #expect(!text.contains("passkey"))
+
+        await detail.setArchived(true)
+        #expect(detail.deleteMessage(others: 0).hasSuffix("To keep it, leave it in the archive."))
+    }
+
     @Test("a favorite is toggled from the item")
     func favorite() async {
         let (detail, _) = await makeDetail()

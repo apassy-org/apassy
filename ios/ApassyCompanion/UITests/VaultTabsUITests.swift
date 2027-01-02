@@ -329,6 +329,67 @@ final class VaultTabsUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
     }
 
+    /// A weaker environment and the end of "Always ask me" say their effect before the owner check,
+    /// and Cancel leaves the choice as it was.
+    func testWeakerAgentOptionsSayTheirEffectFirst() {
+        let app = launch(["-ApassyOpen", "item:101"])
+        XCTAssertTrue(app.itemHeader("Stripe live key").waitForExistence(timeout: 15))
+        let access = app.row("Agent access")
+        app.scroll(to: access)
+        access.tap()
+        let environment = app.button(containing: "Environment")
+        XCTAssertTrue(environment.waitForExistence(timeout: 5))
+        app.scroll(to: environment)
+        environment.tap()
+        let development = app.buttons["Development"]
+        XCTAssertTrue(development.waitForExistence(timeout: 5))
+        development.tap()
+        let weaker = app.alerts["Mark “Stripe live key” as development?"]
+        XCTAssertTrue(weaker.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            weaker.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "without asking you")).firstMatch.exists)
+        XCTAssertFalse(app.secureTextFields["Passphrase"].exists, "The effect comes before the owner check")
+        weaker.buttons["Cancel"].tap()
+        XCTAssertTrue(weaker.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.secureTextFields["Passphrase"].exists)
+        XCTAssertTrue(app.button(containing: "Environment", "Production").exists)
+
+        let always = app.switches["Always ask me"]
+        app.scroll(to: always)
+        let knob = always.switches.firstMatch
+        (knob.exists ? knob : always).tap()
+        XCTAssertTrue(always.waitForValue("1"))
+        (knob.exists ? knob : always).tap()
+        let off = app.alerts["Turn off “Always ask me” for “Stripe live key”?"]
+        XCTAssertTrue(off.waitForExistence(timeout: 5))
+        off.buttons["Turn off"].tap()
+        XCTAssertTrue(app.secureTextFields["Passphrase"].waitForExistence(timeout: 5), "Then the owner check")
+    }
+
+    /// A login with a passkey and no password has one deletion, which names the passkey.
+    func testAPasskeyOnlyLoginHasOneDeletion() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApassyDemo", "YES", "-ApassyOpen", "vault"] + XCUIApplication.libraryDefaults
+        app.launch()
+        let row = app.row("Demo passkey")
+        XCTAssertTrue(row.waitForExistence(timeout: 20))
+        app.scroll(to: row)
+        row.tap()
+        XCTAssertTrue(app.navigationBars["Item details"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons["More"].tap()
+        let delete = app.buttons["Delete login"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Delete"].exists)
+        delete.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "the passkey")).firstMatch.exists)
+        alert.buttons["Cancel"].tap()
+        XCTAssertTrue(app.navigationBars["Item details"].exists)
+    }
+
     func testVaultRootShowsCredentialsAndOrganization() {
         let app = launch(["-ApassyOpen", "vault"])
         XCTAssertTrue(app.navigationBars["Personal"].waitForExistence(timeout: 15))
@@ -506,34 +567,81 @@ final class AgentsUITests: XCTestCase {
             .tap()
         XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
         openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
-        let remove = app.buttons["Remove Only: Deploy key"]
+        let remove = app.buttons["Remove access: Deploy key"]
         XCTAssertTrue(remove.waitForExistence(timeout: 5))
         for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
         remove.tap()
-        let confirm = app.alerts.firstMatch.buttons["Remove"]
+        let confirm = app.alerts.firstMatch.buttons["Remove access"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
-        XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Access removed on MacBook Pro."].waitForExistence(timeout: 10))
     }
 
-    /// From the list of Macs to the page of one Mac, and to one of its agents, by name.
+    /// From the list to an agent, by name.
     private func openAgent(_ app: XCUIApplication, mac: String, agent name: String) {
-        let macRow = currentMac(app, mac)
-        XCTAssertTrue(macRow.waitForExistence(timeout: 15))
-        for _ in 0..<4 where !macRow.isHittable { app.swipeUp() }
-        macRow.tap()
-        XCTAssertTrue(app.navigationBars[mac].waitForExistence(timeout: 5))
-        // The numbers of the report come first: a feed of v2 has the median too.
-        XCTAssertTrue(app.anything(containing: "Your median answer time").waitForExistence(timeout: 5))
         let agent = app.row("\(name), \(mac)")
-        XCTAssertTrue(agent.waitForExistence(timeout: 5))
-        for _ in 0..<6 where !agent.isHittable { app.swipeUp() }
+        XCTAssertTrue(agent.waitForExistence(timeout: 15))
+        bringUp(app, agent)
         agent.tap()
+        XCTAssertTrue(app.navigationBars[name].waitForExistence(timeout: 5))
     }
 
-    /// With the synthetic feeds of two Macs and two vaults, Agents lists the Macs by vault, each with its
-    /// own report. A Mac opens its decisions and its agents, and an agent opens its page with its use and
-    /// its exceptions.
+    /// Scroll until `element` is above the tab bar, which takes the taps of what is under it.
+    private func bringUp(_ app: XCUIApplication, _ element: XCUIElement) {
+        for _ in 0..<6 {
+            if element.exists, element.isHittable, element.frame.midY < app.frame.height * 0.82 { return }
+            app.swipeUp()
+        }
+    }
+
+    /// The question of a rule of `agent` on the Mac mini.
+    private func question(_ app: XCUIApplication, agent: String, action: String) -> XCUIElement {
+        openAgent(app, mac: "Mac mini", agent: agent)
+        let button = app.buttons[action]
+        bringUp(app, button)
+        button.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        return alert
+    }
+
+    private func says(_ alert: XCUIElement, _ text: String) -> Bool {
+        alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch.exists
+    }
+
+    /// "Never" and "Always ask" have their own action and effect, and Cancel keeps the rule.
+    func testTheRulesSayWhatTheirRemovalAllows() {
+        let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
+        let never = question(app, agent: "Codex", action: "Lift block: Stripe live key")
+        XCTAssertTrue(never.label.contains("Lift the block on Stripe live key"))
+        XCTAssertTrue(says(never, "Apassy may allow a use without asking you"))
+        XCTAssertTrue(never.buttons["Lift block"].exists)
+        never.buttons["Cancel"].tap()
+        XCTAssertTrue(never.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Lift block: Stripe live key"].exists)
+        app.goBack()
+
+        let asks = question(app, agent: "Claude Code", action: "Stop asking every time: Production Postgres")
+        XCTAssertTrue(says(asks, "without asking you each time"))
+        XCTAssertTrue(asks.buttons["Stop asking every time"].exists)
+        asks.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["Stop asking every time: Production Postgres"].waitForExistence(timeout: 5))
+    }
+
+    /// The numbers of a Mac are one tap from the list, and its page lists its agents too.
+    func testTheReportOfAMacKeepsItsNumbers() {
+        let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
+        let report = currentMac(app, "Mac mini")
+        XCTAssertTrue(report.waitForExistence(timeout: 15))
+        bringUp(app, report)
+        report.tap()
+        XCTAssertTrue(app.navigationBars["Mac mini"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.anything(containing: "Your median answer time").waitForExistence(timeout: 5))
+        XCTAssertTrue(app.row("Claude Code, Mac mini").exists)
+    }
+
+    /// With the synthetic feeds of two Macs and two vaults, Agents starts with the agents of each Mac,
+    /// and an agent opens its page with what it can use, its rules, and its use.
     func testAgentsListOpensAnAgent() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
         XCTAssertTrue(currentMac(app, "Mac mini").waitForExistence(timeout: 15))
@@ -542,32 +650,33 @@ final class AgentsUITests: XCTestCase {
         let outdated = app.button(containing: "MacBook Pro", "Outdated")
         XCTAssertTrue(outdated.exists)
         XCTAssertFalse(outdated.label.contains("automatic"), "An old report shows no current counts")
-        XCTAssertFalse(app.row("Claude Code").exists, "The agents are on the page of their Mac")
+        XCTAssertTrue(app.row("Claude Code, Mac mini").isHittable, "An agent shows before any scroll")
+        XCTAssertTrue(app.button(containing: "Codex, Mac mini", "All credentials except 1").exists)
         XCTAssertFalse(app.staticTexts["Agents run on your Mac"].exists)
         keepScreenshot(app, "agents-macs")
 
         openAgent(app, mac: "Mac mini", agent: "Claude Code")
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["On Mac mini · Personal"].exists)
-        XCTAssertTrue(app.staticTexts["Sees"].exists)
-        XCTAssertTrue(app.staticTexts["Exceptions"].exists)
+        XCTAssertTrue(app.staticTexts["Can access"].exists)
+        XCTAssertTrue(app.staticTexts["Rules"].exists)
         let exception = app.staticTexts["Always ask: Production Postgres"]
         for _ in 0..<6 where !exception.isHittable { app.swipeUp() }
         XCTAssertTrue(exception.exists)
-        XCTAssertTrue(app.buttons["Remove Always ask: Production Postgres"].exists)
+        XCTAssertTrue(app.buttons["Stop asking every time: Production Postgres"].exists)
         for _ in 0..<5 where !app.staticTexts["Deploys only from the main branch."].isHittable {
             app.swipeUp()
         }
         XCTAssertTrue(app.staticTexts["Deploys only from the main branch."].exists)
     }
 
-    /// "Remove" asks first, naming the agent, the credential, and the Mac; an "only" item needs no
+    /// "Remove access" asks first, naming the agent, the credential, and the Mac; an "only" item needs no
     /// Face ID, and the row says where it was removed.
     func testRemovingAnExceptionAsksFirst() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "list"])
         openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 5))
-        let remove = app.buttons["Remove Only: Deploy key"]
+        let remove = app.buttons["Remove access: Deploy key"]
         for _ in 0..<6 where !(remove.exists && remove.isHittable) { app.swipeUp() }
         remove.tap()
         let alert = app.alerts.firstMatch
@@ -575,28 +684,28 @@ final class AgentsUITests: XCTestCase {
         XCTAssertTrue(alert.label.contains("Claude Code"))
         XCTAssertTrue(alert.label.contains("Deploy key"))
         XCTAssertTrue(alert.label.contains("MacBook Pro"))
-        alert.buttons["Remove"].tap()
-        XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons["Remove Only: Deploy key"].exists)
+        alert.buttons["Remove access"].tap()
+        XCTAssertTrue(app.staticTexts["Access removed on MacBook Pro."].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Remove access: Deploy key"].exists)
     }
 
-    /// On a vault that is not selected, whose feed came after its keys were read, "Remove" shows
+    /// On a vault that is not selected, whose feed came after its keys were read, the action shows
     /// when its passphrase is behind Face ID (the preview passphrase stands in): the tap reads the
     /// keys again, then asks as usual, and the Mac removes it.
     func testRemovingOnAnotherVaultReadsItsKeysFirst() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "othervault"])
         XCTAssertTrue(app.navigationBars["Claude Code"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["On MacBook Pro · Work"].waitForExistence(timeout: 5))
-        let remove = app.buttons["Remove Only: Deploy key"]
+        let remove = app.buttons["Remove access: Deploy key"]
         for _ in 0..<6 where !(remove.exists && remove.isHittable) { app.swipeUp() }
         XCTAssertTrue(remove.exists)
-        XCTAssertFalse(app.staticTexts["Select Work on this iPhone to remove exceptions of its agents."].exists)
+        XCTAssertFalse(app.staticTexts["Select Work on this iPhone to change the rules of its agents."].exists)
         remove.tap()
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10))
         XCTAssertTrue(alert.label.contains("Deploy key"))
-        alert.buttons["Remove"].tap()
-        XCTAssertTrue(app.staticTexts["Removed on MacBook Pro."].waitForExistence(timeout: 10))
+        alert.buttons["Remove access"].tap()
+        XCTAssertTrue(app.staticTexts["Access removed on MacBook Pro."].waitForExistence(timeout: 10))
     }
 
     /// A Mac that has not reported for days says so and offers no removal.
@@ -608,10 +717,10 @@ final class AgentsUITests: XCTestCase {
         let exception = app.staticTexts["Never: Stripe live key"]
         for _ in 0..<6 where !exception.isHittable { app.swipeUp() }
         XCTAssertTrue(exception.exists)
-        XCTAssertFalse(app.buttons["Remove Never: Stripe live key"].exists)
+        XCTAssertFalse(app.buttons["Lift block: Stripe live key"].exists)
     }
 
-    /// "Sees" of an "only these items" agent lists the rows of its Mac and says that access granted
+    /// "Can access" of an "only these items" agent lists the rows of its Mac and says that access granted
     /// on the Mac is not shown.
     func testSeesSaysWhatTheMacLists() {
         let app = launch(["-ApassyOpen", "agents", "-ApassyPreviewAgents", "restricted"])
@@ -637,8 +746,8 @@ final class AgentsUITests: XCTestCase {
             NSPredicate(format: "label CONTAINS %@", "Not applied, or unknown. Check the list on MacBook Pro.")
         ).firstMatch
         XCTAssertTrue(line.waitForExistence(timeout: 10))
-        XCTAssertFalse(app.staticTexts["Removed on MacBook Pro."].exists)
-        XCTAssertTrue(app.buttons["Remove Only: Cloudflare API (not on this iPhone)"].exists)
+        XCTAssertFalse(app.staticTexts["Access removed on MacBook Pro."].exists)
+        XCTAssertTrue(app.buttons["Remove access: Cloudflare API (not on this iPhone)"].exists)
     }
 
     private static func starts(_ text: String) -> NSPredicate {

@@ -23,6 +23,8 @@ struct ItemDetailView: View {
     @State private var confirmingDelete = false
     /// The removal that the owner asked for, as it was said to them.
     @State private var pendingPasskeyRemoval: PasskeyRemovalPlan?
+    /// A weaker option that the owner chose, until they answer its question.
+    @State private var pendingOption: OptionQuestion?
     @State private var showsHistory = false
     @State private var showsAgentAccess = false
     @State private var choosesExportFolder = false
@@ -61,32 +63,41 @@ struct ItemDetailView: View {
                 case .failure: model.exportFailed()
                 }
             }
-            .confirmationDialog(
-                "Delete “\(model.title)”?", isPresented: $confirmingDelete, titleVisibility: .visible
-            ) {
+            // Alerts: a dialog of iOS 26 shows no Cancel.
+            .alert("Delete “\(model.title)”?", isPresented: $confirmingDelete) {
                 Button("Delete", role: .destructive) {
                     Task {
                         if await model.delete() { dismiss() }
                     }
                 }
+                Button("Cancel", role: .cancel) {}
             } message: {
-                Text(
-                    "The item is deleted on this iPhone and, at the next sync, on your Macs. To keep it out of the way instead, archive it."
-                )
+                Text(model.deleteMessage(others: knownOthers?.count))
             }
-            .confirmationDialog(
+            .alert(
                 pendingPasskeyRemoval?.dialogTitle ?? "",
                 isPresented: Binding(
                     get: { pendingPasskeyRemoval != nil }, set: { if !$0 { pendingPasskeyRemoval = nil } }),
-                titleVisibility: .visible, presenting: pendingPasskeyRemoval
+                presenting: pendingPasskeyRemoval
             ) { plan in
                 Button(plan.actionTitle, role: .destructive) {
                     Task {
                         if await model.removePasskey(plan), plan.deletesLogin, model.isGone { dismiss() }
                     }
                 }
+                Button("Cancel", role: .cancel) {}
             } message: { plan in
-                Text(plan.message)
+                Text(model.passkeyMessage(plan, others: knownOthers?.count))
+            }
+            .alert(
+                pendingOption?.title ?? "",
+                isPresented: Binding(get: { pendingOption != nil }, set: { if !$0 { pendingOption = nil } }),
+                presenting: pendingOption
+            ) { question in
+                Button(question.action, role: .destructive) { Task { await model.apply(question) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { question in
+                Text(question.message)
             }
             #if targetEnvironment(simulator)
                 .task(id: model.detail?.id) { await demoReveal() }
@@ -260,7 +271,7 @@ struct ItemDetailView: View {
             ui.sheet = .sharing(.item(row.id))
         } label: {
             R9DetailLinkLabel(
-                symbol: "person.2", title: "Shared with", value: othersLabel, people: others.map(\.name))
+                symbol: "person.2", title: "Who has access", value: othersLabel, people: others.map(\.name))
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the people and the public links")
@@ -268,15 +279,17 @@ struct ItemDetailView: View {
     }
 
     /// The other people of the vault: they all have the item. Empty also when they are not known.
-    private var others: [SharingPerson] { vault.vault.flatMap { ui.audiences.others(in: $0.id) } ?? [] }
+    private var others: [SharingPerson] { knownOthers ?? [] }
 
-    /// Nothing while the people are not known: no claim without an answer.
+    private var knownOthers: [SharingPerson]? { vault.vault.flatMap { ui.audiences.others(in: $0.id) } }
+
+    /// No claim while the people are not known.
     private var othersLabel: String {
-        guard let id = vault.vault?.id, let others = ui.audiences.others(in: id) else { return "" }
-        switch others.count {
-        case 0: return "Only you"
-        case 1: return "1 person"
-        default: return "\(others.count) people"
+        switch knownOthers?.count {
+        case nil: "Check access"
+        case 0?: "Only you"
+        case 1?: "You and 1 person"
+        case let count?: "You and \(count) people"
         }
     }
 
@@ -333,7 +346,7 @@ struct ItemDetailView: View {
 
     private func agentSummary(_ detail: ItemDetail) -> String {
         if detail.row.archived { return "Agents cannot use an archived credential" }
-        return detail.alwaysAsk == true ? "Ask every time" : "Follows your agent policy"
+        return detail.alwaysAsk == true ? "Asks you every time" : "May be used without asking you"
     }
 
     private func allAgentsButton(_ title: String) -> some View {
@@ -345,8 +358,8 @@ struct ItemDetailView: View {
         .buttonStyle(.plain)
     }
 
-    /// "Always ask me" and the environment. A change that makes the bouncer less careful asks the
-    /// owner first (`ItemDetailModel`); a stricter one does not.
+    /// "Always ask me" and the environment. A change that weakens the checks says so first
+    /// (`OptionQuestion`), then asks the owner; a stricter one does neither.
     private func options(_ detail: ItemDetail) -> some View {
         let shown = CredentialOptions.shownEnvironment(detail)
         return Group {
@@ -354,13 +367,24 @@ struct ItemDetailView: View {
                 "Always ask me",
                 isOn: Binding(
                     get: { detail.alwaysAsk ?? false },
-                    set: { on in Task { await model.setAlwaysAsk(on) } }))
+                    set: { on in
+                        if !on, let question = model.question(for: .alwaysAskOff) {
+                            pendingOption = question
+                        } else {
+                            Task { await model.setAlwaysAsk(on) }
+                        }
+                    }))
             Picker(
                 "Environment",
                 selection: Binding<CredentialEnvironment?>(
                     get: { shown },
                     set: { chosen in
-                        if let chosen { Task { await model.setEnvironment(chosen) } }
+                        guard let chosen else { return }
+                        if let question = model.question(for: .environment(chosen)) {
+                            pendingOption = question
+                        } else {
+                            Task { await model.setEnvironment(chosen) }
+                        }
                     })
             ) {
                 if shown == nil {
@@ -371,7 +395,7 @@ struct ItemDetailView: View {
                 }
             }
             footnote(
-                "With “Always ask me”, each use by an agent waits for you. Turning it off, a less careful environment, or the first environment of a credential needs Face ID or your passphrase first."
+                "With “Always ask me”, each use by an agent waits for you. A less strict choice, or the first environment, needs Face ID or your passphrase."
             )
         }
         .disabled(model.isSavingOptions)
@@ -550,7 +574,9 @@ struct ItemDetailView: View {
                             pendingPasskeyRemoval = plan
                         }
                     }
-                    Button("Delete", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                    if model.offersDelete {
+                        Button("Delete", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+                    }
                 } label: {
                     HStack(spacing: 5) {
                         Text("Item details").font(.system(size: 17, weight: .semibold)).lineLimit(1)

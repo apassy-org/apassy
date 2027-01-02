@@ -619,6 +619,8 @@ final class TourVaultItems: TourVaultSteps {
             t.settle()
             t.capture("V19-04-always-ask-on", "“Always ask me” turned on", state: "success")
             tapSwitch(t, "Always ask me")
+            t.capture("V19-09-always-ask-off-question", "Turning it off says what it changes", state: "confirm")
+            t.tap(app.alerts.buttons["Turn off"], "Turn off", scrolls: false)
             t.wait(app.secureTextFields["Passphrase"], 6)
             t.capture("V19-05-always-ask-off", "Turning it off asks the owner first", state: "confirm")
             t.tap("Cancel", scrolls: false)

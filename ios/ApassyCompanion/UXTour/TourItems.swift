@@ -406,11 +406,15 @@ final class TourItems: XCTestCase {
         t.owner("I21-02-owner-check-1", "Owner check, if the first tap turns Always ask me off")
         t.capture("I21-03-always-ask", "Always ask me after the first tap", state: "success")
         t.toggle("Always ask me")
+        t.capture("I21-09-always-ask-off-question", "Always ask me off: what it changes", state: "confirm", both: true)
+        t.answer("Turn off “Always ask me”", "Turn off")
         t.owner("I21-04-owner-check-2", "Owner check, if the second tap turns Always ask me off")
         t.capture("I21-05-always-ask-back", "Always ask me after the second tap")
         if t.press(t.app.button(containing: "Environment"), "Environment") {
             t.capture("I21-06-environments", "Choice of the environment")
             t.tap(t.app.buttons["Development"].firstMatch, "Development", scrolls: false)
+            t.capture("I21-10-environment-question", "A weaker environment: what it changes", state: "confirm", both: true)
+            t.answer("Mark “Stripe live key”", "Mark as development")
             t.owner("I21-07-owner-check-3", "Owner check of a less careful environment")
             t.capture("I21-08-environment-set", "The item with its new environment", state: "success")
         }
@@ -476,16 +480,16 @@ final class TourItems: XCTestCase {
     func testI26ShareItem() {
         let t = Tour(self, flow: "I26", job: "J7", Tour.design)
         guard t.openProduction() else { return }
-        t.press(t.app.button(containing: "Shared with"), "Shared with")
+        t.press(t.app.button(containing: "Who has access"), "Who has access")
         t.wait(t.app.button(containing: "Ola Nowak"), 10)
-        t.captureAll("I26-01-people", "Share item: people", both: true, audit: true, pages: 2)
+        t.captureAll("I26-01-people", "Who has access to an item: people", both: true, audit: true, pages: 2)
         if t.press(t.app.button(containing: "Ola Nowak"), "Ola Nowak") {
             t.capture("I26-02-person", "A person with access")
             t.back()
         }
         let links = t.app.buttons.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", "Link", "Links ("))
         t.tap(links.firstMatch, "Link")
-        t.capture("I26-03-no-links", "Share item: no public links", state: "empty", both: true)
+        t.capture("I26-03-no-links", "Who has access to an item: no public links", state: "empty", both: true)
         for (id, title) in [
             ("I26-04-links", "Public links of an item"), ("I26-05-link", "A public link"),
             ("I26-06-revoke", "Revoke of a public link"), ("I26-07-offline", "Sharing without an answer of Connect"),
@@ -504,19 +508,19 @@ final class TourItems: XCTestCase {
             t.capture("I27-01-folder-actions", "Long press on a folder")
             t.tap(t.app.buttons["Sharing…"].firstMatch, "Sharing…", scrolls: false)
             t.wait(t.app.button(containing: "Jan Lis"), 10)
-            t.capture("I27-02-folder", "Share folder", audit: true)
+            t.capture("I27-02-folder", "Who has access to a folder", audit: true)
             t.tap("Done")
         }
         guard t.tools(), t.press(t.app.button(containing: "Sharing · Studio"), "Sharing · Studio") else { return }
         t.wait(t.app.button(containing: "Ola Nowak"), 10)
-        t.capture("I27-03-vault", "Share vault", both: true, audit: true)
+        t.capture("I27-03-vault", "Who has access to a vault", both: true, audit: true)
     }
 
     func testI28SharingWithoutConnect() {
         let t = Tour(self, flow: "I28", job: "J7", Tour.vault)
         guard t.tools(), t.press(t.app.row("Sharing"), "Sharing") else { return }
         t.settle(1)
-        t.capture("I28-01-not-on-connect", "Share vault without Apassy Connect", state: "empty", audit: true)
+        t.capture("I28-01-not-on-connect", "Who has access to a vault, without Apassy Connect", state: "empty", audit: true)
     }
 
     // MARK: I29–I30 Another app
@@ -578,7 +582,7 @@ final class TourItems: XCTestCase {
         let t = Tour(self, flow: "I34", job: "J7", Tour.design, textSize: .largest)
         guard t.tools(), t.press(t.app.button(containing: "Sharing · Studio"), "Sharing · Studio") else { return }
         t.wait(t.app.button(containing: "Ola Nowak"), 10)
-        t.captureAll("I34-01-vault", "Share vault, largest text", pages: 3)
+        t.captureAll("I34-01-vault", "Who has access to a vault, largest text", pages: 3)
     }
 
     func testI35LargestDuplicates() {

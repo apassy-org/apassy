@@ -95,7 +95,8 @@ struct AgentsReportTests {
         }
         #expect(
             labels == [
-                "Codex, Mac mini · 6 uses this week, atlas", "Codex, Studio · 6 uses in the 7 days to 18 Dec, atlas",
+                "Codex, Mac mini · 6 uses this week, atlas, All credentials",
+                "Codex, Studio · 6 uses in the 7 days to 18 Dec, atlas, All credentials",
             ])
     }
 
@@ -109,7 +110,7 @@ struct AgentsReportTests {
         let entry = try #require(model.sections.first?.agents.first)
         #expect(model.removalBlock(of: never, in: entry) == nil)
         clock.now = Self.now.addingTimeInterval(86_400)
-        #expect(model.removalBlock(of: never, in: entry) == "Remove it when Mac mini reports again.")
+        #expect(model.removalBlock(of: never, in: entry) == "You can change this when Mac mini reports again.")
         await model.remove(never, in: entry)
         #expect(await service.preparedFeedActions().isEmpty)
     }
@@ -158,6 +159,25 @@ struct AgentsReportTests {
 
     // MARK: The numbers
 
+    @Test func theRowOfAReportHasItsCountsOnlyWhileItIsCurrent() async throws {
+        let days = Array(repeating: FeedDay(runs: 2, asked: 1), count: FeedWeek.dayCount)
+        let week = FeedWeek(byYou: 7, automatic: 128, days: days)
+        let agents = [FeedAgent(id: "1", name: "Codex")]
+        let (model, _) = await model([
+            FeedVault(
+                vaultID: "v1", vaultName: "Personal", teamID: "t",
+                macs: [
+                    mac(week: week, agents: agents), mac("b", name: "Studio", age: 2 * 86_400, week: week, agents: agents),
+                    FeedMac(device: "c", name: "iMac"),
+                ])
+        ])
+        #expect(
+            model.sections.map { AgentsText.reportLabel($0, now: Self.now) } == [
+                "Mac report, Mac mini, Personal, 128 automatic · 7 by you · 1 agent, 14 runs · 7 asked you",
+                "Mac report, Studio, Personal, Outdated", "Mac report, iMac, Personal",
+            ])
+    }
+
     @Test func aShortenedReportDoesNotCountAllAgents() {
         let agents = [FeedAgent(id: "1", name: "Codex"), FeedAgent(id: "2", name: "T3 Code")]
         #expect(AgentsText.agents(mac(agents: agents)) == "2 agents")
@@ -176,7 +196,7 @@ struct AgentsReportTests {
         #expect(AgentsText.answerTime(7_800) == "2h 10m")
         // The feed does not say how many decisions the bouncer made.
         #expect(AgentsText.countsNote.contains("a remembered command, or an earlier answer"))
-        #expect(AgentsText.countsNote.contains("does not say how many of these the bouncer decided itself"))
+        #expect(AgentsText.countsNote.contains("does not say how many of these Apassy decided itself"))
     }
 
     private static func week(_ first: FeedAgentDay) -> [FeedAgentDay] {
@@ -210,7 +230,7 @@ struct AgentsReportTests {
         let entry = try #require(model.sections.first?.agents.first)
         #expect(
             AgentsText.rowLabel(entry, now: Self.now, calendar: Self.calendar)
-                == "Codex, Mac mini · 6 uses this week, 5 runs, 2 asked you, 1 not allowed")
+                == "Codex, Mac mini · 6 uses this week, 5 runs, 2 asked you, 1 not allowed, All credentials")
     }
 
     @Test func aShortenedReportKeepsItsRunsByDay() {

@@ -385,13 +385,39 @@ final class ItemDetailModel {
         return [FolderPlace(folder: known, title: folderLabel)]
     }
 
+    /// What a change of the options weakens, in words, for the question before the owner check. Nil
+    /// for a change that weakens nothing: it needs no question, also when it needs the owner.
+    func question(for change: OptionQuestion.Change) -> OptionQuestion? {
+        guard let detail else { return nil }
+        switch change {
+        case .alwaysAskOff:
+            guard detail.alwaysAsk == true else { return nil }
+        case .environment(let new):
+            // Every environment but production has the same checks, so only the way out of production,
+            // or of an environment that nobody confirmed, loses some.
+            let shown = CredentialOptions.shownEnvironment(detail)
+            guard new != .production, shown == nil || shown == .production else { return nil }
+        }
+        return OptionQuestion(change: change, title: title, alwaysAsks: detail.alwaysAsk == true)
+    }
+
+    /// The owner said yes to `question`. Nothing happens when it is not true any more: the item
+    /// changed while the question was on the screen.
+    func apply(_ question: OptionQuestion) async {
+        guard self.question(for: question.change) == question else { return }
+        switch question.change {
+        case .alwaysAskOff: await setAlwaysAsk(false)
+        case .environment(let environment): await setEnvironment(environment)
+        }
+    }
+
     /// Turn "Always ask me" on at once; turning it off asks the owner first.
     func setAlwaysAsk(_ on: Bool) async {
         guard let detail, let current = detail.alwaysAsk, current != on, !isSavingOptions else { return }
         isSavingOptions = true
         defer { isSavingOptions = false }
         if CredentialOptions.alwaysAskNeedsOwner(from: current, to: on) {
-            guard await vault.gate.confirm(reason: "Turn off “Always ask me” for “\(title)”") else { return }
+            guard await vault.gate.confirm(reason: OptionQuestion.alwaysAskOffReason(title)) else { return }
         }
         await vault.setItemOptions(id: id, alwaysAsk: on)
         await load()
@@ -405,11 +431,48 @@ final class ItemDetailModel {
         isSavingOptions = true
         defer { isSavingOptions = false }
         if CredentialOptions.environmentNeedsOwner(detail, to: environment) {
-            let reason = "Mark “\(title)” as \(environment.label.lowercased())"
+            let reason = OptionQuestion.environmentReason(title, environment)
             guard await vault.gate.confirm(reason: reason) else { return }
         }
         await vault.setItemOptions(id: id, environment: environment)
         await load()
+    }
+
+    // MARK: Deletion
+
+    /// A login that signs in with its passkey only has one deletion, the one of its passkey plan. Any
+    /// other item has the general one, beside "Remove passkey" when it has a passkey too.
+    var offersDelete: Bool { !isPasskeyOnly }
+
+    /// What the general deletion loses, and for whom. `others`: the other people of the vault, or nil
+    /// when this iPhone does not know them.
+    func deleteMessage(others: Int?) -> String {
+        var parts = [
+            vault.vault?.isOnlyCopy == true
+                ? "This deletes it from the only copy of the vault that Apassy knows."
+                : "This deletes it on all devices with this vault, at their next sync."
+        ]
+        if let loss = peopleLoss(others: others) { parts.append(loss) }
+        if let passkey = detail?.passkey { parts.append("Its passkey for \(passkey.rpID) is deleted too.") }
+        parts.append("There is no undo.")
+        parts.append(
+            detail?.row.archived == true ? "To keep it, leave it in the archive." : "To keep it, archive it instead.")
+        return parts.joined(separator: " ")
+    }
+
+    /// The words of the passkey plan, and the other people when the whole login goes.
+    func passkeyMessage(_ plan: PasskeyRemovalPlan, others: Int?) -> String {
+        guard plan.deletesLogin, let loss = peopleLoss(others: others) else { return plan.message }
+        return "\(plan.message) \(loss)"
+    }
+
+    private func peopleLoss(others: Int?) -> String? {
+        switch others {
+        case 0?: nil
+        case 1?: "1 other person with this vault loses it too."
+        case let count?: "\(count) other people with this vault lose it too."
+        case nil: vault.vault?.isOnlyCopy == true ? nil : "Other people with this vault, if any, lose it too."
+        }
     }
 
     // MARK: The passkey
@@ -437,6 +500,52 @@ final class ItemDetailModel {
         let deleted = await vault.delete(row)
         if !deleted { await load() }
         return deleted
+    }
+}
+
+/// The question before a change that lets agents use a credential with fewer checks. It comes before
+/// Face ID, which can match before the owner reads a reason.
+struct OptionQuestion: Equatable {
+    enum Change: Equatable {
+        case alwaysAskOff
+        case environment(CredentialEnvironment)
+    }
+
+    let change: Change
+    let title: String
+    let message: String
+    let action: String
+
+    /// - Parameters:
+    ///   - title: the name of the item.
+    ///   - alwaysAsks: "Always ask me" is on now.
+    init(change: Change, title: String, alwaysAsks: Bool) {
+        self.change = change
+        switch change {
+        case .alwaysAskOff:
+            self.title = "Turn off “Always ask me” for “\(title)”?"
+            message = "Apassy may then allow an agent to use it without asking you. Rules for single agents stay."
+            action = "Turn off"
+        case .environment(let environment):
+            let name = environment.label.lowercased()
+            self.title = "Mark “\(title)” as \(name)?"
+            message =
+                "Production checks will not apply to it. "
+                + (alwaysAsks
+                    ? "“Always ask me” stays on, so each use still waits for you."
+                    : "Apassy may allow more uses by agents without asking you.")
+            action = "Mark as \(name)"
+        }
+    }
+
+    /// The reason of the owner check, which repeats the effect.
+    static func alwaysAskOffReason(_ title: String) -> String {
+        "Turn off “Always ask me” for “\(title)”. Apassy may then allow a use without asking you."
+    }
+
+    static func environmentReason(_ title: String, _ environment: CredentialEnvironment) -> String {
+        let mark = "Mark “\(title)” as \(environment.label.lowercased())"
+        return environment == .production ? mark : "\(mark). Apassy is less careful with it than with production."
     }
 }
 

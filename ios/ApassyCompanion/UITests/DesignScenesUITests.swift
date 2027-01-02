@@ -115,7 +115,7 @@ final class DesignScenesUITests: XCTestCase {
     func testItemMoveAndShareScenes() {
         let app = library()
         open(app, production(app), "Stripe · Payments")
-        let people = app.button(containing: "Shared with", "3 people")
+        let people = app.button(containing: "Who has access", "3 people")
         XCTAssertTrue(people.waitForExistence(timeout: 10))
         capture(app, "09-ios-stripe")
 
@@ -157,7 +157,7 @@ final class DesignScenesUITests: XCTestCase {
 
         XCTAssertTrue(people.waitForExistence(timeout: 5))
         people.tap()
-        XCTAssertTrue(app.navigationBars["Share item"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Who has access"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.button(containing: "Ola Nowak", "Can edit").waitForExistence(timeout: 10))
         capture(app, "10-ios-share")
     }
@@ -190,11 +190,11 @@ final class DesignScenesUITests: XCTestCase {
         let sharing = app.buttons["Sharing…"]
         XCTAssertTrue(sharing.waitForExistence(timeout: 5))
         sharing.tap()
-        XCTAssertTrue(app.navigationBars["Share folder"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Who has access"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.button(containing: "Jan Lis", "Can edit").waitForExistence(timeout: 10))
         capture(app, "19-ios-folderaccess")
         app.buttons["Done"].tap()
-        XCTAssertTrue(app.navigationBars["Share folder"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Who has access"].waitForNonExistence(timeout: 5))
 
         app.buttons["Settings"].tap()
         let tools = app.buttons["Folders and tools"]
@@ -203,7 +203,7 @@ final class DesignScenesUITests: XCTestCase {
         let vault = app.button(containing: "Sharing · Studio")
         XCTAssertTrue(vault.waitForExistence(timeout: 5))
         vault.tap()
-        XCTAssertTrue(app.navigationBars["Share vault"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Who has access"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.button(containing: "Ola Nowak", "Can edit").waitForExistence(timeout: 10))
         capture(app, "20-ios-vaultaccess")
     }

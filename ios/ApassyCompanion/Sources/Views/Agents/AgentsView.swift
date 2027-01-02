@@ -2,8 +2,9 @@ import ApassyVaultKit
 import SwiftUI
 
 /// The Agents tab, and Agent Access in Settings, on the relay feed (contract relay-feed-v1): the
-/// report that each Mac publishes for each unlocked vault. A Mac opens its decisions and its agents
-/// (`MacReportView`). Read only, except the removal of an exception in an agent's page.
+/// report that each Mac publishes for each unlocked vault. The agents of each Mac come first, and its
+/// numbers are one tap away (`MacReportView`). Read only, except the removal of a rule in an agent's
+/// page.
 ///
 /// While no Mac publishes its agents to this iPhone, the page shows no list and no invented data:
 /// it says where the agents are, by the state of this iPhone (`AgentsReach`), with the one action
@@ -140,8 +141,8 @@ struct AgentsView: View {
     }
 }
 
-/// The Macs by vault, each with the time of its report. The numbers of two Macs, or of two vaults,
-/// are never added: each report is of its own time.
+/// The agents by vault and Mac, each Mac with the time of its report. The numbers of two Macs, or of
+/// two vaults, are never added: each report is of its own time.
 private struct MacReportList: View {
     let model: AgentsModel
 
@@ -152,13 +153,11 @@ private struct MacReportList: View {
                 VStack(alignment: .leading, spacing: 24) {
                     if let notice = model.notice { ReportBanner(text: notice) }
                     ForEach(model.reports) { vault in
-                        section(vault, now: context.date)
+                        self.vault(vault, now: context.date)
                     }
                     VStack(alignment: .leading, spacing: 8) {
                         Text(verbatim: AgentsText.snapshotNote)
-                        Text(
-                            "Agents see the names of credentials, never the values. The bouncer on each Mac decides each use."
-                        )
+                        Text("Agents see the names of credentials, never the values. Apassy on each Mac decides each use.")
                     }
                     .font(.footnote)
                     .foregroundStyle(R9.mut)
@@ -170,23 +169,15 @@ private struct MacReportList: View {
         }
     }
 
-    private func section(_ vault: AgentVaultReports, now: Date) -> some View {
-        let current = vault.macs.contains {
-            guard $0.mac.week != nil, case .current = AgentReportState($0.mac, now: now) else { return false }
-            return true
-        }
-        return VStack(alignment: .leading, spacing: 8) {
+    private func vault(_ vault: AgentVaultReports, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
             if let problem = vault.problem { ReportBanner(text: problem) }
-            ReportSection(vault.vaultName, detail: current ? "Last 7 days" : nil) {
-                ForEach(vault.macs) { section in
-                    NavigationLink {
-                        MacReportView(model: model, id: section.id)
-                    } label: {
-                        MacReportRow(section: section, now: now)
-                    }
-                    .buttonStyle(ReportRowButtonStyle())
-                }
-                if vault.macs.isEmpty {
+            R9SectionHeader(vault.vaultName)
+            ForEach(vault.macs) { section in
+                mac(section, now: now)
+            }
+            if vault.macs.isEmpty {
+                ReportCard {
                     Text("No report from a Mac on this iPhone")
                         .foregroundStyle(R9.mut)
                         .reportRow()
@@ -194,43 +185,68 @@ private struct MacReportList: View {
             }
         }
     }
+
+    private func mac(_ section: AgentSection, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            MacHeader(section: section, now: now)
+            ReportCard {
+                ForEach(section.agents) { entry in
+                    NavigationLink {
+                        AgentDetailView(model: model, id: entry.id)
+                    } label: {
+                        AgentRow(entry: entry, showsActivity: false)
+                    }
+                    .buttonStyle(ReportRowButtonStyle())
+                    .accessibilityLabel(AgentsText.rowLabel(entry, now: now))
+                }
+                if section.agents.isEmpty, AgentReportState(section.mac, now: now) != .missing {
+                    Text(verbatim: "This report lists no agents.")
+                        .foregroundStyle(R9.mut)
+                        .reportRow()
+                }
+                NavigationLink {
+                    MacReportView(model: model, id: section.id)
+                } label: {
+                    MacReportRow(section: section, now: now)
+                }
+                .buttonStyle(ReportRowButtonStyle())
+                .accessibilityLabel(AgentsText.reportLabel(section, now: now))
+            }
+        }
+    }
 }
 
-/// A Mac in the list: its name, when it made its report, and the counts of a current one. The counts
-/// of an old report are on its page only, with their dates.
-private struct MacReportRow: View {
+/// The Mac above its agents: its name, and when it made its report.
+private struct MacHeader: View {
     let section: AgentSection
     let now: Date
 
     var body: some View {
         let mac = section.mac
-        let state = AgentReportState(mac, now: now)
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 12) {
-                        name
-                        Spacer(minLength: 0)
-                        if state.isOutdated { outdated }
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        name
-                        if state.isOutdated { outdated }
-                    }
+        let outdated = AgentReportState(mac, now: now).isOutdated
+        VStack(alignment: .leading, spacing: 2) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    name
+                    Spacer(minLength: 0)
+                    if outdated { mark }
                 }
-                ReportDate(mac: mac, now: now)
-                if let problem = mac.problem {
-                    Label(problem, systemImage: "exclamationmark.triangle")
-                        .font(.subheadline)
-                        .foregroundStyle(R9.warn)
+                VStack(alignment: .leading, spacing: 2) {
+                    name
+                    if outdated { mark }
                 }
-                if state != .missing, !state.isOutdated { counts(mac) }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            ReportChevron()
+            ReportDate(mac: mac, now: now)
+            if let problem = mac.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.subheadline)
+                    .foregroundStyle(R9.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .multilineTextAlignment(.leading)
-        .reportRow()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
     }
 
     private var name: some View {
@@ -239,28 +255,37 @@ private struct MacReportRow: View {
             .foregroundStyle(R9.fg)
     }
 
-    private var outdated: some View {
+    private var mark: some View {
         Label("Outdated", systemImage: "clock")
             .font(.subheadline)
             .foregroundStyle(R9.warn)
     }
+}
 
-    private func counts(_ mac: FeedMac) -> some View {
-        var parts: [String] = []
-        if let week = mac.week { parts = ["\(week.automatic) automatic", "\(week.byYou) by you"] }
-        parts.append(AgentsText.agents(mac))
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: parts.joined(separator: " · "))
-            // Of another base than the counts above: runs only, also those that were not allowed.
-            if let totals = mac.week?.runTotals {
-                Text(verbatim: "\(AgentsText.runs(totals.runs)) · \(totals.asked) asked you")
-                    .foregroundStyle(R9.mut)
+/// The way to the whole report of a Mac, with the counts of a current one.
+private struct MacReportRow: View {
+    let section: AgentSection
+    let now: Date
+
+    var body: some View {
+        let counts = AgentsText.reportCounts(section.mac, now: now)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(counts.isEmpty ? "Mac report" : "Mac report · Last 7 days")
+                    .foregroundStyle(R9.fg)
+                ForEach(counts, id: \.self) { line in
+                    Text(verbatim: line)
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(R9.mut)
+                }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ReportChevron()
         }
-        .font(.subheadline)
-        .monospacedDigit()
-        .foregroundStyle(R9.fg)
-        .fixedSize(horizontal: false, vertical: true)
+        .multilineTextAlignment(.leading)
+        .reportRow()
     }
 }
 

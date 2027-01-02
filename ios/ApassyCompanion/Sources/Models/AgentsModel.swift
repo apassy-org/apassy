@@ -138,7 +138,7 @@ final class AgentsModel {
     enum Removal: Equatable {
         /// Face ID, the relay, or the Mac: what it waits for now.
         case working(String)
-        /// The Mac applied it: "Removed on Mac mini."
+        /// The Mac applied it: "Block lifted on Mac mini."
         case removed(String)
         /// Nothing was removed; the text says why and what to do.
         case failed(String)
@@ -390,7 +390,7 @@ final class AgentsModel {
         for (removal, state) in removals {
             guard case .working = state else { continue }
             removals[removal] = .failed(
-                "Apassy closed before the Mac answered. Pull to refresh to see whether the exception is still there.")
+                "Apassy closed before the Mac answered. Pull to refresh to see whether the rule is still there.")
         }
     }
 
@@ -427,7 +427,7 @@ final class AgentsModel {
     func removalBlock(of exception: FeedException, in entry: AgentEntry) -> String? {
         if exception.item == nil { return "The credential was deleted on the Mac." }
         if entry.mac.stale || AgentReportState(entry.mac, now: now()).isOutdated {
-            return "Remove it when \(entry.mac.name) reports again."
+            return "You can change this when \(entry.mac.name) reports again."
         }
         if entry.agent.revoked { return "This agent is disconnected." }
         // Apassy on that Mac is older than the names in an action (0.5.2): it takes no removal
@@ -438,7 +438,7 @@ final class AgentsModel {
         // passphrase behind Face ID, "Remove" reads them again first (`removeTapped`).
         if !entry.mac.canAct, !keys.canRead(entry.vaultID) { return AgentsText.selectVaultNote(entry.vaultName) }
         if !entry.registered {
-            return "This iPhone can remove exceptions once the vault has synced from the Mac that confirmed it."
+            return "This iPhone can change rules once the vault has synced from the Mac that confirmed it."
         }
         if exception.kind.needsFaceID, !entry.answerKey {
             return "Connect this iPhone again on a Mac to use Face ID here."
@@ -538,7 +538,7 @@ final class AgentsModel {
             removals[removal] = .working("Waiting for \(mac)…")
             let outcome = try await settle(sent, vaultID: removal.vaultID, started: started)
             guard started == generation else { return }
-            removals[removal] = Self.result(of: outcome, mac: mac)
+            removals[removal] = Self.result(of: outcome, kind: removal.kind, mac: mac)
             // Hidden in the feed shown now (a newer one may have come during Face ID), until the
             // Mac sends its next one.
             if outcome.outcome == .applied, outcome.verified {
@@ -554,7 +554,7 @@ final class AgentsModel {
         } catch CompanionKeyError.biometryChanged {
             guard started == generation else { return }
             removals[removal] = .failed(
-                "Face ID changed on this iPhone, so Apassy made a new answer key. On a Mac, remove this iPhone in Settings › Devices, then connect it again. Remove the exception on the Mac for now."
+                "Face ID changed on this iPhone, so Apassy made a new answer key. On a Mac, remove this iPhone in Settings › Devices, then connect it again. Change the rule on the Mac for now."
             )
             // A new key for this team only: the rows of the other vaults keep theirs.
             _ = try? signers.renew(team: entry.teamID)
@@ -647,7 +647,7 @@ final class AgentsModel {
     }
 
     /// What the owner reads after the Mac settled.
-    static func result(of outcome: FeedActionOutcome, mac: String) -> Removal {
+    static func result(of outcome: FeedActionOutcome, kind: FeedExceptionKind, mac: String) -> Removal {
         // A settle that does not open is the relay's word only. The one a Mac sends so is a
         // refusal; it never shows as removed or as changed, and the row stays.
         if !outcome.verified, [.applied, .refused, .stale].contains(outcome.outcome) {
@@ -655,7 +655,7 @@ final class AgentsModel {
         }
         switch outcome.outcome {
         case .applied:
-            return .removed("Removed on \(mac).")
+            return .removed(AgentsText.removed(kind, mac: mac))
         case .refused:
             // A Mac of 0.5.2 takes no action that signs the names (relay-feed-v1 section 14.2).
             if outcome.reason == AgentsText.oldMacReason { return .failed(AgentsText.updateMac(mac)) }
@@ -663,7 +663,7 @@ final class AgentsModel {
             if let reason, !reason.isEmpty { return .failed("\(mac) refused it: \(reason).") }
             return .failed("\(mac) refused it.")
         case .stale:
-            return .failed("\(mac) did not accept it: the exception changed. Pull to refresh.")
+            return .failed("\(mac) did not accept it: the rule changed. Pull to refresh.")
         case .expired, .pending:
             return .failed("\(mac) did not answer. It may be asleep or locked.")
         }
@@ -672,8 +672,8 @@ final class AgentsModel {
     static func message(for error: VaultError, mac: String) -> String {
         switch error.code {
         case .notFound: AgentsText.listChanged(mac)
-        case .staleAction: "This took too long, so nothing was sent. Remove it again."
-        case .staleFeed: "\(mac) has not reported for a day. Remove it when it reports again."
+        case .staleAction: "This took too long, so nothing was sent. Try again."
+        case .staleFeed: "\(mac) has not reported for a day. Try again when it reports."
         case .notRouted: "\(mac) does not take actions from this iPhone."
         case .removed: "This iPhone was removed from this vault on a Mac."
         case .locked: "Apassy locked before \(mac) answered. Unlock, then pull to refresh."
@@ -790,7 +790,60 @@ enum AgentsText {
         agent.usesThisWeek == 0 && (agent.runTotals?.runs ?? 0) == 0
     }
 
-    static func exceptions(_ count: Int) -> String { count == 1 ? "1 exception" : "\(count) exceptions" }
+    /// What the agent can use, by its rules in the report: "All credentials except 1 · Always asks for 2".
+    /// Access that the owner granted on the Mac is not in the report, so a list of chosen credentials
+    /// is "listed", never the whole number.
+    static func access(_ agent: FeedAgent) -> String {
+        if agent.revoked { return "Disconnected" }
+        func items(_ kind: FeedExceptionKind) -> Set<String> {
+            Set(agent.exceptions.filter { $0.kind == kind }.compactMap(\.item))
+        }
+        let never = items(.never)
+        let asks = items(.alwaysAsk).subtracting(never).count
+        let access: String
+        if agent.restricted {
+            let listed = items(.only).subtracting(never).count
+            access = listed == 0 ? "Only chosen credentials" : "Only chosen credentials (\(listed) listed)"
+        } else {
+            access = never.isEmpty ? "All credentials" : "All credentials except \(never.count)"
+        }
+        return asks == 0 ? access : "\(access) · Always asks for \(asks)"
+    }
+
+    /// The credentials that the page of a restricted agent lists: a "Never" wins over the list.
+    static func listed(_ agent: FeedAgent) -> [FeedException] {
+        let never = Set(agent.exceptions.filter { $0.kind == .never }.compactMap(\.item))
+        return agent.exceptions.filter { exception in
+            exception.kind == .only && !(exception.item.map(never.contains) ?? false)
+        }
+    }
+
+    /// "Every credential in Personal", without the ones that the rules below it block.
+    static func everyCredential(_ entry: AgentEntry) -> String {
+        let blocks = entry.agent.exceptions.contains { $0.kind == .never && $0.item != nil }
+        return "Every credential in \(entry.vaultName)" + (blocks ? ", except those with “Never” below" : "")
+    }
+
+    /// The counts of a current report, one line for each base; none for an old one, whose page has
+    /// them with their dates.
+    static func reportCounts(_ mac: FeedMac, now: Date) -> [String] {
+        let state = AgentReportState(mac, now: now)
+        guard state != .missing, !state.isOutdated else { return [] }
+        var parts: [String] = []
+        if let week = mac.week { parts = ["\(week.automatic) automatic", "\(week.byYou) by you"] }
+        parts.append(agents(mac))
+        var lines = [parts.joined(separator: " · ")]
+        // Of another base than the counts above: runs only, also those that were not allowed.
+        if let totals = mac.week?.runTotals { lines.append("\(runs(totals.runs)) · \(totals.asked) asked you") }
+        return lines
+    }
+
+    /// The link to the report of a Mac for VoiceOver: several Macs have the same row.
+    static func reportLabel(_ section: AgentSection, now: Date) -> String {
+        var parts = ["Mac report", section.macLabel, section.vaultName]
+        if AgentReportState(section.mac, now: now).isOutdated { parts.append("Outdated") }
+        return (parts + reportCounts(section.mac, now: now)).joined(separator: ", ")
+    }
 
     /// "54 uses", or a dash for an agent that the Mac reports without a use.
     static func shortUses(_ count: UInt64) -> String {
@@ -816,7 +869,7 @@ enum AgentsText {
             parts.append("\(runs(totals.runs)), \(totals.asked) asked you, \(totals.notAllowed) not allowed")
         }
         if !agent.projects.isEmpty { parts.append(agent.projects.joined(separator: ", ")) }
-        if !agent.exceptions.isEmpty { parts.append(exceptions(agent.exceptions.count)) }
+        if !agent.revoked { parts.append(access(agent)) }
         return parts.joined(separator: ", ")
     }
 
@@ -847,7 +900,7 @@ enum AgentsText {
 
     /// Under the two counts. They count different things, so the app shows no sum and no share.
     static let countsNote =
-        "Automatic: allowed without asking you, by the bouncer, a remembered command, or an earlier answer. The report does not say how many of these the bouncer decided itself. By you: your answers, checks, and corrections."
+        "Automatic: allowed without asking you, by Apassy, a remembered command, or an earlier answer. The report does not say how many of these Apassy decided itself. By you: your answers, checks, and corrections."
 
     /// Under the days of a report.
     static let daysNote =
@@ -855,7 +908,7 @@ enum AgentsText {
 
     /// Under the runs of one agent.
     static let agentRunsNote =
-        "By the calendar days of the Mac. Not allowed: denied by you or by a rule, or not answered. Some of these also asked you. The report does not say which runs the bouncer decided itself."
+        "By the calendar days of the Mac. Not allowed: denied by you or by a rule, or not answered. Some of these also asked you. The report does not say which runs Apassy decided itself."
 
     /// In place of the days that a report does not have. No days are not zero runs.
     static let noDays = "This report has no runs by day."
@@ -957,12 +1010,12 @@ enum AgentsText {
 
     /// Why a feed of a vault that is not selected offers no "Remove" (its keys are a copy).
     static func selectVaultNote(_ vault: String) -> String {
-        "Select \(vault) on this iPhone to remove exceptions of its agents."
+        "Select \(vault) on this iPhone to change the rules of its agents."
     }
 
     /// The reason of the Face ID that reads the keys of a vault that is not selected again.
     static func readKeysReason(_ vault: String) -> String {
-        "Unlock the questions of \(vault) to remove this exception"
+        "Unlock \(vault) to change this rule"
     }
 
     /// The stored passphrase did not open the vault.
@@ -1005,18 +1058,60 @@ enum AgentsText {
         "\(exception.kind.label): \(credential(exception))"
     }
 
-    /// The question of the confirmation, which names the agent, the credential, and the Mac.
-    static func confirmTitle(_ exception: FeedException, agent: String, mac: String) -> String {
-        "Remove “\(exception.kind.label)” for \(credential(exception)) from \(agent) on \(mac)?"
+    /// The button that removes a rule, by what it does for the agent.
+    static func action(_ kind: FeedExceptionKind) -> String {
+        switch kind {
+        case .never: "Lift block"
+        case .alwaysAsk: "Stop asking every time"
+        case .only: "Remove access"
+        }
     }
 
-    static func confirmMessage(_ exception: FeedException, agent: String, mac: String) -> String {
+    /// "Lift block: Stripe live key", for VoiceOver.
+    static func actionLabel(_ exception: FeedException) -> String {
+        "\(action(exception.kind)): \(credential(exception))"
+    }
+
+    static func removed(_ kind: FeedExceptionKind, mac: String) -> String {
+        switch kind {
+        case .never: "Block lifted on \(mac)."
+        case .alwaysAsk: "“Always ask” removed on \(mac)."
+        case .only: "Access removed on \(mac)."
+        }
+    }
+
+    /// The question of the confirmation, which names the agent, the credential, and the Mac.
+    static func confirmTitle(_ exception: FeedException, agent: String, mac: String) -> String {
         let name = credential(exception)
+        return switch exception.kind {
+        case .never: "Lift the block on \(name) for \(agent) on \(mac)?"
+        case .alwaysAsk: "Stop asking every time \(agent) on \(mac) uses \(name)?"
+        case .only: "Remove access to \(name) from \(agent) on \(mac)?"
+        }
+    }
+
+    /// What changes for the agent. Its other rules stay, so the text counts the ones for the same
+    /// credential. "Always ask me" of the credential is not in the report.
+    static func confirmMessage(_ exception: FeedException, agent: FeedAgent, mac: String) -> String {
+        let name = credential(exception)
+        func keeps(_ kind: FeedExceptionKind) -> Bool {
+            agent.exceptions.contains { $0.kind == kind && $0.item == exception.item }
+        }
+        let itemRule = "If “Always ask me” is on for this credential, each use still waits for you."
         let what: String =
             switch exception.kind {
-            case .never: "\(agent) can ask for \(name) again, and the bouncer decides each use."
-            case .alwaysAsk: "The bouncer decides the uses of \(name) by \(agent) again, without asking you each time."
-            case .only: "\(agent) no longer sees \(name)."
+            case .never where agent.restricted && !keeps(.only):
+                "\(agent.name) can use \(name) again only if you gave it access on \(mac). Apassy may then allow a use without asking you. \(itemRule)"
+            case .never where keeps(.alwaysAsk):
+                "\(agent.name) can use \(name) again. “Always ask” stays, so each use waits for you."
+            case .never:
+                "\(agent.name) can use \(name) again, and Apassy may allow a use without asking you. \(itemRule)"
+            case .alwaysAsk where keeps(.never):
+                "“Never” stays, so \(agent.name) still cannot use \(name)."
+            case .alwaysAsk:
+                "Apassy may allow \(agent.name) to use \(name) without asking you each time. \(itemRule)"
+            case .only:
+                "\(agent.name) can no longer use \(name), unless you gave it separate access on \(mac)."
             }
         let how = exception.kind.needsFaceID ? " Face ID confirms it, and \(mac) applies it." : " \(mac) applies it."
         return what + how
@@ -1040,7 +1135,7 @@ enum AgentsText {
         }
     }
 
-    /// "Allowed by a rule", "You allowed it on iPhone", "Denied by the bouncer"…
+    /// "Allowed by a rule", "You allowed it on iPhone", "Denied by Apassy"…
     static func outcome(_ use: FeedUse) -> String {
         let device = use.answeredOn.isEmpty ? "" : " on \(use.answeredOn)"
         switch use.outcome {
@@ -1052,7 +1147,7 @@ enum AgentsText {
             case .owner, .answer: return "You \(verb) it\(device)"
             case .rule: return "\(verb.capitalized) by a rule"
             case .pattern: return "\(verb.capitalized) by a remembered command"
-            case .bouncer, .other: return "\(verb.capitalized) by the bouncer"
+            case .bouncer, .other: return "\(verb.capitalized) by Apassy"
             }
         }
     }

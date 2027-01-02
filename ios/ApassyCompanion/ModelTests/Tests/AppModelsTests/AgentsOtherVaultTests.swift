@@ -95,7 +95,7 @@ struct AgentsOtherVaultTests {
         let asks = await fixture.agents.removeTapped(only, in: entry)
 
         #expect(asks, "the confirmation shows")
-        #expect(fixture.store.prompts == ["Unlock the questions of Work to remove this exception"])
+        #expect(fixture.store.prompts == ["Unlock Work to change this rule"])
         #expect(await fixture.unlocks() == before + 1)
         #expect(await fixture.service.preparedFeedActions().isEmpty, "nothing prepared before the confirmation")
         #expect(fixture.agents.removals.isEmpty)
@@ -107,7 +107,7 @@ struct AgentsOtherVaultTests {
         let sent = try #require(await fixture.service.sentFeedActions().first)
         #expect(sent.removal.vaultID == fixture.work.id)
         let removal = try #require(fixture.agents.removal(of: only, in: fresh))
-        #expect(fixture.agents.removals[removal] == .removed("Removed on MacBook Pro."))
+        #expect(fixture.agents.removals[removal] == .removed("Access removed on MacBook Pro."))
         // The selected vault did not change.
         #expect(fixture.vault.vault?.id == previewVaultID)
     }
@@ -119,7 +119,7 @@ struct AgentsOtherVaultTests {
         let only = try fixture.only()
         #expect(
             fixture.agents.removalBlock(of: only, in: entry)
-                == "Select Work on this iPhone to remove exceptions of its agents.")
+                == "Select Work on this iPhone to change the rules of its agents.")
         let before = await fixture.unlocks()
         #expect(await fixture.agents.removeTapped(only, in: entry) == false)
         await fixture.agents.remove(only, in: entry)
@@ -140,7 +140,7 @@ struct AgentsOtherVaultTests {
 
         #expect(await fixture.agents.removeTapped(only, in: entry) == false)
 
-        #expect(fixture.store.prompts == ["Unlock the questions of Work to remove this exception"])
+        #expect(fixture.store.prompts == ["Unlock Work to change this rule"])
         #expect(await fixture.unlocks() == before)
         #expect(await fixture.service.feedListCalls() == lists, "not even the list")
         #expect(fixture.agents.removals.isEmpty, "no line")
@@ -179,11 +179,11 @@ struct AgentsOtherVaultTests {
         let removal = try #require(fixture.agents.removal(of: only, in: entry))
         #expect(
             fixture.agents.removals[removal]
-                == .failed("Face ID did not open Work. Select Work on this iPhone to remove exceptions of its agents."))
+                == .failed("Face ID did not open Work. Select Work on this iPhone to change the rules of its agents."))
         #expect(await fixture.service.preparedFeedActions().isEmpty)
         // Face ID is not offered again for it: Remove gives way to the note.
         #expect(
             fixture.agents.removalBlock(of: only, in: entry)
-                == "Select Work on this iPhone to remove exceptions of its agents.")
+                == "Select Work on this iPhone to change the rules of its agents.")
     }
 }

@@ -333,10 +333,11 @@ struct ReportDays: View {
     }
 }
 
-/// An agent in the report of its Mac: its name, its projects, its exceptions, and its runs, or its
-/// uses when the report has no runs of each agent.
-private struct AgentRow: View {
+/// An agent in the report of its Mac: its name and what it can use. With `showsActivity`, also its
+/// projects and its runs, or its uses when the report has no runs of each agent.
+struct AgentRow: View {
     let entry: AgentEntry
+    var showsActivity = true
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -345,20 +346,26 @@ private struct AgentRow: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
         HStack(spacing: 12) {
-            AgentAvatar(agent: agent.name)
-                .saturation(agent.revoked ? 0 : 1)
+            // The mark repeats the name; the largest text needs its room for whole words.
+            if !typeSize.isAccessibilitySize {
+                AgentAvatar(agent: agent.name)
+                    .saturation(agent.revoked ? 0 : 1)
+            }
             layout {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: agent.name)
                         .font(.body.weight(.medium))
                         .foregroundStyle(R9.fg)
-                    if !detail.isEmpty {
+                    Text(verbatim: AgentsText.access(agent))
+                        .font(.subheadline)
+                        .foregroundStyle(R9.mut)
+                    if showsActivity, !detail.isEmpty {
                         Text(verbatim: detail)
                             .font(.subheadline)
                             .foregroundStyle(R9.mut)
                             .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                     }
-                    if let totals = agent.runTotals, totals.runs > 0 {
+                    if showsActivity, let totals = agent.runTotals, totals.runs > 0 {
                         Text(verbatim: AgentsText.runParts(totals))
                             .font(.subheadline)
                             .monospacedDigit()
@@ -366,7 +373,7 @@ private struct AgentRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                if let count = AgentsText.rowCount(agent) {
+                if showsActivity, let count = AgentsText.rowCount(agent) {
                     Text(verbatim: count)
                         .font(.subheadline)
                         .monospacedDigit()
@@ -381,16 +388,8 @@ private struct AgentRow: View {
 
     private var detail: String {
         let agent = entry.agent
-        var parts: [String] = []
-        if agent.revoked {
-            parts.append("Disconnected")
-        } else if AgentsText.isUnused(agent) {
-            parts.append("Not used")
-        } else if !agent.projects.isEmpty {
-            parts.append(agent.projects.joined(separator: ", "))
-        }
-        if !agent.exceptions.isEmpty { parts.append(AgentsText.exceptions(agent.exceptions.count)) }
-        return parts.joined(separator: " · ")
+        if agent.revoked { return "" }
+        return AgentsText.isUnused(agent) ? "Not used" : agent.projects.joined(separator: ", ")
     }
 }
 
@@ -438,21 +437,30 @@ struct ReportSection<Content: View>: View {
                         .multilineTextAlignment(.trailing)
                 }
             }
-            R9Card {
-                Group(subviews: content) { rows in
-                    ForEach(rows) { row in
-                        if row.id != rows.first?.id {
-                            Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
-                        }
-                        row
-                    }
-                }
-            }
+            ReportCard { content }
             if let footer {
                 Text(verbatim: footer)
                     .font(.footnote)
                     .foregroundStyle(R9.mut)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Rows in one card, with lines between them.
+struct ReportCard<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        R9Card {
+            Group(subviews: content) { rows in
+                ForEach(rows) { row in
+                    if row.id != rows.first?.id {
+                        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+                    }
+                    row
+                }
             }
         }
     }

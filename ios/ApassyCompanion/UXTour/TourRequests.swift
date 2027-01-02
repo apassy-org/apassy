@@ -568,13 +568,13 @@ final class TourRequests: XCTestCase {
         let t = Tour(self, flow: "R30", job: "J6", Self.agents("list"))
         openAgents(t)
         t.wait(mac(t.app, "Mac mini"), 15)
-        t.captureAll("R30-01-agents", "Agents: the Macs by vault", both: true, audit: true, pages: 2)
+        t.captureAll("R30-01-agents", "Agents: the agents of each Mac, by vault", both: true, audit: true, pages: 2)
         guard press(t, mac(t.app, "Mac mini"), "Mac mini") else { return }
         t.wait(t.app.navigationBars["Mac mini"])
         t.captureAll("R30-02-mac-report", "The report of a Mac", both: true, audit: true, pages: 4)
         guard press(t, t.app.row("Claude Code, Mac mini"), "Claude Code") else { return }
         t.wait(t.app.navigationBars["Claude Code"])
-        t.captureAll("R30-03-agent", "An agent: sees, exceptions, runs, uses", both: true, audit: true, pages: 6)
+        t.captureAll("R30-03-agent", "An agent: access, rules, activity, runs", both: true, audit: true, pages: 6)
     }
 
     /// R31: remove an exception that limits an agent.
@@ -582,18 +582,18 @@ final class TourRequests: XCTestCase {
         let t = Tour(self, flow: "R31", job: "J6", Self.agents("list"))
         openAgents(t)
         let app = t.app
-        guard press(t, mac(app, "Mac mini"), "Mac mini"), press(t, app.row("Codex, Mac mini"), "Codex") else { return }
+        guard press(t, app.row("Codex, Mac mini"), "Codex") else { return }
         t.wait(app.navigationBars["Codex"])
-        let remove = app.buttons["Remove Never: Stripe live key"]
+        let remove = app.buttons["Lift block: Stripe live key"]
         reveal(t, remove)
         t.capture("R31-01-agent-with-never", "An agent with a Never exception")
-        press(t, remove, "Remove")
+        press(t, remove, "Lift block")
         t.wait(app.alerts.firstMatch)
         t.capture("R31-02-remove-confirm", "Remove a Never exception: question", state: "confirm", both: true)
         t.tap(app.alerts.buttons["Cancel"], "Cancel", scrolls: false)
-        press(t, remove, "Remove")
-        t.tap(app.alerts.buttons["Remove"], "Remove", scrolls: false)
-        t.wait(app.staticTexts["Removed on Mac mini."])
+        press(t, remove, "Lift block")
+        t.tap(app.alerts.buttons["Lift block"], "Lift block", scrolls: false)
+        t.wait(app.staticTexts["Block lifted on Mac mini."])
         t.capture("R31-03-removed", "The exception is removed (a key of the Simulator signs)", state: "success")
     }
 
@@ -617,11 +617,11 @@ final class TourRequests: XCTestCase {
         guard press(t, app.row("Claude Code, MacBook Pro"), "Claude Code") else { return }
         t.wait(app.navigationBars["Claude Code"])
         t.captureAll("R32-04-only-these-items", "An agent that sees only these items", audit: true, pages: 4)
-        guard press(t, app.buttons["Remove Only: Deploy key"], "Remove") else { return }
+        guard press(t, app.buttons["Remove access: Deploy key"], "Remove access") else { return }
         t.wait(app.alerts.firstMatch)
         t.capture("R32-05-remove-only-confirm", "Remove an Only item: question", state: "confirm")
-        t.tap(app.alerts.buttons["Remove"], "Remove", scrolls: false)
-        t.wait(app.staticTexts["Removed on MacBook Pro."])
+        t.tap(app.alerts.buttons["Remove access"], "Remove access", scrolls: false)
+        t.wait(app.staticTexts["Access removed on MacBook Pro."])
         t.capture("R32-06-only-removed", "The Only item is removed", state: "success")
     }
 
@@ -652,11 +652,11 @@ final class TourRequests: XCTestCase {
         t = Tour(self, flow: "R34", job: "J6", Self.agents("othervault"))
         openAgents(t)
         t.wait(t.app.navigationBars["Claude Code"], 15)
-        press(t, t.app.buttons["Remove Only: Deploy key"], "Remove")
+        press(t, t.app.buttons["Remove access: Deploy key"], "Remove access")
         t.wait(t.app.alerts.firstMatch)
         t.capture("R34-02-other-vault-confirm", "Removal in a vault that is not selected (opens at the agent)", state: "confirm")
-        t.tap(t.app.alerts.buttons["Remove"], "Remove", scrolls: false)
-        t.wait(t.app.staticTexts["Removed on MacBook Pro."])
+        t.tap(t.app.alerts.buttons["Remove access"], "Remove access", scrolls: false)
+        t.wait(t.app.staticTexts["Access removed on MacBook Pro."])
         t.capture("R34-03-other-vault-removed", "Removed in a vault that is not selected", state: "success")
         t.blocked(
             "R34-04-select-vault-first", "The exception of a vault that must be selected first",
@@ -725,11 +725,11 @@ final class TourRequests: XCTestCase {
         t = Tour(self, flow: "R30", job: "J6", Self.agents("list"), textSize: .largest)
         openAgents(t)
         t.wait(mac(t.app, "Mac mini"), 15)
-        t.captureAll("R30-01-agents", "Agents: the Macs by vault", audit: true, pages: 3)
-        guard press(t, mac(t.app, "Mac mini"), "Mac mini") else { return }
+        t.captureAll("R30-01-agents", "Agents: the agents of each Mac, by vault", audit: true, pages: 3)
+        guard press(t, mac(t.app, "Mac mini"), "Mac mini", steps: 32) else { return }
         guard press(t, t.app.row("Claude Code, Mac mini"), "Claude Code", steps: 32) else { return }
         t.wait(t.app.navigationBars["Claude Code"])
-        t.captureAll("R30-03-agent", "An agent: sees, exceptions, runs, uses", audit: true, pages: 6)
+        t.captureAll("R30-03-agent", "An agent: access, rules, activity, runs", audit: true, pages: 6)
     }
 
     // MARK: Notifications

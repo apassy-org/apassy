@@ -38,6 +38,11 @@ struct PasskeyModelTests {
         await detail.load()
         #expect(detail.detail?.passkey?.rpID == "example.com")
         #expect(detail.isPasskeyOnly)
+        // One deletion: the passkey plan, whose words also name the other people.
+        #expect(!detail.offersDelete)
+        let plan = try #require(detail.passkeyRemovalPlan)
+        #expect(detail.passkeyMessage(plan, others: 0) == plan.message)
+        #expect(detail.passkeyMessage(plan, others: 2) == plan.message + " 2 other people with this vault lose it too.")
         #expect(detail.detail?.fields.allSatisfy { !$0.secret } == true)
     }
 
@@ -59,6 +64,10 @@ struct PasskeyModelTests {
         // The owner says no (and has no passphrase to type): nothing changes.
         let plan = try #require(model.passkeyRemovalPlan)
         #expect(plan.effect == .removesPasskey)
+        // Two distinct actions, and the general one names the passkey.
+        #expect(model.offersDelete)
+        #expect(model.deleteMessage(others: 0).contains("Its passkey for example.com is deleted too."))
+        #expect(model.passkeyMessage(plan, others: 2) == plan.message)
         let refused = Task { await model.removePasskey(plan) }
         #expect(await waitUntil { vault.gate.prompt != nil })
         vault.gate.cancel()

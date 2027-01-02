@@ -1,7 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// "Sharing" of the vault, a folder, or an item, as a sheet: the people who have it, and the public
+/// "Who has access" to the vault, a folder, or an item, as a sheet: the people who have it, and the public
 /// links that show it. People have the whole vault and see its current version. A public link shows a
 /// copy. This iPhone adds nobody and makes no link: both need the owner check of a computer.
 struct R9SharingView: View {
@@ -26,7 +26,7 @@ struct R9SharingView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .r9BarLine(inset: 0)
                 .r9SurfaceBackground()
-                .navigationTitle(title)
+                .navigationTitle("Who has access")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { R9CloseButton { dismiss() } }
                 .r9Footer { Button("Done") { dismiss() }.buttonStyle(R9SecondaryButtonStyle()) }
@@ -53,14 +53,6 @@ struct R9SharingView: View {
         }
     }
 
-    private var title: String {
-        switch model.target {
-        case .vault: "Share vault"
-        case .folder: "Share folder"
-        case .item: "Share item"
-        }
-    }
-
     @ViewBuilder
     private var content: some View {
         switch model.phase {
@@ -68,11 +60,11 @@ struct R9SharingView: View {
             ProgressView("Loading…")
         case .unsupported:
             ContentUnavailableView(
-                "Sharing is not available", systemImage: "person.2.slash",
+                "Access is not available", systemImage: "person.2.slash",
                 description: Text("This version of Apassy cannot show it. Use Apassy on your Mac."))
         case .failed(let message):
             ContentUnavailableView {
-                Label("Apassy could not show sharing", systemImage: "exclamationmark.triangle")
+                Label("Apassy could not show who has access", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(message)
             } actions: {
@@ -151,6 +143,7 @@ private struct R9SharingPeople: View {
             R9SharingNote([SharingText.managePeople])
         case .unknown(let title, let message):
             R9SharingState(symbol: "questionmark.circle", title: title, message: message)
+            if info.connect.state == .none { R9SharingNote([SharingText.managePeople]) }
             if model.isChecking {
                 R9SharingProgress(title: "Asking Apassy Connect…")
             } else if canRetry {

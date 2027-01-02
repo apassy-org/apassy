@@ -342,7 +342,7 @@ struct CredentialOptionsTests {
         check.answer = true
         await model.setAlwaysAsk(false)
         #expect(model.detail?.alwaysAsk == false)
-        #expect(check.reasons.last == "Turn off “Always ask me” for “GitHub”")
+        #expect(check.reasons.last == "Turn off “Always ask me” for “GitHub”. Apassy may then allow a use without asking you.")
         #expect(!model.isSavingOptions)
     }
 
@@ -368,6 +368,48 @@ struct CredentialOptionsTests {
         #expect(check.calls == 2)
         #expect(model.detail?.environment == .production)
         #expect(vault.item(101)?.production == true)
+    }
+
+    @Test("a weaker option says its effect before the owner check, and Cancel changes nothing")
+    func questionBeforeTheOwnerCheck() async throws {
+        let check = ScriptedOwnerCheck(answer: true)
+        let (model, _) = await detailModel(101, check: check)
+        #expect(model.question(for: .alwaysAskOff) == nil, "It is off")
+        #expect(model.question(for: .environment(.production)) == nil, "Stricter, or the same")
+        let question = try #require(model.question(for: .environment(.development)))
+        #expect(question.title == "Mark “Stripe live key” as development?")
+        #expect(
+            question.message
+                == "Production checks will not apply to it. Apassy may allow more uses by agents without asking you.")
+        #expect(question.action == "Mark as development")
+        // The question alone asks no owner and changes nothing.
+        #expect(check.calls == 0)
+        #expect(model.detail?.environment == .production)
+
+        // "Always ask me" came on meanwhile: the old words are not true, so the old yes does nothing.
+        await model.setAlwaysAsk(true)
+        await model.apply(question)
+        #expect(check.calls == 0)
+        #expect(model.detail?.environment == .production)
+        let strict = try #require(model.question(for: .environment(.development)))
+        #expect(strict.message.hasSuffix("“Always ask me” stays on, so each use still waits for you."))
+
+        await model.apply(strict)
+        #expect(
+            check.reasons == [
+                "Mark “Stripe live key” as development. Apassy is less careful with it than with production."
+            ])
+        #expect(model.detail?.environment == .development)
+        // The environments below production have the same checks, but the owner check stays.
+        #expect(model.question(for: .environment(.staging)) == nil)
+        await model.setEnvironment(.staging)
+        #expect(check.calls == 2)
+
+        let off = try #require(model.question(for: .alwaysAskOff))
+        #expect(off.message.hasPrefix("Apassy may then allow an agent to use it without asking you."))
+        await model.apply(off)
+        #expect(check.calls == 3)
+        #expect(model.detail?.alwaysAsk == false)
     }
 
     @Test("the folder label follows a move")

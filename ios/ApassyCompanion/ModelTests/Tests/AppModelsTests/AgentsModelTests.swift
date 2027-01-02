@@ -176,11 +176,6 @@ struct AgentsModelTests {
             item: "i", itemTitle: "Old name", title: "Stripe live key", here: true, kind: .alwaysAsk,
             createdAt: 1)
         #expect(AgentsText.exception(here) == "Always ask: Stripe live key")
-        #expect(
-            AgentsText.confirmTitle(here, agent: "Codex", mac: "Mac mini")
-                == "Remove “Always ask” for Stripe live key from Codex on Mac mini?")
-        #expect(AgentsText.confirmMessage(here, agent: "Codex", mac: "Mac mini").contains("Face ID"))
-        #expect(!AgentsText.confirmMessage(away, agent: "Codex", mac: "Mac mini").contains("Face ID"))
         let byYou = FeedUse(
             at: 1, item: "i", itemTitle: "t", outcome: .allowed, decidedBy: .owner, answeredOn: "iPhone")
         #expect(AgentsText.mark(byYou) == .allowedByYou)
@@ -188,6 +183,79 @@ struct AgentsModelTests {
         #expect(AgentsText.mark(FeedUse(at: 1, item: nil, itemTitle: "", outcome: .refused)) == .denied)
         #expect(AgentsText.mark(FeedUse(at: 1, item: nil, itemTitle: "", outcome: .timedOut)) == .timedOut)
         #expect(AgentsText.outcome(FeedUse(at: 1, item: "i", itemTitle: "t", decidedBy: .rule)) == "Allowed by a rule")
+    }
+
+    // MARK: The words of a removal
+
+    private func rule(_ kind: FeedExceptionKind, item: String? = "i", title: String = "Stripe live key") -> FeedException {
+        FeedException(item: item, itemTitle: title, title: title, here: true, kind: kind, createdAt: 1)
+    }
+
+    private func message(_ rule: FeedException, _ agent: FeedAgent) -> String {
+        AgentsText.confirmMessage(rule, agent: agent, mac: "Mac mini")
+    }
+
+    @Test func eachRuleHasItsOwnActionAndEffect() {
+        let kinds: [FeedExceptionKind] = [.never, .alwaysAsk, .only]
+        #expect(kinds.map(AgentsText.action) == ["Lift block", "Stop asking every time", "Remove access"])
+        #expect(AgentsText.actionLabel(rule(.never)) == "Lift block: Stripe live key")
+        #expect(
+            kinds.map { AgentsText.confirmTitle(rule($0), agent: "Codex", mac: "Mac mini") } == [
+                "Lift the block on Stripe live key for Codex on Mac mini?",
+                "Stop asking every time Codex on Mac mini uses Stripe live key?",
+                "Remove access to Stripe live key from Codex on Mac mini?",
+            ])
+        func agent(_ kind: FeedExceptionKind) -> FeedAgent {
+            FeedAgent(id: "1", name: "Codex", restricted: kind == .only, exceptions: [rule(kind)])
+        }
+        let never = message(rule(.never), agent(.never))
+        #expect(never.hasPrefix("Codex can use Stripe live key again, and Apassy may allow a use without asking you."))
+        #expect(never.contains("If “Always ask me” is on for this credential, each use still waits for you."))
+        let asks = message(rule(.alwaysAsk), agent(.alwaysAsk))
+        #expect(asks.hasPrefix("Apassy may allow Codex to use Stripe live key without asking you each time."))
+        let only = message(rule(.only), agent(.only))
+        #expect(
+            only
+                == "Codex can no longer use Stripe live key, unless you gave it separate access on Mac mini. Mac mini applies it."
+        )
+        for text in [never, asks] { #expect(text.hasSuffix("Face ID confirms it, and Mac mini applies it.")) }
+    }
+
+    @Test func aRemovalNamesTheRulesThatStay() {
+        let both = FeedAgent(id: "1", name: "Codex", exceptions: [rule(.never), rule(.alwaysAsk)])
+        #expect(message(rule(.never), both).contains("“Always ask” stays, so each use waits for you."))
+        #expect(!message(rule(.never), both).contains("without asking"))
+        #expect(message(rule(.alwaysAsk), both).contains("“Never” stays, so Codex still cannot use Stripe live key."))
+        // The rule of another credential says nothing about this one.
+        let other = FeedAgent(id: "1", name: "Codex", exceptions: [rule(.never), rule(.alwaysAsk, item: "j")])
+        #expect(message(rule(.never), other).contains("without asking you"))
+        // Chosen credentials only: the end of the block alone gives nothing back.
+        let restricted = FeedAgent(id: "1", name: "Codex", restricted: true, exceptions: [rule(.never)])
+        #expect(message(rule(.never), restricted).contains("only if you gave it access on Mac mini"))
+    }
+
+    @Test func theAccessOfAnAgentFollowsItsRules() async throws {
+        func access(_ rules: [FeedException], restricted: Bool = false, revoked: Bool = false) -> String {
+            AgentsText.access(
+                FeedAgent(id: "1", name: "Codex", revoked: revoked, restricted: restricted, exceptions: rules))
+        }
+        #expect(access([]) == "All credentials")
+        #expect(access([rule(.never)]) == "All credentials except 1")
+        // A deleted credential blocks nothing.
+        #expect(access([rule(.never, item: nil)]) == "All credentials")
+        #expect(access([rule(.alwaysAsk)]) == "All credentials · Always asks for 1")
+        // "Never" wins over the other rules of the same credential.
+        #expect(access([rule(.never), rule(.alwaysAsk)]) == "All credentials except 1")
+        #expect(access([rule(.only), rule(.only, item: "j")], restricted: true) == "Only chosen credentials (2 listed)")
+        #expect(access([rule(.only), rule(.never)], restricted: true) == "Only chosen credentials")
+        #expect(access([rule(.only)], restricted: true, revoked: true) == "Disconnected")
+
+        let fixture = await Fixture()
+        await fixture.model.refresh()
+        let codex = try fixture.entry(vault: "Personal", mac: "Mac mini", agent: "Codex")
+        #expect(AgentsText.everyCredential(codex) == "Every credential in Personal, except those with “Never” below")
+        let claude = try fixture.entry(vault: "Personal", mac: "Mac mini", agent: "Claude Code")
+        #expect(AgentsText.everyCredential(claude) == "Every credential in Personal")
     }
 
     // MARK: Stale
@@ -201,7 +269,7 @@ struct AgentsModelTests {
         #expect(AgentsText.staleNote(stale.mac).hasPrefix("MacBook Pro has not reported since "))
         let ci = try fixture.entry(vault: "Personal", mac: "MacBook Pro", agent: "CI on GitHub")
         let never = try fixture.exception(ci, .never)
-        #expect(fixture.model.removalBlock(of: never, in: ci) == "Remove it when MacBook Pro reports again.")
+        #expect(fixture.model.removalBlock(of: never, in: ci) == "You can change this when MacBook Pro reports again.")
 
         // Remove does nothing on a stale Mac: no Face ID, nothing sent.
         await fixture.model.remove(never, in: ci)
@@ -241,7 +309,7 @@ struct AgentsModelTests {
         await fixture.model.remove(never, in: codex)
 
         let removal = try #require(fixture.model.removal(of: never, in: codex))
-        #expect(fixture.model.removals[removal] == .removed("Removed on Mac mini."))
+        #expect(fixture.model.removals[removal] == .removed("Block lifted on Mac mini."))
         let sent = try #require(await fixture.service.sentFeedActions().first)
         #expect(sent.removal == removal)
         #expect(sent.signature == Data("signed by \(TeamAnswerSigners.service(team: Self.personalTeam))".utf8))
@@ -291,14 +359,14 @@ struct AgentsModelTests {
         let sent = try #require(await fixture.service.sentFeedActions().first)
         #expect(sent.signature == nil)
         let removal = try #require(fixture.model.removal(of: only, in: work))
-        #expect(fixture.model.removals[removal] == .removed("Removed on MacBook Pro."))
+        #expect(fixture.model.removals[removal] == .removed("Access removed on MacBook Pro."))
     }
 
     @Test func refusedStaleAndExpiredSayWhatHappened() async throws {
         let cases: [(PreviewFeed.Scripted, String)] = [
             (.init(.refused, reason: "The exception is in use."), "Mac mini refused it: The exception is in use."),
             (.init(.refused), "Mac mini refused it."),
-            (.init(.stale), "Mac mini did not accept it: the exception changed. Pull to refresh."),
+            (.init(.stale), "Mac mini did not accept it: the rule changed. Pull to refresh."),
             (.init(.expired, verified: false), "Mac mini did not answer. It may be asleep or locked."),
             // A settle that this iPhone cannot open is never "removed" nor "changed".
             (.init(.applied, verified: false), "Not applied, or unknown. Check the list on Mac mini."),
@@ -355,7 +423,7 @@ struct AgentsModelTests {
         await model.remove(never, in: codex)
 
         let removal = try #require(model.removal(of: never, in: codex))
-        #expect(model.removals[removal] == .removed("Removed on Mac mini."))
+        #expect(model.removals[removal] == .removed("Block lifted on Mac mini."))
         let prepared = try #require(await service.preparedFeedActions().first)
         let sent = try #require(await service.sentFeedActions().first)
         // The string that Face ID signed went out, with the `feed_seq` of the feed shown then.
@@ -470,7 +538,7 @@ struct AgentsModelTests {
         let only = try fixture.exception(work, .only)
         #expect(
             fixture.model.removalBlock(of: only, in: work)
-                == "Select Work on this iPhone to remove exceptions of its agents.")
+                == "Select Work on this iPhone to change the rules of its agents.")
         await fixture.model.remove(only, in: work)
         #expect(await fixture.service.preparedFeedActions().isEmpty)
         #expect(await fixture.service.sentFeedActions().isEmpty)
@@ -543,7 +611,7 @@ struct AgentsModelTests {
 
         await fixture.service.failNextFeedAction(VaultError(.staleAction, "Too old."))
         await fixture.model.remove(never, in: codex)
-        #expect(fixture.model.removals[removal] == .failed("This took too long, so nothing was sent. Remove it again."))
+        #expect(fixture.model.removals[removal] == .failed("This took too long, so nothing was sent. Try again."))
 
         await fixture.service.failNextFeedAction(VaultError(.tooManyActions, "Too many actions in a short time."))
         await fixture.model.remove(never, in: codex)
