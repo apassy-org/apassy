@@ -2,7 +2,7 @@ import ApassyVaultKit
 import SwiftUI
 
 /// "Find duplicates": the groups of items that hold the same credential, with the item to keep and
-/// a merge after the owner check. Settings › General and a finished import push it. It shows titles,
+/// a merge after the owner check. Settings › Manage vault and a finished import push it. It shows titles,
 /// kinds, times, and the labels of the fields that differ, never a value.
 struct DuplicatesView: View {
     @State private var model: DuplicatesModel

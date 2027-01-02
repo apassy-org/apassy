@@ -431,7 +431,7 @@ final class TourItems: XCTestCase {
 
     func testI23Duplicates() {
         let t = Tour(self, flow: "I23", job: "J4", Tour.vault)
-        guard t.general(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
         t.settle(1)
         t.capture("I23-01-group", "Duplicates: one group that differs", both: true, audit: true)
         if t.press(t.app.button(containing: "Keep"), "Keep") {
@@ -447,7 +447,7 @@ final class TourItems: XCTestCase {
 
     func testI24IdenticalDuplicates() {
         let t = Tour(self, flow: "I24", job: "J4", Tour.design)
-        guard t.general(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
         t.settle(1)
         t.capture("I24-01-identical", "Duplicates with the same values")
         if t.press(t.app.buttons["Merge all identical"].firstMatch, "Merge all identical") {
@@ -527,8 +527,8 @@ final class TourItems: XCTestCase {
 
     func testI29Export() {
         let t = Tour(self, flow: "I29", job: "J4", Tour.vault)
-        guard t.general(), t.press(t.app.button(containing: "Move to another app"), "Move to another app") else { return }
-        t.capture("I29-01-export", "Move to another app", both: true, audit: true)
+        guard t.settings("export", "Export to another app") else { return }
+        t.capture("I29-01-export", "Export to another app", both: true, audit: true)
         t.press(t.app.buttons["Export to another app"].firstMatch, "Export to another app")
         t.owner("I29-02-owner-check", "Owner check of the export")
         t.settle(3)
@@ -587,7 +587,7 @@ final class TourItems: XCTestCase {
 
     func testI35LargestDuplicates() {
         let t = Tour(self, flow: "I35", job: "J4", Tour.vault, textSize: .largest)
-        guard t.general(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
         t.settle(1)
         t.captureAll("I35-01-group", "Duplicates, largest text", pages: 3)
     }
@@ -749,9 +749,12 @@ private extension Tour {
         return wait(app.navigationBars["Folders and tools"], 8)
     }
 
-    /// Settings › General.
-    func general() -> Bool {
+    /// Settings › Manage vault.
+    func manageVault() -> Bool { settings("manage", "Manage vault") }
+
+    /// A page of Settings, by the identifier and the name of its row.
+    func settings(_ page: String, _ name: String) -> Bool {
         tap(app.buttons["Settings"].firstMatch, "Settings", wait: 30, scrolls: false)
-        return press(app.button(containing: "General", "AutoFill"), "General")
+        return press(app.buttons["settings.\(page)"], name) && wait(app.navigationBars[name], 6)
     }
 }

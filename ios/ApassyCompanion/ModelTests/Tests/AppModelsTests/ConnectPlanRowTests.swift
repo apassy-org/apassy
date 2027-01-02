@@ -4,8 +4,8 @@ import Testing
 
 @testable import AppModels
 
-/// The row "Apassy Connect" of Settings > General and the line "Reaches your Mac through: …" of
-/// Settings > Devices (plan s7 unit I1). Plan section 6 (App Store Review Guideline 3.1): the iPhone
+/// The plan in Settings > Apassy Connect and the row "Mac connection" of Settings > Devices and
+/// requests (plan s7 unit I1). Plan section 6 (App Store Review Guideline 3.1): the iPhone
 /// shows the plan of its account as text, and never a price, a currency, a purchase word, a button,
 /// or a link. Synthetic values only.
 @Suite("Apassy Connect row")
@@ -39,9 +39,9 @@ struct ConnectPlanRowTests {
         ),
         (
             "account without a plan", account(ConnectPlan(plan: nil, status: .none, entitled: false)), false,
-            "Not on Connect"
+            "No plan"
         ),
-        ("pending", account(ConnectPlan(plan: "personal", status: .pending, entitled: false)), false, "Not on Connect"),
+        ("pending", account(ConnectPlan(plan: "personal", status: .pending, entitled: false)), false, "Pending"),
         (
             "active", account(ConnectPlan(plan: "personal", status: .active, entitled: true, renewsAt: renews)), false,
             "Connect Personal · renews 3 Dec 2026"
@@ -89,12 +89,13 @@ struct ConnectPlanRowTests {
         (
             "suspended",
             account(ConnectPlan(plan: "personal", status: .suspended, entitled: false, deleteAt: ends)), false,
-            "Not on Connect"
+            "Suspended"
         ),
         (
             "a newer state", account(ConnectPlan(plan: "personal", status: .unknown, entitled: false)), false,
-            "Not on Connect"
+            "Unknown"
         ),
+        ("read only, no date", account(ConnectPlan(plan: "personal", status: .readOnly, entitled: false)), false, "Read only"),
         ("stale without a plan", account(nil, stale: true), false, "Not available"),
         ("account file of an earlier version", ConnectStatus(state: .account, joinAgain: true), false, "Join the account again"),
     ]
@@ -154,7 +155,7 @@ struct ConnectPlanRowTests {
         var active = Self.account(ConnectPlan(plan: "personal", status: .active, entitled: true, renewsAt: Self.renews))
         active.devices = devices
         let content = ConnectPlanRow.content(active, timeZone: Self.utc)
-        // The line of the devices is in Settings > Devices (`ConnectDevicesText`), once.
+        // The line of the devices is beside the control of the account (`ConnectDevicesText`), once.
         #expect(content.lines == [ConnectPlanRow.managedLine])
 
         for text in removedContent.lines + content.lines {
@@ -172,7 +173,7 @@ struct ConnectPlanRowTests {
         let content = ConnectPlanRow.content(status, timeZone: Self.utc)
         #expect(content.value == "Join the account again")
         #expect(content.lines == [ConnectPlanRow.joinAgainLine])
-        #expect(ConnectPlanRow.joinAgainLine.contains("Settings > Devices"))
+        #expect(ConnectPlanRow.joinAgainLine.contains("Settings > Apassy Connect"))
         for text in content.lines {
             for word in Self.banned {
                 #expect(!text.contains(word), "\(word) in “\(text)”")
@@ -206,7 +207,7 @@ struct ConnectPlanRowTests {
         #expect(newer.status == .unknown)
     }
 
-    /// The block of the row in the source of Settings > General.
+    /// The block of the plan in its source.
     static func rowSource() throws -> String {
         let file = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -223,7 +224,7 @@ struct ConnectPlanRowTests {
             .joined(separator: "\n")
     }
 
-    @Test("the row in Settings > General has no button, link, menu, gesture, URL, price, or currency")
+    @Test("the plan has no button, link, menu, gesture, URL, price, or currency")
     func rowSourceHasNoAction() throws {
         let code = try Self.rowSource()
         #expect(code.contains("ConnectPlanRow.content"), "the row shows the texts of ConnectPlanRow")
@@ -237,16 +238,16 @@ struct ConnectPlanRowTests {
         }
     }
 
-    // MARK: Settings > Devices
+    // MARK: Mac connection
 
     @Test("the route line names each route that reaches the Mac")
     func routeLine() {
-        #expect(MacReach.line([.tailscale]) == "Reaches your Mac through: Tailscale")
-        #expect(MacReach.line([.connect]) == "Reaches your Mac through: Apassy Connect")
-        #expect(MacReach.line([.wifi]) == "Reaches your Mac through: Wi-Fi")
-        #expect(MacReach.line([.wifi, .tailscale]) == "Reaches your Mac through: Tailscale, Wi-Fi")
+        #expect(MacReach.line([.tailscale]) == "Tailscale")
+        #expect(MacReach.line([.connect]) == "Apassy Connect")
+        #expect(MacReach.line([.wifi]) == "Wi-Fi")
+        #expect(MacReach.line([.wifi, .tailscale]) == "Tailscale, Wi-Fi")
         #expect(
-            MacReach.line([.wifi, .connect, .tailscale]) == "Reaches your Mac through: Tailscale, Apassy Connect, Wi-Fi")
+            MacReach.line([.wifi, .connect, .tailscale]) == "Tailscale, Apassy Connect, Wi-Fi")
         #expect(MacReach.line([]) == nil)
     }
 
@@ -272,11 +273,11 @@ struct ConnectPlanRowTests {
                 == [.connect, .wifi])
         #expect(
             MacReach.line(MacReach.routes(vaults: [node], questionRoutes: [], wifiPaired: false, connect: dialing))
-                == "Reaches your Mac through: Apassy Connect")
+                == "Apassy Connect")
         // Only the tailnet works: Tailscale alone, also on an account.
         #expect(
             MacReach.line(MacReach.routes(vaults: [node], questionRoutes: [], wifiPaired: false, connect: onAccount))
-                == "Reaches your Mac through: Tailscale")
+                == "Tailscale")
         var removed = ConnectStatus(state: .none)
         removed.dialRoute = true
         #expect(MacReach.routes(vaults: [], questionRoutes: [], wifiPaired: false, connect: removed) == [])
@@ -286,7 +287,7 @@ struct ConnectPlanRowTests {
         #expect(MacReach.routes(vaults: [node], questionRoutes: [], wifiPaired: false, connect: removedAccount) == [.tailscale])
     }
 
-    @Test("the dial shows its quiet states as text: Mac is offline, Not on Connect, else nothing")
+    @Test("the dial shows its quiet states as text: Mac is offline, Not through Apassy Connect, else nothing")
     func dialLine() {
         func status(_ state: ConnectDialState, route: Bool = false, removed: Bool = false, account: Bool = true)
             -> ConnectStatus
@@ -296,8 +297,8 @@ struct ConnectPlanRowTests {
                 dialRoute: route, dialState: state)
         }
         #expect(MacReach.dialLine(status(.macOffline)) == "Mac is offline")
-        #expect(MacReach.dialLine(status(.notOnConnect)) == "Not on Connect")
-        #expect(MacReach.dialLine(status(.notOnConnect, account: false)) == "Not on Connect")
+        #expect(MacReach.dialLine(status(.notOnConnect)) == "Not through Apassy Connect")
+        #expect(MacReach.dialLine(status(.notOnConnect, account: false)) == "Not through Apassy Connect")
         for quiet in [ConnectDialState.unused, .connected, .limit, .unreachable, .refused, .unknown] {
             #expect(MacReach.dialLine(status(quiet)) == nil, "\(quiet)")
         }
@@ -306,7 +307,7 @@ struct ConnectPlanRowTests {
         #expect(MacReach.dialLine(status(.macOffline, route: true)) == nil)
         #expect(MacReach.dialLine(status(.macOffline, removed: true)) == nil)
         #expect(MacReach.dialLine(nil) == nil)
-        for text in ["Mac is offline", "Not on Connect"] {
+        for text in ["Mac is offline", "Not through Apassy Connect"] {
             for word in Self.banned { #expect(!text.contains(word), "\(word) in \(text)") }
         }
     }

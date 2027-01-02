@@ -37,22 +37,39 @@ final class TourSettings: XCTestCase {
         return t.wait(t.app.navigationBars["Settings"], 8)
     }
 
-    /// A group of the Settings root. Its label starts with its name.
+    /// The pages of the Settings root in their order, by the title of their row and of their bar.
+    private static let pageIDs = [
+        "Security": "security", "AutoFill": "autofill", "Notifications": "notifications", "Sync and backup": "sync",
+        "Devices and requests": "devices", "Export to another app": "export", "Manage vault": "manage",
+        "Apassy Connect": "connect", "Help and about": "help",
+    ]
+
+    /// A page of the Settings root.
     /// - Parameter above: the root can stand below the row. A pull of a list that stands at its start closes
     ///   the sheet, so it pulls only while the row cannot be tapped.
-    private func open(_ t: Tour, _ group: String, above: Bool = false) -> Bool {
-        let row = t.app.row(group)
+    private func open(_ t: Tour, _ page: String, above: Bool = false) -> Bool {
+        let row = t.app.buttons["settings.\(Self.pageIDs[page] ?? page)"]
         if above {
             t.settle(1)
             for _ in 0..<4 where !t.app.canTap(row) { t.app.pullDown(by: 200) }
         }
-        t.tap(row, group)
-        return t.wait(t.app.navigationBars[group], 6)
+        t.tap(row, page)
+        return t.wait(t.app.navigationBars[page], 6)
     }
 
-    private func openConnect(_ t: Tour) -> Bool {
-        t.tap(t.app.buttons["settings.connect"], "Apassy Connect")
-        return t.wait(t.app.navigationBars["Apassy Connect"], 6)
+    private func openConnect(_ t: Tour) -> Bool { open(t, "Apassy Connect") }
+
+    private func turnOnNotifications(_ t: Tour) {
+        flip(t, t.app.switches["notifications.requests"], "Request notifications")
+    }
+
+    /// Settings of the preview vault with its sync in `state` (`-ApassyPreviewSync`), at the page that solves it.
+    private func syncProblem(_ flow: String, _ state: String) -> Tour? {
+        let t = tour(flow, "J9", Tour.vault + ["-ApassyPreviewSync", state])
+        t.wait(t.app.buttons["vault.selector"], 30)
+        t.settle(3)
+        guard openSettings(t), t.wait(t.app.buttons["settings.fault"], 8) else { return nil }
+        return t
     }
 
     /// The control of a switch, not the middle of its row.
@@ -124,58 +141,53 @@ final class TourSettings: XCTestCase {
         t.capture("C01-05-folders-and-tools", "Folders and tools, opened from Settings")
     }
 
-    /// The pages of a vault in iCloud Drive, each from its start to its end.
-    private func pages(_ t: Tour, count: Int, details: Bool) {
+    private static let pages = [
+        ("C02-02-security", "Security"), ("C02-03-autofill", "AutoFill"), ("C02-04-notifications", "Notifications"),
+        ("C02-05-sync", "Sync and backup"), ("C02-06-devices", "Devices and requests"),
+        ("C02-07-export", "Export to another app"), ("C02-08-manage", "Manage vault"),
+        ("C02-09-connect", "Apassy Connect"), ("C02-10-help", "Help and about"),
+    ]
+
+    /// Pages of a vault in iCloud Drive in the order of the root, each from its start to its end.
+    private func pages(_ t: Tour, _ which: Range<Int>, root: Bool, count: Int, details: Bool) {
         guard openSettings(t) else { return t.capture("C02-01-root", "Settings did not open", state: "error") }
-        t.capture("C02-01-root", "Settings, root", both: details)
-        if openConnect(t) {
-            t.wait(t.app.buttons["connect.join"], 5)
-            t.captureAll("C02-02-connect", "Apassy Connect, not joined", both: details, audit: details, pages: count)
-            t.back()
-        }
-        for (id, group) in [("C02-03-general", "General"), ("C02-04-security", "Security"), ("C02-05-devices", "Devices")]
-        where open(t, group) {
+        for (id, page) in Self.pages[which] where open(t, page) {
             t.settle(1)
-            t.captureAll(id, "\(group), vault in iCloud Drive", both: details, audit: details, pages: count)
+            t.captureAll(id, "\(page), vault in iCloud Drive", both: details, audit: details, pages: count)
             t.back()
         }
+        guard root else { return }
+        // Last: a tap of the tour looks for a row downwards only.
+        for _ in 0..<4 where !t.app.canTap(t.app.buttons["settings.security"]) { t.app.pullDown(by: 200) }
+        t.captureAll("C02-01-root", "Settings, root to its end", both: details, audit: details, pages: count)
     }
 
-    func testC02EveryPage() { pages(tour("C02", "J8", Tour.vault), count: 5, details: true) }
+    func testC02EveryPage() { pages(tour("C02", "J8", Tour.vault), 0..<4, root: true, count: 3, details: true) }
+
+    func testC02TheLastPages() { pages(tour("C02", "J8", Tour.vault), 4..<9, root: false, count: 3, details: true) }
 
     func testC02EveryPageAtTheLargestText() {
-        pages(tour("C02", "J8", Tour.vault, textSize: .largest), count: 8, details: false)
+        pages(tour("C02", "J8", Tour.vault, textSize: .largest), 0..<4, root: true, count: 6, details: false)
     }
 
-    func testC02TheLastPagesAndTheEndOfTheRoot() {
-        let t = tour("C02", "J8", Tour.vault)
-        guard openSettings(t) else { return }
-        if open(t, "Agent Access") {
-            t.capture("C02-06-agent-access", "Agent Access, the entry only (TourRequests has the rest)")
-            t.back()
-        }
-        if open(t, "Advanced") {
-            t.captureAll("C02-07-advanced", "Advanced", both: true, audit: true, pages: 3)
-            t.back()
-        }
-        // Last: a tap of the tour looks for a row downwards only.
-        t.captureAll("C02-08-root-end", "Settings, root to its end with Status", pages: 3)
+    func testC02TheLastPagesAtTheLargestText() {
+        pages(tour("C02", "J8", Tour.vault, textSize: .largest), 4..<9, root: false, count: 6, details: false)
     }
 
     func testC15AddDeviceAtTheLargestText() {
         let t = tour("C15", "J9", Tour.vault, textSize: .largest)
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.tap(t.app.buttons["devices.add"], "Add Device")
-        t.captureAll("C15-02-add-device-connect", "Add Device, Apassy Connect", pages: 6)
+        guard openSettings(t), open(t, "Devices and requests") else { return }
+        t.tap(t.app.buttons["devices.add"], "Add device")
+        t.captureAll("C15-02-add-device-connect", "Add device, Apassy Connect", pages: 6)
     }
 
-    // MARK: C03 to C05 General
+    // MARK: C03 to C05 Notifications, export, one more vault
 
     func testC03TurnOnNotifications() {
         let t = tour("C03", "J8", Tour.vault)
-        guard openSettings(t), open(t, "General") else { return }
-        t.capture("C03-01-off", "General, notifications off")
-        flip(t, t.app.switches["Request Notifications"], "Request Notifications")
+        guard openSettings(t), open(t, "Notifications") else { return }
+        t.capture("C03-01-off", "Notifications off")
+        turnOnNotifications(t)
         let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
         if t.wait(allow, 8) {
             t.capture("C03-02-ios-asks", "iOS asks for the permission", state: "confirm")
@@ -188,24 +200,35 @@ final class TourSettings: XCTestCase {
 
         let relay = tour("C03", "J8", Tour.vault + ["-ApassyPreviewDecisions", "list"])
         relay.settle(4)
-        guard openSettings(relay), open(relay, "General") else { return }
-        flip(relay, relay.app.switches["Request Notifications"], "Request Notifications")
+        guard openSettings(relay), open(relay, "Notifications") else { return }
+        turnOnNotifications(relay)
         relay.settle(4)
         relay.capture("C03-04-on-with-requests", "Notifications on, a vault sends its requests here", state: "success")
-        relay.blocked(
-            "C03-05-denied", "Notifications denied in iOS, with Open Settings",
-            "iOS asks once for each installation, and this tour allows it. The denied state needs a second installation or the Settings app of iOS.")
-        relay.blocked(
-            "C03-06-registration-failed", "Registration failed, Retry Registration",
-            "Needs a failure of APNs (PushRegistrar.registrationFailed). No fixture gives one.")
+    }
+
+    func testC03NotificationsThatIOSBlocks() {
+        let t = tour("C03", "J8", Tour.vault + ["-ApassyPreviewNotifications", "denied"])
+        guard openSettings(t), open(t, "Notifications") else { return }
+        turnOnNotifications(t)
+        t.wait(t.app.buttons["notifications.turnOff"], 5)
+        t.capture("C03-05-denied", "Notifications denied in iOS, with Open Settings", state: "error", both: true, audit: true)
+        t.back()
+        t.settle(1)
+        t.capture("C03-07-denied-root", "Settings root, notifications blocked by iOS", state: "error")
+
+        let failed = tour(
+            "C03", "J8", Tour.vault + ["-ApassyPreviewDecisions", "list", "-ApassyPreviewNotifications", "failed"])
+        failed.settle(4)
+        guard openSettings(failed), open(failed, "Notifications") else { return }
+        turnOnNotifications(failed)
+        failed.wait(failed.app.buttons["Retry registration"], 5)
+        failed.capture("C03-06-registration-failed", "Registration failed, Retry registration", state: "error")
     }
 
     func testC04ExportAndDuplicates() {
         let t = tour("C04", "J10", Tour.vault)
-        guard openSettings(t), open(t, "General") else { return }
-        t.tap("Move to another app")
-        t.wait(t.app.navigationBars["Move to another app"], 6)
-        t.capture("C04-01-move", "Move to another app, export and how to import", both: true, audit: true)
+        guard openSettings(t), open(t, "Export to another app") else { return }
+        t.capture("C04-01-move", "Export to another app, and how to import", both: true, audit: true)
         t.tap("Export to another app")
         if t.wait(t.app.secureTextFields["Passphrase"].firstMatch, 8) {
             t.capture("C04-02-owner-check", "The passphrase before an export", state: "confirm")
@@ -216,6 +239,7 @@ final class TourSettings: XCTestCase {
         }
         t.capture("C04-04-cancelled", "After Cancel of the owner check")
         t.back()
+        guard open(t, "Manage vault") else { return }
         t.tap("Find duplicates")
         t.settle(2)
         t.capture("C04-05-duplicates", "Duplicates, the entry only (the vault tour has the merge)")
@@ -224,7 +248,7 @@ final class TourSettings: XCTestCase {
             "ASCredentialExportManager needs a second app that imports credentials; the Simulator has none.")
         t.blocked(
             "C04-07-import", "Import waits, and the result of an import",
-            "An import starts in another app (ASCredentialExchangeActivity with a token of iOS). Settings has no import control.")
+            "An import starts in another app (ASCredentialExchangeActivity with a token of iOS). Settings says how to start one.")
         t.blocked(
             "C04-08-autofill-settings", "Open AutoFill settings",
             "The button leaves Apassy for the Settings app of iOS (ASSettingsHelper).")
@@ -232,7 +256,7 @@ final class TourSettings: XCTestCase {
 
     func testC05AddAnotherVault() {
         let t = tour("C05", "J9", Tour.vault)
-        guard openSettings(t), open(t, "General") else { return }
+        guard openSettings(t), open(t, "Manage vault") else { return }
         t.tap("Add another vault")
         t.settle(1)
         t.capture("C05-01-add-a-vault", "Add a vault, from Settings (the start tour has its flows)", audit: true)
@@ -245,37 +269,46 @@ final class TourSettings: XCTestCase {
 
     func testC06RemoveAVaultInICloud() {
         let t = tour("C06", "J10", Tour.vault)
-        guard openSettings(t), open(t, "General") else { return }
-        let remove = t.app.row("Remove “Personal”")
+        guard openSettings(t), open(t, "Manage vault") else { return }
+        let remove = t.app.buttons["manage.remove"]
         t.app.stepDown(to: remove, steps: 6)
-        t.capture("C06-01-remove-row", "General, remove a vault that is in iCloud Drive")
-        t.tap(remove, "Remove “Personal” from this iPhone")
+        t.capture("C06-01-remove-row", "Manage vault, remove a vault that is in iCloud Drive")
+        t.tap(remove, "Remove from this iPhone")
         t.capture("C06-02-confirm", "Confirm the removal", state: "confirm", both: true, audit: true)
         closeDialog(t)
         t.capture("C06-03-cancelled", "After the confirmation was closed")
-        t.tap(remove, "Remove “Personal” from this iPhone")
+        t.tap(remove, "Remove from this iPhone")
         t.tap(t.app.buttons["Remove"].firstMatch, "Remove", scrolls: false)
         t.settle(3)
         t.capture("C06-04-removed", "The last vault is gone", state: "success")
-        t.blocked(
-            "C06-05-newest-changes", "The newest changes may be missing in iCloud, Remove anyway",
-            "Needs an iCloud vault with an unsent change or a failed sync. The preview sync always succeeds (PreviewVaultService.sync).")
         t.blocked(
             "C06-06-relay-silent", "The relay did not answer, Remove anyway",
             "Needs removeVault to fail with relay_unreachable. The preview never fails it.")
     }
 
+    func testC06RemoveAVaultWhoseSyncFailed() {
+        guard let t = syncProblem("C06", "error"), open(t, "Manage vault") else { return }
+        t.tap(t.app.buttons["manage.remove"], "Remove from this iPhone")
+        t.capture("C06-05-newest-changes", "The newest changes may be missing in iCloud, Remove anyway", state: "confirm")
+        closeDialog(t)
+    }
+
     func testC07DeleteTheOnlyCopy() {
         let t = tour("C07", "J10", Tour.design)
         t.settle(3)
-        guard openSettings(t), open(t, "General") else { return }
-        let delete = t.app.row("Delete “Studio”")
+        guard openSettings(t), open(t, "Manage vault") else { return }
+        let delete = t.app.buttons["manage.remove"]
         t.app.stepDown(to: delete, steps: 6)
-        t.capture("C07-01-delete-row", "General, delete a vault that is only on this iPhone")
-        t.tap(delete, "Delete “Studio”")
+        t.capture("C07-01-delete-row", "Manage vault, delete a vault that is only on this iPhone")
+        t.tap(delete, "Delete only copy")
         t.capture("C07-02-confirm", "Confirm the delete of the only copy", state: "confirm", both: true, audit: true)
         // The change of the look for the dark picture closes the question.
-        if !t.app.buttons["Delete the only copy"].exists { t.tap(delete, "Delete “Studio”") }
+        if !t.app.buttons["Delete the only copy"].exists { t.tap(delete, "Delete only copy") }
+        t.tap(t.app.alerts.buttons["Save to iCloud Drive first"], "Save to iCloud Drive first", scrolls: false)
+        t.wait(t.app.buttons["copy.save"], 5)
+        t.capture("C07-06-save-first", "Save to iCloud Drive first, from the question")
+        t.tap(t.app.buttons["Cancel"].firstMatch, "Cancel", scrolls: false)
+        t.tap(delete, "Delete only copy")
         t.tap(t.app.buttons["Delete the only copy"].firstMatch, "Delete the only copy", scrolls: false)
         t.wait(t.app.secureTextFields["Passphrase"].firstMatch, 8)
         t.capture("C07-03-owner-check", "The passphrase before the delete", state: "confirm")
@@ -294,35 +327,58 @@ final class TourSettings: XCTestCase {
         }
         guard openSettings(t) else { return }
         t.captureAll("C08-01-root", "Settings root, vault on the hosted relay (after a fixture join)", pages: 3)
-        guard open(t, "Devices") else { return }
-        t.capture("C08-02-devices", "Devices, vault on the hosted relay", audit: true)
+        guard open(t, "Sync and backup", above: true) else { return }
+        t.capture("C08-02-devices", "Sync and backup, vault on the hosted relay", audit: true)
         t.tap("Sync now")
         t.capture("C08-03-synced", "After Sync now", state: "success")
         t.tap("Team devices")
         t.settle(1)
         t.capture("C08-04-team-devices", "Team devices", audit: true)
         t.back()
-        t.captureAll("C08-05-devices-end", "Devices to its end, vault on the hosted relay", pages: 4)
+        t.captureAll("C08-05-devices-end", "Sync and backup to its end, vault on the hosted relay", pages: 4)
         t.back()
-        guard open(t, "General", above: true) else { return }
-        let remove = t.app.row("Remove “Personal”")
-        t.app.stepDown(to: remove, steps: 6)
-        t.capture("C08-06-remove-row", "General, remove a relay vault")
-        t.tap(remove, "Remove “Personal” from this iPhone")
+        guard open(t, "Manage vault") else { return }
+        t.capture("C08-06-remove-row", "Manage vault, remove a relay vault")
+        t.tap(t.app.buttons["manage.remove"], "Remove from this iPhone")
         t.capture("C08-07-confirm", "Confirm the removal of a relay vault", state: "confirm")
-        for (id, title, state) in [
-            ("C08-08-new-passphrase", "The passphrase changed on a Mac", "needs_passphrase"),
-            ("C08-09-stale-copy", "The relay copy differs: an older copy", "stale_copy"),
-            ("C08-10-forked-copy", "The relay copy differs: without the last change", "forked_copy"),
-            ("C08-11-removed", "A Mac removed this iPhone from the vault", "removed"),
-            ("C08-12-offline", "The sync is offline", "offline"),
-            ("C08-13-damaged", "The copy is damaged, or the sync failed", "damaged or error"),
-        ] {
-            t.blocked(id, title, "No fixture sets the sync state \(state); PreviewVaultService always reports ok.")
-        }
         t.blocked(
             "C08-14-team-devices-error", "Team devices: the relay did not answer",
             "PreviewVaultService.devices never fails.")
+    }
+
+    /// Each sync problem: the page that solves it, one tap from the fault on the root.
+    private func solve(_ id: String, _ title: String, _ state: String) -> Tour? {
+        guard let t = syncProblem("C08", state) else {
+            tour("C08", "J9", Tour.vault).blocked(id, title, "The preview showed no sync problem in this run.")
+            return nil
+        }
+        t.tap(t.app.buttons["settings.fault"], "Review")
+        t.wait(t.app.navigationBars["Sync and backup"], 6)
+        t.captureAll(id, title, state: state == "offline" ? "offline" : "error", audit: true, pages: 3)
+        return t
+    }
+
+    func testC08NewPassphrase() {
+        guard let t = solve("C08-08-new-passphrase", "The passphrase changed on a Mac", "needs_passphrase") else { return }
+        t.type(PreviewVaultID.passphrase + "\n", into: t.app.secureTextFields["New passphrase"], "New passphrase")
+        t.tap("Use new passphrase")
+        t.settle(2)
+        t.capture("C08-15-new-passphrase-used", "After the new passphrase", state: "success")
+    }
+
+    func testC08SyncedCopyDiffers() {
+        _ = solve("C08-10-forked-copy", "The server copy differs: without the last change", "forked_copy")
+        guard let t = solve("C08-09-stale-copy", "The server copy differs: an older copy", "stale_copy") else { return }
+        for _ in 0..<3 where !t.app.canTap(t.app.buttons["sync.useCopy"]) { t.app.pullDown(by: 200) }
+        t.tap(t.app.buttons["sync.useCopy"], "Use the server copy")
+        t.capture("C08-16-use-copy-confirm", "Use the server copy?", state: "confirm")
+        closeDialog(t)
+    }
+
+    func testC08SyncStopped() {
+        _ = solve("C08-11-removed", "A Mac removed this iPhone from the vault", "removed")
+        _ = solve("C08-12-offline", "The sync is offline", "offline")
+        _ = solve("C08-13-damaged", "The copy is damaged", "damaged")
     }
 
     func testC09VaultThroughTheMac() {
@@ -330,34 +386,34 @@ final class TourSettings: XCTestCase {
         guard finishJoin(t) else {
             return t.blocked("C09-01-devices", "A vault through the Mac", "The join of the fixture link did not end.")
         }
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.captureAll("C09-01-devices", "Devices, vault through the Mac over Tailscale (after a fixture join)", pages: 4)
+        guard openSettings(t), open(t, "Sync and backup") else { return }
+        t.captureAll("C09-01-devices", "Sync and backup, vault through the Mac over Tailscale (after a fixture join)", pages: 4)
         t.blocked(
             "C09-02-mac-silent", "Turn on Tailscale on this iPhone to reach the Mac",
             "Needs a node that does not answer (setQuestionsNode with unreachable: true). No launch argument sets it.")
         t.blocked(
-            "C09-03-dial", "Reaches your Mac through Apassy Connect, Mac is offline, Not on Connect",
+            "C09-03-dial", "Mac connection: Apassy Connect, Mac is offline, Not through Apassy Connect",
             "Needs the dial state of the core (setConnectDial). No launch argument sets it.")
     }
 
     func testC10AnotherVaultOnTheOwnServer() {
         let t = tour("C10", "J9", Tour.vault + ["-ApassyPreviewDecisions", "locked"])
         t.settle(4)
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.captureAll("C10-01-questions-of-vaults", "Devices, the questions of several vaults", pages: 4)
+        guard openSettings(t), open(t, "Devices and requests") else { return }
+        t.captureAll("C10-01-questions-of-vaults", "Devices and requests, the requests of several vaults", pages: 4)
         t.back()
-        guard open(t, "General", above: true) else { return }
+        guard open(t, "Manage vault", above: true) else { return }
         openPicker(t, "Vault")
-        t.capture("C10-02-vault-menu", "General, the menu of the vaults")
+        t.capture("C10-02-vault-menu", "Manage vault, the menu of the vaults")
         choose(t, "Family")
         t.settle(2)
         t.capture("C10-03-other-vault-locked", "The other vault is selected and locked", state: "locked")
         enter(t)
         t.settle(3)
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.captureAll("C10-04-own-server", "Devices, vault on the owner's own server", pages: 4)
+        guard openSettings(t), open(t, "Sync and backup") else { return }
+        t.captureAll("C10-04-own-server", "Sync and backup, vault on the owner's own server", pages: 4)
         t.blocked(
-            "C10-05-relay-ended", "Questions: Ended",
+            "C10-05-relay-ended", "Requests: Ended",
             "Needs setQuestionsRelayEnded(true) of the preview service. No launch argument sets it.")
         t.blocked(
             "C10-06-connect-vault", "Settings of a vault of the Apassy Connect account",
@@ -434,22 +490,22 @@ final class TourSettings: XCTestCase {
     func testC13SyncState() {
         let t = tour("C13", "J9", Tour.vault)
         guard openSettings(t) else { return }
-        t.app.stepDown(to: t.app.anything(containing: "Questions"), steps: 3)
         t.capture("C13-01-status", "The sync state on the Settings root")
-        guard open(t, "Devices") else { return }
-        t.capture("C13-02-devices", "Devices, vault in iCloud Drive")
+        guard open(t, "Sync and backup") else { return }
+        t.capture("C13-02-devices", "Sync and backup, vault in iCloud Drive")
         t.tap("Sync now")
         t.capture("C13-03-synced", "After Sync now", state: "success")
-        t.tap("Select the iCloud file again")
+        t.tap(t.app.buttons["sync.selectFile"], "Select the iCloud file again")
         t.settle(3)
         t.capture("C13-04-file-picker", "The file picker of iOS")
         t.tap(t.app.buttons["Cancel"].firstMatch, "Cancel", scrolls: false)
+        t.settle(1)
+        t.capture("C13-09-file-cancelled", "After Cancel of the file picker: the same page")
+        t.back()
+        guard open(t, "Devices and requests") else { return }
         t.tap("Open Requests")
         t.settle(1)
         t.capture("C13-05-requests", "Open Requests goes to the Requests tab")
-        t.blocked(
-            "C13-06-problem", "A sync problem above the library, and its way into Settings",
-            "The row shows for offline, needs_passphrase, removed, damaged, stale_copy, forked_copy and error. No fixture sets one.")
         t.blocked(
             "C13-07-requests-switch", "The Requests switch of this iPhone: off, asking, waiting, on, removed, move",
             "PreviewVaultService does not conform to ConnectRequestsCalling, so the rows never show.")
@@ -458,14 +514,27 @@ final class TourSettings: XCTestCase {
             "Needs a paired companion: a Mac that answers with the pinned certificate. Macs make no new Wi-Fi codes (ADR 0028).")
     }
 
+    func testC13SyncProblemAboveTheLibrary() {
+        let t = tour("C13", "J9", Tour.vault + ["-ApassyPreviewSync", "error"])
+        t.wait(t.app.buttons["vault.selector"], 30)
+        t.settle(4)
+        t.capture("C13-06-problem", "A sync problem above the library, and its way into Settings", state: "error")
+        guard openSettings(t) else { return }
+        t.capture("C13-10-problem-root", "The same problem on the Settings root", state: "error", audit: true)
+    }
+
     func testC14SaveToICloudDrive() {
         let t = tour("C14", "J9", Tour.design)
         t.settle(3)
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.capture("C14-01-only-here", "Devices, vault that is only on this iPhone", both: true)
+        guard openSettings(t), open(t, "Sync and backup") else { return }
+        t.capture("C14-01-only-here", "Sync and backup, vault that is only on this iPhone", both: true)
         t.tap(t.app.buttons["devices.saveToICloud"], "Save to iCloud Drive")
         t.settle(1)
         t.capture("C14-02-ask", "Save to iCloud Drive?", both: true, audit: true)
+        t.tap(t.app.buttons["Cancel"].firstMatch, "Cancel", scrolls: false)
+        t.settle(1)
+        t.capture("C14-07-cancelled", "After Cancel: the same page")
+        t.tap(t.app.buttons["devices.saveToICloud"], "Save to iCloud Drive")
         // No Return: the field has no action of its own here.
         t.type(PreviewVaultID.passphrase, into: t.app.secureTextFields["Passphrase"].firstMatch, "Passphrase")
         t.capture("C14-03-filled", "The passphrase is typed")
@@ -482,20 +551,20 @@ final class TourSettings: XCTestCase {
         t.capture("C14-05-saved", "Saved to the iCloud file", state: "success")
         t.tap(t.app.buttons["Done"].firstMatch, "Done", scrolls: false)
         t.settle(1)
-        t.capture("C14-06-devices-after", "Devices after the save")
+        t.capture("C14-06-devices-after", "Sync and backup after the save")
     }
 
-    // MARK: C15, C16 Add Device and the watch
+    // MARK: C15, C16 Add device and the watch
 
     func testC15AddDevice() {
         let t = tour("C15", "J9", Tour.vault)
-        guard openSettings(t), open(t, "Devices") else { return }
-        t.capture("C15-01-devices", "Devices, the list with Add Device")
-        t.tap(t.app.buttons["devices.add"], "Add Device")
+        guard openSettings(t), open(t, "Devices and requests") else { return }
+        t.capture("C15-01-devices", "Devices and requests, the list with Add device")
+        t.tap(t.app.buttons["devices.add"], "Add device")
         t.wait(t.app.buttons["addDevice.connect.iphone"], 5)
-        t.capture("C15-02-add-device-connect", "Add Device, Apassy Connect", both: true, audit: true)
+        t.capture("C15-02-add-device-connect", "Add device, Apassy Connect", both: true, audit: true)
         t.tap(t.app.segmentedControls.buttons["Self-hosted"], "Self-hosted", scrolls: false)
-        t.capture("C15-03-add-device-self-hosted", "Add Device, Self-hosted", both: true)
+        t.capture("C15-03-add-device-self-hosted", "Add device, Self-hosted", both: true)
         if t.tap(t.app.buttons["devices.connect"], "This iPhone") {
             t.settle(1)
             t.capture("C15-04-connect-this-iphone", "Connect this iPhone (the requests tour has the rest)")
@@ -504,21 +573,21 @@ final class TourSettings: XCTestCase {
         t.tap(t.app.segmentedControls.buttons["Apassy Connect"], "Apassy Connect", scrolls: false)
         t.tap(t.app.buttons["addDevice.connect.iphone"], "This iPhone")
         t.settle(1)
-        t.capture("C15-05-join-connect", "Join Apassy Connect, from Add Device")
+        t.capture("C15-05-join-connect", "Join Apassy Connect, from Add device")
     }
 
     func testC16AppleWatch() {
         let t = tour("C16", "J9", Tour.vault)
-        guard openSettings(t), open(t, "Devices") else { return }
+        guard openSettings(t), open(t, "Devices and requests") else { return }
         t.settle(2)
-        t.capture("C16-01-watch-row", "Devices, the row of the Apple Watch")
+        t.capture("C16-01-watch-row", "Devices and requests, the row of the Apple Watch")
 
         let page = tour("C16", "J9", Tour.vault + ["-ApassyOpen", "settings:addAppleWatch"])
         page.wait(page.app.navigationBars["Add Apple Watch"], 30)
         page.settle(1)
         page.capture("C16-02-add-apple-watch", "Add Apple Watch without a paired watch (opened by a route)", state: "error", both: true, audit: true)
         for (id, title) in [
-            ("C16-03-entry", "Add Device, Self-hosted, with the Apple Watch row"),
+            ("C16-03-entry", "Add device, Self-hosted, with the Apple Watch row"),
             ("C16-04-install", "Apassy is not on the watch: the install hint"),
             ("C16-05-scan", "Scan the code, sending, sent"),
         ] {
@@ -573,7 +642,7 @@ final class TourSettings: XCTestCase {
         guard openSettings(t), openConnect(t) else { return }
         t.settle(1)
         t.capture("C18-04-account", "Apassy Connect, joined", both: true, audit: true)
-        t.tap(t.app.buttons["connect.devices"], "Devices")
+        t.tap(t.app.buttons["connect.devices"], "Devices and requests")
         t.settle(1)
         t.capture("C18-05-devices", "Devices of an iPhone that is on an account")
         t.back()
@@ -600,12 +669,12 @@ final class TourSettings: XCTestCase {
             "PreviewVaultService.connectForget never fails.")
     }
 
-    // MARK: C19, C20 Advanced and the demo
+    // MARK: C19, C20 Help and about, and the demo
 
     func testC19VersionAndLicenses() {
         let t = tour("C19", "J10", Tour.vault)
-        guard openSettings(t), open(t, "Advanced") else { return }
-        t.capture("C19-01-version", "Advanced, with the version")
+        guard openSettings(t), open(t, "Help and about") else { return }
+        t.capture("C19-01-version", "Help and about, with the version")
         t.tap("Licenses")
         t.wait(t.app.navigationBars["Licenses"], 6)
         t.capture("C19-02-licenses", "Licenses", audit: true)
@@ -619,8 +688,8 @@ final class TourSettings: XCTestCase {
 
     func testC20SettingsOfTheDemo() {
         let t = tour("C20", "J10", Tour.vault)
-        guard openSettings(t), open(t, "Advanced") else { return }
-        t.tap(t.app.buttons["settings.tryDemo"], "Try the Demo")
+        guard openSettings(t), open(t, "Help and about") else { return }
+        t.tap(t.app.buttons["settings.tryDemo"], "Try the demo")
         guard t.wait(t.app.buttons["demo.leave"].firstMatch, 20) else {
             return t.capture("C20-01-demo", "The demo did not open", state: "error")
         }
@@ -628,22 +697,25 @@ final class TourSettings: XCTestCase {
         t.capture("C20-01-demo", "The demo, opened from Settings")
         guard openSettings(t) else { return }
         t.capture("C20-02-root", "Settings of the demo")
-        if open(t, "General") {
-            flip(t, t.app.switches["Request Notifications"], "Request Notifications")
-            t.capture("C20-03-not-available", "Not available in the demo", state: "error")
-            t.captureAll("C20-04-general", "General of the demo", pages: 4)
-            t.back()
-        }
         if open(t, "Security") {
             t.capture("C20-05-security", "Security of the demo")
             t.back()
         }
-        if open(t, "Devices") {
-            flip(t, t.app.switches["devices.demoWatch"], "Apple Watch")
-            t.captureAll("C20-06-devices", "Devices of the demo, with the sample switch of the watch", pages: 3)
+        if open(t, "Notifications") {
+            turnOnNotifications(t)
+            t.capture("C20-03-not-available", "Not available in the demo", state: "error")
             t.back()
         }
-        if open(t, "Advanced") { t.capture("C20-07-advanced", "Advanced of the demo") }
+        if open(t, "Devices and requests") {
+            flip(t, t.app.switches["devices.demoWatch"], "Apple Watch")
+            t.captureAll("C20-06-devices", "Devices and requests of the demo, with the sample switch of the watch", pages: 3)
+            t.back()
+        }
+        if open(t, "Manage vault") {
+            t.captureAll("C20-04-general", "Manage vault of the demo", pages: 4)
+            t.back()
+        }
+        if open(t, "Help and about") { t.capture("C20-07-advanced", "Help and about of the demo") }
         t.tap(t.top("demo.leave"), "Leave Demo", scrolls: false)
         t.settle(3)
         t.capture("C20-08-left", "After Leave Demo")
@@ -660,7 +732,7 @@ final class TourSettings: XCTestCase {
         locked.capture("C21-02-locked", "The lock screen, without Settings", state: "locked")
         for (id, title) in [
             ("C21-03-companion", "Settings from the companion-only screen"),
-            ("C21-04-general-no-vault", "General without a vault, with Add a vault"),
+            ("C21-04-general-no-vault", "Manage vault without a vault, with Add a vault"),
             ("C21-05-security-no-vault", "Security without a vault"),
         ] {
             locked.blocked(

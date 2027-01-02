@@ -49,8 +49,8 @@ final class TourStart: XCTestCase {
     func testS01WelcomeAfterTheLastVault() {
         let t = Tour(self, flow: "S01", job: "J1", Tour.vault)
         t.wait(t.app.buttons["Settings"], 30)
-        guard t.tap("Settings"), t.tap(t.app.button(containing: "General", "AutoFill"), "General"),
-            t.tap(t.app.row("Remove “Personal”"), "Remove vault")
+        guard t.tap("Settings"), t.tap(t.app.buttons["settings.manage"], "Manage vault"),
+            t.tap(t.app.buttons["manage.remove"], "Remove from this iPhone")
         else { return notReached(t, "S01-02-welcome-again", "The start screen after the last vault was removed") }
         let confirm = t.app.buttons["Remove"].firstMatch
         t.tap(confirm.exists ? confirm : t.app.buttons["Remove anyway"].firstMatch, "Remove", scrolls: false)
@@ -582,12 +582,14 @@ final class TourStart: XCTestCase {
         t.tap(t.app.tabBars.buttons["Vault"].firstMatch, "Vault tab", scrolls: false)
         t.tap("Settings")
         t.capture("S16-06-settings", "The demo: Settings")
-        t.tap(t.app.button(containing: "General", "AutoFill"), "General")
-        if t.tap(t.app.buttons["Move to another app"].firstMatch, "Move to another app") {
+        // The page before Security: the tour looks for a row downwards only.
+        t.tap(t.app.buttons["settings.export"], "Export to another app")
+        t.wait(t.app.navigationBars["Export to another app"], 6)
+        if t.tap(t.app.buttons["Export to another app"].firstMatch, "Export to another app") {
             t.capture("S16-07-not-available", "The demo: an action that is not available", state: "error")
         }
         t.back()
-        t.tap(t.app.button(containing: "Security", "auto-lock"), "Security")
+        t.tap(t.app.buttons["settings.security"], "Security")
         t.tap("Lock now")
         t.wait(passphraseField(t), 10)
         t.settle(1)
@@ -609,15 +611,15 @@ final class TourStart: XCTestCase {
         let t = Tour(self, flow: "S16", job: "J10", Tour.vault)
         t.wait(t.app.buttons["Settings"], 30)
         t.tap("Settings")
-        t.tap(t.app.button(containing: "Advanced", "demo"), "Advanced")
-        t.captureAll("S16-10-advanced", "Advanced, with Try the Demo", pages: 2)
-        t.tap(t.app.buttons["settings.tryDemo"], "Try the Demo")
+        t.tap(t.app.buttons["settings.help"], "Help and about")
+        t.captureAll("S16-10-advanced", "Help and about, with Try the demo", pages: 2)
+        t.tap(t.app.buttons["settings.tryDemo"], "Try the demo")
         t.wait(t.app.buttons["demo.leave"], 20)
         t.wait(t.app.row("GitHub"), 10)
         t.capture("S16-11-vault", "The demo, started from Settings", both: true)
         t.tap("Settings")
-        t.tap(t.app.button(containing: "Advanced", "demo"), "Advanced")
-        t.captureAll("S16-12-leave", "Advanced in the demo, with Leave Demo", both: true, pages: 2)
+        t.tap(t.app.buttons["settings.help"], "Help and about")
+        t.captureAll("S16-12-leave", "Help and about in the demo, with Leave demo", both: true, pages: 2)
         t.tap("Done")
         t.tap(t.top("demo.leave"), "Leave Demo", scrolls: false)
         t.settle(1)
@@ -772,7 +774,7 @@ final class TourStart: XCTestCase {
     /// Settings > Security > Lock now.
     private func lockNow(_ t: Tour) {
         t.tap("Settings")
-        t.tap(t.app.button(containing: "Security", "auto-lock"), "Security")
+        t.tap(t.app.buttons["settings.security"], "Security")
         t.tap("Lock now")
     }
 

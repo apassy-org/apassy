@@ -3,7 +3,7 @@ import Foundation
 import Observation
 
 /// "Save to iCloud Drive" for a vault that is only on this iPhone: after its creation, and in
-/// Settings > Devices. A failure changes nothing about the vault on this iPhone.
+/// Settings > Sync and backup. A failure changes nothing about the vault on this iPhone.
 @MainActor
 @Observable
 final class ICloudCopyModel {

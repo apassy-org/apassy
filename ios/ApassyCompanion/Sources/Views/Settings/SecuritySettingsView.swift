@@ -42,13 +42,11 @@ struct SecuritySettingsView: View {
                     }
                 }
                 if let frequencyError { Text(frequencyError).foregroundStyle(R9.bad) }
-            } header: {
-                R9SectionHeader("Owner checks")
             } footer: {
                 Text(
                     root.isDemo
                         ? "The demo asks for Face ID each time. This setting is not available in the demo."
-                        : "After you confirm with Face ID, Apassy doesn't ask again in this app until the time is up or your iPhone locks. Production requests and AutoFill always ask."
+                        : "For actions in this app: after Face ID, Apassy doesn't ask again until the time is up or your iPhone locks. Production requests and AutoFill always ask."
                 )
             }
         }
@@ -73,7 +71,10 @@ private struct SecuritySections: View {
         @Bindable var settings = vault.settings
         Group {
             Section {
-                if vault.gate.biometry != .none {
+                if vault.vaults.count > 1 { SettingsVaultRow(vault: vault, close: close) }
+                if vault.gate.biometry == .none {
+                    LabeledContent("Unlock with Face ID", value: "Not set up")
+                } else {
                     Toggle(
                         "Unlock with \(vault.gate.biometry.name)",
                         isOn: Binding(
@@ -88,7 +89,7 @@ private struct SecuritySections: View {
                             }))
                     .tint(R9.blue)
                 }
-                Picker("Lock after", selection: $settings.lockAfter) {
+                Picker("Lock after leaving Apassy", selection: $settings.lockAfter) {
                     ForEach(LockAfter.allCases) { Text($0.label).tag($0) }
                 }
                 if let faceIDError {
@@ -96,19 +97,15 @@ private struct SecuritySections: View {
                         .font(.footnote)
                         .foregroundStyle(R9.bad)
                 }
-                Button("Lock now", systemImage: "lock") {
+                Button("Lock now") {
                     close()
                     Task { await vault.lock() }
                 }
-            } header: {
-                R9SectionHeader("Unlock")
             }
             Section {
                 Picker("Clear copied secrets after", selection: $settings.clearAfter) {
                     ForEach(ClearAfter.allCases) { Text($0.label).tag($0) }
                 }
-            } header: {
-                R9SectionHeader("Clipboard privacy")
             } footer: {
                 Text("A copied secret stays on this iPhone only, not on your other devices.")
             }

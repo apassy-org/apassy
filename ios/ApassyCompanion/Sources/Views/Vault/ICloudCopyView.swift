@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 import UniformTypeIdentifiers
 
 /// "Save to iCloud Drive": the passphrase, then a folder. A new file; no other file changes.
@@ -60,11 +59,8 @@ struct ICloudCopyView: View {
             }
         }
         .r9SurfaceBackground()
-        .sheet(isPresented: $showsPicker) {
-            ICloudFolderPicker { folder in
-                showsPicker = false
-                if let folder { save(to: folder) }
-            }
+        .fileImporter(isPresented: $showsPicker, allowedContentTypes: [.folder]) { result in
+            if case .success(let folder) = result { save(to: folder) }
         }
         .task { await model.refresh() }
         .onChange(of: scenePhase) { _, phase in
@@ -81,19 +77,4 @@ struct ICloudCopyView: View {
         passphrase = ""
         Task { await model.save(folder: folder, passphrase: typed) }
     }
-}
-
-/// The folder for the first iCloud file.
-private struct ICloudFolderPicker: UIViewControllerRepresentable {
-    let onSelected: @MainActor (URL?) -> Void
-
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-    func makeCoordinator() -> ICloudVaultFilePicker.Coordinator { .init(onSelected: onSelected) }
 }

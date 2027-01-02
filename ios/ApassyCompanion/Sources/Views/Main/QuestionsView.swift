@@ -157,7 +157,7 @@ struct ApprovalsHub: View {
 /// asks iOS, an explicit owner action (`QuestionsModel.setNotifications`).
 enum NotificationsAsk {
     static let title = "Get notified when an agent asks?"
-    static let why = "So you see questions in time."
+    static let why = "So you see requests in time."
     static let turnOn = "Turn On Notifications"
     static let notNow = "Not Now"
 }
@@ -220,42 +220,56 @@ struct NotificationsAskSection: View {
     }
 }
 
-/// Owner preference and the effective OS/registration state, shared by General settings.
+/// The owner's choice and what iOS makes of it, in Settings and at the end of "Connect this iPhone".
 struct RequestsNotificationSettings: View {
     let model: QuestionsModel
+    var showsHeader = true
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @Environment(RootModel.self) private var root: RootModel?
 
     var body: some View {
+        let look = NotificationsLook.of(model.notificationStatus)
         Section {
-            Toggle("Request Notifications", isOn: Binding(
-                get: { model.notificationsOn },
-                set: { enabled in
-                    // The demo registers no push and asks iOS for nothing.
-                    if root?.isDemo == true { root?.showNotAvailableInDemo(); return }
-                    Task { await model.setNotifications(enabled) }
-                }))
-            Text(model.notificationSettingsMessage)
-                .font(.footnote)
-                .foregroundStyle(R9.mut)
-                .fixedSize(horizontal: false, vertical: true)
+            if look.isBlocked {
+                LabeledContent("Request notifications", value: look.value)
+                    .accessibilityIdentifier("notifications.blocked")
+            } else {
+                Toggle("Request notifications", isOn: Binding(
+                    get: { model.notificationsOn },
+                    set: { enabled in
+                        // The demo registers no push and asks iOS for nothing.
+                        if root?.isDemo == true { root?.showNotAvailableInDemo(); return }
+                        Task { await model.setNotifications(enabled) }
+                    }))
+                .accessibilityIdentifier("notifications.requests")
+            }
+            if let permission = look.permission { LabeledContent("iOS permission", value: permission) }
+            if let line = look.line {
+                HStack(alignment: .firstTextBaseline, spacing: R9RowIcon.spacing) {
+                    if look.isProblem { R9RowIcon("exclamationmark.triangle.fill", color: R9.warn) }
+                    SettingsNote(line)
+                }
+            }
             if model.notificationNeedsSettings {
                 Button("Open Settings") {
                     if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                 }
             }
+            if look.isBlocked {
+                Button("Stop asking for notifications") { Task { await model.setNotifications(false) } }
+                    .accessibilityIdentifier("notifications.turnOff")
+            }
             if model.notificationCanRetry {
-                Button("Retry Registration") { Task { await model.retryNotifications() } }
+                Button("Retry registration") { Task { await model.retryNotifications() } }
             }
-            if let pending = model.notificationsPendingText {
-                Text(pending).font(.footnote).foregroundStyle(R9.mut)
-            }
+            if let pending = model.notificationsPendingText { SettingsNote(pending) }
         } header: {
-            R9SectionHeader("Notifications")
+            if showsHeader { R9SectionHeader("Notifications") }
         } footer: {
-            Text("Alerts say only “A question is waiting”. Apple receives no request, vault, or agent details. An alert opens the Requests list. Registration does not guarantee delivery.")
+            Text("An alert comes when an agent waits for you, and says only “A question is waiting”. Apple receives no request, vault, or agent details. Registration does not guarantee delivery.")
         }
+        .tint(R9.blue)
         .task { await model.refreshNotificationStatus() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await model.refreshNotificationStatus() } }

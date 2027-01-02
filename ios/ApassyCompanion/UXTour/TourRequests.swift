@@ -1,7 +1,7 @@
 import XCTest
 
 /// The requests of agents and the agents themselves (jobs J5 and J6): the Requests tab with every kind
-/// of request that a fixture has, then the Agents tab and Settings > Agent Access. Flow letter R.
+/// of request that a fixture has, then the Agents tab. Flow letter R.
 ///
 /// In the preview vault a software key signs: an access or a declaration request waits five seconds in
 /// place of Face ID, and a question signs at once. Only the demo (R15) asks the Simulator for Face ID.
@@ -363,7 +363,7 @@ final class TourRequests: XCTestCase {
             "No launch argument gives a vault an `error`.")
         t.blocked(
             "R20-04-relay-ended", "Requests through this relay have ended",
-            "`setQuestionsRelayEnded` is for the model tests only. The notice is in Settings > Devices, not in Requests.")
+            "`setQuestionsRelayEnded` is for the model tests only. The notice is in Settings > Devices and requests, not in Requests.")
         t.blocked(
             "R20-05-removed", "This iPhone was removed from the requests",
             "No launch argument sets `removed`. It needs a removal on a real Mac.")
@@ -597,15 +597,13 @@ final class TourRequests: XCTestCase {
         t.capture("R31-03-removed", "The exception is removed (a key of the Simulator signs)", state: "success")
     }
 
-    /// R32: Settings > Agent Access, an agent with "only these items", and a disconnected agent.
+    /// R32: the Agents tab, an agent with "only these items", and a disconnected agent.
     func testR32AgentAccessInSettings() {
         let t = Tour(self, flow: "R32", job: "J6", Self.agents("list"))
         let app = t.app
-        t.tap(app.buttons["Settings"].firstMatch, "Settings", wait: 20, scrolls: false)
-        press(t, app.row("Agent Access"), "Agent Access")
-        t.wait(app.navigationBars["Agent Access"])
+        openAgents(t)
         t.wait(mac(app, "MacBook Pro"), 15)
-        t.capture("R32-01-agent-access", "Settings > Agent Access")
+        t.capture("R32-01-agent-access", "Agents, the Macs by vault")
         guard press(t, mac(app, "MacBook Pro"), "MacBook Pro of Work") else { return }
         t.wait(app.navigationBars["MacBook Pro"])
         t.captureAll("R32-02-shortened-report", "A report that was shortened", pages: 3)

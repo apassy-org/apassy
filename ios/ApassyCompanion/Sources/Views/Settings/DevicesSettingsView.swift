@@ -2,10 +2,8 @@ import ApassyVaultDemo
 import ApassyVaultKit
 import SwiftUI
 
-/// Settings > Devices: the sync of the vault (its state, "Sync now", the devices of the team, a new
-/// passphrase, the relay copy), the questions through the relay, the Mac on Wi-Fi (the
-/// companion), and Add Apple Watch (ADR 0039) when a watch with Apassy is paired. The account and
-/// its devices are in Settings > Apassy Connect (`ConnectSettingsView`).
+/// Settings > Devices and requests: this iPhone, the other devices, the Apple Watch, and how the
+/// requests reach this iPhone. The account is in Settings > Apassy Connect (`ConnectSettingsView`).
 ///
 /// Each route uses the words of `docs/design/devices-settings-mockup.html`: "via your Mac" for a
 /// node on the tailnet (a pinned relay), "via Apassy Connect" or "via your own server", and "Wi-Fi".
@@ -18,59 +16,43 @@ struct DevicesSettingsView: View {
 
     var body: some View {
         R9Form {
-            if !root.isDemo { DeviceListSection(connect: connect) }
-            if let vault = root.vault, vault.hasVault, vault.isUnlocked {
-                SyncSettingsSections(vault: vault)
-            }
+            if root.isDemo { Section { DemoWatchSwitch() } } else { DeviceListSection(connect: connect) }
             Section {
-                if !root.isManaged { MacReachRow(connect: connect) }
                 QuestionsStateRow()
+                if !root.isManaged { MacReachRow(connect: connect) }
                 MacPairingRow()
                 if let ui {
-                    Button("Open Requests", systemImage: "checkmark.circle") {
+                    Button("Open Requests") {
                         ui.tab = .decisions
                         close()
                     }
                 }
             } header: {
-                R9SectionHeader("Approve agent runs")
+                R9SectionHeader("Requests")
             } footer: {
-                Text(
-                    root.isDemo
-                        ? "In the demo, the questions come from “\(DemoVault.macName)”, a Mac of sample data. Pairing, the relay, and the Apple Watch are not available in the demo."
-                        : DevicesFooter.text(wifiPaired: root.companionIsPaired, managed: root.isManaged)
-                )
-            }
-            if root.isDemo {
-                Section {
-                    DemoWatchSwitch()
-                } header: {
-                    R9SectionHeader("Apple Watch")
+                if root.isDemo {
+                    Text("Samples from “\(DemoVault.macName)”, a Mac that does not exist. Pairing is not available in the demo.")
+                } else if isOff {
+                    Text("Turn them on with Add device.")
                 }
             }
-            // The line of a removal or an old account file names this page: its control is here too.
-            if !root.isDemo, ConnectDevicesText.stateLine(connect) != nil {
-                ConnectAccountSection(status: connect) { await loadConnect() }
-            }
         }
-        .navigationTitle("Devices")
+        .navigationTitle("Devices and requests")
         .navigationBarTitleDisplayMode(.inline)
         .task { if !root.isDemo { AppleWatchLink.shared.activate() } }
         .task {
             // The Connect route shows only when the core reports its dial (plan s7 unit I2).
             guard !root.isDemo else { return }
-            await loadConnect()
+            connect = try? await root.vault?.service.connectStatus()
         }
     }
 
-    private func loadConnect() async {
-        connect = try? await root.vault?.service.connectStatus()
-    }
+    /// A vault of the account has its own switch above.
+    private var isOff: Bool { !root.isManaged && SettingsStatus.requests(.init(root)) == "Off" }
 }
 
-/// Leaving Apassy Connect (plan s7 unit I3), in Settings > Apassy Connect, and in Settings > Devices
-/// while a removal or an old account file needs it. It shows only while this iPhone is a device of an
-/// account (also one that removed it, or one whose account file is from an earlier version of Apassy,
+/// Leaving Apassy Connect (plan s7 unit I3), in Settings > Apassy Connect. It shows only while this
+/// iPhone is a device of an account (also one that removed it, or one whose account file is from an earlier version of Apassy,
 /// which this iPhone must join again): the line of that state, one quiet line for the devices that
 /// this iPhone could not verify (or, when the signed device list itself did not verify, the line that
 /// says so and that nothing was changed), and the one control of the account, "Forget This iPhone…"
@@ -119,8 +101,9 @@ struct ConnectAccountSection: View {
                 }
             }
         }
-        .confirmationDialog(ConnectDevicesText.confirmTitle, isPresented: $confirming, titleVisibility: .visible) {
+        .alert(ConnectDevicesText.confirmTitle, isPresented: $confirming) {
             Button(ConnectDevicesText.confirmButton, role: .destructive) { forget() }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text(verbatim: ConnectDevicesText.confirmMessage(status))
         }
@@ -145,8 +128,8 @@ struct ConnectAccountSection: View {
     }
 }
 
-/// "Reaches your Mac through: Tailscale, Apassy Connect, Wi-Fi" (plan s7 unit I1): the routes that
-/// reach a Mac now. Apassy Connect shows only when the core reports that it dials through it.
+/// "Mac connection: Tailscale, Apassy Connect, Wi-Fi" (plan s7 unit I1): the routes that reach a Mac
+/// now. Apassy Connect shows only when the core reports that it dials through it.
 struct MacReachRow: View {
     /// The Connect status of this iPhone (`connect_status`), nil until it is known.
     let connect: ConnectStatus?
@@ -158,9 +141,7 @@ struct MacReachRow: View {
             vaults: root.vault?.vaults ?? [], questionRoutes: questionRoutes.map(\.route),
             wifiPaired: root.companionIsPaired, connect: connect)
         if let line = MacReach.line(routes) {
-            Text(verbatim: line)
-                .font(.footnote)
-                .foregroundStyle(R9.mut)
+            LabeledContent("Mac connection", value: line)
                 .accessibilityIdentifier("devices.macReach")
         }
         // A quiet state of the dial: no error, no hint (section 5.15).
@@ -173,7 +154,7 @@ struct MacReachRow: View {
     }
 }
 
-/// The questions of the vaults: connected or not, and their route. "via your Mac" for a team on a
+/// The requests of the vaults: connected or not, and their route. "via your Mac" for a team on a
 /// node (the relay inside the Mac app, over Tailscale), with the node's name; "via Apassy relay"
 /// else. A node that does not answer adds one quiet line.
 struct QuestionsStateRow: View {
@@ -183,14 +164,15 @@ struct QuestionsStateRow: View {
         let routes = root.questions?.phase == .ready ? (root.questions?.questionRoutes ?? []) : []
         let ended = root.questions?.relayEnded == true
         if routes.isEmpty, ended {
-            LabeledContent("Questions", value: RelayEndedNotice.value)
+            LabeledContent("Requests", value: RelayEndedNotice.value)
         } else if routes.isEmpty || root.isManaged {
-            LabeledContent("Questions", value: state)
+            LabeledContent("Requests", value: SettingsStatus.requests(.init(root)))
+                .accessibilityIdentifier("devices.requestsState")
         } else if routes.count == 1, let only = routes.first {
-            route(title: "Questions", only.route, words: only.nodeWordsLine)
+            route(title: "Requests", only.route, words: only.nodeWordsLine)
         } else {
             ForEach(routes) { item in
-                route(title: "Questions of “\(item.vault.vaultName)”", item.route, words: item.nodeWordsLine)
+                route(title: "Requests of “\(item.vault.vaultName)”", item.route, words: item.nodeWordsLine)
             }
         }
         if let line = root.questions?.unreachableLine {
@@ -231,17 +213,6 @@ struct QuestionsStateRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("devices.questionsRoute")
-    }
-
-    private var state: String {
-        switch root.questions?.phase {
-        case .ready?:
-            root.questions?.namesVaults == true ? "Connected, \(root.questions?.vaults.count ?? 0) vaults" : "Connected"
-        case .locked?: "Locked"
-        case .off?: "Not connected"
-        case .failed?: "Not available"
-        case .loading?, nil: "Checking"
-        }
     }
 }
 
@@ -301,226 +272,6 @@ struct MacPairingRow: View {
         default:
             // The Mac makes no new Wi-Fi pairing codes (ADR 0028): nothing to show or start here.
             EmptyView()
-        }
-    }
-}
-
-/// The sync sections of an unlocked vault.
-private struct SyncSettingsSections: View {
-    let vault: VaultModel
-
-    @State private var newPassphrase = ""
-    @State private var passphraseError: String?
-    @State private var working = false
-    @State private var confirmingRelayCopy = false
-    @State private var showsICloudPicker = false
-    @State private var reconnectModel: ICloudReconnectModel?
-    @State private var copyModel: ICloudCopyModel?
-    @Environment(RootModel.self) private var root
-
-    var body: some View {
-        Group {
-            syncSection
-            syncProblem
-        }
-        .sheet(isPresented: $showsICloudPicker) {
-            ICloudVaultFilePicker { url in
-                showsICloudPicker = false
-                guard let url, let reconnectModel else { return }
-                Task {
-                    vault.stopSync()
-                    if await reconnectModel.reconnect(url) {
-                        await vault.didJoin()
-                    }
-                    vault.startSync()
-                }
-            }
-        }
-        .sheet(isPresented: Binding(get: { copyModel != nil }, set: { if !$0 { copyModel = nil } })) {
-            if let copyModel {
-                ICloudCopyView(model: copyModel, done: "Done", skip: "Cancel") { self.copyModel = nil }
-                    .interactiveDismissDisabled(copyModel.isWorking)
-            }
-        }
-    }
-
-    private func saveToICloudDrive() {
-        guard let entry = vault.vault else { return }
-        copyModel = ICloudCopyModel(
-            save: { [vault] in try await vault.saveToICloudDrive(folder: $0, passphrase: $1) },
-            hasUnfinished: { [vault] in await vault.service.hasUnfinishedICloudSave(vaultID: entry.id) })
-    }
-
-    @ViewBuilder
-    private var syncSection: some View {
-        Section {
-            if vault.vault?.syncs == true {
-                LabeledContent("Sync service", value: Self.serviceText(vault.vault))
-                if let entry = vault.vault, let detail = DeviceRoute.of(entry)?.detail {
-                    Text(detail)
-                        .font(.footnote)
-                        .foregroundStyle(R9.mut)
-                }
-                if let notice = FreeRelayNotice.relaySyncLine(for: vault.vault) {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(R9.mut)
-                }
-                LabeledContent("Sync") {
-                    Text(vault.syncStatus?.message ?? "Not synced yet")
-                        .multilineTextAlignment(.trailing)
-                }
-                LabeledContent("Last sync") {
-                    if let date = VaultText.date(vault.syncStatus?.lastSyncAt) {
-                        Text(date, format: .relative(presentation: .named))
-                    } else {
-                        Text("Never")
-                    }
-                }
-                Button {
-                    Task { await vault.syncNow() }
-                } label: {
-                    HStack {
-                        Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
-                        if vault.isSyncing {
-                            Spacer()
-                            ProgressView()
-                        }
-                    }
-                }
-                .disabled(vault.isSyncing)
-                if vault.vault?.isRelay == true {
-                    NavigationLink("Team devices") { DevicesView(vault: vault) }
-                }
-                if vault.vault?.isICloud == true {
-                    Button("Select the iCloud file again", systemImage: "icloud") {
-                        guard let entry = vault.vault else { return }
-                        if reconnectModel == nil {
-                            reconnectModel = ICloudReconnectModel(service: vault.service, vaultID: entry.id)
-                        }
-                        showsICloudPicker = true
-                    }
-                    .disabled(reconnectModel?.isWorking == true)
-                    Text("If sync cannot find the file, select the same .apassy file in Files > iCloud Drive > Apassy.")
-                        .font(.footnote)
-                        .foregroundStyle(R9.mut)
-                    if let message = reconnectModel?.message {
-                        Text(message).font(.footnote).foregroundStyle(R9.bad)
-                    }
-                }
-            } else {
-                Text("This vault is only on this iPhone.")
-                    .foregroundStyle(R9.mut)
-                if vault.vault?.isOnlyCopy == true, !root.isDemo {
-                    Button("Save to iCloud Drive", systemImage: "icloud") { saveToICloudDrive() }
-                        .accessibilityIdentifier("devices.saveToICloud")
-                }
-            }
-        } header: {
-            Text("Sync of “\(vault.vault?.name ?? "")”")
-        } footer: {
-            if vault.vault?.isICloud == true {
-                Text(
-                    "Sync through iCloud Drive is free. The iCloud file stays when you remove this local vault."
-                )
-            } else if vault.vault?.isNode == true {
-                Text(
-                    "This vault syncs through the relay inside Apassy on your Mac, over Tailscale. It keeps only an encrypted copy. Turn on Tailscale on this iPhone to sync."
-                )
-            } else if vault.vault?.isRelay == true {
-                Text("This vault syncs through \(Self.serviceName(vault.vault)). It keeps only an encrypted copy.")
-            }
-        }
-    }
-
-    /// The value of "Sync service": "iCloud Drive", or the route word of a relay vault.
-    static func serviceText(_ entry: VaultEntry?) -> String {
-        if entry?.isICloud == true { return "iCloud Drive" }
-        return entry.flatMap { DeviceRoute.of($0) }?.text ?? "Not synced"
-    }
-
-    /// The server of a relay vault in a sentence: "Apassy Connect" or "your own server".
-    static func serviceName(_ entry: VaultEntry?) -> String {
-        FreeRelayNotice.isHosted(entry?.relayURL) ? "Apassy Connect" : "your own server"
-    }
-
-    @ViewBuilder
-    private var syncProblem: some View {
-        switch (vault.syncStatus?.state, vault.vault?.isRelay == true) {
-        case (.needsPassphrase?, _):
-            Section {
-                Text("Type the new passphrase of “\(vault.vault?.name ?? "")” to go on syncing.")
-                SecureField("New passphrase", text: $newPassphrase)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if let passphraseError {
-                    Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
-                }
-                Button("Use the new passphrase") { takeNewPassphrase() }
-                    .disabled(newPassphrase.isEmpty || working)
-            } header: {
-                R9SectionHeader("The passphrase changed on a Mac")
-            }
-        case (.staleCopy?, true), (.forkedCopy?, true):
-            let texts = SyncCopyText(managed: vault.vault?.isConnect == true)
-            Section {
-                Text(vault.syncStatus?.state == .staleCopy ? texts.stale : texts.forked)
-                Button(texts.use) { confirmingRelayCopy = true }
-                    .disabled(working)
-                if let passphraseError {
-                    Text(passphraseError).font(.footnote).foregroundStyle(R9.bad)
-                }
-            } header: {
-                R9SectionHeader(texts.title)
-            } footer: {
-                Text("Changes on this iPhone that are not in that copy are lost.")
-            }
-            .confirmationDialog("\(texts.use)?", isPresented: $confirmingRelayCopy, titleVisibility: .visible) {
-                Button(texts.use, role: .destructive) { useRelayCopy() }
-            } message: {
-                Text("This iPhone takes the copy \(texts.place). Its own changes that are not in that copy are lost.")
-            }
-        case (.removed?, true):
-            Section {
-                Label("A Mac removed this iPhone from the vault.", systemImage: "iphone.slash")
-                Text(
-                    "This iPhone does not sync any more. Remove the vault in General, then add it again from the Mac if you need it."
-                )
-                .font(.footnote)
-                .foregroundStyle(R9.mut)
-            }
-        default:
-            EmptyView()
-        }
-    }
-
-    // MARK: Actions
-
-    private func takeNewPassphrase() {
-        let typed = newPassphrase
-        newPassphrase = ""
-        working = true
-        Task {
-            defer { working = false }
-            do {
-                try await vault.takeNewPassphrase(typed)
-                passphraseError = nil
-            } catch {
-                passphraseError = error.localizedDescription
-            }
-        }
-    }
-
-    private func useRelayCopy() {
-        working = true
-        Task {
-            defer { working = false }
-            do {
-                try await vault.useRelayCopy()
-                passphraseError = nil
-            } catch {
-                passphraseError = error.localizedDescription
-            }
         }
     }
 }

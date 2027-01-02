@@ -14,11 +14,11 @@ final class ConnectUITests: XCTestCase {
         capture(app, "iphone-connect-safety-words")
         // The next step asks for notifications, with one line on why.
         XCTAssertTrue(app.buttons["Turn On Notifications"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "So you see questions in time.")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "So you see requests in time.")).firstMatch.exists)
         capture(app, "iphone-connect-notifications")
         app.buttons["Not Now"].tap()
         XCTAssertTrue(app.buttons["Open Requests"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.switches["Request Notifications"].exists)
+        XCTAssertTrue(app.switches["notifications.requests"].exists)
         capture(app, "iphone-connect-success")
         app.buttons["Open Requests"].tap()
         XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 5))

@@ -48,16 +48,6 @@ struct DeviceRouteTests {
         #expect(FreeRelayNotice.relaySyncLine(for: Self.entry(relay: Self.origin, pin: Self.pin)) == nil)
     }
 
-    @Test("the Devices footer names the Mac on Wi-Fi only while one is paired, and never the Apassy relay")
-    func footer() {
-        #expect(!DevicesFooter.text(wifiPaired: false).contains("Wi-Fi"))
-        #expect(DevicesFooter.text(wifiPaired: true).hasSuffix("Runs of the Mac on Wi-Fi show on the same network."))
-        for paired in [false, true] {
-            #expect(!DevicesFooter.text(wifiPaired: paired).contains("Apassy relay"))
-            #expect(DevicesFooter.text(wifiPaired: paired).contains("Via your Mac, use Tailscale or Apassy Connect."))
-        }
-    }
-
     @Test("the node words line shows the words of the core, and nothing for a hosted team")
     func nodeWordsLine() {
         let words = "noodle monkey dinner sled guitar garden"
@@ -141,8 +131,8 @@ struct DeviceRouteTests {
             DeviceRoute.unreachableLine(nodes, connect: nil, managed: true)
                 == "Mac mini does not answer. Open Apassy there.")
         let copy = SyncCopyText(managed: true)
-        texts += [copy.title, copy.use, copy.stale, copy.forked, copy.place, ConnectDevicesText.footer]
-        texts += [DevicesFooter.text(wifiPaired: true, managed: true), Decisions.wifiOnlyLine(vault: "Personal", managed: true)]
+        texts += [copy.title, copy.use, copy.stale, copy.forked, copy.place, copy.loss, ConnectDevicesText.footer]
+        texts += [Decisions.wifiOnlyLine(vault: "Personal", managed: true)]
         for error in ["relay_unreachable", "feed_unavailable", "feed_rate"] {
             let vault = FeedVault(vaultID: "v", vaultName: "Personal", teamID: "t", error: error, relayEnded: false, macs: [])
             texts += [AgentsText.vaultProblem(vault, managed: true) ?? "relay"]
@@ -152,7 +142,7 @@ struct DeviceRouteTests {
             #expect(!text.contains("Tailscale"), "\(text)")
         }
         // The self-hosted texts stay.
-        #expect(SyncCopyText(managed: false).use == "Use the relay copy")
+        #expect(SyncCopyText(managed: false).use == "Use the server copy")
     }
 }
 

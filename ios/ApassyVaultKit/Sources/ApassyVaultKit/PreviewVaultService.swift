@@ -707,7 +707,7 @@ public actor PreviewVaultService: VaultService {
         guard store.active == syncing else {
             throw VaultError(.wrongVault, "Another vault is active now. Try again.")
         }
-        status.lastSyncAt = Int64(Date().timeIntervalSince1970)
+        if status.state == .ok { status.lastSyncAt = Int64(Date().timeIntervalSince1970) }
         return currentSyncStatus()
     }
 
@@ -740,6 +740,7 @@ public actor PreviewVaultService: VaultService {
             throw VaultError(.wrongPassphrase, "The passphrase does not open this vault.")
         }
         status.state = .ok
+        status.message = "Up to date."
         return PassphraseChange(status: status, rekeyed: true)
     }
 
@@ -749,6 +750,7 @@ public actor PreviewVaultService: VaultService {
             throw VaultError(.notAllowed, "This vault does not use a relay.")
         }
         status.state = .ok
+        status.message = "Up to date."
         return status
     }
 

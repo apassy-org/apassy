@@ -558,14 +558,11 @@ final class AgentsUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Connect this iPhone"].waitForExistence(timeout: 10))
     }
 
-    func testSettingsReachesAgentAccessAndRevocation() {
+    /// The Agents tab is the one place of the agents: Settings has no row for them.
+    func testAgentsTabReachesAgentAccessAndRevocation() {
         let app = launch(["-ApassyOpen", "vault", "-ApassyPreviewAgents", "list"])
-        XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
-        XCTAssertTrue(app.tabBars.buttons["Agents"].exists)
-        app.buttons["Settings"].tap()
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Agent Access")).firstMatch
-            .tap()
-        XCTAssertTrue(app.navigationBars["Agent Access"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["Agents"].waitForExistence(timeout: 15))
+        app.tabBars.buttons["Agents"].tap()
         openAgent(app, mac: "MacBook Pro", agent: "Claude Code")
         let remove = app.buttons["Remove access: Deploy key"]
         XCTAssertTrue(remove.waitForExistence(timeout: 5))

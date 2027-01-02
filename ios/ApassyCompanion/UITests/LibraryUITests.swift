@@ -154,7 +154,7 @@ final class LibraryUITests: XCTestCase {
         let app = launch()
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
         app.buttons["Settings"].tap()
-        let security = app.button(containing: "Security", "auto-lock")
+        let security = app.buttons["settings.security"]
         XCTAssertTrue(security.waitForExistence(timeout: 5))
         security.tap()
         XCTAssertTrue(app.navigationBars["Security"].waitForExistence(timeout: 5))
@@ -296,25 +296,174 @@ final class LibraryUITests: XCTestCase {
 
     // MARK: Settings
 
-    /// Apassy Connect is the first group of Settings. Without an account it offers only to join the one
-    /// of the Mac, and goes on to Devices.
-    func testSettingsOpensApassyConnect() {
-        let app = launch()
+    /// The pages of Settings in their order, each with its name on the row and on its bar.
+    private static let pages = [
+        ("security", "Security"), ("autofill", "AutoFill"), ("notifications", "Notifications"),
+        ("sync", "Sync and backup"), ("devices", "Devices and requests"), ("export", "Export to another app"),
+        ("manage", "Manage vault"), ("connect", "Apassy Connect"), ("help", "Help and about"),
+    ]
+
+    private func openSettings(_ arguments: [String] = []) -> XCUIApplication {
+        let app = launch(["-ApassyOpen", "vault"] + arguments)
         XCTAssertTrue(app.buttons["Settings"].waitForExistence(timeout: 15))
         app.buttons["Settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        let connect = app.buttons["settings.connect"]
-        XCTAssertTrue(connect.waitForExistence(timeout: 5))
-        XCTAssertLessThan(connect.frame.minY, app.button(containing: "General", "AutoFill").frame.minY)
-        connect.tap()
-        XCTAssertTrue(app.navigationBars["Apassy Connect"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    private func openPage(_ app: XCUIApplication, _ page: String, _ title: String, line: UInt = #line) {
+        let row = app.buttons["settings.\(page)"]
+        app.scroll(to: row, swipes: 2)
+        row.tap()
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), title, line: line)
+    }
+
+    /// Nine rows, each with the name of its page and its state, in the order of the plan.
+    func testSettingsHasOneRowForEachPage() {
+        let app = openSettings()
+        XCTAssertTrue(app.buttons["settings.folders"].exists)
+        var above = -CGFloat.infinity
+        for (page, title) in Self.pages {
+            let row = app.buttons["settings.\(page)"]
+            XCTAssertTrue(row.exists, page)
+            XCTAssertTrue(row.label.hasPrefix(title), row.label)
+            XCTAssertGreaterThan(row.label.count, title.count, "The row says its state: \(row.label)")
+            XCTAssertGreaterThan(row.frame.minY, above, "\(page) is out of order")
+            above = row.frame.minY
+        }
+        keepScreenshot(app, "settings-root")
+        for (page, title) in Self.pages {
+            openPage(app, page, title)
+            app.goBack()
+            XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        }
+    }
+
+    /// The launch routes of earlier versions still open the page that has their rows now.
+    func testOldSettingsRoutesOpenTheirPages() {
+        for (route, title) in [("general", "Manage vault"), ("advanced", "Help and about"), ("agents", "Agent Access")] {
+            let app = launch(["-ApassyOpen", "settings:\(route)"])
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 15), route)
+        }
+    }
+
+    /// The file picker of iOS opens over Settings, and its Cancel comes back to the same page.
+    func testSelectTheICloudFileAgainComesBackToItsPage() {
+        let app = openSettings()
+        openPage(app, "sync", "Sync and backup")
+        let select = app.buttons["sync.selectFile"]
+        for _ in 0..<2 {
+            app.scroll(to: select, swipes: 2)
+            select.tap()
+            cancelFilePicker(app, over: select)
+            XCTAssertTrue(app.navigationBars["Sync and backup"].waitForExistence(timeout: 5))
+            XCTAssertTrue(select.waitForExistence(timeout: 5))
+        }
+    }
+
+    /// "Save to iCloud Drive" opens over Settings, then the folder picker. Each Cancel goes one step back.
+    func testSaveToICloudDriveComesBackToItsPage() {
+        let app = openSettings(["-ApassyPreviewScenes", "design"])
+        openPage(app, "sync", "Sync and backup")
+        let save = app.buttons["devices.saveToICloud"]
+        app.scroll(to: save, swipes: 2)
+        save.tap()
+        let next = app.buttons["copy.save"]
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        let passphrase = app.secureTextFields["Passphrase"]
+        passphrase.tap()
+        passphrase.typeText(PreviewVaultID.passphrase)
+        app.scroll(to: next, swipes: 2)
+        next.tap()
+        cancelFilePicker(app, over: next)
+        XCTAssertTrue(next.waitForExistence(timeout: 5), "The question stays after Cancel of the folder")
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(next.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Sync and backup"].exists)
+        XCTAssertTrue(save.isHittable)
+    }
+
+    /// Wait until the picker of iOS covers `control`, and until its Cancel shows `control` again.
+    private func cancelFilePicker(_ app: XCUIApplication, over control: XCUIElement, line: UInt = #line) {
+        let cancels = app.buttons.matching(identifier: "Cancel")
+        var cancel: XCUIElement?
+        for _ in 0..<20 where cancel == nil {
+            if !app.canTap(control) { cancel = cancels.allElementsBoundByIndex.last { app.canTap($0) } }
+            if cancel == nil { _ = app.otherElements["picker.never"].waitForExistence(timeout: 0.5) }
+        }
+        XCTAssertNotNil(cancel, "The picker of iOS opens with its Cancel", line: line)
+        cancel?.tap()
+        let back = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == YES"), object: control)
+        XCTAssertEqual(XCTWaiter().wait(for: [back], timeout: 8), .completed, "Cancel closes the picker", line: line)
+    }
+
+    /// The row and its question say the same, Cancel shows, and the only copy has a way to save it first.
+    func testRemovalSaysTheSameBeforeAndInItsQuestion() {
+        let app = openSettings(["-ApassyPreviewScenes", "design"])
+        openPage(app, "manage", "Manage vault")
+        let effect = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Nobody can restore it.")).firstMatch
+        XCTAssertTrue(effect.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["manage.saveFirst"].exists)
+        let text = effect.label
+        app.buttons["manage.remove"].tap()
+        let question = app.alerts.firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        XCTAssertTrue(question.staticTexts[text].exists, text)
+        XCTAssertTrue(question.buttons["Delete the only copy"].exists)
+        XCTAssertTrue(question.buttons["Cancel"].isHittable)
+        keepScreenshot(app, "settings-delete-only-copy")
+        question.buttons["Save to iCloud Drive first"].tap()
+        XCTAssertTrue(app.buttons["copy.save"].waitForExistence(timeout: 5))
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Manage vault"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["manage.remove"].exists, "Nothing was deleted")
+    }
+
+    /// Notifications that iOS blocks show no switch that looks on, here and on the row.
+    func testBlockedNotificationsDoNotLookOn() {
+        let app = openSettings([
+            "-ApassyPreviewNotifications", "denied", "-ApassyQuestionNotifications", "YES",
+        ])
+        let fault = app.buttons["settings.fault"]
+        XCTAssertTrue(fault.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["settings.notifications"].label.contains("Blocked by iOS"))
+        fault.tap()
+        XCTAssertTrue(app.navigationBars["Notifications"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["notifications.turnOff"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.switches["notifications.requests"].exists)
+        XCTAssertTrue(app.buttons["Open Settings"].exists)
+        keepScreenshot(app, "settings-notifications-blocked")
+    }
+
+    /// A sync problem is one tap from Settings, and its solution is on the page that opens.
+    func testASyncProblemLeadsToItsSolution() {
+        let app = openSettings(["-ApassyPreviewSync", "needs_passphrase"])
+        let fault = app.buttons["settings.fault"]
+        XCTAssertTrue(fault.waitForExistence(timeout: 10))
+        fault.tap()
+        XCTAssertTrue(app.navigationBars["Sync and backup"].waitForExistence(timeout: 5))
+        let field = app.secureTextFields["New passphrase"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.tap()
+        field.typeText(PreviewVaultID.passphrase + "\n")
+        let use = app.buttons["Use new passphrase"]
+        app.scroll(to: use, swipes: 2)
+        use.tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+    }
+
+    /// Without an account, Apassy Connect offers only to join the one of the Mac, and goes on to the
+    /// devices.
+    func testSettingsOpensApassyConnect() {
+        let app = openSettings()
+        openPage(app, "connect", "Apassy Connect")
         XCTAssertTrue(app.anything(containing: "Not connected").waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["connect.join"].exists)
         keepScreenshot(app, "settings-connect")
         let devices = app.buttons["connect.devices"]
         app.scroll(to: devices, swipes: 2)
         devices.tap()
-        XCTAssertTrue(app.navigationBars["Devices"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Devices and requests"].waitForExistence(timeout: 5))
     }
 
     /// "Join with a Code from Your Mac" closes Settings and opens the one join flow of the app.

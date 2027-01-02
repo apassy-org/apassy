@@ -99,7 +99,7 @@ struct ConnectAccountTests {
     func stateLineSource() throws {
         let code = try Self.source(
             "Sources/Views/Settings/DevicesSettingsView.swift", from: "struct ConnectAccountSection",
-            to: "/// \"Reaches your Mac through")
+            to: "/// \"Mac connection:")
         #expect(code.contains("ConnectDevicesText.stateLine(status)"))
         #expect(!code.contains("status?.removed"), "the state line comes from ConnectDevicesText")
     }
@@ -212,18 +212,19 @@ struct ConnectAccountTests {
     func sectionSourceHasOneControl() throws {
         let code = try Self.source(
             "Sources/Views/Settings/DevicesSettingsView.swift", from: "struct ConnectAccountSection",
-            to: "/// \"Reaches your Mac through")
-        #expect(code.components(separatedBy: "Button(").count - 1 == 2, "the control and the button of its confirmation")
+            to: "/// \"Mac connection:")
+        #expect(code.components(separatedBy: "Button(").count - 1 == 3, "the control, and the two buttons of its question")
         #expect(code.contains("ConnectDevicesText.forgetButton, role: .destructive"))
         #expect(code.contains("ConnectDevicesText.confirmButton, role: .destructive"))
-        #expect(code.contains(".confirmationDialog("))
+        #expect(code.contains(".alert("))
+        #expect(code.contains("Button(\"Cancel\", role: .cancel)"), "a Cancel that shows")
         #expect(code.contains("connectForget()"))
         for token in [
             "Link", "NavigationLink", "ShareLink", "Menu", "openURL", "onTapGesture", "TapGesture", "contextMenu",
             "swipeActions", "URL(", "http", "Toggle", "Picker", ".sheet", "fullScreenCover", "€", "EUR", "price",
             "subscribe", "Subscribe", "checkout", "portal", "connectJoin",
         ] {
-            #expect(!code.contains(token), "\(token) in the Apassy Connect section of Settings > Devices")
+            #expect(!code.contains(token), "\(token) in the Apassy Connect section")
         }
     }
 

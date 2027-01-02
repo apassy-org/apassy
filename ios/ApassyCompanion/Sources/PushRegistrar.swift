@@ -31,6 +31,9 @@ final class PushRegistrar: NSObject, PushPermission {
     }
 
     func authorization() async -> RequestNotificationAuthorization {
+        #if DEBUG && targetEnvironment(simulator)
+            if let preview = NotificationsPreview.current { return preview == .denied ? .denied : .allowed }
+        #endif
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         switch settings.authorizationStatus {
         case .notDetermined: return .notDetermined
@@ -73,12 +76,21 @@ final class PushRegistrar: NSObject, PushPermission {
     }
 
     func requestAuthorization() async -> Bool {
+        #if DEBUG && targetEnvironment(simulator)
+            if let preview = NotificationsPreview.current { return preview != .denied }
+        #endif
         let center = UNUserNotificationCenter.current()
         let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
         return granted
     }
 
     func registerForPushes() {
+        #if DEBUG && targetEnvironment(simulator)
+            if NotificationsPreview.current == .failed {
+                onRegistrationFailure?("Apple did not answer.")
+                return
+            }
+        #endif
         UIApplication.shared.registerForRemoteNotifications()
     }
 

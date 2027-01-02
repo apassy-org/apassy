@@ -120,24 +120,24 @@ enum VaultText {
     }
 }
 
-/// The notice of ADR 0037 D14 (plan s7 unit N1) in Settings > Devices: the free approvals
-/// and the free relay sync on the hosted relay end with `endVersion`. Text only: App Review
-/// guideline 3.1 allows no price, no button, and no link to a checkout or a pricing page, so
-/// the choice is made in Apassy on the Mac.
+/// The notice of ADR 0037 D14 (plan s7 unit N1) in Settings: the free approvals and the free relay
+/// sync on the hosted relay ended with `endVersion`. Text only: App Review guideline 3.1 allows no
+/// price, no button, and no link to a checkout or a pricing page, so the choice is made in Apassy on
+/// the Mac.
 enum FreeRelayNotice {
-    /// The release that ends the free paths. The same as `FREE_RELAY_PATHS_END_VERSION` in
+    /// The release that ended the free paths. The same as `FREE_RELAY_PATHS_END_VERSION` in
     /// `src/relay/membership.rs`; a Rust test reads this line.
     static let endVersion = "0.5.20"
     /// The hosted relay, `DEFAULT_RELAY_URL` of the core.
     static let hostedHost = "apassy-relay.wyderka.cc"
 
-    /// Under "Questions through the relay" while the questions are connected.
+    /// Under "Requests" while a team of the hosted relay still brings them.
     static let questions =
-        "Free approvals through apassy-relay.wyderka.cc end with Apassy \(endVersion). Your Mac can keep them free over Tailscale, or use Apassy Connect. Choose in Apassy on your Mac."
+        "Free approvals through apassy-relay.wyderka.cc ended with Apassy \(endVersion). Choose Tailscale or Apassy Connect in Apassy on your Mac."
 
     /// Under "Sync service" while the vault syncs through a free team of the hosted relay.
     static let relaySync =
-        "Relay sync on apassy-relay.wyderka.cc is free until Apassy \(endVersion). Then the hosted store is part of Apassy Connect; your own Mac or Linux node can be the sync home (free). Choose in Apassy on your Mac."
+        "Free sync on apassy-relay.wyderka.cc ended with Apassy \(endVersion). Choose Apassy Connect, or your own Mac or Linux node, in Apassy on your Mac."
 
     /// Whether `url` is the hosted relay. A relay that the owner runs is never the hosted one.
     static func isHosted(_ url: String?) -> Bool {
@@ -165,15 +165,17 @@ struct SyncCopyText {
     /// The vault belongs to the Apassy Connect account.
     let managed: Bool
 
-    var place: String { managed ? "on Apassy Connect" : "on the relay" }
-    var title: String { managed ? "The copy on Apassy Connect differs" : "The relay copy differs" }
-    var use: String { managed ? "Use the copy on Apassy Connect" : "Use the relay copy" }
+    var place: String { managed ? "on Apassy Connect" : "on the server" }
+    var title: String { managed ? "The copy on Apassy Connect differs" : "The server copy differs" }
+    var use: String { managed ? "Use the copy on Apassy Connect" : "Use the server copy" }
     var stale: String {
-        "\(managed ? "Apassy Connect" : "The relay") serves an older copy of the vault than this iPhone saw. A Mac may have restored a backup."
+        "The copy \(place) is older than the one this iPhone saw. A Mac may have restored a backup."
     }
     var forked: String {
         "The copy \(place) does not have the last change of this iPhone. Another device may have replaced it."
     }
+    /// What the owner accepts with `use`: before the choice and in its question.
+    var loss: String { "Changes on this iPhone that are not in that copy are lost." }
 }
 
 /// The route words of Settings > Devices (`docs/design/devices-settings-mockup.html`, plan S2–S3
@@ -280,15 +282,6 @@ enum DeviceRoute: Equatable {
     }
 }
 
-/// The footer of "Approve agent runs" in Settings > Devices.
-enum DevicesFooter {
-    static func text(wifiPaired: Bool, managed: Bool = false) -> String {
-        "Questions reach this iPhone on any network and show in Requests."
-            + (managed ? "" : " Via your Mac, use Tailscale or Apassy Connect.")
-            + (wifiPaired ? " Runs of the Mac on Wi-Fi show on the same network." : "")
-    }
-}
-
 /// How the sync status of the vault looks (contract ios-core-v1 section 5.5): its tint and whether it
 /// asks for a look in Settings. A vault store of Apassy Connect that waits for another device of the
 /// account (`waits_for_device`) is a plain line: no error style, no warning.
@@ -318,7 +311,7 @@ enum SyncStatusLook: Equatable {
     var isProblem: Bool { self == .attention || self == .critical }
 }
 
-/// The row "Apassy Connect" of Settings > General (plan s7 unit I1, section 6): the plan of the
+/// The plan in Settings > Apassy Connect (plan s7 unit I1, section 6): the plan of the
 /// account of this iPhone, as text. App Store Review Guideline 3.1 allows the iPhone to show the
 /// plan of the account it belongs to and where it is managed; it never shows a price, a currency,
 /// a comparison, a trial, or a button or link that leads to a purchase. So this type has text only:
@@ -331,10 +324,10 @@ enum ConnectPlanRow: Equatable {
     case notOnConnect
     /// Connect says this iPhone is no device of its account any more (a Mac removed it, or the
     /// account was deleted), or the Keychain lost the key. The key and the account file stay until
-    /// "Forget This iPhone…" in Settings > Devices.
+    /// "Forget This iPhone…" in Settings > Apassy Connect.
     case removed
     /// The account file of this iPhone is from an earlier version of Apassy: this iPhone must join
-    /// its account again after "Forget This iPhone…" in Settings > Devices.
+    /// its account again after "Forget This iPhone…" in Settings > Apassy Connect.
     case joinAgain
     /// "Connect Personal · renews 3 Dec 2026" (or Team).
     case active(plan: String?, renews: Date?)
@@ -343,6 +336,13 @@ enum ConnectPlanRow: Equatable {
     case pastDue
     /// "Ends 12 Jan 2027".
     case ending(Date)
+    /// On an account that has no plan, or whose plan is not active now.
+    case noPlan
+    case pending
+    case suspended
+    case readOnly
+    /// A state of a newer Connect.
+    case unknown
 
     static let title = "Apassy Connect"
     /// The only line about where the plan is managed: text, no link.
@@ -350,11 +350,11 @@ enum ConnectPlanRow: Equatable {
     /// The line of `.removed`: what happened, and where this iPhone forgets the account (text, no
     /// link).
     static let removedLine =
-        "This iPhone is no longer a device of its Apassy Connect account. To join an account again, forget it in Settings > Devices."
+        "This iPhone is no longer a device of its Apassy Connect account. To join an account again, forget it in Settings > Apassy Connect."
     /// The line of `.joinAgain`: what happened, and where this iPhone forgets the account file
     /// (text, no link).
     static let joinAgainLine =
-        "This iPhone must join its Apassy Connect account again: its account file is from an earlier version of Apassy. Forget it in Settings > Devices, then add this iPhone again from your Mac."
+        "This iPhone must join its Apassy Connect account again: its account file is from an earlier version of Apassy. Forget it in Settings > Apassy Connect, then add this iPhone again from your Mac."
 
     /// What the row shows: its value and the lines under it, all of them text.
     struct Content: Equatable {
@@ -380,9 +380,11 @@ enum ConnectPlanRow: Equatable {
         case .pastDue:
             return .pastDue
         case .readOnly:
-            return VaultText.date(plan.readOnlyUntil).map(ConnectPlanRow.ending) ?? .notOnConnect
-        case .none, .pending, .suspended, .unknown:
-            return .notOnConnect
+            return VaultText.date(plan.readOnlyUntil).map(ConnectPlanRow.ending) ?? .readOnly
+        case .none: return .noPlan
+        case .pending: return .pending
+        case .suspended: return .suspended
+        case .unknown: return .unknown
         }
     }
 
@@ -418,6 +420,11 @@ enum ConnectPlanRow: Equatable {
         case .family(let active, let of): "Connect Family · \(active) of \(of) people"
         case .pastDue: "Past due"
         case .ending(let date): "Ends \(Self.day(date, timeZone: timeZone))"
+        case .noPlan: "No plan"
+        case .pending: "Pending"
+        case .suspended: "Suspended"
+        case .readOnly: "Read only"
+        case .unknown: "Unknown"
         }
     }
 
@@ -425,13 +432,13 @@ enum ConnectPlanRow: Equatable {
     /// plan is managed. Without an account the iPhone says nothing more (no call to action).
     var isOnAccount: Bool {
         switch self {
-        case .active, .family, .pastDue, .ending: true
+        case .active, .family, .pastDue, .ending, .noPlan, .pending, .suspended, .readOnly, .unknown: true
         case .checking, .unavailable, .notOnConnect, .removed, .joinAgain: false
         }
     }
 
-    /// The whole row for `status`. The devices that are not verified have their line in Settings >
-    /// Devices (`ConnectDevicesText`), next to the account's control.
+    /// The whole row for `status`. The devices that are not verified have their own line
+    /// (`ConnectDevicesText`), next to the account's control.
     static func content(_ status: ConnectStatus?, failed: Bool = false, timeZone: TimeZone = .current) -> Content {
         let row = of(status, failed: failed)
         var lines: [String] = []
@@ -442,7 +449,7 @@ enum ConnectPlanRow: Equatable {
     }
 }
 
-/// The pages of the site that the app links (Settings > Advanced > About). App Review Guideline 5.1.1(i)
+/// The pages of the site that the app links (Settings > Help and about). App Review Guideline 5.1.1(i)
 /// asks for the privacy policy inside the app, and 1.5 for an easy way to reach us. They lead to no
 /// price and no purchase (3.1). `scripts/tests/test_app_store_links.py` checks that the site has them.
 enum AppLinks {
@@ -450,7 +457,7 @@ enum AppLinks {
     static let support = URL(string: "https://apassy.wyderka.cc/support")!
 }
 
-/// The section "Apassy Connect" of Settings > Devices (plan s7 unit I3): one quiet line for the
+/// "Leave the account" in Settings > Apassy Connect (plan s7 unit I3): one quiet line for the
 /// devices of the account that this iPhone could not verify, and the one control "Forget This
 /// iPhone…". Leaving an account is no purchase action (plan section 6); no text here names a plan, a
 /// price, or a purchase.
@@ -521,15 +528,15 @@ enum ConnectDevicesText {
 
 /// The end of the free approvals through the hosted relay (plan s7 section 5, R3): the hosted relay
 /// answers the questions, the feed, and the push of the team with 410, and the core calls it no
-/// more. One calm state in the place of "Questions": no price, no link, nothing to buy.
+/// more. One calm state in the place of "Requests": no price, no link, nothing to buy.
 enum RelayEndedNotice {
-    /// The value of the row "Questions".
+    /// The value of the row "Requests".
     static let value = "Ended"
     static let line =
         "Approvals through apassy-relay.wyderka.cc have ended. Pair this iPhone again from Apassy on your Mac."
 }
 
-/// The line "Reaches your Mac through: …" of Settings > Devices (plan s7 unit I1): how this
+/// The row "Mac connection" of Settings > Devices and requests (plan s7 unit I1): how this
 /// iPhone reaches its Mac now. Apassy Connect shows only when the core reports its dial (unit I2).
 enum MacReach: Equatable, CaseIterable {
     case tailscale
@@ -545,13 +552,13 @@ enum MacReach: Equatable, CaseIterable {
     }
 
     /// The quiet line of the dial when no route is in use through it (section 5.15): "Mac is offline"
-    /// (`mac_offline`) or "Not on Connect" (`not_on_connect`); nil for every other state: only
+    /// (`mac_offline`) or no way through Connect (`not_on_connect`); nil for every other state: only
     /// `unreachableLine` names those. No hint, no plan, no purchase.
     static func dialLine(_ connect: ConnectStatus?) -> String? {
         guard let connect, !connect.dialRoute, !connect.removed else { return nil }
         switch connect.dialState {
         case .macOffline: return "Mac is offline"
-        case .notOnConnect: return "Not on Connect"
+        case .notOnConnect: return "Not through Apassy Connect"
         case .unused, .connected, .limit, .unreachable, .refused, .unknown: return nil
         }
     }
@@ -584,11 +591,10 @@ enum MacReach: Equatable, CaseIterable {
             ?? "Turn on Tailscale on this iPhone to reach \(mac ?? "your Mac"), then try again."
     }
 
-    /// "Reaches your Mac through: Tailscale", or nil when no route reaches a Mac.
+    /// The value of "Mac connection": "Tailscale, Wi-Fi", or nil when no route reaches a Mac.
     static func line(_ routes: [MacReach]) -> String? {
         let ordered = allCases.filter(routes.contains)
-        guard !ordered.isEmpty else { return nil }
-        return "Reaches your Mac through: " + ordered.map(\.word).joined(separator: ", ")
+        return ordered.isEmpty ? nil : ordered.map(\.word).joined(separator: ", ")
     }
 
     /// The routes: Tailscale for a vault or a questions team on a node (the relay inside the Mac
@@ -629,6 +635,36 @@ enum RemovalLoss: Equatable {
         case .newestChanges: "The newest changes may be missing in iCloud. Nobody can restore them."
         case .onlyCopy: "This deletes the only copy of “\(name)”. Nobody can restore it."
         }
+    }
+
+    /// What goes, what stays and where: one text for the row and for its question, so they never differ.
+    /// A removal deletes nothing outside this iPhone; only a relay forgets this iPhone as a device.
+    func effect(of vault: VaultEntry, state: SyncStatus.State?) -> String {
+        guard self != .onlyCopy else { return message(name: vault.name) }
+        var parts = ["This removes the vault from this iPhone and its saved passphrase."]
+        if vault.isICloud {
+            parts.append("The file in iCloud Drive stays.")
+            if self == .newestChanges { parts.append(message(name: vault.name)) }
+            return parts.joined(separator: " ")
+        }
+        if state == .removed {
+            parts.append("Apassy cannot check that another copy exists.")
+        } else if vault.isConnect {
+            parts.append("The copy on Apassy Connect stays.")
+        } else if vault.isNode {
+            parts.append("The copy on your Mac stays.")
+        } else {
+            parts.append("The copy on the server stays.")
+        }
+        parts.append("Changes that did not sync are lost.")
+        return parts.joined(separator: " ")
+    }
+
+    /// Under the error of a removal that the service did not answer.
+    static func forcedEffect(of vault: VaultEntry) -> String {
+        "Remove anyway deletes the vault on this iPhone."
+            + (vault.isRelay && !vault.isConnect
+                ? " The server lists this iPhone until a Mac removes it." : "")
     }
 
     /// The reason in the Face ID and passphrase prompt.

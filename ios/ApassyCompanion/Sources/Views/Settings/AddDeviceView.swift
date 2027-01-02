@@ -1,8 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// The one device list of Settings › Devices: this iPhone with its Requests switch, the verified
-/// devices of the account, the paired Apple Watch, and the one Add Device.
+/// The one device list of Settings › Devices and requests: this iPhone with its Requests switch, the verified
+/// devices of the account, the paired Apple Watch, and the one Add device.
 struct DeviceListSection: View {
     /// The account of this iPhone, nil until it is known.
     let connect: ConnectStatus?
@@ -28,11 +28,9 @@ struct DeviceListSection: View {
             }
             if let model = root.watchSwitch { WatchSwitchRows(model: model) } else { AppleWatchRow() }
             NavigationLink(value: SettingsView.Page.addDevice) {
-                Label("Add Device", systemImage: "plus")
+                Label("Add device", systemImage: "plus")
             }
             .accessibilityIdentifier("devices.add")
-        } header: {
-            R9SectionHeader("Devices")
         } footer: {
             if !others.isEmpty { Text("To remove another device, use Apassy on your Mac.") }
         }
@@ -221,11 +219,12 @@ private struct TurnOffWatch: ViewModifier {
     @Binding var confirming: Bool
 
     func body(content: Content) -> some View {
-        content.confirmationDialog(
+        content.alert(
             other.map { "Turn off requests on “\($0.name)”?" } ?? "Turn off requests on your Apple Watch?",
-            isPresented: $confirming, titleVisibility: .visible
+            isPresented: $confirming
         ) {
             Button("Turn Off", role: .destructive) { Task { await model.turnOff(other) } }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text("To use it again, turn it on with Face ID.")
         }
@@ -243,7 +242,7 @@ struct DemoWatchSwitch: View {
     }
 }
 
-/// Settings › Devices › Add Device: Apassy Connect or Self-hosted, as on the Mac. Each side shows only
+/// Devices and requests › Add device: Apassy Connect or Self-hosted, as on the Mac. Each side shows only
 /// its own devices and words.
 struct AddDeviceView: View {
     enum Setup: String, CaseIterable, Identifiable {
@@ -263,21 +262,28 @@ struct AddDeviceView: View {
     var body: some View {
         R9Form {
             Section {
+                Text("To add another phone or a computer, use your Mac: Settings › Devices › Add Device…")
+            }
+            Section {
                 Picker("Setup", selection: $setup) {
                     ForEach(Setup.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .accessibilityLabel("Setup")
+            } header: {
+                R9SectionHeader("Connect with")
             } footer: {
-                Text(setup == .connect ? "Your account connects your devices." : "You run the connection to your Mac.")
+                Text(
+                    setup == .connect
+                        ? "Apassy runs the connection, through your account." : "You run the connection to your Mac.")
             }
             switch setup {
             case .connect: connectRows
             case .selfHosted: selfHostedRows
             }
         }
-        .navigationTitle("Add Device")
+        .navigationTitle("Add device")
         .navigationBarTitleDisplayMode(.inline)
         .task { connect = try? await root.vault?.service.connectStatus() }
         .task { AppleWatchLink.shared.activate() }
@@ -303,9 +309,11 @@ struct AddDeviceView: View {
                     root.joinTeam(purpose: .account)
                 }
                 .accessibilityIdentifier("addDevice.connect.iphone")
+            } else if connect?.state == .account {
+                Text("This iPhone is on an account. See Apassy Connect in Settings.").foregroundStyle(R9.mut)
             }
         } footer: {
-            Text("To add another iPhone or a computer, open Apassy on your Mac › Settings › Devices › Add Device… Your Apple Watch has a switch in Devices.")
+            Text("Your Apple Watch has its own row in Devices and requests.")
         }
     }
 

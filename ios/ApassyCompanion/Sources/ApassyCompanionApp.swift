@@ -67,6 +67,9 @@ struct RootView: View {
                     Group {
                         if vault.isUnlocked {
                             VaultTabView()
+                                #if DEBUG && targetEnvironment(simulator)
+                                    .syncPreviewSeed(vault)
+                                #endif
                         } else {
                             LockView()
                         }

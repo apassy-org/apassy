@@ -1,7 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Settings > Devices > Add Apple Watch (ADR 0039 section 6, flow spec S2): this iPhone scans the
+/// Add device > Self-hosted > Apple Watch (ADR 0039 section 6, flow spec S2): this iPhone scans the
 /// Connect code of the Mac and hands it to Apassy on the watch, which has no camera. The iPhone
 /// never uses the link and never keeps it; the watch makes its own keys and shows the words.
 struct AddAppleWatchView: View {

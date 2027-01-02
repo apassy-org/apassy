@@ -1,22 +1,38 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Settings: Apassy Connect first, then the groups of the Mac Settings window (ADR 0026 §3 and §8).
-/// Each group is a page of its own; the root shows the groups and the state of the connections.
+/// Settings: one row for each thing that the owner looks for, with its state now. Each row opens a page
+/// of its own. The fault that matters most shows above the list and leads to the page that solves it.
 struct SettingsView: View {
-    /// A group page of Settings.
     enum Page: String, Hashable {
-        /// The Apassy Connect account of this iPhone: join, plan, devices, and leave.
-        case connect
-        case general
-        case agents
-        case devices
         case security
-        case advanced
-        /// Devices > Add Device: Apassy Connect or Self-hosted.
+        case autofill
+        case notifications
+        /// Sync and backup of the vault.
+        case sync
+        /// The devices, and how the requests reach this iPhone.
+        case devices
+        case export
+        /// The vault itself: switch, add, who has access, duplicates, remove.
+        case manage
+        /// The Apassy Connect account of this iPhone: join, plan, and leave.
+        case connect
+        case help
+        /// No row on the root: "All agents" of a credential opens it.
+        case agents
+        /// Devices and requests > Add device: Apassy Connect or Self-hosted.
         case addDevice
-        /// Add Device > Self-hosted > Apple Watch (ADR 0039).
+        /// Add device > Self-hosted > Apple Watch (ADR 0039).
         case addAppleWatch
+
+        /// The page of a launch route. `general` and `advanced` are the names of earlier versions.
+        static func named(_ name: String) -> Page? {
+            switch name {
+            case "general": .manage
+            case "advanced": .help
+            default: Page(rawValue: name)
+            }
+        }
     }
 
     @Environment(RootModel.self) private var root
@@ -25,78 +41,52 @@ struct SettingsView: View {
     /// Not there on the screens without a vault.
     @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var path: [Page] = []
+    @State private var autoFillOn: Bool?
+    @State private var connect: ConnectStatus?
+    @State private var connectFailed = false
 
+    /// The tabs pass `.devices` for a sync problem only (`VaultSheet.syncSettings`), and the sync has its
+    /// own page now.
     init(initialPage: Page? = nil) {
-        _path = State(initialValue: initialPage.map { [$0] } ?? [])
+        _path = State(initialValue: initialPage.map { [$0 == .devices ? .sync : $0] } ?? [])
     }
 
     var body: some View {
         NavigationStack(path: $path) {
             R9Form {
+                if let fault { Section { SettingsFaultRow(fault: fault) } }
                 Section {
-                    NavigationLink(value: Page.connect) {
-                        SettingsGroupRow(
-                            title: "Apassy Connect", detail: "Account and plan",
-                            symbol: "person.crop.circle", ink: R9.link, fill: R9.selection)
-                    }
-                    .accessibilityIdentifier("settings.connect")
-                    if let ui, let vault = root.vault, vault.isUnlocked {
+                    row(.security, "Security", vault.map { SettingsStatus.lock($0.settings.lockAfter) }, "lock")
+                    row(.autofill, "AutoFill", autoFill, "rectangle.and.pencil.and.ellipsis")
+                    row(.notifications, "Notifications", notifications?.value ?? "Unavailable", "bell")
+                    row(.sync, "Sync and backup", sync, "arrow.triangle.2.circlepath")
+                    row(
+                        .devices, "Devices and requests",
+                        root.isDemo ? "Sample data" : SettingsStatus.requestsRoot(.init(root)), "laptopcomputer.and.iphone")
+                    row(
+                        .export, "Export to another app", root.exchange == nil ? "Unavailable" : vault?.vault?.name,
+                        "square.and.arrow.up")
+                    row(.manage, "Manage vault", vault?.vault?.name ?? "Add a vault", "key")
+                    row(
+                        .connect, "Apassy Connect",
+                        root.isDemo ? "Not connected" : SettingsStatus.connect(connect, failed: connectFailed),
+                        "person.crop.circle")
+                    row(.help, "Help and about", AppVersion.short, "questionmark.circle")
+                }
+                if let ui, vault != nil {
+                    Section {
                         Button {
                             ui.tab = .vault
                             ui.homePath = [.folders]
                             dismiss()
                         } label: {
-                            HStack(spacing: 8) {
-                                SettingsGroupRow(
-                                    title: "Folders and tools", detail: "Folders, favorites, archive, Watchtower",
-                                    symbol: "folder")
-                                Spacer(minLength: 4)
-                                Image(systemName: "chevron.forward")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(R9.mut)
-                                    .accessibilityHidden(true)
-                            }
-                            .contentShape(.rect)
+                            R9LinkLabel { SettingsRowLabel(title: "Folders and tools", value: nil, symbol: "folder") }
+                                .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Folders and tools")
                         .accessibilityIdentifier("settings.folders")
                     }
-                }
-                Section {
-                    NavigationLink(value: Page.general) {
-                        SettingsGroupRow(
-                            title: "General", detail: "Notifications, vault, AutoFill", symbol: "gearshape")
-                    }
-                    NavigationLink(value: Page.security) {
-                        SettingsGroupRow(
-                            title: "Security", detail: "Face ID, auto-lock, clipboard", symbol: "lock",
-                            ink: R9.ok, fill: R9.successBg)
-                    }
-                    NavigationLink(value: Page.devices) {
-                        SettingsGroupRow(
-                            title: "Devices", detail: "Sync, approvals, Apple Watch", symbol: "laptopcomputer.and.iphone")
-                    }
-                    NavigationLink(value: Page.agents) {
-                        SettingsGroupRow(
-                            title: "Agent Access", detail: "Permissions and exceptions", symbol: "cpu")
-                    }
-                    NavigationLink(value: Page.advanced) {
-                        SettingsGroupRow(
-                            title: "Advanced", detail: "Version, privacy, support, demo", symbol: "slider.horizontal.3")
-                    }
-                }
-                Section {
-                    if let vault = root.vault, vault.hasVault, vault.isUnlocked, vault.vault?.syncs == true {
-                        LabeledContent("Sync") {
-                            Text(vault.syncStatus?.message ?? "Not synced yet")
-                                .multilineTextAlignment(.trailing)
-                        }
-                    }
-                    MacPairingRow()
-                    QuestionsStateRow()
-                } header: {
-                    R9SectionHeader("Status")
                 }
             }
             .navigationTitle("Settings")
@@ -106,17 +96,21 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .navigationDestination(for: Page.self) { group in
-                switch group {
+            .navigationDestination(for: Page.self) { page in
+                switch page {
+                case .security: SecuritySettingsView(close: dismiss)
+                case .autofill: AutoFillSettingsView()
+                case .notifications: NotificationsSettingsView()
+                case .sync: SyncSettingsView(close: dismiss)
+                case .devices: DevicesSettingsView(close: dismiss)
+                case .export: ExportSettingsView(close: dismiss)
+                case .manage: ManageVaultView(close: dismiss)
                 case .connect: ConnectSettingsView(close: dismiss)
-                case .general: GeneralSettingsView(close: dismiss)
+                case .help: AdvancedSettingsView()
                 case .agents:
                     AgentsView(
                         model: root.agents, questions: root.questions, companion: root.companion,
                         embedded: true, close: { dismiss() })
-                case .devices: DevicesSettingsView(close: dismiss)
-                case .security: SecuritySettingsView(close: dismiss)
-                case .advanced: AdvancedSettingsView()
                 case .addDevice: AddDeviceView(close: dismiss)
                 case .addAppleWatch: AddAppleWatchView()
                 }
@@ -131,22 +125,186 @@ struct SettingsView: View {
                 await agents.watch()
             }
         }
+        // The states of the rows, again after each page and after a return from the Settings of iOS.
+        .task(id: RowsReading(showsRoot: path.isEmpty, phase: scenePhase)) { await readRows() }
         .task { if LaunchRoutes.enabled(isDemo: root.isDemo) { openFromLaunchArgument() } }
     }
 
-    /// `-ApassyOpen settings:connect|general|devices|security|advanced`: a group page of Settings (the
-    /// Simulator, and the demo of any build).
+    private struct RowsReading: Equatable {
+        let showsRoot: Bool
+        let phase: ScenePhase
+    }
+
+    private func row(_ page: Page, _ title: String, _ value: String?, _ symbol: String) -> some View {
+        NavigationLink(value: page) { SettingsRowLabel(title: title, value: value, symbol: symbol) }
+            .accessibilityIdentifier("settings.\(page.rawValue)")
+    }
+
+    /// The open vault; nil on the screens without one.
+    private var vault: VaultModel? {
+        root.vault.flatMap { $0.hasVault && $0.isUnlocked ? $0 : nil }
+    }
+
+    private var autoFill: String { root.isDemo ? "Unavailable" : SettingsStatus.autoFill(autoFillOn) }
+
+    private var notifications: NotificationsLook? {
+        root.isDemo ? nil : root.questions.map { .of($0.notificationStatus) }
+    }
+
+    private var sync: String {
+        guard let vault, let entry = vault.vault else { return "No vault" }
+        return SettingsStatus.sync(entry, status: vault.syncStatus, isSyncing: vault.isSyncing)
+    }
+
+    private var fault: SettingsFault? {
+        guard !root.isDemo else { return nil }
+        let syncs = vault?.vault?.syncs == true && vault?.isSyncing == false
+        return .first(
+            sync: syncs ? vault?.syncStatus?.state : nil, connect: connect,
+            notifications: root.questions?.notificationStatus)
+    }
+
+    private func readRows() async {
+        guard path.isEmpty, !root.isDemo else { return }
+        autoFillOn = await AutoFillSettingsView.isOn()
+        await root.questions?.refreshNotificationStatus()
+        await root.connectRequests?.load()
+        guard let service = root.vault?.service else {
+            connect = ConnectStatus(state: .none)
+            return
+        }
+        do {
+            connect = try await service.connectStatus()
+            connectFailed = false
+        } catch {
+            connectFailed = true
+        }
+    }
+
+    /// `-ApassyOpen settings:<page>`: a page of Settings (the Simulator, and the demo of any build).
     private func openFromLaunchArgument() {
         guard let route = UserDefaults.standard.string(forKey: "ApassyOpen"),
             route.hasPrefix("settings:"),
-            let group = Page(rawValue: String(route.dropFirst("settings:".count)))
+            let page = Page.named(String(route.dropFirst("settings:".count)))
         else { return }
-        path = [group]
+        path = [page]
+    }
+}
+
+/// A row of the Settings root: its symbol, its name, and its state now. One line where both fit, else
+/// the state goes below the name, and nothing is cut.
+private struct SettingsRowLabel: View {
+    let title: String
+    let value: String?
+    let symbol: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            R9RowIcon(symbol)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(title).foregroundStyle(R9.fg)
+                    Spacer(minLength: 8)
+                    if let value { Text(value).foregroundStyle(R9.mut) }
+                }
+                .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(R9.fg)
+                    if let value { Text(value).font(.subheadline).foregroundStyle(R9.mut) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// "Sync failed · Review": the way to the page that solves the fault.
+private struct SettingsFaultRow: View {
+    let fault: SettingsFault
+
+    var body: some View {
+        NavigationLink(value: page) {
+            HStack(spacing: 12) {
+                R9RowIcon("exclamationmark.triangle.fill", color: R9.warn)
+                Text("\(fault.text) · Review").foregroundStyle(R9.fg)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .listRowBackground(R9.warningBg)
+        .accessibilityIdentifier("settings.fault")
+    }
+
+    private var page: SettingsView.Page {
+        switch fault {
+        case .sync: .sync
+        case .connect: .connect
+        case .notifications: .notifications
+        }
+    }
+}
+
+extension SettingsStatus.Requests {
+    @MainActor init(_ root: RootModel) {
+        let questions = root.questions
+        self.init(
+            phase: questions?.phase,
+            routes: questions?.phase == .ready ? questions?.questionRoutes.map(\.route) ?? [] : [],
+            relayEnded: questions?.relayEnded == true, isUnreachable: questions?.unreachableNodes.isEmpty == false,
+            isAsking: root.connectRequests?.state?.asked == true, wifiPaired: root.companionIsPaired,
+            managed: root.isManaged)
+    }
+}
+
+/// The vault that the page is about, above its rows. With several vaults it is the choice of the home
+/// vault: another one locks this one.
+struct SettingsVaultRow: View {
+    let vault: VaultModel
+    /// Closes the Settings sheet.
+    let close: DismissAction
+
+    var body: some View {
+        if vault.vaults.count > 1 {
+            Picker(
+                "Vault",
+                selection: Binding(
+                    get: { vault.vault?.id ?? "" },
+                    set: { id in
+                        close()
+                        Task { await vault.select(vaultID: id) }
+                    })
+            ) {
+                ForEach(vault.vaults) { entry in
+                    Text(vault.isVaultOpen(entry.id) ? entry.name : "\(entry.name) · Locked").tag(entry.id)
+                }
+            }
+            SettingsNote("Another vault locks this one.")
+        } else {
+            LabeledContent("Vault", value: vault.vault?.name ?? "")
+        }
+    }
+}
+
+/// One quiet line under the row that it explains.
+struct SettingsNote: View {
+    private let text: String
+    private let color: Color
+
+    init(_ text: String, color: Color = R9.mut) {
+        self.text = text
+        self.color = color
+    }
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.footnote)
+            .foregroundStyle(color)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 /// Settings > Apassy Connect: the account of this iPhone in one place. It joins the account of the
-/// Mac with a code, shows the plan as text (`ConnectPlanSection`), names the devices, and leaves the
+/// Mac with a code, shows the plan as text (`ConnectPlanSection`), and leaves the
 /// account (`ConnectAccountSection`). An iPhone never creates an account and never leads to a
 /// purchase (plan s7 section 6): both stay in Apassy on the Mac.
 struct ConnectSettingsView: View {
@@ -167,18 +325,13 @@ struct ConnectSettingsView: View {
                 if status == nil, failed {
                     Button("Try Again", systemImage: "arrow.clockwise") { Task { await load() } }
                 }
-            } footer: {
-                Text(
-                    canJoin
-                        ? "\(JoinModel.accountPlace)."
-                        : "Apassy Connect keeps only encrypted copies of your vaults.")
             }
             if isMember {
                 ConnectPlanSection(status: status, failed: failed)
             }
             Section {
                 NavigationLink(value: SettingsView.Page.devices) {
-                    Label("Devices", systemImage: "laptopcomputer.and.iphone")
+                    Text("Devices and requests")
                 }
                 .accessibilityIdentifier("connect.devices")
             }
@@ -208,8 +361,8 @@ struct ConnectSettingsView: View {
     }
 
     private var subtitle: String {
-        if isMember { return status?.deviceName.map { "Listed as “\($0)”" } ?? "" }
-        if canJoin { return "Your vaults and requests on all your devices." }
+        if isMember { return status?.deviceName.map { "Listed as “\($0)”. Connect keeps only encrypted copies." } ?? "" }
+        if canJoin { return "Encrypted copies on all your devices." }
         if status != nil { return "Forget this iPhone below, then use a new code from your Mac." }
         return failed ? "Apassy could not read the account of this iPhone." : ""
     }
@@ -234,35 +387,6 @@ struct ConnectSettingsView: View {
         } catch {
             failed = true
         }
-    }
-}
-
-/// A group on the Settings root: its symbol in a quiet tile, its name, and what it holds.
-private struct SettingsGroupRow: View {
-    let title: String
-    let detail: String
-    let symbol: String
-    var ink = R9.fg
-    var fill = R9.raised
-    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 36
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: symbol)
-                .font(.system(size: side * 0.5, weight: .medium))
-                .foregroundStyle(ink)
-                .frame(width: side, height: side)
-                .background(fill, in: .rect(cornerRadius: side / 4, style: .continuous))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).foregroundStyle(R9.fg)
-                Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(R9.mut)
-            }
-        }
-        .frame(minHeight: R9.rowHeight)
-        .accessibilityElement(children: .combine)
     }
 }
 

@@ -89,6 +89,6 @@ public struct PasskeyRemovalPlan: Equatable, Sendable {
     /// The footer of the passkey section. The ordinary screens never show or copy the key; the
     /// owner can still move it to another app, with the system export, after the owner check.
     public static func footer(website: String) -> String {
-        "Apassy signs in to \(website) with this passkey after Face ID. The key stays in the vault and syncs with it. These screens never show or copy the key. After Face ID, you can export it to another app with Settings > Move to another app."
+        "Apassy signs in to \(website) with this passkey after Face ID. The key stays in the vault and syncs with it. These screens never show or copy the key. After Face ID, you can export it to another app in Settings > Export to another app."
     }
 }

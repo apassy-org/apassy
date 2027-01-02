@@ -41,7 +41,7 @@ public struct ConnectPlan: Codable, Sendable, Equatable {
         case pastDue = "past_due"
         case readOnly = "read_only"
         case suspended
-        /// A state of a newer Connect: shown as "Not on Connect".
+        /// A state of a newer Connect: shown as "Unknown".
         case unknown
 
         public init(from decoder: any Decoder) throws {

@@ -8,6 +8,8 @@ struct CredentialExchangeView: View {
 
     let model: CredentialExchangeModel
     let mode: Mode
+    /// Closes the Settings sheet; only for an export.
+    var close: DismissAction?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -86,12 +88,12 @@ struct CredentialExchangeView: View {
                 }
             }
         }
-        .navigationTitle(mode == .importing ? "Import" : "Move to another app")
+        .navigationTitle(mode == .importing ? "Import" : "Export to another app")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if mode == .importing {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { close() }
+                    Button("Close") { end() }
                         .disabled(model.isWorking)
                 }
             }
@@ -100,7 +102,7 @@ struct CredentialExchangeView: View {
     }
 
     private var doneButton: some View {
-        Button("Done") { close() }
+        Button("Done") { end() }
             .buttonStyle(R9PrimaryButtonStyle())
     }
 
@@ -161,14 +163,9 @@ struct CredentialExchangeView: View {
     }
 
     private var exportStart: some View {
-        VaultUtilityCard(
-            footer:
-                "The export holds your passwords and the keys of your passkeys. It goes straight to the app you pick; Apassy writes no file. To import into Apassy, start the export in the other app and pick Apassy."
-        ) {
-            vaultIdentity("Export from this vault")
-            explanation(
-                "Move your logins, one-time passwords, and passkeys to another app on this iPhone that takes them, such as Passwords. You pick the app in the next step. Apassy keeps its own copy."
-            )
+        VaultUtilityCard(footer: "Import from another app: start its export and pick Apassy.") {
+            if let close { SettingsVaultRow(vault: model.vault, close: close).frame(minHeight: R9.rowHeight) }
+            explanation("Copies passwords, codes and passkeys to the app you pick. Apassy keeps its own.")
             Button("Export to another app", systemImage: "square.and.arrow.up") {
                 Task { await model.export() }
             }
@@ -177,7 +174,7 @@ struct CredentialExchangeView: View {
         }
     }
 
-    private func close() {
+    private func end() {
         model.dismiss()
         if mode == .importing { dismiss() }
     }

@@ -4,16 +4,16 @@ import Testing
 
 @testable import AppModels
 
-/// The notice of ADR 0037 D14 in Settings > Devices (plan s7 unit N1).
+/// The notice of ADR 0037 D14 in Settings (plan s7 unit N1).
 @Suite("FreeRelayNotice")
 struct FreeRelayNoticeTests {
-    @Test("both lines name the release that ends the free paths")
+    @Test("both lines say that the free paths ended, and with which release")
     func namesTheVersion() {
-        #expect(FreeRelayNotice.questions.contains("end with Apassy \(FreeRelayNotice.endVersion)."))
-        #expect(FreeRelayNotice.relaySync.contains("free until Apassy \(FreeRelayNotice.endVersion)."))
+        #expect(FreeRelayNotice.questions.contains("ended with Apassy \(FreeRelayNotice.endVersion)."))
+        #expect(FreeRelayNotice.relaySync.contains("ended with Apassy \(FreeRelayNotice.endVersion)."))
         #expect(FreeRelayNotice.questions.contains("Tailscale"))
         #expect(FreeRelayNotice.questions.contains("Apassy Connect"))
-        #expect(FreeRelayNotice.relaySync.contains("sync home (free)"))
+        #expect(FreeRelayNotice.relaySync.contains("your own Mac or Linux node"))
     }
 
     @Test("the lines show no price and no purchase step (App Review 3.1)")
