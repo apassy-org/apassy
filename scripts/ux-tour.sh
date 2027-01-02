@@ -3,6 +3,7 @@
 # screen in an iPhone Simulator, with synthetic data only. It proves no release; ci-ios-app.sh does.
 #
 #   scripts/ux-tour.sh build          # the app and the tour, into $RUNNER_TEMP/ux-tour-build.tar
+#   scripts/ux-tour.sh matrix         # the parts as the output "parts" of a GitHub Actions step
 #   scripts/ux-tour.sh run Suite 1/2  # run one part of a suite; evidence in $RUNNER_TEMP/ux-evidence
 #
 # On a disposable GitHub runner only: build writes a throwaway project into the checkout.
@@ -71,31 +72,51 @@ PYTHON
     )
 }
 
-run() {
-    local simulator test selection=() status=0
-    tar -xpf "$work/ux-tour-build.tar" -C "$work"
-    # The tests of a part are neighbours in the order of Xcode, so a test that must be last stays last.
-    while IFS= read -r test; do
-        selection+=("-only-testing:ApassyCompanionUITests/$1/$test")
-    done < <(python3 -I - "$app/UXTour" "$1" "$2" <<'PYTHON'
+# The tests of each part. Neighbours in the order of Xcode stay together, so a test that must be last
+# stays last. UXTour/selection.txt with test names (one on a line) narrows the tour to them.
+#   parts             # the matrix for GitHub Actions: [{"suite": …, "part": "1/2"}, …]
+#   parts Suite 1/2   # the test names of one part
+parts() {
+    python3 -I - "$app/UXTour" "$@" <<'PYTHON'
+import json
 import re
 import sys
 from pathlib import Path
 
-folder, suite, (part, parts) = sys.argv[1], sys.argv[2], map(int, sys.argv[3].split("/"))
-current, tests = None, []
-for source in sorted(Path(folder).glob("*.swift")):
+folder = Path(sys.argv[1])
+file = folder / "selection.txt"
+lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+selected = {name for line in lines if (name := line.split("#")[0].strip())}
+current, suites, known = None, {}, set()
+for source in sorted(folder.glob("*.swift")):
     for line in source.read_text(encoding="utf-8").splitlines():
         if match := re.match(r"(?:@?\w+ )*(?:class|extension|struct|enum) (\w+)", line):
             current = match[1]
-        elif (match := re.match(r"\s+func (test\w*)\(\)", line)) and current == suite:
-            tests.append(match[1])
-tests.sort()
-chosen = tests[len(tests) * (part - 1) // parts : len(tests) * part // parts]
-print(f"ux-tour: {suite} {part}/{parts}: {len(chosen)} of {len(tests)} tests", file=sys.stderr)
-print("\n".join(chosen))
+        elif match := re.match(r"\s+func (test\w*)\(\)", line):
+            known.add(match[1])
+            if current != "TourSmoke" and (not selected or match[1] in selected):
+                suites.setdefault(current, []).append(match[1])
+if unknown := selected - known:
+    sys.exit(f"ux-tour: unknown tests in selection.txt: {sorted(unknown)}")
+# A job of more tests could reach its time limit and lose its evidence.
+size = 13 if not selected else 7
+count = {suite: -(-len(tests) // size) for suite, tests in suites.items()}
+if len(sys.argv) == 2:
+    print(json.dumps([{"suite": s, "part": f"{i + 1}/{n}"} for s, n in count.items() for i in range(n)]))
+else:
+    tests, (part, total) = sorted(suites.get(sys.argv[2], [])), map(int, sys.argv[3].split("/"))
+    chosen = tests[len(tests) * (part - 1) // total : len(tests) * part // total]
+    print(f"ux-tour: {sys.argv[2]} {part}/{total}: {len(chosen)} of {len(tests)} tests", file=sys.stderr)
+    print("\n".join(chosen))
 PYTHON
-    )
+}
+
+run() {
+    local simulator test selection=() status=0
+    tar -xpf "$work/ux-tour-build.tar" -C "$work"
+    while IFS= read -r test; do
+        selection+=("-only-testing:ApassyCompanionUITests/$1/$test")
+    done < <(parts "$1" "$2")
     if [ "${#selection[@]}" -eq 0 ]; then
         echo "ux-tour: no tests in $1 $2" >&2
         return 1
@@ -136,12 +157,13 @@ PYTHON
 
 case "${1:-}" in
 build) build ;;
+matrix) echo "parts=$(parts)" >>"$GITHUB_OUTPUT" ;;
 run)
     shift
     run "$@"
     ;;
 *)
-    echo "usage: scripts/ux-tour.sh build | run Suite 1/2" >&2
+    echo "usage: scripts/ux-tour.sh build | matrix | run Suite 1/2" >&2
     exit 2
     ;;
 esac

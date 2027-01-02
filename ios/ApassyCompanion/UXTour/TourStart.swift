@@ -65,6 +65,10 @@ final class TourStart: XCTestCase {
         t.wait(t.app.buttons["welcome.create"], 30)
         t.tap("Create a Vault")
         t.capture("S02-01-form", "Create a vault", state: "empty", audit: true)
+        t.tap(t.app.secureTextFields["Passphrase, at least 12 characters"], "Passphrase")
+        t.settle(1.5)
+        t.capture("S02-08-after-first-tap", "Create a vault: after a tap on the passphrase field")
+        t.closeStrongPasswordOffer(over: t.app.secureTextFields["Passphrase again"])
         fillNewVault(t, "short", "short")
         t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
         show(t, t.app.anything(containing: "Use at least 12 characters."))
@@ -300,6 +304,11 @@ final class TourStart: XCTestCase {
         t.wait(t.app.anything(containing: "This iPhone is on Apassy Connect"), 25)
         t.capture("S08-04-connected", "This iPhone is on Apassy Connect", state: "success", both: true, audit: true)
         t.tap("Continue")
+        t.settle(2)
+        if passphraseField(t).exists {
+            type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
+            t.tap(t.app.buttons["Unlock"].firstMatch, "Unlock", scrolls: false)
+        }
         t.wait(t.app.buttons["vault.selector"], 15)
         openConnectSettings(t)
         t.captureAll("S08-05-account", "The account in Settings after the join")
@@ -590,7 +599,7 @@ final class TourStart: XCTestCase {
         t.tap(t.app.tabBars.buttons["Search"].firstMatch, "Search tab", scrolls: false)
         t.settle(1)
         t.capture("S16-05-search", "The demo: Search")
-        t.tap(t.app.buttons["demo.leave"].firstMatch, "Leave Demo", scrolls: false)
+        t.tap(t.top("demo.leave"), "Leave Demo", scrolls: false)
         t.wait(t.app.buttons["welcome.create"], 10)
         t.capture("S16-09-left", "After Leave Demo: the start screen", state: "success")
     }
@@ -610,7 +619,7 @@ final class TourStart: XCTestCase {
         t.tap(t.app.button(containing: "Advanced", "demo"), "Advanced")
         t.captureAll("S16-12-leave", "Advanced in the demo, with Leave Demo", both: true, pages: 2)
         t.tap("Done")
-        t.tap(t.app.buttons["demo.leave"].firstMatch, "Leave Demo", scrolls: false)
+        t.tap(t.top("demo.leave"), "Leave Demo", scrolls: false)
         t.settle(1)
         t.capture("S16-13-own-vault", "Back in the own vault after the demo", state: "success")
     }
@@ -744,8 +753,12 @@ final class TourStart: XCTestCase {
     }
 
     private func fillNewVault(_ t: Tour, _ passphrase: String, _ repeated: String) {
-        type(t, passphrase, into: t.app.secureTextFields["Passphrase, at least 12 characters"], "Passphrase")
-        type(t, repeated, into: t.app.secureTextFields["Passphrase again"], "Passphrase again")
+        let first = t.app.secureTextFields["Passphrase, at least 12 characters"]
+        let second = t.app.secureTextFields["Passphrase again"]
+        t.tap(first, "Passphrase")
+        t.closeStrongPasswordOffer(over: second)
+        type(t, passphrase, into: first, "Passphrase")
+        type(t, repeated, into: second, "Passphrase again")
     }
 
     private func openConnectSettings(_ t: Tour) {

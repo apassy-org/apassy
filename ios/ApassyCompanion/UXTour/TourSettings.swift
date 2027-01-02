@@ -274,6 +274,8 @@ final class TourSettings: XCTestCase {
         t.capture("C07-01-delete-row", "General, delete a vault that is only on this iPhone")
         t.tap(delete, "Delete “Studio”")
         t.capture("C07-02-confirm", "Confirm the delete of the only copy", state: "confirm", both: true, audit: true)
+        // The change of the look for the dark picture closes the question.
+        if !t.app.buttons["Delete the only copy"].exists { t.tap(delete, "Delete “Studio”") }
         t.tap(t.app.buttons["Delete the only copy"].firstMatch, "Delete the only copy", scrolls: false)
         t.wait(t.app.secureTextFields["Passphrase"].firstMatch, 8)
         t.capture("C07-03-owner-check", "The passphrase before the delete", state: "confirm")
@@ -577,6 +579,10 @@ final class TourSettings: XCTestCase {
         t.back()
         t.tap(t.app.buttons["devices.connectForget"], "Forget This iPhone…")
         t.capture("C18-06-confirm", "Confirm Forget This iPhone", state: "confirm", both: true, audit: true)
+        // The change of the look for the dark picture closes the question.
+        if !t.app.buttons["Forget This iPhone"].exists {
+            t.tap(t.app.buttons["devices.connectForget"], "Forget This iPhone…")
+        }
         t.tap(t.app.buttons["Forget This iPhone"].firstMatch, "Forget This iPhone", scrolls: false)
         t.settle(2)
         t.capture("C18-07-forgotten", "After Forget This iPhone", state: "success")
@@ -638,7 +644,7 @@ final class TourSettings: XCTestCase {
             t.back()
         }
         if open(t, "Advanced") { t.capture("C20-07-advanced", "Advanced of the demo") }
-        t.tap(t.app.buttons["demo.leave"].firstMatch, "Leave Demo", scrolls: false)
+        t.tap(t.top("demo.leave"), "Leave Demo", scrolls: false)
         t.settle(3)
         t.capture("C20-08-left", "After Leave Demo")
     }

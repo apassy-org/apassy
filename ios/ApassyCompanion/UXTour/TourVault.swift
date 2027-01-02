@@ -418,6 +418,8 @@ final class TourVault: TourVaultSteps {
         let app = t.app
         guard t.tap("Create a Vault", wait: 30) else { return }
         let first = app.secureTextFields["Passphrase, at least 12 characters"]
+        t.tap(first, "Passphrase")
+        t.closeStrongPasswordOffer(over: app.secureTextFields["Passphrase again"])
         guard t.type(PreviewVaultID.passphrase, into: first, "Passphrase"),
             t.type(PreviewVaultID.passphrase + "\n", into: app.secureTextFields["Passphrase again"], "Passphrase again")
         else { return }

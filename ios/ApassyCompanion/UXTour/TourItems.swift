@@ -181,6 +181,8 @@ final class TourItems: XCTestCase {
         t.capture("I10-02-type-choice", "New Credential in Studio")
         if t.press(t.app.row("Folder,"), "Folder") {
             t.capture("I10-03-folder-menu", "Folder of the new item")
+            if !t.app.button(containing: "Infrastructure").exists { t.tap(t.app.row("Folder,"), at: 0.9, "Folder, its value") }
+            t.capture("I10-06-folder-menu-open", "The folder menu, after a tap on the value")
             t.tap(t.app.button(containing: "Infrastructure"), "Infrastructure", scrolls: false)
         }
         t.pick("API key")
@@ -310,6 +312,13 @@ final class TourItems: XCTestCase {
         t.captureAll("I17-01-move", "Move item: source, vault, and folder", both: true, audit: true, pages: 2)
         t.press(t.app.buttons["Research"].firstMatch, "Research", above: t.app.buttons["Review move"])
         t.capture("I17-02-chosen", "Move item with a chosen folder")
+        // This item is in two folders, so the source needs a choice too.
+        if !t.app.buttons["Review move"].isEnabled {
+            if !t.app.canTap(t.app.row("Move from")) { t.app.pullDown(by: 120) }
+            t.tap(t.app.row("Move from"), "Move from", scrolls: false)
+            t.capture("I17-05-source-menu", "Move item: the folder to move from")
+            t.tap(t.app.buttons["Atlas / Billing"].firstMatch, "Atlas / Billing", scrolls: false)
+        }
         t.tap(t.app.buttons["Review move"], "Review move", scrolls: false)
         t.wait(t.app.buttons["Move item"], 10)
         t.captureAll("I17-03-review", "Review of a move in the vault", state: "confirm", both: true, audit: true, pages: 3)

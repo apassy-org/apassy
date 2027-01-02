@@ -46,7 +46,7 @@ final class TourRequests: XCTestCase {
         t.back()
         reveal(t, app.buttons["Done"])
         t.capture("R02-05-receipt-on-card", "The receipt on the card", state: "success")
-        press(t, app.buttons["Done"], "Done")
+        press(t, app.buttons["Done"].firstMatch, "Done")
         t.capture("R02-06-after-done", "The list after Done")
         if press(t, button(app, "Stripe live", "Not confirmed"), "History row") {
             t.capture("R02-07-history-detail", "History: the answer was sent, not confirmed")
@@ -77,8 +77,8 @@ final class TourRequests: XCTestCase {
         press(t, app.buttons["Dismiss Stripe live"], "Deny")
         t.settle(1)
         t.capture("R03-02-denied-on-card", "Deny on the card: receipt", state: "success")
-        press(t, app.buttons["Done"], "Done")
-        press(t, app.buttons["Done"], "Done")
+        press(t, app.buttons["Done"].firstMatch, "Done")
+        press(t, app.buttons["Done"].firstMatch, "Done")
         t.wait(app.staticTexts["No requests waiting"], 3)
         t.capture("R03-03-nothing-waits", "Nothing waits after both answers", state: "empty")
     }

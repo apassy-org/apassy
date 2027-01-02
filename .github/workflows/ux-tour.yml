@@ -20,6 +20,8 @@ jobs:
   build:
     runs-on: macos-26
     timeout-minutes: 50
+    outputs:
+      parts: ${{ steps.matrix.outputs.parts }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +37,9 @@ jobs:
       - name: Install Rust 1.97.0
         if: steps.core.outputs.cache-hit != 'true'
         run: rustup toolchain install 1.97.0 --profile minimal --target aarch64-apple-ios-sim
+      - name: Divide the tour into parts
+        id: matrix
+        run: bash scripts/ux-tour.sh matrix
       - name: Build the app and the tour
         run: bash scripts/ux-tour.sh build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -50,20 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Short jobs: a job that reaches its limit loses its evidence.
-        include:
-          - { suite: TourStart, part: 1/2 }
-          - { suite: TourStart, part: 2/2 }
-          - { suite: TourVault, part: 1/2 }
-          - { suite: TourVault, part: 2/2 }
-          - { suite: TourVaultItems, part: 1/2 }
-          - { suite: TourVaultItems, part: 2/2 }
-          - { suite: TourItems, part: 1/2 }
-          - { suite: TourItems, part: 2/2 }
-          - { suite: TourRequests, part: 1/2 }
-          - { suite: TourRequests, part: 2/2 }
-          - { suite: TourSettings, part: 1/2 }
-          - { suite: TourSettings, part: 2/2 }
+        include: ${{ fromJSON(needs.build.outputs.parts) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

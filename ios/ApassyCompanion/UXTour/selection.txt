@@ -1,0 +1,21 @@
+# The tests of this run; without this file the whole tour runs.
+# Second baseline run: what the robot or the Simulator stopped in the first one. The app is unchanged.
+testC07DeleteTheOnlyCopy
+testC13SyncState
+testC14SaveToICloudDrive
+testC18ConnectAccount
+testC20SettingsOfTheDemo
+testI10VaultAndFolderOfANewItem
+testI17MoveInAVault
+testI26ShareItem
+testR01WaitingAndHistory
+testR03AnswerOnTheCard
+testR16FilterSearchAndClear
+testR32AgentAccessInSettings
+testS02CreateAVault
+testS03SaveTheNewVaultToICloudDrive
+testS08JoinTheConnectAccount
+testS14UnlockWithFaceID
+testS16Demo
+testS16DemoFromSettings
+testV13EmptyVault

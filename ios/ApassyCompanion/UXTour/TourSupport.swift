@@ -117,6 +117,27 @@ final class Tour {
         return true
     }
 
+    /// Close the offer of iOS to save a strong password in its Passwords app. The sheet belongs to
+    /// another process, so its close button has no element here: it stands above the field and hides it.
+    func closeStrongPasswordOffer(over field: XCUIElement) {
+        settle(1)
+        guard !app.keyboards.firstMatch.exists, !app.canTap(field) else { return }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.908, dy: 0.580)).tap()
+        gesture("Close “Use Strong Password?”")
+    }
+
+    /// A tap at a point of an element that takes no tap in its middle.
+    func tap(_ element: XCUIElement, at x: CGFloat, _ name: String) {
+        element.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.5)).tap()
+        gesture(name)
+    }
+
+    /// The button on top, where a sheet and the page below it have the same one.
+    func top(_ id: String) -> XCUIElement {
+        let all = app.buttons.matching(identifier: id)
+        return all.allElementsBoundByIndex.last(where: { app.canTap($0) }) ?? all.firstMatch
+    }
+
     /// A long press, a swipe, or a pull that a suite made itself: it costs the owner as much as a tap.
     func gesture(_ name: String) {
         taps += 1
@@ -125,7 +146,9 @@ final class Tour {
     }
 
     func back() {
-        app.goBack()
+        // A sheet over a pushed page: both have a back button, and only the one on top takes a tap.
+        let buttons = app.navigationBars.buttons.matching(identifier: "BackButton").allElementsBoundByIndex
+        if let back = buttons.last(where: { app.canTap($0) }) { back.tap() } else { app.goBack() }
         taps += 1
         path.append("Back")
         settle()
