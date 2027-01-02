@@ -21,6 +21,7 @@ enum VaultRoute: Hashable {
     /// The favorites, from the Vault root.
     case favorites
     case watchtower(vault: String? = nil)
+    case duplicates(vault: String? = nil)
 
     /// The record that the screen shows, when the route names its vault.
     var record: LibraryID? {
@@ -34,8 +35,10 @@ enum VaultRoute: Hashable {
     /// Whether the screen can stay, after a vault closed or a folder went away.
     func isValid(in library: VaultLibrary) -> Bool {
         if let record { return library.canShow(record) }
-        if case .watchtower(let id?) = self { return library.vaults.contains { $0.id == id } }
-        return true
+        switch self {
+        case .watchtower(let id?), .duplicates(let id?): return library.vaults.contains { $0.id == id }
+        default: return true
+        }
     }
 }
 
@@ -93,8 +96,10 @@ enum VaultSheet: Identifiable {
 final class VaultUI {
     var tab = VaultTab.vault
     var sheet: VaultSheet?
-    /// New Folder, Rename, or Delete of a folder, as an alert over the tabs.
+    /// New folder, Rename, or Delete of a folder, as an alert over the tabs.
     var folderPrompt: FolderPrompt?
+    /// The prompt that a sheet asked for: an alert of the tabs can show only after the sheet closed.
+    var nextFolderPrompt: FolderPrompt?
     var homePath: [VaultRoute] = []
     var searchPath: [VaultRoute] = []
     var searchText = ""
@@ -349,8 +354,11 @@ struct ItemRowView: View {
 
     var body: some View {
         let large = dynamicTypeSize.isAccessibilitySize
-        HStack(spacing: 11) {
-            ProviderTile(item)
+        // The largest text has the whole width below a smaller tile, so a name breaks between words.
+        let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 11))
+        layout {
+            ProviderTile(item, size: large ? 24 : 39)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     title
@@ -364,23 +372,31 @@ struct ItemRowView: View {
                     }
                 }
                 R9RowLine(text: line(place?.label), spoken: line(place?.spoken), vaultID: place?.vaultID)
-                if large { trailing }
             }
-            Spacer(minLength: 4)
-            if item.conflictOf != nil {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(R9.warn)
-                    .accessibilityLabel("Conflict copy")
-            }
-            if item.hasTotp {
-                Image(systemName: "clock.badge.checkmark")
-                    .font(.footnote)
-                    .foregroundStyle(R9.mut)
-                    .accessibilityLabel("Has a one-time password")
-            }
-            if !large { trailing }
+            if !large { Spacer(minLength: 4) }
+            marks
+            trailing
         }
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var marks: some View {
+        if item.conflictOf != nil || item.hasTotp {
+            HStack(spacing: 11) {
+                if item.conflictOf != nil {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(R9.warn)
+                        .accessibilityLabel("Conflict copy")
+                }
+                if item.hasTotp {
+                    Image(systemName: "clock.badge.checkmark")
+                        .font(.footnote)
+                        .foregroundStyle(R9.mut)
+                        .accessibilityLabel("Has a one-time password")
+                }
+            }
+        }
     }
 
     private var title: Text {
@@ -446,6 +462,15 @@ struct ItemListRow: View {
         ui.present(sheet, in: home, of: vault)
     }
 
+    private func archiveOrRestore() {
+        guard let home else { return }
+        act {
+            if let note = await vault.archiveNote(item, archived: !item.archived, in: home) {
+                Toast.shared.show(note, seconds: 4)
+            }
+        }
+    }
+
     private func toggleFavorite() {
         if let record { vault.toggleFavorite(record) }
     }
@@ -480,7 +505,7 @@ struct ItemListRow: View {
         }
         .swipeActions(edge: .trailing) {
             Button {
-                act { await vault.setArchived(item, !item.archived) }
+                archiveOrRestore()
             } label: {
                 Label(
                     item.archived ? "Restore" : "Archive",
@@ -523,7 +548,7 @@ struct ItemListRow: View {
                     }
                 }
             }
-            Button("Sharing…", systemImage: "person.2") { present(.sharing(.item(item.id))) }
+            Button("Who has access", systemImage: "person.2") { present(.sharing(.item(item.id))) }
             Divider()
             if !item.archived {
                 Button(
@@ -534,7 +559,7 @@ struct ItemListRow: View {
             Button(
                 item.archived ? "Restore" : "Archive", systemImage: item.archived ? "tray.and.arrow.up" : "archivebox"
             ) {
-                act { await vault.setArchived(item, !item.archived) }
+                archiveOrRestore()
             }
         }
     }
@@ -687,6 +712,7 @@ extension View {
             case .folders: VaultFoldersView()
             case .favorites: FavoritesView()
             case .watchtower(let vault): R9VaultTarget(vaultID: vault) { WatchtowerView() }
+            case .duplicates(let vault): R9VaultTarget(vaultID: vault) { DuplicatesScreen() }
             }
         }
     }

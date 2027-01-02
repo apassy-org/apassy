@@ -8,15 +8,20 @@ struct SearchResultsBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Large text: the number goes below the type, and nothing is cut off.
+            // Large text: the tag and the number go below the type, and nothing is cut off.
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 12) {
-                    menu
+                HStack(spacing: 14) {
+                    menus
                     Spacer(minLength: 0)
                     number
                 }
                 VStack(alignment: .leading, spacing: 0) {
-                    menu
+                    HStack(spacing: 14) { menus }
+                    number.padding(.bottom, 8)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    menus
                     number.padding(.bottom, 8)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -29,7 +34,11 @@ struct SearchResultsBar: View {
         }
     }
 
-    private var menu: some View { LibraryTypeMenu(filter: $filter, tags: tags, offersFolders: true) }
+    @ViewBuilder
+    private var menus: some View {
+        LibraryTypeMenu(filter: $filter, offersFolders: true)
+        LibraryTagMenu(filter: $filter, tags: tags)
+    }
 
     private var number: some View {
         Text(LibraryTypeMenu.results(count))

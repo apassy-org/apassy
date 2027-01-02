@@ -14,7 +14,7 @@ struct SearchResultsView: View {
             SearchResultsBar(filter: $filter, tags: library.tags, count: results.count)
             List {
                 if results.isHiddenByFilter {
-                    NoItemsMatchView { filter = LibraryFilter() }.modifier(SearchMessageRow())
+                    NoItemsMatchView(filter: filter) { filter = LibraryFilter() }.modifier(SearchMessageRow())
                 } else if results.isEmpty {
                     ContentUnavailableView.search(text: text).modifier(SearchMessageRow())
                 }

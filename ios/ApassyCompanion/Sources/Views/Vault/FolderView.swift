@@ -20,7 +20,7 @@ struct FolderView: View {
                 // Its own vault, whatever the filter of the library leaves.
                 R9LibraryList(
                     library: vault.openLibrary.only(home), scope: .folder(uuid, vault: home),
-                    footer: "Agents see these names, never the values. The bouncer decides each use.")
+                    footer: "Agents see these names, never the values. Apassy decides each use.")
             } else {
                 ContentUnavailableView(
                     "This folder is gone", systemImage: "folder",
@@ -72,11 +72,11 @@ struct FolderMenuItems: View {
 
     var body: some View {
         if tree.canHoldSubfolder(folder.uuid) {
-            Button("New Folder", systemImage: "folder.badge.plus") { ui.folderPrompt = .create(parent: folder.uuid, vault: vaultID) }
+            Button("New folder", systemImage: "folder.badge.plus") { ui.folderPrompt = .create(parent: folder.uuid, vault: vaultID) }
         }
         Button("Rename", systemImage: "pencil") { ui.folderPrompt = .rename(folder, vault: vaultID) }
         Button("Move…", systemImage: "folder") { ui.present(.moveFolder(folder), in: vaultID, of: vault) }
-        Button("Sharing…", systemImage: "person.2") {
+        Button("Who has access", systemImage: "person.2") {
             ui.present(.sharing(.folder(folder.uuid)), in: vaultID, of: vault)
         }
         Divider()
@@ -84,7 +84,7 @@ struct FolderMenuItems: View {
     }
 }
 
-/// New Folder, Rename, or Delete of a folder, in the vault that the owner chose it in.
+/// New folder, Rename, or Delete of a folder, in the vault that the owner chose it in.
 enum FolderPrompt: Identifiable, Equatable {
     /// A folder in `parent` (nil: the top level).
     case create(parent: String?, vault: String)
@@ -114,7 +114,7 @@ extension View {
     }
 }
 
-/// The alerts of New Folder, Rename, and Delete. Deleting a folder moves its credentials and
+/// The alerts of New folder, Rename, and Delete. Deleting a folder moves its credentials and
 /// subfolders to its parent; it never deletes a credential (ADR 0026 §5).
 private struct FolderPrompts: ViewModifier {
     @Environment(VaultModel.self) private var vault
@@ -133,7 +133,7 @@ private struct FolderPrompts: ViewModifier {
                     Button("Cancel", role: .cancel) {}
                     Button("Create") {
                         let typed = name
-                        act(in: home) { await vault.createFolder(parent: parent, name: typed) }
+                        act(in: home) { await create(typed, parent: parent, in: home) }
                     }
                     .disabled(isBlank)
                 case .rename(let folder, let home):
@@ -158,6 +158,18 @@ private struct FolderPrompts: ViewModifier {
             }
     }
 
+    /// The new folder can be hidden in the list (View options), so its place is said.
+    private func create(_ name: String, parent: String?, in home: String) async {
+        guard let made = await vault.createFolder(parent: parent, name: name, in: home) else { return }
+        let open = vault.openVaults
+        let places = [
+            open.count > 1 ? open.first { $0.id == home }?.name : nil,
+            parent == nil ? nil : vault.folderTree(in: home).pathLabel(parent),
+        ].compactMap { $0 }
+        Toast.shared.show(
+            places.isEmpty ? "Folder “\(made.name)” created." : "Folder “\(made.name)” created in \(places.joined(separator: " · ")).")
+    }
+
     /// The folder calls work with the active vault: the vault of the prompt first.
     private func act(in home: String, _ work: @escaping @MainActor () async -> Void) {
         Task {
@@ -169,7 +181,7 @@ private struct FolderPrompts: ViewModifier {
 
     private var title: String {
         switch ui.folderPrompt {
-        case .create?: "New Folder"
+        case .create?: "New folder"
         case .rename?: "Rename Folder"
         case .delete(let folder, _)?: "Delete “\(folder.name)”?"
         case nil: ""

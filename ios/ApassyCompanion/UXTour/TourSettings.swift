@@ -136,9 +136,9 @@ final class TourSettings: XCTestCase {
             guard opened else { continue }
             t.tap(t.app.navigationBars["Settings"].buttons["Done"], "Done", scrolls: false)
         }
-        guard openSettings(t) else { return }
-        t.tap(t.app.buttons["settings.folders"], "Folders and tools")
-        t.capture("C01-05-folders-and-tools", "Folders and tools, opened from Settings")
+        t.tap(t.app.tabBars.buttons["Vault"], "Vault tab", scrolls: false)
+        t.tap(t.app.buttons["vault.tools"], "Folders and tools")
+        t.capture("C01-05-folders-and-tools", "Folders and tools, opened from the Vault tab")
     }
 
     private static let pages = [
@@ -239,8 +239,9 @@ final class TourSettings: XCTestCase {
         }
         t.capture("C04-04-cancelled", "After Cancel of the owner check")
         t.back()
-        guard open(t, "Manage vault") else { return }
-        t.tap("Find duplicates")
+        t.tap(t.app.navigationBars["Settings"].buttons["Done"], "Done", scrolls: false)
+        t.tap(t.app.buttons["vault.tools"], "Folders and tools")
+        t.tap("Duplicates")
         t.settle(2)
         t.capture("C04-05-duplicates", "Duplicates, the entry only (the vault tour has the merge)")
         t.blocked(

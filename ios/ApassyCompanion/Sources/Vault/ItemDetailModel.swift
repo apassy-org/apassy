@@ -54,6 +54,8 @@ final class ItemDetailModel {
     private(set) var filePreview: FilePreview?
     private(set) var fileNotice: FileNotice?
     private(set) var history: [ItemEvent]?
+    /// The other version of this item after a sync conflict, and what differs.
+    private(set) var conflict: ItemConflict?
     /// Fields whose owner check or call runs.
     private(set) var working: Set<String> = []
     /// An owner check or a call of the options runs.
@@ -98,6 +100,7 @@ final class ItemDetailModel {
             detail = fresh
             loadError = nil
             isGone = false
+            await loadConflict()
             if history != nil { await loadHistory() }
         } catch let error as VaultError where error.code == .notFound {
             dropSecrets()
@@ -107,6 +110,25 @@ final class ItemDetailModel {
         } catch {
             loadError = error.localizedDescription
         }
+    }
+
+    /// Find the other version, then ask the core what differs. It compares only items that are not
+    /// archived and that it sees as one credential.
+    private func loadConflict() async {
+        guard var found = ItemConflict(of: id, in: vault.items) else {
+            conflict = nil
+            return
+        }
+        guard let other = found.other, !found.isArchived, !other.archived else {
+            conflict = found
+            return
+        }
+        // The last answer stays on the screen while the core compares again.
+        if conflict?.other == other { found.comparison = conflict?.comparison }
+        conflict = found
+        let groups = (try? await vault.service.duplicates()) ?? []
+        guard conflict?.other == other else { return }
+        conflict?.comparison = .init(groups.first { $0.member(id) != nil && $0.member(other.id) != nil })
     }
 
     func loadHistory() async {
@@ -360,10 +382,13 @@ final class ItemDetailModel {
 
     func toggleFavorite() { vault.toggleFavorite(id) }
 
-    func setArchived(_ archived: Bool) async {
-        guard let row = detail?.row else { return }
-        await vault.setArchived(row, archived)
+    /// What to tell the owner (`VaultModel.archiveNote`); nil when nothing changed.
+    @discardableResult
+    func setArchived(_ archived: Bool) async -> String? {
+        guard let row = detail?.row, let home = vault.vault?.id else { return nil }
+        let note = await vault.archiveNote(row, archived: archived, in: home)
         await load()
+        return note
     }
 
     // MARK: Folder and options
@@ -546,6 +571,76 @@ struct OptionQuestion: Equatable {
     static func environmentReason(_ title: String, _ environment: CredentialEnvironment) -> String {
         let mark = "Mark “\(title)” as \(environment.label.lowercased())"
         return environment == .production ? mark : "\(mark). Apassy is less careful with it than with production."
+    }
+}
+
+// MARK: - Conflict copies
+
+/// Two versions of one item that a sync kept: which one is on the screen, and what differs. Labels
+/// only, never a value.
+struct ItemConflict: Equatable {
+    enum Comparison: Equatable {
+        /// The labels of the fields that differ; empty: the values are the same.
+        case differs([String])
+        /// More than these two hold the same credential, so a difference can come from another item.
+        case several
+        /// The core does not see them as one credential, so it compared nothing.
+        case unknown
+
+        init(_ group: DuplicateGroup?) {
+            guard let group else {
+                self = .unknown
+                return
+            }
+            self = group.items.count > 2 ? .several : .differs(group.identical ? [] : group.differences)
+        }
+    }
+
+    /// The screen shows the copy, not the original.
+    let isCopy: Bool
+    /// This item is in the archive, where a sync puts a conflict copy.
+    let isArchived: Bool
+    /// nil: the original is not in the vault any more.
+    let other: ItemRow?
+    /// nil while the core compares them, and for an archived version.
+    var comparison: Comparison?
+
+    /// nil for an item without another version that waits. An archived copy waits for nothing, so its
+    /// original says nothing about it.
+    init?(of id: UInt64, in items: [ItemRow]) {
+        guard let row = items.first(where: { $0.id == id }) else { return nil }
+        isArchived = row.archived
+        if let original = row.conflictOf {
+            isCopy = true
+            other = items.first { $0.id == original }
+        } else if let copy = items.first(where: { $0.conflictOf == id && !$0.archived }) {
+            isCopy = false
+            other = copy
+        } else {
+            return nil
+        }
+    }
+
+    /// Both versions are in the list of Duplicates.
+    var canCompare: Bool { comparison != nil && comparison != .unknown }
+
+    var title: String {
+        guard isCopy else { return "This is the original" }
+        return other.map { "This is a conflict copy of “\($0.title)”" } ?? "This is a conflict copy"
+    }
+
+    var message: String {
+        guard let other else { return "A sync kept two versions. The original is not in this vault any more." }
+        if isCopy, isArchived { return "A sync kept two versions. This one is in the archive." }
+        if other.archived { return "A sync kept two versions. The other one is in the archive." }
+        let kept = isCopy ? "A sync kept two versions." : "A sync also kept a conflict copy."
+        switch comparison {
+        case nil: return kept
+        case .differs(let labels)? where labels.isEmpty: return "\(kept) Both have the same values."
+        case .differs(let labels)?: return "\(kept) Differs: \(labels.joined(separator: ", "))."
+        case .several?: return "\(kept) More items hold the same credential."
+        case .unknown?: return "\(kept) Apassy cannot say what differs. Open both before you archive one."
+        }
     }
 }
 

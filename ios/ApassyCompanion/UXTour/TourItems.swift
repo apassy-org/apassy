@@ -181,8 +181,6 @@ final class TourItems: XCTestCase {
         t.capture("I10-02-type-choice", "New Credential in Studio")
         if t.press(t.app.row("Folder,"), "Folder") {
             t.capture("I10-03-folder-menu", "Folder of the new item")
-            if !t.app.button(containing: "Infrastructure").exists { t.tap(t.app.row("Folder,"), at: 0.9, "Folder, its value") }
-            t.capture("I10-06-folder-menu-open", "The folder menu, after a tap on the value")
             t.tap(t.app.button(containing: "Infrastructure"), "Infrastructure", scrolls: false)
         }
         t.pick("API key")
@@ -201,6 +199,7 @@ final class TourItems: XCTestCase {
         guard t.open(t.original("GitHub"), "GitHub") else { return }
         t.menu("More")
         t.capture("I11-01-more-menu", "Menu of the item")
+        t.dismissMenu()
         t.tap(t.app.buttons["Edit"].firstMatch, "Edit", scrolls: false)
         t.captureAll("I11-02-edit", "Edit of a saved login", both: true, audit: true, pages: 4)
         if t.fill("work", "Add a tag") {
@@ -223,7 +222,6 @@ final class TourItems: XCTestCase {
     func testI12EditNote() {
         let t = Tour(self, flow: "I12", job: "J3", Tour.design)
         guard t.open(t.app.row("Home handover"), "Home handover") else { return }
-        t.menu("More")
         t.tap(t.app.buttons["Edit"].firstMatch, "Edit", scrolls: false)
         t.capture("I12-01-note-hidden", "Edit of a secure note: the text is hidden")
         t.press(t.app.buttons["Show the note to edit it"].firstMatch, "Show the note to edit it")
@@ -261,11 +259,11 @@ final class TourItems: XCTestCase {
         let t = Tour(self, flow: "I15", job: "J4", Tour.vault)
         guard t.tools() else { return }
         t.capture("I15-01-tools", "Folders and tools", both: true, audit: true)
-        t.press(t.app.buttons["New Folder"].firstMatch, "New Folder")
+        t.press(t.app.buttons["New folder"].firstMatch, "New folder")
         t.capture("I15-02-new-folder", "Name of a new folder", state: "confirm")
         t.name("Synthetic team", "Create")
         t.capture("I15-03-created", "Folders and tools with the new folder", state: "success")
-        t.press(t.app.buttons["New Folder"].firstMatch, "New Folder")
+        t.press(t.app.buttons["New folder"].firstMatch, "New folder")
         t.name("Acme", "Create")
         t.capture("I15-04-name-taken", "A folder name that is there already", state: "error")
         t.tap(t.app.alerts.buttons.firstMatch, "Close the message", scrolls: false)
@@ -372,7 +370,8 @@ final class TourItems: XCTestCase {
         t.capture("I19-04-archived-item", "An archived item")
         t.menu("More")
         t.capture("I19-05-archived-menu", "Menu of an archived item")
-        t.tap(t.app.buttons["Restore"].firstMatch, "Restore", scrolls: false)
+        t.dismissMenu()
+        t.tap(t.app.buttons["item.restore"], "Restore", scrolls: false)
         t.capture("I19-06-restored", "The item after Restore", state: "success")
         t.menu("More")
         t.tap(t.app.buttons["Delete"].firstMatch, "Delete", scrolls: false)
@@ -431,7 +430,7 @@ final class TourItems: XCTestCase {
 
     func testI23Duplicates() {
         let t = Tour(self, flow: "I23", job: "J4", Tour.vault)
-        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.tools(), t.press(t.app.row("Duplicates"), "Duplicates") else { return }
         t.settle(1)
         t.capture("I23-01-group", "Duplicates: one group that differs", both: true, audit: true)
         if t.press(t.app.button(containing: "Keep"), "Keep") {
@@ -447,7 +446,7 @@ final class TourItems: XCTestCase {
 
     func testI24IdenticalDuplicates() {
         let t = Tour(self, flow: "I24", job: "J4", Tour.design)
-        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.tools(), t.press(t.app.row("Duplicates"), "Duplicates") else { return }
         t.settle(1)
         t.capture("I24-01-identical", "Duplicates with the same values")
         if t.press(t.app.buttons["Merge all identical"].firstMatch, "Merge all identical") {
@@ -463,7 +462,7 @@ final class TourItems: XCTestCase {
 
     func testI25Watchtower() {
         let t = Tour(self, flow: "I25", job: "J4", Tour.vault)
-        guard t.tools(), t.press(t.app.row("Watchtower"), "Watchtower") else { return }
+        guard t.tools(), t.press(t.app.row("Weak and reused passwords"), "Weak and reused passwords") else { return }
         t.settle(1)
         t.captureAll("I25-01-issues", "Watchtower with issues", both: true, audit: true, pages: 3)
     }
@@ -472,7 +471,24 @@ final class TourItems: XCTestCase {
         let t = Tour(self, flow: "I36", job: "J4", Tour.design)
         guard t.tools(), t.press(t.app.button(containing: "Watchtower · Personal"), "Watchtower · Personal") else { return }
         t.settle(1)
-        t.capture("I36-01-all-clear", "Watchtower, All clear", state: "empty")
+        t.capture("I36-01-all-clear", "Watchtower, no password to check", state: "empty")
+    }
+
+    /// The two other things that "+" makes.
+    func testI37AddFolderAndPassword() {
+        let t = Tour(self, flow: "I37", job: "J4", Tour.vault)
+        guard t.newCredential() else { return }
+        let folder = t.app.buttons["new.folder"]
+        t.reach(folder)
+        t.capture("I37-01-folder-and-generator", "New folder and Password generator, after the types", audit: true)
+        if t.press(t.app.buttons["new.generator"], "Password generator") {
+            t.capture("I37-02-generator", "Password generator, opened from “+”")
+            t.tap("Close", scrolls: false)
+        }
+        guard t.newCredential(), t.press(folder, "New folder") else { return }
+        t.capture("I37-03-folder-name", "Name of a new folder, asked from “+”", state: "confirm")
+        t.name("Synthetic trips", "Create")
+        t.capture("I37-04-folder-made", "The library with the new folder and its message", state: "success")
     }
 
     // MARK: I26–I28 Sharing
@@ -506,19 +522,19 @@ final class TourItems: XCTestCase {
         t.wait(atlas, 30)
         if t.hold(atlas) {
             t.capture("I27-01-folder-actions", "Long press on a folder")
-            t.tap(t.app.buttons["Sharing…"].firstMatch, "Sharing…", scrolls: false)
+            t.tap(t.app.buttons["Who has access"].firstMatch, "Who has access", scrolls: false)
             t.wait(t.app.button(containing: "Jan Lis"), 10)
             t.capture("I27-02-folder", "Who has access to a folder", audit: true)
             t.tap("Done")
         }
-        guard t.tools(), t.press(t.app.button(containing: "Sharing · Studio"), "Sharing · Studio") else { return }
+        guard t.tools(), t.press(t.app.button(containing: "Who has access", "Studio"), "Who has access, Studio") else { return }
         t.wait(t.app.button(containing: "Ola Nowak"), 10)
         t.capture("I27-03-vault", "Who has access to a vault", both: true, audit: true)
     }
 
     func testI28SharingWithoutConnect() {
         let t = Tour(self, flow: "I28", job: "J7", Tour.vault)
-        guard t.tools(), t.press(t.app.row("Sharing"), "Sharing") else { return }
+        guard t.tools(), t.press(t.app.row("Who has access"), "Who has access") else { return }
         t.settle(1)
         t.capture("I28-01-not-on-connect", "Who has access to a vault, without Apassy Connect", state: "empty", audit: true)
     }
@@ -580,14 +596,14 @@ final class TourItems: XCTestCase {
 
     func testI34LargestSharing() {
         let t = Tour(self, flow: "I34", job: "J7", Tour.design, textSize: .largest)
-        guard t.tools(), t.press(t.app.button(containing: "Sharing · Studio"), "Sharing · Studio") else { return }
+        guard t.tools(), t.press(t.app.button(containing: "Who has access", "Studio"), "Who has access, Studio") else { return }
         t.wait(t.app.button(containing: "Ola Nowak"), 10)
         t.captureAll("I34-01-vault", "Who has access to a vault, largest text", pages: 3)
     }
 
     func testI35LargestDuplicates() {
         let t = Tour(self, flow: "I35", job: "J4", Tour.vault, textSize: .largest)
-        guard t.manageVault(), t.press(t.app.button(containing: "Find duplicates"), "Find duplicates") else { return }
+        guard t.tools(), t.press(t.app.row("Duplicates"), "Duplicates") else { return }
         t.settle(1)
         t.captureAll("I35-01-group", "Duplicates, largest text", pages: 3)
     }
@@ -742,15 +758,18 @@ private extension Tour {
         open(app.button(containing: "Stripe · Payments", "Production"), "Stripe · Payments")
     }
 
-    /// Settings › Folders and tools.
-    func tools() -> Bool {
-        tap(app.buttons["Settings"].firstMatch, "Settings", wait: 30, scrolls: false)
-        guard press(app.buttons["Folders and tools"].firstMatch, "Folders and tools") else { return false }
-        return wait(app.navigationBars["Folders and tools"], 8)
+    /// A tap at the left edge, below the bar, closes a menu and nothing else.
+    func dismissMenu() {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.13)).tap()
+        settle(1)
     }
 
-    /// Settings › Manage vault.
-    func manageVault() -> Bool { settings("manage", "Manage vault") }
+    /// Vault › Folders and tools.
+    func tools() -> Bool {
+        wait(app.buttons["vault.tools"], 30)
+        guard press(app.buttons["vault.tools"], "Folders and tools") else { return false }
+        return wait(app.navigationBars["Folders and tools"], 8)
+    }
 
     /// A page of Settings, by the identifier and the name of its row.
     func settings(_ page: String, _ name: String) -> Bool {

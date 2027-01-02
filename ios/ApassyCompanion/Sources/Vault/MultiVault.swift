@@ -100,4 +100,18 @@ extension VaultModel {
         guard case .item(let id) = record.record, isVaultOpen(record.vault) else { return }
         settings.toggleFavorite(id, vaultID: record.vault)
     }
+
+    /// Archive or restore an item, then say so. nil when its vault does not show the change: then it
+    /// failed, or the vault closed, and nothing may claim it.
+    func archiveNote(_ item: ItemRow, archived: Bool, in vaultID: String) async -> String? {
+        let record = LibraryID.item(item.id, in: vaultID)
+        let wasThere = self.item(record)?.archived == archived
+        await setArchived(item, archived, in: vaultID)
+        guard !wasThere, self.item(record)?.archived == archived else { return nil }
+        let open = openVaults
+        let place = open.count > 1 ? open.first { $0.id == vaultID }.map { " in \($0.name)" } ?? "" : ""
+        return archived
+            ? "“\(item.title)” archived\(place). Find it in Folders and tools."
+            : "“\(item.title)” restored\(place)."
+    }
 }

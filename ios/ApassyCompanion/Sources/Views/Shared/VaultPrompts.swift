@@ -205,7 +205,8 @@ final class Toast {
     @ObservationIgnored private var window: UIWindow?
     @ObservationIgnored private var hideTask: Task<Void, Never>?
 
-    func show(_ message: String) {
+    /// `seconds`: longer for a note that says where something went.
+    func show(_ message: String, seconds: Double = 1.8) {
         self.message = message
         if window == nil {
             window = makeOverlayWindow(level: .alert - 1, passthrough: true, content: ToastView(toast: self))
@@ -214,7 +215,7 @@ final class Toast {
         AccessibilityNotification.Announcement(message).post()
         hideTask?.cancel()
         hideTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled, let self else { return }
             self.message = nil
             try? await Task.sleep(for: .milliseconds(300))

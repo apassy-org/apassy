@@ -13,6 +13,8 @@ struct NewCredentialView: View {
     @State private var manualFolder: String?
     @State private var initialFolder: String?
     @State private var isPasting = false
+    @State private var showsGenerator = false
+    @Environment(VaultUI.self) private var ui
     @State private var folders: [Folder] = []
     @State private var confirmsChooserDiscard = false
     @Environment(\.dismiss) private var dismiss
@@ -30,6 +32,8 @@ struct NewCredentialView: View {
     var body: some View {
         if let manualType {
             ItemEditorView(model: ItemEditorModel(type: manualType, folder: manualFolder), onSaved: onSaved)
+        } else if showsGenerator {
+            GeneratorView(model: GeneratorModel(service: vault.service), onUse: nil)
         } else if isPasting {
             PasteSheet(
                 model: NewCredentialModel(service: vault.service, folder: manualFolder), onSaved: onSaved
@@ -54,6 +58,25 @@ struct NewCredentialView: View {
                         ForEach(R9TemplateType.allCases) { type in
                             R9TemplateTypeButton(type: type) { manualType = type }
                         }
+                    }
+                    Section {
+                        if let home = vault.vault?.id, offersNewFolder {
+                            Button {
+                                ui.nextFolderPrompt = .create(parent: manualFolder, vault: home)
+                                dismiss()
+                            } label: {
+                                PlaceRow(
+                                    title: "New folder", symbol: "folder.badge.plus",
+                                    detail: manualFolder.map { "In \(FolderMenu.label(folders, $0))" })
+                            }
+                            .accessibilityIdentifier("new.folder")
+                        }
+                        Button {
+                            showsGenerator = true
+                        } label: {
+                            PlaceRow(title: "Password generator", symbol: "dice")
+                        }
+                        .accessibilityIdentifier("new.generator")
                     }
                 }
                 .navigationTitle("New Credential")
@@ -83,6 +106,10 @@ struct NewCredentialView: View {
                 } catch {}
             }
         }
+    }
+
+    private var offersNewFolder: Bool {
+        vault.hasFolders && (manualFolder == nil || FolderTree(folders).canHoldSubfolder(manualFolder))
     }
 }
 
@@ -152,7 +179,7 @@ private struct PasteSheet: View {
                 }
             }
             .disabled(model.isAdding)
-            .navigationTitle("Paste Credentials")
+            .navigationTitle("Paste")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -391,30 +418,31 @@ private struct FoundRow: View {
     @Binding var title: String
     @Binding var keep: Bool
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            if hasCheckbox {
-                Button {
-                    keep.toggle()
-                } label: {
-                    Image(systemName: keep ? "checkmark.circle.fill" : "circle")
-                        .font(.title2)
-                        .foregroundStyle(keep ? R9.link : R9.mut)
+        // The largest text has the whole width below the checkbox and the tile.
+        let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            if large {
+                HStack(spacing: 12) {
+                    checkbox
+                    tile
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Add \(row.found.title)")
-                .accessibilityValue(keep ? "On" : "Off")
+            } else {
+                checkbox
+                tile
             }
-            ProviderTile(
-                style: .of(provider: row.found.provider, title: row.found.title, kind: row.found.kind),
-                size: 30)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    TextField(row.found.title, text: $title)
-                        .font(.body)
-                        .submitLabel(.done)
-                        .accessibilityLabel("Title of the credential on row \(row.id + 1)")
-                    if let cap = row.found.cap { EnvironmentCap(label: cap.label, red: cap.red) }
+                if large {
+                    titleField
+                    cap
+                } else {
+                    HStack(spacing: 8) {
+                        titleField
+                        cap
+                    }
                 }
                 if row.keep, let message = row.nameValidationMessage {
                     Text(message)
@@ -424,7 +452,7 @@ private struct FoundRow: View {
                 Text(row.found.rowLine)
                     .font(.caption.monospaced())
                     .foregroundStyle(R9.mut)
-                    .lineLimit(2)
+                    .lineLimit(large ? nil : 2)
                 Text(row.masked)
                     .font(.caption.monospaced())
                     .foregroundStyle(R9.mut)
@@ -433,6 +461,43 @@ private struct FoundRow: View {
             }
             .opacity(hasCheckbox && !keep ? 0.5 : 1)
         }
+    }
+
+    private var large: Bool { typeSize.isAccessibilitySize }
+
+    @ViewBuilder
+    private var checkbox: some View {
+        if hasCheckbox {
+            Button {
+                keep.toggle()
+            } label: {
+                Image(systemName: keep ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(keep ? R9.link : R9.mut)
+                    .frame(minWidth: large ? 44 : nil, minHeight: large ? 44 : nil)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Add \(row.found.title)")
+            .accessibilityValue(keep ? "On" : "Off")
+        }
+    }
+
+    private var tile: some View {
+        ProviderTile(
+            style: .of(provider: row.found.provider, title: row.found.title, kind: row.found.kind), size: large ? 24 : 30)
+    }
+
+    private var titleField: some View {
+        TextField(row.found.title, text: $title, axis: large ? .vertical : .horizontal)
+            .font(.body)
+            .submitLabel(.done)
+            .accessibilityLabel("Title of the credential on row \(row.id + 1)")
+    }
+
+    @ViewBuilder
+    private var cap: some View {
+        if let cap = row.found.cap { EnvironmentCap(label: cap.label, red: cap.red) }
     }
 }
 
@@ -465,25 +530,39 @@ struct FolderMenuRow: View {
         return FolderMenu.label(folders, selection)
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        LabeledContent("Folder") {
-            Menu {
-                Picker("Folder", selection: $selection) {
-                    ForEach(FolderMenu.choices(folders)) { choice in
-                        Text(String(repeating: "\u{2003}", count: choice.depth) + choice.name)
-                            .tag(choice.id)
-                    }
+        let large = typeSize.isAccessibilitySize
+        let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+        // The whole row is the menu.
+        Menu {
+            Picker("Folder", selection: $selection) {
+                ForEach(FolderMenu.choices(folders)) { choice in
+                    Text(String(repeating: "\u{2003}", count: choice.depth) + choice.name)
+                        .tag(choice.id)
                 }
-                .pickerStyle(.inline)
-            } label: {
+            }
+            .pickerStyle(.inline)
+        } label: {
+            layout {
+                Text("Folder").foregroundStyle(R9.fg)
+                if !large { Spacer(minLength: 0) }
                 HStack(spacing: 4) {
                     Text(destinationLabel)
-                        .lineLimit(1)
+                        .lineLimit(large ? nil : 1)
+                        .multilineTextAlignment(.leading)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption)
                 }
+                .foregroundStyle(R9.link)
             }
-            .accessibilityLabel("Folder, \(destinationLabel)")
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(.rect)
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Folder, \(destinationLabel)")
     }
 }

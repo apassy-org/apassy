@@ -1,8 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Folders and credentials are immediately available in one list; tools and healthy status are
-/// secondary.
+/// Folders and credentials are immediately available in one list, below one row for the tools.
 struct VaultRootView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
@@ -64,7 +63,8 @@ private struct TransferSyncBanner: View {
     }
 }
 
-/// Organization and tools: from "Folders and tools" in Settings.
+/// Organization and tools: the row "Folders and tools" above the library. A tool that works with one
+/// vault has a row for each listed vault.
 struct VaultFoldersView: View {
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
@@ -91,14 +91,21 @@ struct VaultFoldersView: View {
                 }
                 ForEach(library.vaults) { open in
                     NavigationLink(value: VaultRoute.watchtower(vault: open.id)) {
-                        PlaceRow(title: several ? "Watchtower · \(open.name)" : "Watchtower", symbol: "checkmark.shield")
+                        PlaceRow(
+                            title: "Weak and reused passwords", symbol: "checkmark.shield",
+                            detail: several ? "Watchtower · \(open.name)" : "Watchtower")
+                    }
+                }
+                ForEach(library.vaults) { open in
+                    NavigationLink(value: VaultRoute.duplicates(vault: open.id)) {
+                        PlaceRow(title: "Duplicates", symbol: "square.on.square", detail: several ? open.name : nil)
                     }
                 }
                 ForEach(library.vaults) { open in
                     Button {
                         ui.present(.sharing(.vault), in: open.id, of: vault)
                     } label: {
-                        PlaceRow(title: several ? "Sharing · \(open.name)" : "Sharing", symbol: "person.2")
+                        PlaceRow(title: "Who has access", symbol: "person.2", detail: several ? open.name : nil)
                     }
                 }
                 Button {
@@ -110,16 +117,17 @@ struct VaultFoldersView: View {
             if vault.hasFolders {
                 ForEach(library.vaults) { open in
                     Section(r9: several ? "Folders · \(open.name)" : "Folders") {
+                        Button {
+                            ui.folderPrompt = .create(parent: nil, vault: open.id)
+                        } label: {
+                            PlaceRow(title: "New folder", symbol: "folder.badge.plus")
+                        }
+                        .accessibilityIdentifier("tools.newFolder")
                         let tree = FolderTree(open.folders)
                         ForEach(tree.children(of: nil)) { folder in
                             FolderListRow(
                                 folder: folder, vaultID: open.id, tree: tree,
                                 count: tree.count(folder.uuid, in: open.items), line: tree.childNames(folder.uuid))
-                        }
-                        Button {
-                            ui.folderPrompt = .create(parent: nil, vault: open.id)
-                        } label: {
-                            Label("New Folder", systemImage: "folder.badge.plus")
                         }
                     }
                 }
@@ -130,24 +138,39 @@ struct VaultFoldersView: View {
     }
 }
 
-/// A place of the Vault root: a symbol, the title, and a count (none for a tool).
-private struct PlaceRow: View {
+/// A place or a tool: a symbol, the title, and a count or the vault that it is for.
+struct PlaceRow: View {
     let title: String
     let symbol: String
     var count: Int?
+    var detail: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        let large = typeSize.isAccessibilitySize
         HStack(spacing: R9RowIcon.spacing) {
-            R9RowIcon(symbol)
-            Text(title).foregroundStyle(R9.fg)
-            Spacer(minLength: 4)
-            if let count {
-                Text(count, format: .number)
-                    .foregroundStyle(R9.mut)
-                    .monospacedDigit()
+            // At the largest sizes the words need the whole width.
+            if !large { R9RowIcon(symbol) }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).foregroundStyle(R9.fg)
+                if let detail { Text(detail).font(.subheadline).foregroundStyle(R9.mut) }
+                if large { countText }
             }
+            Spacer(minLength: 4)
+            if !large { countText }
         }
+        .multilineTextAlignment(.leading)
+        .contentShape(.rect)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var countText: some View {
+        if let count {
+            Text(count, format: .number)
+                .foregroundStyle(R9.mut)
+                .monospacedDigit()
+        }
     }
 }
 

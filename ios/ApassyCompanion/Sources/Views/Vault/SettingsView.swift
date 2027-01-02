@@ -13,7 +13,7 @@ struct SettingsView: View {
         /// The devices, and how the requests reach this iPhone.
         case devices
         case export
-        /// The vault itself: switch, add, who has access, duplicates, remove.
+        /// The vault itself: switch, add, who has access, remove.
         case manage
         /// The Apassy Connect account of this iPhone: join, plan, and leave.
         case connect
@@ -38,8 +38,6 @@ struct SettingsView: View {
     @Environment(RootModel.self) private var root
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    /// Not there on the screens without a vault.
-    @Environment(VaultUI.self) private var ui: VaultUI?
     @State private var path: [Page] = []
     @State private var autoFillOn: Bool?
     @State private var connect: ConnectStatus?
@@ -72,21 +70,6 @@ struct SettingsView: View {
                         root.isDemo ? "Not connected" : SettingsStatus.connect(connect, failed: connectFailed),
                         "person.crop.circle")
                     row(.help, "Help and about", AppVersion.short, "questionmark.circle")
-                }
-                if let ui, vault != nil {
-                    Section {
-                        Button {
-                            ui.tab = .vault
-                            ui.homePath = [.folders]
-                            dismiss()
-                        } label: {
-                            R9LinkLabel { SettingsRowLabel(title: "Folders and tools", value: nil, symbol: "folder") }
-                                .contentShape(.rect)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Folders and tools")
-                        .accessibilityIdentifier("settings.folders")
-                    }
                 }
             }
             .navigationTitle("Settings")

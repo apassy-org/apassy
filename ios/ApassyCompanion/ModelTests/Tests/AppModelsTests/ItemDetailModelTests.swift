@@ -173,6 +173,52 @@ struct ItemDetailModelTests {
         #expect(detail.deleteMessage(others: 0).hasSuffix("To keep it, leave it in the archive."))
     }
 
+    @Test("archive and restore say so after the vault shows it")
+    func archiveAndRestore() async {
+        let (detail, vault) = await makeDetail()
+        #expect(await detail.setArchived(true) == "“GitHub” archived. Find it in Folders and tools.")
+        #expect(vault.item(100)?.archived == true)
+        #expect(await detail.setArchived(false) == "“GitHub” restored.")
+        #expect(detail.detail?.row.archived == false)
+    }
+
+    @Test("a conflict says which version is on the screen and what differs")
+    func conflict() async throws {
+        let (original, vault) = await makeDetail()
+        let copyRow = try #require(vault.items.first { $0.conflictOf == 100 })
+        let copy = ItemDetailModel(id: copyRow.id, vault: vault)
+        await copy.load()
+        let onCopy = try #require(copy.conflict)
+        #expect(onCopy.title == "This is a conflict copy of “GitHub”")
+        #expect(onCopy.message.hasPrefix("A sync kept two versions. Differs: Password"))
+        #expect(onCopy.canCompare)
+        #expect(onCopy.other?.id == 100)
+        let onOriginal = try #require(original.conflict)
+        #expect(onOriginal.title == "This is the original")
+        #expect(onOriginal.message.hasPrefix("A sync also kept a conflict copy. Differs: Password"))
+
+        // In the archive the copy waits for nothing, and the original says nothing.
+        await copy.setArchived(true)
+        #expect(copy.conflict?.message == "A sync kept two versions. This one is in the archive.")
+        #expect(copy.conflict?.canCompare == false)
+        await original.load()
+        #expect(original.conflict == nil)
+    }
+
+    @Test("an unknown difference is not guessed")
+    func unknownConflict() async throws {
+        let (_, vault) = await makeDetail()
+        let copy = try #require(vault.items.first { $0.conflictOf == 100 })
+        var conflict = try #require(ItemConflict(of: copy.id, in: vault.items))
+        #expect(conflict.message == "A sync kept two versions.")
+        conflict.comparison = .init(nil)
+        #expect(conflict.message.hasSuffix("Apassy cannot say what differs. Open both before you archive one."))
+        #expect(!conflict.canCompare)
+        let gone = try #require(ItemConflict(of: copy.id, in: [copy]))
+        #expect(gone.title == "This is a conflict copy")
+        #expect(ItemConflict(of: 102, in: vault.items) == nil)
+    }
+
     @Test("a favorite is toggled from the item")
     func favorite() async {
         let (detail, _) = await makeDetail()

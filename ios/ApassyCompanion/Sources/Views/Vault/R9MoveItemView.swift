@@ -94,6 +94,13 @@ struct R9MoveItemView: View {
                     .foregroundStyle(R9.bad)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let missing {
+                Text(missing)
+                    .font(.subheadline)
+                    .foregroundStyle(R9.mut)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("move.missing")
+            }
             Button {
                 Task { if review == nil { await model.review() } else { await move() } }
             } label: {
@@ -109,6 +116,13 @@ struct R9MoveItemView: View {
             .disabled(model.isWorking || (review == nil && !model.canReview))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The choice that "Review move" waits for.
+    private var missing: String? {
+        guard review == nil, !model.isWorking, !model.canReview else { return nil }
+        if model.needsSource { return "Choose a folder under “Move from”." }
+        return model.destination == nil ? "Choose a destination folder." : nil
     }
 
     private func move() async {

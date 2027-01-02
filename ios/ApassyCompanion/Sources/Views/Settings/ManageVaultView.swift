@@ -1,8 +1,8 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// Settings > Manage vault: which vault it is, one more vault, who has access, duplicates, and the
-/// removal from this iPhone.
+/// Settings > Manage vault: which vault it is, one more vault, who has access, and the removal
+/// from this iPhone.
 struct ManageVaultView: View {
     /// Closes the Settings sheet (`dismiss` here would only go back to the root).
     let close: DismissAction
@@ -65,7 +65,6 @@ struct ManageVaultView: View {
             SettingsNote("Adding a vault locks the open ones, also if you cancel.")
             Button("Who has access") { sheet = .access }
                 .accessibilityIdentifier("manage.access")
-            NavigationLink("Find duplicates") { DuplicatesView(vault: vault) }
         }
         Section {
             if isOnlyCopy(entry) {

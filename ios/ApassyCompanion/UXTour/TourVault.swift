@@ -172,16 +172,17 @@ final class TourVault: TourVaultSteps {
         t.tap(app.buttons["Notes"], "Notes", scrolls: false)
         t.capture("V01-04-no-match", "No item of this type", state: "empty", audit: true)
         t.tap("Show all items", scrolls: false)
-        t.tap(app.buttons["library.type"], "Type")
-        if t.tap(app.row("Tag"), "Tag", scrolls: false) {
+        if t.tap(app.buttons["library.tag"], "Tag", scrolls: false) {
             t.capture("V01-05-tag-menu", "Tag filter, open")
             t.tap(app.buttons["work"], "work", scrolls: false)
             t.capture("V01-06-tag-work", "Library with one tag")
             t.tap(app.buttons["library.type"], "Type")
+            t.tap(app.buttons["Logins"], "Logins", scrolls: false)
+            t.tap(app.buttons["library.type"], "Type")
             t.tap(app.buttons["All types"], "All types", scrolls: false)
             t.capture("V01-07-tag-stays", "All types chosen while a tag narrows the list")
-        } else {
-            dismissMenu(t)
+            t.tap(app.buttons["library.tag"], "Tag", scrolls: false)
+            t.tap(app.buttons["All tags"], "All tags", scrolls: false)
         }
         t.tap(app.buttons["library.sort"], "Sort by")
         t.capture("V01-08-sort-menu", "Order, open")
@@ -301,7 +302,7 @@ final class TourVault: TourVaultSteps {
         }
         swipe(t, row, by: -170)
         if t.tap(app.buttons["Archive"], "Archive", scrolls: false) {
-            t.capture("V07-09-archived", "The list after Archive: no message and no undo", state: "success")
+            t.capture("V07-09-archived", "The list after Archive, with its message", state: "success")
         }
     }
 
@@ -334,7 +335,7 @@ final class TourVault: TourVaultSteps {
             t.capture("V09-02-menu-card", "Hold on a payment card: its menu")
             dismissMenu(t)
         }
-        if hold(t, app.row("Travel insurance"), shows: app.buttons["Sharing…"]) {
+        if hold(t, app.row("Travel insurance"), shows: app.buttons["Who has access"]) {
             t.capture("V09-03-menu-file", "Hold on a file: no copy")
             dismissMenu(t)
         }
@@ -393,10 +394,19 @@ final class TourVault: TourVaultSteps {
         t.capture("V12-05-family", "Library filtered to one vault")
         openPicker(t)
         t.capture("V12-06-picker-filtered", "Vaults with one chosen")
+        if t.tap(app.buttons["vault.access"], "Who has access") {
+            t.wait(app.navigationBars["Who has access"], 5)
+            t.capture("V12-10-who-has-access", "Who has access, from the vaults", audit: true)
+            t.tap(app.navigationBars["Who has access"].buttons["Close"], "Close", scrolls: false)
+        }
         t.tap(app.buttons["vault.select.all"], "All unlocked")
         t.wait(app.navigationBars["All unlocked"], 5)
         t.capture("V12-07-all", "Library of all unlocked vaults")
         openPicker(t)
+        if t.tap(app.buttons["vault.access"], "Who has access") {
+            t.capture("V12-11-access-choice", "Who has access with several vaults: choice of the vault")
+            t.tap(app.navigationBars["Who has access"].buttons["Cancel"], "Cancel", scrolls: false)
+        }
         t.tap(app.buttons["vault.lock.\(family)"], "Lock Family")
         t.wait(app.buttons["vault.unlock.\(family)"], 10)
         t.capture("V12-08-family-locked", "Family locked again, no question asked", state: "success")
@@ -474,14 +484,15 @@ final class TourVault: TourVaultSteps {
         guard t.tap(research, "Research") else { return }
         t.wait(t.app.navigationBars["Research"], 5)
         t.capture("V14-06-empty-folder", "A folder without items", state: "empty", audit: true)
+        if t.tap(t.app.buttons["library.addItem"], "Add item") {
+            t.capture("V14-07-add-item", "New Credential for the empty folder")
+        }
     }
 
-    /// Settings has the only way to All credentials, Favorites, and the Archive.
     func testV15FoldersAndTools() {
         let t = start("V15", job: "J4")
         let app = t.app
-        t.tap("Settings")
-        guard t.tap(app.buttons["settings.folders"], "Folders and tools") else { return }
+        guard t.tap(app.buttons["vault.tools"], "Folders and tools") else { return }
         t.wait(app.navigationBars["Folders and tools"], 5)
         t.captureAll("V15-01-tools", "Folders and tools", both: true, audit: true, pages: 2)
         back(to: app.row("All credentials"), in: t)
@@ -500,6 +511,13 @@ final class TourVault: TourVaultSteps {
             t.tap(app.buttons["Restore"], "Restore", scrolls: false)
             t.capture("V15-06-archive-empty", "The archive after Restore", state: "empty")
         }
+    }
+
+    func testV15FoldersAndToolsLargestText() {
+        let t = start("V15", job: "J4", size: .largest)
+        guard t.tap(t.app.buttons["vault.tools"], "Folders and tools") else { return }
+        t.wait(t.app.navigationBars["Folders and tools"], 5)
+        t.captureAll("V15-01-tools", "Folders and tools", audit: true, pages: 4)
     }
 
     // MARK: - The Search tab
@@ -629,7 +647,7 @@ final class TourVaultItems: TourVaultSteps {
             t.captureAll("V19-06-history", "History, open", pages: 3)
         }
         t.tap(app.navigationBars.buttons["More"], "More", scrolls: false)
-        t.capture("V19-07-more", "The other actions, behind the title")
+        t.capture("V19-07-more", "The other actions, behind More")
         if t.tap(app.buttons["Delete"], "Delete", scrolls: false) {
             t.capture("V19-08-delete", "Delete asks first", state: "confirm")
         }
@@ -823,14 +841,14 @@ final class TourVaultItems: TourVaultSteps {
     func testV30ArchivedItem() {
         let t = start("V30", job: "J4")
         let app = t.app
-        t.tap("Settings")
-        guard t.tap(app.buttons["settings.folders"], "Folders and tools"), t.tap(app.row("Archive"), "Archive"),
+        guard t.tap(app.buttons["vault.tools"], "Folders and tools"), t.tap(app.row("Archive"), "Archive"),
             open(t, app.row("Old Heroku"), "Old Heroku")
         else { return }
         t.capture("V30-01-archived", "An archived API key", audit: true)
         t.tap(app.navigationBars.buttons["More"], "More", scrolls: false)
         t.capture("V30-02-more", "The actions on an archived item")
-        t.tap(app.buttons["Restore"], "Restore", scrolls: false)
+        dismissMenu(t)
+        t.tap(app.buttons["item.restore"], "Restore", scrolls: false)
         t.capture("V30-03-restored", "The same screen after Restore", state: "success")
     }
 
@@ -838,7 +856,12 @@ final class TourVaultItems: TourVaultSteps {
         let t = start("V31", job: "J4")
         let app = t.app
         guard open(t, app.row("GitHub (conflict copy"), "GitHub (conflict copy)") else { return }
+        t.wait(app.buttons["item.compare"], 5)
         t.capture("V31-01-conflict", "A conflict copy and its banner", both: true, audit: true)
+        if t.tap(app.buttons["item.compare"], "Compare in Duplicates") {
+            t.capture("V31-03-compare", "The two versions in Duplicates")
+            t.back()
+        }
         if t.tap(app.row("Open “GitHub”"), "Open “GitHub”") {
             t.capture("V31-02-original", "The original, opened from the copy")
         }

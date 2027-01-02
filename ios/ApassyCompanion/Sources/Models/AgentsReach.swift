@@ -15,7 +15,7 @@ enum AgentsReach: Equatable {
     case connected(mac: String?)
 
     enum Action: Equatable {
-        /// "Connect this iPhone": the questions through the relay, as in Decisions.
+        /// "Connect this iPhone": the questions through the relay, as in Requests.
         case connect
         /// "Open Requests": where the questions of the agents arrive.
         case openDecisions
@@ -30,9 +30,9 @@ enum AgentsReach: Equatable {
 
     /// Another place that shows a part of the Mac's vault which does not reach this iPhone.
     enum Place: Equatable {
-        /// Decisions › Requests: the requests of the agents.
+        /// Requests: the requests of the agents.
         case requests
-        /// Decisions › Suggestions: they never leave the Mac yet.
+        /// Suggestions: they never leave the Mac yet.
         case suggestions
         /// A credential › Agent use.
         case agentUse
@@ -66,7 +66,7 @@ enum AgentsReach: Equatable {
         case .notConnected:
             "The list of agents and their exceptions is on your Mac. Open Agents there to see them. To answer agents on this iPhone, connect it to your Mac."
         case .connected(let mac):
-            "Questions from \(mac ?? "your Mac") arrive in Decisions. The list of agents and their exceptions stays on the Mac for now: open Agents there to see them or to remove an exception."
+            "Requests from \(mac ?? "your Mac") arrive in Requests. The list of agents and their exceptions stays on the Mac for now: open Agents there to see them or to remove an exception."
         }
     }
 
@@ -95,9 +95,9 @@ extension AgentsReach {
         case .agentUse:
             switch self {
             case .connected:
-                "Which agents used this credential is on your Mac. Their questions about it arrive in Decisions."
+                "Which agents used this credential is on your Mac. Their requests for it arrive in Requests."
             case .notConnected:
-                "Which agents used this credential is on your Mac. Connect this iPhone to answer their questions here."
+                "Which agents used this credential is on your Mac. Connect this iPhone to answer their requests here."
             case .checking:
                 "Which agents used this credential is on your Mac."
             }

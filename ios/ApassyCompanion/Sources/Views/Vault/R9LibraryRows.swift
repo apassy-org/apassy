@@ -128,8 +128,11 @@ struct FolderListRow: View {
 
     private var label: some View {
         let large = dynamicTypeSize.isAccessibilitySize
-        return HStack(spacing: 11) {
-            R9FolderArt()
+        // As the row of an item (`ItemRowView`).
+        let layout =
+            large ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 11))
+        return layout {
+            R9FolderArt(width: large ? 24 : 39)
             VStack(alignment: .leading, spacing: 4) {
                 Text(folder.name)
                     .font(.system(size: titleSize, weight: .medium))
@@ -138,10 +141,9 @@ struct FolderListRow: View {
                 if !line.isEmpty {
                     R9RowLine(text: line, spoken: spokenLine ?? line, vaultID: dotVault)
                 }
-                if large { countText }
             }
-            Spacer(minLength: 4)
-            if !large { countText }
+            if !large { Spacer(minLength: 4) }
+            countText
         }
         .accessibilityElement(children: .combine)
     }

@@ -11,7 +11,8 @@ struct WatchtowerView: View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .r9SurfaceBackground()
-            .navigationTitle("Watchtower")
+            .navigationTitle("Weak and reused passwords")
+            .navigationSubtitle(vault.openVaults.count > 1 ? vault.vault?.name ?? "" : "")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await vault.refreshWatchtower() }
             .task { await vault.refreshWatchtower() }
@@ -20,28 +21,26 @@ struct WatchtowerView: View {
     @ViewBuilder
     private var content: some View {
         if let report = vault.watchtower {
-            if report.issueCount == 0 {
-                ContentUnavailableView {
-                    Label {
-                        Text("All clear")
-                    } icon: {
-                        Image(systemName: "checkmark.shield.fill").foregroundStyle(R9.ok)
-                    }
-                } description: {
-                    Text(
-                        "No weak, reused, or old passwords, and no conflict copies. \(checked(report))."
-                    )
-                }
-            } else {
-                list(report)
+            switch WatchtowerLook(report) {
+            case .issues: list(report)
+            case .clear: message(report, symbol: "checkmark.shield.fill", color: R9.ok)
+            case .nothingChecked: message(report, symbol: "shield", color: R9.mut)
             }
         } else {
             ProgressView()
         }
     }
 
-    private func checked(_ report: WatchtowerReport) -> String {
-        report.checked == 1 ? "1 password checked" : "\(report.checked) passwords checked"
+    private func message(_ report: WatchtowerReport, symbol: String, color: Color) -> some View {
+        ContentUnavailableView {
+            Label {
+                Text(WatchtowerLook.title(report))
+            } icon: {
+                Image(systemName: symbol).foregroundStyle(color)
+            }
+        } description: {
+            Text(WatchtowerLook.detail(report))
+        }
     }
 
     private func list(_ report: WatchtowerReport) -> some View {
@@ -49,8 +48,7 @@ struct WatchtowerView: View {
             Section {
                 R9Identity(
                     symbol: "exclamationmark.shield.fill",
-                    title: report.issueCount == 1 ? "1 item needs a look" : "\(report.issueCount) items need a look",
-                    subtitle: checked(report))
+                    title: WatchtowerLook.title(report), subtitle: WatchtowerLook.detail(report))
                     .listRowBackground(R9.panel)
             }
             rows("Weak passwords", report.weak, footer: "Short or easy to guess. Change them on the website, then here.")
@@ -62,7 +60,7 @@ struct WatchtowerView: View {
             rows("Old passwords", report.old, footer: "Not changed for more than a year.")
             rows(
                 "Conflict copies", report.conflicts,
-                footer: "A sync kept both versions of an item. Keep the one you need and archive the other.")
+                footer: "A sync kept two versions of an item. Open one to see what differs.")
         }
         .environment(\.defaultMinListRowHeight, R9.rowHeight)
         .scrollContentBackground(.hidden)

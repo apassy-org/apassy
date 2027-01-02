@@ -187,7 +187,7 @@ final class DesignScenesUITests: XCTestCase {
     func testSharingScenes() {
         let app = library()
         app.button(containing: "Atlas", "Folder", "6 items").press(forDuration: 1.2)
-        let sharing = app.buttons["Sharing…"]
+        let sharing = app.buttons["Who has access"]
         XCTAssertTrue(sharing.waitForExistence(timeout: 5))
         sharing.tap()
         XCTAssertTrue(app.navigationBars["Who has access"].waitForExistence(timeout: 5))
@@ -196,11 +196,10 @@ final class DesignScenesUITests: XCTestCase {
         app.buttons["Done"].tap()
         XCTAssertTrue(app.navigationBars["Who has access"].waitForNonExistence(timeout: 5))
 
-        app.buttons["Settings"].tap()
-        let tools = app.buttons["Folders and tools"]
+        let tools = app.buttons["vault.tools"]
         XCTAssertTrue(tools.waitForExistence(timeout: 5))
         tools.tap()
-        let vault = app.button(containing: "Sharing · Studio")
+        let vault = app.button(containing: "Who has access", "Studio")
         XCTAssertTrue(vault.waitForExistence(timeout: 5))
         vault.tap()
         XCTAssertTrue(app.navigationBars["Who has access"].waitForExistence(timeout: 5))

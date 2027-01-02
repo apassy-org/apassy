@@ -11,6 +11,8 @@ struct R9LibraryList: View {
     /// false: a list of items only, whatever the options say.
     var offersFolders = true
     var showsSyncProblem = false
+    /// "Folders and tools" above the rows, also of an empty list.
+    var showsTools = false
     var footer: String?
     @Environment(VaultModel.self) private var vault
     @Environment(VaultUI.self) private var ui
@@ -79,6 +81,7 @@ struct R9LibraryList: View {
                     .listRowBackground(R9.bg)
                     .listRowSeparator(.hidden)
             }
+            if showsTools, !isSearch { toolsRow }
             if entries.isEmpty {
                 empty
                     .frame(maxWidth: .infinity)
@@ -129,6 +132,18 @@ struct R9LibraryList: View {
         }
     }
 
+    private var toolsRow: some View {
+        NavigationLink(value: VaultRoute.folders) {
+            R9LinkLabel { PlaceRow(title: "Folders and tools", symbol: "folder.badge.gearshape") }
+        }
+        .navigationLinkIndicatorVisibility(.hidden)
+        .listRowInsets(EdgeInsets(top: 8, leading: R9.inset, bottom: 8, trailing: R9.inset))
+        .listRowBackground(R9.bg)
+        .listRowSeparatorTint(R9.stroke)
+        .alignmentGuide(.listRowSeparatorLeading) { _ in -4 }
+        .accessibilityIdentifier("vault.tools")
+    }
+
     private func hideSearchIfUnused() {
         guard filter.text.isEmpty, !isEditingSearch else { return }
         setShowsSearch(false)
@@ -167,13 +182,9 @@ struct R9LibraryList: View {
         if isSearch {
             ContentUnavailableView.search(text: filter.text)
         } else if filter.narrows {
-            NoItemsMatchView { filter = LibraryFilter() }
+            NoItemsMatchView(filter: filter) { filter = LibraryFilter() }
         } else if case .folder(let uuid, let vaultID) = scope {
-            ContentUnavailableView {
-                Label("No credentials in this folder", systemImage: "folder")
-            } actions: {
-                NewCredentialButton(folder: uuid, vaultID: vaultID).buttonStyle(R9PrimaryButtonStyle())
-            }
+            R9EmptyList(title: "No credentials in this folder", symbol: "folder", folder: uuid, vaultID: vaultID)
         } else {
             NoCredentialsView(vaultID: library.onlyVaultID)
         }
@@ -195,12 +206,34 @@ private struct R9LibraryFilterBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Large text: the bar scrolls and cuts off no control.
+            // Long names and large text get a second line, and no control goes past the edge.
             ViewThatFits(in: .horizontal) {
-                controls
-                ScrollView(.horizontal) { controls }
-                    .scrollIndicators(.hidden)
+                HStack(spacing: 14) {
+                    filters
+                    Spacer(minLength: 8)
+                    look(namesSort: true)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 14) { filters }
+                    HStack(spacing: 8) {
+                        sortMenu(named: true)
+                        Spacer(minLength: 8)
+                        optionsButton
+                    }
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        typeMenu
+                        Spacer(minLength: 8)
+                        look(namesSort: false)
+                    }
+                    LibraryTagMenu(filter: $filter, tags: tags)
+                }
             }
+            .buttonStyle(.plain)
+            .padding(.leading, R9.inset)
+            // The icon is in the middle of 44 points, below the "+" of the bar.
+            .padding(.trailing, onOptions == nil ? R9.inset : 18)
             Rectangle()
                 .fill(R9.stroke)
                 .frame(height: 1)
@@ -208,30 +241,40 @@ private struct R9LibraryFilterBar: View {
         }
     }
 
-    private var controls: some View {
-        HStack(spacing: 8) {
-            LibraryTypeMenu(filter: $filter, tags: tags, offersFolders: offersFolders, count: count)
-                .accessibilityAction(named: "Show search field", onSearch)
-            Spacer(minLength: 12)
-            sortMenu
-            if let onOptions {
-                Button(action: onOptions) {
-                    Image("icon-options").resizable().scaledToFit().frame(width: 20, height: 20)
-                        .foregroundStyle(R9.mut)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(.rect)
-                }
-                .accessibilityLabel("View options")
-                .accessibilityIdentifier("library.options")
-            }
-        }
-        .buttonStyle(.plain)
-        .padding(.leading, R9.inset)
-        // The icon is in the middle of 44 points, below the "+" of the bar.
-        .padding(.trailing, onOptions == nil ? R9.inset : 18)
+    @ViewBuilder
+    private var filters: some View {
+        typeMenu
+        LibraryTagMenu(filter: $filter, tags: tags)
     }
 
-    private var sortMenu: some View {
+    private var typeMenu: some View {
+        LibraryTypeMenu(filter: $filter, offersFolders: offersFolders, count: count)
+            .accessibilityAction(named: "Show search field", onSearch)
+    }
+
+    private func look(namesSort: Bool) -> some View {
+        HStack(spacing: 8) {
+            sortMenu(named: namesSort)
+            optionsButton
+        }
+    }
+
+    @ViewBuilder
+    private var optionsButton: some View {
+        if let onOptions {
+            Button(action: onOptions) {
+                Image("icon-options").resizable().scaledToFit().frame(width: 20, height: 20)
+                    .foregroundStyle(R9.mut)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel("View options")
+            .accessibilityIdentifier("library.options")
+        }
+    }
+
+    /// Without its name only the symbol shows; VoiceOver always reads the order.
+    private func sortMenu(named: Bool) -> some View {
         Menu {
             Picker("Sort by", selection: $sort) {
                 ForEach(ItemSort.allCases) { sort in
@@ -240,14 +283,12 @@ private struct R9LibraryFilterBar: View {
             }
         } label: {
             HStack(spacing: 6) {
-                Text(sort.label)
-                    .font(.system(size: sortSize))
-                    .lineLimit(1)
+                if named { Text(sort.label).font(.system(size: sortSize)).lineLimit(1) }
                 Image(systemName: "arrow.up.arrow.down")
                     .font(.system(size: sortSize - 1))
             }
             .foregroundStyle(R9.mut)
-            .frame(minHeight: 44)
+            .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
             .contentShape(.rect)
         }
         .accessibilityLabel("Sort by")

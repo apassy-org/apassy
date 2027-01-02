@@ -120,6 +120,42 @@ enum VaultText {
     }
 }
 
+/// What the report on passwords says before its lists.
+enum WatchtowerLook: Equatable {
+    /// No password was read, so nothing is said about passwords.
+    case nothingChecked
+    case clear
+    case issues
+
+    init(_ report: WatchtowerReport) {
+        self = report.issueCount > 0 ? .issues : report.checked > 0 ? .clear : .nothingChecked
+    }
+
+    static func title(_ report: WatchtowerReport) -> String {
+        switch WatchtowerLook(report) {
+        case .nothingChecked: "No passwords checked"
+        case .clear: "All clear"
+        case .issues: report.issueCount == 1 ? "1 item needs a look" : "\(report.issueCount) items need a look"
+        }
+    }
+
+    static func checked(_ report: WatchtowerReport) -> String {
+        switch report.checked {
+        case 0: "No passwords checked"
+        case 1: "1 password checked"
+        default: "\(report.checked) passwords checked"
+        }
+    }
+
+    static func detail(_ report: WatchtowerReport) -> String {
+        switch WatchtowerLook(report) {
+        case .nothingChecked: "No item in this vault has a password to check. There are no conflict copies."
+        case .clear: "No weak, reused, or old passwords, and no conflict copies. \(checked(report))."
+        case .issues: checked(report)
+        }
+    }
+}
+
 /// The notice of ADR 0037 D14 (plan s7 unit N1) in Settings: the free approvals and the free relay
 /// sync on the hosted relay ended with `endVersion`. Text only: App Review guideline 3.1 allows no
 /// price, no button, and no link to a checkout or a pricing page, so the choice is made in Apassy on

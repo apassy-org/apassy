@@ -75,6 +75,10 @@ struct VaultTabView: View {
                 }
                 presentedSheetID = nil
                 root.settingsPage = nil
+                if let next = ui.nextFolderPrompt {
+                    ui.nextFolderPrompt = nil
+                    ui.folderPrompt = next
+                }
                 presentWaitingImport()
             }
         ) { sheet in
@@ -155,6 +159,7 @@ struct VaultTabView: View {
         .onChange(of: root.exchange?.state, initial: true) { _, _ in
             presentWaitingImport()
         }
+        .onChange(of: ui.folderPrompt == nil) { presentWaitingImport() }
         // `-ApassyOpen`: in the Simulator, and in the demo of every build (screenshots).
         .task { if LaunchRoutes.enabled(isDemo: root.isDemo) { openFromLaunchArgument() } }
         // On the tabs, not on Decisions: Agents and Settings share the seeded state.
@@ -165,7 +170,7 @@ struct VaultTabView: View {
 
     private func presentWaitingImport() {
         guard root.exchange?.state == .importWaiting,
-            ui.sheet == nil, presentedSheetID == nil
+            ui.sheet == nil, presentedSheetID == nil, ui.folderPrompt == nil
         else { return }
         ui.sheet = .exchange
     }
@@ -330,7 +335,7 @@ struct ItemsView: View {
     @ViewBuilder
     private var content: some View {
         if isRoot {
-            R9LibraryList(library: vault.library, showsSyncProblem: showsSyncProblem)
+            R9LibraryList(library: vault.library, showsSyncProblem: showsSyncProblem, showsTools: true)
                 // The selector stands in its place in the bar; Back of a pushed screen shows it.
                 .navigationTitle(vault.libraryTitle)
         } else {

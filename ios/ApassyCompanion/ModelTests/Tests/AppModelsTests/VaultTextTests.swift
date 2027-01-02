@@ -79,3 +79,34 @@ struct VaultTextTests {
         #expect(VaultText.date(60) == Date(timeIntervalSince1970: 60))
     }
 }
+
+@Suite("Report on passwords")
+struct WatchtowerLookTests {
+    private func report(weak: [UInt64] = [], conflicts: [UInt64] = [], checked: Int) -> WatchtowerReport {
+        WatchtowerReport(weak: weak, reused: [], old: [], conflicts: conflicts, checked: checked)
+    }
+
+    @Test("no checked password is no good result")
+    func nothingChecked() {
+        let report = report(checked: 0)
+        #expect(WatchtowerLook(report) == .nothingChecked)
+        #expect(WatchtowerLook.title(report) == "No passwords checked")
+    }
+
+    @Test("a conflict copy shows also when no password was checked")
+    func conflictWithoutPasswords() {
+        let report = report(conflicts: [7], checked: 0)
+        #expect(WatchtowerLook(report) == .issues)
+        #expect(WatchtowerLook.title(report) == "1 item needs a look")
+        #expect(WatchtowerLook.detail(report) == "No passwords checked")
+    }
+
+    @Test("checked passwords without a problem are all clear")
+    func clear() {
+        let report = report(checked: 1)
+        #expect(WatchtowerLook(report) == .clear)
+        #expect(WatchtowerLook.title(report) == "All clear")
+        #expect(WatchtowerLook.detail(report).hasSuffix("1 password checked."))
+        #expect(WatchtowerLook(self.report(weak: [1], checked: 2)) == .issues)
+    }
+}

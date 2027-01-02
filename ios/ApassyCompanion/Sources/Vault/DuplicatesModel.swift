@@ -36,11 +36,13 @@ final class DuplicatesModel {
     private var choices: [DuplicateGroup.ID: UInt64] = [:]
 
     @ObservationIgnored let vault: VaultModel
+    /// The vault whose groups are on the screen: another one can be active when a merge starts.
+    @ObservationIgnored private var home: String?
 
     static let ownerReason = "Merge duplicates"
     static let changedMessage = "The items changed. Check the list again."
-    static let mergeMessage = "The others move to the archive."
-    static let mergeAllMessage = "Each group keeps one item. The others move to the archive."
+    static let mergeAllMessage =
+        "In each group, the item under “Keep” stays. The others move to the archive, where you can restore them."
 
     init(vault: VaultModel) {
         self.vault = vault
@@ -53,7 +55,9 @@ final class DuplicatesModel {
     func load() async {
         if groups.isEmpty, phase != .loaded { phase = .loading }
         do {
+            let active = vault.vault?.id
             let fresh = try await vault.service.duplicates()
+            home = active
             groups = fresh
             choices = choices.filter { id, choice in
                 fresh.first { $0.id == id }?.keepable.contains { $0.id == choice } == true
@@ -91,7 +95,39 @@ final class DuplicatesModel {
 
     /// "Merge 2 items into “GitHub”?"
     func confirmationTitle(for group: DuplicateGroup) -> String {
-        "Merge \(group.items.count) items into “\(keptMember(of: group)?.title ?? "")”?"
+        "Merge \(group.items.count) items into “\(keptMember(of: group).map { name(of: $0, in: group) } ?? "")”?"
+    }
+
+    /// The title of a member, with its place in the list when another member has the same title.
+    func name(of member: DuplicateMember, in group: DuplicateGroup) -> String {
+        guard group.items.count(where: { $0.title == member.title }) > 1,
+            let index = group.items.firstIndex(where: { $0.id == member.id })
+        else { return member.title }
+        return "\(member.title) (item \(index + 1))"
+    }
+
+    /// Which item stays, what happens to other values, and where the rest goes (`duplicates_merge` of
+    /// ios-core-v1).
+    func mergeMessage(for group: DuplicateGroup) -> String {
+        guard let kept = keptMember(of: group) else { return "" }
+        let others = group.items.filter { $0.id != kept.id }.map { "“\(name(of: $0, in: group))”" }
+        let values =
+            group.identical
+            ? "stays." : "stays and keeps its values. Other values are added to it, such as “Previous password”."
+        let rest = others.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        return
+            "“\(name(of: kept, in: group))” \(values) \(rest) \(others.count == 1 ? "moves" : "move") to the archive, where you can restore \(others.count == 1 ? "it" : "them")."
+    }
+
+    /// "Login · Conflict copy · Changed 3 Nov 2026".
+    func detail(of member: DuplicateMember) -> String {
+        var parts = [member.kind.label]
+        if vault.item(member.id)?.conflictOf != nil { parts.append("Conflict copy") }
+        if member.changedAt > 0 {
+            let date = Date(timeIntervalSince1970: TimeInterval(member.changedAt))
+            parts.append("Changed \(date.formatted(date: .abbreviated, time: .omitted))")
+        }
+        return parts.joined(separator: " · ")
     }
 
     var mergeAllTitle: String {
@@ -136,7 +172,7 @@ final class DuplicatesModel {
 
     private func mergeOne(_ group: DuplicateGroup, keep: DuplicateMember) async -> Outcome {
         do {
-            _ = try await vault.mergeDuplicates(keep: keep, in: group)
+            _ = try await vault.mergeDuplicates(keep: keep, in: group, vaultID: home)
             return .merged
         } catch let error as VaultError where error.code == .locked {
             vault.report(error)

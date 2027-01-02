@@ -73,7 +73,11 @@ struct DuplicatesModelTests {
         let found = try #require(group(model, containing: a.id))
         model.choose(b.id, for: found)
         #expect(model.keepID(for: found) == b.id)
-        #expect(model.confirmationTitle(for: found) == "Merge 2 items into “Synthetic key”?")
+        // Two items of one title stay apart by their place in the list.
+        #expect(model.confirmationTitle(for: found) == "Merge 2 items into “Synthetic key (item 2)”?")
+        #expect(
+            model.mergeMessage(for: found)
+                == "“Synthetic key (item 2)” stays. “Synthetic key (item 1)” moves to the archive, where you can restore it.")
 
         // The owner says no: nothing changes.
         let refused = Task { await model.merge(found) }
@@ -92,6 +96,24 @@ struct DuplicatesModelTests {
         #expect(group(model, containing: b.id) == nil)
         #expect(model.alert == nil)
         #expect(!model.isMerging)
+    }
+
+    @Test("the question of a merge names the item that stays, other values, and where the copy goes")
+    func mergeQuestion() async throws {
+        let (vault, _) = await unlockedVault()
+        let model = DuplicatesModel(vault: vault)
+        await model.load()
+        let found = try #require(group(model, containing: 100))
+        model.choose(100, for: found)
+        #expect(
+            model.mergeMessage(for: found)
+                == "“GitHub” stays and keeps its values. Other values are added to it, such as “Previous password”. “GitHub (conflict copy, MacBook Pro)” moves to the archive, where you can restore it.")
+        let copy = try #require(found.items.first { $0.id != 100 })
+        #expect(model.detail(of: copy).hasPrefix("Login · Conflict copy · Changed "))
+        #expect(!model.detail(of: try #require(found.member(100))).contains("Conflict copy"))
+        model.choose(copy.id, for: found)
+        #expect(model.mergeMessage(for: found).hasPrefix("“GitHub (conflict copy, MacBook Pro)” stays"))
+        #expect(model.mergeMessage(for: found).contains("“GitHub” moves to the archive"))
     }
 
     @Test("a group that changed after it was read reloads and says so")

@@ -1,8 +1,18 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// "Find duplicates": the groups of items that hold the same credential, with the item to keep and
-/// a merge after the owner check. Settings › Manage vault and a finished import push it. It shows titles,
+/// "Duplicates" of the active vault, from a route of the Vault stack.
+struct DuplicatesScreen: View {
+    @Environment(VaultModel.self) private var vault
+
+    var body: some View {
+        DuplicatesView(vault: vault)
+            .navigationSubtitle(vault.openVaults.count > 1 ? vault.vault?.name ?? "" : "")
+    }
+}
+
+/// "Duplicates": the groups of items that hold the same credential, with the item to keep and
+/// a merge after the owner check. Folders and tools, a conflict copy, and a finished import push it. It shows titles,
 /// kinds, times, and the labels of the fields that differ, never a value.
 struct DuplicatesView: View {
     @State private var model: DuplicatesModel
@@ -23,17 +33,18 @@ struct DuplicatesView: View {
             .task { await model.load() }
             .refreshable { await model.load() }
             .interactiveDismissDisabled(model.isMerging)
-            .confirmationDialog(
+            // Alerts: a dialog of iOS 26 shows no Cancel.
+            .alert(
                 confirming.map { model.confirmationTitle(for: $0) } ?? "",
                 isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
-                titleVisibility: .visible, presenting: confirming
+                presenting: confirming
             ) { group in
                 Button("Merge") { merge(group) }
                 Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text(DuplicatesModel.mergeMessage)
+            } message: { group in
+                Text(model.mergeMessage(for: group))
             }
-            .confirmationDialog(model.mergeAllTitle, isPresented: $confirmingAll, titleVisibility: .visible) {
+            .alert(model.mergeAllTitle, isPresented: $confirmingAll) {
                 Button("Merge") { mergeAll() }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -83,9 +94,7 @@ struct DuplicatesView: View {
             }
             if !model.identicalGroups.isEmpty {
                 VaultUtilityCard {
-                    Text(
-                        "Merges each group whose items have the same values. Merged items go to the archive, where you can restore them."
-                    )
+                    Text("Keeps one item of each group with the same values. You can restore the others from the archive.")
                     .font(.subheadline)
                     .foregroundStyle(R9.mut)
                     .fixedSize(horizontal: false, vertical: true)
@@ -103,7 +112,7 @@ struct DuplicatesView: View {
     private func groupCard(_ group: DuplicateGroup) -> some View {
         VaultUtilityCard(footer: footer(group)) {
             ForEach(group.items) { member in
-                memberRow(member)
+                memberRow(member, in: group)
             }
             Label(group.differenceSummary, systemImage: group.identical ? "equal.circle" : "notequal.circle")
                 .font(.subheadline)
@@ -119,7 +128,7 @@ struct DuplicatesView: View {
                                 set: { model.choose($0, for: group) })
                         ) {
                             ForEach(group.keepable) { member in
-                                Text(member.title).tag(member.id)
+                                Text(model.name(of: member, in: group)).tag(member.id)
                             }
                         }
                         .pickerStyle(.menu)
@@ -127,7 +136,7 @@ struct DuplicatesView: View {
                         .tint(R9.link)
                     }
                 } else if let kept = model.keptMember(of: group) {
-                    VaultUtilityField("Keep") { Text(kept.title) }
+                    VaultUtilityField("Keep") { Text(model.name(of: kept, in: group)) }
                         .padding(.vertical, 12)
                         .accessibilityElement(children: .combine)
                 }
@@ -144,14 +153,14 @@ struct DuplicatesView: View {
         let notes = [
             group.items.contains(where: \.hasPasskey)
                 ? "The item with the passkey is kept: a passkey stays in its own item." : nil,
-            group.mergeable ? DuplicatesModel.mergeMessage : nil,
+            group.mergeable ? model.mergeMessage(for: group) : nil,
         ].compactMap { $0 }
         return notes.isEmpty ? nil : notes.joined(separator: " ")
     }
 
-    private func memberRow(_ member: DuplicateMember) -> some View {
+    private func memberRow(_ member: DuplicateMember, in group: DuplicateGroup) -> some View {
         HStack(spacing: 12) {
-            R9Identity(symbol: member.kind.symbol, title: member.title, subtitle: detail(member))
+            R9Identity(symbol: member.kind.symbol, title: model.name(of: member, in: group), subtitle: model.detail(of: member))
             Spacer(minLength: 4)
             if member.hasPasskey {
                 Image(systemName: "person.badge.key.fill")
@@ -162,17 +171,10 @@ struct DuplicatesView: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// "Login · Changed 3 Nov 2026".
-    private func detail(_ member: DuplicateMember) -> String {
-        guard member.changedAt > 0 else { return member.kind.label }
-        let date = Date(timeIntervalSince1970: TimeInterval(member.changedAt)).formatted(date: .abbreviated, time: .omitted)
-        return "\(member.kind.label) · Changed \(date)"
-    }
-
     private func merge(_ group: DuplicateGroup) {
         Task {
             if let kept = await model.merge(group) {
-                Toast.shared.show("Merged into “\(kept.title)”.")
+                Toast.shared.show("Merged into “\(kept.title)”. The rest is in the archive.", seconds: 4)
             }
         }
     }

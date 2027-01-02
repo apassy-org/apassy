@@ -12,6 +12,8 @@ struct R9VaultPicker: View {
     @State private var opening: String?
     @State private var failure: String?
     @State private var asksPassphrase: [VaultEntry] = []
+    @State private var showsAccess = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         NavigationStack(path: $asksPassphrase) {
@@ -28,11 +30,25 @@ struct R9VaultPicker: View {
                     }
                 }
                 Section {
+                    Button {
+                        showsAccess = true
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Who has access")
+                                Text(accessVault?.name ?? "Choose vault").font(.subheadline).foregroundStyle(R9.mut)
+                            }
+                        } icon: {
+                            Image(systemName: "person.2")
+                        }
+                    }
+                    .accessibilityIdentifier("vault.access")
                     Button("Add another vault", systemImage: "plus") {
                         ui.sheet = nil
                         root.addVault()
                     }
                     .accessibilityIdentifier("vault.addAnother")
+                    SettingsNote("Adding a vault locks the open ones, also if you cancel.")
                     Button(vault.openVaults.count > 1 ? "Lock all vaults" : "Lock now", systemImage: "lock") {
                         ui.sheet = nil
                         Task { await vault.lock() }
@@ -53,8 +69,23 @@ struct R9VaultPicker: View {
                 R9VaultPassphraseView(entry: entry) { asksPassphrase = [] }
             }
         }
-        .presentationDetents([.medium, .large])
+        .sheet(isPresented: $showsAccess) {
+            R9VaultDestination(title: "Who has access", vaultID: accessVault?.id) {
+                R9SharingView(vault: vault, target: .vault)
+            }
+            .demoBanner(root)
+            .environment(vault)
+            .r9Sheet()
+        }
+        // Lock is below the vaults: with many of them, or with large text, half a screen hides it.
+        .presentationDetents(vault.vaults.count > 2 || typeSize.isAccessibilitySize ? [.large] : [.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    /// The only vault that the library lists; nil: the owner chooses one of them.
+    private var accessVault: LibraryVault? {
+        let listed = vault.library.vaults
+        return listed.count == 1 ? listed[0] : nil
     }
 
     private var allRow: some View {
@@ -73,7 +104,10 @@ struct R9VaultPicker: View {
     private func row(_ entry: VaultEntry) -> some View {
         let isOpen = vault.isVaultOpen(entry.id)
         let isSelected = isOpen && vault.library.onlyVaultID == entry.id
-        return HStack(spacing: 12) {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
             Button {
                 if isOpen { show(.vault(entry.id)) } else { unlock(entry) }
             } label: {

@@ -71,7 +71,7 @@ final class VaultTabsUITests: XCTestCase {
         let app = launch(["-ApassyOpen", "folder:Billing"])
         XCTAssertTrue(app.navigationBars["Billing"].waitForExistence(timeout: 15))
         app.buttons["New Credential"].tap()
-        // LabeledContent combines the visible label and the menu's accessible label.
+        // The whole row is the menu of the folder.
         let inheritedFolder = app.buttons.matching(
             NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "Folder,", "Acme / Billing")
         ).firstMatch
@@ -396,22 +396,194 @@ final class VaultTabsUITests: XCTestCase {
         let firstCredential = app.row("OpenAI")
         XCTAssertTrue(firstCredential.waitForExistence(timeout: 5))
         XCTAssertTrue(firstCredential.isHittable, "The root must show a credential before scrolling")
-        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Watchtower")).firstMatch.exists)
+        XCTAssertFalse(app.button(containing: "Watchtower").exists)
+        let tools = app.buttons["vault.tools"]
+        XCTAssertTrue(tools.isHittable, "The tools are one row above the list")
+        XCTAssertLessThan(tools.frame.midY, app.row("Acme, Folder").frame.midY)
         XCTAssertTrue(app.row("Acme, Folder").exists, "Folders are rows of the same list")
         let credential = app.button(containing: "Stripe live key", "Acme / Billing")
         for _ in 0..<4 where !credential.exists { app.swipeUp() }
         XCTAssertTrue(credential.exists)
         XCTAssertTrue(app.buttons["New Credential"].exists)
-        // The bar has Settings, the vaults, Refresh, and New Credential only; the folders and the tools are
-        // one row of Settings, which opens them on the Vault tab.
-        XCTAssertFalse(app.buttons["Folders and tools"].exists)
-        app.buttons["Settings"].tap()
-        let tools = app.buttons["Folders and tools"]
-        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        app.scroll(to: tools)
         tools.tap()
         XCTAssertTrue(app.navigationBars["Folders and tools"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.tabBars.buttons["Vault"].isSelected)
-        XCTAssertTrue(app.buttons["Watchtower"].exists)
+        for name in [
+            "All credentials", "Favorites", "Archive", "Weak and reused passwords", "Duplicates", "Who has access",
+            "Password generator", "New folder", "Acme",
+        ] {
+            let row = app.row(name)
+            app.scroll(to: row, swipes: 2)
+            XCTAssertTrue(row.exists, name)
+        }
+        keepScreenshot(app, "folders-and-tools")
+        for (name, title) in [
+            ("Archive", "Archive"), ("Weak and reused passwords", "Weak and reused passwords"), ("Duplicates", "Duplicates"),
+        ] {
+            app.scroll(to: app.row(name), swipes: 2)
+            app.row(name).tap()
+            XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), title)
+            app.goBack()
+            XCTAssertTrue(app.navigationBars["Folders and tools"].waitForExistence(timeout: 5))
+        }
+    }
+
+    /// "+" also makes a folder and a password without an item, and the types keep their place.
+    func testAddMakesAFolderAndAPassword() {
+        let app = launch(["-ApassyOpen", "vault"])
+        let add = app.buttons["New Credential"]
+        XCTAssertTrue(add.waitForExistence(timeout: 15))
+        add.tap()
+        XCTAssertTrue(app.buttons["Login"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Login"].isHittable, "The types come first")
+        let generator = app.buttons["new.generator"]
+        app.scroll(to: generator, swipes: 3)
+        generator.tap()
+        XCTAssertTrue(app.navigationBars["Password generator"].waitForExistence(timeout: 5))
+        app.navigationBars["Password generator"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Password generator"].waitForNonExistence(timeout: 5))
+
+        add.tap()
+        let folder = app.buttons["new.folder"]
+        XCTAssertTrue(app.buttons["Login"].waitForExistence(timeout: 5))
+        app.scroll(to: folder, swipes: 3)
+        folder.tap()
+        let prompt = app.alerts["New folder"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 5))
+        prompt.textFields.firstMatch.tap()
+        prompt.textFields.firstMatch.typeText("Synthetic folder")
+        prompt.buttons["Create"].tap()
+        let row = app.row("Synthetic folder, Folder")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+
+        // The new folder is empty: its button has words and adds to this folder.
+        app.scroll(to: row)
+        row.tap()
+        let item = app.buttons["library.addItem"]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        XCTAssertEqual(item.label, "Add item")
+        XCTAssertGreaterThan(item.frame.width, app.frame.width / 2)
+        XCTAssertLessThan(item.frame.height, 80)
+        keepScreenshot(app, "empty-folder")
+        item.tap()
+        XCTAssertTrue(app.row("Folder, Synthetic folder").waitForExistence(timeout: 5))
+    }
+
+    /// The whole row "Folder" opens its menu, also the word at its start.
+    func testTheWholeFolderRowOpensItsMenu() {
+        let app = launch(["-ApassyOpen", "newcredential"])
+        let row = app.row("Folder, No folder")
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5)).tap()
+        let acme = app.buttons["Acme"]
+        XCTAssertTrue(acme.waitForExistence(timeout: 5))
+        acme.tap()
+        XCTAssertTrue(app.row("Folder, Acme").waitForExistence(timeout: 5))
+    }
+
+    /// Edit, Move, and More are in the bar, and More has the rest.
+    func testTheItemPageShowsItsActions() {
+        let app = launch(["-ApassyOpen", "item:100"])
+        XCTAssertTrue(app.itemHeader("GitHub").waitForExistence(timeout: 15))
+        let bar = app.navigationBars["Item details"]
+        for name in ["Edit", "Move…", "More"] { XCTAssertTrue(bar.buttons[name].isHittable, name) }
+        keepScreenshot(app, "item-actions")
+        bar.buttons["More"].tap()
+        for name in ["Favorite", "Archive", "Delete"] {
+            XCTAssertTrue(app.buttons[name].waitForExistence(timeout: 5), name)
+        }
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.13)).tap()
+        XCTAssertTrue(app.buttons["Favorite"].waitForNonExistence(timeout: 5))
+        bar.buttons["Edit"].tap()
+        XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 5))
+    }
+
+    /// A conflict copy names its original and what differs, and leads to the merge, which says what stays.
+    func testAConflictLeadsToAMergeThatSaysWhatStays() {
+        let app = launch(["-ApassyOpen", "vault"])
+        let copy = app.row("GitHub (conflict copy")
+        XCTAssertTrue(copy.waitForExistence(timeout: 15))
+        copy.tap()
+        XCTAssertTrue(
+            app.anything(containing: "This is a conflict copy of “GitHub”", "Differs: Password").waitForExistence(timeout: 10))
+        keepScreenshot(app, "conflict-copy")
+        app.buttons["item.compare"].tap()
+        XCTAssertTrue(app.navigationBars["Duplicates"].waitForExistence(timeout: 5))
+        let merge = app.buttons["Merge"].firstMatch
+        XCTAssertTrue(merge.waitForExistence(timeout: 10))
+        app.scroll(to: merge, swipes: 2)
+        merge.tap()
+        let question = app.alerts.firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            question.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "stays and keeps its values")).firstMatch
+                .exists)
+        XCTAssertTrue(
+            question.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "moves to the archive")).firstMatch
+                .exists)
+        keepScreenshot(app, "merge-question")
+        question.buttons["Cancel"].tap()
+        XCTAssertTrue(question.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(merge.exists, "Cancel merges nothing")
+    }
+
+    /// A vault without a password gets no green result.
+    func testNoCheckedPasswordIsNoGoodResult() {
+        let app = launch(["-ApassyPreviewScenes", "design", "-ApassyOpen", "vault"])
+        XCTAssertTrue(app.navigationBars["All unlocked"].waitForExistence(timeout: 20))
+        app.buttons["vault.tools"].tap()
+        let report = app.button(containing: "Weak and reused passwords", "Personal")
+        XCTAssertTrue(report.waitForExistence(timeout: 5))
+        app.scroll(to: report, swipes: 2)
+        report.tap()
+        XCTAssertTrue(app.staticTexts["No passwords checked"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["All clear"].exists)
+    }
+
+    /// The sheet of the vault name leads to the people of the vault, and comes back.
+    func testTheVaultSheetShowsWhoHasAccess() {
+        let app = launch(["-ApassyOpen", "vault"])
+        app.openVaultPicker()
+        let access = app.pickerButton("vault.access")
+        XCTAssertTrue(access.label.contains("Personal"), access.label)
+        access.tap()
+        let page = app.navigationBars["Who has access"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        page.buttons["Close"].tap()
+        XCTAssertTrue(page.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["vault.lockAll"].exists)
+    }
+
+    /// The tag has a menu of its own beside the type.
+    func testTheTagNarrowsTheListFromTheBar() {
+        let app = launch(["-ApassyOpen", "vault"])
+        XCTAssertTrue(app.row("OpenAI").waitForExistence(timeout: 15))
+        let tag = app.buttons["library.tag"]
+        XCTAssertTrue(tag.isHittable)
+        tag.tap()
+        let home = app.buttons["home"]
+        XCTAssertTrue(home.waitForExistence(timeout: 5))
+        home.tap()
+        XCTAssertTrue(app.row("OpenAI").waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.row("Netflix").waitForExistence(timeout: 5))
+        XCTAssertEqual(tag.value as? String, "home")
+    }
+
+    /// The largest text: the controls above the list stay on the screen, and so does the row of the tools.
+    func testTheLibraryBarFitsTheLargestText() {
+        let app = launch([
+            "-ApassyOpen", "vault", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL",
+        ])
+        let tools = app.buttons["vault.tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 15))
+        keepScreenshot(app, "library-largest-text")
+        for id in ["library.type", "library.tag", "library.sort", "library.options", "vault.tools"] {
+            let control = app.buttons[id]
+            XCTAssertTrue(control.isHittable, id)
+            XCTAssertGreaterThanOrEqual(control.frame.minX, 0, id)
+            XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.width, id)
+        }
     }
 
     /// The title opens the vault picker. Another vault needs its own passphrase, a wrong one opens

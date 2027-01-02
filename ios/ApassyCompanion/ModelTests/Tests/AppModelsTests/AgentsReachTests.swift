@@ -7,12 +7,12 @@ import Testing
 /// connected that the agents show "when the Mac is connected".
 @Suite("Agents reach")
 struct AgentsReachTests {
-    @Test("questions through the relay: connected, and the action opens Decisions")
+    @Test("questions through the relay: connected, and the action opens Requests")
     func relayQuestions() {
         let reach = AgentsReach(questions: .ready, removed: false, wifiMac: nil)
         #expect(reach == .connected(mac: nil))
         #expect(reach.action == .openDecisions)
-        #expect(reach.message.hasPrefix("Questions from your Mac arrive in Decisions."))
+        #expect(reach.message.hasPrefix("Requests from your Mac arrive in Requests."))
     }
 
     @Test("a Mac paired on Wi-Fi is named, with or without the questions")
@@ -21,7 +21,7 @@ struct AgentsReachTests {
             let reach = AgentsReach(questions: phase, removed: false, wifiMac: "Mac mini")
             #expect(reach == .connected(mac: "Mac mini"))
             #expect(reach.action == .openDecisions)
-            #expect(reach.message.hasPrefix("Questions from Mac mini arrive in Decisions."))
+            #expect(reach.message.hasPrefix("Requests from Mac mini arrive in Requests."))
         }
     }
 
@@ -59,8 +59,8 @@ struct AgentsReachTests {
     }
 }
 
-/// The other places that showed "Available when the Mac is connected": Decisions › Requests and
-/// Suggestions, and a credential's Agent use and Rules. Each says where its data lives.
+/// The other places that showed "Available when the Mac is connected": Requests, Suggestions, and a
+/// credential's Agent use and Rules. Each says where its data lives.
 @Suite("Mac places")
 struct MacPlacesTests {
     static let all: [AgentsReach] = [.checking, .notConnected, .connected(mac: nil), .connected(mac: "Mac mini")]
@@ -87,14 +87,14 @@ struct MacPlacesTests {
         }
     }
 
-    @Test("agent use of a credential: Open Decisions when connected, Connect this iPhone when not")
+    @Test("agent use of a credential: Open Requests when connected, Connect this iPhone when not")
     func agentUse() {
         #expect(AgentsReach.connected(mac: nil).action(.agentUse) == .openDecisions)
         #expect(
             AgentsReach.connected(mac: nil).note(.agentUse)
-                == "Which agents used this credential is on your Mac. Their questions about it arrive in Decisions.")
+                == "Which agents used this credential is on your Mac. Their requests for it arrive in Requests.")
         #expect(AgentsReach.notConnected.action(.agentUse) == .connect)
-        #expect(AgentsReach.notConnected.note(.agentUse).hasSuffix("Connect this iPhone to answer their questions here."))
+        #expect(AgentsReach.notConnected.note(.agentUse).hasSuffix("Connect this iPhone to answer their requests here."))
         #expect(AgentsReach.checking.action(.agentUse) == nil)
         #expect(AgentsReach.checking.note(.agentUse) == "Which agents used this credential is on your Mac.")
     }

@@ -13,8 +13,8 @@ struct ItemDetailScreen: View {
 }
 
 /// A credential as one surface (design system 0.9): the identity, the secrets with their own actions,
-/// folders, the people, agent access, and the last use; then the plain facts and history. The title
-/// opens the other actions, and Move is at the right of the bar.
+/// folders, the people, agent access, and the last use; then the plain facts and history. Edit, Move, and
+/// More are at the right of the bar.
 struct ItemDetailView: View {
     @State private var model: ItemDetailModel
     @Environment(VaultModel.self) private var vault
@@ -120,7 +120,8 @@ struct ItemDetailView: View {
                             isFavorite: model.isFavorite
                         )
                         .listRowSeparator(.hidden, edges: .top)
-                        if detail.row.conflictOf != nil { conflictBanner(detail.row) }
+                        if let conflict = model.conflict { conflictBanner(conflict) }
+                        if detail.row.archived { archivedRow }
                         rows(fields.primary, of: detail, fields)
                         if detail.template == .file {
                             if let added = VaultText.date(detail.row.addedAt) {
@@ -454,23 +455,61 @@ struct ItemDetailView: View {
         }
     }
 
+    /// Which of the two versions this is, what differs, and the ways to end the conflict.
     @ViewBuilder
-    private func conflictBanner(_ row: ItemRow) -> some View {
-        let original = model.original
+    private func conflictBanner(_ conflict: ItemConflict) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(R9.warn)
                 .accessibilityHidden(true)
-            Text(
-                "A sync kept both versions of “\(original?.title ?? "the item")”. Keep the one you need and archive the other."
-            )
-            .font(.callout)
-            .foregroundStyle(R9.fg)
-        }
-        if let original {
-            NavigationLink(value: VaultRoute.item(original.id, vault: vault.vault?.id)) {
-                Label("Open “\(original.title)”", systemImage: "arrow.uturn.backward")
+            VStack(alignment: .leading, spacing: 2) {
+                Text(conflict.title).font(.callout.weight(.semibold))
+                Text(conflict.message).font(.callout)
             }
+            .foregroundStyle(R9.fg)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("item.conflict")
+        if conflict.canCompare {
+            NavigationLink(value: VaultRoute.duplicates(vault: vault.vault?.id)) {
+                Label("Compare in Duplicates", systemImage: "square.on.square")
+            }
+            .accessibilityIdentifier("item.compare")
+        }
+        if let other = conflict.other {
+            NavigationLink(value: VaultRoute.item(other.id, vault: vault.vault?.id)) {
+                Label("Open “\(other.title)”", systemImage: "arrow.uturn.backward")
+            }
+        }
+    }
+
+    private var archivedRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                archivedText.lineLimit(1)
+                Spacer(minLength: 0)
+                restoreButton
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                archivedText
+                restoreButton
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var archivedText: some View { Text("In the archive").foregroundStyle(R9.fg) }
+
+    private var restoreButton: some View {
+        Button("Restore") { setArchived(false) }
+            .buttonStyle(R9SmallButtonStyle())
+            .accessibilityIdentifier("item.restore")
+    }
+
+    private func setArchived(_ archived: Bool) {
+        Task {
+            if let note = await model.setArchived(archived) { Toast.shared.show(note, seconds: 4) }
         }
     }
 
@@ -535,27 +574,16 @@ struct ItemDetailView: View {
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
+        // The header row has the name of the item, so the bar has room for the actions. The title stays
+        // for VoiceOver and the back button.
+        ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1).accessibilityHidden(true) }
         if let detail = model.detail {
-            if vault.offersMove {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { move(detail.row) } label: {
-                        HStack(spacing: 7) {
-                            Image("icon-move").resizable().scaledToFit().frame(width: 17, height: 17)
-                            Text("Move…").font(.system(size: 14))
-                        }
-                        .foregroundStyle(R9.link)
-                        .frame(minHeight: 44)
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Move…")
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("Edit") { ui.sheet = .edit(detail) }
+                if vault.offersMove {
+                    Button("Move…") { move(detail.row) }
                 }
-                .sharedBackgroundVisibility(.hidden)
-            }
-            // In the title, so the title stays in the middle and Move has the right side alone.
-            ToolbarItem(placement: .principal) {
                 Menu {
-                    Button("Edit", systemImage: "pencil") { ui.sheet = .edit(detail) }
                     if !detail.row.archived {
                         Button(
                             model.isFavorite ? "Remove from favorites" : "Favorite",
@@ -565,9 +593,7 @@ struct ItemDetailView: View {
                     Button(
                         detail.row.archived ? "Restore" : "Archive",
                         systemImage: detail.row.archived ? "tray.and.arrow.up" : "archivebox"
-                    ) {
-                        Task { await model.setArchived(!detail.row.archived) }
-                    }
+                    ) { setArchived(!detail.row.archived) }
                     Divider()
                     if let plan = model.passkeyRemovalPlan {
                         Button(plan.actionTitle, systemImage: plan.systemImage, role: .destructive) {
@@ -578,17 +604,8 @@ struct ItemDetailView: View {
                         Button("Delete", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Text("Item details").font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(R9.mut)
-                    }
-                    .foregroundStyle(R9.fg)
-                    .frame(minHeight: 44)
-                    .contentShape(.rect)
+                    Label("More", systemImage: "ellipsis")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("More")
-                .accessibilityHint("Edit, Favorite, Archive, and Delete")
             }
         }
     }

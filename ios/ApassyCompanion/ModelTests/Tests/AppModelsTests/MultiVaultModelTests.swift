@@ -374,6 +374,23 @@ struct MultiVaultModelTests {
         #expect(vault.isUnlocked)
     }
 
+    @Test("only a change that its vault shows is called archived or restored")
+    func archiveNote() async throws {
+        let (vault, _) = await opened(["work"])
+        let row = try #require(vault.item(.item(1, in: "work")))
+        // A vault that is not open refuses: there is an alert, and no note.
+        #expect(await vault.archiveNote(row, archived: true, in: "cloud") == nil)
+        #expect(vault.alert != nil)
+        let archived = await vault.archiveNote(row, archived: true, in: "work")
+        #expect(archived?.hasPrefix("“Work mail” archived in ") == true)
+        #expect(archived?.hasSuffix(". Find it in Folders and tools.") == true)
+        #expect(vault.item(1)?.archived == false)
+        // Nothing changed: nothing to say.
+        #expect(await vault.archiveNote(row, archived: true, in: "work") == nil)
+        #expect(await vault.archiveNote(row, archived: false, in: "work")?.hasPrefix("“Work mail” restored in ") == true)
+        #expect(vault.item(.item(1, in: "work"))?.archived == false)
+    }
+
     @Test("a change that ends after a switch reloads the vault that it was made in")
     func changeDuringASwitch() async throws {
         let (vault, _) = await opened(["work"])

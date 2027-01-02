@@ -31,6 +31,8 @@ struct R9SearchField: View {
                 }
                 .buttonStyle(.plain)
                 .font(.body)
+                // The typed words need the width more than the controls around them.
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .foregroundStyle(R9.link)
                 .frame(minWidth: 56, minHeight: 44)
                 .contentShape(.rect)
@@ -45,7 +47,7 @@ struct R9SearchField: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return HStack(spacing: 9) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: iconSize))
+                .font(.system(size: min(iconSize, 26)))
                 .foregroundStyle(isActive ? R9.link : R9.mut)
                 .accessibilityHidden(true)
             TextField(prompt, text: $text, prompt: Text(prompt).foregroundStyle(R9.mut))
@@ -65,7 +67,7 @@ struct R9SearchField: View {
                     isFocused = true
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: iconSize - 3))
+                        .font(.system(size: min(iconSize, 26) - 3))
                         .foregroundStyle(R9.mut)
                         .frame(width: 44, height: 44)
                         .contentShape(.rect)

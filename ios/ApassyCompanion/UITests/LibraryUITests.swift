@@ -253,7 +253,8 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(app.secureTextFields["Passphrase"].waitForExistence(timeout: 5))
     }
 
-    /// An archive of the item 100 of Family leaves the item 100 of Personal alone.
+    /// An archive of the item 100 of Family leaves the item 100 of Personal alone, and the archive gives
+    /// it back.
     func testArchivingChangesOnlyTheVaultOfTheItem() {
         let app = launch(Self.twoVaults)
         app.openFamilyVault()
@@ -269,12 +270,32 @@ final class LibraryUITests: XCTestCase {
         XCTAssertTrue(archive.waitForExistence(timeout: 5))
         archive.tap()
         XCTAssertTrue(archive.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["item.restore"].waitForExistence(timeout: 10), "The page offers the way back")
         app.goBack()
         XCTAssertTrue(app.navigationBars["All unlocked"].waitForExistence(timeout: 5))
         XCTAssertTrue(family.waitForNonExistence(timeout: 10))
         XCTAssertTrue(personal.exists)
         personal.tap()
         XCTAssertTrue(app.usernameField(PreviewVaultID.personalUsername).waitForExistence(timeout: 10))
+        app.goBack()
+
+        let tools = app.buttons["vault.tools"]
+        XCTAssertTrue(tools.waitForExistence(timeout: 5))
+        tools.tap()
+        XCTAssertTrue(app.navigationBars["Folders and tools"].waitForExistence(timeout: 5))
+        app.row("Archive").tap()
+        XCTAssertTrue(family.waitForExistence(timeout: 5))
+        XCTAssertFalse(personal.exists)
+        family.tap()
+        let restore = app.buttons["item.restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 10))
+        restore.tap()
+        XCTAssertTrue(restore.waitForNonExistence(timeout: 10))
+        app.goBack()
+        XCTAssertTrue(family.waitForNonExistence(timeout: 5), "It left the archive")
+        app.goBack()
+        app.goBack()
+        XCTAssertTrue(family.waitForExistence(timeout: 5))
     }
 
     /// "Lock all vaults" closes both, and the lock screen opens the home vault alone.
@@ -321,7 +342,7 @@ final class LibraryUITests: XCTestCase {
     /// Nine rows, each with the name of its page and its state, in the order of the plan.
     func testSettingsHasOneRowForEachPage() {
         let app = openSettings()
-        XCTAssertTrue(app.buttons["settings.folders"].exists)
+        XCTAssertFalse(app.buttons["settings.folders"].exists, "The Vault tab has the folders and the tools")
         var above = -CGFloat.infinity
         for (page, title) in Self.pages {
             let row = app.buttons["settings.\(page)"]
