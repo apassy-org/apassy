@@ -65,7 +65,7 @@ struct ConnectQuestionsView: View {
                     } header: {
                         R9SectionHeader("Your Mac shows these words")
                     } footer: {
-                        Text("Confirm on the Mac only when it shows all the same words. Keep that screen open while Apassy transfers the connection keys.")
+                        Text("Your Mac shows them where you made the code. Confirm there only if every word matches. If a word differs, select Cancel here and choose They Don’t Match on the Mac: another device may have read the code.")
                         if let notice = model.attachNotice { Text(notice).foregroundStyle(R9.warn) }
                     }
                 case .attached:

@@ -1,7 +1,7 @@
 import ApassyVaultKit
 import SwiftUI
 
-/// No vault and no pairing yet: create a vault, add one, approve agent runs, or try the demo.
+/// No vault and no pairing yet: each way in says what it gives.
 struct AppWelcomeView: View {
     @Environment(RootModel.self) private var root
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -20,21 +20,19 @@ struct AppWelcomeView: View {
                         .font(.title.bold())
                         .foregroundStyle(R9.fg)
                         .accessibilityAddTraits(.isHeader)
-                    Text(
-                        "Your vault holds logins, API keys, SSH keys, and one-time passwords. Create one here, or sync the one on your Mac through iCloud for free, Apassy Connect, or your own server."
-                    )
-                    .foregroundStyle(R9.mut)
+                    Text("Your passwords, keys, and codes in one vault.")
+                        .foregroundStyle(R9.mut)
                 }
                 .multilineTextAlignment(.center)
+                // Five buttons of very large text fill the screen: they scroll, before the details.
+                if typeSize.isAccessibilitySize {
+                    VStack(spacing: 12) { choices }
+                }
                 R9Card {
                     WelcomePoint(
                         symbol: "lock.iphone", text: "The vault is encrypted on this iPhone with your passphrase.")
                     divider
                     WelcomePoint(symbol: "key.fill", text: "Fill passwords in Safari and in apps with AutoFill.")
-                }
-                // Five buttons of very large text fill the screen: they scroll with the content.
-                if typeSize.isAccessibilitySize {
-                    VStack(spacing: 12) { choices }
                 }
             }
         } actions: {
@@ -58,7 +56,7 @@ struct AppWelcomeView: View {
             root.addVault()
             root.createVault()
         } label: {
-            Label("Create a Vault", systemImage: "plus")
+            Label("Create a vault", systemImage: "plus")
         }
         .buttonStyle(R9PrimaryButtonStyle())
         .accessibilityIdentifier("welcome.create")
@@ -66,24 +64,28 @@ struct AppWelcomeView: View {
             root.addVault()
             root.addICloudVault()
         } label: {
-            Label("iCloud · Free", systemImage: "icloud")
+            Label("Open from iCloud Drive", systemImage: "icloud")
         }
         .buttonStyle(R9SecondaryButtonStyle())
         Button {
             root.addVault()
             root.joinTeam()
         } label: {
-            Label("From your Mac", systemImage: "macbook.and.iphone")
+            Label("Add a vault from your Mac", systemImage: "macbook.and.iphone")
         }
         .buttonStyle(R9SecondaryButtonStyle())
-        Button("Approve agent runs") { root.approveOnly() }
-            .buttonStyle(R9SecondaryButtonStyle())
-            .accessibilityIdentifier("welcome.approve")
+        Button {
+            root.approveOnly()
+        } label: {
+            Label("Receive requests from your Mac", systemImage: "bell")
+        }
+        .buttonStyle(R9SecondaryButtonStyle())
+        .accessibilityIdentifier("welcome.approve")
         // Try the app without a Mac: a vault of sample data in memory (`AppShell`).
         Button {
             root.tryDemo()
         } label: {
-            Label("Try the Demo", systemImage: "theatermasks")
+            Label("Try the demo", systemImage: "theatermasks")
         }
         .buttonStyle(R9SecondaryButtonStyle())
         .accessibilityHint("Opens a vault of sample data. Nothing is saved.")

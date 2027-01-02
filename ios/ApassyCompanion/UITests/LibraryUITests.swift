@@ -477,6 +477,114 @@ final class LibraryUITests: XCTestCase {
         XCTAssertFalse(app.navigationBars["Apassy Connect"].exists)
     }
 
+    /// Cancel locks, as the setup says before. The unlock opens the tab and the page of the start.
+    func testCancelOfAJoinReturnsToItsPageAfterTheUnlock() {
+        // No `-ApassyOpen`: it would choose the tab again after the unlock.
+        let app = launch([])
+        let requests = app.tabBars.buttons["Requests"]
+        XCTAssertTrue(requests.waitForExistence(timeout: 15))
+        requests.tap()
+        app.buttons["Settings"].tap()
+        let connect = app.buttons["settings.connect"]
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        app.scroll(to: connect)
+        connect.tap()
+        let join = app.buttons["connect.join"]
+        XCTAssertTrue(join.waitForExistence(timeout: 5))
+        join.tap()
+        XCTAssertTrue(app.buttons["join.scan"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.anything(containing: "“Personal” locks when you leave this setup.").exists)
+        app.buttons["Cancel"].tap()
+
+        let passphrase = app.secureTextFields["Passphrase"]
+        XCTAssertTrue(passphrase.waitForExistence(timeout: 10), "Cancel keeps the lock")
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+        passphrase.tap()
+        passphrase.typeText(PreviewVaultID.passphrase + "\n")
+        XCTAssertTrue(app.navigationBars["Apassy Connect"].waitForExistence(timeout: 10))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["Request options"].waitForExistence(timeout: 10))
+    }
+
+    /// "Help" and "Forgot your passphrase?" work while the vault is locked, and name no vault.
+    func testLockScreenHelpPromisesNoResetAndNamesNoVault() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApassyPreviewVault"]
+        app.launch()
+        let forgot = app.buttons["lock.forgot"]
+        XCTAssertTrue(forgot.waitForExistence(timeout: 15))
+        app.scroll(to: forgot, swipes: 1)
+        forgot.tap()
+        let title = app.navigationBars["Forgot your passphrase?"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.anything(containing: "Nobody can reset it").exists)
+        keepScreenshot(app, "lock-forgot")
+        title.buttons["Done"].tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+        app.scroll(to: app.buttons["lock.help"], swipes: 1)
+        app.buttons["lock.help"].tap()
+        let help = app.navigationBars["Help"]
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        // The lock screen behind the sheet has the name of the vault; the sheet has not.
+        XCTAssertFalse(app.collectionViews.firstMatch.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "Personal")).firstMatch.exists)
+        help.buttons["Done"].tap()
+        XCTAssertTrue(app.secureTextFields["Passphrase"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.tabBars.firstMatch.exists, "Help opens no vault")
+    }
+
+    // MARK: A new vault
+
+    /// Each mistake shows at its field, above the keyboard. Then the right input goes on.
+    func testCreateAVaultShowsEachMistakeAboveTheKeyboard() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApassyPreviewEmpty"]
+        app.launch()
+        let create = app.buttons["welcome.create"]
+        XCTAssertTrue(create.waitForExistence(timeout: 15))
+        create.tap()
+        XCTAssertTrue(app.anything(containing: "only key to this vault", "Nobody can reset it").waitForExistence(timeout: 5))
+
+        fillNewVault(app, "short", "short")
+        assertAboveTheKeyboard(app, app.staticTexts["Use at least 12 characters."])
+        keepScreenshot(app, "create-too-short")
+        fillNewVault(app, PreviewVaultID.passphrase, "another passphrase")
+        assertAboveTheKeyboard(app, app.staticTexts["The two passphrases differ."])
+        keepScreenshot(app, "create-differ")
+        fillNewVault(app, PreviewVaultID.passphrase, PreviewVaultID.passphrase)
+        let next = app.buttons.matching(NSPredicate(format: "label IN %@", ["Later", "Not now", "Continue"])).firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 15), "The next screen of the setup")
+    }
+
+    /// Type both passphrases and press Return in the second field.
+    private func fillNewVault(_ app: XCUIApplication, _ passphrase: String, _ repeated: String) {
+        let first = app.secureTextFields["Passphrase, at least 12 characters"]
+        let second = app.secureTextFields["Passphrase again"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        app.scroll(to: first, swipes: 2)
+        first.tap()
+        // iOS can offer a strong password. Its sheet is of another process and has no element here.
+        if !app.keyboards.firstMatch.waitForExistence(timeout: 3) {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.908, dy: 0.580)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The form works after the offer")
+        }
+        first.typeText(passphrase)
+        second.tap()
+        second.typeText(repeated + "\n")
+    }
+
+    private func assertAboveTheKeyboard(_ app: XCUIApplication, _ text: XCUIElement) {
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        // The form scrolls after the keyboard has come.
+        _ = app.buttons["create.never"].waitForExistence(timeout: 1)
+        let keyboard = app.keyboards.firstMatch
+        let bottom = keyboard.exists ? keyboard.frame.minY : app.frame.maxY
+        XCTAssertGreaterThan(text.frame.minY, app.frame.minY + 50)
+        XCTAssertLessThanOrEqual(text.frame.maxY, bottom, text.label)
+    }
+
     // MARK: Helpers
 
     /// The type of the list, without the number of its results.

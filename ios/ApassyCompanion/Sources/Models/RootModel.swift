@@ -65,6 +65,12 @@ final class RootModel {
     /// Where Cancel of the join flow goes back to.
     @ObservationIgnored private var beforeJoin: Screen = .welcome
     @ObservationIgnored private var vaultBeforeAdd: String?
+    /// The tab that shows, and whether Settings is over it. `VaultTabView` keeps it.
+    @ObservationIgnored var shownPlace = ReturnPlace()
+    /// Where the owner started to add a vault or to join. The tabs open there again, after the unlock.
+    @ObservationIgnored private var returnPlace: ReturnPlace?
+    /// The page on which the tabs open Settings. Nil: its list.
+    @ObservationIgnored var settingsPage: SettingsView.Page?
     /// The keychain, the App Group, the core, AutoFill, and push. The demo uses only its pasteboard.
     @ObservationIgnored private let world: any AppWorld
     /// The models of the demo, held while this root is the demo.
@@ -147,6 +153,9 @@ final class RootModel {
             }
         }
         guard let vault else { return }
+        #if DEBUG && targetEnvironment(simulator)
+            await PreviewJoin.prepare(vault.service, signers: answerSigners)
+        #endif
         await vault.start()
         if let error = vault.startError {
             screen = .failed(error)
@@ -184,12 +193,14 @@ final class RootModel {
         vault.stopSync()
         beforeJoin = screen
         vaultBeforeAdd = vault.vault?.id
+        if case .vault = screen { returnPlace = shownPlace } else { returnPlace = nil }
         if case .failed = beforeJoin { beforeJoin = .welcome }
         screen = .addVault
     }
 
     func joinTeam(purpose: JoinModel.Purpose = .vault) {
         guard case .addVault = screen, let vault else { return }
+        if purpose == .account { returnPlace?.page = .connect }
         screen = .join(
             JoinModel(
                 service: vault.service, passphraseStore: vault.passphraseStore, settings: settings,
@@ -244,7 +255,7 @@ final class RootModel {
         route()
     }
 
-    /// "Create a Vault": a vault that needs no Mac.
+    /// "Create a vault": a vault that needs no Mac.
     func createVault() { addVaultWithoutMac(.new) }
 
     func addICloudVault(openRequests: Bool = false) { addVaultWithoutMac(.iCloudFile, openRequests: openRequests) }
@@ -287,7 +298,9 @@ final class RootModel {
     func joinFromConnectVault() {
         guard case .connectVault(let model) = screen, model.step == .notSignedIn else { return }
         screen = .addVault
+        let start = returnPlace
         joinTeam(purpose: .account)
+        returnPlace = start
     }
 
     /// `openRequests`: the owner came to approve agent runs, so the vault opens on Requests, where
@@ -300,6 +313,20 @@ final class RootModel {
         }
     }
 
+    /// One sentence before the owner leaves the setup: `cancelAddVault` selects the earlier vault again
+    /// and a new vault takes its place, and both lock it. Nil when nothing is open.
+    var lockNotice: String? {
+        guard vaultBeforeAdd != nil, let vault, vault.isUnlocked else { return nil }
+        guard vault.openVaults.count < 2 else { return "Your open vaults lock when you leave this setup." }
+        return "“\(vault.vault?.name ?? "Your vault")” locks when you leave this setup."
+    }
+
+    /// The place to open again, once. A request that the owner opened goes first.
+    func takeReturnPlace() -> ReturnPlace? {
+        defer { returnPlace = nil }
+        return questionsRequested ? nil : returnPlace
+    }
+
     func cancelAddVault() {
         Task {
             if let id = vaultBeforeAdd { try? await vault?.service.select(vaultID: id) }
@@ -310,7 +337,7 @@ final class RootModel {
         }
     }
 
-    /// "Approve agent runs" on the welcome. Approvals reach an iPhone through a vault on it: the
+    /// "Receive requests from your Mac" on the welcome. Approvals reach an iPhone through a vault on it: the
     /// code of "Add Device…" in Settings > Devices of the Mac adds the vault of a Mac
     /// that syncs through the relay, with its approvals. The Wi-Fi pairing of the companion has no
     /// new codes on the Mac (ADR 0028), so it is no longer a way in.
@@ -328,7 +355,7 @@ final class RootModel {
     ///
     /// - A Connect code: the join of Apassy Connect.
     /// - With a vault on this iPhone: "Connect this iPhone" of Requests, with the device link.
-    /// - Without one: "Approve agent runs", which adds the vault of the Mac with its approvals.
+    /// - Without one: "Receive requests from your Mac", which adds the vault of the Mac with its approvals.
     func connectInstead(code: String?) {
         guard !isDemo else { return showNotAvailableInDemo() }
         leaveCompanionPairing()
@@ -356,6 +383,7 @@ final class RootModel {
         guard !isDemo else { return showNotAvailableInDemo() }
         addVault()
         joinTeam()
+        returnPlace?.page = .connect
         if case .join(let model) = screen { model.handleCode(code) }
     }
 
@@ -643,6 +671,14 @@ final class RootModel {
 /// The calls are in `CoreVaultService+Transfer.swift`; the types of their answers are in the app.
 extension CoreVaultService: VaultTransferCore {}
 
+/// A tab, and the page of Settings over it.
+struct ReturnPlace: Equatable {
+    var tab = VaultTab.vault
+    var showsSettings = false
+    /// Only with `showsSettings`. "Add another vault" stands on the page of the vault.
+    var page = SettingsView.Page(rawValue: "manage") ?? SettingsView.Page(rawValue: "general")
+}
+
 /// "Connect this iPhone" asked from another flow, for Requests to open.
 struct ConnectRequest: Equatable {
     let id = UUID()
@@ -740,6 +776,45 @@ private final class ExportSession {
 }
 
 #if DEBUG && targetEnvironment(simulator)
+    /// `-ApassyPreviewJoin link-used|refused|words-differ|silent|certificate|requests-on|requests-off`:
+    /// how the next join of the preview vault ends. Nothing is sent.
+    private enum PreviewJoin {
+        static func prepare(_ service: any VaultService, signers: any AnswerSigners) async {
+            guard let mode = UserDefaults.standard.string(forKey: "ApassyPreviewJoin"),
+                let preview = service as? PreviewVaultService
+            else { return }
+            switch mode {
+            case "link-used":
+                await preview.failNextJoin(
+                    VaultError(
+                        .linkInvalid,
+                        "This link does not work: it was used, it expired, or it is not valid. Make a new link on the Mac."))
+            case "silent":
+                // With the link of a node it is the Mac that does not answer.
+                await preview.failNextJoin(
+                    VaultError(.relayUnreachable, "The relay cannot be reached. Check the connection."))
+            case "certificate":
+                await preview.failNextJoin(VaultError(.pinMismatch, "This node's certificate changed. Pair again."))
+            case "refused":
+                await preview.failJoinPolls([
+                    VaultError(
+                        .joinRefused, "The Mac refused this iPhone, or the link expired. Make a new link on the Mac.")
+                ])
+            case "words-differ":
+                await preview.failJoinPolls([
+                    VaultError(
+                        .safetyMismatch,
+                        "The relay's words differ from this iPhone's. Do not confirm on the Mac. Cancel, and make a new link.")
+                ])
+            case "requests-on":
+                await preview.setQuestions(enabled: true, answerKey: try? signers.joinKey(team: "t_7k2m5q4x3c"))
+            case "requests-off":
+                await preview.setQuestions(enabled: false)
+            default: break
+            }
+        }
+    }
+
     /// Explicit synthetic previews use ephemeral keys and never create a Keychain item.
     private final class PreviewAnswerKeyStore: AnswerKeyStore {
         private let keys = Mutex<[String: SoftwareKeys]>([:])

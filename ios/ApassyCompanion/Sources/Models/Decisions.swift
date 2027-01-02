@@ -204,8 +204,8 @@ extension Decisions {
     /// `managed`: a vault of the Apassy Connect account, which this iPhone turns on itself.
     static func wifiOnlyLine(vault name: String, managed: Bool = false) -> String {
         managed
-            ? "Requests of \(name) are not on for this iPhone. Turn them on in Settings › Devices."
-            : "Requests from \(name) reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac."
+            ? "Requests of \(name) are not on for this iPhone. Turn them on in Settings › Devices and requests."
+            : "Requests from \(name) come only on the same Wi-Fi as your Mac."
     }
 
     /// The vaults of `entries` (in their order, each once) whose requests do not come through the

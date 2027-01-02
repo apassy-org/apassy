@@ -813,8 +813,8 @@ struct DecisionsView: View {
             }
         case .off where session == nil && (questions?.lockedVaults.isEmpty ?? true):
             ContentUnavailableView {
-                Label("Connect a Mac", systemImage: "desktopcomputer")
-            } description: { Text("Approve requests on this iPhone.") } actions: {
+                Label("No Mac connected", systemImage: "desktopcomputer")
+            } description: { Text("Connect this iPhone to get requests away from your Mac.") } actions: {
                 Button("Connect this iPhone") { connect() }.buttonStyle(RequestsLinkButtonStyle())
             }
         default:

@@ -637,9 +637,9 @@ final class TourSettings: XCTestCase {
         t.tap("Continue", scrolls: false)
         t.settle(2)
         t.capture("C18-03-after-join", "After Continue", state: "locked")
+        // After the unlock, Apassy is back on the page where the join started.
         enter(t)
-        t.settle(2)
-        guard openSettings(t), openConnect(t) else { return }
+        guard t.wait(t.app.navigationBars["Apassy Connect"], 15) else { return }
         t.settle(1)
         t.capture("C18-04-account", "Apassy Connect, joined", both: true, audit: true)
         t.tap(t.app.buttons["connect.devices"], "Devices and requests")

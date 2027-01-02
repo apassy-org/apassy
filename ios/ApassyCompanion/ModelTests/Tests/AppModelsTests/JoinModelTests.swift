@@ -112,6 +112,61 @@ struct JoinModelTests {
         #expect(JoinModel.approvalsICloudNote.contains("Connect this iPhone"))
     }
 
+    @Test("after a join the model reads whether requests are on, and never takes it from the join")
+    func requestsAfterTheJoin() async {
+        for (enabled, registered, expected) in [
+            (true, true, JoinModel.Requests.on), (true, false, .waiting), (false, true, .off),
+        ] {
+            let fixture = Fixture(biometry: .none, purpose: .approvals)
+            await fixture.service.setQuestions(enabled: enabled, registered: registered)
+            #expect(await fixture.toPassphrase(link: link))
+            #expect(fixture.model.requests == .checking)
+            await fixture.model.finish(passphrase: PreviewVaultService.passphrase)
+            #expect(await waitUntil { fixture.model.requests != .checking })
+            #expect(fixture.model.requests == expected)
+        }
+    }
+
+    @Test("requests of a vault that closed while the app was away are not known")
+    func requestsNotKnown() async {
+        let fixture = Fixture(biometry: .none)
+        #expect(await fixture.toPassphrase(link: link))
+        fixture.away = true
+        await fixture.model.finish(passphrase: PreviewVaultService.passphrase)
+        #expect(await waitUntil { fixture.model.requests != .checking })
+        #expect(fixture.model.requests == .unknown)
+    }
+
+    @Test("the state of requests is that of the joined vault, and an error or a removal is not on")
+    func requestsOfTheVault() {
+        let on = QuestionsStatus(enabled: true, hasKey: true, registered: true)
+        func requests(_ status: QuestionsStatus, error: String? = nil) -> JoinModel.Requests {
+            let vault = QuestionsVault(vaultID: "new", vaultName: "New", status: status, error: error)
+            return .init(QuestionsList(status: .off, questions: [], vaults: [vault]), vaultID: "new")
+        }
+        #expect(requests(on) == .on)
+        #expect(requests(on, error: "relay_unreachable") == .unknown)
+        var status = on
+        status.hasKey = false
+        #expect(requests(status) == .waiting)
+        status = on
+        status.removed = true
+        #expect(requests(status) == .off)
+        status = on
+        status.relayEnded = true
+        #expect(requests(status) == .unknown)
+    }
+
+    @Test("each word check names the Mac and says what to do when a word differs")
+    func wordChecks() {
+        let fixture = Fixture(deviceName: "Test iPhone")
+        #expect(JoinModel.wordsTitle(["amber", "marble"]) == "Check the two words")
+        #expect(JoinModel.wordsTitle(Array(repeating: "amber", count: 6)) == "Check the six words")
+        #expect(fixture.model.wordsPlace.contains("Your Mac") && fixture.model.wordsPlace.contains("“Test iPhone”"))
+        #expect(JoinModel.nodeWordsPlace.contains("Settings › Devices"))
+        for text in [JoinModel.wordsDiffer, JoinModel.nodeWordsDiffer] { #expect(text.contains("Cancel here")) }
+    }
+
     @Test("a valid companion QR from either scan entry routes to companion pairing")
     func companionCode() {
         for scan in [false, true] {
@@ -380,6 +435,7 @@ struct JoinModelTests {
         #expect(join.node == NodeInfo(origin: "https://100.64.0.7:8444", name: "Mac mini", nodeWords: "noodle monkey dinner sled guitar garden"))
         // The node words of the contract vector (node-pairing-v1 section 4a), for the visual check.
         #expect(fixture.model.nodeWordsLine == "Node words to compare: noodle monkey dinner sled guitar garden")
+        #expect(fixture.model.nodeWords == ["noodle", "monkey", "dinner", "sled", "guitar", "garden"])
         #expect(fixture.model.routeText == "via your Mac")
         #expect(fixture.model.nodeLine == "Through Tailscale to Mac mini.")
         #expect(await waitUntil { fixture.model.step == .passphrase(team: "Personal") })
@@ -409,7 +465,7 @@ struct JoinModelTests {
             return
         }
         #expect(!vault.isNode)
-        #expect(fixture.model.syncLine(for: vault) == "Apassy syncs it with your Mac through the relay.")
+        #expect(fixture.model.syncLine(for: vault) == "Apassy syncs it with your Mac.")
         #expect(DeviceRoute.of(vault) == .viaServer(hosted: true))
     }
 

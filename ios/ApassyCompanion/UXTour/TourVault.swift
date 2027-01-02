@@ -416,7 +416,7 @@ final class TourVault: TourVaultSteps {
     func testV13EmptyVault() {
         let t = Tour(self, flow: "V13", job: "J2", Tour.noVault)
         let app = t.app
-        guard t.tap("Create a Vault", wait: 30) else { return }
+        guard t.tap("Create a vault", wait: 30) else { return }
         let first = app.secureTextFields["Passphrase, at least 12 characters"]
         t.tap(first, "Passphrase")
         t.closeStrongPasswordOffer(over: app.secureTextFields["Passphrase again"])

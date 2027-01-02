@@ -42,7 +42,61 @@ final class ConnectUITests: XCTestCase {
         app.buttons["Cancel"].tap()
     }
 
-    /// "Approve agent runs" on the first screen points to the place where the Mac makes the code
+    /// Each way in says what it gives, and the vault of a Mac is another way than its requests.
+    func testWelcomeNamesFiveOutcomes() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApassyPreviewEmpty"]
+        app.launch()
+        XCTAssertTrue(app.buttons["welcome.create"].waitForExistence(timeout: 15))
+        for name in [
+            "Create a vault", "Open from iCloud Drive", "Add a vault from your Mac", "Receive requests from your Mac",
+            "Try the demo",
+        ] { XCTAssertTrue(app.buttons[name].isHittable, name) }
+        app.buttons["Add a vault from your Mac"].tap()
+        XCTAssertTrue(app.buttons["join.scan"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Vault in iCloud Drive"].exists, "Only the way for requests offers it")
+        XCTAssertFalse(app.anything(containing: "locks when you leave").exists, "No vault is open here")
+    }
+
+    /// The last screen of a join says apart that the vault is ready and whether requests are on.
+    func testJoinSaysWhetherRequestsAreOn() {
+        for (mode, text) in [
+            ("requests-on", "This iPhone can receive requests"), ("requests-off", "choose Connect this iPhone"),
+        ] {
+            let app = launchJoin(mode)
+            let passphrase = app.secureTextFields["Passphrase"]
+            XCTAssertTrue(passphrase.waitForExistence(timeout: 30))
+            passphrase.tap()
+            passphrase.typeText(PreviewVaultID.passphrase + "\n")
+            XCTAssertTrue(app.anything(containing: "is on this iPhone").waitForExistence(timeout: 10))
+            XCTAssertTrue(app.anything(containing: text).waitForExistence(timeout: 10), mode)
+            XCTAssertTrue(app.anything(containing: "Vault", "Ready").exists)
+            capture(app, "iphone-joined-\(mode)")
+        }
+    }
+
+    func testFailedJoinSaysWhyAndOffersANewCode() {
+        for (mode, title) in [
+            ("words-differ", "The words do not match"), ("refused", "The Mac did not add this iPhone"),
+        ] {
+            let app = launchJoin(mode)
+            XCTAssertTrue(app.staticTexts[title].waitForExistence(timeout: 30), mode)
+            XCTAssertTrue(app.buttons["Scan a new code"].exists)
+            XCTAssertFalse(app.secureTextFields["Passphrase"].exists)
+        }
+    }
+
+    private func launchJoin(_ mode: String) -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let code = "https://relay.example.test/link#apassy_lnk_t_7k2m5q4x3c_" + String(repeating: "0", count: 64)
+        app.launchArguments = ["-ApassyPreviewEmpty", "YES", "-ApassyJoinLink", code, "-ApassyPreviewJoin", mode]
+        app.launch()
+        return app
+    }
+
+    /// "Receive requests from your Mac" on the first screen points to the place where the Mac makes the code
     /// now, "Add Device…", never to the Wi-Fi "Pair…" that the Mac no longer has (review IOS-01).
     func testApproveAgentRunsPointsToAddADeviceOnTheMac() {
         continueAfterFailure = false

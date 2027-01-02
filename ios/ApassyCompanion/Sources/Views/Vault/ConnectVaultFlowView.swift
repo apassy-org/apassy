@@ -12,7 +12,7 @@ struct ConnectVaultFlowView: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        PairingScreen {
+        PairingScreen(scrollsActions: types) {
             VStack(spacing: 24) {
                 content
                 if let message = model.message {
@@ -30,6 +30,10 @@ struct ConnectVaultFlowView: View {
             if phase == .background { passphrase = "" }
         }
         .onDisappear { passphrase = "" }
+    }
+
+    private var types: Bool {
+        if case .passphrase = model.step { true } else { false }
     }
 
     @ViewBuilder private var content: some View {
@@ -140,7 +144,8 @@ struct ConnectVaultFlowView: View {
             .disabled(model.isWorking)
     }
 
-    private var cancel: some View {
+    @ViewBuilder private var cancel: some View {
+        LockNotice()
         Button("Cancel") {
             passphrase = ""
             Task { await model.cancel() }

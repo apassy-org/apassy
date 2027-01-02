@@ -63,23 +63,25 @@ final class TourStart: XCTestCase {
     func testS02CreateAVault() {
         let t = Tour(self, flow: "S02", job: "J1", Tour.noVault)
         t.wait(t.app.buttons["welcome.create"], 30)
-        t.tap("Create a Vault")
+        t.tap("Create a vault")
         t.capture("S02-01-form", "Create a vault", state: "empty", audit: true)
         t.tap(t.app.secureTextFields["Passphrase, at least 12 characters"], "Passphrase")
         t.settle(1.5)
         t.capture("S02-08-after-first-tap", "Create a vault: after a tap on the passphrase field")
         t.closeStrongPasswordOffer(over: t.app.secureTextFields["Passphrase again"])
         fillNewVault(t, "short", "short")
-        t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
-        show(t, t.app.anything(containing: "Use at least 12 characters."))
+        press(t, t.app.buttons["create.vault"], "Create the vault")
+        t.wait(t.app.anything(containing: "Use at least 12 characters."))
+        t.settle(1)
         t.capture("S02-02-too-short", "Create a vault: the passphrase is too short", state: "error")
         fillNewVault(t, Self.passphrase, "another passphrase")
-        t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
-        show(t, t.app.anything(containing: "The two passphrases differ."))
+        press(t, t.app.buttons["create.vault"], "Create the vault")
+        t.wait(t.app.anything(containing: "The two passphrases differ."))
+        t.settle(1)
         t.capture("S02-03-differ", "Create a vault: the two passphrases differ", state: "error")
         fillNewVault(t, Self.passphrase, Self.passphrase)
         t.capture("S02-04-filled", "Create a vault: filled in")
-        t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
+        press(t, t.app.buttons["create.vault"], "Create the vault")
         guard t.wait(t.app.buttons["Later"], 15) else {
             return notReached(t, "S02-05-created", "The vault is on this iPhone, AutoFill is off")
         }
@@ -95,9 +97,9 @@ final class TourStart: XCTestCase {
     func testS03SaveTheNewVaultToICloudDrive() {
         let t = Tour(self, flow: "S03", job: "J1", Tour.noVault)
         t.wait(t.app.buttons["welcome.create"], 30)
-        t.tap("Create a Vault")
+        t.tap("Create a vault")
         fillNewVault(t, Self.passphrase, Self.passphrase)
-        t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
+        press(t, t.app.buttons["create.vault"], "Create the vault")
         guard t.wait(t.app.buttons["Enable AutoFill"], 15) else {
             return notReached(t, "S03-01-after-autofill-settings", "Back from the AutoFill settings of iOS")
         }
@@ -137,7 +139,7 @@ final class TourStart: XCTestCase {
     func testS04OpenFromICloudDrive() {
         let t = Tour(self, flow: "S04", job: "J1", Tour.noVault)
         t.wait(t.app.buttons["welcome.create"], 30)
-        t.tap("iCloud · Free")
+        t.tap("Open from iCloud Drive")
         t.capture("S04-01-instructions", "Your personal vault in iCloud", audit: true)
         t.tap("Select the iCloud vault file")
         t.settle(4)
@@ -157,7 +159,7 @@ final class TourStart: XCTestCase {
     func testS05JoinFromTheMac() {
         var t = Tour(self, flow: "S05", job: "J1", Tour.noVault)
         t.wait(t.app.buttons["welcome.create"], 30)
-        t.tap("From your Mac")
+        t.tap("Add a vault from your Mac")
         t.capture("S05-01-instructions", "Join from your Mac", audit: true)
         t.tap("Scan the QR code")
         t.capture("S05-02-no-camera", "Scan the code, without a camera", state: "error", audit: true)
@@ -187,11 +189,11 @@ final class TourStart: XCTestCase {
         t.settle(1)
         t.capture("S05-07-passphrase", "The passphrase of the joined vault", audit: true)
         type(t, "wrong passphrase", into: passphraseField(t), "Passphrase, wrong")
-        t.tap(t.app.buttons["Open the vault"], "Open the vault", scrolls: false)
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
         t.wait(t.app.anything(containing: "The passphrase does not open this vault."))
         t.capture("S05-08-wrong-passphrase", "The passphrase does not open the joined vault", state: "error")
         type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
-        t.tap(t.app.buttons["Open the vault"], "Open the vault", scrolls: false)
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
         t.wait(t.app.anything(containing: "is on this iPhone"), 15)
         t.capture("S05-09-joined", "The vault of the Mac is on this iPhone", state: "success", audit: true)
         t.tap("Continue")
@@ -215,18 +217,44 @@ final class TourStart: XCTestCase {
             t.capture(id, "Join from your Mac: \(title) (launched with the code)", state: "error")
         }
         let t = Tour(self, flow: "S05", job: "J1", Tour.noVault)
-        let reason =
-            "Only a real relay or Mac gives this answer. The preview has `failNextJoin` and `failJoinPolls`, "
-            + "but no launch argument calls them."
-        t.blocked("S05-13-link-used", "This code does not work", reason)
-        t.blocked("S05-14-refused", "The Mac did not add this iPhone", reason)
-        t.blocked("S05-15-words-differ", "The words do not match", reason)
-        t.blocked("S05-16-relay-silent", "The relay does not answer", reason)
-        t.blocked("S05-17-mac-silent", "Your Mac does not answer (a node on Tailscale)", reason)
-        t.blocked("S05-18-certificate", "The certificate does not match", reason)
+        let reason = "Only a real relay or Mac gives this answer, and no launch argument sets it."
         t.blocked("S05-19-code-for-requests", "This code is for requests", reason)
         t.blocked("S05-20-expired-waiting", "The link has expired while it waited", reason)
         t.blocked("S05-21-wait-note", "A network note while the Mac confirms", reason)
+    }
+
+    /// The ends of a join that the preview gives with `-ApassyPreviewJoin`.
+    func testS05JoinsThatFail() {
+        let ends = [
+            ("S05-13-link-used", "link-used", "This code does not work", Self.deviceLink),
+            ("S05-14-refused", "refused", "The Mac did not add this iPhone", Self.deviceLink),
+            ("S05-15-words-differ", "words-differ", "The words do not match", Self.deviceLink),
+            ("S05-16-relay-silent", "silent", "The relay does not answer", Self.deviceLink),
+            ("S05-17-mac-silent", "silent", "Your Mac does not answer", Self.nodeLink),
+            ("S05-18-certificate", "certificate", "The certificate does not match", Self.nodeLink),
+        ]
+        for (id, end, title, link) in ends {
+            let t = Tour(self, flow: "S05", job: "J1", Self.noVault(code: link) + ["-ApassyPreviewJoin", end])
+            guard t.wait(t.app.anything(containing: title), 20) else {
+                notReached(t, id, title)
+                continue
+            }
+            t.settle(1)
+            t.capture(id, title, state: "error", audit: id == "S05-15-words-differ")
+        }
+    }
+
+    /// S05-09 shows the same screen with requests off.
+    func testS05JoinedWithRequestsOn() {
+        let t = Tour(
+            self, flow: "S05", job: "J1", Self.noVault(code: Self.deviceLink) + ["-ApassyPreviewJoin", "requests-on"])
+        guard t.wait(passphraseField(t), 30) else {
+            return notReached(t, "S05-22-joined-requests-on", "The vault is here, requests are on")
+        }
+        type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
+        t.wait(t.app.anything(containing: "This iPhone can receive requests"), 15)
+        t.capture("S05-22-joined-requests-on", "The vault is here, requests are on", state: "success", audit: true)
     }
 
     // MARK: S06 One more vault
@@ -237,10 +265,10 @@ final class TourStart: XCTestCase {
         t.wait(t.app.buttons["vault.selector"], 30)
         t.tap(t.app.buttons["vault.selector"], "Vault selector")
         t.tap(t.app.buttons["vault.addAnother"], "Add another vault")
-        t.wait(t.app.buttons["From your Mac"], 10)
+        t.wait(t.app.buttons["Add a vault from your Mac"], 10)
         t.capture("S06-01-choice", "Add a vault", both: true, audit: true)
         // The launch argument stands in for the scan, so the words come at once.
-        t.tap("From your Mac")
+        t.tap("Add a vault from your Mac")
         if t.wait(words(t), 10) {
             t.capture("S06-02-words-via-mac", "Check the two words, via your Mac", state: "loading")
         } else {
@@ -252,7 +280,7 @@ final class TourStart: XCTestCase {
         t.settle(1)
         t.capture("S06-03-passphrase", "The passphrase of the joined vault", both: true)
         type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
-        t.tap(t.app.buttons["Open the vault"], "Open the vault", scrolls: false)
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
         t.wait(t.app.anything(containing: "is on this iPhone"), 15)
         t.capture("S06-04-joined-via-mac", "The vault is here and syncs over Tailscale", state: "success", both: true)
         t.tap("Continue")
@@ -260,12 +288,58 @@ final class TourStart: XCTestCase {
         t.capture("S06-05-vault", "The library after the join")
     }
 
-    // MARK: S07 Approve agent runs
+    /// Cancel locks the vault, and the unlock opens the tab and the page of Settings of the start.
+    func testS06CancelReturnsToTheStart() {
+        let t = Tour(self, flow: "S06", job: "J1", Tour.vault)
+        t.wait(t.app.buttons["vault.selector"], 30)
+        t.tap(t.app.tabBars.buttons["Requests"], "Requests tab")
+        openConnectSettings(t)
+        t.tap(t.app.buttons["connect.join"], "Join with a Code from Your Mac")
+        t.wait(t.app.anything(containing: "locks when you leave this setup"), 10)
+        t.capture("S06-06-before-cancel", "The setup says that the vault locks", audit: true)
+        t.tap("Cancel")
+        t.wait(passphraseField(t), 10)
+        t.settle(1)
+        t.capture("S06-07-cancelled", "After Cancel: the vault is locked", state: "locked")
+        type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
+        press(t, t.app.buttons["Unlock"].firstMatch, "Unlock")
+        t.wait(t.app.navigationBars["Apassy Connect"], 15)
+        t.settle(1)
+        t.capture("S06-08-back-at-the-start", "After the unlock: the page of the start", state: "success")
+        t.tap("Done")
+        t.capture("S06-09-tab-of-the-start", "The tab of the start")
+    }
+
+    // MARK: S07 Receive requests
+
+    /// The same way with requests on after the join. S07-04 and S07-05 show them off.
+    func testS07RequestsOn() {
+        let t = Tour(self, flow: "S07", job: "J9", Tour.noVault + ["YES", "-ApassyPreviewJoin", "requests-on"])
+        t.tap(t.app.buttons["welcome.approve"], "Receive requests from your Mac", wait: 30)
+        guard paste(t, Self.deviceLink) else {
+            let reason = "The Paste control of iOS gave the app no text in this run, and the Simulator has no camera."
+            t.blocked("S07-06-joined-requests-on", "Approvals: the vault is here, requests are on", reason)
+            return t.blocked("S07-07-requests-on", "Requests after the join, on", reason)
+        }
+        press(t, t.app.buttons["Continue"].firstMatch, "Continue")
+        guard t.wait(passphraseField(t), 20) else {
+            return notReached(t, "S07-06-joined-requests-on", "Approvals: the vault is here, requests are on")
+        }
+        type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
+        if t.wait(t.app.buttons["Not Now"], 15) { t.tap("Not Now") }
+        t.wait(t.app.anything(containing: "This iPhone can receive requests"), 10)
+        t.capture("S07-06-joined-requests-on", "Approvals: the vault is here, requests are on", state: "success")
+        t.tap("Open Requests")
+        t.wait(t.app.buttons["Request options"], 15)
+        t.settle(1)
+        t.capture("S07-07-requests-on", "Requests after the join, on", state: "success")
+    }
 
     func testS07ApproveAgentRuns() {
         let t = Tour(self, flow: "S07", job: "J9", Tour.noVault)
         t.wait(t.app.buttons["welcome.approve"], 30)
-        t.tap("Approve agent runs")
+        t.tap(t.app.buttons["welcome.approve"], "Receive requests from your Mac")
         t.capture("S07-01-instructions", "Approve agent runs: get the code", audit: true)
         guard paste(t, Self.deviceLink) else {
             let reason =
@@ -281,12 +355,12 @@ final class TourStart: XCTestCase {
         if t.wait(words(t), 8) { t.capture("S07-02-two-words", "Approvals: check the two words", state: "loading") }
         guard t.wait(passphraseField(t), 20) else { return }
         type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
-        t.tap(t.app.buttons["Open the vault"], "Open the vault", scrolls: false)
+        press(t, t.app.buttons["Open the vault"], "Open the vault")
         t.wait(t.app.buttons["Turn On Notifications"], 15)
         t.capture("S07-03-notifications", "Get notified when an agent asks?", state: "confirm", audit: true)
         t.tap("Not Now")
         t.capture("S07-04-joined", "Approvals: the vault is on this iPhone", state: "success")
-        t.tap("Continue")
+        t.tap("Open Requests")
         t.wait(t.app.buttons["Request options"], 15)
         t.capture("S07-05-requests", "Requests after the join")
     }
@@ -306,17 +380,21 @@ final class TourStart: XCTestCase {
         t.tap("Continue")
         t.settle(2)
         if passphraseField(t).exists {
+            t.capture("S08-11-locked", "After Continue: the vault is locked", state: "locked")
             type(t, Self.passphrase, into: passphraseField(t), "Passphrase")
-            t.tap(t.app.buttons["Unlock"].firstMatch, "Unlock", scrolls: false)
+            press(t, t.app.buttons["Unlock"].firstMatch, "Unlock")
         }
-        t.wait(t.app.buttons["vault.selector"], 15)
-        openConnectSettings(t)
+        // The page where the join started opens again by itself.
+        guard t.wait(t.app.navigationBars["Apassy Connect"], 15) else {
+            return notReached(t, "S08-05-account", "The account in Settings after the join")
+        }
+        t.settle(1)
         t.captureAll("S08-05-account", "The account in Settings after the join")
         t.tap("Done")
         // The same code again, over "Add another vault".
         t.tap(t.app.buttons["vault.selector"], "Vault selector")
         t.tap(t.app.buttons["vault.addAnother"], "Add another vault")
-        t.tap("From your Mac")
+        t.tap("Add a vault from your Mac")
         t.wait(t.app.buttons["Scan a new code"], 10)
         t.capture("S08-06-already-connected", "This iPhone is on Apassy Connect already", state: "error", both: true, audit: true)
     }
@@ -470,6 +548,12 @@ final class TourStart: XCTestCase {
         t.wait(passphraseField(t), 30)
         t.settle(1)
         t.capture("S13-01-locked", "The locked vault", state: "locked", both: true, audit: true)
+        press(t, t.app.buttons["lock.forgot"], "Forgot your passphrase?")
+        t.capture("S13-06-forgot", "Help for a forgotten passphrase", state: "locked", both: true, audit: true)
+        t.tap("Done")
+        press(t, t.app.buttons["lock.help"], "Help")
+        t.capture("S13-07-help", "Help on the lock screen", state: "locked", audit: true)
+        t.tap("Done")
         type(t, "wrong passphrase", into: passphraseField(t), "Passphrase, wrong")
         t.tap(t.app.buttons["Unlock"].firstMatch, "Unlock", scrolls: false)
         t.wait(t.app.anything(containing: "The passphrase does not open this vault."))
@@ -495,9 +579,9 @@ final class TourStart: XCTestCase {
         defer { Tour.faceID(enrolled: false) }
         let t = Tour(self, flow: "S14", job: "J8", Tour.noVault)
         t.wait(t.app.buttons["welcome.create"], 30)
-        t.tap("Create a Vault")
+        t.tap("Create a vault")
         fillNewVault(t, Self.passphrase, Self.passphrase)
-        t.tap(t.app.buttons["create.vault"], "Create the vault", scrolls: false)
+        press(t, t.app.buttons["create.vault"], "Create the vault")
         let turnOn = t.app.buttons["Unlock with Face ID"].firstMatch
         guard t.wait(turnOn, 15) else {
             t.capture("S14-00-no-offer", "After the creation, without an offer of Face ID", state: "error")
@@ -566,7 +650,7 @@ final class TourStart: XCTestCase {
     func testS16Demo() {
         let t = Tour(self, flow: "S16", job: "J10", Tour.noVault)
         t.wait(t.app.buttons["welcome.tryDemo"], 30)
-        t.tap("Try the Demo")
+        t.tap("Try the demo")
         t.wait(t.app.buttons["demo.leave"], 20)
         t.wait(t.app.row("GitHub"), 10)
         t.capture("S16-01-vault", "The demo: the vault under the banner", audit: true)
@@ -634,11 +718,11 @@ final class TourStart: XCTestCase {
         t.captureAll("S01-01-welcome", "First launch: how to start", audit: true, pages: 6)
 
         t = Tour(self, flow: "S02", job: "J1", Tour.noVault, textSize: .largest)
-        t.tap("Create a Vault", wait: 20)
+        t.tap("Create a vault", wait: 20)
         t.captureAll("S02-01-form", "Create a vault", state: "empty", pages: 6)
 
         t = Tour(self, flow: "S05", job: "J1", Tour.noVault, textSize: .largest)
-        t.tap("From your Mac", wait: 20)
+        t.tap("Add a vault from your Mac", wait: 20)
         t.captureAll("S05-01-instructions", "Join from your Mac", pages: 5)
     }
 
@@ -658,6 +742,13 @@ final class TourStart: XCTestCase {
         t.capture("S13-01-locked-2", "The locked vault", state: "locked")
         drag(t)
         t.capture("S13-01-locked-3", "The locked vault", state: "locked")
+
+        press(t, t.app.buttons["lock.forgot"], "Forgot your passphrase?")
+        t.captureAll("S13-06-forgot", "Help for a forgotten passphrase", state: "locked", pages: 4)
+
+        t = Tour(self, flow: "S06", job: "J1", Tour.noVault + ["YES", "-ApassyJoinLink", Self.nodeLink], textSize: .largest)
+        t.wait(words(t), 20)
+        t.capture("S06-02-words-via-mac", "Check the words, via your Mac", state: "loading")
 
         t = Tour(self, flow: "S16", job: "J10", Tour.demo, textSize: .largest)
         t.wait(t.app.buttons["demo.leave"], 30)
@@ -761,6 +852,12 @@ final class TourStart: XCTestCase {
         t.closeStrongPasswordOffer(over: second)
         type(t, passphrase, into: first, "Passphrase")
         type(t, repeated, into: second, "Passphrase again")
+    }
+
+    /// Tap a button that the keyboard can cover.
+    private func press(_ t: Tour, _ button: XCUIElement, _ name: String) {
+        show(t, button)
+        t.tap(button, name, scrolls: false)
     }
 
     private func openConnectSettings(_ t: Tour) {

@@ -12,6 +12,8 @@ struct LockView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var passphrase = ""
     @State private var prompted = false
+    @State private var help: LockHelp?
+    @Environment(RootModel.self) private var root: RootModel?
     @FocusState private var focused: Bool
 
     private var offersFaceID: Bool { vault.faceIDUnlockOn && vault.hasStoredPassphrase }
@@ -41,7 +43,15 @@ struct LockView: View {
             Task { await vault.unlockWithFaceIDFirst() }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { passphrase = "" }
+            if phase == .background {
+                passphrase = ""
+                help = nil
+            }
+        }
+        .sheet(item: $help, onDismiss: { if vault.showsPassphraseField { focused = true } }) { topic in
+            LockHelpView(topic: topic)
+                .demoBanner(root)
+                .r9Sheet()
         }
         .onChange(of: vault.isUnlocked) { _, unlocked in
             if !unlocked { passphrase = "" }
@@ -64,12 +74,13 @@ struct LockView: View {
     /// The passphrase, with "Unlock with Face ID" to try again.
     private var passphraseScreen: some View {
         PairingScreen {
-            VStack(spacing: 24) {
+            // Small enough that the help stays above the keyboard.
+            VStack(spacing: 16) {
                 Image("CoverIcon")
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 88)
-                    .clipShape(.rect(cornerRadius: 20, style: .continuous))
+                    .frame(width: 64)
+                    .clipShape(.rect(cornerRadius: 15, style: .continuous))
                     .accessibilityHidden(true)
                 VStack(spacing: 6) {
                     Text(vault.vault?.name ?? "Apassy")
@@ -89,6 +100,7 @@ struct LockView: View {
                     passphraseField
                         .padding(R9.inset)
                 }
+                helpLinks
             }
         } actions: {
             if offersFaceID {
@@ -110,6 +122,31 @@ struct LockView: View {
         .task(id: scenePhase == .active) {
             if scenePhase == .active { focused = true }
         }
+    }
+
+    private var helpLinks: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 12))
+        return layout {
+            helpLink("Forgot your passphrase?", .passphrase, "lock.forgot")
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            helpLink("Help", .general, "lock.help")
+        }
+        .padding(.horizontal, typeSize.isAccessibilitySize ? 0 : R9.inset)
+    }
+
+    private func helpLink(_ title: String, _ topic: LockHelp, _ identifier: String) -> some View {
+        Button {
+            help = topic
+        } label: {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(R9.link)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 
     private var unlockButton: some View {
@@ -209,6 +246,74 @@ struct LockView: View {
             await vault.unlock(passphrase: typed)
             // The field was disabled during the check, so it lost the focus: type again at once.
             if !vault.isUnlocked, vault.showsPassphraseField { focused = true }
+        }
+    }
+}
+
+private enum LockHelp: String, Identifiable {
+    case passphrase, general
+
+    var id: String { rawValue }
+}
+
+/// Help on the lock screen. It names no vault, account, or device, and it promises no reset.
+private struct LockHelpView: View {
+    let topic: LockHelp
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            R9Form {
+                switch topic {
+                case .passphrase: LockPassphraseHelp()
+                case .general: general
+                }
+            }
+            .navigationTitle(topic == .passphrase ? LockPassphraseHelp.title : "Help")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+        }
+    }
+
+    @ViewBuilder private var general: some View {
+        Section {
+            NavigationLink(LockPassphraseHelp.title) {
+                R9Form { LockPassphraseHelp() }
+                    .navigationTitle(LockPassphraseHelp.title)
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+            Link("Support", destination: AppLinks.support)
+                .accessibilityIdentifier("lock.support")
+            Link("Privacy policy", destination: AppLinks.privacyPolicy)
+                .accessibilityIdentifier("lock.privacyPolicy")
+        }
+        Section {
+            LabeledContent("Apassy", value: version)
+        }
+    }
+
+    private var version: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+}
+
+private struct LockPassphraseHelp: View {
+    static let title = "Forgot your passphrase?"
+
+    var body: some View {
+        Section {
+            Text("Nobody can reset it, and Apassy cannot show it.")
+        }
+        Section(r9: "What you can try") {
+            Text("Look where you keep it: on paper, or in another password app, such as Passwords of iOS.")
+            Text("Look on your Mac or another device. If the vault is open there, your credentials are there too.")
+        }
+        Section(r9: "Before you delete anything") {
+            Text("Do not delete Apassy or the vault yet. This iPhone can have the only copy.")
         }
     }
 }

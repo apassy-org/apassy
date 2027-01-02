@@ -48,15 +48,17 @@ struct PairingFlowView: View {
 ///
 /// The actions have an opaque background and a separator, so no content shows through them. With
 /// very large text, or on an iPhone on its side, pinned actions would leave no room for the
-/// content: they scroll at its end.
+/// content: they scroll at its end. So they do on a screen with a field (`scrollsActions`), where the
+/// keyboard takes the lower half.
 struct PairingScreen<Content: View, Actions: View>: View {
+    var scrollsActions = false
     @ViewBuilder let content: Content
     @ViewBuilder let actions: Actions
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
-    private var pinsActions: Bool { !typeSize.isAccessibilitySize && verticalSizeClass != .compact }
+    private var pinsActions: Bool { !scrollsActions && !typeSize.isAccessibilitySize && verticalSizeClass != .compact }
 
     var body: some View {
         ScrollView {
@@ -155,6 +157,22 @@ struct PairingResultView: View {
                 Text("Back")
             }
             .buttonStyle(R9SecondaryButtonStyle())
+        }
+    }
+}
+
+/// One sentence above the button that leaves the setup, when that locks a vault (`RootModel.lockNotice`).
+struct LockNotice: View {
+    @Environment(RootModel.self) private var root: RootModel?
+
+    var body: some View {
+        if let notice = root?.lockNotice {
+            Label(notice, systemImage: "lock")
+                .font(.footnote)
+                .foregroundStyle(R9.mut)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("setup.lockNotice")
         }
     }
 }

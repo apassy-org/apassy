@@ -46,15 +46,18 @@ struct JoinFlowView: View {
                 switch model.purpose {
                 case .approvals:
                     PairingHero(
-                        symbol: "checkmark.seal.fill", title: "Approve agent runs",
+                        symbol: "checkmark.seal.fill", title: "Receive requests from your Mac",
                         message: JoinModel.approvalsInstructions)
-                    Text(JoinModel.approvalsICloudNote)
-                        .font(.footnote)
-                        .foregroundStyle(R9.mut)
-                        .multilineTextAlignment(.center)
+                    VStack(spacing: 8) {
+                        Text(JoinModel.approvalsVaultNote)
+                        Text(JoinModel.approvalsICloudNote)
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(R9.mut)
+                    .multilineTextAlignment(.center)
                 case .vault:
                     PairingHero(
-                        symbol: "macbook.and.iphone", title: "Join from your Mac",
+                        symbol: "macbook.and.iphone", title: "Add a vault from your Mac",
                         message: JoinModel.approvalsInstructions)
                 case .account:
                     PairingHero(
@@ -91,7 +94,8 @@ struct JoinFlowView: View {
             VStack(spacing: 20) {
                 PairingHero(
                     symbol: "qrcode.viewfinder", title: "Scan the code",
-                    message: "Point the camera at the QR code that Apassy shows on your Mac.")
+                    message: model.purpose == .account
+                        ? JoinModel.accountInstructions : JoinModel.approvalsInstructions)
                 CodeScannerPanel(accessibilityLabel: "Camera for the code of the Mac", use: "to read the code of the Mac") {
                     model.handleCode($0)
                 }
@@ -111,13 +115,12 @@ struct JoinFlowView: View {
     }
 
     private var name: some View {
-        PairingScreen {
+        PairingScreen(scrollsActions: true) {
             VStack(spacing: 24) {
                 PairingHero(
                     symbol: "iphone", title: "Name this iPhone",
                     message: model.joinsAccount
-                        ? "Your account lists this iPhone under this name."
-                        : "Your Mac and the relay list this iPhone under this name.")
+                        ? "Your account shows this name." : "Your Mac shows this name.")
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("Name of this iPhone", text: $model.deviceName)
                         .textFieldStyle(.roundedBorder)
@@ -129,7 +132,7 @@ struct JoinFlowView: View {
                             .font(.footnote)
                             .foregroundStyle(R9.bad)
                     } else {
-                        Text("iOS may give apps a generic name such as “iPhone”. Change it if you have more than one.")
+                        Text("Change it if you have more than one iPhone.")
                             .font(.footnote)
                             .foregroundStyle(R9.mut)
                     }
@@ -152,7 +155,7 @@ struct JoinFlowView: View {
             VStack(spacing: 24) {
                 ProgressView()
                     .controlSize(.extraLarge)
-                PairingHero(symbol: "network", title: model.joinsAccount ? "Sending the code" : "Sending the code to the relay")
+                PairingHero(symbol: "network", title: "Sending the code")
             }
         } actions: {
             cancelButton
@@ -162,14 +165,6 @@ struct JoinFlowView: View {
     private func waiting(_ join: JoinInfo) -> some View {
         PairingScreen {
             VStack(spacing: 24) {
-                Text("Check the two words")
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                SafetyWords(words: join.words)
-                Text(
-                    "Your Mac shows the same two words. Confirm “\(model.trimmedDeviceName)” on the Mac only if they match."
-                )
-                .multilineTextAlignment(.center)
                 if let route = model.routeText {
                     // A node on the tailnet (contract node-pairing-v1): the route word of the Mac's sheet.
                     VStack(spacing: 4) {
@@ -181,48 +176,56 @@ struct JoinFlowView: View {
                                 .font(.footnote)
                                 .foregroundStyle(R9.mut)
                         }
-                        if let words = model.nodeWordsLine {
-                            Text(words)
-                                .font(.footnote)
-                                .foregroundStyle(R9.mut)
-                                .accessibilityIdentifier("join.nodeWords")
-                        }
                     }
                     .multilineTextAlignment(.center)
                     .accessibilityElement(children: .combine)
                     .accessibilityIdentifier("join.route")
                 }
-                VStack(spacing: 8) {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Waiting for your Mac")
-                            .foregroundStyle(R9.mut)
+                let title = JoinModel.wordsTitle(join.words)
+                WordCheck(
+                    title: model.nodeWords == nil ? title : "1 of 2 · \(title)", words: join.words,
+                    place: model.wordsPlace, differ: JoinModel.wordsDiffer)
+                if let words = model.nodeWords {
+                    VStack(spacing: 24) {
+                        Rectangle().fill(R9.stroke).frame(height: 1).accessibilityHidden(true)
+                        WordCheck(
+                            title: "2 of 2 · Check the Node Words", words: words, place: JoinModel.nodeWordsPlace,
+                            differ: JoinModel.nodeWordsDiffer)
                     }
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("The code works for \(WaitClock.text(model.secondsLeft(join, at: context.date))) more")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(R9.mut)
-                    }
-                    if let note = model.waitNote {
-                        CalloutView(symbol: "wifi.exclamationmark", text: note)
-                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("join.nodeWords")
                 }
-                Text("If the words differ, select Cancel here and on the Mac. Another device may have read the code.")
-                    .font(.footnote)
-                    .foregroundStyle(R9.mut)
-                    .multilineTextAlignment(.center)
+                progress { model.secondsLeft(join, at: $0) }
             }
         } actions: {
             cancelButton
         }
     }
 
+    private func progress(_ secondsLeft: @escaping (Date) -> Int) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Waiting for your Mac")
+                    .foregroundStyle(R9.mut)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text("The code works for \(WaitClock.text(secondsLeft(context.date))) more")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(R9.mut)
+            }
+            if let note = model.waitNote {
+                CalloutView(symbol: "wifi.exclamationmark", text: note)
+            }
+        }
+    }
+
     private func passphraseStep(_ team: String) -> some View {
-        PairingScreen {
+        PairingScreen(scrollsActions: true) {
             VStack(spacing: 24) {
                 PairingHero(
                     symbol: "key.fill", title: "Type the passphrase of “\(team)”",
-                    message: "Your Mac added this iPhone. The passphrase opens the copy of the vault on this iPhone.")
+                    message: "It is the passphrase that opens this vault on your Mac.")
                 VStack(alignment: .leading, spacing: 6) {
                     SecureField("Passphrase", text: $passphrase)
                         .textFieldStyle(.roundedBorder)
@@ -295,12 +298,33 @@ struct JoinFlowView: View {
                 PairingHero(
                     symbol: "checkmark.seal.fill", tint: R9.ok, title: "“\(vault.name)” is on this iPhone",
                     message: model.syncLine(for: vault))
-                if let words = model.nodeWordsLine {
-                    Text(words)
-                        .font(.footnote)
-                        .foregroundStyle(R9.mut)
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("join.doneNodeWords")
+                VaultUtilityCard {
+                    VaultUtilityField("Vault") { Text("Ready") }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("join.vaultState")
+                    VStack(alignment: .leading, spacing: 4) {
+                        VaultUtilityField("Requests") { Text(model.requests.label) }
+                        if let detail = model.requests.detail {
+                            Text(detail)
+                                .font(.footnote)
+                                .foregroundStyle(R9.mut)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.vertical, 10)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("join.requestsState")
+                }
+                if let words = model.nodeWords {
+                    DisclosureGroup("Check your Mac again") {
+                        WordCheck(
+                            title: "Node Words", words: words, place: JoinModel.nodeWordsPlace,
+                            differ: JoinModel.nodeWordsDifferAfter
+                        )
+                        .padding(.top, 12)
+                    }
+                    .frame(minHeight: R9.rowHeight)
+                    .accessibilityIdentifier("join.doneNodeWords")
                 }
                 if let message = model.passphraseMessage {
                     CalloutView(symbol: "exclamationmark.triangle.fill", text: message)
@@ -310,7 +334,7 @@ struct JoinFlowView: View {
             Button {
                 model.complete()
             } label: {
-                Text("Continue").frame(maxWidth: .infinity)
+                Text(model.purpose == .approvals ? "Open Requests" : "Continue").frame(maxWidth: .infinity)
             }
             .buttonStyle(R9PrimaryButtonStyle())
         }
@@ -323,33 +347,11 @@ struct JoinFlowView: View {
     private func connectWaiting(_ join: ConnectJoin) -> some View {
         PairingScreen {
             VStack(spacing: 24) {
-                Text("Check the six words")
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                SafetyWords(words: join.words, columns: 2)
-                Text(
-                    "Waiting for \(join.confirmer)… Both devices show the same six words. Confirm “\(model.trimmedDeviceName)” on the Mac only if they match."
-                )
-                .multilineTextAlignment(.center)
-                VStack(spacing: 8) {
-                    HStack(spacing: 10) {
-                        ProgressView()
-                        Text("Waiting for your Mac")
-                            .foregroundStyle(R9.mut)
-                    }
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        Text("The code works for \(WaitClock.text(model.secondsLeft(join, at: context.date))) more")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(R9.mut)
-                    }
-                    if let note = model.waitNote {
-                        CalloutView(symbol: "wifi.exclamationmark", text: note)
-                    }
-                }
-                Text("If the words differ, select Cancel here and Refuse on the Mac. Another device may have read the code.")
-                    .font(.footnote)
-                    .foregroundStyle(R9.mut)
-                    .multilineTextAlignment(.center)
+                WordCheck(
+                    title: JoinModel.wordsTitle(join.words), words: join.words,
+                    place: "\(join.confirmer) shows the same words. Confirm “\(model.trimmedDeviceName)” there only if every word matches.",
+                    differ: JoinModel.wordsDiffer)
+                progress { model.secondsLeft(join, at: $0) }
             }
             .accessibilityIdentifier("join.connectWaiting")
         } actions: {
@@ -362,9 +364,10 @@ struct JoinFlowView: View {
             PairingHero(
                 symbol: "checkmark.seal.fill", tint: R9.ok, title: "This iPhone is on Apassy Connect",
                 message:
-                    "\(confirmer) added this iPhone to its Apassy Connect account. Settings > Apassy Connect shows the account; its plan is managed in Apassy on your Mac."
+                    "\(confirmer) added it. Settings > Apassy Connect shows the account. Its plan is managed in Apassy on your Mac."
             )
         } actions: {
+            LockNotice()
             Button {
                 model.complete()
             } label: {
@@ -418,7 +421,8 @@ struct JoinFlowView: View {
         .accessibilityHint("Pastes the link that the Mac shows under the QR code")
     }
 
-    private var cancelButton: some View {
+    @ViewBuilder private var cancelButton: some View {
+        LockNotice()
         Button {
             Task { await model.cancel() }
         } label: {
@@ -456,20 +460,56 @@ struct JoinFlowView: View {
     #endif
 }
 
+/// Words to compare: the words, where the other device shows them, and what to do when they differ.
+private struct WordCheck: View {
+    let title: String
+    let words: [String]
+    let place: String
+    let differ: String
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text(title)
+                .font(.title2.bold())
+                .accessibilityAddTraits(.isHeader)
+            SafetyWords(words: words, columns: words.count > 2 ? 2 : 1)
+            Text(place)
+            Label(differ, systemImage: "exclamationmark.triangle.fill")
+                .labelStyle(WarningLabelStyle())
+        }
+        .foregroundStyle(R9.fg)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The symbol beside the first line; the text starts at the leading edge.
+private struct WarningLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            configuration.icon.foregroundStyle(R9.warn).accessibilityHidden(true)
+            configuration.title.multilineTextAlignment(.leading)
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// The safety words, large: two of a vault join in one column, six of Apassy Connect in two.
 struct SafetyWords: View {
     let words: [String]
     var columns = 1
+    @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .largeTitle) private var size: CGFloat = 40
 
     var body: some View {
         Group {
-            if columns > 1 {
+            if columns > 1, !typeSize.isAccessibilitySize {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 4) {
                     wordViews(size: size * 0.7)
                 }
             } else {
-                VStack(spacing: 4) { wordViews(size: size) }
+                VStack(spacing: 4) { wordViews(size: columns > 1 ? size * 0.7 : size) }
             }
         }
         .padding(.vertical, 20)

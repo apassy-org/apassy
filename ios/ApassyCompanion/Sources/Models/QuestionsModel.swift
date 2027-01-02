@@ -1607,7 +1607,7 @@ final class QuestionsModel {
         case .permissionRequired: "Notification permission has not been granted. Retry to allow notifications."
         case .denied: "Notifications are off for Apassy in iOS Settings. Open Settings to allow them."
         case .noRelayVault where isManaged:
-            "Requests are not on for this vault, so nothing can notify you. Turn them on in Settings › Devices."
+            "Requests are not on for this vault, so nothing can notify you. Turn them on in Settings › Devices and requests."
         case .noRelayVault:
             "No vault on this iPhone sends its requests through the relay, so nothing can notify you. \(ApassyCode.macPlace) Then connect this iPhone. Requests over Wi-Fi never notify."
         case .registering: "Waiting for Apple to register this iPhone. Requests still appear in Apassy."

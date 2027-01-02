@@ -19,14 +19,58 @@ import Observation
 @MainActor
 @Observable
 final class JoinModel {
-    /// Why the owner came: to add a vault ("From your Mac"), or to approve agent runs ("Approve
-    /// agent runs" on the first screen). Approvals reach an iPhone through a vault on it, so both
+    /// Why the owner came: to add a vault ("Add a vault from your Mac"), or to approve agent runs
+    /// ("Receive requests from your Mac"). Approvals reach an iPhone through a vault on it, so both
     /// join the same way; they differ in the instructions and the last step. `account` is the scan
     /// of Settings › Apassy Connect: it takes the code of the account only.
     enum Purpose: Equatable {
         case vault
         case approvals
         case account
+    }
+
+    /// Whether requests reach this iPhone after the join, as the core read it from the new vault. The
+    /// join alone does not prove it.
+    enum Requests: Equatable {
+        case checking
+        case on
+        /// The vault has a team for requests, but the key or the entry of this iPhone is not here yet.
+        case waiting
+        case off
+        case unknown
+
+        init(_ list: QuestionsList, vaultID: String) {
+            let scoped = list.vaults?.first { $0.vaultID == vaultID }
+            let status = scoped?.status ?? list.status
+            if scoped?.error != nil || status.relayEnded {
+                self = .unknown
+            } else if !status.enabled || status.removed {
+                self = .off
+            } else {
+                self = status.hasKey && status.registered ? .on : .waiting
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .checking: "Checking"
+            case .on: "On"
+            case .waiting: "Waiting for your Mac"
+            case .off: "Off"
+            case .unknown: "Not known"
+            }
+        }
+
+        /// What it means, and the next step.
+        var detail: String? {
+            switch self {
+            case .checking: nil
+            case .on: "This iPhone can receive requests from your Mac."
+            case .waiting: "Keep Apassy open on your Mac, then look in Requests."
+            case .off: "To turn them on, open Requests and choose Connect this iPhone."
+            case .unknown: "Apassy could not read this. Open Requests to see."
+            }
+        }
     }
 
     enum Step: Equatable {
@@ -64,6 +108,8 @@ final class JoinModel {
     private(set) var isWorking = false
     /// The node of the link once the core read it (`JoinInfo.node`); nil for a hosted relay.
     private(set) var node: NodeInfo?
+    /// Requests of the joined vault, for the last screen.
+    private(set) var requests: Requests = .checking
     let biometry: Biometry
     let purpose: Purpose
 
@@ -84,6 +130,7 @@ final class JoinModel {
     /// A companion QR scanned here belongs to the approval flow, not the relay.
     @ObservationIgnored private let onCompanionCode: @MainActor (String) -> String?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var requestsTask: Task<Void, Never>?
     /// The link of this join carries the Connect route, so its dial can say why the Mac is silent.
     @ObservationIgnored private var linkDials = false
     /// The code of this join is one of the Apassy Connect account: no text names a relay.
@@ -157,7 +204,8 @@ final class JoinModel {
     }
 
     /// The one place on the Mac for every code: Settings › Devices, "Add Device…".
-    static let approvalsInstructions = "\(ApassyCode.macPlace) The Mac shows a QR code."
+    static let approvalsInstructions =
+        "\(ApassyCode.macPlace) Choose Apassy Connect or Self-hosted, then iPhone. The Mac shows a QR code."
 
     /// The item of that menu for the code of the Connect account.
     static let accountPlace = "\(ApassyCode.macPlace) › Apassy Connect › iPhone"
@@ -167,8 +215,11 @@ final class JoinModel {
     static let requestsCodeNote =
         "This code is for requests, not for your account. On your Mac, choose Add Device… › Apassy Connect › iPhone."
 
-    /// Approvals come through a vault on this iPhone. A vault that syncs through iCloud Drive comes
-    /// from Files first; Requests then connects it with the same code.
+    /// Approvals come through a vault on this iPhone.
+    static let approvalsVaultNote = "Requests come with a vault of your Mac, so this adds that vault too."
+
+    /// A vault that syncs through iCloud Drive comes from Files first; Requests then connects it with
+    /// the same code.
     static let approvalsICloudNote =
         "Vault in iCloud Drive? Open it from iCloud first, then select Connect this iPhone in Requests."
 
@@ -179,6 +230,31 @@ final class JoinModel {
     /// A node pairing code (`/pair#`) makes a team on a Linux node for a Mac; an iPhone joins with
     /// the Mac's device link.
     static let nodePairingNote = ApassyCode.nodePairingText
+
+    // MARK: The words
+
+    /// "Check the two words": a link with a handoff has six.
+    static func wordsTitle(_ words: [String]) -> String {
+        switch words.count {
+        case 2: "Check the two words"
+        case 6: "Check the six words"
+        default: "Check the words"
+        }
+    }
+
+    /// Where the other words are, and when to confirm.
+    var wordsPlace: String {
+        "Your Mac shows the same words where you made the code. Confirm “\(trimmedDeviceName)” there only if every word matches."
+    }
+
+    static let wordsDiffer =
+        "If a word differs, select Cancel here and refuse this iPhone on the Mac. Another device may have read the code."
+
+    /// The node words have another place on the Mac than the words of the join.
+    static let nodeWordsPlace = "Your Mac shows these in Settings › Devices, at Node Words."
+    static let nodeWordsDiffer = "If a word differs, another computer may answer. Select Cancel here and refuse this iPhone on the Mac."
+    static let nodeWordsDifferAfter =
+        "If a word differs, another computer may answer. Remove this iPhone on the Mac and join again."
 
     // MARK: Via your Mac
 
@@ -192,9 +268,12 @@ final class JoinModel {
     /// The node words of the link's node, to compare with the Mac, nil for a hosted relay.
     var nodeWordsLine: String? { DeviceRoute.nodeWordsLine(node) }
 
+    /// The same words one by one, for the word box.
+    var nodeWords: [String]? { node?.nodeWords.map { $0.split(separator: " ").map(String.init) } }
+
     /// The line of the last screen: how the vault syncs from now on.
     func syncLine(for vault: VaultEntry) -> String {
-        guard vault.isNode || node != nil else { return "Apassy syncs it with your Mac through the relay." }
+        guard vault.isNode || node != nil else { return "Apassy syncs it with your Mac." }
         let name = vault.nodeName ?? node?.name
         return name.map { "Apassy syncs it with \($0) over Tailscale. Keep Tailscale on to sync." }
             ?? "Apassy syncs it with your Mac over Tailscale. Keep Tailscale on to sync."
@@ -396,6 +475,7 @@ final class JoinModel {
             // must not stay open in the background: the lock screen shows after Continue.
             if isAway() { try? await service.lock() }
             passphraseMessage = nil
+            readRequests(of: vault)
             if biometry != .none {
                 openedWith = passphrase
                 step = .faceID(vault)
@@ -406,6 +486,14 @@ final class JoinModel {
             passphraseMessage = error.message
         } catch {
             fail(error)
+        }
+    }
+
+    private func readRequests(of vault: VaultEntry) {
+        requests = .checking
+        requestsTask = Task { [weak self, service] in
+            let list = try? await service.questionsList()
+            self?.requests = list.map { Requests($0, vaultID: vault.id) } ?? .unknown
         }
     }
 

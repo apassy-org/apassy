@@ -10,25 +10,25 @@ struct AddVaultChoiceView: View {
         PairingScreen {
             PairingHero(
                 symbol: "externaldrive.badge.plus", title: "Add a vault",
-                message: "Create a vault, open one from iCloud Drive or your account, or scan the code of your Mac.")
+                message: "The vaults on this iPhone stay.")
         } actions: {
             Button {
                 root.createVault()
             } label: {
-                Label("Create a Vault", systemImage: "plus")
+                Label("Create a vault", systemImage: "plus")
             }
             .buttonStyle(R9PrimaryButtonStyle())
             Button {
                 root.addICloudVault()
             } label: {
-                Label("iCloud · Free", systemImage: "icloud")
+                Label("Open from iCloud Drive", systemImage: "icloud")
             }
             .buttonStyle(R9SecondaryButtonStyle())
             if root.offersConnectVaults {
                 Button {
                     root.addConnectVault()
                 } label: {
-                    Label("Apassy Connect", systemImage: "person.crop.circle")
+                    Label("Open from Apassy Connect", systemImage: "person.crop.circle")
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
                 .accessibilityIdentifier("addVault.connect")
@@ -36,9 +36,10 @@ struct AddVaultChoiceView: View {
             Button {
                 root.joinTeam()
             } label: {
-                Label("From your Mac", systemImage: "macbook.and.iphone")
+                Label("Add a vault from your Mac", systemImage: "macbook.and.iphone")
             }
             .buttonStyle(R9SecondaryButtonStyle())
+            LockNotice()
             Button("Cancel") { root.cancelAddVault() }
                 .buttonStyle(R9SecondaryButtonStyle())
         }
@@ -62,13 +63,17 @@ struct ICloudVaultFlowView: View {
         }
     }
 
+    private var types: Bool {
+        if case .passphrase = model.step { true } else { false }
+    }
+
     private var setup: some View {
-        PairingScreen {
+        PairingScreen(scrollsActions: types) {
             VStack(spacing: 24) {
                 switch model.step {
                 case .instructions:
                     PairingHero(
-                        symbol: "icloud", title: "Your personal vault in iCloud",
+                        symbol: "icloud", title: "Open from iCloud Drive",
                         message:
                             "Personal sync with iCloud is free. On your Mac, select iCloud Drive in Settings > Vault > Sync."
                     )
@@ -123,6 +128,7 @@ struct ICloudVaultFlowView: View {
             case .instructions:
                 Button("Select the iCloud vault file") { showsPicker = true }
                     .buttonStyle(R9PrimaryButtonStyle())
+                LockNotice()
                 cancel
             case .passphrase:
                 Button(action: open) {
@@ -141,6 +147,7 @@ struct ICloudVaultFlowView: View {
                 }
                 .buttonStyle(R9SecondaryButtonStyle())
                 .disabled(model.isWorking)
+                LockNotice()
                 cancel
             case .faceID:
                 Button("Unlock with \(model.biometry.name)") { model.turnOnFaceID() }

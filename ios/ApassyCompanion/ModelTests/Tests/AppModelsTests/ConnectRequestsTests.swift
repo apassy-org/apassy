@@ -190,7 +190,7 @@ struct ConnectRequestsTests {
                 == ["Work"])
         #expect(
             Decisions.wifiOnlyLine(vault: "Personal")
-                == "Requests from Personal reach this iPhone only on the same Wi-Fi as the Mac. Turn on relay questions on the Mac.")
+                == "Requests from Personal come only on the same Wi-Fi as your Mac.")
     }
 
     @Test("without a vault model there is no quiet line")

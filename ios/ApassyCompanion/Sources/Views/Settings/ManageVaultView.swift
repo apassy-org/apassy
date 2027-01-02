@@ -62,6 +62,7 @@ struct ManageVaultView: View {
         Section {
             SettingsVaultRow(vault: vault, close: close)
             Button("Add another vault") { addVault() }
+            SettingsNote("Adding a vault locks the open ones, also if you cancel.")
             Button("Who has access") { sheet = .access }
                 .accessibilityIdentifier("manage.access")
             NavigationLink("Find duplicates") { DuplicatesView(vault: vault) }

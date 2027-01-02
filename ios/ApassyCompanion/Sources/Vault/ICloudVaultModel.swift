@@ -121,6 +121,16 @@ final class ICloudVaultModel {
         return nil
     }
 
+    enum Field { case name, passphrase, repeated }
+
+    /// The field that `problem` is about, or nil without a problem.
+    static func problemField(name: String, passphrase: String, repeated: String) -> Field? {
+        let valid = String(repeating: "x", count: minimumPassphraseBytes)
+        if problem(name: name, passphrase: valid, repeated: valid) != nil { return .name }
+        if problem(name: defaultName, passphrase: passphrase, repeated: passphrase) != nil { return .passphrase }
+        return passphrase == repeated ? nil : .repeated
+    }
+
     func create(name: String, passphrase: String, repeated: String) async {
         guard case .create = step, !isWorking, !ended, !away, !isAway() else { return }
         if let problem = Self.problem(name: name, passphrase: passphrase, repeated: repeated) {

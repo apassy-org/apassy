@@ -46,7 +46,20 @@ struct VaultTabView: View {
             do { try await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow) + 0.1)) } catch { return }
             badgeTime = .now
         }
+        .onChange(of: ui.tab, initial: true) { _, tab in root.shownPlace.tab = tab }
+        // It stays until the sheet is gone: a page of Settings closes it, then starts the other flow.
+        .onChange(of: presentedSheetID, initial: true) { _, id in
+            root.shownPlace.showsSettings =
+                [VaultSheet.settings, .syncSettings, .agentAccess].contains { $0.id == id }
+        }
         .onAppear {
+            if let place = root.takeReturnPlace() {
+                ui.tab = place.tab
+                if place.showsSettings {
+                    root.settingsPage = place.page
+                    ui.sheet = .settings
+                }
+            }
             if !root.isDemo { ui.libraryOptions = LibraryOptions(from: UserDefaults.standard) }
         }
         .onChange(of: ui.libraryOptions) { _, options in
@@ -61,13 +74,14 @@ struct VaultTabView: View {
                     root.exchange?.cancelImport()
                 }
                 presentedSheetID = nil
+                root.settingsPage = nil
                 presentWaitingImport()
             }
         ) { sheet in
             Group {
                 switch sheet {
                 case .settings:
-                    SettingsView()
+                    SettingsView(initialPage: root.settingsPage)
                 case .agentAccess:
                     SettingsView(initialPage: .agents)
                 case .syncSettings:

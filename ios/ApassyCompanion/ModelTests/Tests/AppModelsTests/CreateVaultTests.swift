@@ -35,6 +35,18 @@ struct CreateVaultTests {
         func vaults() async throws -> [VaultEntry] { try await service.info().vaults }
     }
 
+    @Test func eachMistakeBelongsToItsField() {
+        let long = Self.passphrase
+        func field(_ name: String, _ first: String, _ second: String) -> ICloudVaultModel.Field? {
+            ICloudVaultModel.problemField(name: name, passphrase: first, repeated: second)
+        }
+        #expect(field(" ", "short", "other") == .name)
+        #expect(field("Personal", "short", "short") == .passphrase)
+        #expect(field("Personal", "short", "other") == .passphrase)
+        #expect(field("Personal", long, long + "x") == .repeated)
+        #expect(field("Personal", long, long) == nil)
+    }
+
     @Test func theFormHasTheRulesOfTheCore() async throws {
         let long = Self.passphrase
         func problem(_ name: String, _ first: String, _ second: String) -> Bool {
